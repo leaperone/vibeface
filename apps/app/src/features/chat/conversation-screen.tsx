@@ -15,7 +15,7 @@ import { Link,useNavigate,useRouterState } from '@tanstack/react-router'
 import { awaitsDevice,botCanSend,botReach,canRetryJob,canSend,composerHint,inputIntentLabel,promptIntent,reachDevice,replyUnsettled,runtimeLabel,starterExamples } from '@vibeface/client/chat/protocol.ts'
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
-import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
+import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -85,7 +85,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const unanswered = data?.scheduler?.unanswered ?? []
   const activeJobs = jobs.filter((job) => inJobGroup('unfinished', job.state))
   const checks = pendingChecks(data, workspace.nodes, conversationId)
-  const live = workspace.liveProgress.filter((progress) => progress.kind === 'manager' && progress.conversation_id === conversationId && progress.text && !jobs.some((job) => job.trigger === progress.trigger && (!inJobGroup('streaming', job.state) || job.reply_message_id && data?.messages.some((message) => message.message_id === job.reply_message_id))))
+  const live = workspace.liveProgress.filter((progress) => progress.kind === 'manager' && progress.conversation_id === conversationId && progress.text && !streamReplaced(jobs, data?.messages ?? [], progress.trigger))
   const gate = { ...chatSlot, hasConversation: Boolean(conversationId), loaded: Boolean(data) }
   const reach = botReach(workspace.nodes), agentReady = botCanSend(reach)
   const sendDisabled = !workspace.canSaveMessages || !bot || !canSend({ ...gate, busy: false })
@@ -178,7 +178,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const unreadAt = unread ? entries.findIndex((entry) => entry.key === ('key' in unread ? unread.key : unread.message_id)) : -1
   if (unreadAt >= 0) entries.splice(unreadAt, 0, { key: 'unread', node: <p className="flex items-center gap-3 text-sm text-foreground before:h-px before:flex-1 before:bg-foreground/40 after:h-px after:flex-1 after:bg-foreground/40">新消息</p> })
 
-  // Everything waiting on the person lives in the activity drawer; the status line above the composer counts it.
+  // Everything waiting on the person lives in the activity drawer; the header badge counts it.
   const reconciling = jobs.filter((job) => job.state === 'reconciling' || job.pending_check)
   const undecided = (pending: PendingMessage) => pending.rejected || pending.delivery === 'unknown' || pending.receipt?.stage === 'unknown'
   const inputStatus = (pending: PendingMessage) => <div key={pending.message_id} className="grid gap-2"><p className="line-clamp-2 text-sm">{pending.text}</p><WorkspaceInputStatus pending={pending} /></div>

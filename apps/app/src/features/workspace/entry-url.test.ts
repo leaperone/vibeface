@@ -3197,7 +3197,7 @@ function conversationHarness(workspace: () => Record<string, unknown>, device: R
   const app = componentHarness('../chat/conversation-screen.tsx', {
     '@tanstack/react-router': { useNavigate: () => navigate, useRouterState: ({ select }: { select: (state: unknown) => unknown }) => select({ location: { pathname: '/b/bot', search } }) },
     '@/components/app/bot-face': { BotFace: 'BotFace', botMood: () => 'idle', botTint: () => ({}) },
-    '@/lib/glossary': { terms: { inbox: { label: '待处理', icon: 'InboxIcon' }, undelivered: { icon: 'UndeliveredIcon' }, approval: { icon: 'ApprovalIcon' } } },
+    '@/lib/glossary': { terms: { undelivered: { icon: 'UndeliveredIcon' }, approval: { icon: 'ApprovalIcon' } } },
     '@vibeface/client/avatar/face.ts': { faceOf: () => ({ hue: 0 }) },
     '@vibeface/client/workspace/context.tsx': { useWorkspace: workspace },
     '@vibeface/client/workspace/labels.ts': taskLabels,
@@ -3986,7 +3986,7 @@ test('the retained conversation only mounts task history on its exact chat route
     '@tanstack/react-router': { Link: 'Link', useNavigate: () => () => {}, useRouterState: ({ select }: { select: (state: unknown) => unknown }) => select({ location: { pathname, search: {} } }) },
     './inbox': { useInbox: () => [] },
     '@/features/devices/join': { useOpenJoins: () => [] }, '@vibeface/client/workspace/inbox.ts': { waitingItems: () => [] },
-    '@vibeface/client/workspace/home.ts': { backTo: () => undefined }, '@/lib/glossary': { terms: Object.fromEntries(['inbox', 'task', 'myDevices', 'settings'].map((key) => [key, { label: key, icon: key }])) },
+    '@vibeface/client/workspace/home.ts': { backTo: () => undefined }, '@/lib/glossary': { terms: Object.fromEntries(['task', 'myDevices', 'settings'].map((key) => [key, { label: key, icon: key }])) },
     '@/lib/utils': { cn: (...values: unknown[]) => values.filter(Boolean).join(' ') },
     '@/components/app/bot-face': { BotFace: 'BotFace', botMood: () => 'idle' }, '@vibeface/client/avatar/mood.ts': { moodLabel: { idle: '待命' } },
   })
@@ -5876,7 +5876,7 @@ test('native chat activity keeps runtime diagnostics and result checks out of th
     '@vibeface/client/workspace/bot-settings.ts': { placeChanges, scheduleTrigger }, '@vibeface/client/workspace/labels.ts': taskLabels,
     '@vibeface/client/workspace/questions.ts': { questionOpen }, '@vibeface/client/lib/errors.ts': errors,
   }
-  // The status line and the activity page read the same work through separate hooks, each with its own hook slots.
+  // The header badge and the activity page read the same work through separate hooks, each with its own hook slots.
   const summary = componentHarness('../../../../../apps/mobile/src/features/chat/work.tsx', workDependencies)
   const activityPage = componentHarness('../../../../../apps/mobile/src/features/chat/work.tsx', workDependencies)
   const details = componentHarness('../../../../../apps/mobile/src/components/kit.tsx', {
@@ -5918,7 +5918,7 @@ test('native chat activity keeps runtime diagnostics and result checks out of th
     shared.data = { ...shared.data, works: [parityWork({ state: 'unverified', outcome: 'unverified', failure_reason: '无法证明结果' })], checks: [{ check_id: 'process', conversation_id: 'chat', trigger: 'message:one', attempt_id: 'attempt', detail: '进程还在运行', process_groups: [42], created_at_ms: 1 }] }
     const { activity: { todo: cards }, attention } = render()
     assert.equal(cards.filter(({ type }) => typeof type === 'function' && type.name === 'ConfirmCard').length, 2, 'unknown work and running-process checks stay visible')
-    assert.equal(attention, cards.length, 'the status line counts every card the activity page asks the person about')
+    assert.equal(attention, cards.length, 'the header badge counts every card the activity page asks the person about')
   } finally { summary.close(); activityPage.close(); details.close() }
 })
 
