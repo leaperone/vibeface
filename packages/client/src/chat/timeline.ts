@@ -11,6 +11,15 @@ export function sameReplyText(a: string, b: string) {
   return left !== '' && right !== '' && (left.startsWith(right) || right.startsWith(left))
 }
 
+/** A live stream gives way once its job is no longer streaming, or once history already holds its reply. */
+export function streamReplaced(
+  jobs: readonly Pick<ManagerJob, "trigger" | "state" | "reply_message_id">[],
+  messages: readonly { message_id: string }[],
+  trigger: string,
+) {
+  return jobs.some((job) => job.trigger === trigger && (!inJobGroup('streaming', job.state) || Boolean(job.reply_message_id && messages.some((message) => message.message_id === job.reply_message_id))))
+}
+
 /** The outcome each message got when it was taken into a running reply. */
 export function mergedOutcomes(jobs: readonly Pick<ManagerJob, "message_id" | "state" | "outcome">[]) {
   return new Map(jobs.flatMap((job) => job.state === 'steered' && job.message_id ? [[job.message_id, job.outcome] as const] : []))

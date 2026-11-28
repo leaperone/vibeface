@@ -74,6 +74,7 @@ test('job state groups name real states, and chat screens use the shared chat he
     { rule: 'streamed and stored replies are compared by sameReplyText', pattern: /\.trim\(\)\.startsWith\([^)]*\.trim\(\)/ },
     { rule: 'merged and held messages come from mergedOutcomes and heldMessages', pattern: /state === ['"]steered['"]/ },
     { rule: 'failure rows come from unrepliedFailures', pattern: /state [!=]== ['"]failed['"] [&|]{2} job\.state [!=]== ['"]rejected['"]/ },
+    { rule: 'live streams give way through streamReplaced', pattern: /inJobGroup\(['"]streaming['"],\s*job\.state\)\s*\|\|\s*job\.reply_message_id\s*&&/ },
   ]
   const offenders = chatSources.flatMap(files).flatMap((path) => {
     const source = readFileSync(join(root, path), 'utf8')

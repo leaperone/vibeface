@@ -2,7 +2,7 @@ import type { DisplayScope } from '@vibeface/client/identity/context.tsx'
 import { decodeLastSeen, displayLastSeen, projectLastSeen } from './last-seen'
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as Notifications from 'expo-notifications'
-import { chatTimeline, firstUnread, mergedOutcomes, sameReplyText } from '@vibeface/client/chat/timeline.ts'
+import { chatTimeline, firstUnread, mergedOutcomes, sameReplyText, streamReplaced } from '@vibeface/client/chat/timeline.ts'
 import { accessOf } from '@vibeface/client/identity/access.ts'
 import { DeviceProvider, useDevice } from '@vibeface/client/identity/context.tsx'
 import { entryAddress, messageOf } from '@vibeface/client/lib/node.ts'
@@ -175,8 +175,7 @@ function Live({ children }: { children: ReactNode }) {
     const landed = (text: string) => !sending && newest?.role === 'assistant' && sameReplyText(newest.text, text)
     const streamed = shared.liveProgress.filter((progress): progress is Extract<typeof progress, { kind: 'manager' }> => progress.kind === 'manager' && progress.conversation_id === conversationId && Boolean(progress.text))
     const handedOver = streamed.some((progress) => landed(progress.text))
-    const live = streamed.find((progress) => !landed(progress.text)
-      && !jobs.some((job) => job.trigger === progress.trigger && (!inJobGroup('streaming', job.state) || job.reply_message_id && data.messages.some((message) => message.message_id === job.reply_message_id))))
+    const live = streamed.find((progress) => !landed(progress.text) && !streamReplaced(jobs, data.messages, progress.trigger))
     const liveTrigger = live && (jobs.find((job) => job.trigger === live.trigger)?.message_id ?? (sending ? pending.at(-1)?.message_id : data.messages.findLast((message) => message.role === 'user')?.message_id))
     const unread = firstUnread(timeline, shared.fresh, (question) => awaitsAnswer(question, answered, folded.answers) && shared.fresh.has(`question:${question.question_id}`))
     const messages: ChatMessage[] = timeline.messages.map((message) => {

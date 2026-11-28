@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { ManagerJob } from "../workspace/types.ts"
-import { chatTimeline, firstUnread, heldMessages, mergedOutcomes, sameReplyText, unrepliedFailures, messageTime, messageTimes, taskMessage, threadReplies, unreadCounts } from "./timeline.ts"
+import { chatTimeline, firstUnread, heldMessages, mergedOutcomes, sameReplyText, streamReplaced, unrepliedFailures, messageTime, messageTimes, taskMessage, threadReplies, unreadCounts } from "./timeline.ts"
 
 const minute = 60_000
 const at = (hour: number, min: number, day = 30) => new Date(2026, 9, day, hour, min, 5).getTime()
@@ -146,6 +146,20 @@ test('a streamed reply and its stored copy are one reply whichever side is ahead
   assert.equal(sameReplyText('  已完成第一步，第二步', '已完成第一步 '), true)
   assert.equal(sameReplyText('已完成', '换个说法'), false)
   assert.equal(sameReplyText('', '任何内容'), false)
+})
+
+test('a live stream gives way when its job leaves streaming or history already holds its reply', () => {
+  const jobs = [
+    { trigger: 'message:ask', state: 'running' as const, reply_message_id: undefined },
+    { trigger: 'message:done', state: 'completed' as const, reply_message_id: 'reply' },
+    { trigger: 'message:landed', state: 'running' as const, reply_message_id: 'reply' },
+  ]
+  const messages = [{ message_id: 'ask' }, { message_id: 'reply' }]
+  assert.equal(streamReplaced(jobs, messages, 'message:ask'), false)
+  assert.equal(streamReplaced(jobs, messages, 'message:done'), true)
+  assert.equal(streamReplaced(jobs, messages, 'message:landed'), true)
+  assert.equal(streamReplaced(jobs, messages, 'message:other'), false)
+  assert.equal(streamReplaced([{ trigger: 'message:ask', state: 'publishing', reply_message_id: undefined }], messages, 'message:ask'), false)
 })
 
 test('a running reply holds later messages as queued or merging; nothing is held without one, and merged keeps its outcome', () => {
