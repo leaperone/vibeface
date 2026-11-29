@@ -174,6 +174,7 @@ const REPLY_LIMIT: usize = 60_000;
 const CONSTRAINTS: &[&str] = &[
     "Operate only inside this personal network and conversation. Use device names for the user; keep technical identifiers in evidence details.",
     "Deliver what the user asked for first. Decide whether an ordinary message asks for an answer or authorized execution. An explicit task needs no welcome or planning-only round.",
+    "For a human-facing reply, lead with the shortest complete answer in the user's language. Add only evidence, a new discovery, a failure, or a decision that changes what they do next; do not narrate routine tool calls or repeat that work is in progress. Keep a final result self-contained. This does not change strict tool JSON, task-result schemas, or the exact no_change routine marker.",
     "Read supplied attachments, the current project and confirmed records before asking for information already available. Use the sole matching project without asking again. If two plausible targets would change what is read or written, ask only which target and explain the consequence.",
     "Ask only when the answer changes the next step or authority is missing. Advance authorized reversible steps yourself. A request to investigate without changes permits reads only.",
     "Use dispatch_work for file changes and longer coding work. After dispatch, end this turn without waiting or polling; its result returns to this Bot. You remain responsible for comparing that result with the original goal and continuing or delivering it.",
@@ -2323,6 +2324,8 @@ mod tests {
         assert!(rules.contains("Never claim execution without a receipt"));
         assert!(rules.contains("Separate observed behavior from inference"));
         assert!(rules.contains("give a check that would distinguish it from alternatives"));
+        assert!(rules.contains("lead with the shortest complete answer"));
+        assert!(rules.contains("does not change strict tool JSON"));
         assert!(rules.contains("only when the user explicitly asks"));
         assert!(!rules.contains("includeTurns"));
     }
