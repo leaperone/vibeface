@@ -1742,7 +1742,9 @@ fn compile_dynamic_with_limit(
     let role = if matches!(
         job.kind,
         TriggerKind::Human | TriggerKind::Answer | TriggerKind::WorkResult
-    ) {
+    ) || (job.kind == TriggerKind::Schedule
+        && schedule.is_some_and(|entry| entry.schedule.every_minutes.is_none()))
+    {
         format!("{role}\n\n{HUMAN_REPLY_GUIDANCE}")
     } else {
         role
@@ -2340,6 +2342,19 @@ mod tests {
     fn human_reply_guidance_stays_dynamic_and_machine_turns_keep_their_protocol() -> Result<()> {
         let (history, job) = context_fixture();
         let marker = "For a human-facing reply, lead with the shortest complete requested result";
+        let render = |job: &SchedulerJob, schedule: Option<&ScheduleEntry>| {
+            materialize_with_limit(
+                &history,
+                job,
+                &[],
+                &[],
+                json!({}),
+                schedule,
+                &[],
+                None,
+                200_000,
+            )
+        };
         for kind in [
             TriggerKind::Human,
             TriggerKind::Answer,
@@ -2347,16 +2362,14 @@ mod tests {
         ] {
             let mut human_job = job.clone();
             human_job.kind = kind;
-            let (prompt, _) =
-                materialize(&history, &human_job, &[], &[], json!({}), None, &[], None)?;
+            let (prompt, _) = render(&human_job, None)?;
             assert_eq!(prompt.matches(marker).count(), 1, "{kind:?}");
         }
 
         for kind in [TriggerKind::AgentTask, TriggerKind::BotMessage] {
             let mut machine_job = job.clone();
             machine_job.kind = kind;
-            let (prompt, _) =
-                materialize(&history, &machine_job, &[], &[], json!({}), None, &[], None)?;
+            let (prompt, _) = render(&machine_job, None)?;
             assert!(!prompt.contains(marker), "{kind:?}");
         }
 
@@ -2376,31 +2389,13 @@ mod tests {
         let mut routine_job = job.clone();
         routine_job.kind = TriggerKind::Schedule;
         let recurring = schedule(Some(5));
-        let (routine_prompt, _) = materialize(
-            &history,
-            &routine_job,
-            &[],
-            &[],
-            json!({}),
-            Some(&recurring),
-            &[],
-            None,
-        )?;
+        let (routine_prompt, _) = render(&routine_job, Some(&recurring))?;
         assert!(!routine_prompt.contains(marker));
         assert!(routine_prompt.contains(r#"{"routine_result":"no_change"}"#));
 
         let one_shot = schedule(None);
-        let (reminder_prompt, _) = materialize(
-            &history,
-            &routine_job,
-            &[],
-            &[],
-            json!({}),
-            Some(&one_shot),
-            &[],
-            None,
-        )?;
-        assert!(!reminder_prompt.contains(marker));
+        let (reminder_prompt, _) = render(&routine_job, Some(&one_shot))?;
+        assert!(reminder_prompt.contains(marker));
         assert!(reminder_prompt.contains("cannot end as a no-change routine"));
         Ok(())
     }

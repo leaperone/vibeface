@@ -8,7 +8,7 @@ import { Text } from '@/components/arc/text'
 import { useClipboardAction } from '@/lib/use-clipboard'
 
 /** A bot's reply, styled with the type roles and the shared colour tokens. */
-export function Markdown({ text }: { text: string }) {
+export function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
   const { theme } = useUniwind()
   const palette = theme === 'dark' ? arcColors.dark : arcColors.light
   const { foreground, border, 'surface-muted': muted, 'text-secondary': mutedForeground } = palette
@@ -39,6 +39,7 @@ export function Markdown({ text }: { text: string }) {
   const options = useMemo<useMarkdownHookOptions>(() => ({ renderer, colorScheme: theme === 'dark' ? 'dark' : 'light', theme: colors, styles }), [renderer, theme, colors, styles])
   // Keep the complete document intact. Marked owns CommonMark block boundaries; splitting on blank lines loses
   // reference definitions and container/list context while a reply is still streaming.
+  if (streaming) return <Text selectable className="whitespace-pre-wrap">{text}</Text>
   return <View className="min-w-0">{useMarkdown(text, options)}</View>
 }
 

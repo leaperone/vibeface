@@ -86,7 +86,7 @@ export const Message = memo(function Message({ message, bot, time: shown, offlin
   return <Rise entering={entering} className="gap-1">
     <MessageActionsButton choose={message.text && message.state !== 'streaming' ? choose : null} />
     {/* Streaming chunks are progress and stay silent; the final answer is announced once. */}
-    {message.text ? <Hold choose={message.state !== 'streaming' ? choose : null}><View accessibilityLiveRegion={message.state === 'streaming' ? 'none' : 'polite'}><Markdown text={message.text} /></View></Hold> : null}
+    {message.text ? <Hold choose={message.state !== 'streaming' ? choose : null}><View accessibilityLiveRegion={message.state === 'streaming' ? 'none' : 'polite'}><Markdown text={message.text} streaming={message.state === 'streaming'} /></View></Hold> : null}
     {attachments}
     {feedback}
     {message.state === 'streaming' ? <View accessible accessibilityRole="image" accessibilityLabel="正在回复" className="h-6 justify-center">
