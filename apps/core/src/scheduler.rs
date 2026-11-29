@@ -1755,7 +1755,7 @@ fn compile_dynamic_with_limit(
         role
     } else {
         format!(
-            "{VOICE}\n{role} {BOT_AUTHORITY}\n{}\n\n{HISTORY_RULES}",
+            "{role}\n{VOICE} {BOT_AUTHORITY}\n{}\n\n{HISTORY_RULES}",
             CONSTRAINTS.join("\n")
         )
     };
