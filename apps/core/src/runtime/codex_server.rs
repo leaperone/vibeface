@@ -29,7 +29,10 @@ fn last_answer(turn: &Value) -> String {
         .into_iter()
         .flatten()
         .rev()
-        .find(|item| item["type"] == "agentMessage")
+        .find(|item| {
+            item["type"] == "agentMessage"
+                && (item["phase"].is_null() || item["phase"] == "final_answer")
+        })
         .and_then(|item| item["text"].as_str())
         .unwrap_or_default()
         .into()
@@ -1404,6 +1407,20 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_answer_ignores_commentary_and_keeps_unphased_answers() {
+        let turn = json!({"items":[
+            {"type":"agentMessage","phase":"final_answer","text":"final"},
+            {"type":"agentMessage","phase":"commentary","text":"private"}
+        ]});
+        assert_eq!(last_answer(&turn), "final");
+        let legacy = json!({"items":[
+            {"type":"agentMessage","text":"legacy"},
+            {"type":"agentMessage","phase":"commentary","text":"private"}
+        ]});
+        assert_eq!(last_answer(&legacy), "legacy");
+    }
 
     #[test]
     fn model_choices_take_the_name_thread_start_uses_and_skip_hidden_ones() {

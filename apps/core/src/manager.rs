@@ -521,8 +521,41 @@ fn of_turn(message: &Value, thread: &str, turn: &str) -> bool {
 
 /// The reply text and the tools of a turn as the chat shows them; tool arguments, outputs,
 /// reasoning and the user's own messages stay out.
-fn codex_progress(message: &Value) -> Option<Value> {
+fn codex_progress(message: &Value, phases: &mut BTreeMap<String, String>) -> Option<Value> {
     let method = message["method"].as_str()?;
+    let item = &message["params"]["item"];
+    if matches!(method, "item/started" | "item/completed")
+        && item["type"] == "agentMessage"
+        && let (Some(id), Some(phase)) = (item["id"].as_str(), item["phase"].as_str())
+    {
+        phases.insert(id.to_owned(), phase.to_owned());
+    }
+    if method == "item/agentMessage/delta"
+        && message["params"]["itemId"]
+            .as_str()
+            .and_then(|id| phases.get(id))
+            .is_some_and(|phase| phase == "commentary")
+    {
+        return None;
+    }
+    if matches!(method, "item/started" | "item/completed")
+        && item["type"] == "agentMessage"
+        && item["id"]
+            .as_str()
+            .and_then(|id| phases.get(id))
+            .is_some_and(|phase| phase == "commentary")
+    {
+        let mut update = crate::runtime::native_progress(message);
+        if update["type"] != "text_snapshot" {
+            let mut snapshot = message.clone();
+            snapshot["params"]["item"]["text"] = json!("");
+            update = crate::runtime::native_progress(&snapshot);
+        }
+        // A commentary item can have leaked a delta before its phase arrived. Replace it
+        // with an empty snapshot so the live reply cannot retain that private text.
+        update["text"] = json!("");
+        return Some(update);
+    }
     if method == "item/completed" && message["params"]["item"]["type"] == "contextCompaction" {
         return Some(json!({"type":"context_compacted"}));
     }
@@ -549,7 +582,7 @@ fn codex_progress(message: &Value) -> Option<Value> {
 struct Answer(Vec<(String, String)>);
 
 impl Answer {
-    fn apply(&mut self, message: &Value) {
+    fn apply(&mut self, message: &Value, phases: &BTreeMap<String, String>) {
         let params = &message["params"];
         let (id, text) = match message["method"].as_str() {
             Some("item/agentMessage/delta") => {
@@ -557,6 +590,9 @@ impl Answer {
                 else {
                     return;
                 };
+                if phases.get(id).is_some_and(|phase| phase == "commentary") {
+                    return;
+                }
                 let previous = self.text(id);
                 (id, previous + delta)
             }
@@ -567,6 +603,9 @@ impl Answer {
                 ) else {
                     return;
                 };
+                if phases.get(id).is_some_and(|phase| phase != "final_answer") {
+                    return;
+                }
                 (id, text.to_owned())
             }
             _ => return,
@@ -581,9 +620,11 @@ impl Answer {
             .map(|(_, text)| text.clone())
             .unwrap_or_default()
     }
-    fn last(&self) -> String {
+    fn last(&self, phases: &BTreeMap<String, String>) -> String {
         self.0
-            .last()
+            .iter()
+            .rev()
+            .find(|(id, _)| phases.get(id).is_none_or(|phase| phase == "final_answer"))
             .map(|(_, text)| text.clone())
             .unwrap_or_default()
     }
@@ -792,6 +833,7 @@ where
     }
     report.enter(ProviderStage::Run);
     let mut answer = Answer::default();
+    let mut phases = BTreeMap::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(config.timeout_secs);
     let outcome = loop {
         let message = tokio::select! {
@@ -822,12 +864,12 @@ where
             continue;
         }
         let message = report.redact_progress(message);
-        answer.apply(&message);
-        if let Some(update) = codex_progress(&message) {
+        if let Some(update) = codex_progress(&message, &mut phases) {
             progress(update)
                 .await
                 .map_err(|e| error(ManagerFailure::Unknown, native, own(e.to_string())))?;
         }
+        answer.apply(&message, &phases);
         if message["method"] == "turn/completed" {
             let ended = turn_snapshot(&message["params"]["turn"]);
             break match ended.status {
@@ -855,7 +897,7 @@ where
     };
     session.close().await;
     outcome?;
-    let output = answer.last();
+    let output = answer.last(&phases);
     ensure!(output.len() <= MAX_PROMPT, "Codex result is too large");
     Ok(AgentResult {
         session_id: Some(thread),
@@ -1086,6 +1128,85 @@ pub(crate) mod tests {
         assert_eq!(
             bot_instructions(None, &tools, "standing rule", false),
             "standing rule"
+        );
+    }
+
+    #[test]
+    fn codex_commentary_does_not_leak_into_live_or_final_reply() {
+        let mut phases = BTreeMap::new();
+        let mut answer = Answer::default();
+        let commentary =
+            |method: &str, item: Value| json!({"method":method,"params":{"item":item}});
+        let started = commentary(
+            "item/started",
+            json!({"id":"commentary","type":"agentMessage","phase":"commentary"}),
+        );
+        assert_eq!(
+            codex_progress(&started, &mut phases),
+            Some(json!({"type":"text_snapshot","item_id":"commentary","text":""}))
+        );
+        answer.apply(&started, &phases);
+
+        let delta = json!({"method":"item/agentMessage/delta","params":{"itemId":"commentary","delta":" more"}});
+        assert!(codex_progress(&delta, &mut phases).is_none());
+        answer.apply(&delta, &phases);
+
+        let completed = commentary(
+            "item/completed",
+            json!({"id":"commentary","type":"agentMessage","text":"thinking more"}),
+        );
+        assert_eq!(
+            codex_progress(&completed, &mut phases),
+            Some(json!({"type":"text_snapshot","item_id":"commentary","text":""}))
+        );
+        answer.apply(&completed, &phases);
+
+        let final_answer = commentary(
+            "item/completed",
+            json!({"id":"final","type":"agentMessage","phase":"final_answer","text":"done"}),
+        );
+        codex_progress(&final_answer, &mut phases);
+        answer.apply(&final_answer, &phases);
+        let completed_commentary = commentary(
+            "item/completed",
+            json!({"id":"later-commentary","type":"agentMessage","phase":"commentary","text":"still thinking"}),
+        );
+        codex_progress(&completed_commentary, &mut phases);
+        answer.apply(&completed_commentary, &phases);
+        assert_eq!(answer.last(&phases), "done");
+
+        let early_delta = json!({"method":"item/agentMessage/delta","params":{"itemId":"late-phase","delta":"working"}});
+        assert!(codex_progress(&early_delta, &mut phases).is_some());
+        answer.apply(&early_delta, &phases);
+        let late_phase = commentary(
+            "item/completed",
+            json!({"id":"late-phase","type":"agentMessage","phase":"commentary","text":"working"}),
+        );
+        assert_eq!(
+            codex_progress(&late_phase, &mut phases),
+            Some(json!({"type":"text_snapshot","item_id":"late-phase","text":""}))
+        );
+        answer.apply(&late_phase, &phases);
+        assert_eq!(answer.last(&phases), "done");
+    }
+
+    #[test]
+    fn codex_unphased_reply_and_interrupted_status_keep_legacy_behavior() {
+        let mut phases = BTreeMap::new();
+        let mut answer = Answer::default();
+        let message = json!({
+            "method":"item/completed",
+            "params":{"item":{"id":"legacy","type":"agentMessage","text":"legacy"}}
+        });
+        codex_progress(&message, &mut phases);
+        answer.apply(&message, &phases);
+        assert_eq!(answer.last(&phases), "legacy");
+        assert_eq!(
+            codex_progress(
+                &json!({"method":"turn/completed","params":{"turn":{"id":"turn","status":"interrupted"}}}),
+                &mut phases,
+            ),
+            Some(json!({"type":"status","status":"interrupted"}))
         );
     }
 

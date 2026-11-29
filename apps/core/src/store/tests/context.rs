@@ -258,15 +258,19 @@ fn a_resumed_codex_turn_sends_only_what_changed() -> Result<()> {
         Ok::<_, anyhow::Error>((rendered, job.basis))
     };
     let rule = "Operate only inside this personal network";
+    let reply_guidance =
+        "For a human-facing reply, lead with the shortest complete requested result";
 
     let ((cursor, _), _) = render(&store, "m1", None, None)?;
     assert!(
         cursor.contains(rule),
         "Cursor reads the rules in each prompt"
     );
+    assert!(cursor.contains(reply_guidance));
     let fresh = Shown::default();
     let ((first, shown), covers) = render(&store, "m1", None, Some(&fresh))?;
     assert!(!first.contains(rule), "the rules are thread instructions");
+    assert!(first.contains(reply_guidance));
     let data = prompt_data(&first)?;
     assert_eq!(data["bot"]["configured_bot"]["name"], "Helper");
     assert_eq!(listed(&data, "/works", "work_id").len(), 3);
@@ -282,6 +286,7 @@ fn a_resumed_codex_turn_sends_only_what_changed() -> Result<()> {
         21,
     )?;
     let ((resumed, shown), covers) = render(&store, "m2", Some(&covers), Some(&shown))?;
+    assert!(resumed.contains(reply_guidance));
     let data = prompt_data(&resumed)?;
     assert_eq!(data["bot"], json!({"unchanged":true,"now_ms":100}));
     assert_eq!(listed(&data, "/works", "work_id"), [json!("w3")]);
