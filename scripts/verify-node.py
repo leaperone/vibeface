@@ -1744,8 +1744,7 @@ def fixture_triage(run, initial, prompt, bot):
             else:
                 action.update(action="ignore")
         elif "triage-raise" in event["cwd"] or "needs-human" in event.get("last_message", ""):
-            choices = ["--choice", "继续", "--choice", "停下"] if (
-                "choose-next" in event.get("last_message", "") or Path(event["cwd"]).name == "triage-raise-decision") else []
+            choices = ["--choice", "继续", "--choice", "停下"]
             asked = json.loads(fixture_cli(initial, "triage", "raise", "--event-id", event["event_id"], "--severity", "attention",
                                            "--question", "会话停下等你回复：下一步做什么？", *choices).stdout)
             action.update(action="raise", asked=asked)
