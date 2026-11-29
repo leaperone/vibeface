@@ -3,7 +3,7 @@ import { File } from 'expo-file-system'
 import * as Haptics from 'expo-haptics'
 import * as ImagePicker from 'expo-image-picker'
 import { ArrowUp, LoaderCircle, Paperclip, Square, X } from 'lucide-react-native'
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ActionSheetIOS, Alert, Platform, ScrollView, View } from 'react-native'
 import { Button } from '@/components/arc/button'
 import { Icon } from '@/components/arc/icon'
@@ -48,6 +48,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
     return () => { latest.current.mounted = false; latest.current.generation++ }
   }, [])
   const picking = useRef(false)
+  const [focused, setFocused] = useState(false)
   const drafting = value.trim().length > 0 || files.length > 0
   const canSend = !blocked && !sending && drafting
   const pick = async (source: 'photos' | 'files', generation: number, connection: number) => {
@@ -132,7 +133,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
     </Button>
   </View>
   const input = <ComposerInput maxFontSizeMultiplier={2} accessibilityLabel={label} placeholder={blocked ?? placeholder} multiline maxLength={100000}
-    value={value} onChangeText={onChange} />
+    value={value} onChangeText={onChange} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} />
   const attachments = files.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerClassName="gap-2 px-2 pt-2">
     {files.map((file, index) => <View key={`${file.uri}:${index}`} className="max-w-60 flex-row items-center gap-2 rounded-control bg-surface-muted ps-3">
       <Icon as={Paperclip} className="text-secondary" /><Text numberOfLines={1} className="shrink text-sm">{file.name}</Text>
@@ -140,7 +141,8 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
     </View>)}
   </ScrollView> : undefined
   return <View className="gap-2 bg-background px-4 pb-3">
-    <View className="w-full max-w-3xl self-center"><ComposerPanel attachments={attachments} editor={input} actions={<><View className="flex-row items-center gap-1">{attach}{target}</View>{controls}</>} /></View>
+    <View className="w-full max-w-3xl self-center"><ComposerPanel attachments={attachments} editor={input} compact={!focused && !value}
+      leading={<View className="flex-row items-center gap-1">{attach}{target}</View>} trailing={controls} /></View>
     {blocked && value || children ? <View className="w-full max-w-3xl gap-2 self-center px-2">
       {blocked && value ? <Text className="text-sm text-muted">{blocked}</Text> : null}
       {children}
