@@ -1,5 +1,5 @@
 import {
-  AppWindow, Ban, Bot, CircleAlert, CirclePause, CircleQuestionMark, Crown, FolderOpen, Globe, Hand, Inbox,
+  AppWindow, Ban, Bot, CircleAlert, CirclePause, CircleQuestionMark, Crown, FolderOpen, Globe, Hand,
   Key, Laptop, ListChecks, Lock, MessageSquareShare, MonitorSmartphone, RefreshCw, ScanEye, Settings, ShieldCheck,
   Sparkles, Star,
 } from "lucide-react"
@@ -22,7 +22,6 @@ export const terms = {
   task: { label: "任务", icon: ListChecks },
   approval: { label: "需要你同意", icon: Hand },
   confirm: { label: "待确认", icon: CircleQuestionMark },
-  inbox: { label: "待处理", icon: Inbox },
   externalChat: { label: "外部聊天", icon: MessageSquareShare },
   folders: { label: "可用文件夹", icon: FolderOpen },
   readOnly: { label: "只读", icon: Lock },
