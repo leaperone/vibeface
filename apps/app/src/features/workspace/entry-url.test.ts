@@ -2562,15 +2562,19 @@ test('the native Arc composer keeps the same editor and attachment nodes inside 
   const app = componentHarness('../../../../../apps/mobile/src/components/arc/chat.tsx', { 'react-native': { View: 'View', TextInput: 'TextInput' }, '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') } })
   const editor = { type: 'TextInput', props: { value: '保留输入中的草稿', selection: { start: 2, end: 2 } } }
   const attachments = { type: 'View', props: { children: '待发送文件' } }
-  const actions = { type: 'Button', props: { children: '发送' } }
+  const leading = { type: 'Button', props: { children: '附件' } }
+  const trailing = { type: 'Button', props: { children: '发送' } }
   try {
-    const elements = app.render('ComposerPanel', { editor, attachments, actions })
-    const root = elements.at(-1)
-    assert.equal(root?.type, 'View')
-    assert.ok(Array.isArray(root?.props.children))
-    assert.equal(root.props.children[0], attachments)
-    assert.equal(root.props.children[1], editor, 'layout leaves the editor and its selection intact')
-    assert.equal(elements.find(({ props }) => props.children === actions)?.type, 'View')
+    for (const compact of [true, false]) {
+      const root = app.render('ComposerPanel', { editor, attachments, leading, trailing, compact }).at(-1)
+      assert.equal(root?.type, 'View')
+      assert.ok(Array.isArray(root?.props.children))
+      assert.equal(root.props.children[0], attachments)
+      const row = root.props.children[1]
+      assert.equal(row.props.children[1].props.children, editor, 'layout leaves the editor and its selection intact')
+      assert.deepEqual([row.props.children[0], row.props.children[2]], compact ? [leading, trailing] : [null, null])
+      assert.equal(root.props.children[2] === null, compact, 'the separate action row appears only when expanded')
+    }
   } finally { app.close() }
 })
 

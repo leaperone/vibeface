@@ -3,12 +3,16 @@ import { TextInput, View } from 'react-native'
 import { caret } from './input'
 import { cn } from '@/lib/utils'
 
-/** Arc ai-chat's input dock: one bordered panel with attachments, editor, and action row. */
-export function ComposerPanel({ attachments, editor, actions }: { attachments?: ReactNode; editor: ReactNode; actions: ReactNode }) {
+/** Arc ai-chat's input dock. Compact puts the controls beside a one-line editor; the editor keeps its tree slot so focus survives the switch. */
+export function ComposerPanel({ attachments, editor, leading, trailing, compact }: { attachments?: ReactNode; editor: ReactNode; leading: ReactNode; trailing: ReactNode; compact: boolean }) {
   return <View className="gap-2 rounded-panel border border-border bg-surface p-2">
     {attachments}
-    {editor}
-    <View className="flex-row items-center justify-between gap-2">{actions}</View>
+    <View className="flex-row items-center gap-2">
+      {compact ? leading : null}
+      <View className="min-w-0 flex-1">{editor}</View>
+      {compact ? trailing : null}
+    </View>
+    {compact ? null : <View className="flex-row items-center justify-between gap-2">{leading}{trailing}</View>}
   </View>
 }
 /** Arc chat bubbles stay neutral; assistant messages use the full content column. */
