@@ -14,7 +14,9 @@ import { inboxItems, waitingItems, type InboxItem } from '@vibeface/client/works
 import { addressName, deviceOnline, entryLabel } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness, parsePendingMessage } from '@vibeface/client/workspace/model.ts'
 import { workspaceTaskCounts } from '@vibeface/client/workspace/presentation.ts'
+import { awaitsDelivery, presenceTicks, replyPresence } from '@vibeface/client/chat/presence.ts'
 import type { PendingMessage } from '@vibeface/client/chat/types.ts'
+import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 import { notificationBadgeCount, notificationPreferences, notificationUnreadCounts, watchNotificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
 import { storageOf } from '@vibeface/client/workspace/storage.ts'
 import { awaitsAnswer, foldAnswers } from '@vibeface/client/workspace/questions.ts'
@@ -158,6 +160,13 @@ function Live({ children }: { children: ReactNode }) {
   const conversations: Record<string, Conversation> = { ...cachedConversations }
   if (data && conversationId && shared.dataOrigin === 'cache') conversations[conversationId] = cachedConversation({ networkId, deviceId: me ?? '', conversationId, savedAt: cached.find((record) => record.conversationId === conversationId)?.savedAt ?? Date.now(), payload: data }, shared.pendingMessages)
   // Live progress re-renders this far more often than the conversation itself changes.
+  // A presence phase turns on this clock: a sent message stops counting as on its way, a heard turn starts counting as quiet.
+  // Only what the clock alone can change keeps it running, so a long queue hold does not re-render the workspace every few seconds.
+  // It only redraws: each render reads the time itself, so a reading taken while the clock was off never decides a phase.
+  const awaited = data?.messages.at(-1)
+  useNow(5000, Boolean(data && conversationId && presenceTicks({
+    conversationId, newestSent: awaited?.role === 'user' ? awaited : null, jobs: data.scheduler?.jobs ?? [], progress: shared.liveProgress, now: Date.now(),
+  })))
   const shown = useMemo(() => {
     if (!data || shared.dataOrigin !== 'network') return null
     // An answer is a user message, shown inside its question instead of as a bubble, as on the web.
@@ -196,7 +205,13 @@ function Live({ children }: { children: ReactNode }) {
       replying: Boolean(live) || !handedOver && jobs.some((job) => inJobGroup('unfinished', job.state) && !(job.reply_message_id && data.messages.some((message) => message.message_id === job.reply_message_id))
         || inJobGroup('produced', job.state) && job.reply_message_id && job.message_id
         && !data.messages.some((message) => message.message_id === job.reply_message_id) && messages.some((message) => message.message_id === job.message_id)),
-      status: jobs.some((job) => job.state === 'cancelling') ? '正在停止…' : shared.liveProgress.find((item) => item.kind === 'manager' && item.conversation_id === conversationId && item.status)?.status ?? null,
+      // As on the web: a question waiting on the person is the status, and a reply already shown ends the wait.
+      presence: handedOver || data.questions.some((question) => awaitsAnswer(question, answered, folded.answers)) ? null : replyPresence({
+        conversationId, pending: pending.filter((item) => awaitsDelivery(item) && !data.messages.some((message) => message.message_id === item.message_id)),
+        newestSent: newest?.role === 'user' ? newest : null, jobs, progress: shared.liveProgress, now: Date.now(),
+        sentAt: (id) => data.messages.find((message) => message.message_id === id)?.created_at_ms,
+        connection: !shared.connectionOnline ? 'offline' : data.scheduler?.remote?.reachable === false ? 'unreachable' : 'online',
+      }),
       stoppable: Boolean(stopJob && shared.writable),
       blocked: shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读',
     }

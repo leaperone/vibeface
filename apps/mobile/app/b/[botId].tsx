@@ -8,11 +8,12 @@ import { FlatList, Platform, ScrollView, Pressable, StyleSheet, View, type Nativ
 import { KeyboardChatScrollView, KeyboardStickyView, useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller'
 import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'
 import { useSafeAreaFrame, useSafeAreaInsets } from 'react-native-safe-area-context'
-import { useCSSVariable, withUniwind } from 'uniwind'
+import { useCSSVariable } from 'uniwind'
 import { awaitsDevice, botReach, botCanSend, composerHint, inputTargetKey, inputIntentLabel, promptIntent, replyUnsettled, starterExamples, reachDevice } from '@vibeface/client/chat/protocol.ts'
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { heldMessages, mergedOutcomes, messageTimes, sameReplyText } from '@vibeface/client/chat/timeline.ts'
+import { besideStream, replyDuration } from '@vibeface/client/chat/presence.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples, useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -36,6 +37,7 @@ import { inJobGroup, type InputTarget, type ManagerJob, type Question } from '@v
 import type { ReadAttachment } from '@/features/chat/attachments'
 import { Composer } from '@/features/chat/composer'
 import { Message } from '@/features/chat/message'
+import { PresenceRow } from '@/features/chat/presence'
 import { useChatDraftOwner, useDraftView, type ChatDraftOwner } from '@/features/chat/use-chat-draft'
 import { chatDrafts } from '@/platform/native-chat-drafts'
 import { readingPositions } from '@/platform/reading-position'
@@ -44,13 +46,11 @@ import { QuestionCard } from '@/features/chat/question-card'
 import { useChatSummary, type Row } from '@/features/chat/work'
 import { RecoveryAlert } from '@/features/recovery/recovery'
 import { useWide } from '@/lib/layout'
-import { fadeIn } from '@/lib/motion'
 import { mobilePlatform } from '@/platform'
 
 /** One row of the chat: a message, or a question or status line between them. */
-type Entry = { key: string; message: ChatMessage; time?: string; grouped: boolean } | (Row & { attached?: boolean })
+type Entry = { key: string; message: ChatMessage; time?: string; took?: string; grouped: boolean } | (Row & { attached?: boolean })
 
-const Fade = withUniwind(Animated.View)
 
 function awayFromLatest(event: NativeScrollEvent, inset: Pick<NativeScrollEvent['contentInset'], 'top' | 'bottom'>, ios: boolean) {
   const { contentOffset, contentInset, contentSize, layoutMeasurement } = event
@@ -83,20 +83,25 @@ function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, bot: 
   const messages = chat.messages.filter((message) => message.state !== 'streaming' || !message.in_reply_to || !chat.messages.some((other) => other.role === 'assistant'
     && other.state !== 'streaming' && other.in_reply_to === message.in_reply_to && sameReplyText(other.text, message.text)))
   const times = messageTimes(messages.filter((message) => !message.state && !chat.hidden.has(message.message_id)), Date.now())
+  // Only the newest reply says how long it took: the trace of the wait that just ended.
+  const answered = messages.at(-1)?.role === 'assistant' && !messages.at(-1)?.state ? messages.at(-1) : undefined
+  const took = answered?.in_reply_to ? replyDuration(messages.find((message) => message.message_id === answered.in_reply_to)?.created_at_ms, answered.created_at_ms) ?? undefined : undefined
   for (const message of messages) {
     rows.push(...(chat.before.get(message.message_id) ?? []).map(question))
     const previous = rows.at(-1)
     const grouped = previous !== undefined && 'message' in previous && !previous.time && previous.message.role === message.role
-    if (!chat.hidden.has(message.message_id)) rows.push({ key: keyOf(message), message: delivered(message), time: times.get(message.message_id), grouped })
+    if (!chat.hidden.has(message.message_id)) rows.push({ key: keyOf(message), message: delivered(message), time: times.get(message.message_id), took: message === answered ? took : undefined, grouped })
     rows.push(...(failures.get(message.message_id) ?? []).map((row) => ({ ...row, attached: true })))
   }
   rows.push(...chat.rest.map(question))
   const unreadAt = rows.findIndex((row) => ('message' in row ? row.message.message_id : row.key) === chat.unread)
   if (unreadAt >= 0) rows.splice(unreadAt, 0, { key: 'unread', node: <View className="flex-row items-center gap-3"><View className="h-px flex-1 bg-foreground/40" /><Text className="text-sm text-foreground">新消息</Text><View className="h-px flex-1 bg-foreground/40" /></View> })
-  if (chat.replying && !chat.messages.some((message) => message.state === 'streaming')) rows.push({
-    key: 'activity',
-    node: <Fade entering={fadeIn} accessibilityRole="progressbar" className="min-h-7 flex-row items-center gap-2"><BotFace bot={bot} mood={offline ? 'asleep' : 'thinking'} size={24} /><Text className="text-sm text-muted">{chat.status ?? '思考中'}</Text></Fade>,
-  })
+  // The row under the newest message says what is recorded about it, from the send itself onward. While the last reply
+  // still streams, only a new message's own wait gets a row; the rest sits under that reply.
+  const streaming = chat.messages.some((message) => message.state === 'streaming')
+  if (chat.presence && (!streaming || chat.presence.phase === 'sending' || chat.presence.phase === 'delivered' || chat.presence.phase === 'held')) {
+    rows.push({ key: 'activity', node: <PresenceRow presence={chat.presence} bot={bot} offline={offline} /> })
+  }
   return rows.reverse()
 }
 
@@ -292,9 +297,12 @@ export default function ChatScreen() {
   const retryAsked = useCallback(() => latestLive.current && asked ? latestLive.current.retryReply(asked) : Promise.resolve(), [asked])
   const retry = asked && live && !blocked && !unknown ? retryAsked : undefined
   const read = live ? readAttachment : undefined
+  // Under a streaming reply only what its text does not show: a running tool, a stall, a stop. Kept stable so rows do not re-render per delta.
+  const busy = chat?.presence && besideStream(chat.presence.phase) ? chat.presence : undefined
+  const activity = useMemo(() => busy, [busy?.phase, busy?.label, busy?.since, busy?.active])
   const renderItem = useCallback(({ item }: { item: Entry }) => !('message' in item) ? <>{item.node}</> : bot
-    ? <Message message={item.message} bot={bot} time={item.time} offline={offline} retry={item.message === newest ? retry : undefined} attachmentScope={attachmentScope} readAttachment={read} onQuote={quote} remember={!routine && canRememberMessage(item.message, device.ready?.principal.device_id, bot.bot_id)} conversationId={id} />
-    : null, [bot, offline, newest, retry, attachmentScope, read, quote, routine, id, device.ready?.principal.device_id])
+    ? <Message message={item.message} bot={bot} time={item.time} took={item.took} activity={item.message.state === 'streaming' ? activity : undefined} offline={offline} retry={item.message === newest ? retry : undefined} attachmentScope={attachmentScope} readAttachment={read} onQuote={quote} remember={!routine && canRememberMessage(item.message, device.ready?.principal.device_id, bot.bot_id)} conversationId={id} />
+    : null, [bot, offline, newest, retry, attachmentScope, read, quote, routine, id, device.ready?.principal.device_id, activity])
   const welcome = useFirstCooperation(mobilePlatform.storage, { networkId: workspace.networkId ?? '', deviceId: workspace.deviceId ?? '', botId: bot?.bot_id ?? '' }, Boolean(routeFocused && !routine && chat?.origin.kind === 'network' && live?.data?.history.messages.complete && !rows.length))
 
   if (!bot || !id) return <EmptyState icon={Bot} title={botCopy.notFound} className="flex-1 justify-center" />

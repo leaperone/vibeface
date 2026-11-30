@@ -7,6 +7,8 @@ import { withUniwind } from 'uniwind'
 import { failureText, replyFailure } from '@vibeface/client/lib/errors.ts'
 import { ActionButton } from '@/components/action'
 import { BotFace, type FaceBot } from '@/components/bot-face'
+import { PresenceClock, usePresenceAnnouncement } from '@/features/chat/presence'
+import type { ReplyPresence } from '@vibeface/client/chat/presence.ts'
 import { MessageBubble } from '@/components/arc/chat'
 import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
@@ -46,10 +48,11 @@ function MessageActionsButton({ choose }: { choose: (() => void) | null }) {
 /**
  * The person's message in a bubble on the right; a bot's reply as plain text across the full width; another bot's in a
  * bubble under its name, as on the web. While a reply streams the bot's face moves under it, greyed while offline.
- * `retry`: 重试 after this reply failed or was stopped. Memoised, and the chat passes callbacks that keep their identity:
+ * `retry`: 重试 after this reply failed or was stopped. `activity`: what a streaming reply's text does not show, such as a
+ * running tool. `took`: how long the newest finished reply took. Memoised, and the chat passes callbacks that keep their identity:
  * while a reply streams, a row re-renders only when its own message object, time or retry changes.
  */
-export const Message = memo(function Message({ message, bot, time: shown, offline, retry, attachmentScope, readAttachment, onCopy, onShare, onQuote, remember = false, conversationId }: { message: ChatMessage; bot: FaceBot; time?: string; offline: boolean; retry?: () => Promise<unknown>; attachmentScope?: string; readAttachment?: ReadAttachment; remember?: boolean; conversationId?: string } & MessageActionsProps) {
+export const Message = memo(function Message({ message, bot, time: shown, took, activity, offline, retry, attachmentScope, readAttachment, onCopy, onShare, onQuote, remember = false, conversationId }: { message: ChatMessage; bot: FaceBot; time?: string; took?: string; activity?: ReplyPresence; offline: boolean; retry?: () => Promise<unknown>; attachmentScope?: string; readAttachment?: ReadAttachment; remember?: boolean; conversationId?: string } & MessageActionsProps) {
   const user = message.role === 'user'
   const mark = user ? deliveryMark(message.state, message.merged) : null
   const stopped = replyStatusLabel(message.state === 'interrupted' ? 'interrupted' : message.status)
@@ -57,6 +60,7 @@ export const Message = memo(function Message({ message, bot, time: shown, offlin
   const cause = failed ? replyFailure(message.failure, message.detail) : failureText(message.failure)
   const entering = message.created_at_ms > Date.now() - 2000 ? rise : undefined
   const [preferenceOpen, setPreferenceOpen] = useState(false)
+  const activityLive = usePresenceAnnouncement(activity)
   const { choose, feedback } = useMessageActions({ message, onCopy, onShare, onQuote, onRemember: remember && user ? () => setPreferenceOpen(true) : undefined })
   const time = shown ? <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{shown}</Text> : null
   const attachments = message.attachments?.length ? <MessageAttachments files={message.attachments} scope={attachmentScope} read={readAttachment} conversationId={conversationId} /> : null
@@ -89,14 +93,15 @@ export const Message = memo(function Message({ message, bot, time: shown, offlin
     {message.text ? <Hold choose={message.state !== 'streaming' ? choose : null}><View accessibilityLiveRegion={message.state === 'streaming' ? 'none' : 'polite'}><Markdown text={message.text} streaming={message.state === 'streaming'} /></View></Hold> : null}
     {attachments}
     {feedback}
-    {message.state === 'streaming' ? <View accessible accessibilityRole="image" accessibilityLabel="正在回复" className="h-6 justify-center">
-      <BotFace bot={bot} mood={offline ? 'asleep' : 'replying'} size={24} />
+    {message.state === 'streaming' ? <View accessible accessibilityRole={activity ? 'text' : 'image'} accessibilityLiveRegion={activityLive} accessibilityLabel={activity?.label ?? '正在回复'} className="min-h-7 flex-row items-center gap-2">
+      <BotFace bot={bot} mood={offline || activity?.phase === 'unreachable' ? 'asleep' : 'replying'} size={24} />
+      {activity ? <><Text numberOfLines={2} className="shrink text-sm text-secondary">{activity.label}</Text><PresenceClock presence={activity} /></> : null}
     </View> : null}
     {stopped ? <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
       <View className="flex-row items-center gap-1"><Icon as={failed ? CircleX : CirclePause} className={failed ? 'text-danger' : 'text-muted'} /><Text className={failed ? 'text-sm text-danger' : 'text-sm text-muted'}>{stopped}</Text></View>
       {cause ? <Text numberOfLines={1} className="shrink text-sm text-muted">{cause}</Text> : null}
       {retry ? <ActionButton variant="ghost" icon={RotateCcw} action={retry}>重试</ActionButton> : null}
     </View> : null}
-    {time ? <View className="-mt-1.5">{time}</View> : null}
+    {time || took ? <View className="-mt-1.5 flex-row items-center gap-2">{time}{took ? <Text className="text-sm text-secondary" style={{ fontVariant: ['tabular-nums'] }}>用时 {took}</Text> : null}</View> : null}
   </Rise>
 })

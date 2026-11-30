@@ -1,3 +1,4 @@
+import type { ReplyPresence } from '@vibeface/client/chat/presence.ts'
 import type { OwnedPickedFile } from '../platform/files'
 import type { ChatMessage as TranscriptChatMessage } from '@vibeface/client/chat/types.ts'
 import type { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -25,7 +26,7 @@ export type Session =
 export type ChatMessage = TranscriptChatMessage & { detail?: string }
 
 /**
- * One bot's chat as the screen draws it. `status`: the live progress word while a reply runs.
+ * One bot's chat as the screen draws it. `presence`: what is recorded about the reply to the newest message, from the send onward.
  * `stoppable`: the running reply can be cancelled. `blocked`: why sending is off right now, or null when it is allowed.
  */
 export type Conversation = {
@@ -40,7 +41,7 @@ export type Conversation = {
   /** The row 新消息 sits above: what this chat's badge counted, from its first in the order shown. */
   unread: string | null
   replying: boolean
-  status: string | null
+  presence: ReplyPresence | null
   stoppable: boolean
   blocked: string | null
 }

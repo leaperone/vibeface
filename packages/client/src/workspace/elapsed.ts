@@ -26,3 +26,16 @@ export function useElapsed(start: number | null | undefined, end: number | null 
   if (end != null) return elapsedLabel(end - start)
   return running ? elapsedLabel(now - start) : null
 }
+
+/** The current time by this device's clock, refreshed every `everyMs` while `active`. */
+export function useNow(everyMs: number, active: boolean): number {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    // Also when it stops: a caller deciding `active` from the time must not keep the reading that said it was still active.
+    setNow(Date.now())
+    if (!active) return
+    const timer = setInterval(() => setNow(Date.now()), everyMs)
+    return () => clearInterval(timer)
+  }, [everyMs, active])
+  return now
+}

@@ -19,6 +19,10 @@ export type ChangedEvent =
 type LiveProgressFields = {
   key: string; conversation_id: string
   sequence: number; text: string; status?: string; items: { item_id: string; text: string }[]; needsRefresh: boolean
+  /** The tools running right now, oldest first, each as the Node names it. */
+  tools: { item_id: string; name: string }[]
+  /** When this device last heard anything for it, by this device's clock. */
+  at: number
 }
 export type LiveProgress = LiveProgressFields & (
   | { kind: 'manager'; trigger: string; source_node: string; invocation_id?: string }
@@ -62,7 +66,7 @@ export function parseChanged(value: unknown): ChangedEvent {
   } catch { return { type: 'invalidate' } }
 }
 
-export function mergeProgress(previous: LiveProgress[], event: ChangedEvent): LiveProgress[] {
+export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now = Date.now()): LiveProgress[] {
   if (event.type === 'resync' || event.type === 'invalidate' || event.type === 'records') return previous
   const key = event.type === 'manager_progress'
     ? JSON.stringify(['manager', event.conversation_id, event.source_node, event.trigger])
@@ -73,7 +77,8 @@ export function mergeProgress(previous: LiveProgress[], event: ChangedEvent): Li
   const fields: LiveProgressFields = {
     key, conversation_id: event.conversation_id,
     sequence: event.sequence, text: existing?.text ?? '', items: existing?.items ?? [],
-    status: existing?.status,
+    // A missed event may have been a tool's ending, so a gap forgets the tools known before it; those reported after it count again.
+    status: existing?.status, tools: event.sequence > (existing?.sequence ?? 0) + 1 ? [] : existing?.tools ?? [], at: now,
     needsRefresh: Boolean(existing?.needsRefresh || event.sequence > (existing?.sequence ?? 0) + 1),
   }
   const next: LiveProgress = event.type === 'manager_progress'
@@ -88,6 +93,11 @@ export function mergeProgress(previous: LiveProgress[], event: ChangedEvent): Li
     next.text = next.items.map(item => item.text).join('\n\n')
   } else if (progress.type === 'status' || progress.type === 'tool') {
     next.status = progress.text ?? progress.status ?? progress.name
+    if (progress.type === 'tool') {
+      // Providers word a running tool differently (running, in_progress, pending); only an ending is said the same way.
+      const item_id = progress.item_id ?? progress.name ?? 'tool', ended = ['completed', 'failed', 'cancelled', 'declined'].includes(progress.status ?? '')
+      next.tools = [...next.tools.filter(tool => tool.item_id !== item_id), ...(ended ? [] : [{ item_id, name: progress.name ?? 'tool' }])]
+    }
   }
   return current ? previous.map(item => item.key === key ? next : item) : [...previous, next]
 }
