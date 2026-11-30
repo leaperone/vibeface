@@ -454,11 +454,15 @@ pub(super) async fn pump(
         }
         count.fetch_add(read as u64, Ordering::Relaxed);
         let read = read as u64;
-        let left = budget
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                Some(left.saturating_sub(read))
-            })
-            .unwrap_or_default();
+        let mut left = budget.load(Ordering::Relaxed);
+        while let Err(now) = budget.compare_exchange_weak(
+            left,
+            left.saturating_sub(read),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            left = now;
+        }
         if left <= read {
             return;
         }
