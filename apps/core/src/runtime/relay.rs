@@ -336,18 +336,26 @@ impl Runtime {
     }
 
     /// A grant for `endpoint`, the transport key of `issuer`'s app, to use the relay this Node
-    /// runs for a day and up to `GRANT_MAX_BYTES`, with when it expires; all `null` when it runs
+    /// runs for a day and up to `GRANT_MAX_BYTES`, with when it expires and this Node's clock, so
+    /// the app can tell how long it lasts on its own clock; all but the clock `null` when it runs
     /// none.
     pub(crate) async fn relay_grant(&self, issuer: &str, endpoint: &str) -> Result<Value> {
         vibeface_secure::validate_device_id(endpoint)?;
         let url = self.relay_config().own_relay()?;
         let (Some(url), true) = (url, self.relay.lock().await.is_some()) else {
-            return Ok(json!({"relay_url":null,"grant":null,"expires_at_ms":null}));
+            return Ok(
+                json!({"relay_url":null,"grant":null,"expires_at_ms":null,"now_ms":now_ms() as u64}),
+            );
         };
         let (grant, expires_at_ms) = self.issue_grant(issuer, endpoint, GRANT_MAX_BYTES)?;
         // A grant this one retired admits no new connection, and loses the one it has.
         self.close_unheld_grants().await;
-        Ok(json!({"relay_url":url.to_string(),"grant":grant,"expires_at_ms":expires_at_ms}))
+        Ok(json!({
+            "relay_url": url.to_string(),
+            "grant": grant,
+            "expires_at_ms": expires_at_ms,
+            "now_ms": now_ms() as u64,
+        }))
     }
 
     /// Signs a grant and lists its endpoint among `issuer`'s; past `GRANTS_PER_MEMBER` the
@@ -436,22 +444,23 @@ impl Runtime {
     /// newer ones, expired, or issued by a device that is no longer a member.
     pub(super) async fn close_unheld_grants(&self) -> usize {
         // A membership read that fails says nothing about the issuers; closing on it would cut
-        // every granted phone off over a transient store error, so this round is skipped.
+        // every granted phone off over a transient store error, so only membership is not
+        // checked this round.
         let view = match self
             .membership_state()
             .await
             .and_then(|state| state.project())
         {
-            Ok(view) => view,
+            Ok(view) => Some(view),
             Err(error) => {
-                tracing::warn!(event = "relay.grant_sweep_skipped", error = %format!("{error:#}"), "could not read the membership; relay grants were left as they are");
-                return 0;
+                tracing::warn!(event = "relay.grant_membership_unread", error = %format!("{error:#}"), "could not read the membership; relay grants were checked without it");
+                None
             }
         };
         let now = now_ms() as u64;
         let grants = self.volunteer.grants.lock().expect("relay grants").clone();
         let closed = self.volunteer.usage.close_unheld(|issuer, endpoint| {
-            view.client(issuer).is_ok()
+            view.as_ref().is_none_or(|view| view.client(issuer).is_ok())
                 && grants.get(issuer).is_some_and(|held| {
                     held.iter()
                         .any(|(listed, expires)| listed == endpoint && *expires > now)
@@ -725,6 +734,8 @@ mod tests {
             assert_eq!(grant.issuer, member);
             assert_eq!(grant.max_bytes, Some(GRANT_MAX_BYTES));
             assert_eq!(granted["expires_at_ms"], grant.expires_at_ms);
+            let lasts = grant.expires_at_ms - granted["now_ms"].as_u64().context("now_ms")?;
+            assert!(lasts <= GRANT_LIFETIME.as_millis() as u64 && lasts > 3_600_000);
             let lifetime = grant.expires_at_ms - now_ms() as u64;
             assert!(lifetime <= GRANT_LIFETIME.as_millis() as u64 && lifetime > 3_600_000);
 
@@ -766,22 +777,34 @@ mod tests {
             )?;
             assert_eq!(relaying.close_unheld_grants().await, 2);
             // A Node whose membership cannot be read, here one with none installed, keeps the
-            // connections its grants admitted.
-            let _unread = connect_to(
-                &plain,
-                &other_endpoint,
+            // connections of grants it still lists unexpired and closes the others.
+            let expired = LocalIdentity::generate().device_id()?;
+            plain.issue_grant(&stranger, &other_endpoint, GRANT_MAX_BYTES)?;
+            plain
+                .volunteer
+                .grants
+                .lock()
+                .unwrap()
+                .entry(stranger.clone())
+                .or_default()
+                .push_front((expired.clone(), now_ms() as u64 - 1));
+            let held = || {
                 Some(Hold {
                     issuer: stranger.clone(),
                     max_bytes: GRANT_MAX_BYTES,
-                }),
-            )?;
+                })
+            };
+            let _unread = connect_to(&plain, &other_endpoint, held())?;
+            let _expired = connect_to(&plain, &expired, held())?;
             assert!(plain.membership_state().await.is_err());
-            assert_eq!(plain.close_unheld_grants().await, 0);
+            assert_eq!(plain.close_unheld_grants().await, 1, "only the expired one");
 
             assert!(relaying.relay_grant(&member, "not a device").await.is_err());
+            let none = plain.relay_grant(&member, &endpoint).await?;
+            assert!(none["now_ms"].is_u64());
             assert_eq!(
-                plain.relay_grant(&member, &endpoint).await?,
-                json!({"relay_url":null,"grant":null,"expires_at_ms":null})
+                none,
+                json!({"relay_url":null,"grant":null,"expires_at_ms":null,"now_ms":none["now_ms"]})
             );
             Ok::<_, anyhow::Error>(())
         }

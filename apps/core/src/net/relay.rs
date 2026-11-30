@@ -69,8 +69,11 @@ impl RelayDb {
 
     /// Bytes `endpoint` has moved through this Node's relay, both ways.
     pub fn bytes(&self, endpoint: &str) -> Result<u64> {
-        let bytes: Option<i64> = self
-            .db()
+        Self::bytes_on(&self.db(), endpoint)
+    }
+
+    fn bytes_on(db: &rusqlite::Connection, endpoint: &str) -> Result<u64> {
+        let bytes: Option<i64> = db
             .query_row(
                 "SELECT bytes_in + bytes_out FROM relay_usage WHERE endpoint_id = ?1",
                 [endpoint],
@@ -84,9 +87,20 @@ impl RelayDb {
         Ok(bytes.unwrap_or(0) as u64)
     }
 
+    #[cfg(test)]
     fn add_usage(&self, endpoint: &str, bytes_in: u64, bytes_out: u64, connections: u64) {
+        Self::add_usage_on(&self.db(), endpoint, bytes_in, bytes_out, connections);
+    }
+
+    fn add_usage_on(
+        db: &rusqlite::Connection,
+        endpoint: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+        connections: u64,
+    ) {
         let now = now_ms() as i64;
-        if let Err(error) = self.db().execute(
+        if let Err(error) = db.execute(
             "INSERT INTO relay_usage(endpoint_id, bytes_in, bytes_out, connections, first_seen_at,
                last_seen_at) VALUES(?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(endpoint_id) DO UPDATE SET bytes_in = bytes_in + excluded.bytes_in,
@@ -235,10 +249,17 @@ pub struct Usage {
     /// The bytes each grant-admitted endpoint has left, shared by all its connections so
     /// parallel or quick reconnections cannot each spend a whole grant. Locked after `live`.
     budgets: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    /// Bytes taken from live counts that are not in the store yet. The store is written outside
+    /// `live`, so a slow write holds up no other connection; a write comes off here while the
+    /// store's connection is still held, so a budget made under that connection counts each
+    /// byte once. Locked after `live` and after the store's connection.
+    inflight: Mutex<HashMap<String, u64>>,
 }
 
 struct Live {
     endpoint: Option<String>,
+    /// Bound and not yet counted as a connection in the store.
+    uncounted: bool,
     /// The member whose grant admitted the connection, if a grant did.
     issuer: Option<String>,
     counter: Arc<Counter>,
@@ -299,6 +320,7 @@ impl Usage {
             front.clone(),
             Live {
                 endpoint: None,
+                uncounted: false,
                 issuer: None,
                 counter: counter.clone(),
             },
@@ -325,48 +347,80 @@ impl Usage {
             return false;
         }
         let endpoint = super::device_id(&request.endpoint_id());
-        let mut live = self.live.lock().expect("relay usage");
-        let bound = match live.get(front) {
-            Some(bound) if bound.endpoint.is_none() => match hold {
-                None => true,
-                Some(hold) => match self.budget(&live, &endpoint, hold.max_bytes) {
-                    Some(budget) => {
-                        let bound = live.get_mut(front).expect("front");
-                        let _ = bound.counter.budget.set(budget);
-                        bound.issuer = Some(hold.issuer);
-                        true
+        let mut store = None;
+        loop {
+            let mut live = self.live.lock().expect("relay usage");
+            let bound = match live.get(front) {
+                Some(bound) if bound.endpoint.is_none() => match &hold {
+                    None => true,
+                    Some(hold) => {
+                        match self.budget(&live, &endpoint, hold.max_bytes, store.as_ref()) {
+                            Budget::Left(budget) => {
+                                let bound = live.get_mut(front).expect("front");
+                                let _ = bound.counter.budget.set(budget);
+                                bound.issuer = Some(hold.issuer.clone());
+                                true
+                            }
+                            Budget::Spent => false,
+                            Budget::Unread => {
+                                drop(live);
+                                match self.stored(&endpoint) {
+                                    Some(read) => store = Some(read),
+                                    None => return false,
+                                }
+                                continue;
+                            }
+                        }
                     }
-                    None => false,
                 },
-            },
-            _ => false,
-        };
-        if bound {
-            live.get_mut(front).expect("front").endpoint = Some(endpoint.clone());
+                _ => false,
+            };
+            if bound {
+                let bound = live.get_mut(front).expect("front");
+                bound.endpoint = Some(endpoint);
+                bound.uncounted = true;
+            }
+            return bound;
         }
-        drop(live);
-        if bound && let Some(db) = &self.db {
-            db.add_usage(&endpoint, 0, 0, 1);
-        }
-        bound
     }
 
-    /// The budget `endpoint`'s connections share, made from what the store and the live
-    /// connections' unwritten counts leave of `max_bytes` when none is open; `None` once spent.
+    /// The store's connection, held, with what it has for `endpoint`.
+    fn stored(&self, endpoint: &str) -> Option<Stored<'_>> {
+        let db = self.db.as_ref()?.db();
+        let bytes = RelayDb::bytes_on(&db, endpoint).ok()?;
+        Some((db, bytes))
+    }
+
+    /// The budget `endpoint`'s connections share. A first one is made, from what the `store`,
+    /// the writes in flight and the live connections' counts leave of `max_bytes`, only once
+    /// the store has been read.
     fn budget(
         &self,
         live: &HashMap<String, Live>,
         endpoint: &str,
         max_bytes: u64,
-    ) -> Option<Arc<AtomicU64>> {
+        store: Option<&Stored<'_>>,
+    ) -> Budget {
         let mut budgets = self.budgets.lock().expect("relay budgets");
         if let Some(budget) = budgets.get(endpoint) {
-            return (budget.load(Ordering::Relaxed) > 0).then(|| budget.clone());
+            return if budget.load(Ordering::Relaxed) > 0 {
+                Budget::Left(budget.clone())
+            } else {
+                Budget::Spent
+            };
         }
-        let stored = match &self.db {
-            Some(db) => db.bytes(endpoint).ok()?,
-            None => 0,
+        let stored = match (store, &self.db) {
+            (Some((_, bytes)), _) => *bytes,
+            (None, Some(_)) => return Budget::Unread,
+            (None, None) => 0,
         };
+        let inflight = self
+            .inflight
+            .lock()
+            .expect("relay inflight")
+            .get(endpoint)
+            .copied()
+            .unwrap_or(0);
         let unwritten: u64 = live
             .values()
             .filter(|live| live.endpoint.as_deref() == Some(endpoint))
@@ -375,20 +429,27 @@ impl Usage {
                     + live.counter.written.load(Ordering::Relaxed)
             })
             .sum();
-        let left = max_bytes.saturating_sub(stored.saturating_add(unwritten));
+        let left = max_bytes.saturating_sub(stored.saturating_add(inflight + unwritten));
         if left == 0 {
-            return None;
+            return Budget::Spent;
         }
         let budget = Arc::new(AtomicU64::new(left));
         budgets.insert(endpoint.to_owned(), budget.clone());
-        Some(budget)
+        Budget::Left(budget)
     }
 
-    fn take(&self, live: &Live) -> Option<(String, u64, u64)> {
+    /// Moves what `live` read and wrote since the last take into `inflight`, with whether it is
+    /// still to be counted as a connection.
+    fn take(live: &mut Live, inflight: &mut HashMap<String, u64>) -> Option<Pending> {
         let endpoint = live.endpoint.clone()?;
         let read = live.counter.read.swap(0, Ordering::Relaxed);
         let written = live.counter.written.swap(0, Ordering::Relaxed);
-        (read > 0 || written > 0).then_some((endpoint, read, written))
+        let connections = u64::from(std::mem::take(&mut live.uncounted));
+        if read == 0 && written == 0 && connections == 0 {
+            return None;
+        }
+        *inflight.entry(endpoint.clone()).or_default() += read + written;
+        Some((endpoint, read, written, connections))
     }
 
     /// Closes each grant-admitted connection whose `(issuer, endpoint)` `holds` turns down.
@@ -406,36 +467,76 @@ impl Usage {
         closed
     }
 
-    /// Writes what each named connection moved since the last flush. It writes under the lock,
-    /// so a budget made meanwhile finds every byte in the store or in a live count.
+    /// Writes what each named connection moved since the last flush. Without a store the live
+    /// counts stay, so budgets made later still see them.
     pub(super) fn flush(&self) {
-        let live = self.live.lock().expect("relay usage");
-        self.write(live.values().filter_map(|live| self.take(live)).collect());
+        if self.db.is_none() {
+            return;
+        }
+        let pending = {
+            let mut live = self.live.lock().expect("relay usage");
+            let mut inflight = self.inflight.lock().expect("relay inflight");
+            live.values_mut()
+                .filter_map(|live| Self::take(live, &mut inflight))
+                .collect()
+        };
+        self.write(pending);
     }
 
     fn close_front(&self, front: &str) {
-        let mut live = self.live.lock().expect("relay usage");
-        let Some(closed) = live.remove(front) else {
-            return;
+        let pending = {
+            let mut live = self.live.lock().expect("relay usage");
+            let Some(mut closed) = live.remove(front) else {
+                return;
+            };
+            if let Some(endpoint) = &closed.endpoint
+                && closed.counter.budget.get().is_some()
+                && !live.values().any(|other| {
+                    other.endpoint.as_ref() == Some(endpoint)
+                        && other.counter.budget.get().is_some()
+                })
+            {
+                self.budgets.lock().expect("relay budgets").remove(endpoint);
+            }
+            if self.db.is_none() {
+                return;
+            }
+            Self::take(
+                &mut closed,
+                &mut self.inflight.lock().expect("relay inflight"),
+            )
         };
-        self.write(self.take(&closed).into_iter().collect());
-        if let Some(endpoint) = &closed.endpoint
-            && closed.counter.budget.get().is_some()
-            && !live.values().any(|other| {
-                other.endpoint.as_ref() == Some(endpoint) && other.counter.budget.get().is_some()
-            })
-        {
-            self.budgets.lock().expect("relay budgets").remove(endpoint);
-        }
+        self.write(pending.into_iter().collect());
     }
 
-    fn write(&self, pending: Vec<(String, u64, u64)>) {
-        if let Some(db) = &self.db {
-            for (endpoint, read, written) in pending {
-                db.add_usage(&endpoint, read, written, 0);
+    fn write(&self, pending: Vec<Pending>) {
+        let Some(db) = &self.db else {
+            return;
+        };
+        for (endpoint, read, written, connections) in pending {
+            let db = db.db();
+            RelayDb::add_usage_on(&db, &endpoint, read, written, connections);
+            let mut inflight = self.inflight.lock().expect("relay inflight");
+            if let Some(bytes) = inflight.get_mut(&endpoint) {
+                *bytes = bytes.saturating_sub(read + written);
+                if *bytes == 0 {
+                    inflight.remove(&endpoint);
+                }
             }
         }
     }
+}
+
+/// An endpoint, the bytes it read and wrote, and the connections it opened.
+type Pending = (String, u64, u64, u64);
+/// The store's connection, held, and the bytes it has for one endpoint.
+type Stored<'a> = (std::sync::MutexGuard<'a, rusqlite::Connection>, u64);
+
+enum Budget {
+    Left(Arc<AtomicU64>),
+    Spent,
+    /// A first budget needs the store read.
+    Unread,
 }
 
 /// Reads the HTTP request head, at most 16 KiB, and returns it with the front's header in place
@@ -899,6 +1000,32 @@ mod tests {
         Ok(())
     }
 
+    /// A front connection of `key`'s endpoint the relay bound, under `hold` if a grant admitted it.
+    fn open_bound(
+        usage: &Arc<Usage>,
+        key: &iroh::SecretKey,
+        hold: Option<Hold>,
+    ) -> Result<Option<(Arc<Counter>, FrontGuard)>> {
+        let (front, counter, guard) = usage.open_front();
+        let request = iroh_relay::server::ClientRequest::new(
+            key.public(),
+            iroh_relay::http::ProtocolVersion::V1,
+            axum::http::Request::builder()
+                .header(FRONT_HEADER, front)
+                .body(())?
+                .into_parts()
+                .0,
+        );
+        Ok(usage.bind_held(&request, hold).then_some((counter, guard)))
+    }
+
+    fn spend(counter: &Counter, bytes: u64) {
+        counter.read.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(budget) = counter.budget.get() {
+            budget.fetch_sub(bytes.min(budget.load(Ordering::Relaxed)), Ordering::Relaxed);
+        }
+    }
+
     /// Two connections of one endpoint, open together or one right after the other, spend one
     /// grant's bytes between them.
     #[test]
@@ -913,26 +1040,7 @@ mod tests {
             issuer: "member".into(),
             max_bytes: 100,
         };
-        let open = || -> Result<_> {
-            let (front, counter, guard) = usage.open_front();
-            let request = iroh_relay::server::ClientRequest::new(
-                key.public(),
-                iroh_relay::http::ProtocolVersion::V1,
-                axum::http::Request::builder()
-                    .header(FRONT_HEADER, front)
-                    .body(())?
-                    .into_parts()
-                    .0,
-            );
-            Ok(usage
-                .bind_held(&request, Some(hold.clone()))
-                .then_some((counter, guard)))
-        };
-        let spend = |counter: &Counter, bytes: u64| {
-            counter.read.fetch_add(bytes, Ordering::Relaxed);
-            let budget = counter.budget.get().expect("a grant's budget");
-            budget.fetch_sub(bytes.min(budget.load(Ordering::Relaxed)), Ordering::Relaxed);
-        };
+        let open = || open_bound(&usage, &key, Some(hold.clone()));
         let (first, first_guard) = open()?.context("the first connection")?;
         let left = || first.budget.get().unwrap().load(Ordering::Relaxed);
         assert_eq!(left(), 60, "what the store leaves");
@@ -954,8 +1062,91 @@ mod tests {
         assert_eq!(third.budget.get().unwrap().load(Ordering::Relaxed), 5);
         spend(&third, 5);
         assert!(open()?.is_none(), "a spent budget admits no new connection");
-        drop(third_guard);
+        let member = open_bound(&usage, &key, None)?;
+        assert!(member.is_some(), "a member's connection needs no budget");
+        drop((third_guard, member));
         assert!(open()?.is_none(), "nor does a spent grant in the store");
+        assert!(open_bound(&usage, &key, None)?.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// A write of the usage store holds up no other connection, and a budget made while bytes
+    /// are on their way to the store counts them once.
+    #[test]
+    fn binding_does_not_wait_for_a_usage_write() -> Result<()> {
+        let dir = dir("inflight");
+        let db = RelayDb::open(&dir.join("mesh.sqlite3"))?;
+        let key = iroh::SecretKey::generate();
+        let endpoint = super::super::device_id(&key.public());
+        db.add_usage(&endpoint, 40, 0, 0);
+        let usage = Usage::new(Some(db.clone()));
+        let hold = Hold {
+            issuer: "member".into(),
+            max_bytes: 100,
+        };
+        let inflight = || usage.inflight.lock().unwrap().get(&endpoint).copied();
+        let until = |done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done()
+        };
+        // The endpoint's member connection moved 30 bytes the store does not have yet.
+        let (member, _member_guard) = open_bound(&usage, &key, None)?.context("member")?;
+        spend(&member, 30);
+        std::thread::scope(|scope| -> Result<()> {
+            let store = db.db();
+            let flush = scope.spawn(|| usage.flush());
+            assert!(
+                until(&|| inflight() == Some(30)),
+                "the flush took the bytes"
+            );
+            let granted = scope.spawn(|| open_bound(&usage, &key, Some(hold.clone())));
+            let others = scope.spawn(|| {
+                let other = iroh::SecretKey::generate();
+                let (_, _, unbound) = usage.open_front();
+                drop(unbound);
+                open_bound(&usage, &other, None)
+            });
+            let unblocked = until(&|| others.is_finished());
+            drop(store);
+            assert!(unblocked, "a connection waited on the store");
+            assert!(others.join().unwrap()?.is_some());
+            flush.join().unwrap();
+            let (first, first_guard) = granted.join().unwrap()?.context("granted")?;
+            assert_eq!(
+                first.budget.get().unwrap().load(Ordering::Relaxed),
+                30,
+                "the store's 40 and the 30 written meanwhile, once"
+            );
+            assert_eq!(db.bytes(&endpoint)?, 70);
+
+            // With a budget made, another granted connection shares it while a write waits.
+            spend(&first, 10);
+            let store = db.db();
+            let flush = scope.spawn(|| usage.flush());
+            assert!(
+                until(&|| inflight() == Some(10)),
+                "the flush took the bytes"
+            );
+            let second = scope.spawn(|| open_bound(&usage, &key, Some(hold.clone())));
+            let unblocked = until(&|| second.is_finished());
+            drop(store);
+            assert!(unblocked, "a shared budget waited on the store");
+            flush.join().unwrap();
+            let (second, _second_guard) = second.join().unwrap()?.context("second")?;
+            assert!(Arc::ptr_eq(
+                first.budget.get().unwrap(),
+                second.budget.get().unwrap()
+            ));
+            assert_eq!(second.budget.get().unwrap().load(Ordering::Relaxed), 20);
+            assert_eq!(db.bytes(&endpoint)?, 80);
+            assert_eq!(inflight(), None);
+            drop(first_guard);
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }

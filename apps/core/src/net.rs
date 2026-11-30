@@ -198,7 +198,8 @@ fn local_networks(addrs: impl IntoIterator<Item = IpAddr>) -> std::collections::
 #[derive(Clone, Debug, Default)]
 struct Route {
     interface: String,
-    gateway: Vec<IpAddr>,
+    /// Without IPv6 link-local routers, which come and go with router advertisements.
+    gateway: std::collections::BTreeSet<IpAddr>,
     /// The gateway's MAC once resolved. It resolves some time after the gateway's address, so
     /// it only tells networks apart when both sides know it.
     mac: Option<netdev::MacAddr>,
@@ -213,8 +214,9 @@ impl Route {
     ) -> Self {
         let (gateway, mac) = gateway.map_or_else(Default::default, |device| {
             let v4 = device.ipv4.iter().copied().map(IpAddr::V4);
+            let v6 = device.ipv6.iter().copied();
             let ips = v4
-                .chain(device.ipv6.iter().copied().map(IpAddr::V6))
+                .chain(v6.filter(|ip| !ip.is_unicast_link_local()).map(IpAddr::V6))
                 .collect();
             let mac = (device.mac_addr != netdev::MacAddr::zero()).then_some(device.mac_addr);
             (ips, mac)
@@ -246,6 +248,48 @@ impl Route {
                 _ => true,
             }
     }
+
+    /// Keeps the MAC `previous` knew for the same gateway while this one's is unresolved, so a
+    /// router swapped behind the same address shows once its MAC resolves.
+    fn remember(&mut self, previous: &Self) {
+        if self.mac.is_none()
+            && self.interface == previous.interface
+            && self.gateway == previous.gateway
+        {
+            self.mac = previous.mac;
+        }
+    }
+}
+
+/// Interfaces virtual by kind, for systems such as Windows whose interface names are GUIDs.
+fn virtual_kind(interface: &netdev::Interface) -> bool {
+    use netdev::interface::types::InterfaceType as Kind;
+    const DESCRIPTIONS: &[&str] = &[
+        "tap-windows",
+        "wintun",
+        "wireguard",
+        "openvpn",
+        "tailscale",
+        "zerotier",
+        "vpn",
+    ];
+    let described = [&interface.description, &interface.friendly_name]
+        .into_iter()
+        .flatten()
+        .map(|text| text.to_lowercase())
+        .any(|text| DESCRIPTIONS.iter().any(|known| text.contains(known)));
+    described
+        || interface.is_point_to_point()
+        || matches!(
+            interface.if_type,
+            Kind::Loopback
+                | Kind::Ppp
+                | Kind::Slip
+                | Kind::ProprietaryVirtual
+                | Kind::Tunnel
+                | Kind::Bridge
+                | Kind::PeerToPeerWireless
+        )
 }
 
 /// Interfaces that are virtual or tunnels: their coming and going does not move this computer,
@@ -302,7 +346,9 @@ impl Networks {
             .unwrap_or_default();
         let interfaces = netdev::get_interfaces()
             .into_iter()
-            .filter(|interface| interface.is_up() && !interface.is_loopback())
+            .filter(|interface| {
+                interface.is_up() && !interface.is_loopback() && !virtual_kind(interface)
+            })
             .map(|interface| Route::from_interface(&interface));
         Self::of(default, interfaces)
     }
@@ -315,6 +361,19 @@ impl Networks {
                 .iter()
                 .zip(&other.physical)
                 .all(|(a, b)| a.same(b))
+    }
+
+    fn remember(&mut self, previous: &Self) {
+        self.default.remember(&previous.default);
+        for route in &mut self.physical {
+            if let Some(previous) = previous
+                .physical
+                .iter()
+                .find(|previous| previous.interface == route.interface)
+            {
+                route.remember(previous);
+            }
+        }
     }
 }
 
@@ -382,7 +441,8 @@ async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = E
         let source = tokio::select! {
             updated = watcher.updated() => {
                 let Ok(addr) = updated else { return };
-                let next = (Networks::current(), relays(&addr));
+                let mut next = (Networks::current(), relays(&addr));
+                next.0.remember(&seen.0);
                 let source = if !next.0.same(&seen.0) {
                     tracing::info!(event = "net.addresses", networks = ?next.0, "this Node's network changed");
                     Some(ChangeSource::Addresses)
@@ -1896,6 +1956,57 @@ mod tests {
             "the gateway's MAC resolving later is no change"
         );
         assert!(!unresolved.same(&route("en0", [0; 6], "192.168.1.254")));
+
+        // Another router behind the same address: its MAC is unknown in the first round and
+        // resolves in the next.
+        let mut swapped = route("en0", [0; 6], "192.168.1.1");
+        swapped.remember(&home);
+        assert!(swapped.same(&home));
+        let mut resolved = route("en0", [2; 6], "192.168.1.1");
+        resolved.remember(&swapped);
+        assert!(
+            !resolved.same(&swapped),
+            "the new router shows once resolved"
+        );
+        let mut elsewhere = route("en0", [0; 6], "192.168.1.254");
+        elsewhere.remember(&home);
+        assert_eq!(elsewhere.mac, None, "only the same gateway keeps a MAC");
+    }
+
+    #[test]
+    fn gateways_compare_as_a_set_without_ipv6_link_local_routers() {
+        let gateway = |v4: &[&str], v6: &[&str]| netdev::NetworkDevice {
+            mac_addr: netdev::MacAddr::zero(),
+            ipv4: v4.iter().map(|ip| ip.parse().unwrap()).collect(),
+            ipv6: v6.iter().map(|ip| ip.parse().unwrap()).collect(),
+        };
+        let route = |device| Route::of("en0".into(), Some(&device), []);
+        let home = route(gateway(&["192.168.1.1", "192.168.1.2"], &["fe80::1"]));
+        assert!(home.same(&route(gateway(
+            &["192.168.1.2", "192.168.1.1"],
+            &["fe80::2", "fe80::1"]
+        ))));
+        assert!(!home.same(&route(gateway(&["192.168.1.1"], &["2001:db8::1"]))));
+    }
+
+    #[test]
+    fn interfaces_virtual_by_kind_are_not_physical() {
+        use netdev::interface::types::InterfaceType;
+        let interface = |kind, description: &str| {
+            let mut interface = netdev::Interface::dummy();
+            interface.name = "{4d36e972-e325-11ce-bfc1-08002be10318}".into();
+            interface.if_type = kind;
+            interface.description = Some(description.into());
+            interface
+        };
+        let ethernet = InterfaceType::Ethernet;
+        assert!(!virtual_kind(&interface(ethernet, "Intel(R) Ethernet")));
+        assert!(virtual_kind(&interface(ethernet, "TAP-Windows Adapter V9")));
+        assert!(virtual_kind(&interface(InterfaceType::Tunnel, "")));
+        assert!(virtual_kind(&interface(
+            InterfaceType::ProprietaryVirtual,
+            ""
+        )));
     }
 
     #[test]

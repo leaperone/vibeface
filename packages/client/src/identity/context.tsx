@@ -29,7 +29,7 @@ import type { KeyValue, LanSighting, LocalLaunch, Platform } from '../lib/platfo
 import { connectLogSink, failureFields, logSource, reportLog } from '../lib/web-log.ts'
 import { recordFailure, requestConversation } from '../lib/error-ref.ts'
 import { storageOf } from '../workspace/storage.ts'
-import { GRANT_RETRY_MS, grantRenewDelay } from './relay-grant.ts'
+import { renewGrant } from './relay-grant.ts'
 
 type Phase = 'initializing' | 'blocked' | 'key_lost' | 'disconnected' | 'connecting' | 'reconnecting' | 'unpaired' | 'removed' | 'restarting' | 'erasing' | 'erase_failed' | 'ready'
 type Review = { kind: 'bootstrap'; networkId: string } | { kind: 'recovery'; networkId: string; members: Member[]; newManager: Member; requiredNode: string }
@@ -238,7 +238,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   const [queued, setQueued] = useState<number | null>(null)
   const [retryAt, setRetryAt] = useState<number | null>(null)
   const relayGrant = useRef<CachedGrant | null>(null)
-  const grantTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const grantRenewal = useRef<(() => void) | null>(null)
   const [joins, setJoins] = useState<JoinRequest[]>([])
   const startingApprovals = useRef(new Set<string>())
   const [joining, setJoining] = useState<Joining | null>(null)
@@ -347,8 +347,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     if (reconnectTimer.current !== null) clearTimeout(reconnectTimer.current)
     reconnectTimer.current = null; setRetryAt(null)
     relayGrant.current = null
-    if (grantTimer.current !== null) clearTimeout(grantTimer.current)
-    grantTimer.current = null
+    grantRenewal.current?.(); grantRenewal.current = null
     generation.current += 1
     releaseSensitive()
     connecting.current?.abort(); connecting.current = null
@@ -449,7 +448,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     setDirectory(view); setRecoverySince(sinceOf(verified.auth)); setNodeClockOffset((nodeNow(verified.auth) ?? Date.now()) - Date.now()); setReady(connection); setPhase('ready'); setError(''); joiningRef.current = null; setJoining(null)
     setLocalSetup(local => local && entryKey(local.entry) === entryKey(active.entry) ? { kind: 'initialized', entry: local.entry, removed: false } : local)
     step({ type: 'ready', joined: true }, { type: 'connect' }, { type: 'connected', behind: lagging })
-    if (principal.source === 'membership') { void refreshEntrances(active, view); void refreshGrant(active, principal.network_id) }
+    if (principal.source === 'membership') { void refreshEntrances(active, view); refreshGrant(active, principal.network_id) }
     return verified
   }
   /**
@@ -457,22 +456,16 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
    * the Node keeps only each member's latest few grants and forgets them when it restarts, so an old one may no longer
    * open its relay.
    */
-  async function refreshGrant(active: Session, networkId: string) {
+  function refreshGrant(active: Session, networkId: string) {
     const { native } = platform
     if (!native || !platform.lan) return
-    try {
-      const result = record(await callSession(active, 'relay_grant', { endpoint: await native.endpointId() }))
-      if (session.current !== active) return
-      const url = typeof result.relay_url === 'string' ? result.relay_url : null, token = typeof result.grant === 'string' ? result.grant : null
-      const expiresAt = token !== null && typeof result.expires_at_ms === 'number' ? result.expires_at_ms : null
-      // Without a grant the native dial still goes through the Node's home relay, which works when that relay is open.
-      relayGrant.current = { networkId, url, token, expiresAt: expiresAt ?? Date.now() + GRANT_RETRY_MS }
-      if (grantTimer.current !== null) clearTimeout(grantTimer.current)
-      grantTimer.current = expiresAt === null ? null : setTimeout(() => {
-        grantTimer.current = null
-        if (session.current === active) void refreshGrant(active, networkId)
-      }, grantRenewDelay(expiresAt, Date.now()))
-    } catch { /* no answer: the native dial is skipped and the Gateways remain */ }
+    grantRenewal.current?.()
+    // No answer leaves the native dial skipped and the Gateways in place until the next ask.
+    grantRenewal.current = renewGrant(
+      async () => record(await callSession(active, 'relay_grant', { endpoint: await native.endpointId() })),
+      () => session.current === active,
+      grant => { relayGrant.current = { networkId, ...grant } },
+    )
   }
   function grantFor(networkId: string): RelayGrant | undefined {
     const held = relayGrant.current
@@ -1827,7 +1820,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         if (only) { const opening = connect(only); version = generation.current; void opening.catch(cause => { if (mounted && version === generation.current) setError(messageOf(cause)) }) }
       }
     }).catch(cause => { if (mounted && version === generation.current) { setPhase(cause instanceof Error && 'code' in cause && cause.code === 'key_lost' ? 'key_lost' : 'blocked'); setError(messageOf(cause)) } })
-    return () => { mounted = false; recoveryPaused.current = true; setupController.abort(); generation.current += 1; reconnect.current = null; if (reconnectTimer.current !== null) clearTimeout(reconnectTimer.current); reconnectTimer.current = null; if (grantTimer.current !== null) clearTimeout(grantTimer.current); grantTimer.current = null; sensitive.current?.cancel(); sensitive.current = null; connecting.current?.abort(); const previous = session.current; session.current = null; previous?.channel.close(); listeners.current.clear() }
+    return () => { mounted = false; recoveryPaused.current = true; setupController.abort(); generation.current += 1; reconnect.current = null; if (reconnectTimer.current !== null) clearTimeout(reconnectTimer.current); reconnectTimer.current = null; grantRenewal.current?.(); grantRenewal.current = null; sensitive.current?.cancel(); sensitive.current = null; connecting.current?.abort(); const previous = session.current; session.current = null; previous?.channel.close(); listeners.current.clear() }
   }, [])
   type Probe = { generation: number; timer: ReturnType<typeof setTimeout> | null }
   const liveProbe = useRef<Probe | null>(null)

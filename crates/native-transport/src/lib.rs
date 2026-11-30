@@ -245,7 +245,10 @@ impl RelayChange {
 }
 
 /// Whether `token` replaces the `held` credential of a relay. Replacing one reconnects the
-/// relay and every session on it, so a held one that admits for a while yet stays.
+/// relay and every session on it, so a held one that admits for a while yet stays. A grant the
+/// relay turned down is tried again even when it is the one offered: the Node may have refused
+/// it over a passing error, and the app has no newer one until it asks, so each dial retries it
+/// at most once.
 fn relay_change(
     held: Option<&Option<String>>,
     token: &Option<String>,
@@ -255,7 +258,7 @@ fn relay_change(
     let Some(held) = held else {
         return Some(RelayChange::Added);
     };
-    if held == token {
+    if held == token && (token.is_none() || !denied) {
         return None;
     }
     if denied {
@@ -493,7 +496,17 @@ mod tests {
         let change =
             |held: Option<String>, denied| super::relay_change(Some(&held), &newer, denied, now);
         assert_eq!(super::relay_change(None, &newer, false, now), Some(Added));
-        assert_eq!(change(newer.clone(), true), None, "the same credential");
+        assert_eq!(change(newer.clone(), false), None, "the same credential");
+        assert_eq!(
+            change(newer.clone(), true),
+            Some(Denied),
+            "the same credential, turned down"
+        );
+        assert_eq!(
+            super::relay_change(Some(&None), &None, true, now),
+            None,
+            "no credential to try again"
+        );
         assert_eq!(
             change(grant(now + 1_800_000), false),
             Some(Expiring),
