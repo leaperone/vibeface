@@ -5,7 +5,7 @@ export const SILENCE_MS = 45_000
 /** How often the clock is checked; ticks this far apart mean the runtime was suspended or throttled. */
 export const HEARTBEAT_TICK_MS = 5_000
 
-export type Heartbeat = { tick(now: number, lastFrameAt: number): 'close' | 'ping' | 'wait'; answered(): void }
+type Heartbeat = { tick(now: number, lastFrameAt: number): 'close' | 'ping' | 'wait'; answered(): void }
 
 /**
  * One session's heartbeat. A tick long after the last means timers did not run, as in a background tab or a suspended

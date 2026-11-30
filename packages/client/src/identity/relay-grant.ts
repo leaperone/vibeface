@@ -4,7 +4,7 @@ import type { RelayGrant } from '../lib/node.ts'
  * How long before its grant expires a session asks for a new one. The native side swaps a held grant only in its last
  * hour, since swapping reconnects the relay, so the new one has to be in hand before then.
  */
-export const GRANT_RENEW_MS = 2 * 60 * 60 * 1000
+const GRANT_RENEW_MS = 2 * 60 * 60 * 1000
 /** The shortest wait between two asks, so a Node that signs short grants or keeps failing is not asked in a loop. */
 export const GRANT_RETRY_MS = 10 * 60 * 1000
 
@@ -13,7 +13,7 @@ export const grantRenewDelay = (ttlMs: number) => Math.max(GRANT_RETRY_MS, ttlMs
 
 export type HeldGrant = RelayGrant & { expiresAt: number }
 /** Runs `run` after `ms`, returning what cancels it. */
-export type Schedule = (run: () => void, ms: number) => () => void
+type Schedule = (run: () => void, ms: number) => () => void
 const later: Schedule = (run, ms) => { const timer = setTimeout(run, ms); return () => clearTimeout(timer) }
 
 /**

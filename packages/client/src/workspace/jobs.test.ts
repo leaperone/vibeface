@@ -75,6 +75,9 @@ test('job state groups name real states, and chat screens use the shared chat he
     { rule: 'merged and held messages come from mergedOutcomes and heldMessages', pattern: /state === ['"]steered['"]/ },
     { rule: 'failure rows come from unrepliedFailures', pattern: /state [!=]== ['"]failed['"] [&|]{2} job\.state [!=]== ['"]rejected['"]/ },
     { rule: 'live streams give way through streamReplaced', pattern: /inJobGroup\(['"]streaming['"],\s*job\.state\)\s*\|\|\s*job\.reply_message_id\s*&&/ },
+    { rule: 'presence connection comes from replyConnection', pattern: /!\w+\.connectionOnline \? ['"]offline['"] : [\s\S]{0,80}reachable === false \? ['"]unreachable['"]/ },
+    { rule: 'pending sends on the way come from pendingOnTheWay', pattern: /awaitsDelivery\(/ },
+    { rule: 'activity rows come from presenceOwnRow', pattern: /\.phase === ['"]sending['"] \|\| .*\.phase === ['"]delivered['"] \|\| .*\.phase === ['"]held['"]/ },
   ]
   const offenders = chatSources.flatMap(files).flatMap((path) => {
     const source = readFileSync(join(root, path), 'utf8')

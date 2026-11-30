@@ -3,7 +3,7 @@ import test from "node:test"
 import type { LiveProgress } from "../lib/progress.ts"
 import { mergeProgress } from "../lib/progress.ts"
 import type { ManagerJob } from "../workspace/types.ts"
-import { announced, besideStream, presenceElapsed, presenceMood, presenceTicks, replyDuration, replyPresence } from "./presence.ts"
+import { announced, besideStream, pendingOnTheWay, presenceElapsed, presenceMood, presenceOwnRow, presenceTicks, replyConnection, replyDuration, replyPresence } from "./presence.ts"
 
 const now = 1_000_000
 type Job = Pick<ManagerJob, "state" | "hold_reason" | "runtime" | "message_id" | "reply_message_id" | "trigger">
@@ -136,6 +136,28 @@ test("the clock is watched only when it alone can change the row", () => {
   assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 2_000 } }), true)
   assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 60_000 } }), false)
   assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 2_000 }, jobs: [job("completed")] }), false)
+})
+
+test("this device's connection is recorded as the presence row sees it", () => {
+  assert.equal(replyConnection(false, true), "offline")
+  assert.equal(replyConnection(true, false), "unreachable")
+  assert.equal(replyConnection(true, true), "online")
+  assert.equal(replyConnection(true, undefined), "online")
+})
+
+test("a send already in history is not still on the way", () => {
+  assert.equal(pendingOnTheWay([pending("saved")], []).length, 1)
+  assert.equal(pendingOnTheWay([pending("saved")], [{ message_id: "m9" }]).length, 0)
+  assert.equal(pendingOnTheWay([pending("unknown")], []).length, 0)
+})
+
+test("a new send's wait gets its own row while an older reply still streams", () => {
+  assert.equal(presenceOwnRow({ phase: "thinking", label: "思考中", since: null, active: true }, false), true)
+  assert.equal(presenceOwnRow({ phase: "thinking", label: "思考中", since: null, active: true }, true), false)
+  assert.equal(presenceOwnRow({ phase: "sending", label: "正在确认送达", since: null, active: true }, true), true)
+  assert.equal(presenceOwnRow({ phase: "delivered", label: "已送达，等待处理", since: null, active: true }, true), true)
+  assert.equal(presenceOwnRow({ phase: "held", label: "排队中", since: null, active: false }, true), true)
+  assert.equal(presenceOwnRow(null, false), false)
 })
 
 test("the clock appears only after a real wait and never counts below zero", () => {
