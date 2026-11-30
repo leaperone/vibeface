@@ -1,4 +1,4 @@
-import { cloneElement, isValidElement, useMemo, type ReactNode } from 'react'
+import { cloneElement, isValidElement, memo, useMemo, type ReactNode } from 'react'
 import { ScrollView, View, type TextProps, type TextStyle, type ViewStyle } from 'react-native'
 import { Renderer, useMarkdown, type MarkedStyles, type useMarkdownHookOptions } from 'react-native-marked'
 import { useUniwind } from 'uniwind'
@@ -40,8 +40,13 @@ export function Markdown({ text, streaming = false }: { text: string; streaming?
   // Keep the complete document intact. Marked owns CommonMark block boundaries; splitting on blank lines loses
   // reference definitions and container/list context while a reply is still streaming.
   if (streaming) return <Text selectable className="whitespace-pre-wrap">{text}</Text>
-  return <View className="min-w-0">{useMarkdown(text, options)}</View>
+  return <Parsed text={text} options={options} />
 }
+
+/** useMarkdown is a hook, so it cannot sit after the streaming return in `Markdown`. */
+const Parsed = memo(function Parsed({ text, options }: { text: string; options: useMarkdownHookOptions }) {
+  return <View className="min-w-0">{useMarkdown(text, options)}</View>
+})
 
 /** Caps Dynamic Type at 2x, as the app's `Text` does; a block's nested runs inherit it from the block's outer text. */
 const capped = (node: ReactNode) => isValidElement<TextProps>(node) ? cloneElement(node, { maxFontSizeMultiplier: 2 }) : node
