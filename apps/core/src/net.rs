@@ -173,6 +173,34 @@ pub struct HomeRelay {
     pub connected: bool,
 }
 
+fn redialed_on_change(alpn: &[u8]) -> bool {
+    alpn == SYNC || alpn == RPC
+}
+
+/// What identifies the networks this computer is on: its interface addresses, without
+/// loopback and link-local ones, IPv6 by /64 prefix so a rotating temporary address is no
+/// change. Reflexive and mapped addresses are not here: they shift with the NAT, not with the
+/// computer's networks.
+fn local_networks(addrs: impl IntoIterator<Item = IpAddr>) -> std::collections::BTreeSet<IpAddr> {
+    addrs
+        .into_iter()
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) => (!v4.is_link_local()).then_some(ip),
+            IpAddr::V6(v6) => (!v6.is_unicast_link_local())
+                .then(|| IpAddr::V6(Ipv6Addr::from(v6.to_bits() & !((1u128 << 64) - 1)))),
+        })
+        .collect()
+}
+
+fn interface_networks() -> std::collections::BTreeSet<IpAddr> {
+    local_networks(netdev::get_interfaces().into_iter().flat_map(|interface| {
+        let v4 = interface.ipv4.into_iter().map(|net| IpAddr::V4(net.addr()));
+        let v6 = interface.ipv6.into_iter().map(|net| IpAddr::V6(net.addr()));
+        v4.chain(v6).collect::<Vec<_>>()
+    }))
+}
+
 /// Whether a wall clock that moved `wall` while the monotonic clock moved `monotonic` slept.
 fn slept(wall: Duration, monotonic: Duration) -> bool {
     wall.saturating_sub(monotonic) > WAKE_GAP
@@ -221,29 +249,25 @@ fn selected_addr(connection: &Connection) -> Option<TransportAddr> {
 
 /// Waits on `watcher` and the clocks until the Net is gone. A change waits a moment for the
 /// updates that follow it, and changes the watcher reports come at most every few seconds.
+/// Only the interface networks count as addresses: the endpoint's reflexive ones flap on a
+/// public host and would cut sessions every few seconds.
 async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = EndpointAddr>) {
-    let split = |addr: EndpointAddr| -> (HashSet<SocketAddr>, HashSet<RelayUrl>) {
-        (
-            addr.ip_addrs().copied().collect(),
-            addr.relay_urls().cloned().collect(),
-        )
-    };
-    let mut seen = split(watcher.get());
+    let relays =
+        |addr: &EndpointAddr| -> HashSet<RelayUrl> { addr.relay_urls().cloned().collect() };
+    let mut seen = (interface_networks(), relays(&watcher.get()));
     let mut tick = tokio::time::interval(WAKE_CHECK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clocks = (SystemTime::now(), Instant::now());
     let mut pending: Option<(ChangeSource, tokio::time::Instant)> = None;
-    let mut fired: Option<tokio::time::Instant> = None;
+    let mut fired: Option<(ChangeSource, tokio::time::Instant)> = None;
     loop {
         let due = pending.map(|(_, at)| at);
         let source = tokio::select! {
             updated = watcher.updated() => {
                 let Ok(addr) = updated else { return };
-                let next = split(addr);
+                let next = (interface_networks(), relays(&addr));
                 let source = if next.0 != seen.0 {
-                    let mut addrs: Vec<String> = next.0.iter().map(ToString::to_string).collect();
-                    addrs.sort();
-                    tracing::info!(event = "net.addresses", ?addrs, "this Node's addresses changed");
+                    tracing::info!(event = "net.addresses", networks = ?next.0, "this Node's networks changed");
                     Some(ChangeSource::Addresses)
                 } else if next.1 != seen.1 && !seen.1.is_empty() {
                     Some(ChangeSource::HomeRelay)
@@ -251,11 +275,13 @@ async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = E
                     None
                 };
                 seen = next;
+                let now = tokio::time::Instant::now();
                 if let Some(source) = source
                     && pending.is_none()
+                    && !settling_after_wake(fired, now)
                 {
-                    let settle = tokio::time::Instant::now() + CHANGE_SETTLE;
-                    let at = fired.map_or(settle, |fired| settle.max(fired + CHANGE_GAP));
+                    let settle = now + CHANGE_SETTLE;
+                    let at = fired.map_or(settle, |(_, fired)| settle.max(fired + CHANGE_GAP));
                     pending = Some((source, at));
                 }
                 None
@@ -280,8 +306,17 @@ async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = E
             return;
         }
         net.network_changed(source).await;
-        fired = Some(tokio::time::Instant::now());
+        fired = Some((source, tokio::time::Instant::now()));
     }
+}
+
+/// Whether a change seen at `now` belongs to the wake handled last: the new network's
+/// addresses arrive in the seconds after the computer wakes.
+fn settling_after_wake(
+    fired: Option<(ChangeSource, tokio::time::Instant)>,
+    now: tokio::time::Instant,
+) -> bool {
+    fired.is_some_and(|(source, at)| source == ChangeSource::Wake && now < at + CHANGE_GAP)
 }
 
 /// A relay token file holds 64 hex characters.
@@ -809,18 +844,23 @@ impl Net {
         tokio::spawn(watch_network(net, watcher));
     }
 
-    /// Paths over the old network may be dead while QUIC still holds them open, so every
-    /// connection this Node dialed closes and the next request dials again.
+    /// Paths over the old network may be dead while QUIC still holds them open, so the SYNC
+    /// and RPC connections this Node dialed close and the next request dials again. CLIENT and
+    /// BLOB carry a person's session and a transfer, which QUIC moves to the new path.
     pub async fn network_changed(&self, source: ChangeSource) {
         tracing::info!(event = "net.changed", ?source, "the network changed");
         self.endpoint.network_change().await;
-        let closed: Vec<Connection> = self
-            .connections
+        let mut closed = Vec::new();
+        self.connections
             .lock()
             .expect("connection cache")
-            .drain()
-            .map(|(_, connection)| connection)
-            .collect();
+            .retain(|(_, alpn), connection| {
+                let keep = !redialed_on_change(alpn);
+                if !keep {
+                    closed.push(connection.clone());
+                }
+                keep
+            });
         for connection in closed {
             connection.close(0u32.into(), b"network changed");
         }
@@ -856,6 +896,19 @@ impl Net {
         if let Ok(id) = endpoint_id(device_id) {
             self.close_connections(id, b"peer restarted");
         }
+    }
+
+    fn drop_connection(&self, connection: &Connection, alpn: &'static [u8], reason: &[u8]) {
+        let key = (connection.remote_id(), alpn);
+        let mut connections = self.connections.lock().expect("connection cache");
+        if connections
+            .get(&key)
+            .is_some_and(|cached| cached.stable_id() == connection.stable_id())
+        {
+            connections.remove(&key);
+        }
+        drop(connections);
+        connection.close(0u32.into(), reason);
     }
 
     fn close_connections(&self, id: EndpointId, reason: &[u8]) {
@@ -1035,18 +1088,9 @@ impl Net {
         .flatten();
         if result.is_err() && !answered && connection.close_reason().is_none() {
             // The peer may have restarted, or the path died, behind a connection QUIC still
-            // thinks is open; the peer's other connections from here share that fate.
-            let id = connection.remote_id();
-            let current = self
-                .connections
-                .lock()
-                .expect("connection cache")
-                .get(&(id, alpn))
-                .is_some_and(|cached| cached.stable_id() == connection.stable_id());
-            if current {
-                self.close_connections(id, b"peer did not answer");
-            }
-            connection.close(0u32.into(), b"peer did not answer");
+            // thinks is open. Only this one closes: a client session forwarded to the same peer
+            // may still be moving to a new path.
+            self.drop_connection(&connection, alpn, b"peer did not answer");
         }
         let answer = if sending {
             result.map_err(after_send)?
@@ -1666,6 +1710,49 @@ mod tests {
         assert!(endpoint_id(&device.to_uppercase()).is_err());
         assert!(endpoint_id(&"00".repeat(32)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn only_interface_networks_count_and_a_rotating_ipv6_address_is_no_change() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let before = local_networks([
+            ip("192.168.1.8"),
+            ip("2001:db8:1:2::8"),
+            ip("2001:db8:1:2:aaaa::1"),
+            ip("127.0.0.1"),
+            ip("::1"),
+            ip("fe80::1"),
+            ip("169.254.0.9"),
+        ]);
+        assert_eq!(before, [ip("192.168.1.8"), ip("2001:db8:1:2::")].into());
+        let rotated = local_networks([ip("192.168.1.8"), ip("2001:db8:1:2:bbbb::2")]);
+        assert_eq!(
+            before, rotated,
+            "a new temporary address on the same prefix"
+        );
+        assert_ne!(
+            before,
+            local_networks([ip("10.0.0.4"), ip("2001:db8:1:2::8")])
+        );
+    }
+
+    #[test]
+    fn only_sync_and_rpc_redial_after_a_network_change() {
+        assert!(redialed_on_change(SYNC) && redialed_on_change(RPC));
+        assert!(!redialed_on_change(CLIENT) && !redialed_on_change(BLOB));
+    }
+
+    #[test]
+    fn changes_right_after_a_wake_belong_to_it() {
+        let at = tokio::time::Instant::now();
+        let wake = Some((ChangeSource::Wake, at));
+        assert!(settling_after_wake(wake, at + CHANGE_GAP / 2));
+        assert!(!settling_after_wake(wake, at + CHANGE_GAP));
+        assert!(!settling_after_wake(
+            Some((ChangeSource::Addresses, at)),
+            at + CHANGE_GAP / 2
+        ));
+        assert!(!settling_after_wake(None, at));
     }
 
     #[test]

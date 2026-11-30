@@ -710,7 +710,8 @@ async fn serve_session_with_heartbeat(
                 && pushes.is_empty()
                 && let Some(principal) = authority.current(&node, &session)?
             {
-                pushes.start(&node, &session, principal, json!({"type":"resync"}));
+                let payload = resync(&node, &principal.network_id);
+                pushes.start(&node, &session, principal, payload);
                 resync_pending = false;
                 session.replay.clear();
             }
@@ -787,13 +788,13 @@ async fn serve_session_with_heartbeat(
                         // A burst, such as a sync catching up, is cheaper as one full read than as records per event.
                         let payload = if events.len() > PUSH_BURST {
                             while events.try_recv().is_ok() {}
-                            json!({"type":"resync"})
+                            resync(&node, &principal.network_id)
                         } else {
                             event.payload
                         };
                         pushes.start(&node, &session, principal, payload);
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => send_value(&mut socket, &mut channel, &json!({"type":"changed","payload":{"type":"resync"}})).await?,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => send_value(&mut socket, &mut channel, &json!({"type":"changed","payload":resync(&node, &principal.network_id)})).await?,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
                     _ => {},
                 }
@@ -1090,13 +1091,19 @@ async fn dispatch_inner(
             if behind {
                 node.wake_sync_all();
             }
-            let replay = match params["vector"].as_object() {
-                Some(seen) => missed(node, &principal.network_id, seen, &vector).await?,
-                None => Replay::None,
+            let notices = node.notices.current(&principal.network_id);
+            // Pushes that are not events cannot be replayed: a client that saw another count
+            // than now, or another boot, missed one and reads everything again.
+            let replay = match (params["vector"].as_object(), params.get("notices")) {
+                (Some(_), Some(seen)) if *seen != notices => Replay::Resync,
+                (Some(seen), _) => missed(node, &principal.network_id, seen, &vector).await?,
+                (None, _) => Replay::None,
             };
             let kind = replay.kind();
-            session.replay = replay.into_pushes();
-            Ok(json!({"subscribed":true,"vector":vector,"behind":behind,"replay":kind}))
+            session.replay = replay.into_pushes(&notices);
+            Ok(
+                json!({"subscribed":true,"vector":vector,"behind":behind,"replay":kind,"notices":notices}),
+            )
         }
         ClientCommand::Rpc(params) => {
             let principal = match display_principal {
@@ -1191,7 +1198,8 @@ async fn dispatch_inner(
                 principal.source == "membership",
                 "only a member device gets a relay grant"
             );
-            node.relay_grant(text(&params, "endpoint")?).await
+            node.relay_grant(&principal.device_id, text(&params, "endpoint")?)
+                .await
         }
         ClientCommand::JoinCheck(params) => {
             let params = params.into_value();
@@ -1736,13 +1744,18 @@ impl Replay {
         }
     }
 
-    fn into_pushes(self) -> std::collections::VecDeque<Value> {
+    fn into_pushes(self, notices: &Value) -> std::collections::VecDeque<Value> {
         match self {
             Self::None => Default::default(),
             Self::Events(changes) => changes.into(),
-            Self::Resync => [json!({"type":"resync"})].into(),
+            Self::Resync => [json!({"type":"resync","notices":notices})].into(),
         }
     }
+}
+
+/// A full re-read covers every change so far, so it carries the current notices.
+fn resync(node: &Runtime, network: &str) -> Value {
+    json!({"type":"resync","notices":node.notices.current(network)})
 }
 
 /// The changes past `seen`, the vector a client already showed, up to `heads`; more than
@@ -1798,6 +1811,9 @@ async fn pushed(node: &Runtime, network: &str, client: &str, payload: Value) -> 
         return payload;
     }
     let mut pushed = conversation_push(node, network, client, &payload).await;
+    if let Some(notices) = payload.get("notices") {
+        pushed["notices"] = notices.clone();
+    }
     // The client advances its vector by the event a push carries.
     if let Some(hash) = payload["event_hash"].as_str() {
         let (author, seq) = match (payload.get("author"), payload.get("seq")) {
@@ -2925,6 +2941,45 @@ mod tests {
             .await?;
             assert_eq!(reply["replay"], "none");
             assert!(browser.replay.is_empty());
+            // A reread is not an event: a client that missed one while away reads everything.
+            let notices = reply["notices"].clone();
+            let resubscribe =
+                |notices: Value| json!({"vector":{(author.clone()):now},"notices":notices});
+            let reply = dispatch_wire_fixture(
+                &node,
+                &mut browser,
+                "subscribe",
+                resubscribe(notices.clone()),
+            )
+            .await?;
+            assert_eq!(reply["replay"], "none");
+            node.publish_reread(&network);
+            let reply = dispatch_wire_fixture(
+                &node,
+                &mut browser,
+                "subscribe",
+                resubscribe(notices.clone()),
+            )
+            .await?;
+            assert_eq!(reply["replay"], "resync");
+            let notices = reply["notices"].clone();
+            assert_eq!(
+                Vec::from(browser.replay.clone()),
+                vec![json!({"type":"resync","notices":notices})]
+            );
+            let reply = dispatch_wire_fixture(
+                &node,
+                &mut browser,
+                "subscribe",
+                resubscribe(notices.clone()),
+            )
+            .await?;
+            assert_eq!(reply["replay"], "none");
+            let restarted = json!({"boot":"another start","n":notices["n"]});
+            let reply =
+                dispatch_wire_fixture(&node, &mut browser, "subscribe", resubscribe(restarted))
+                    .await?;
+            assert_eq!(reply["replay"], "resync", "the Node restarted");
             let reply = dispatch_wire_fixture(&node, &mut browser, "subscribe", json!({})).await?;
             assert_eq!(reply["replay"], "none");
             create(PUSH_BURST).await?;
@@ -2938,7 +2993,7 @@ mod tests {
             assert_eq!(reply["replay"], "resync");
             assert_eq!(
                 Vec::from(browser.replay.clone()),
-                vec![json!({"type":"resync"})]
+                vec![json!({"type":"resync","notices":reply["notices"]})]
             );
 
             let endpoint = LocalIdentity::generate().device_id()?;

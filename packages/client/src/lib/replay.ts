@@ -16,6 +16,25 @@ export function absorb(seen: Vector, vector: unknown) {
   for (const [author, seq] of Object.entries(vector as Vector)) if (typeof seq === 'number' && !(seen[author] >= seq)) seen[author] = seq
 }
 
+/**
+ * Takes the subscribe answer's vector unless the Node replays events: those arrive after the answer, and only each
+ * applied push may move `seen` past what it carries. After `resync` or `none` the full read covers the answer.
+ */
+export function settle(seen: Vector, replay: Replay, vector: unknown) {
+  if (replay !== 'events') absorb(seen, vector)
+}
+
+/** The Node's count of changes that are not DAG events (work, jobs, reloads); `boot` changes when it restarts. */
+export type Notices = { boot: string; n: number }
+
+/** The later of `held` and the notices `value` carries; another boot replaces the held one. */
+export function noteNotices(held: Notices | undefined, value: unknown): Notices | undefined {
+  if (!value || typeof value !== 'object') return held
+  const { boot, n } = value as { boot?: unknown; n?: unknown }
+  if (typeof boot !== 'string' || !Number.isSafeInteger(n)) return held
+  return held && held.boot === boot && held.n >= (n as number) ? held : { boot, n: n as number }
+}
+
 /** A push names the event it carries; once applied, the next subscribe need not have it replayed. */
 export function absorbPush(seen: Vector, payload: unknown) {
   if (!payload || typeof payload !== 'object') return
@@ -33,5 +52,12 @@ export function hold(backlog: ChangedEvent[], event: ChangedEvent, limit: number
  * Whether a new session may keep what the previous one fully read: the Node replays everything after this device's
  * vector, and the read was of the same scope (network, device, principal and entry Node).
  */
+/**
+ * Whether the session ending now finished its read: none still waits on a scheduled refresh, a running read, or
+ * the records or reload a push started. A push already moved the vector, so the next session would not replay it.
+ */
+export const readFinished = (state: { initialRead: boolean; refreshing: boolean; refreshScheduled: boolean; pushReads: number }) =>
+  state.initialRead && !state.refreshing && !state.refreshScheduled && state.pushReads === 0
+
 export const keepsRead = (replay: Replay | undefined, previousScope: string | null, scope: string) =>
   (replay === 'events' || replay === 'none') && previousScope !== null && previousScope === scope

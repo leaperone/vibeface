@@ -411,6 +411,8 @@ pub struct RelayGrant {
     pub v: u8,
     /// The operator's device ID, which signs the grant.
     pub relay: String,
+    /// The member device that asked for it; the grant admits only while it is a member.
+    pub issuer: String,
     /// The device ID the grant admits.
     pub endpoint: String,
     pub expires_at_ms: u64,
@@ -787,6 +789,7 @@ mod tests {
         let grant = RelayGrant {
             v: 1,
             relay: relay.clone(),
+            issuer: other.clone(),
             endpoint: endpoint.clone(),
             expires_at_ms: 2_000,
             max_bytes: Some(1 << 20),

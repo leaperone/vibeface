@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { parseHttpOrigin, parseHttpsOrigin } from './origin.ts'
 
-test('the native dial uses the Node home relay, with the grant token only for the relay that grant opens', () => {
+test('the native dial carries the LAN addresses seen now and the signed public ones, never signed private ones, plus the Node home relay', () => {
   const a = 'a'.repeat(64), home = 'https://relay.example.com/'
-  const list: Entrance[] = [{ device_id: a, seq: 1, gateway_url: null, public: false, direct: ['192.168.1.8:7002'], relay: home, last_ok_ms: 0 }]
+  const list: Entrance[] = [{ device_id: a, seq: 1, gateway_url: null, public: false, direct: ['192.168.1.8:7002', '100.70.0.2:7002', '[fd00::8]:7002', '203.0.113.8:7002', '[2001:db8::8]:7002'], relay: home, last_ok_ms: 0 }]
   const current = { kind: 'gateway' as const, address: 'https://app.example.com', device_id: a }
-  const native = (grant: { url: string | null; token: string | null }) => candidates(list, current, new Map(), [], grant).find(entry => entry.kind === 'lan')
-  assert.deepEqual(native({ url: null, token: null }), { kind: 'lan', addrs: ['192.168.1.8:7002'], device_id: a, relay: { url: home, token: null } }, 'no grant still dials the open home relay')
+  const native = (grant: { url: string | null; token: string | null }, seen = new Map<string, string[]>()) => candidates(list, current, seen, [], grant).find(entry => entry.kind === 'lan')
+  assert.deepEqual(native({ url: null, token: null }), { kind: 'lan', addrs: ['203.0.113.8:7002', '[2001:db8::8]:7002'], device_id: a, relay: { url: home, token: null } }, 'no grant still dials the open home relay')
+  assert.deepEqual(native({ url: null, token: null }, new Map([[a, ['192.168.1.8:7002']]]))?.addrs, ['192.168.1.8:7002', '203.0.113.8:7002', '[2001:db8::8]:7002'], 'seen on this LAN now')
   assert.deepEqual(native({ url: home, token: 't' })?.relay, { url: home, token: 't' }, 'the grant opens the Node relay that is its home')
   assert.deepEqual(native({ url: 'https://own.example.com/', token: 't' })?.relay, { url: home, token: null }, 'a grant for another relay is not sent to the home relay')
 })

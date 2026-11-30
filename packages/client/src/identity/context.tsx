@@ -8,8 +8,8 @@ import { array, boolean, deviceName, entryJson, entryKey, isRecord, messageOf, n
 import type { ConnectionEntry, EntryInfo, JoinRequest, LocalSetup, Member, MembershipView, PendingRecovery, PublicIdentity, ReadyConnection, RelayGrant } from '../lib/node.ts'
 import { firstOpen, RACE_HEAD_START_MS } from '../lib/dial-race.ts'
 import { HEARTBEAT_TICK_MS, heartbeat } from '../lib/heartbeat.ts'
-import { absorb, absorbPush, behind, hold } from '../lib/replay.ts'
-import type { Vector } from '../lib/replay.ts'
+import { absorbPush, behind, hold, noteNotices, settle } from '../lib/replay.ts'
+import type { Notices, Vector } from '../lib/replay.ts'
 import { shouldAutoConnect } from './connection-lane.ts'
 import { joinCopy, nodeJoinCopy, nodeJoinFailure, onlyManagerText } from './copy.ts'
 import { linkTarget } from './switch-network.ts'
@@ -283,6 +283,15 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     if (!vector) { vector = {}; watermarks.current.set(networkId, vector) }
     return vector
   }
+  const notices = useRef(new Map<string, Notices>())
+  function subscribeParams(networkId: string) {
+    const held = notices.current.get(networkId)
+    return { vector: { ...watermark(networkId) }, ...(held ? { notices: held } : {}) }
+  }
+  function note(networkId: string, value: unknown) {
+    const next = noteNotices(notices.current.get(networkId), value)
+    if (next) notices.current.set(networkId, next)
+  }
   const switching = useRef(false)
   const pendingEntrance = useRef<Reconnect | null>(null)
   /** Nodes advertising on the app's LAN right now. */
@@ -409,11 +418,12 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     const seen = watermark(principal.network_id)
     // The Node replays what came after `seen` right behind its answer, so the feed must be open before it.
     active.feed = { networkId: principal.network_id, backlog: [] }
-    const subscribed = record(await request('subscribe', { vector: { ...seen } }))
+    const subscribed = record(await request('subscribe', subscribeParams(principal.network_id)))
     if (session.current !== active || active.generation !== generation.current) throw changed()
     const replay = parseReplay(subscribed.replay)
     const lagging = behind(seen, subscribed.vector)
-    absorb(seen, subscribed.vector)
+    settle(seen, replay, subscribed.vector)
+    note(principal.network_id, subscribed.notices)
     if (principal.source === 'membership' && active.entry.kind === 'local') active.entry = { kind: 'gateway', address: active.entry.address, device_id: active.entry.device_id }
     setLocalAutoAccessState(typeof verified.auth.local_auto_access === 'boolean' ? verified.auth.local_auto_access : null)
     store(`network-for.${active.entry.device_id}`, principal.network_id)
@@ -440,12 +450,13 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     if (principal.source === 'membership') { void refreshEntrances(active, view); void refreshGrant(active, principal.network_id) }
     return verified
   }
-  /** The app's relay grant for later native dials, asked once a session is up and kept until it expires. */
+  /**
+   * The app's relay grant for later native dials, asked on every session: the Node keeps only each member's latest few
+   * grants and forgets them when it restarts, so an old one may no longer open its relay.
+   */
   async function refreshGrant(active: Session, networkId: string) {
     const { native } = platform
     if (!native || !platform.lan) return
-    const held = relayGrant.current
-    if (held?.networkId === networkId && held.expiresAt > Date.now()) return
     try {
       const result = record(await callSession(active, 'relay_grant', { endpoint: await native.endpointId() }))
       const url = typeof result.relay_url === 'string' ? result.relay_url : null, token = typeof result.grant === 'string' ? result.grant : null
@@ -473,8 +484,9 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   async function checkCaughtUp(active: Session) {
     if (!active.networkId) return
     const seen = watermark(active.networkId)
-    const subscribed = record(await callSession(active, 'subscribe', { vector: { ...seen } }))
-    if (!behind(seen, subscribed.vector)) { absorb(seen, subscribed.vector); step({ type: 'caught-up' }) }
+    const subscribed = record(await callSession(active, 'subscribe', subscribeParams(active.networkId)))
+    note(active.networkId, subscribed.notices)
+    if (!behind(seen, subscribed.vector)) { settle(seen, parseReplay(subscribed.replay), subscribed.vector); step({ type: 'caught-up' }) }
   }
   /** Tries the entry that dropped, then the other entrances by last success; backs off when all fail. */
   function scheduleReconnect(immediate = false) {
@@ -562,10 +574,10 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     const access: ConnectionEntry = { kind: 'gateway', address: currentGateway(), device_id: target.entry.device_id }
     const ways = list.length
     if (target.entry.kind !== 'local' && !list.some(way => entryKey(way) === entryKey(access))) list.push(access)
-    // A LAN that is gone would cost its whole timeout: the Node's first Gateway way, most recently reached first,
-    // dials right behind it and whichever opens first is kept.
+    // A LAN or native way that is gone would cost its whole timeout: the Node's first Gateway way, most recently reached
+    // first, dials right behind it and whichever opens first is kept.
     const head = list[0]
-    const partner = head?.kind === 'lan' && !head.relay ? list.find(way => way.kind === 'gateway' && way.device_id === head.device_id) : undefined
+    const partner = head?.kind === 'lan' ? list.find(way => way.kind === 'gateway' && way.device_id === head.device_id) : undefined
     if (partner) list.splice(list.indexOf(partner), 1)
     const timeoutFor = (way: ConnectionEntry) => ways <= 1 ? 10000 : way.kind === 'lan' && !way.relay ? LAN_MS : 5000
     for (const candidate of list) {
@@ -656,6 +668,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
           const event = record(value)
           if (event.type !== 'changed' || event.network_id !== undefined && event.network_id !== active.feed.networkId) return
           absorbPush(watermark(active.feed.networkId), event.payload)
+          if (isRecord(event.payload)) note(active.feed.networkId, event.payload.notices)
           const payload = parseChanged(event.payload)
           const { backlog } = active.feed
           if (backlog) hold(backlog, payload, BACKLOG_LIMIT)
@@ -1875,10 +1888,10 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   }, [])
   useEffect(() => platform.onNetworkChange?.(online => {
     const active = session.current
-    // With no network at all the channel cannot be alive; waiting for its close would only delay the reconnect.
-    if (!online) { active?.channel.close(); return }
+    // Offline is not closed: QUIC may move the channel to the next network and a loopback session lives on, so ask
+    // it now and close only when it does not answer, leaving a write sent on it a known outcome when it does.
     if (active?.networkId) probeSession(active)
-    else retryNow()
+    else if (online) retryNow()
   }), [])
   useEffect(() => {
     const active = session.current

@@ -524,10 +524,10 @@ impl Runtime {
             .iter()
             .partition(|event| event["type"] == "job_changed");
         if reply["reset"].as_bool() == Some(true) || !hints.is_empty() {
-            let _ = self.events.send(Update {
-                network_id: stream.network.clone(),
-                payload: json!({"type":"changed","conversation_id":stream.scope}),
-            });
+            self.publish_notice(
+                &stream.network,
+                json!({"type":"changed","conversation_id":stream.scope}),
+            );
         }
         for payload in progress {
             let _ = self.events.send(Update {

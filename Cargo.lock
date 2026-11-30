@@ -11902,6 +11902,7 @@ dependencies = [
  "k256",
  "libc",
  "mdns-sd",
+ "netdev 0.46.3",
  "plist",
  "rand 0.8.8",
  "rcgen",
@@ -11982,9 +11983,11 @@ dependencies = [
 name = "vibeface-native-transport"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "iroh",
  "libc",
+ "serde_json",
  "tokio",
  "vibeface-protocol",
  "vibeface-secure",

@@ -468,7 +468,7 @@ impl Runtime {
             return Some(false);
         }
         let granted = match request.auth_token() {
-            Some(token) if RelayGrant::is_grant(&token) => self.grant_admits(&token, &device),
+            Some(token) if RelayGrant::is_grant(&token) => self.grant_admits(&token, &device).await,
             Some(token) => {
                 relay
                     .relay_operator_token

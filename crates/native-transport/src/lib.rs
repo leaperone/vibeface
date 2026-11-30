@@ -110,14 +110,27 @@ impl LanEndpoint {
             .parse()
             .map_err(|error| LanError::InvalidRelay(format!("invalid relay URL: {error}")))?;
         let token = relay.token.map(str::to_owned);
+        let denied = {
+            use iroh::Watcher as _;
+            self.endpoint
+                .home_relay_status()
+                .get()
+                .iter()
+                .any(|status| status.url() == &url && status.auth_denied_reason().is_some())
+        };
         let changed = {
             let mut relays = self.relays.lock().expect("relay credentials");
-            let changed = relays.get(&url) != Some(&token);
-            relays.insert(url.clone(), token.clone());
-            changed
+            let held = relays.get(&url);
+            let keep = held == Some(&token)
+                || (!denied && keeps_grant(held.cloned().flatten().as_deref(), now_ms()));
+            if !keep {
+                relays.insert(url.clone(), token.clone());
+            }
+            !keep
         };
         if changed {
-            // A relay connection keeps the credential it opened with.
+            // A relay connection keeps the credential it opened with, so a new one reconnects
+            // it and drops every native session going through it.
             self.endpoint.remove_relay(&url).await;
             let config = RelayConfig::new(url.clone(), None);
             let config = match token {
@@ -183,6 +196,31 @@ pub async fn lan_connect(
         .map_err(|error| LanError::Transport(error.to_string()))?
         .connect(device_id, addrs, None, timeout)
         .await
+}
+
+/// A grant with less than this left is replaced by the newer one the app holds.
+const GRANT_RENEW_MS: u64 = 3_600_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// When a relay grant expires, read from its signed payload; `None` for a token that is not one.
+fn grant_expiry_ms(token: &str) -> Option<u64> {
+    use base64::Engine as _;
+    let (payload, _) = token.split_once('.')?;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    serde_json::from_slice::<serde_json::Value>(&payload).ok()?["expires_at_ms"].as_u64()
+}
+
+/// Whether the held grant has over an hour left: replacing it would reconnect the relay.
+fn keeps_grant(held: Option<&str>, now_ms: u64) -> bool {
+    held.and_then(grant_expiry_ms)
+        .is_some_and(|expires| expires > now_ms.saturating_add(GRANT_RENEW_MS))
 }
 
 fn hex_id(bytes: &[u8]) -> String {
@@ -391,6 +429,23 @@ impl LanStream {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_grant_with_over_an_hour_left_is_kept() {
+        use base64::Engine as _;
+        let grant = |expires: u64| {
+            let payload = format!(r#"{{"v":1,"expires_at_ms":{expires}}}"#);
+            format!(
+                "{}.signature",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+            )
+        };
+        let now = 1_000_000_000;
+        assert!(super::keeps_grant(Some(&grant(now + 2 * 3_600_000)), now));
+        assert!(!super::keeps_grant(Some(&grant(now + 1_800_000)), now));
+        assert!(!super::keeps_grant(Some("operator-token"), now));
+        assert!(!super::keeps_grant(None, now));
+    }
+
     use super::*;
     use iroh::{
         SecretKey,

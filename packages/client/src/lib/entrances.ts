@@ -41,6 +41,9 @@ type Check = (deviceId: string, payload: string, signature: string) => boolean
 const devicePattern = /^[a-f0-9]{64}$/
 const privateHost = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|\[::1\]|\[f[cd]|\[fe80:)|\.local$|\.lan$|\.internal$|\.home\.arpa$/i
 
+/** Loopback, private, shared (CGNAT) and link-local `ip:port`, which name someone else's device off this LAN. */
+const privateAddr = /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[(::1?\]|f[cd]|fe[89ab]))/i
+
 const publicOrigin = (url: URL): boolean => {
   const host = url.hostname.replace(/\.$/, '')
   return url.protocol === 'https:' && !privateHost.test(host) && host.includes('.')
@@ -156,7 +159,8 @@ export function markReached(list: Entrance[], entry: ConnectionEntry, at = Date.
  * the Node to whoever holds that address, which on another LAN is a stranger. When no web address is left, the current
  * Node is tried where it was last reached or last signed it listens, as a last resort. `gateways` reach the current Node
  * by its device ID after every member's web entrance and before that last resort. With a relay `grant`, the app's native
- * dial to the current Node comes right after its LAN address and before any Gateway.
+ * dial to the current Node comes first, in place of its LAN way: the addresses seen on this LAN now, the public ones it
+ * signed, and its relay. Its signed private addresses are left out, as on another LAN they are a stranger's.
  */
 export function candidates(list: Entrance[], current: ConnectionEntry, seen?: Map<string, string[]>, gateways: Gateway[] = [], grant?: RelayGrant): ConnectionEntry[] {
   const web: ConnectionEntry[] = openEntrances(list)
@@ -180,10 +184,10 @@ export function candidates(list: Entrance[], current: ConnectionEntry, seen?: Ma
     // A relay path reaches the Node only at its home relay; the grant's token opens just the relay the Node runs.
     const url = signed?.relay ?? grant.url
     const relay = { url, token: url !== null && url === grant.url ? grant.token : null }
-    const addrs = lanAddrs(signed?.direct)
+    const addrs = [...new Set([...here, ...lanAddrs(signed?.direct).filter(addr => !privateAddr.test(addr))])]
     if (addrs.length || relay.url) native.push({ kind: 'lan', addrs, device_id: current.device_id, relay })
   }
-  const ways = [...here.length ? [lan(current.device_id, here)] : [], ...native, ...own, ...others, ...web]
+  const ways = [...native.length ? native : here.length ? [lan(current.device_id, here)] : [], ...own, ...others, ...web]
   if (ways.some(entry => entry.kind !== 'lan')) return [...ways, ...relayed]
   const last = lanAddrs([...current.kind === 'lan' ? current.addrs : [], ...list.find(item => item.device_id === current.device_id)?.direct ?? []])
     .filter(addr => !here.includes(addr))

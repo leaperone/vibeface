@@ -516,13 +516,15 @@ async fn synced_pair() -> Result<(Arc<Runtime>, Arc<Runtime>, Vec<(Arc<Runtime>,
     }
 }
 
-/// A network change closes the stale connection, ends a long backoff and syncs again at once.
+/// A network change closes the stale SYNC connection, ends a long backoff and syncs again at
+/// once; a forwarded client session stays for QUIC to move.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_network_change_redials_and_syncs_within_ten_seconds() -> Result<()> {
     let (a, b, nodes) = synced_pair().await?;
     let result = async {
         let peer = a.identity.device_id()?;
         let stale = b.net()?.connect(&peer, net::SYNC).await?;
+        let session = b.net()?.connect(&peer, net::CLIENT).await?;
         let before = {
             let mut peers = b.sync_peers.lock().expect("sync peers");
             let entry = peers.get_mut(&peer).context("peer state")?;
@@ -536,6 +538,7 @@ async fn a_network_change_redials_and_syncs_within_ten_seconds() -> Result<()> {
             stale.close_reason().is_some(),
             "the stale connection closed"
         );
+        assert!(session.close_reason().is_none(), "the client session stays");
         tokio::time::timeout(Duration::from_secs(10), async {
             while !b
                 .sync_peers
@@ -565,10 +568,10 @@ async fn a_network_change_redials_and_syncs_within_ten_seconds() -> Result<()> {
     finish_nodes(result, nodes).await
 }
 
-/// A request the peer never answered drops every connection to it; one the peer refused keeps
-/// them, since the peer is plainly there.
+/// A request the peer never answered drops its own connection only; one the peer refused keeps
+/// it, since the peer is plainly there.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unanswered_request_closes_the_peers_connections_but_a_refusal_does_not() -> Result<()> {
+async fn an_unanswered_request_closes_its_connection_but_a_refusal_does_not() -> Result<()> {
     let (a, b, nodes) = synced_pair().await?;
     let result = async {
         let peer = a.identity.device_id()?;
@@ -593,8 +596,8 @@ async fn an_unanswered_request_closes_the_peers_connections_but_a_refusal_does_n
         assert!(unanswered.is_err_and(|error| net::Unanswered::is(&error)));
         assert!(sync.close_reason().is_some(), "the SYNC connection closed");
         assert!(
-            rpc.close_reason().is_some(),
-            "the peer's RPC connection closed too"
+            rpc.close_reason().is_none(),
+            "the peer's RPC connection stays"
         );
         Ok::<_, anyhow::Error>(())
     }

@@ -218,8 +218,10 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
     return load(extname(path) ? path : `${path}.ts`)
   })
   const Provider = load(resolve(clientRoot, 'identity/context.tsx')).DeviceProvider
+  const networkListeners = new Set<(online: boolean) => void>()
   const platform = {
     onForeground(listener: () => void) { foregroundListeners.add(listener); return () => { foregroundListeners.delete(listener) } },
+    onNetworkChange(listener: (online: boolean) => void) { networkListeners.add(listener); return () => { networkListeners.delete(listener) } },
     onBackground(listener: () => void) { backgroundListeners.add(listener); return () => { backgroundListeners.delete(listener) } },
     lan: undefined as Platform['lan'], foreground: () => foreground,
     reserveDeliveryIntent: async () => { throw new Error('unexpected delivery reservation') },
@@ -239,7 +241,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
     afterRender.splice(0).forEach(run => run())
     return props.value
   }
-  return { render, platform, foreground() { foreground = true; foregroundListeners.forEach(listener => listener()) }, background() { foreground = false; backgroundListeners.forEach(listener => listener()) }, advance(ms: number) { elapsed += ms }, enableTabs, broadcast: (value: unknown) => tabReceive?.(JSON.stringify(value)), secure, calls, requests, setupRequests, joinStatus, inviteState, managed, holds, directory, receipt, signatures, sockets, stored, timers, timerDelays, location, openHash, localState, navigations, restarts: () => restarts, verifications: () => verifications, released: () => released, close() { for (const effect of effects.values()) effect.cleanup?.() } }
+  return { render, platform, foreground() { foreground = true; foregroundListeners.forEach(listener => listener()) }, background() { foreground = false; backgroundListeners.forEach(listener => listener()) }, networkChange(online: boolean) { networkListeners.forEach(listener => listener(online)) }, advance(ms: number) { elapsed += ms }, enableTabs, broadcast: (value: unknown) => tabReceive?.(JSON.stringify(value)), secure, calls, requests, setupRequests, joinStatus, inviteState, managed, holds, directory, receipt, signatures, sockets, stored, timers, timerDelays, location, openHash, localState, navigations, restarts: () => restarts, verifications: () => verifications, released: () => released, close() { for (const effect of effects.values()) effect.cleanup?.() } }
 }
 
 const notMember = { principal: null, initialized: true, network_id: network, revoked: false }
@@ -2294,6 +2296,20 @@ test('a long background switch probes a half-open connection immediately and bou
     app.timers.delete(id); expire()
     assert.equal(app.render().phase, 'reconnecting')
     reply.resolve({ device_id: target }); await settle()
+  } finally { app.close() }
+})
+
+test('going offline asks the live channel instead of closing it, which QUIC may move to the next network', async () => {
+  const app = deviceHarness({ saved: true })
+  try {
+    app.render(); await settle()
+    const ready = app.render().ready, before = app.calls.length
+    app.networkChange(false)
+    assert.deepEqual(app.calls.slice(before), ['info'])
+    await settle()
+    assert.equal(app.render().ready, ready)
+    assert.equal(app.sockets.length, 1)
+    assert.equal(app.timers.size, 0)
   } finally { app.close() }
 })
 
