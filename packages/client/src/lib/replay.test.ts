@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ChangedEvent } from './progress.ts'
-import { absorbPush, behind, hold, keepsRead, noteNotices, readFinished, settle, type Vector } from './replay.ts'
+import { absorbPush, behind, catchUpParams, hold, keepsRead, noteNotices, readFinished, settle, type Vector } from './replay.ts'
 
 test('a push moves the vector past the event it carries, never back', () => {
   const seen: Vector = { a: 3 }
@@ -62,4 +62,12 @@ test('a read is finished only with no refresh scheduled or running and no push s
   assert.equal(readFinished({ ...done, refreshing: true }), false)
   assert.equal(readFinished({ ...done, refreshScheduled: true }), false)
   assert.equal(readFinished({ ...done, pushReads: 1 }), false)
+})
+
+test('a catch-up check carries the vector alone, so a notice still on its way asks for no reread', () => {
+  const seen: Vector = { a: 3 }
+  const params = catchUpParams(seen)
+  assert.deepEqual(params, { vector: { a: 3 } })
+  seen.a = 4
+  assert.deepEqual(params.vector, { a: 3 }, 'a copy, not the live watermark')
 })

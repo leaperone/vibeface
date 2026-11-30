@@ -41,8 +41,11 @@ type Check = (deviceId: string, payload: string, signature: string) => boolean
 const devicePattern = /^[a-f0-9]{64}$/
 const privateHost = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|\[::1\]|\[f[cd]|\[fe80:)|\.local$|\.lan$|\.internal$|\.home\.arpa$/i
 
-/** Loopback, private, shared (CGNAT) and link-local `ip:port`, which name someone else's device off this LAN. */
-const privateAddr = /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[(::1?\]|f[cd]|fe[89ab]))/i
+/**
+ * Loopback, private and link-local `ip:port`, which name someone else's device off this LAN. Shared 100.64/10 stays:
+ * a tailnet such as Tailscale reaches the Node there from any network.
+ */
+const privateAddr = /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[(::1?\]|f[cd]|fe[89ab]))/i
 
 const publicOrigin = (url: URL): boolean => {
   const host = url.hostname.replace(/\.$/, '')

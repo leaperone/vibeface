@@ -2313,6 +2313,22 @@ test('going offline asks the live channel instead of closing it, which QUIC may 
   } finally { app.close() }
 })
 
+test('going offline closes the live channel once its probe goes unanswered', async () => {
+  const app = deviceHarness({ saved: true })
+  try {
+    app.render(); await settle()
+    const reply = deferred(); app.holds.set('info', reply)
+    const before = app.calls.length
+    app.networkChange(false)
+    assert.deepEqual(app.calls.slice(before), ['info'])
+    const [id, expire] = [...app.timers.entries()][0]
+    assert.equal(app.timerDelays.get(id), 5000)
+    app.timers.delete(id); expire()
+    assert.equal(app.render().phase, 'reconnecting')
+    reply.resolve({ device_id: target }); await settle()
+  } finally { app.close() }
+})
+
 for (const late of ['success', 'failure', 'timeout']) test(`a suspended foreground probe's late ${late} cannot affect the resumed connection or its new probe`, async () => {
   const app = deviceHarness({ saved: true })
   try {

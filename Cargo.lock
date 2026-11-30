@@ -11989,6 +11989,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tokio",
+ "tracing",
  "vibeface-protocol",
  "vibeface-secure",
 ]

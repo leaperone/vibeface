@@ -24,8 +24,21 @@ async fn a_restart_from_the_same_file_writes_alone_and_a_copy_waits() -> Result<
         );
         a.confirm_writable(&network, "test").await?;
 
+        let before = a.notices.current(&network)["n"].as_u64();
+        let mut updates = a.events.subscribe();
         a.set_write_state(&network, &[WriteState::Writable], WriteState::Aligning)
             .await;
+        let pushed = updates.try_recv()?.payload;
+        assert_eq!(pushed["type"], "write_state");
+        assert_eq!(
+            pushed["notices"],
+            a.notices.current(&network),
+            "a write state push counts as a notice a resubscribe can detect missing"
+        );
+        assert_eq!(
+            a.notices.current(&network)["n"].as_u64(),
+            before.map(|n| n + 1)
+        );
         assert!(
             a.align_on_start().await?,
             "the file it last wrote from holds all it wrote; no other Node needs to answer"

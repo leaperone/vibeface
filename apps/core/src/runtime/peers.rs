@@ -231,14 +231,14 @@ impl iroh_relay::server::AccessControl for RelayAccess {
     ) -> iroh_relay::server::Access {
         let allowed = match self.node.upgrade() {
             Some(node) => match node.relay_admits(request).await {
-                Some(true) => {
+                Some(Admitted::Client(hold)) => {
                     let max = node.relay_config().relay_max_clients;
                     let mut counted = self.counted.lock().expect("relay clients");
                     max.is_none_or(|max| counted.len() < max.get())
-                        && node.volunteer.usage.bind(request)
+                        && node.volunteer.usage.bind_held(request, hold)
                         && counted.insert(request.connection_id())
                 }
-                Some(false) => node.volunteer.usage.bind(request),
+                Some(Admitted::Member) => node.volunteer.usage.bind(request),
                 None => false,
             },
             None => false,
@@ -263,6 +263,15 @@ impl iroh_relay::server::AccessControl for RelayAccess {
             .expect("relay clients")
             .remove(&connection);
     }
+}
+
+/// Who the relay this Node runs admitted.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Admitted {
+    /// This Node or a member Node, which count toward no limit.
+    Member,
+    /// Anyone else, under the grant's hold when a grant admitted it.
+    Client(Option<net::relay::Hold>),
 }
 
 /// Merged states are canonical, so equal histories encode equally.
@@ -413,6 +422,9 @@ impl Runtime {
             .spawn(async move { node.adopt_loop().await })?;
         let node = self.clone();
         self.background_tasks
+            .spawn(async move { node.grant_sweep_loop().await })?;
+        let node = self.clone();
+        self.background_tasks
             .spawn(async move { node.network_loop().await })?;
         Ok(())
     }
@@ -454,9 +466,9 @@ impl Runtime {
         }
     }
 
-    /// `None` when the relay refuses the request's device; otherwise whether its connection
-    /// counts toward `relay_max_clients`.
-    async fn relay_admits(&self, request: &iroh_relay::server::ClientRequest) -> Option<bool> {
+    /// `None` when the relay refuses the request's device; a client counts toward
+    /// `relay_max_clients`.
+    async fn relay_admits(&self, request: &iroh_relay::server::ClientRequest) -> Option<Admitted> {
         let device = net::device_id(&request.endpoint_id());
         let relay = self.relay_config();
         if relay.relay_blocked.contains(&device) {
@@ -465,10 +477,19 @@ impl Runtime {
         if self.identity.device_id().is_ok_and(|own| own == device)
             || self.member_node(&device).await.is_ok()
         {
-            return Some(false);
+            return Some(Admitted::Member);
+        }
+        // An open relay admits everyone, so no grant limits what it does.
+        if relay.relay_open {
+            return Some(Admitted::Client(None));
         }
         let granted = match request.auth_token() {
-            Some(token) if RelayGrant::is_grant(&token) => self.grant_admits(&token, &device).await,
+            Some(token) if RelayGrant::is_grant(&token) => {
+                return self
+                    .grant_admits(&token, &device)
+                    .await
+                    .map(|hold| Admitted::Client(Some(hold)));
+            }
             Some(token) => {
                 relay
                     .relay_operator_token
@@ -486,7 +507,7 @@ impl Runtime {
             }
             None => false,
         };
-        (relay.relay_open || granted).then_some(true)
+        granted.then_some(Admitted::Client(None))
     }
 
     async fn removed_here(&self, device: &str) -> bool {
@@ -1646,10 +1667,7 @@ impl Runtime {
         }
         self.schedule_wakeup.notify_one();
         tracing::info!(event = "sync.write_state", state = ?to, "write state changed");
-        let _ = self.events.send(Update {
-            network_id: network.into(),
-            payload: json!({"type":"write_state","state":to}),
-        });
+        self.publish_notice(network, json!({"type":"write_state","state":to}));
         true
     }
 

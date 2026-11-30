@@ -8,7 +8,7 @@ import { array, boolean, deviceName, entryJson, entryKey, isRecord, messageOf, n
 import type { ConnectionEntry, EntryInfo, JoinRequest, LocalSetup, Member, MembershipView, PendingRecovery, PublicIdentity, ReadyConnection, RelayGrant } from '../lib/node.ts'
 import { firstOpen, RACE_HEAD_START_MS } from '../lib/dial-race.ts'
 import { HEARTBEAT_TICK_MS, heartbeat } from '../lib/heartbeat.ts'
-import { absorbPush, behind, hold, noteNotices, settle } from '../lib/replay.ts'
+import { absorbPush, behind, catchUpParams, hold, noteNotices, settle } from '../lib/replay.ts'
 import type { Notices, Vector } from '../lib/replay.ts'
 import { shouldAutoConnect } from './connection-lane.ts'
 import { joinCopy, nodeJoinCopy, nodeJoinFailure, onlyManagerText } from './copy.ts'
@@ -484,8 +484,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   async function checkCaughtUp(active: Session) {
     if (!active.networkId) return
     const seen = watermark(active.networkId)
-    const subscribed = record(await callSession(active, 'subscribe', subscribeParams(active.networkId)))
-    note(active.networkId, subscribed.notices)
+    const subscribed = record(await callSession(active, 'subscribe', catchUpParams(seen)))
     if (!behind(seen, subscribed.vector)) { settle(seen, parseReplay(subscribed.replay), subscribed.vector); step({ type: 'caught-up' }) }
   }
   /** Tries the entry that dropped, then the other entrances by last success; backs off when all fail. */

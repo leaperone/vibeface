@@ -21,7 +21,7 @@ async fn member_relay_clients_also_need_a_front_binding() -> Result<()> {
                 iroh_relay::http::ProtocolVersion::V1,
                 request.body(())?.into_parts().0,
             );
-            assert_eq!(node.relay_admits(&request).await, Some(false));
+            assert_eq!(node.relay_admits(&request).await, Some(Admitted::Member));
             assert!(matches!(
                 access.on_connect(&request).await,
                 iroh_relay::server::Access::Deny { .. }

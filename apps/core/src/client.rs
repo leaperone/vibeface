@@ -2954,6 +2954,17 @@ mod tests {
             .await?;
             assert_eq!(reply["replay"], "none");
             node.publish_reread(&network);
+            let check = dispatch_wire_fixture(
+                &node,
+                &mut browser,
+                "subscribe",
+                json!({"vector":{(author.clone()):now}}),
+            )
+            .await?;
+            assert_eq!(
+                check["replay"], "none",
+                "a catch-up check carries no notices, so one in flight rereads nothing"
+            );
             let reply = dispatch_wire_fixture(
                 &node,
                 &mut browser,
@@ -5814,7 +5825,7 @@ mod tests {
             let leave = GovernanceEvent::revoke(&phone, &view, Revocation::new(&phone.device_id()?, None)?)?;
             let mut updates = node.events.subscribe();
             assert_eq!(joiner.call("revoke", json!({"event":leave})).await?["revoked"], true, "an ordinary client leaves on its own");
-            assert!(std::iter::from_fn(|| updates.try_recv().ok()).any(|update| update.payload == json!({"type":"changed"})),
+            assert!(std::iter::from_fn(|| updates.try_recv().ok()).any(|update| crate::runtime::is_reread(&update.payload)),
                 "open pages are told to reread the device list once a device leaves");
             assert!(joiner.call("revoke", json!({"event":leave})).await.is_err(), "a left device cannot sign again");
             assert!(joiner.call("directory", json!({})).await.is_err());
@@ -5842,7 +5853,7 @@ mod tests {
             manager.call("invite", invite([5; 32])?).await?;
             connect("later-guest", later.clone()).await?.call("join", join(&later, [5; 32], &nonce)?).await?;
             for client in [&mut manager, &mut rejoining] {
-                assert_eq!(client.push().await?, json!({"type":"changed"}),
+                assert!(crate::runtime::is_reread(&client.push().await?),
                     "a new join tells every open page to reread, and tells nothing about the request");
             }
 
@@ -5875,7 +5886,7 @@ mod tests {
             let first_since = manager.call("authenticate", json!({})).await?["recovery_since_ms"].clone();
             assert_eq!(first_since, PREVIOUS_RECOVERY_SINCE_MS);
             let waiting = recovering.call("recover", submit(vec![&checkpoint])).await?;
-            assert_eq!(manager.push().await?, json!({"type":"changed"}), "a waiting recovery reaches open manager pages at once");
+            assert!(crate::runtime::is_reread(&manager.push().await?), "a waiting recovery reaches open manager pages at once");
             assert_eq!((&waiting["principal"], &waiting["recovery"]["status"]), (&Value::Null, &json!("waiting")));
             assert_eq!(waiting["network_id"], network);
             assert_eq!(waiting["recovery"]["checkpoint_hash"], checkpoint.hash()?);

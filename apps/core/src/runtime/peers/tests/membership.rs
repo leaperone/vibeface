@@ -426,7 +426,7 @@ async fn a_join_held_by_another_node_reaches_managers_on_every_node() -> Result<
                     loop {
                         let update = events.recv().await?;
                         if update.network_id == network
-                            && update.payload == json!({"type":"changed"})
+                            && crate::runtime::is_reread(&update.payload)
                         {
                             return anyhow::Ok(());
                         }
@@ -523,7 +523,7 @@ async fn a_missed_join_notice_is_sent_once_more() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let update = updates.recv().await?;
-                if update.payload == json!({"type":"changed"}) {
+                if crate::runtime::is_reread(&update.payload) {
                     return anyhow::Ok(());
                 }
             }

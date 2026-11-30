@@ -236,17 +236,40 @@ pub struct Usage {
 
 struct Live {
     endpoint: Option<String>,
+    /// The member whose grant admitted the connection, if a grant did.
+    issuer: Option<String>,
     counter: Arc<Counter>,
 }
 
-#[derive(Default)]
-pub(super) struct Counter {
+/// What a grant admits a connection under: its issuer's grant must go on holding, and the
+/// connection moves at most `budget` more bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hold {
+    pub issuer: String,
+    pub budget: u64,
+}
+
+pub(crate) struct Counter {
     pub(super) read: AtomicU64,
     pub(super) written: AtomicU64,
+    /// Bytes either way left before the front closes the connection.
+    pub(super) budget: AtomicU64,
+    pub(super) stop: tokio::sync::Notify,
+}
+
+impl Default for Counter {
+    fn default() -> Self {
+        Self {
+            read: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            budget: AtomicU64::new(u64::MAX),
+            stop: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 /// Flushes and forgets a front connection when it ends.
-pub(super) struct FrontGuard(Arc<Usage>, String);
+pub(crate) struct FrontGuard(Arc<Usage>, String);
 impl Drop for FrontGuard {
     fn drop(&mut self) {
         self.0.close_front(&self.1);
@@ -265,13 +288,14 @@ impl Usage {
         self.db.as_ref()
     }
 
-    pub(super) fn open_front(self: &Arc<Self>) -> (String, Arc<Counter>, FrontGuard) {
+    pub(crate) fn open_front(self: &Arc<Self>) -> (String, Arc<Counter>, FrontGuard) {
         let front = crate::crypto::random_hex(32);
         let counter = Arc::new(Counter::default());
         self.live.lock().expect("relay usage").insert(
             front.clone(),
             Live {
                 endpoint: None,
+                issuer: None,
                 counter: counter.clone(),
             },
         );
@@ -280,6 +304,15 @@ impl Usage {
 
     /// The relay admitted `request`: its front connection carries this endpoint from now on.
     pub fn bind(&self, request: &iroh_relay::server::ClientRequest) -> bool {
+        self.bind_held(request, None)
+    }
+
+    /// As `bind`, for a connection a grant admitted under `hold`.
+    pub fn bind_held(
+        &self,
+        request: &iroh_relay::server::ClientRequest,
+        hold: Option<Hold>,
+    ) -> bool {
         let mut headers = request.headers().get_all(FRONT_HEADER).iter();
         let Some(front) = headers.next().and_then(|value| value.to_str().ok()) else {
             return false;
@@ -291,6 +324,10 @@ impl Usage {
         let bound = match self.live.lock().expect("relay usage").get_mut(front) {
             Some(live) if live.endpoint.is_none() => {
                 live.endpoint = Some(endpoint.clone());
+                if let Some(hold) = hold {
+                    live.counter.budget.store(hold.budget, Ordering::Relaxed);
+                    live.issuer = Some(hold.issuer);
+                }
                 true
             }
             _ => false,
@@ -306,6 +343,21 @@ impl Usage {
         let read = live.counter.read.swap(0, Ordering::Relaxed);
         let written = live.counter.written.swap(0, Ordering::Relaxed);
         (read > 0 || written > 0).then_some((endpoint, read, written))
+    }
+
+    /// Closes each grant-admitted connection whose `(issuer, endpoint)` `holds` turns down.
+    pub fn close_unheld(&self, holds: impl Fn(&str, &str) -> bool) -> usize {
+        let live = self.live.lock().expect("relay usage");
+        let mut closed = 0;
+        for live in live.values() {
+            if let (Some(issuer), Some(endpoint)) = (&live.issuer, &live.endpoint)
+                && !holds(issuer, endpoint)
+            {
+                live.counter.stop.notify_one();
+                closed += 1;
+            }
+        }
+        closed
     }
 
     /// Writes what each named connection moved since the last flush.
@@ -383,11 +435,12 @@ fn rewrite_head(bytes: &[u8], end: usize, front: &str) -> Vec<u8> {
     out
 }
 
-/// Copies `from` to `to`, counting the bytes in `count`.
+/// Copies `from` to `to`, counting the bytes in `count`, until `budget` runs out.
 pub(super) async fn pump(
     mut from: impl tokio::io::AsyncRead + Unpin,
     mut to: impl tokio::io::AsyncWrite + Unpin,
     count: &AtomicU64,
+    budget: &AtomicU64,
 ) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut buffer = vec![0u8; 16 * 1024];
@@ -400,6 +453,15 @@ pub(super) async fn pump(
             return;
         }
         count.fetch_add(read as u64, Ordering::Relaxed);
+        let read = read as u64;
+        let left = budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_sub(read))
+            })
+            .unwrap_or_default();
+        if left <= read {
+            return;
+        }
     }
 }
 
@@ -829,13 +891,13 @@ mod tests {
 
     /// Admits anyone and names the endpoint behind each front connection, as the Node's does.
     #[derive(Debug)]
-    struct Metered(Arc<Usage>);
+    struct Metered(Arc<Usage>, Option<Hold>);
     impl iroh_relay::server::AccessControl for Metered {
         async fn on_connect(
             &self,
             request: &iroh_relay::server::ClientRequest,
         ) -> iroh_relay::server::Access {
-            if self.0.bind(request) {
+            if self.0.bind_held(request, self.1.clone()) {
                 iroh_relay::server::Access::Allow
             } else {
                 iroh_relay::server::Access::Deny { reason: None }
@@ -850,9 +912,16 @@ mod tests {
     }
 
     async fn metered_relay(usage: Arc<Usage>) -> Result<(super::super::RelayServer, String)> {
+        held_relay(usage, None).await
+    }
+
+    async fn held_relay(
+        usage: Arc<Usage>,
+        hold: Option<Hold>,
+    ) -> Result<(super::super::RelayServer, String)> {
         let relay = super::super::spawn_relay(
             "127.0.0.1:0".parse()?,
-            Arc::new(Metered(usage.clone())),
+            Arc::new(Metered(usage.clone(), hold)),
             None,
             NonZeroUsize::new(8),
             usage,
@@ -922,6 +991,78 @@ mod tests {
         .await;
         proxy.abort();
         connected?.map_err(Into::into)
+    }
+
+    /// A connection a grant admitted closes once its grant stops holding, while one admitted
+    /// otherwise stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_closes_when_its_grant_stops_holding() -> Result<()> {
+        let usage = Usage::new(None);
+        let hold = Hold {
+            issuer: "member".into(),
+            budget: u64::MAX,
+        };
+        let (relay, url) = held_relay(usage.clone(), Some(hold)).await?;
+        let result = async {
+            let tls = iroh_relay::tls::CaTlsConfig::default()
+                .client_config(iroh_relay::tls::default_provider())?;
+            let key = iroh::SecretKey::generate();
+            let endpoint = super::super::device_id(&key.public());
+            let _client = iroh_relay::client::ClientBuilder::new(
+                super::super::relay_url(&url)?,
+                key,
+                iroh::dns::DnsResolver::new(),
+            )
+            .tls_client_config(tls)
+            .connect()
+            .await?;
+            let bound = || {
+                usage
+                    .live
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|live| live.endpoint.as_deref() == Some(endpoint.as_str()))
+            };
+            assert!(bound());
+            assert_eq!(usage.close_unheld(|_, _| true), 0, "a grant that holds");
+            assert_eq!(
+                usage.close_unheld(|issuer, held| !(issuer == "member" && held == endpoint)),
+                1
+            );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while bound() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .context("the front kept the connection")?;
+            anyhow::Ok(())
+        }
+        .await;
+        relay.shutdown().await;
+        result
+    }
+
+    #[tokio::test]
+    async fn the_front_stops_a_connection_past_its_budget() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut client, from) = tokio::io::duplex(64);
+        let (to, mut relay) = tokio::io::duplex(64);
+        let (count, budget) = (AtomicU64::new(0), AtomicU64::new(10));
+        client.write_all(&[1; 8]).await.unwrap();
+        let pumped = tokio::spawn(async move {
+            pump(from, to, &count, &budget).await;
+            count.load(Ordering::Relaxed)
+        });
+        let mut buffer = [0; 8];
+        relay.read_exact(&mut buffer).await.unwrap();
+        client.write_all(&[2; 8]).await.unwrap();
+        let moved = tokio::time::timeout(Duration::from_secs(5), pumped)
+            .await
+            .expect("the pump stops once the budget is spent")
+            .unwrap();
+        assert_eq!(moved, 16);
     }
 
     #[tokio::test(flavor = "multi_thread")]

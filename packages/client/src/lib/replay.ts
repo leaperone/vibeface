@@ -35,6 +35,12 @@ export function noteNotices(held: Notices | undefined, value: unknown): Notices 
   return held && held.boot === boot && held.n >= (n as number) ? held : { boot, n: n as number }
 }
 
+/**
+ * A check whether the entry caught up sends no notices: one still on its way would make the Node ask for a full
+ * reread every time. Its answer's notices are not noted either, so a notice lost with the connection still shows.
+ */
+export const catchUpParams = (seen: Vector) => ({ vector: { ...seen } })
+
 /** A push names the event it carries; once applied, the next subscribe need not have it replayed. */
 export function absorbPush(seen: Vector, payload: unknown) {
   if (!payload || typeof payload !== 'object') return

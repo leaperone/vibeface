@@ -193,12 +193,51 @@ fn local_networks(addrs: impl IntoIterator<Item = IpAddr>) -> std::collections::
         .collect()
 }
 
-fn interface_networks() -> std::collections::BTreeSet<IpAddr> {
-    local_networks(netdev::get_interfaces().into_iter().flat_map(|interface| {
-        let v4 = interface.ipv4.into_iter().map(|net| IpAddr::V4(net.addr()));
-        let v6 = interface.ipv6.into_iter().map(|net| IpAddr::V6(net.addr()));
-        v4.chain(v6).collect::<Vec<_>>()
-    }))
+/// The network the default route leaves through. Other interfaces, such as container and VM
+/// bridges, come and go without moving this computer; two networks that hand out the same
+/// address still differ by their gateway.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DefaultRoute {
+    interface: String,
+    /// The gateway's MAC when known, else its addresses.
+    gateway: Vec<String>,
+    networks: std::collections::BTreeSet<IpAddr>,
+}
+
+impl DefaultRoute {
+    fn of(
+        interface: String,
+        gateway: Option<&netdev::NetworkDevice>,
+        addrs: impl IntoIterator<Item = IpAddr>,
+    ) -> Self {
+        let gateway = gateway.map_or_else(Vec::new, |device| {
+            if device.mac_addr != netdev::MacAddr::zero() {
+                vec![device.mac_addr.to_string()]
+            } else {
+                let v4 = device.ipv4.iter().map(ToString::to_string);
+                v4.chain(device.ipv6.iter().map(ToString::to_string))
+                    .collect()
+            }
+        });
+        Self {
+            interface,
+            gateway,
+            networks: local_networks(addrs),
+        }
+    }
+
+    fn current() -> Self {
+        let Ok(interface) = netdev::get_default_interface() else {
+            return Self::default();
+        };
+        let v4 = interface.ipv4.iter().map(|net| IpAddr::V4(net.addr()));
+        let v6 = interface.ipv6.iter().map(|net| IpAddr::V6(net.addr()));
+        Self::of(
+            interface.name.clone(),
+            interface.gateway.as_ref(),
+            v4.chain(v6),
+        )
+    }
 }
 
 /// Whether a wall clock that moved `wall` while the monotonic clock moved `monotonic` slept.
@@ -249,25 +288,25 @@ fn selected_addr(connection: &Connection) -> Option<TransportAddr> {
 
 /// Waits on `watcher` and the clocks until the Net is gone. A change waits a moment for the
 /// updates that follow it, and changes the watcher reports come at most every few seconds.
-/// Only the interface networks count as addresses: the endpoint's reflexive ones flap on a
-/// public host and would cut sessions every few seconds.
+/// Only the default route counts as addresses: the endpoint's reflexive ones flap on a public
+/// host and would cut sessions every few seconds.
 async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = EndpointAddr>) {
     let relays =
         |addr: &EndpointAddr| -> HashSet<RelayUrl> { addr.relay_urls().cloned().collect() };
-    let mut seen = (interface_networks(), relays(&watcher.get()));
+    let mut seen = (DefaultRoute::current(), relays(&watcher.get()));
     let mut tick = tokio::time::interval(WAKE_CHECK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clocks = (SystemTime::now(), Instant::now());
     let mut pending: Option<(ChangeSource, tokio::time::Instant)> = None;
-    let mut fired: Option<(ChangeSource, tokio::time::Instant)> = None;
+    let mut fired: Option<tokio::time::Instant> = None;
     loop {
         let due = pending.map(|(_, at)| at);
         let source = tokio::select! {
             updated = watcher.updated() => {
                 let Ok(addr) = updated else { return };
-                let next = (interface_networks(), relays(&addr));
+                let next = (DefaultRoute::current(), relays(&addr));
                 let source = if next.0 != seen.0 {
-                    tracing::info!(event = "net.addresses", networks = ?next.0, "this Node's networks changed");
+                    tracing::info!(event = "net.addresses", route = ?next.0, "this Node's network changed");
                     Some(ChangeSource::Addresses)
                 } else if next.1 != seen.1 && !seen.1.is_empty() {
                     Some(ChangeSource::HomeRelay)
@@ -275,14 +314,10 @@ async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = E
                     None
                 };
                 seen = next;
-                let now = tokio::time::Instant::now();
                 if let Some(source) = source
                     && pending.is_none()
-                    && !settling_after_wake(fired, now)
                 {
-                    let settle = now + CHANGE_SETTLE;
-                    let at = fired.map_or(settle, |(_, fired)| settle.max(fired + CHANGE_GAP));
-                    pending = Some((source, at));
+                    pending = Some((source, change_due(fired, tokio::time::Instant::now())));
                 }
                 None
             }
@@ -294,6 +329,7 @@ async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = E
                 let wall = now.0.duration_since(clocks.0).unwrap_or_default();
                 let woke = slept(wall, now.1 - clocks.1);
                 clocks = now;
+                // A wake reconnects everything, so a change still waiting is part of it.
                 woke.then(|| {
                     pending = None;
                     ChangeSource::Wake
@@ -306,17 +342,18 @@ async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = E
             return;
         }
         net.network_changed(source).await;
-        fired = Some((source, tokio::time::Instant::now()));
+        fired = Some(tokio::time::Instant::now());
     }
 }
 
-/// Whether a change seen at `now` belongs to the wake handled last: the new network's
-/// addresses arrive in the seconds after the computer wakes.
-fn settling_after_wake(
-    fired: Option<(ChangeSource, tokio::time::Instant)>,
+/// When a change seen at `now` is handled: after it settles, and no sooner than `CHANGE_GAP`
+/// after the last round, wake included, so a network that comes up after a wake still counts.
+fn change_due(
+    fired: Option<tokio::time::Instant>,
     now: tokio::time::Instant,
-) -> bool {
-    fired.is_some_and(|(source, at)| source == ChangeSource::Wake && now < at + CHANGE_GAP)
+) -> tokio::time::Instant {
+    let settle = now + CHANGE_SETTLE;
+    fired.map_or(settle, |fired| settle.max(fired + CHANGE_GAP))
 }
 
 /// A relay token file holds 64 hex characters.
@@ -1417,8 +1454,9 @@ async fn front_connection(
     let (from_relay, to_relay) = relay.split();
     // Either side ending closes both, so a half-closed peer keeps no share.
     tokio::select! {
-        _ = relay::pump(from_client, to_relay, &counter.read) => {}
-        _ = relay::pump(from_relay, to_client, &counter.written) => {}
+        _ = relay::pump(from_client, to_relay, &counter.read, &counter.budget) => {}
+        _ = relay::pump(from_relay, to_client, &counter.written, &counter.budget) => {}
+        _ = counter.stop.notified() => {}
     }
 }
 
@@ -1743,16 +1781,44 @@ mod tests {
     }
 
     #[test]
-    fn changes_right_after_a_wake_belong_to_it() {
-        let at = tokio::time::Instant::now();
-        let wake = Some((ChangeSource::Wake, at));
-        assert!(settling_after_wake(wake, at + CHANGE_GAP / 2));
-        assert!(!settling_after_wake(wake, at + CHANGE_GAP));
-        assert!(!settling_after_wake(
-            Some((ChangeSource::Addresses, at)),
-            at + CHANGE_GAP / 2
-        ));
-        assert!(!settling_after_wake(None, at));
+    fn a_change_right_after_a_wake_waits_for_the_gap_and_is_not_dropped() {
+        let wake = tokio::time::Instant::now();
+        let joined = wake + Duration::from_secs(3);
+        assert_eq!(
+            change_due(Some(wake), joined),
+            wake + CHANGE_GAP,
+            "a Wi-Fi joined 3 s after waking offline is handled once the gap ends"
+        );
+        let later = wake + CHANGE_GAP * 2;
+        assert_eq!(change_due(Some(wake), later), later + CHANGE_SETTLE);
+        assert_eq!(change_due(None, wake), wake + CHANGE_SETTLE);
+    }
+
+    #[test]
+    fn only_the_default_route_and_its_gateway_count() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let gateway = |mac: [u8; 6]| netdev::NetworkDevice {
+            mac_addr: netdev::MacAddr::from_octets(mac),
+            ipv4: vec!["192.168.1.1".parse().unwrap()],
+            ipv6: Vec::new(),
+        };
+        let home = DefaultRoute::of("en0".into(), Some(&gateway([1; 6])), [ip("192.168.1.8")]);
+        assert_ne!(
+            home,
+            DefaultRoute::of("en0".into(), Some(&gateway([2; 6])), [ip("192.168.1.8")]),
+            "another router handing out the same address is another network"
+        );
+        assert_ne!(
+            home,
+            DefaultRoute::of("en5".into(), Some(&gateway([1; 6])), [ip("192.168.1.8")])
+        );
+        let unresolved =
+            DefaultRoute::of("en0".into(), Some(&gateway([0; 6])), [ip("192.168.1.8")]);
+        assert_eq!(
+            unresolved.gateway,
+            ["192.168.1.1"],
+            "without a MAC the gateway address counts"
+        );
     }
 
     #[test]

@@ -348,6 +348,12 @@ impl Notices {
         json!({"boot":self.boot,"n":*n})
     }
 }
+
+/// A whole-network reread push, whatever notice count it carries.
+#[cfg(test)]
+pub(crate) fn is_reread(payload: &Value) -> bool {
+    payload["type"] == "changed" && payload.get("conversation_id").is_none()
+}
 pub struct Runtime {
     pub config: Config,
     pub delivery: crate::delivery::Delivery,

@@ -103,7 +103,8 @@ impl LanEndpoint {
         self.endpoint.network_change().await;
     }
 
-    /// Makes `relay` this endpoint's relay with its grant, replacing an older grant.
+    /// Makes `relay` this endpoint's relay with its grant. A held credential is replaced only
+    /// once the relay turned it down or it expired.
     async fn use_relay(&self, relay: RelayHint<'_>) -> Result<RelayUrl, LanError> {
         let url: RelayUrl = relay
             .url
@@ -118,20 +119,21 @@ impl LanEndpoint {
                 .iter()
                 .any(|status| status.url() == &url && status.auth_denied_reason().is_some())
         };
-        let changed = {
+        let change = {
             let mut relays = self.relays.lock().expect("relay credentials");
-            let held = relays.get(&url);
-            let keep = held == Some(&token)
-                || (!denied && keeps_grant(held.cloned().flatten().as_deref(), now_ms()));
-            if !keep {
+            let change = relay_change(relays.get(&url), &token, denied, now_ms());
+            if change.is_some() {
                 relays.insert(url.clone(), token.clone());
             }
-            !keep
+            change
         };
-        if changed {
-            // A relay connection keeps the credential it opened with, so a new one reconnects
-            // it and drops every native session going through it.
-            self.endpoint.remove_relay(&url).await;
+        if let Some(change) = change {
+            if let Some(reason) = change.reason() {
+                // A relay connection keeps the credential it opened with, so a new one
+                // reconnects it and drops every native session going through it.
+                tracing::info!(event = "lan.relay_credential_replaced", %url, reason, "replacing the relay credential reconnects its sessions");
+                self.endpoint.remove_relay(&url).await;
+            }
             let config = RelayConfig::new(url.clone(), None);
             let config = match token {
                 Some(token) => config.with_auth_token(token),
@@ -198,9 +200,6 @@ pub async fn lan_connect(
         .await
 }
 
-/// A grant with less than this left is replaced by the newer one the app holds.
-const GRANT_RENEW_MS: u64 = 3_600_000;
-
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -217,10 +216,48 @@ fn grant_expiry_ms(token: &str) -> Option<u64> {
     serde_json::from_slice::<serde_json::Value>(&payload).ok()?["expires_at_ms"].as_u64()
 }
 
-/// Whether the held grant has over an hour left: replacing it would reconnect the relay.
-fn keeps_grant(held: Option<&str>, now_ms: u64) -> bool {
-    held.and_then(grant_expiry_ms)
-        .is_some_and(|expires| expires > now_ms.saturating_add(GRANT_RENEW_MS))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayChange {
+    /// The relay is new to this endpoint.
+    Added,
+    /// The relay turned the held credential down.
+    Denied,
+    /// The held grant expired.
+    Expired,
+}
+
+impl RelayChange {
+    /// Why the relay reconnects; `None` when nothing was connected with the old credential.
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Added => None,
+            Self::Denied => Some("denied"),
+            Self::Expired => Some("expired"),
+        }
+    }
+}
+
+/// Whether `token` replaces the `held` credential of a relay. Replacing one reconnects the
+/// relay and every session on it, so a held one that still admits stays.
+fn relay_change(
+    held: Option<&Option<String>>,
+    token: &Option<String>,
+    denied: bool,
+    now_ms: u64,
+) -> Option<RelayChange> {
+    let Some(held) = held else {
+        return Some(RelayChange::Added);
+    };
+    if held == token {
+        return None;
+    }
+    if denied {
+        return Some(RelayChange::Denied);
+    }
+    held.as_deref()
+        .and_then(grant_expiry_ms)
+        .is_some_and(|expires| expires <= now_ms)
+        .then_some(RelayChange::Expired)
 }
 
 fn hex_id(bytes: &[u8]) -> String {
@@ -430,20 +467,33 @@ impl LanStream {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_grant_with_over_an_hour_left_is_kept() {
+    fn a_held_credential_is_replaced_only_when_denied_or_expired() {
+        use super::RelayChange::*;
         use base64::Engine as _;
         let grant = |expires: u64| {
             let payload = format!(r#"{{"v":1,"expires_at_ms":{expires}}}"#);
-            format!(
+            Some(format!(
                 "{}.signature",
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
-            )
+            ))
         };
         let now = 1_000_000_000;
-        assert!(super::keeps_grant(Some(&grant(now + 2 * 3_600_000)), now));
-        assert!(!super::keeps_grant(Some(&grant(now + 1_800_000)), now));
-        assert!(!super::keeps_grant(Some("operator-token"), now));
-        assert!(!super::keeps_grant(None, now));
+        let newer = grant(now + 24 * 3_600_000);
+        let change =
+            |held: Option<String>, denied| super::relay_change(Some(&held), &newer, denied, now);
+        assert_eq!(super::relay_change(None, &newer, false, now), Some(Added));
+        assert_eq!(change(newer.clone(), true), None, "the same credential");
+        assert_eq!(
+            change(grant(now + 1_800_000), false),
+            None,
+            "near expiry still admits"
+        );
+        assert_eq!(change(grant(now + 1_800_000), true), Some(Denied));
+        assert_eq!(change(Some("operator-token".into()), true), Some(Denied));
+        assert_eq!(change(Some("operator-token".into()), false), None);
+        assert_eq!(change(grant(now), false), Some(Expired));
+        assert_eq!(change(None, false), None, "a relay that admits without one");
+        assert_eq!(Added.reason(), None, "nothing to disconnect");
     }
 
     use super::*;
