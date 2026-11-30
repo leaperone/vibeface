@@ -431,7 +431,7 @@ mod tests {
                 Ok(())
             }).await?;
             let mut session = Session { device_id:admin.device_id()?,transport:None,cookie:None,
-                subscribed:None,observation:None,operator:false };
+                subscribed:None,replay:Default::default(),observation:None,operator:false };
             async fn rpc(node: &std::sync::Arc<crate::runtime::Runtime>, session: &mut Session, params: Value) -> Result<Value> {
                 dispatch(node, session, command::decode_client("rpc", command::Params::new(params)?)).await
             }
@@ -445,7 +445,7 @@ mod tests {
             // Dropping the first Session simulates a disconnected transport with no baseline cache.
             drop(session);
             let mut session = Session { device_id:admin.device_id()?,transport:None,cookie:None,
-                subscribed:None,observation:None,operator:false };
+                subscribed:None,replay:Default::default(),observation:None,operator:false };
             assert_eq!(rpc(&node, &mut session, request.clone()).await?,
                 json!({"unchanged":true,"snapshot_id":first["snapshot_id"]}));
             assert!(session.observation.is_some());

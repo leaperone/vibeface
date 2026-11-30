@@ -161,7 +161,8 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 
 - 版本、操作系统、CPU 架构和设备编号；
 - 本机配置摘要，包括项目目录数量、已启用的 Agent 和会话扫描状态，不导出配置文件全文；
-- 写入状态、冲突数量和每台对端的连通情况：`reachable`、`synced_ms`、`path`（`direct` 或 `relay`）、`rtt_ms`，以及本次启动以来的 `path_changes` 和 `disconnects`。这两项只统计本机拨给该对端的同步（SYNC）连接，一次断网只计一次：`path_changes` 是这些连接所选路径在直连和中继之间切换的次数；`disconnects` 是这些连接因对端关闭、空闲超时或网络中断而结束的次数，本机主动关闭或丢弃的不计，对端拨进来的连接也不计；
+- 写入状态、冲突数量和每台对端的连通情况：`reachable`、`synced_ms`、`path`（`direct` 或 `relay`）、`rtt_ms`，以及本次启动以来的 `path_changes` 和 `disconnects`。这两项只统计本机拨给该对端的同步（SYNC）连接，一次断网只计一次：`path_changes` 是这些连接换到另一条路径的次数，直连换了地址也算；`disconnects` 是这些连接因对端关闭、空闲超时或网络中断而结束的次数，本机主动关闭或丢弃的不计，对端拨进来的连接也不计；另有 `redials`（第一次之后又拨的同步连接数）和 `last_error`（同步仍失败时最近一次的原因）；
+- `network`：home relay 及其是否已连接（`home_relays`），本次启动以来最近一次网络变化的时间和来源（`last_change`，来源为 `addresses`、`home_relay` 或 `wake`）；
 - `health`：与 `vibeface health --json` 相同的健康检查结果；
 - 分诊预算的已用额度、上限、下次尝试时间，以及待审阅、处理中和结果未知的事件数；
 - 时间范围内的 `node.log` 记录（最多 20000 条，已脱敏）和 `service.stderr.log` 最后 50 行。

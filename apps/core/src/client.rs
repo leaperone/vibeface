@@ -278,6 +278,8 @@ struct Session {
     cookie: Option<String>,
     /// Set by `subscribe` to the management permission the device had then.
     subscribed: Option<bool>,
+    /// Changes `subscribe` found the client missed, pushed before live ones.
+    replay: std::collections::VecDeque<Value>,
     observation: Option<crate::runtime::ObservationGuard>,
     /// The owner at this computer over the owner-only maintenance socket; see `operator_call`.
     operator: bool,
@@ -621,6 +623,7 @@ pub async fn serve_join(node: Arc<Runtime>, connection: Connection, remote: Stri
                 transport: None,
                 cookie: None,
                 subscribed: None,
+                replay: Default::default(),
                 observation: None,
                 operator: false,
             };
@@ -674,6 +677,7 @@ async fn serve_session_with_heartbeat(
         transport: Some(transport),
         cookie,
         subscribed: None,
+        replay: Default::default(),
         observation: None,
         operator: false,
     };
@@ -708,6 +712,15 @@ async fn serve_session_with_heartbeat(
             {
                 pushes.start(&node, &session, principal, json!({"type":"resync"}));
                 resync_pending = false;
+                session.replay.clear();
+            }
+            if session.subscribed.is_some()
+                && pushes.is_empty()
+                && !session.replay.is_empty()
+                && let Some(principal) = authority.current(&node, &session)?
+                && let Some(payload) = session.replay.pop_front()
+            {
+                pushes.start(&node, &session, principal, payload);
             }
             if let Some(completed) = calls.take_deferred()
                 && let Some(response) = calls.deliver(&node, &mut session, &authority, completed)?
@@ -764,7 +777,7 @@ async fn serve_session_with_heartbeat(
                     send_value(&mut socket, &mut channel, &push).await?;
                 }
             }
-            event = events.recv(), if session.subscribed.is_some() && pushes.is_empty() && authority.ready(&node)? => {
+            event = events.recv(), if session.subscribed.is_some() && session.replay.is_empty() && pushes.is_empty() && authority.ready(&node)? => {
                 let Some(principal) = authority.current(&node, &session)? else {
                     resync_pending = true;
                     continue;
@@ -1077,7 +1090,13 @@ async fn dispatch_inner(
             if behind {
                 node.wake_sync_all();
             }
-            Ok(json!({"subscribed":true,"vector":vector,"behind":behind}))
+            let replay = match params["vector"].as_object() {
+                Some(seen) => missed(node, &principal.network_id, seen, &vector).await?,
+                None => Replay::None,
+            };
+            let kind = replay.kind();
+            session.replay = replay.into_pushes();
+            Ok(json!({"subscribed":true,"vector":vector,"behind":behind,"replay":kind}))
         }
         ClientCommand::Rpc(params) => {
             let principal = match display_principal {
@@ -1164,6 +1183,15 @@ async fn dispatch_inner(
                 json!({"entrances":node.entrances(&principal.network_id).await?,
                 "gateways":node.mesh_gateways().await?}),
             )
+        }
+        ClientCommand::RelayGrant(params) => {
+            let params = params.into_value();
+            let principal = principal(node, session).await?;
+            ensure!(
+                principal.source == "membership",
+                "only a member device gets a relay grant"
+            );
+            node.relay_grant(text(&params, "endpoint")?).await
         }
         ClientCommand::JoinCheck(params) => {
             let params = params.into_value();
@@ -1692,13 +1720,112 @@ pub(crate) async fn approve_join(
 /// Queued changes past which a session asks its client to re-read instead.
 const PUSH_BURST: usize = 32;
 
+/// What a resubscribing client missed while it was away.
+enum Replay {
+    None,
+    Events(Vec<Value>),
+    Resync,
+}
+
+impl Replay {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Events(_) => "events",
+            Self::Resync => "resync",
+        }
+    }
+
+    fn into_pushes(self) -> std::collections::VecDeque<Value> {
+        match self {
+            Self::None => Default::default(),
+            Self::Events(changes) => changes.into(),
+            Self::Resync => [json!({"type":"resync"})].into(),
+        }
+    }
+}
+
+/// The changes past `seen`, the vector a client already showed, up to `heads`; more than
+/// `PUSH_BURST` of them are cheaper as one re-read. An author the client lists nothing of counts
+/// from its first event.
+async fn missed(
+    node: &Runtime,
+    network: &str,
+    seen: &serde_json::Map<String, Value>,
+    heads: &std::collections::BTreeMap<String, u64>,
+) -> Result<Replay> {
+    let behind: Vec<(String, u64)> = heads
+        .iter()
+        .filter_map(|(author, head)| {
+            let have = seen.get(author).and_then(Value::as_u64).unwrap_or(0);
+            (have < *head).then(|| (author.clone(), have))
+        })
+        .collect();
+    let count: u64 = behind
+        .iter()
+        .map(|(author, have)| heads[author] - have)
+        .sum();
+    if count == 0 {
+        return Ok(Replay::None);
+    }
+    if count > PUSH_BURST as u64 {
+        return Ok(Replay::Resync);
+    }
+    let network = network.to_owned();
+    node.store
+        .read("subscribe_replay", move |store| {
+            let mut changes = Vec::new();
+            for (author, have) in behind {
+                for signed in store.events_from(&network, &author, have + 1, PUSH_BURST)? {
+                    let event: crate::model::Event = serde_json::from_str(&signed.canonical_body)?;
+                    changes.push(json!({"type":"changed","conversation_id":event.scope_id,
+                        "event_hash":signed.hash,"author":event.author,"seq":event.seq}));
+                }
+            }
+            Ok(if changes.len() > PUSH_BURST {
+                Replay::Resync
+            } else {
+                Replay::Events(changes)
+            })
+        })
+        .await
+}
+
 /// A conversation change goes out as the records it touched; one this session cannot build
 /// asks the client to re-read that conversation.
 async fn pushed(node: &Runtime, network: &str, client: &str, payload: Value) -> Value {
     if payload["type"] != "changed" || !payload["conversation_id"].is_string() {
         return payload;
     }
-    match node.changed_records(network, client, &payload).await {
+    let mut pushed = conversation_push(node, network, client, &payload).await;
+    // The client advances its vector by the event a push carries.
+    if let Some(hash) = payload["event_hash"].as_str() {
+        let (author, seq) = match (payload.get("author"), payload.get("seq")) {
+            (Some(author), Some(seq)) => (author.clone(), seq.clone()),
+            _ => event_position(node, network, hash).await,
+        };
+        pushed["author"] = author;
+        pushed["seq"] = seq;
+    }
+    pushed
+}
+
+async fn event_position(node: &Runtime, network: &str, hash: &str) -> (Value, Value) {
+    let (network, hash) = (network.to_owned(), hash.to_owned());
+    node.store
+        .read("push_event_position", move |store| {
+            let Some(envelope) = store.event(&network, &hash)? else {
+                return Ok((Value::Null, Value::Null));
+            };
+            let event: crate::model::Event = serde_json::from_str(&envelope.canonical_body)?;
+            Ok((json!(event.author), json!(event.seq)))
+        })
+        .await
+        .unwrap_or((Value::Null, Value::Null))
+}
+
+async fn conversation_push(node: &Runtime, network: &str, client: &str, payload: &Value) -> Value {
+    match node.changed_records(network, client, payload).await {
         Ok(Some(records)) => records,
         Ok(None) => json!({"type":"changed","conversation_id":payload["conversation_id"]}),
         Err(error) => {
@@ -1831,6 +1958,7 @@ async fn operator_call(node: &Arc<Runtime>, input: ClientInput) -> Result<Value>
         transport: None,
         cookie: None,
         subscribed: None,
+        replay: Default::default(),
         observation: None,
         operator: true,
     };
@@ -2714,9 +2842,134 @@ mod tests {
             transport: None,
             cookie: None,
             subscribed: None,
+            replay: Default::default(),
             observation: None,
             operator: false,
         }
+    }
+
+    /// A client that resubscribes with the vector it showed gets what it missed: the events
+    /// themselves, each carrying its author and seq, or one resync when there are too many.
+    /// Only a member gets a relay grant; a Node that runs no relay grants nothing.
+    #[tokio::test]
+    async fn resubscribing_replays_missed_events_and_relay_grants_need_a_member() -> Result<()> {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.artifacts")
+            .join(format!("subscribe-replay-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let identity = LocalIdentity::generate();
+        let config = crate::config::Config::local("127.0.0.1:0".parse()?, vec![], false);
+        initialize_node(&dir, &config, &identity)?;
+        let node = Arc::new(Runtime::open(&dir).await?);
+        let result = async {
+            node.install_membership(identity.sign_network_fixture(1, vec![identity.device_id()?])?)
+                .await?;
+            let network = identity.fixture_network_id()?;
+            let author = identity.device_id()?;
+            let create = |count: usize| {
+                let (identity, network) = (identity.clone(), network.clone());
+                node.store.call("replay.fixture", move |store| {
+                    for _ in 0..count {
+                        let scope = uuid::Uuid::new_v4().to_string();
+                        let owner =
+                            identity.owner_fixture(&network, &scope, &identity.device_id()?)?;
+                        store.create_conversation(
+                            &identity,
+                            &network,
+                            &scope,
+                            "C",
+                            owner,
+                            crate::clock::now_ms(),
+                        )?;
+                    }
+                    Ok(())
+                })
+            };
+            create(2).await?;
+            let head = |node: Arc<Runtime>, network: String, author: String| async move {
+                node.store
+                    .call("replay.heads", move |store| store.heads(&network))
+                    .await
+                    .map(|heads| heads[&author].0)
+            };
+            let seen = head(node.clone(), network.clone(), author.clone()).await?;
+            create(1).await?;
+            let now = head(node.clone(), network.clone(), author.clone()).await?;
+            let mut browser = test_session(identity.fixture_admin().device_id()?);
+            let reply = dispatch_wire_fixture(
+                &node,
+                &mut browser,
+                "subscribe",
+                json!({"vector":{(author.clone()):seen}}),
+            )
+            .await?;
+            assert_eq!(reply["replay"], "events");
+            assert_eq!(browser.replay.len() as u64, now - seen);
+            let mut expected = seen;
+            for change in browser.replay.drain(..) {
+                expected += 1;
+                assert_eq!(
+                    (change["author"].as_str(), change["seq"].as_u64()),
+                    (Some(author.as_str()), Some(expected))
+                );
+                let pushed = pushed(&node, &network, &browser.device_id, change).await;
+                assert_eq!(pushed["author"], author, "{pushed}");
+                assert_eq!(pushed["seq"], expected);
+            }
+            let reply = dispatch_wire_fixture(
+                &node,
+                &mut browser,
+                "subscribe",
+                json!({"vector":{(author.clone()):now}}),
+            )
+            .await?;
+            assert_eq!(reply["replay"], "none");
+            assert!(browser.replay.is_empty());
+            let reply = dispatch_wire_fixture(&node, &mut browser, "subscribe", json!({})).await?;
+            assert_eq!(reply["replay"], "none");
+            create(PUSH_BURST).await?;
+            let reply = dispatch_wire_fixture(
+                &node,
+                &mut browser,
+                "subscribe",
+                json!({"vector":{(author.clone()):now}}),
+            )
+            .await?;
+            assert_eq!(reply["replay"], "resync");
+            assert_eq!(
+                Vec::from(browser.replay.clone()),
+                vec![json!({"type":"resync"})]
+            );
+
+            let endpoint = LocalIdentity::generate().device_id()?;
+            assert_eq!(
+                dispatch_wire_fixture(
+                    &node,
+                    &mut browser,
+                    "relay_grant",
+                    json!({"endpoint":endpoint})
+                )
+                .await?,
+                json!({"relay_url":null,"grant":null})
+            );
+            let mut stranger = test_session(LocalIdentity::generate().device_id()?);
+            assert!(
+                dispatch_wire_fixture(
+                    &node,
+                    &mut stranger,
+                    "relay_grant",
+                    json!({"endpoint":endpoint})
+                )
+                .await
+                .is_err()
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        node.shutdown().await;
+        drop(node);
+        let _ = std::fs::remove_dir_all(dir);
+        result
     }
 
     /// A ticket entry known only by device ID, found on the mesh or through relays.

@@ -186,6 +186,16 @@ pub struct Health {
     /// Present while the mesh runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshHealth>,
+    /// Present while the Node's network runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkHealth>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkHealth {
+    pub home_relays: Vec<crate::net::HomeRelay>,
+    /// The latest network change since this Node started.
+    pub last_change: Option<crate::net::NetworkChange>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,6 +219,10 @@ pub struct PeerHealth {
     pub path_changes: u32,
     /// Dialed connections that closed without this Node closing them, since it started.
     pub disconnects: u32,
+    /// Connections dialed again after the first, since this Node started.
+    pub redials: u32,
+    /// Why the latest sync attempt failed, while it is failing.
+    pub last_error: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -546,6 +560,7 @@ async fn connection(runtime: Arc<Runtime>, pending: PathBuf, mut stream: Stream)
             let (records, neighbors) = mesh.counts();
             MeshHealth { records, neighbors }
         }),
+        network: runtime.network_health(),
     };
     let mut response = Response {
         protocol: PROTOCOL,

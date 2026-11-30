@@ -181,6 +181,7 @@ client_commands! {
     LocalAccess("local_access", Params, |params| params) => (Ordered, Enter, false, false, Unavailable, Captured, None);
     Invite("invite", Params, |params| params) => (Ordered, Enter, false, false, Signed, Captured, None);
     Entrances("entrances", Params, |params| params) => (Read, Exempt, false, false, Allowed, Captured, None);
+    RelayGrant("relay_grant", Params, |params| params) => (Read, Exempt, false, false, Allowed, Captured, None);
     JoinCheck("join_check", Params, |params| params) => (Ordered, Exempt, true, false, Allowed, Captured, None);
     Join("join", Params, |params| params) => (Ordered, Enter, true, false, Signed, Captured, None);
     JoinStatus("join_status", Params, |params| params) => (Ordered, Exempt, true, false, JoinStatus, Captured, None);

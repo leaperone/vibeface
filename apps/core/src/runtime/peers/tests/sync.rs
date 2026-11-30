@@ -1,4 +1,6 @@
-use super::super::test_support::{create_input_bot, finish_nodes, node, posted, ready_member_rpc};
+use super::super::test_support::{
+    create_input_bot, finish_nodes, first_sync, node, posted, ready_member_rpc,
+};
 use super::super::*;
 use crate::crypto::LocalIdentity;
 use crate::runtime::test_support::signed_main_input;
@@ -488,4 +490,115 @@ async fn every_local_append_wakes_the_have_notice() -> Result<()> {
     drop(node);
     let _ = std::fs::remove_dir_all(dir);
     result
+}
+
+async fn synced_pair() -> Result<(Arc<Runtime>, Arc<Runtime>, Vec<(Arc<Runtime>, PathBuf)>)> {
+    let (ia, ib) = (LocalIdentity::generate(), LocalIdentity::generate());
+    let state = ia.sign_network_fixture(1, vec![ia.device_id()?, ib.device_id()?])?;
+    let (a, dir_a) = node(&ia).await?;
+    let (b, dir_b) = node(&ib).await?;
+    let nodes = vec![(a.clone(), dir_a), (b.clone(), dir_b)];
+    let started = async {
+        for node in [&a, &b] {
+            node.install_membership(state.clone()).await?;
+            node.start_network().await?;
+        }
+        b.net()?.learn(&a.net()?.addr()).await;
+        first_sync(&b, &ia.device_id()?).await
+    }
+    .await;
+    match started {
+        Ok(()) => Ok((a, b, nodes)),
+        Err(error) => {
+            drop((a, b));
+            Err(finish_nodes(Err(error), nodes).await.unwrap_err())
+        }
+    }
+}
+
+/// A network change closes the stale connection, ends a long backoff and syncs again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_change_redials_and_syncs_within_ten_seconds() -> Result<()> {
+    let (a, b, nodes) = synced_pair().await?;
+    let result = async {
+        let peer = a.identity.device_id()?;
+        let stale = b.net()?.connect(&peer, net::SYNC).await?;
+        let before = {
+            let mut peers = b.sync_peers.lock().expect("sync peers");
+            let entry = peers.get_mut(&peer).context("peer state")?;
+            entry.failures = 5;
+            entry.due = Some(Instant::now() + Duration::from_secs(600));
+            entry.synced_ms
+        };
+        let redials = b.net()?.link_counts(&peer).redials;
+        b.net()?.network_changed(net::ChangeSource::Wake).await;
+        assert!(
+            stale.close_reason().is_some(),
+            "the stale connection closed"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !b
+                .sync_peers
+                .lock()
+                .expect("sync peers")
+                .get(&peer)
+                .is_some_and(|state| state.failures == 0 && state.synced_ms > before)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("sync recovered within 10 s of the network change")?;
+        assert!(
+            b.net()?.link_counts(&peer).redials > redials,
+            "the peer was dialed again"
+        );
+        let health = b.network_health().context("network health")?;
+        assert_eq!(
+            health.last_change.map(|change| change.source),
+            Some(net::ChangeSource::Wake)
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    drop((a, b));
+    finish_nodes(result, nodes).await
+}
+
+/// A request the peer never answered drops every connection to it; one the peer refused keeps
+/// them, since the peer is plainly there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_request_closes_the_peers_connections_but_a_refusal_does_not() -> Result<()> {
+    let (a, b, nodes) = synced_pair().await?;
+    let result = async {
+        let peer = a.identity.device_id()?;
+        let network = a.membership_state().await?.genesis.network_id;
+        let net = b.net()?.clone();
+        let sync = net.connect(&peer, net::SYNC).await?;
+        let rpc = net.connect(&peer, net::RPC).await?;
+        let refused = net
+            .request(
+                &peer,
+                net::SYNC,
+                &json!({"type":"no_such_request","network_id":network}),
+                PEER_TIMEOUT,
+            )
+            .await;
+        assert!(refused.is_err());
+        assert!(sync.close_reason().is_none() && rpc.close_reason().is_none());
+        let hello = b.hello(&network).await?;
+        let unanswered = net
+            .request(&peer, net::SYNC, &hello, Duration::from_nanos(1))
+            .await;
+        assert!(unanswered.is_err_and(|error| net::Unanswered::is(&error)));
+        assert!(sync.close_reason().is_some(), "the SYNC connection closed");
+        assert!(
+            rpc.close_reason().is_some(),
+            "the peer's RPC connection closed too"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    drop((a, b));
+    finish_nodes(result, nodes).await
 }

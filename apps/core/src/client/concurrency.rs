@@ -318,13 +318,14 @@ impl Snapshot {
             cookie: self.cookie,
             operator: self.operator,
             subscribed: None,
+            replay: Default::default(),
             observation: None,
         }
     }
 }
 
 enum Effect {
-    Subscribe(Option<bool>),
+    Subscribe(Option<bool>, std::collections::VecDeque<Value>),
     Observe(Option<crate::runtime::ObservationGuard>),
 }
 
@@ -481,7 +482,10 @@ impl Calls {
                 }
             };
             let effect = match policy.effect {
-                SessionEffect::Subscribe => Some(Effect::Subscribe(request_session.subscribed)),
+                SessionEffect::Subscribe => Some(Effect::Subscribe(
+                    request_session.subscribed,
+                    std::mem::take(&mut request_session.replay),
+                )),
                 SessionEffect::Observe if result.is_ok() => {
                     Some(Effect::Observe(request_session.observation.take()))
                 }
@@ -596,7 +600,10 @@ impl Calls {
             .remove(&completed.id)
             .context("unknown client result")?;
         match completed.effect {
-            Some(Effect::Subscribe(subscribed)) => session.subscribed = subscribed,
+            Some(Effect::Subscribe(subscribed, replay)) => {
+                session.subscribed = subscribed;
+                session.replay = replay;
+            }
             Some(Effect::Observe(observation)) => session.observation = observation,
             None => {}
         }

@@ -149,6 +149,8 @@ pub struct Health {
     pub peers: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

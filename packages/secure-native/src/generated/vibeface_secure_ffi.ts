@@ -109,37 +109,6 @@ export function joinCommit(joiner: string, joinerNonce: string): string /*throws
     }
     }
 
-export async function lanConnect(deviceId: string, addrs: Array<string>, timeoutMs: number, asyncOpts_?: { signal: AbortSignal }): Promise<LanStreamLike> /*throws*/ {
-    const __stack = uniffiIsDebug ? new Error().stack : undefined;
-    try {
-        return await uniffiRustCallAsync(
-            /*rustCaller:*/ uniffiCaller,
-            /*rustFutureFunc:*/ () => {
-                return nativeModule().ubrn_uniffi_vibeface_secure_ffi_fn_func_lan_connect(FfiConverterString.lower(deviceId, nativeModule().rustbuffer_alloc),FfiConverterSequenceString.lower(addrs, nativeModule().rustbuffer_alloc),FfiConverterUInt32.lower(timeoutMs, nativeModule().rustbuffer_alloc)
-                );
-            },
-            /*pollFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_poll_u64,
-            /*cancelFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_cancel_u64,
-            /*completeFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_complete_u64,
-            /*freeFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_free_u64,
-            // Async returns always go through the JS-side converter: the
-            // FFI symbol returns the future handle (u64), and the user-level
-            // RustBuffer comes back via the shared `rust_future_complete_*`
-            // export. The bytes the runtime hands back must be deserialized
-            // here using the per-callable return-type converter.
-            /*liftFunc:*/ FfiConverterTypeLanStream.lift.bind(FfiConverterTypeLanStream),
-            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
-            /*asyncOpts:*/ asyncOpts_,
-            /*errorHandler:*/ FfiConverterTypeSecureError.lift.bind(FfiConverterTypeSecureError)
-        );
-    } catch (__error: any) {
-        if (uniffiIsDebug && __error instanceof Error) {
-            __error.stack = __stack;
-        }
-        throw __error;
-    }
-    }
-
 export async function lanPrepare(asyncOpts_?: { signal: AbortSignal }): Promise<void> /*throws*/ {
     const __stack = uniffiIsDebug ? new Error().stack : undefined;
     try {
@@ -180,6 +149,113 @@ export function lanTagMatches(tag: string, networkId: string, deviceId: string):
             },
             /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
     ));
+    }
+
+/**
+ * Dials the Node at its direct `addrs` and, when given, through `relay_url` with the
+ * `relay_token` grant its `relay_grant` signed for this endpoint; iroh picks the path.
+ */
+export async function nativeConnect(deviceId: string, addrs: Array<string>, relayUrl: string | undefined, relayToken: string | undefined, timeoutMs: number, asyncOpts_?: { signal: AbortSignal }): Promise<LanStreamLike> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_vibeface_secure_ffi_fn_func_native_connect(FfiConverterString.lower(deviceId, nativeModule().rustbuffer_alloc),FfiConverterSequenceString.lower(addrs, nativeModule().rustbuffer_alloc),FfiConverterOptionalString.lower(relayUrl, nativeModule().rustbuffer_alloc),FfiConverterOptionalString.lower(relayToken, nativeModule().rustbuffer_alloc),FfiConverterUInt32.lower(timeoutMs, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_poll_u64,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_cancel_u64,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_complete_u64,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_free_u64,
+            // Async returns always go through the JS-side converter: the
+            // FFI symbol returns the future handle (u64), and the user-level
+            // RustBuffer comes back via the shared `rust_future_complete_*`
+            // export. The bytes the runtime hands back must be deserialized
+            // here using the per-callable return-type converter.
+            /*liftFunc:*/ FfiConverterTypeLanStream.lift.bind(FfiConverterTypeLanStream),
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeSecureError.lift.bind(FfiConverterTypeSecureError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * The device ID of this app's transport key, the `endpoint` a `relay_grant` names.
+ */
+export async function nativeEndpointId(asyncOpts_?: { signal: AbortSignal }): Promise<string> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_vibeface_secure_ffi_fn_func_native_endpoint_id(
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // FFI symbol returns the future handle (u64), and the user-level
+            // RustBuffer comes back via the shared `rust_future_complete_*`
+            // export. The bytes the runtime hands back must be deserialized
+            // here using the per-callable return-type converter.
+            // Borrowed view over foreign memory: the call site owns the free,
+            // as on the sync paths. Unconditional — a no-op where buffers are
+            // already JS-owned.
+            /*liftFunc:*/ (__rb) => {
+                try {
+                    return FfiConverterString.lift(__rb);
+                } finally {
+                    nativeModule().rustbuffer_free(__rb);
+                }
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeSecureError.lift.bind(FfiConverterTypeSecureError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * The app calls this when the phone's network changes, so open connections find a new path.
+ */
+export async function nativeNetworkChange(asyncOpts_?: { signal: AbortSignal }): Promise<void> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_vibeface_secure_ffi_fn_func_native_network_change(
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_poll_void,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_cancel_void,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_complete_void,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_vibeface_secure_ffi_rust_future_free_void,
+            /*liftFunc:*/ (_v) => {},
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeSecureError.lift.bind(FfiConverterTypeSecureError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
     }
 
 export function recoveryOpen(envelope: ArrayBuffer, password: string): ArrayBuffer /*throws*/ {
@@ -1409,14 +1485,20 @@ function uniffiEnsureInitialized() {
     if (nativeModule().ubrn_uniffi_vibeface_secure_ffi_checksum_func_join_commit() !== 48575) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_vibeface_secure_ffi_checksum_func_join_commit");
     }
-    if (nativeModule().ubrn_uniffi_vibeface_secure_ffi_checksum_func_lan_connect() !== 36822) {
-        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_vibeface_secure_ffi_checksum_func_lan_connect");
-    }
     if (nativeModule().ubrn_uniffi_vibeface_secure_ffi_checksum_func_lan_prepare() !== 44721) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_vibeface_secure_ffi_checksum_func_lan_prepare");
     }
     if (nativeModule().ubrn_uniffi_vibeface_secure_ffi_checksum_func_lan_tag_matches() !== 57767) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_vibeface_secure_ffi_checksum_func_lan_tag_matches");
+    }
+    if (nativeModule().ubrn_uniffi_vibeface_secure_ffi_checksum_func_native_connect() !== 52171) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_vibeface_secure_ffi_checksum_func_native_connect");
+    }
+    if (nativeModule().ubrn_uniffi_vibeface_secure_ffi_checksum_func_native_endpoint_id() !== 53659) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_vibeface_secure_ffi_checksum_func_native_endpoint_id");
+    }
+    if (nativeModule().ubrn_uniffi_vibeface_secure_ffi_checksum_func_native_network_change() !== 40170) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_vibeface_secure_ffi_checksum_func_native_network_change");
     }
     if (nativeModule().ubrn_uniffi_vibeface_secure_ffi_checksum_func_recovery_open() !== 37044) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_vibeface_secure_ffi_checksum_func_recovery_open");

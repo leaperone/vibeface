@@ -187,7 +187,8 @@ Node 执行 `codex app-server --listen unix://<socket>`。在 Unix 上，专用 
 | `authenticate` | 可选 `network_id` | 验证成员授权或本机会话；不是成员但在找回目录里做管理设备的，回 `recovery: {status: "waiting", checkpoint, effective_at_ms}` 或 `{status: "stopped", checkpoint}`，`checkpoint` 是该次找回的精确哈希，用于未知结果对账，不透露成员目录 |
 | `directory` | `{}` | 当前签名目录及投影 |
 | `entrances` | `{}` | 地址簿中的签名地址记录，浏览器自行验签 |
-| `subscribe` | 可选 `vector` | 订阅 `changed` 推送；浏览器带已见的版本向量，入口落后时回 `behind: true` 并立即同步 |
+| `subscribe` | 可选 `vector` | 订阅 `changed` 推送；浏览器带已见的版本向量，入口落后时回 `behind: true` 并立即同步。`replay` 说明客户端错过的事件怎么补：`vector` 之后本 Node 已有的事件不超过 32 条时为 `events`，按正常推送路径逐条补发，再推新事件；超过时为 `resync`，只推一次 `{"type":"resync"}`；不带 `vector` 或没有错过时为 `none`。`vector` 里没有的作者从第一条算起 |
+| `relay_grant` | `endpoint` | 只给已验证的成员：本 Node 运行 relay 时签一份只准入 `endpoint` 的 relay 授权（`relay-grant` 域，24 小时有效），回 `{relay_url, grant}`；不运行 relay 时两者都是 `null`。手机 App 用自己传输密钥的设备编号请求，拨号时把 `grant` 作为该 relay 的凭证 |
 | `rpc` | 下节业务对象 | 业务读写 |
 | `delivery` | `{op, ...}` | 独立文件交付通道，见[可选文件交付](#可选文件交付)；不经业务 RPC 或 Agent 工具 |
 | `write_state` | `{}` | 写入状态和本机记下的冲突，见 [写入保护](#写入保护) |
@@ -521,7 +522,17 @@ Node 的写入状态为 `aligning`、`read_only`、`writable` 或 `forked`。只
 5. 本机日志头一变就向已连接的成员发 `{"type":"have", author, seq, hash}`，不论事件经哪条路径写入，对方落后时立即同步。`have` 只播报本机自己的日志头，其他作者的事件靠 Hello 转达。收到的 Hello 带本机没有的头、不同的成员目录摘要或新的一对不同分叉摘要时，也立即同步。空闲连接每 60 秒重新 Hello。一轮有进展但仍有作者落后（例如待补依赖的事件超过暂存上限），或分叉证据还没读完时，立即再同步一轮。对方主动关闭它连来的连接时立即重新同步。与某个成员的同步由成功变为失败或由失败恢复时，向已订阅的客户端推送一条不带会话的 `changed`，客户端据此重读 `nodes`。
 6. `boot` 是对端本次启动的编号。编号变化说明对端重启，本机立即关闭到它的旧连接并重新同步，不等 QUIC 空闲超时。
 
-同步只写入历史和投影，不重新执行历史中的操作。同步失败按退避重试，最长间隔 30 秒。
+同步只写入历史和投影，不重新执行历史中的操作。同步失败按退避重试，最长间隔 30 秒。Hello 只读，10 秒没有回答就算这一轮失败；其他请求仍按 30 秒超时。
+
+### 网络变化
+
+Node 在三种情况下认定网络变了：Endpoint 的直连地址变化，home relay 换了或丢了，以及睡眠唤醒（每 5 秒比较一次墙钟和单调时钟，墙钟多走超过 10 秒）。地址变化写一条 `net.addresses` 日志。同一次变化后 1 秒内的地址和 relay 更新合并处理，地址和 relay 引起的变化最多每 5 秒处理一次，唤醒不受此限。处理时依次：通知 iroh `network_change` 重新探测路径；关闭本 Node 拨出的全部缓存连接；结束所有对端的退避并立即同步，仍在失败的对端保持失败状态，直到同步成功；全网层立即重新入网、立即公告一次（见[全网](#全网)），并立即重选开放 relay。
+
+一个请求没有得到对端的任何回答（超时或流中断）而连接仍未关闭时，关闭这条连接，并关闭本 Node 拨给同一对端的其他 ALPN 连接，下一个请求重新拨号。对端回了错误的请求不关连接。写请求超时仍按结果未知处理，先对账，不当作失败重发。
+
+直连换 IP 也计入 `path_changes`。`vibeface status` 和诊断包的 `network` 给出 `home_relays`（每个 `{url, connected}`）和 `last_change {at_ms, source}`，`source` 为 `addresses`、`home_relay` 或 `wake`；每个对端另有 `redials`（第一次之后再拨的同步连接数）和 `last_error`（同步仍失败时最近一次的原因）。
+
+iroh 1.3 不能在运行中补绑定 socket：未配置 `bind` 时 IPv6 通配地址在启动时绑定失败，之后这次运行就只有 IPv4，mDNS 也不广播 IPv6，重启 Node 才会再试。`bind` 是具体 IP 时，该 IP 从本机消失后 Node 收不到 QUIC 流量，同样要在 IP 回来或改配置后重启。
 
 ### 地址簿
 
@@ -571,6 +582,8 @@ Node 的写入状态为 `aligning`、`read_only`、`writable` 或 `forked`。只
 
 角色只说明一台设备愿意提供什么：`relay {url, access, rate, max_clients, offer?}`、`gateway {url}`、`service {service, offer?}`。采用方先验证：relay 用 `/generate_204` 和真实握手，网关请求 `<url>/api/info` 并核对设备编号；私网和回环地址只在 `network.mesh.allow_private` 时采用。运行 relay 的 Node 经 `configure_relay`（网页**公共转发**、`vibeface relay volunteer on|off`）开放 relay，请邻居从外部探测通过后才宣告 `relay` 角色。
 
+网络变化时不等入网退避和 30 秒的公告间隔：立即向表里记得的 Node 和 bootstrap 节点重新入网，并立即公告一次。立即公告的记录日期按 30 秒间隔往后推，已持有的本机记录日期还在未来时这次不立即公告，以免记录日期越推越远。
+
 `vibeface join` 和本机网页的 `node_join` 先用票据里的直连地址和 home relay，同时在全网表里查发出邀请的 Node，表里没有时问邻居，再加上配置的 relay；入口的 home relay 不开放时带邀请令牌，全网表里查不到入口时，没有配置令牌的 relay 也带邀请令牌。`vibeface status` 的 `Mesh` 和 `vibeface mesh status` 显示全网是否开启、网络名、记录数和邻居数。入网失败按退避重试，不影响个人网络内的功能。
 
 ## 可选文件交付
@@ -619,7 +632,7 @@ P 的 `ready_windows` 表示已耐久收到 Hold 请求，不表示已经揭钥�
 
 ## 通知和自动后续
 
-加密通道推送 `{ "type": "changed", "payload": ... }`。payload 区分历史变更、`manager_progress`、`native_progress`、`write_state` 与失效提醒。本机签名成员目录有变化时（加入、撤销、自行离开、权限变化或同步合并来的新事件），Node 推送一条不带会话的 `changed`，客户端据此重读 `directory`。本机持有的加入请求被提交、揭示随机数、批准、拒绝或撤回时，Node 推送同样不带内容的 `changed`，不含 `join_id` 或状态；管理设备重读 `join_status`，其他成员只重读 `directory`。保存请求的 Node 同时向同步未失败的其他成员 Node 发 `join_changed`，它们各自向本机客户端推送同样的 `changed`，所以连在任何一台 Node 上的管理设备都能立即重读到另一台 Node 持有的请求（`join_status` 不带 `join_id` 时经 `pending_joins` 汇总）。通知只发一次，不重试；当时连不上的 Node 在同步恢复时会推送 `changed`，客户端届时重读。加入请求按 Node 时钟过期，不推送；列表里每条请求都带保存它的 Node 给出的 `expires_at_ms`，客户端在最早的到期时间之后重读，仍未过期就每 5 秒再读，直到它消失。客户端读取 `notifications`，用稳定 `client_id` 确认 `notification_id`，不同浏览器各自确认。会话的历史变更带 `open_works`：Node 现算的该会话仍要本人看的工作，客户端用它整体替换这个会话在任务和待处理里的部分，不自己按到达顺序推断；跨设备同步晚到的旧工作因此不会让后来的失败消失。
+加密通道推送 `{ "type": "changed", "payload": ... }`。由某条事件引起的会话推送带该事件的 `author` 和 `seq`，客户端据此推进自己的版本向量，断线重订阅时带上，由 `subscribe` 补发错过的事件。payload 区分历史变更、`manager_progress`、`native_progress`、`write_state` 与失效提醒。本机签名成员目录有变化时（加入、撤销、自行离开、权限变化或同步合并来的新事件），Node 推送一条不带会话的 `changed`，客户端据此重读 `directory`。本机持有的加入请求被提交、揭示随机数、批准、拒绝或撤回时，Node 推送同样不带内容的 `changed`，不含 `join_id` 或状态；管理设备重读 `join_status`，其他成员只重读 `directory`。保存请求的 Node 同时向同步未失败的其他成员 Node 发 `join_changed`，它们各自向本机客户端推送同样的 `changed`，所以连在任何一台 Node 上的管理设备都能立即重读到另一台 Node 持有的请求（`join_status` 不带 `join_id` 时经 `pending_joins` 汇总）。通知只发一次，不重试；当时连不上的 Node 在同步恢复时会推送 `changed`，客户端届时重读。加入请求按 Node 时钟过期，不推送；列表里每条请求都带保存它的 Node 给出的 `expires_at_ms`，客户端在最早的到期时间之后重读，仍未过期就每 5 秒再读，直到它消失。客户端读取 `notifications`，用稳定 `client_id` 确认 `notification_id`，不同浏览器各自确认。会话的历史变更带 `open_works`：Node 现算的该会话仍要本人看的工作，客户端用它整体替换这个会话在任务和待处理里的部分，不自己按到达顺序推断；跨设备同步晚到的旧工作因此不会让后来的失败消失。
 
 管理进度包含 `conversation_id`、`trigger`、`invocation_id`、`source_node`、递增 `sequence` 和 `progress`，`progress.type` 为 `text_delta`、`text_snapshot`、`status` 或 `tool`。原生进度包含 `conversation_id`、`work_id`、`target_node`、`sequence` 和 `progress`。临时进度不写入事件日志。客户端读取 `conversation` 时，入口为该会话建立有界的只读观察，经 `progress_read` 从负责人和执行节点读取进度。回合状态变化时，该设备在进度环里放一条只在环内的 `job_changed` 提示，观察方收到后让客户端重读会话；它不进事件日志，也不推给本机客户端。
 

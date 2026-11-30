@@ -33,6 +33,7 @@ const PROBE_RETRY_MAX: Duration = Duration::from_secs(1800);
 /// An announced relay is checked from outside again this often.
 const PROBE_AGAIN: Duration = Duration::from_secs(1800);
 const ADOPT_EVERY: Duration = Duration::from_secs(300);
+const GRANT_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 /// Table changes re-rank the relays at most this often.
 const ADOPT_GAP: Duration = Duration::from_secs(60);
 
@@ -324,6 +325,28 @@ impl Runtime {
         Ok(())
     }
 
+    /// A grant for `endpoint`, a member's transport key that is not its member identity, to use
+    /// the relay this Node runs for a day; both `null` when it runs none.
+    pub(crate) async fn relay_grant(&self, endpoint: &str) -> Result<Value> {
+        vibeface_secure::validate_device_id(endpoint)?;
+        let url = self.relay_config().own_relay()?;
+        let (Some(url), true) = (url, self.relay.lock().await.is_some()) else {
+            return Ok(json!({"relay_url":null,"grant":null}));
+        };
+        let grant = RelayGrant {
+            v: 1,
+            relay: self.identity.device_id()?,
+            endpoint: endpoint.to_owned(),
+            expires_at_ms: now_ms() as u64 + GRANT_LIFETIME.as_millis() as u64,
+            max_bytes: None,
+        }
+        .token(|payload| {
+            self.identity
+                .sign_payload(net::relay::GRANT_DOMAIN, payload)
+        })?;
+        Ok(json!({"relay_url":url.to_string(),"grant":grant}))
+    }
+
     /// The relay role this Node announces once a neighbor reached its open relay.
     pub(super) fn relay_role(&self) -> Option<Role> {
         let network = self.relay_config();
@@ -445,6 +468,7 @@ impl Runtime {
         };
         let allow_private = self.config.network.mesh.allow_private;
         let mut changes = mesh.changes();
+        let mut moved = net.network_changes();
         loop {
             let started = Instant::now();
             let own = self.relay_config().own_relay().ok().flatten();
@@ -461,12 +485,19 @@ impl Runtime {
                 Ok(adopted) => tracing::debug!(event = "relay.adopted", count = adopted.len()),
                 Err(error) => tracing::warn!(event = "relay.adopt_failed", %error),
             }
-            tokio::time::sleep_until((started + ADOPT_GAP).into()).await;
+            let wait = async {
+                tokio::time::sleep_until((started + ADOPT_GAP).into()).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(ADOPT_EVERY.saturating_sub(ADOPT_GAP)) => {}
+                    changed = changes.changed() => if changed.is_err() {
+                        tokio::time::sleep(ADOPT_EVERY).await;
+                    },
+                }
+            };
+            // Relays ranked from the old network may not be the best ones from the new.
             tokio::select! {
-                _ = tokio::time::sleep(ADOPT_EVERY.saturating_sub(ADOPT_GAP)) => {}
-                changed = changes.changed() => if changed.is_err() {
-                    tokio::time::sleep(ADOPT_EVERY).await;
-                },
+                _ = wait => {}
+                _ = moved.changed() => {}
             }
         }
     }
@@ -505,6 +536,62 @@ mod tests {
         })
         .await
         .with_context(|| format!("timed out waiting until {what}"))
+    }
+
+    /// A Node running a relay grants one endpoint a day on it; one running none grants nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_grant_admits_only_the_endpoint_it_names() -> Result<()> {
+        let listen: SocketAddr = format!("127.0.0.1:{}", free_port()?).parse()?;
+        let (relaying, dir) = node(NetworkConfig {
+            bind: Some("127.0.0.1:0".parse()?),
+            relay_listen: Some(listen),
+            ..Default::default()
+        })
+        .await?;
+        let (plain, plain_dir) = node(NetworkConfig {
+            bind: Some("127.0.0.1:0".parse()?),
+            ..Default::default()
+        })
+        .await?;
+        let result = async {
+            let endpoint = LocalIdentity::generate().device_id()?;
+            let other = LocalIdentity::generate().device_id()?;
+            let granted = relaying.relay_grant(&endpoint).await?;
+            assert_eq!(granted["relay_url"], format!("http://{listen}/"));
+            let token = granted["grant"].as_str().context("a grant")?;
+            assert!(relaying.grant_admits(token, &endpoint));
+            assert!(
+                !relaying.grant_admits(token, &other),
+                "only the named endpoint"
+            );
+            assert!(
+                !plain.grant_admits(token, &endpoint),
+                "only on this Node's relay"
+            );
+            let grant = RelayGrant::open(
+                token,
+                &relaying.identity.device_id()?,
+                &endpoint,
+                now_ms() as u64,
+            )?;
+            let lifetime = grant.expires_at_ms - now_ms() as u64;
+            assert!(lifetime <= GRANT_LIFETIME.as_millis() as u64 && lifetime > 3_600_000);
+            assert!(relaying.relay_grant("not a device").await.is_err());
+            assert_eq!(
+                plain.relay_grant(&endpoint).await?,
+                json!({"relay_url":null,"grant":null})
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        for node in [&relaying, &plain] {
+            node.stop_network().await;
+            node.shutdown().await;
+        }
+        drop((relaying, plain));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(plain_dir);
+        result
     }
 
     /// B opens its relay; a mesh neighbor reaches it from outside before B announces it.

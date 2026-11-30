@@ -1,9 +1,10 @@
-//! Native outbound LAN transport used by the Rust client and the mobile FFI adapter.
+//! Native outbound transport used by the Rust client and the mobile FFI adapter: direct
+//! addresses and, when given, the Node's relay, with iroh choosing the path.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
     endpoint::{BindError, Connection, RecvStream, SendStream, presets},
 };
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
@@ -32,6 +33,7 @@ pub enum LanError {
     NoAddress,
     TimedOut,
     InvalidDeviceId(String),
+    InvalidRelay(String),
     Transport(String),
 }
 
@@ -42,39 +44,98 @@ impl fmt::Display for LanError {
             Self::Closed => f.write_str("stream closed"),
             Self::FrameTooLarge => f.write_str("frame too large"),
             Self::UnknownFrame => f.write_str("unknown frame"),
-            Self::NoAddress => f.write_str("no LAN address"),
-            Self::TimedOut => f.write_str("LAN connection timed out"),
-            Self::InvalidDeviceId(error) | Self::Transport(error) => f.write_str(error),
+            Self::NoAddress => f.write_str("no address or relay for the Node"),
+            Self::TimedOut => f.write_str("connection to the Node timed out"),
+            Self::InvalidDeviceId(error) | Self::InvalidRelay(error) | Self::Transport(error) => {
+                f.write_str(error)
+            }
         }
     }
 }
 impl std::error::Error for LanError {}
 
+/// The Node's relay and the grant it signed for this endpoint, which its relay needs from a
+/// device outside the personal network.
+#[derive(Clone, Copy, Debug)]
+pub struct RelayHint<'a> {
+    pub url: &'a str,
+    pub token: Option<&'a str>,
+}
+
+/// One endpoint for every dial, so iroh can move live connections to a new path when the
+/// phone changes networks.
 #[derive(Clone)]
 pub struct LanEndpoint {
     endpoint: Endpoint,
+    /// The credential each relay in the map was given; iroh reads it when it first connects.
+    relays: Arc<std::sync::Mutex<HashMap<RelayUrl, Option<String>>>>,
 }
 
 impl LanEndpoint {
     pub async fn bind() -> Result<Self, BindError> {
+        // The port mapper is not compiled into this minimal iroh, and the App Store build keeps
+        // it out; holepunching through the relay still works without it.
         Ok(Self {
             endpoint: Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Disabled)
+                .relay_mode(RelayMode::Custom(RelayMap::empty()))
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
                 .bind()
                 .await?,
+            relays: Default::default(),
         })
     }
 
     #[cfg(test)]
     fn from_endpoint(endpoint: Endpoint) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            relays: Default::default(),
+        }
+    }
+
+    /// The device ID of this endpoint's key, which a Node's relay grant names.
+    pub fn device_id(&self) -> String {
+        hex_id(self.endpoint.id().as_bytes())
+    }
+
+    /// Tells iroh the network may have changed, so it rebinds and finds its paths again.
+    pub async fn network_change(&self) {
+        self.endpoint.network_change().await;
+    }
+
+    /// Makes `relay` this endpoint's relay with its grant, replacing an older grant.
+    async fn use_relay(&self, relay: RelayHint<'_>) -> Result<RelayUrl, LanError> {
+        let url: RelayUrl = relay
+            .url
+            .parse()
+            .map_err(|error| LanError::InvalidRelay(format!("invalid relay URL: {error}")))?;
+        let token = relay.token.map(str::to_owned);
+        let changed = {
+            let mut relays = self.relays.lock().expect("relay credentials");
+            let changed = relays.get(&url) != Some(&token);
+            relays.insert(url.clone(), token.clone());
+            changed
+        };
+        if changed {
+            // A relay connection keeps the credential it opened with.
+            self.endpoint.remove_relay(&url).await;
+            let config = RelayConfig::new(url.clone(), None);
+            let config = match token {
+                Some(token) => config.with_auth_token(token),
+                None => config,
+            };
+            self.endpoint
+                .insert_relay(url.clone(), Arc::new(config))
+                .await;
+        }
+        Ok(url)
     }
 
     pub async fn connect(
         &self,
         device_id: &str,
         addrs: &[String],
+        relay: Option<RelayHint<'_>>,
         timeout: Duration,
     ) -> Result<Arc<LanStream>, LanError> {
         secure::validate_device_id(device_id)
@@ -82,11 +143,14 @@ impl LanEndpoint {
         let id = device_id
             .parse::<EndpointId>()
             .map_err(|error| LanError::InvalidDeviceId(error.to_string()))?;
-        let addrs: Vec<TransportAddr> = addrs
+        let mut addrs: Vec<TransportAddr> = addrs
             .iter()
             .filter_map(|addr| addr.parse().ok())
             .map(TransportAddr::Ip)
             .collect();
+        if let Some(relay) = relay {
+            addrs.push(TransportAddr::Relay(self.use_relay(relay).await?));
+        }
         if addrs.is_empty() {
             return Err(LanError::NoAddress);
         }
@@ -117,8 +181,12 @@ pub async fn lan_connect(
     LanEndpoint::bind()
         .await
         .map_err(|error| LanError::Transport(error.to_string()))?
-        .connect(device_id, addrs, timeout)
+        .connect(device_id, addrs, None, timeout)
         .await
+}
+
+fn hex_id(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn frame(header: [u8; HEADER_BYTES], data: &[u8]) -> Vec<u8> {
