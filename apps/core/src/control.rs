@@ -829,6 +829,7 @@ mod tests {
             write_state: None,
             peers: vec![],
             mesh: None,
+            network: None,
         };
         assert_eq!(
             super::authoritative_core_version(Some(&health)),

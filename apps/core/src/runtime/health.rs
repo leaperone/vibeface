@@ -1675,6 +1675,8 @@ mod tests {
             rtt_ms: None,
             path_changes: 0,
             disconnects: 0,
+            redials: 0,
+            last_error: None,
         };
         let peers = [peer];
         assert!(stalled_peers(&mut state, &peers, after_sleep).is_empty());
@@ -1956,11 +1958,13 @@ mod tests {
             rtt_ms: Some(42),
             path_changes: 3,
             disconnects: 1,
+            redials: 2,
+            last_error: None,
         };
         assert_eq!(
             serde_json::to_value(&peer).unwrap(),
             json!({"device_id":"d","path":"relay","name":"Mac","reachable":true,"synced_ms":1,
-                "rtt_ms":42,"path_changes":3,"disconnects":1})
+                "rtt_ms":42,"path_changes":3,"disconnects":1,"redials":2,"last_error":null})
         );
         let mut state = HealthState::new(0);
         let peers = [peer];
@@ -2000,6 +2004,8 @@ mod tests {
             rtt_ms: None,
             path_changes: 0,
             disconnects: 0,
+            redials: 0,
+            last_error: None,
         };
         let stalls = |peer: crate::maintenance::PeerHealth, baseline: i64, late: i64| {
             let mut state = HealthState::new(baseline);

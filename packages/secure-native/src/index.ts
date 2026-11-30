@@ -180,10 +180,10 @@ export const secure: NativeSecure = {
     new Membership(call(() => ffi.verifyMembership(stateJson, expectedNetwork, now ?? undefined))),
 }
 
-/** The app's way to Nodes on its LAN: one QUIC stream to a Node, and the tags Nodes advertise there. */
+/** The app's way to Nodes: one QUIC stream to a Node over its direct addresses and, when given, its relay with the grant `relay_grant` signed for `endpointId()`; and the tags Nodes advertise on the LAN. */
 export const lan = {
-  async dial(deviceId: string, addrs: string[], timeoutMs: number): Promise<LanStream> {
-    const stream = await ffi.lanConnect(deviceId, addrs, timeoutMs).catch((error) => { throw reason(error) })
+  async dial(deviceId: string, addrs: string[], timeoutMs: number, relay?: { url: string | null; token: string | null }): Promise<LanStream> {
+    const stream = await ffi.nativeConnect(deviceId, addrs, relay?.url ?? undefined, relay?.token ?? undefined, timeoutMs).catch((error) => { throw reason(error) })
     // Freed by the garbage collector: a manual free could race a `recv` still in flight.
     return {
       send: (data) => call(() => stream.send(toBuffer(data))),
@@ -197,4 +197,8 @@ export const lan = {
   names: (tag: string, networkId: string, deviceId: string) => ffi.lanTagMatches(tag, networkId, deviceId),
   /** Binds the QUIC endpoint once, so a dial's time goes to dialing; a failure surfaces on that dial. */
   prepare: () => { ffi.lanPrepare().catch(() => {}) },
+  /** The device ID a `relay_grant` request names for this app's transport key. */
+  endpointId: (): Promise<string> => ffi.nativeEndpointId().catch((error) => { throw reason(error) }),
+  /** Call when the phone's network changes, so open connections move to a new path. */
+  networkChange: () => { ffi.nativeNetworkChange().catch(() => {}) },
 }

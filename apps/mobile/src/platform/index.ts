@@ -1,6 +1,7 @@
 import { AppState, Platform as Native } from 'react-native'
 import { File } from 'expo-file-system'
 import * as DocumentPicker from 'expo-document-picker'
+import * as Network from 'expo-network'
 import * as Notifications from 'expo-notifications'
 import * as SecureStore from 'expo-secure-store'
 import * as Sharing from 'expo-sharing'
@@ -130,6 +131,18 @@ export const mobilePlatform: Platform = {
     return () => subscription.remove()
   },
   foreground: () => AppState.currentState === 'active',
+  onNetworkChange(listener) {
+    let last: string | null = null
+    const subscription = Network.addNetworkStateListener(({ type, isConnected }) => {
+      const now = `${type} ${isConnected}`
+      if (now === last) return
+      last = now
+      try { nativeLan.networkChange() } catch {}
+      listener(isConnected !== false)
+    })
+    return () => subscription.remove()
+  },
+  native: { endpointId: nativeLan.endpointId },
   recoveryStorage: privateFiles.recoveryStorage,
   async saveRecovery(bytes, name) {
     await privateFiles.run(async (current) => {

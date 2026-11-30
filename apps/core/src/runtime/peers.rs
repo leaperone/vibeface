@@ -21,6 +21,9 @@ mod peer_delivery;
 const HELLO_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_LIMIT: Duration = Duration::from_secs(30);
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hello only reads, so a peer that does not answer it this fast is treated as unreachable and
+/// its connections are dropped sooner than a write's timeout would.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOB_CHUNK: usize = 64 * 1024;
 const BLOB_SYNC_BYTES: u64 = 1024 * 1024;
 /// A source that sends nothing for this long while its connection stays open loses the
@@ -169,6 +172,8 @@ pub(super) struct PeerSync {
     confirmed: bool,
     /// What the peer last answered to `capabilities`, kept to show while it is offline.
     capabilities: Option<Value>,
+    /// Why the latest failed sync with the peer failed.
+    last_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -226,14 +231,14 @@ impl iroh_relay::server::AccessControl for RelayAccess {
     ) -> iroh_relay::server::Access {
         let allowed = match self.node.upgrade() {
             Some(node) => match node.relay_admits(request).await {
-                Some(true) => {
+                Some(Admitted::Client(hold)) => {
                     let max = node.relay_config().relay_max_clients;
                     let mut counted = self.counted.lock().expect("relay clients");
                     max.is_none_or(|max| counted.len() < max.get())
-                        && node.volunteer.usage.bind(request)
+                        && node.volunteer.usage.bind_held(request, hold)
                         && counted.insert(request.connection_id())
                 }
-                Some(false) => node.volunteer.usage.bind(request),
+                Some(Admitted::Member) => node.volunteer.usage.bind(request),
                 None => false,
             },
             None => false,
@@ -258,6 +263,15 @@ impl iroh_relay::server::AccessControl for RelayAccess {
             .expect("relay clients")
             .remove(&connection);
     }
+}
+
+/// Who the relay this Node runs admitted.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Admitted {
+    /// This Node or a member Node, which count toward no limit.
+    Member,
+    /// Anyone else, under the grant's hold when a grant admitted it.
+    Client(Option<net::relay::Hold>),
 }
 
 /// Merged states are canonical, so equal histories encode equally.
@@ -363,6 +377,7 @@ impl Runtime {
             router = mesh.accept(router);
         }
         *self.router.lock().await = Some(router.spawn());
+        net.watch_network();
         self.start_relay().await?;
         self.delivery.attach(Arc::downgrade(self))?;
         let bind = self.config.network.bind;
@@ -405,7 +420,35 @@ impl Runtime {
         let node = self.clone();
         self.background_tasks
             .spawn(async move { node.adopt_loop().await })?;
+        let node = self.clone();
+        self.background_tasks
+            .spawn(async move { node.grant_sweep_loop().await })?;
+        let node = self.clone();
+        self.background_tasks
+            .spawn(async move { node.network_loop().await })?;
         Ok(())
+    }
+
+    /// Syncs with every peer again as soon as the network changes.
+    async fn network_loop(self: Arc<Self>) {
+        let Ok(net) = self.net().cloned() else { return };
+        let mut changes = net.network_changes();
+        while changes.changed().await.is_ok() {
+            self.retry_peers_now();
+        }
+    }
+
+    /// Ends every peer's backoff: failures from the old network say nothing about the new one.
+    /// A failing peer stays failing until a sync reaches it.
+    pub(super) fn retry_peers_now(&self) {
+        let mut peers = self.sync_peers.lock().expect("sync peers");
+        for entry in peers.values_mut() {
+            entry.failures = entry.failures.min(1);
+            entry.due = Some(Instant::now());
+            entry.rerun |= entry.running;
+        }
+        drop(peers);
+        self.sync_wakeup.notify_one();
     }
 
     pub(super) async fn stop_network(&self) {
@@ -423,9 +466,9 @@ impl Runtime {
         }
     }
 
-    /// `None` when the relay refuses the request's device; otherwise whether its connection
-    /// counts toward `relay_max_clients`.
-    async fn relay_admits(&self, request: &iroh_relay::server::ClientRequest) -> Option<bool> {
+    /// `None` when the relay refuses the request's device; a client counts toward
+    /// `relay_max_clients`.
+    async fn relay_admits(&self, request: &iroh_relay::server::ClientRequest) -> Option<Admitted> {
         let device = net::device_id(&request.endpoint_id());
         let relay = self.relay_config();
         if relay.relay_blocked.contains(&device) {
@@ -434,10 +477,19 @@ impl Runtime {
         if self.identity.device_id().is_ok_and(|own| own == device)
             || self.member_node(&device).await.is_ok()
         {
-            return Some(false);
+            return Some(Admitted::Member);
+        }
+        // An open relay admits everyone, so no grant limits what it does.
+        if relay.relay_open {
+            return Some(Admitted::Client(None));
         }
         let granted = match request.auth_token() {
-            Some(token) if RelayGrant::is_grant(&token) => self.grant_admits(&token, &device),
+            Some(token) if RelayGrant::is_grant(&token) => {
+                return self
+                    .grant_admits(&token, &device)
+                    .await
+                    .map(|hold| Admitted::Client(Some(hold)));
+            }
             Some(token) => {
                 relay
                     .relay_operator_token
@@ -455,7 +507,7 @@ impl Runtime {
             }
             None => false,
         };
-        (relay.relay_open || granted).then_some(true)
+        granted.then_some(Admitted::Client(None))
     }
 
     async fn removed_here(&self, device: &str) -> bool {
@@ -1111,12 +1163,14 @@ impl Runtime {
                         match &result {
                             Ok(more) => {
                                 entry.failures = 0;
+                                entry.last_error = None;
                                 entry.synced_ms = Some(now_ms());
                                 entry.due = Some(Instant::now() + HELLO_INTERVAL);
                                 entry.rerun |= *more;
                             }
                             Err(error) => {
                                 entry.failures = entry.failures.saturating_add(1);
+                                entry.last_error = Some(crate::logging::scrub(&format!("{error:#}")));
                                 let wait = Duration::from_secs(1 << entry.failures.min(5));
                                 entry.due = Some(Instant::now() + wait.min(RETRY_LIMIT));
                                 tracing::debug!(%peer, %error, "sync with peer pending");
@@ -1153,7 +1207,7 @@ impl Runtime {
     pub(super) async fn sync_peer(self: &Arc<Self>, network: &str, peer: &str) -> Result<bool> {
         let net = self.net()?.clone();
         let ours = self.hello(network).await?;
-        let theirs = match net.request(peer, net::SYNC, &ours, PEER_TIMEOUT).await {
+        let theirs = match net.request(peer, net::SYNC, &ours, PROBE_TIMEOUT).await {
             Ok(reply) => reply,
             Err(error) => {
                 if self
@@ -1613,10 +1667,7 @@ impl Runtime {
         }
         self.schedule_wakeup.notify_one();
         tracing::info!(event = "sync.write_state", state = ?to, "write state changed");
-        let _ = self.events.send(Update {
-            network_id: network.into(),
-            payload: json!({"type":"write_state","state":to}),
-        });
+        self.publish_notice(network, json!({"type":"write_state","state":to}));
         true
     }
 
@@ -1656,9 +1707,20 @@ impl Runtime {
                     rtt_ms,
                     path_changes: counts.path_changes,
                     disconnects: counts.disconnects,
+                    redials: counts.redials,
+                    last_error: state.and_then(|state| state.last_error.clone()),
                 }
             })
             .collect()
+    }
+
+    /// The endpoint's home relays and the latest network change, while the network runs.
+    pub(crate) fn network_health(&self) -> Option<crate::maintenance::NetworkHealth> {
+        let net = self.net.get()?;
+        Some(crate::maintenance::NetworkHealth {
+            home_relays: net.home_relays(),
+            last_change: net.last_network_change(),
+        })
     }
 
     /// The troubleshooting export: versions, configuration summary, write and peer
@@ -1702,8 +1764,9 @@ impl Runtime {
         let peers: Vec<Value> = self.peer_health().await.into_iter().map(|peer| {
             json!({"device_id":peer.device_id,"reachable":peer.reachable,"synced_ms":peer.synced_ms,
                 "path":peer.path,"rtt_ms":peer.rtt_ms,"path_changes":peer.path_changes,
-                "disconnects":peer.disconnects})
+                "disconnects":peer.disconnects,"redials":peer.redials,"last_error":peer.last_error})
         }).collect();
+        let network = self.network_health();
         Ok(json!({
             "generated_at_ms":now_ms(), "version":env!("CARGO_PKG_VERSION"),
             "os":std::env::consts::OS, "arch":std::env::consts::ARCH,
@@ -1714,6 +1777,7 @@ impl Runtime {
             "write_state":*self.write_state.borrow(), "conflicts":conflicts,
             "triage":self.triage_status().await?,
             "peers":peers,
+            "network":network,
             "health":self.health_status().await,
             "range":{"since_ms":since_ms,"until_ms":until_ms},
             "logs":{"node.log":records,"service.stderr.log":stderr},
@@ -1811,7 +1875,8 @@ impl Runtime {
             }
             let _ = self.events.send(Update {
                 network_id: network.into(),
-                payload: json!({"type":"changed","conversation_id":event.scope_id,"event_hash":hash}),
+                payload: json!({"type":"changed","conversation_id":event.scope_id,"event_hash":hash,
+                    "author":event.author,"seq":event.seq}),
             });
         }
         Ok(())

@@ -226,6 +226,7 @@ impl Fixture {
                             write_state: None,
                             peers: Vec::new(),
                             mesh: None,
+                            network: None,
                         };
                         Some(match method.as_str() {
                             "diagnostics" => MaintenanceResponse::Refused {

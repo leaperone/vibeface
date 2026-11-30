@@ -1,5 +1,5 @@
 import type { SecureApi, SecureChannel, SecureHandshake } from '../secure-api.ts'
-import type { ConnectionEntry, PublicIdentity } from './node.ts'
+import type { ConnectionEntry, PublicIdentity, RelayGrant } from './node.ts'
 import { parseHttpOrigin } from './origin.ts'
 
 export type DeviceChannel = {
@@ -7,6 +7,8 @@ export type DeviceChannel = {
   request(method: string, params?: Record<string, unknown>, onSent?: () => void): Promise<unknown>
   /** No request is waiting for its answer, so closing now leaves no outcome unknown. */
   idle(): boolean
+  /** When the last frame arrived from the Node, `Date.now()` time; the heartbeat judges silence by it. */
+  lastFrameAt(): number
   close(): void
 }
 /** The ticket's entry Node: its device ID, and the `ip:port`s it listens on when this device can dial it directly. */
@@ -25,8 +27,11 @@ export type LanStream = {
   recv(): Promise<{ text: boolean; data: Uint8Array } | null>
   close(): void
 }
-/** Opens a stream to Node `deviceId` at any of `addrs` (`ip:port`) within `timeoutMs`. */
-export type LanDial = (deviceId: string, addrs: string[], timeoutMs: number) => Promise<LanStream>
+/**
+ * Opens a stream to Node `deviceId` at any of `addrs` (`ip:port`) within `timeoutMs`; with `relay`, the native dial may
+ * also punch through or go over that relay with its token.
+ */
+export type LanDial = (deviceId: string, addrs: string[], timeoutMs: number, relay?: RelayGrant) => Promise<LanStream>
 /** Explicit native-only transport for the inspected local Node; browser local-origin checks stay in place. */
 type NativeLocalCarrier = (entry: Extract<ConnectionEntry, { kind: 'local' }>, timeoutMs: number) => Promise<LanStream>
 /** Selected local Node's ordinary Gateway channel; remote Gateway entries remain browser WebSockets. */
@@ -216,8 +221,8 @@ async function streamCarrier(openStream: () => Promise<LanStream>, signal: Abort
   return { send, receive: frames.receive, ready: frames.ready, close: frames.close }
 }
 
-async function lanCarrier(dial: LanDial, deviceId: string, addrs: string[], signal: AbortSignal | undefined, onClose: (error: Error) => void, timeoutMs: number): Promise<Carrier> {
-  return streamCarrier(() => dial(deviceId, addrs, timeoutMs), signal, onClose, timeoutMs)
+async function lanCarrier(dial: LanDial, deviceId: string, addrs: string[], relay: RelayGrant | undefined, signal: AbortSignal | undefined, onClose: (error: Error) => void, timeoutMs: number): Promise<Carrier> {
+  return streamCarrier(() => dial(deviceId, addrs, timeoutMs, relay), signal, onClose, timeoutMs)
 }
 
 /** `dialLan`: the app's direct path to Nodes on its LAN; a browser has none. */
@@ -314,8 +319,8 @@ export function createTransport(secure: SecureApi, keys: DeviceKeys, dialLan?: L
     if (entry.kind === 'lan') {
       if (!dialLan) throw new Error('这里不能在局域网里直连设备。')
       const addrs = lanAddrs(entry.addrs)
-      if (!addrs.length) throw new Error('访问地址缺失或格式无效。')
-      return lanCarrier(dialLan, target, addrs, signal, onClose, timeoutMs)
+      if (!addrs.length && !entry.relay?.url) throw new Error('访问地址缺失或格式无效。')
+      return lanCarrier(dialLan, target, addrs, entry.relay, signal, onClose, timeoutMs)
     }
     const endpoint = validEndpoint(entry.address)
     if (entry.kind === 'local' && nativeLocalCarrier) {
@@ -345,7 +350,7 @@ export function createTransport(secure: SecureApi, keys: DeviceKeys, dialLan?: L
     const pending = new Map<string, Reply & { read: boolean }>()
     const waitingReads: (Reply & { id: string; plaintext: Uint8Array })[] = []
     let activeReads = 0
-    let channel: SecureChannel | undefined, closed = false, nextId = 0
+    let channel: SecureChannel | undefined, closed = false, nextId = 0, lastFrame = Date.now()
     const disconnected = () => new Error('连接已断开，操作结果还没确认。重新连接后先确认原操作的结果，不要重复提交。')
     const closing = (error: Error) => {
       closed = true
@@ -414,7 +419,9 @@ export function createTransport(secure: SecureApi, keys: DeviceKeys, dialLan?: L
     void (async () => {
       try {
         while (!closed) {
-          const plaintext = open.openRecord(await wire.receive())
+          const record = await wire.receive()
+          lastFrame = Date.now()
+          const plaintext = open.openRecord(record)
           if (plaintext == null) continue
           const message = JSON.parse(decoder.decode(plaintext))
           if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('设备返回的加密消息格式无效。')
@@ -452,6 +459,7 @@ export function createTransport(secure: SecureApi, keys: DeviceKeys, dialLan?: L
         })
       },
       idle: () => pending.size === 0 && waitingReads.length === 0,
+      lastFrameAt: () => lastFrame,
       close() { wire.close(new Error('已断开设备连接。')) },
     }
   }

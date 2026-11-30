@@ -386,6 +386,12 @@
       ],
       "reason": "Authenticated transport identity/initialization metadata; native ClientKey connection and reader verify the selected Node."
     },
+    "relay_grant": {
+      "sources": [
+        "packages/client/src/identity/context.tsx"
+      ],
+      "reason": "Transport admission for the app's native QUIC endpoint at the Node's relay; CLI Nodes are members and need no grant."
+    },
     "subscribe": {
       "sources": [
         "packages/client/src/identity/context.tsx"

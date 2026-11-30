@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { createContext } from 'node:vm'
 import { accessOf } from '@vibeface/client/identity/access.ts'
 import { offlineCopy } from '@vibeface/client/identity/copy.ts'
+import { connectionPath } from '@vibeface/client/lib/entrances.ts'
 import type { Link } from '@vibeface/client/lib/link.ts'
 import { unreachable } from '@vibeface/client/workspace/home.ts'
 import { hookHarness, moduleLoader } from '../../../app/src/lib/test-harness.ts'
@@ -37,6 +38,7 @@ function fixture() {
     if (specifier === '@vibeface/client/identity/context.tsx') return { useDevice: () => device }
     if (specifier === '@vibeface/client/identity/access.ts') return { accessOf }
     if (specifier === '@vibeface/client/identity/copy.ts') return { offlineCopy }
+    if (specifier === '@vibeface/client/lib/entrances.ts') return { connectionPath }
     if (specifier === '@vibeface/client/lib/node.ts') return { entryAddress: () => 'https://computer.example' }
     if (specifier === '@vibeface/client/workspace/labels.ts') return { entryLabel: () => '工作电脑' }
     if (specifier === '@vibeface/client/workspace/home.ts') return { unreachable }

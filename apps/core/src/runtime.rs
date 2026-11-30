@@ -311,6 +311,49 @@ pub struct Update {
     pub network_id: String,
     pub payload: Value,
 }
+
+/// Pushes that are not DAG events (work, jobs, rereads) are not replayed, so each carries
+/// `{boot, n}`: a resubscribing client that last saw another value missed one. `boot` is new
+/// on every start, which forgets the counts.
+pub(crate) struct Notices {
+    boot: String,
+    counts: std::sync::Mutex<HashMap<String, u64>>,
+}
+
+impl Default for Notices {
+    fn default() -> Self {
+        Self {
+            boot: uuid::Uuid::new_v4().to_string(),
+            counts: Default::default(),
+        }
+    }
+}
+
+impl Notices {
+    pub(crate) fn current(&self, network: &str) -> Value {
+        let n = self
+            .counts
+            .lock()
+            .expect("notices")
+            .get(network)
+            .copied()
+            .unwrap_or(0);
+        json!({"boot":self.boot,"n":n})
+    }
+
+    fn next(&self, network: &str) -> Value {
+        let mut counts = self.counts.lock().expect("notices");
+        let n = counts.entry(network.to_owned()).or_default();
+        *n += 1;
+        json!({"boot":self.boot,"n":*n})
+    }
+}
+
+/// A whole-network reread push, whatever notice count it carries.
+#[cfg(test)]
+pub(crate) fn is_reread(payload: &Value) -> bool {
+    payload["type"] == "changed" && payload.get("conversation_id").is_none()
+}
 pub struct Runtime {
     pub config: Config,
     pub delivery: crate::delivery::Delivery,
@@ -331,6 +374,7 @@ pub struct Runtime {
     router: Mutex<Option<iroh::protocol::Router>>,
     relay: Mutex<Option<crate::net::RelayServer>>,
     volunteer: relay::Volunteer,
+    pub(crate) notices: Notices,
     /// Runtime-owned workers, cancelled and joined by final shutdown.
     background_tasks: BackgroundTasks,
     sync_peers: std::sync::Mutex<HashMap<String, peers::PeerSync>>,
@@ -617,6 +661,7 @@ impl Runtime {
             router: Mutex::new(None),
             relay: Mutex::new(None),
             volunteer,
+            notices: Notices::default(),
             background_tasks: BackgroundTasks::new(),
             sync_peers: std::sync::Mutex::new(HashMap::new()),
             peer_delivery_locks: peers::PeerDeliveryLocks::default(),
@@ -1024,15 +1069,27 @@ impl Runtime {
     /// Clients reread everything: which events count changed, the membership changed, or a member
     /// Node came or went.
     pub(crate) fn publish_reread(&self, network: &str) {
+        self.publish_notice(network, json!({"type":"changed"}));
+    }
+    /// Sends a push that is not a DAG event, counted in `notices`.
+    pub(crate) fn publish_notice(&self, network: &str, mut payload: Value) {
+        payload["notices"] = self.notices.next(network);
         let _ = self.events.send(Update {
             network_id: network.into(),
-            payload: json!({"type":"changed"}),
+            payload,
         });
     }
     pub(crate) fn publish_changed(&self, network: &str, scope: &str, change: Changed) {
         let mut payload = json!({"type":"changed","conversation_id":scope});
         match change {
-            Changed::Event(hash) => payload["event_hash"] = json!(hash),
+            Changed::Event(hash) => {
+                payload["event_hash"] = json!(hash);
+                let _ = self.events.send(Update {
+                    network_id: network.into(),
+                    payload,
+                });
+                return;
+            }
             Changed::Work(work_id) => payload["work_id"] = json!(work_id),
             Changed::Job(trigger) => {
                 payload["trigger"] = json!(trigger);
@@ -1040,10 +1097,7 @@ impl Runtime {
             }
             Changed::Reload => {}
         }
-        let _ = self.events.send(Update {
-            network_id: network.into(),
-            payload,
-        });
+        self.publish_notice(network, payload);
     }
 
     /// A bounded, human-only projection of the facts this Node has locally.

@@ -74,7 +74,7 @@ async fn an_offline_node_is_announced_and_listed_with_its_last_capabilities() ->
         tokio::time::timeout(Duration::from_secs(40), async {
             loop {
                 let update = events.recv().await?;
-                if update.network_id == network && update.payload == json!({"type":"changed"}) {
+                if update.network_id == network && crate::runtime::is_reread(&update.payload) {
                     return anyhow::Ok(());
                 }
             }

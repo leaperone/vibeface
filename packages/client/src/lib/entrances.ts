@@ -1,4 +1,4 @@
-import type { ConnectionEntry, MembershipView } from './node.ts'
+import type { ConnectionEntry, MembershipView, RelayGrant } from './node.ts'
 import { lanAddrs, validEndpoint } from './transport.ts'
 import { parseHttpOrigin, parseHttpsOrigin } from './origin.ts'
 import publicBootstrap from '../../../../config/public-bootstrap.json' with { type: 'json' }
@@ -30,15 +30,22 @@ export function storedGateway(value: unknown): string | null {
  * A member Node from its latest signed address record. `seq` is the highest record accepted, kept
  * even when that record withdrew the web address (`gateway_url` null), so an older record never comes back.
  * `gateway_url` keeps the signed descriptor verbatim; openEntrances derives its dial origin.
- * `public` means reachable from other networks; `direct` is where the Node listens, for the app on its LAN.
+ * `public` means reachable from other networks; `direct` is where the Node listens; `relay` is its iroh home relay. The
+ * app's native dial uses both once a relay grant lets it through that relay.
  */
-export type Entrance = { device_id: string; seq: number; gateway_url: string | null; public: boolean; direct: string[]; last_ok_ms: number }
+export type Entrance = { device_id: string; seq: number; gateway_url: string | null; public: boolean; direct: string[]; relay?: string; last_ok_ms: number }
 export type OpenEntrance = Entrance & { gateway_url: string }
 type SignedAddress = { payload: string; signature: string }
 type Check = (deviceId: string, payload: string, signature: string) => boolean
 
 const devicePattern = /^[a-f0-9]{64}$/
 const privateHost = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|\[::1\]|\[f[cd]|\[fe80:)|\.local$|\.lan$|\.internal$|\.home\.arpa$/i
+
+/**
+ * Loopback, private and link-local `ip:port`, which name someone else's device off this LAN. Shared 100.64/10 stays:
+ * a tailnet such as Tailscale reaches the Node there from any network.
+ */
+const privateAddr = /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[(::1?\]|f[cd]|fe[89ab]))/i
 
 const publicOrigin = (url: URL): boolean => {
   const host = url.hostname.replace(/\.$/, '')
@@ -56,11 +63,18 @@ const members = (view: MembershipView) => {
   return new Set(view.members.filter(member => member.kind === 'node' && !revoked.has(member.device_id)).map(member => member.device_id))
 }
 
-/** The `ip:port` in a signed iroh endpoint, `{"id", "addrs": [{"Ip": …}, {"Relay": …}]}`. */
-function directOf(endpoint: unknown): string[] {
+const addrsOf = (endpoint: unknown): unknown[] => {
   const addrs = (endpoint as { addrs?: unknown } | null)?.addrs
-  return lanAddrs(Array.isArray(addrs) ? addrs.map(addr => (addr as { Ip?: unknown } | null)?.Ip) : [])
+  return Array.isArray(addrs) ? addrs : []
 }
+/** The `ip:port` in a signed iroh endpoint, `{"id", "addrs": [{"Ip": …}, {"Relay": …}]}`. */
+const directOf = (endpoint: unknown): string[] => lanAddrs(addrsOf(endpoint).map(addr => (addr as { Ip?: unknown } | null)?.Ip))
+const relayUrl = (value: unknown): string | undefined => {
+  if (typeof value !== 'string' || value.length > 2048) return undefined
+  try { return ['https:', 'http:'].includes(new URL(value).protocol) ? value : undefined } catch { return undefined }
+}
+/** The first relay URL in a signed iroh endpoint, kept verbatim for the native dial. */
+const relayOf = (endpoint: unknown): string | undefined => addrsOf(endpoint).map(addr => relayUrl((addr as { Relay?: unknown } | null)?.Relay)).find(Boolean)
 
 /** Records signed by a current member Node for this network; anything else is dropped. */
 export function verifiedEntrances(records: unknown, view: MembershipView, check: Check): Entrance[] {
@@ -75,11 +89,12 @@ export function verifiedEntrances(records: unknown, view: MembershipView, check:
       if (record.version !== 1 || record.network_id !== view.network_id || typeof deviceId !== 'string' || !devicePattern.test(deviceId) || !Number.isSafeInteger(seq) || (seq as number) < 0 || (gateway !== null && typeof gateway !== 'string')) continue
       if (!nodes.has(deviceId) || !check(deviceId, payload, signature)) continue
       if ((found.get(deviceId)?.seq ?? -1) >= (seq as number)) continue
-      const direct = directOf(record.endpoint)
-      if (gateway === null) { found.set(deviceId, { device_id: deviceId, seq: seq as number, gateway_url: null, public: false, direct, last_ok_ms: 0 }); continue }
+      const relay = relayOf(record.endpoint)
+      const ways = { direct: directOf(record.endpoint), ...relay ? { relay } : {}, last_ok_ms: 0 }
+      if (gateway === null) { found.set(deviceId, { device_id: deviceId, seq: seq as number, gateway_url: null, public: false, ...ways }); continue }
       const url = parseHttpOrigin(gateway)
       if (!url) continue
-      found.set(deviceId, { device_id: deviceId, seq: seq as number, gateway_url: gateway, public: publicOrigin(url), direct, last_ok_ms: 0 })
+      found.set(deviceId, { device_id: deviceId, seq: seq as number, gateway_url: gateway, public: publicOrigin(url), ...ways })
     } catch { /* an unreadable record is someone else's problem, not a reason to drop the rest */ }
   }
   return [...found.values()]
@@ -93,7 +108,7 @@ export function storedEntrances(value: unknown): Entrance[] {
     const v = item as Partial<Entrance>
     if (typeof v.device_id !== 'string' || !devicePattern.test(v.device_id) || typeof v.seq !== 'number' || !Number.isSafeInteger(v.seq) || v.seq < 0
       || typeof v.last_ok_ms !== 'number' || !Number.isSafeInteger(v.last_ok_ms) || v.last_ok_ms < 0 || typeof v.public !== 'boolean'
-      || !Array.isArray(v.direct) || lanAddrs(v.direct).length !== v.direct.length) return false
+      || !Array.isArray(v.direct) || lanAddrs(v.direct).length !== v.direct.length || (v.relay !== undefined && relayUrl(v.relay) !== v.relay)) return false
     if (v.gateway_url === null) return v.public === false
     const url = parseHttpOrigin(v.gateway_url)
     return url !== null && v.public === publicOrigin(url)
@@ -146,9 +161,11 @@ export function markReached(list: Entrance[], entry: ConnectionEntry, at = Date.
  * tried directly first and the others before the other web entrances. Only addresses seen now are dialed: a dial names
  * the Node to whoever holds that address, which on another LAN is a stranger. When no web address is left, the current
  * Node is tried where it was last reached or last signed it listens, as a last resort. `gateways` reach the current Node
- * by its device ID after every member's web entrance and before that last resort.
+ * by its device ID after every member's web entrance and before that last resort. With a relay `grant`, the app's native
+ * dial to the current Node comes first, in place of its LAN way: the addresses seen on this LAN now, the public ones it
+ * signed, and its relay. Its signed private addresses are left out, as on another LAN they are a stranger's.
  */
-export function candidates(list: Entrance[], current: ConnectionEntry, seen?: Map<string, string[]>, gateways: Gateway[] = []): ConnectionEntry[] {
+export function candidates(list: Entrance[], current: ConnectionEntry, seen?: Map<string, string[]>, gateways: Gateway[] = [], grant?: RelayGrant): ConnectionEntry[] {
   const web: ConnectionEntry[] = openEntrances(list)
     .filter(item => {
       if (current.kind === 'lan') return true
@@ -164,9 +181,30 @@ export function candidates(list: Entrance[], current: ConnectionEntry, seen?: Ma
   const lan = (device_id: string, addrs: string[]): ConnectionEntry => ({ kind: 'lan', addrs, device_id })
   const here = lanAddrs(seen.get(current.device_id))
   const others = [...seen].filter(([device]) => device !== current.device_id).map(([device, addrs]) => lan(device, lanAddrs(addrs))).filter(entry => entry.kind === 'lan' && entry.addrs.length)
-  const ways = [...here.length ? [lan(current.device_id, here)] : [], ...own, ...others, ...web]
+  const signed = list.find(item => item.device_id === current.device_id)
+  const native: ConnectionEntry[] = []
+  if (grant) {
+    // A relay path reaches the Node only at its home relay; the grant's token opens just the relay the Node runs.
+    const url = signed?.relay ?? grant.url
+    const relay = { url, token: url !== null && url === grant.url ? grant.token : null }
+    const addrs = [...new Set([...here, ...lanAddrs(signed?.direct).filter(addr => !privateAddr.test(addr))])]
+    if (addrs.length || relay.url) native.push({ kind: 'lan', addrs, device_id: current.device_id, relay })
+  }
+  const ways = [...native.length ? native : here.length ? [lan(current.device_id, here)] : [], ...own, ...others, ...web]
   if (ways.some(entry => entry.kind !== 'lan')) return [...ways, ...relayed]
   const last = lanAddrs([...current.kind === 'lan' ? current.addrs : [], ...list.find(item => item.device_id === current.device_id)?.direct ?? []])
     .filter(addr => !here.includes(addr))
   return [...ways, ...relayed, ...last.length ? [lan(current.device_id, last)] : []]
+}
+
+/**
+ * How a session reaches its Node: `lan` straight on this LAN; `direct` across networks to the Node itself, through its
+ * own web address or the native dial; `relay` through another device's Gateway.
+ */
+export type ConnectionPath = 'lan' | 'direct' | 'relay'
+export function connectionPath(entry: ConnectionEntry, list: readonly { device_id: string; gateway_url: string | null }[] = []): ConnectionPath {
+  if (entry.kind === 'lan') return entry.relay ? 'direct' : 'lan'
+  if (entry.kind !== 'gateway') return 'direct'
+  const origin = parseHttpOrigin(entry.address)?.origin
+  return list.some(item => item.device_id === entry.device_id && origin !== undefined && parseHttpOrigin(item.gateway_url)?.origin === origin) ? 'direct' : 'relay'
 }

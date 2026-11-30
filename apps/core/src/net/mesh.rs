@@ -532,6 +532,10 @@ pub struct Mesh {
     gossip_bucket: Mutex<Bucket>,
     /// Asks the announcer to check this Node's record.
     wake: Notify,
+    /// The next announcement goes out without waiting for `ANNOUNCE_GAP`.
+    urgent: std::sync::atomic::AtomicBool,
+    /// Asks `rejoin` to join again now.
+    regain: Notify,
     limits: Mutex<HashMap<EndpointId, Limit>>,
     /// Digest pages answered to every device together.
     pages: Mutex<Bucket>,
@@ -586,6 +590,8 @@ impl Mesh {
             buckets: Mutex::new(HashMap::new()),
             gossip_bucket: Mutex::new(Bucket::new()),
             wake: Notify::new(),
+            urgent: Default::default(),
+            regain: Notify::new(),
             limits: Mutex::new(HashMap::new()),
             pages: Mutex::new(Bucket::with(PAGES_PER_SECOND, PAGES_BURST)),
             answering: Arc::new(tokio::sync::Semaphore::new(ANSWERING)),
@@ -802,6 +808,15 @@ impl Mesh {
         {
             tracing::debug!(event = "mesh.join_failed", %error);
         }
+    }
+
+    /// After a network change the neighbors may be gone without gossip noticing yet, and this
+    /// Node's record may name dead addresses: join and announce again now, past the waits.
+    pub fn network_changed(&self) {
+        self.urgent
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.wake.notify_one();
+        self.regain.notify_one();
     }
 
     /// One exchange request to `device`, a neighbor or any Node this endpoint reaches.
@@ -1127,14 +1142,18 @@ impl Mesh {
     async fn announcer(self: Arc<Self>) {
         let mut last: Option<tokio::time::Instant> = None;
         loop {
+            let mut urgent = false;
             if let Some(at) = last {
                 tokio::select! {
                     _ = self.wake.notified() => {}
                     _ = tokio::time::sleep_until(at + ANNOUNCE_EVERY) => {}
                 }
-                tokio::time::sleep_until(at + ANNOUNCE_GAP).await;
+                urgent = self.take_urgent();
+                if !urgent {
+                    tokio::time::sleep_until(at + ANNOUNCE_GAP).await;
+                }
             }
-            let due = last.is_none_or(|at| at.elapsed() >= ANNOUNCE_EVERY);
+            let due = urgent || last.is_none_or(|at| at.elapsed() >= ANNOUNCE_EVERY);
             match self.announce(due).await {
                 Ok(true) => last = Some(tokio::time::Instant::now()),
                 Ok(false) => {}
@@ -1144,6 +1163,24 @@ impl Mesh {
                 }
             }
         }
+    }
+
+    /// Whether an urgent announcement was asked for, and peers would take it now: they keep a
+    /// device's records 30 s apart by date, so one dated ahead of the clock waits.
+    fn take_urgent(&self) -> bool {
+        if !self
+            .urgent
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        let held = self
+            .table
+            .lock()
+            .expect("mesh table")
+            .get(&self.device_id)
+            .map(|entry| entry.record.seq);
+        held.is_none_or(|seq| seq <= now_ms())
     }
 
     /// Signs, stores and broadcasts this Node's record when it changed or `due`.
@@ -1235,9 +1272,18 @@ impl Mesh {
         let mut wait = JOIN_RETRY;
         let mut bootstrap_at = Instant::now();
         loop {
-            tokio::time::sleep(wait).await;
+            let regained = tokio::select! {
+                _ = tokio::time::sleep(wait) => false,
+                _ = self.regain.notified() => true,
+            };
             let neighbors = self.neighbors.lock().expect("mesh neighbors").clone();
-            if neighbors.is_empty() {
+            if regained {
+                let peers = self.candidates().await;
+                tracing::debug!(event = "mesh.rejoin_network_changed", peers = peers.len());
+                self.join(peers).await;
+                wait = JOIN_RETRY;
+                bootstrap_at = Instant::now();
+            } else if neighbors.is_empty() {
                 let peers = self.candidates().await;
                 tracing::debug!(event = "mesh.rejoin", peers = peers.len());
                 self.join(peers).await;
@@ -1908,6 +1954,50 @@ mod tests {
         }
         .await;
         node.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+        result
+    }
+
+    /// After a network change a Node announces its unchanged record again at once, which its
+    /// neighbor takes as a newer one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_network_change_announces_again_at_once() -> Result<()> {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.artifacts")
+            .join(format!("mesh-change-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let secret = || {
+            crate::crypto::LocalIdentity::generate()
+                .secret_key_hex
+                .clone()
+        };
+        let a = Node::start(&secret(), &dir.join("a.sqlite3"), vec![]).await?;
+        let b = Node::start(&secret(), &dir.join("b.sqlite3"), vec![a.bootstrap()]).await;
+        let result = async {
+            let b = b.as_ref().map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            a.holds(2).await?;
+            let held_seq = || {
+                a.mesh
+                    .table()
+                    .get(&b.mesh.device_id)
+                    .map(|entry| entry.record.seq)
+            };
+            let before = held_seq().context("A holds B's record")?;
+            b.net.network_changed(crate::net::ChangeSource::Wake).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while held_seq() <= Some(before) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .context("B announced again after the network change")?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Ok(b) = b {
+            b.stop().await;
+        }
+        a.stop().await;
         let _ = std::fs::remove_dir_all(dir);
         result
     }

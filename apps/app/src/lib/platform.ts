@@ -101,6 +101,12 @@ const browserPlatform: Platform = {
     return () => document.removeEventListener('visibilitychange', hidden)
   },
   foreground: () => !document.hidden,
+  onNetworkChange(listener) {
+    const online = () => listener(true), offline = () => listener(false)
+    window.addEventListener('online', online)
+    window.addEventListener('offline', offline)
+    return () => { window.removeEventListener('online', online); window.removeEventListener('offline', offline) }
+  },
   saveRecovery(bytes, name) {
     const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/json' }))
     const link = document.createElement('a')

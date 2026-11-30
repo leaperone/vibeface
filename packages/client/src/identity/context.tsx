@@ -4,8 +4,12 @@ import { base64ToBytes, bytesToBase64, bytesToHex, sha256Hex } from '../lib/byte
 import type { ActionTransition } from '../lib/action-owner.ts'
 import { joinLink, joinTicket, unreachableText, validEndpoint, validTarget } from '../lib/transport.ts'
 import type { DeviceChannel, JoinLink } from '../lib/transport.ts'
-import { array, boolean, deviceName, entryJson, entryKey, isRecord, messageOf, nodeNow, parseEntry, parseInfo, parseJoinRequest, parseView, record, same, text } from '../lib/node.ts'
-import type { ConnectionEntry, EntryInfo, JoinRequest, LocalSetup, Member, MembershipView, PendingRecovery, PublicIdentity, ReadyConnection } from '../lib/node.ts'
+import { array, boolean, deviceName, entryJson, entryKey, isRecord, messageOf, nodeNow, parseEntry, parseInfo, parseJoinRequest, parseReplay, parseView, record, same, text } from '../lib/node.ts'
+import type { ConnectionEntry, EntryInfo, JoinRequest, LocalSetup, Member, MembershipView, PendingRecovery, PublicIdentity, ReadyConnection, RelayGrant } from '../lib/node.ts'
+import { firstOpen, RACE_HEAD_START_MS } from '../lib/dial-race.ts'
+import { HEARTBEAT_TICK_MS, heartbeat } from '../lib/heartbeat.ts'
+import { absorbPush, behind, catchUpParams, hold, noteNotices, settle } from '../lib/replay.ts'
+import type { Notices, Vector } from '../lib/replay.ts'
 import { shouldAutoConnect } from './connection-lane.ts'
 import { joinCopy, nodeJoinCopy, nodeJoinFailure, onlyManagerText } from './copy.ts'
 import { linkTarget } from './switch-network.ts'
@@ -29,7 +33,13 @@ import { storageOf } from '../workspace/storage.ts'
 type Phase = 'initializing' | 'blocked' | 'key_lost' | 'disconnected' | 'connecting' | 'reconnecting' | 'unpaired' | 'removed' | 'restarting' | 'erasing' | 'erase_failed' | 'ready'
 type Review = { kind: 'bootstrap'; networkId: string } | { kind: 'recovery'; networkId: string; members: Member[]; newManager: Member; requiredNode: string }
 type Sensitive = { cancel(): void; download?: () => Promise<void>; bootstrap?: (saved: boolean) => Promise<void>; recover?: (members: Member[], onGenerationChanged?: GenerationChanged) => Promise<void> }
-type Session = { channel: DeviceChannel; entry: ConnectionEntry; info: EntryInfo; generation: number; networkId?: string }
+/**
+ * `feed`: pushes for the network being subscribed. Those arriving before the first render of this session's ready
+ * connection wait in `backlog` until its listeners have subscribed; null once handed over.
+ */
+type Session = { channel: DeviceChannel; entry: ConnectionEntry; info: EntryInfo; generation: number; networkId?: string; feed?: { networkId: string; backlog: ChangedEvent[] | null } }
+/** A relay grant as cached for one network until it expires. */
+type CachedGrant = RelayGrant & { networkId: string; expiresAt: number }
 type Reconnect = { entry: ConnectionEntry; networkId: string; attempt: number }
 type AuthenticatedEntry = Pick<Reconnect, 'entry' | 'networkId'>
 type GenerationChanged = (transition: ActionTransition<number>) => void
@@ -100,6 +110,8 @@ type DeviceContextValue = {
   downloadBackup(): Promise<void>; confirmBootstrap(saved: boolean): Promise<void>; confirmRecovery(members: Member[], onGenerationChanged?: GenerationChanged): Promise<void>; cancelSensitive(): void
   /** This connection's place in line at a busy Gateway, 1 next; null when it is not waiting. */
   queued: number | null
+  /** When the next reconnect attempt starts, `Date.now()` time; null when none is waiting. */
+  retryAt: number | null
   /** Where join links and a last-resort reconnect reach a Node by device ID; `defaultGateway` unless the person chose another. */
   gateway: string; defaultGateway: string
   /** Keeps `address` as the access address on this device; null goes back to the default. */
@@ -127,6 +139,10 @@ const LAN_MS = 2000
 const SHORT_BACKGROUND_MS = 30000
 const FOREGROUND_GRACE_MS = 1000
 const FOREGROUND_PROBE_MS = 5000
+/** Pushes held for listeners not subscribed yet; past this the workspace rereads instead. */
+const BACKLOG_LIMIT = 256
+/** How long a relay grant is used before the next session asks for a new one; the Node's answer names no expiry. */
+const GRANT_MS = 10 * 60 * 1000
 /** Not an error: the entry buttons below it are the way in. */
 export const notJoined = (self: string) => `${self}还没加入`
 export const removedText = (self: string) => `${self}已被移除。在管理设备上重新添加`
@@ -180,17 +196,6 @@ function publicIdentity({ deviceId }: { deviceId: string }): PublicIdentity { re
 function isResponseError(error: unknown): error is Error & { responded: true } {
   return error instanceof Error && 'responded' in error && error.responded === true
 }
-type Vector = Record<string, number>
-/** Whether `seen` holds an event the entry's `vector` does not, so the page shows 同步中. */
-function behind(seen: Vector, vector: unknown): boolean {
-  if (!vector || typeof vector !== 'object') return false
-  const have = vector as Vector
-  return Object.entries(seen).some(([author, seq]) => !(typeof have[author] === 'number' && have[author] >= seq))
-}
-function absorb(seen: Vector, vector: unknown) {
-  if (!vector || typeof vector !== 'object') return
-  for (const [author, seq] of Object.entries(vector as Vector)) if (typeof seq === 'number' && !(seen[author] >= seq)) seen[author] = seq
-}
 
 /** `restart` mounts a fresh provider after a factory reset, so the app starts over as on first launch. */
 export function DeviceProvider({ platform, children, restart }: { platform: Platform; children: ReactNode; restart?(): void }) {
@@ -232,6 +237,8 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   })
   const [, setDismissals] = useState(0)
   const [queued, setQueued] = useState<number | null>(null)
+  const [retryAt, setRetryAt] = useState<number | null>(null)
+  const relayGrant = useRef<CachedGrant | null>(null)
   const [joins, setJoins] = useState<JoinRequest[]>([])
   const startingApprovals = useRef(new Set<string>())
   const [joining, setJoining] = useState<Joining | null>(null)
@@ -275,6 +282,15 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     let vector = watermarks.current.get(networkId)
     if (!vector) { vector = {}; watermarks.current.set(networkId, vector) }
     return vector
+  }
+  const notices = useRef(new Map<string, Notices>())
+  function subscribeParams(networkId: string) {
+    const held = notices.current.get(networkId)
+    return { vector: { ...watermark(networkId) }, ...(held ? { notices: held } : {}) }
+  }
+  function note(networkId: string, value: unknown) {
+    const next = noteNotices(notices.current.get(networkId), value)
+    if (next) notices.current.set(networkId, next)
   }
   const switching = useRef(false)
   const pendingEntrance = useRef<Reconnect | null>(null)
@@ -329,7 +345,8 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     pendingEntrance.current = null
     resumeQueue.current = []
     if (reconnectTimer.current !== null) clearTimeout(reconnectTimer.current)
-    reconnectTimer.current = null
+    reconnectTimer.current = null; setRetryAt(null)
+    relayGrant.current = null
     generation.current += 1
     releaseSensitive()
     connecting.current?.abort(); connecting.current = null
@@ -399,10 +416,14 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     if (active.info.network_id !== principal.network_id) throw new AuthenticationError('设备授权已改变。重新连接再试。')
     setInfo(active.info)
     const seen = watermark(principal.network_id)
-    const subscribed = record(await request('subscribe', { vector: { ...seen } }))
+    // The Node replays what came after `seen` right behind its answer, so the feed must be open before it.
+    active.feed = { networkId: principal.network_id, backlog: [] }
+    const subscribed = record(await request('subscribe', subscribeParams(principal.network_id)))
     if (session.current !== active || active.generation !== generation.current) throw changed()
+    const replay = parseReplay(subscribed.replay)
     const lagging = behind(seen, subscribed.vector)
-    absorb(seen, subscribed.vector)
+    settle(seen, replay, subscribed.vector)
+    note(principal.network_id, subscribed.notices)
     if (principal.source === 'membership' && active.entry.kind === 'local') active.entry = { kind: 'gateway', address: active.entry.address, device_id: active.entry.device_id }
     setLocalAutoAccessState(typeof verified.auth.local_auto_access === 'boolean' ? verified.auth.local_auto_access : null)
     store(`network-for.${active.entry.device_id}`, principal.network_id)
@@ -416,7 +437,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     reconnect.current = { entry: active.entry, networkId: principal.network_id, attempt: 0 }
     showResume(reconnect.current)
     const connection: ReadyConnection = {
-      generation: active.generation, entry: active.entry, principal, info: active.info,
+      generation: active.generation, entry: active.entry, principal, info: active.info, replay,
       request: (method, params) => { if (session.current !== active) return Promise.reject(changed()); return request(method, params) },
       rpc: (method, params) => { if (session.current !== active) return Promise.reject(changed()); return request('rpc', { method, ...params }) },
       subscribe(listener) { if (session.current !== active || active.generation !== generation.current) return () => {}; listeners.current.add(listener); return () => { listeners.current.delete(listener) } },
@@ -426,8 +447,26 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     setDirectory(view); setRecoverySince(sinceOf(verified.auth)); setNodeClockOffset((nodeNow(verified.auth) ?? Date.now()) - Date.now()); setReady(connection); setPhase('ready'); setError(''); joiningRef.current = null; setJoining(null)
     setLocalSetup(local => local && entryKey(local.entry) === entryKey(active.entry) ? { kind: 'initialized', entry: local.entry, removed: false } : local)
     step({ type: 'ready', joined: true }, { type: 'connect' }, { type: 'connected', behind: lagging })
-    if (principal.source === 'membership') void refreshEntrances(active, view)
+    if (principal.source === 'membership') { void refreshEntrances(active, view); void refreshGrant(active, principal.network_id) }
     return verified
+  }
+  /**
+   * The app's relay grant for later native dials, asked on every session: the Node keeps only each member's latest few
+   * grants and forgets them when it restarts, so an old one may no longer open its relay.
+   */
+  async function refreshGrant(active: Session, networkId: string) {
+    const { native } = platform
+    if (!native || !platform.lan) return
+    try {
+      const result = record(await callSession(active, 'relay_grant', { endpoint: await native.endpointId() }))
+      const url = typeof result.relay_url === 'string' ? result.relay_url : null, token = typeof result.grant === 'string' ? result.grant : null
+      // Without a grant the native dial still goes through the Node's home relay, which works when that relay is open.
+      relayGrant.current = { networkId, url, token, expiresAt: Date.now() + GRANT_MS }
+    } catch { /* no answer: the native dial is skipped and the Gateways remain */ }
+  }
+  function grantFor(networkId: string): RelayGrant | undefined {
+    const held = relayGrant.current
+    return held?.networkId === networkId && held.expiresAt > Date.now() ? { url: held.url, token: held.token } : undefined
   }
   /**
    * Signed entrance records, checked against the verified directory, merged into this origin's list; the public
@@ -445,16 +484,18 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   async function checkCaughtUp(active: Session) {
     if (!active.networkId) return
     const seen = watermark(active.networkId)
-    const subscribed = record(await callSession(active, 'subscribe', { vector: { ...seen } }))
-    if (!behind(seen, subscribed.vector)) { absorb(seen, subscribed.vector); step({ type: 'caught-up' }) }
+    const subscribed = record(await callSession(active, 'subscribe', catchUpParams(seen)))
+    if (!behind(seen, subscribed.vector)) { settle(seen, parseReplay(subscribed.replay), subscribed.vector); step({ type: 'caught-up' }) }
   }
   /** Tries the entry that dropped, then the other entrances by last success; backs off when all fail. */
   function scheduleReconnect(immediate = false) {
     const target = reconnect.current
     if (!target || reconnectTimer.current !== null || switching.current) return
-    const delay = immediate ? 0 : linkRef.current.kind === 'offline' ? linkRef.current.retryInMs : 1000
+    // ±30% jitter so clients dropped together by a Gateway restart do not return together.
+    const delay = immediate ? 0 : (linkRef.current.kind === 'offline' ? linkRef.current.retryInMs : 1000) * (0.7 + Math.random() * 0.6)
+    setRetryAt(delay ? Date.now() + delay : null)
     reconnectTimer.current = setTimeout(async () => {
-      reconnectTimer.current = null
+      reconnectTimer.current = null; setRetryAt(null)
       if (reconnect.current !== target) return
       switching.current = true
       step({ type: 'connect' })
@@ -472,7 +513,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   /** Skips the wait before the next reconnect attempt. */
   function retryNow() {
     if (reconnectTimer.current === null) return
-    clearTimeout(reconnectTimer.current); reconnectTimer.current = null
+    clearTimeout(reconnectTimer.current); reconnectTimer.current = null; setRetryAt(null)
     scheduleReconnect(true)
   }
   /** Which of `nodes`, members of `networkId`, advertise in `sightings` and where they listen; none without a LAN. */
@@ -526,19 +567,27 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     const entrances = loadEntrances(target.networkId)
     const list = target.entry.kind === 'local'
       ? [target.entry]
-      : candidates(entrances, target.entry, lanSeen(target.networkId, [target.entry.device_id, ...entrances.map(item => item.device_id)]), loadGateways(target.networkId))
+      : candidates(entrances, target.entry, lanSeen(target.networkId, [target.entry.device_id, ...entrances.map(item => item.device_id)]), loadGateways(target.networkId), platform.native ? grantFor(target.networkId) : undefined)
     // The access address is the way left when the Node's own are gone; added as a last resort, it does not shorten a
     // lone way's longer wait.
     const access: ConnectionEntry = { kind: 'gateway', address: currentGateway(), device_id: target.entry.device_id }
     const ways = list.length
     if (target.entry.kind !== 'local' && !list.some(way => entryKey(way) === entryKey(access))) list.push(access)
+    // A LAN or native way that is gone would cost its whole timeout: the Node's first Gateway way, most recently reached
+    // first, dials right behind it and whichever opens first is kept.
+    const head = list[0]
+    const partner = head?.kind === 'lan' ? list.find(way => way.kind === 'gateway' && way.device_id === head.device_id) : undefined
+    if (partner) list.splice(list.indexOf(partner), 1)
+    const timeoutFor = (way: ConnectionEntry) => ways <= 1 ? 10000 : way.kind === 'lan' && !way.relay ? LAN_MS : 5000
     for (const candidate of list) {
       let active: Session | null = null
       // The Node it was on answers for this device whichever way it is reached; another may not have synced yet.
       const own = candidate.device_id === target.entry.device_id
       const started = Date.now()
       try {
-        active = await open(candidate, { resuming: true, timeoutMs: ways <= 1 ? 10000 : candidate.kind === 'lan' ? LAN_MS : 5000 })
+        const race = candidate === head && partner ? { entry: partner, timeoutMs: timeoutFor(partner) } : undefined
+        active = await open(candidate, { resuming: true, timeoutMs: timeoutFor(candidate), race })
+        const way = active.entry
         if (own && active.info.network_id && active.info.network_id !== target.networkId) throw new AuthenticationError('这个节点已属于另一组设备。')
         const auth = record(await callSession(active, 'authenticate', { network_id: target.networkId }))
         if (own && removed(auth, active, target.networkId)) return true
@@ -546,7 +595,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         if (auth.principal === null) throw new Error(`这个访问地址还没同步到${self}。`)
         const verified = await authenticate(auth, active, { kind: 'network', networkId: target.networkId })
         resumeRecoveryCompletion(active, verified)
-        if (candidate !== target.entry) tabs.post({ type: 'entrance', networkId: target.networkId, entry: candidate })
+        if (way !== target.entry) tabs.post({ type: 'entrance', networkId: target.networkId, entry: way })
         return true
       } catch (cause) {
         // ponytail: the first three rounds after a drop only, so a long time offline does not push crash records out;
@@ -596,8 +645,9 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       },
     }
   }
-  async function open(parsed: ConnectionEntry, { resuming = false, timeoutMs = 10000, pendingJoin, onGenerationChanged }: {
-    resuming?: boolean; timeoutMs?: number; pendingJoin?: Joining; onGenerationChanged?: GenerationChanged
+  /** `race`: a second way dialed alongside `parsed`; the first to open is the session's, the other is closed unused. */
+  async function open(parsed: ConnectionEntry, { resuming = false, timeoutMs = 10000, pendingJoin, onGenerationChanged, race }: {
+    resuming?: boolean; timeoutMs?: number; pendingJoin?: Joining; onGenerationChanged?: GenerationChanged; race?: { entry: ConnectionEntry; timeoutMs: number }
   } = {}) {
     if (!resuming) { resetForAction(onGenerationChanged, pendingJoin); setPhase('connecting'); setEntry(parsed) }
     const version = generation.current
@@ -605,20 +655,26 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     openingConnection.current = controller
     let opened: DeviceChannel | null = null
     setQueued(null)
-    try {
-      const channel = await connectDevice(parsed, {
-        signal: controller.signal, timeoutMs,
-        onQueued(position) { if (version === generation.current) setQueued(position || null) },
-        onEvent(value) {
-          if (version !== generation.current || session.current?.generation !== version || !session.current.networkId) return
+    // Only the way that won speaks for the session: a loser failing or being closed is no drop.
+    let winner: ConnectionEntry | null = race ? null : parsed
+    const options = (way: ConnectionEntry, signal: AbortSignal, ms: number) => ({
+        signal, timeoutMs: ms,
+        onQueued(position: number) { if (version === generation.current) setQueued(position || null) },
+        onEvent(value: unknown) {
+          const active = session.current
+          if (version !== generation.current || active?.generation !== version || !active.feed) return
           if (!value || typeof value !== 'object' || Array.isArray(value)) return
           const event = record(value)
-          if (event.type !== 'changed' || event.network_id !== undefined && event.network_id !== session.current.networkId) return
+          if (event.type !== 'changed' || event.network_id !== undefined && event.network_id !== active.feed.networkId) return
+          absorbPush(watermark(active.feed.networkId), event.payload)
+          if (isRecord(event.payload)) note(active.feed.networkId, event.payload.notices)
           const payload = parseChanged(event.payload)
-          for (const listener of listeners.current) listener(payload)
+          const { backlog } = active.feed
+          if (backlog) hold(backlog, payload, BACKLOG_LIMIT)
+          else for (const listener of listeners.current) listener(payload)
         },
-        onClose(reason) {
-          if (version !== generation.current) return
+        onClose(reason: unknown) {
+          if (version !== generation.current || winner !== way) return
           generation.current += 1; session.current = null; releaseSensitive(); listeners.current.clear(); setNodeJoining(null)
           // A transport failure while opening belongs to this attempt. A live channel drop starts a new lifetime.
           if (openingConnection.current === controller) onGenerationChanged?.({ from: version, to: generation.current })
@@ -630,7 +686,13 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
             setReady(null); setDirectory(null); setJoins([]); setPhase('disconnected'); setError(messageOf(reason))
           }
         },
-      }).finally(() => { if (version === generation.current) setQueued(null) })
+    })
+    try {
+      const { way: entry, channel } = await (race
+        ? firstOpen([{ way: parsed, delayMs: 0 }, { way: race.entry, delayMs: RACE_HEAD_START_MS }], (way, signal) => connectDevice(way, options(way, signal, way === parsed ? timeoutMs : race.timeoutMs)), controller.signal)
+          .then(won => { winner = won.way; return won })
+        : connectDevice(parsed, options(parsed, controller.signal, timeoutMs)).then(channel => ({ way: parsed, channel }))
+      ).finally(() => { if (version === generation.current) setQueued(null) })
       opened = channel
       if (version !== generation.current) { channel.close(); throw changed() }
       const infoValue = await channel.request('info')
@@ -638,9 +700,9 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       let details: EntryInfo
       try {
         details = parseInfo(infoValue)
-        if (details.device_id !== parsed.device_id || details.device_id !== channel.deviceId) throw new Error('连接的设备和预期的不一致，已断开。')
+        if (details.device_id !== entry.device_id || details.device_id !== channel.deviceId) throw new Error('连接的设备和预期的不一致，已断开。')
       } catch (cause) { channel.close(); throw new AuthenticationError(messageOf(cause)) }
-      const active = { channel, entry: parsed, info: details, generation: version }
+      const active: Session = { channel, entry, info: details, generation: version }
       session.current = active; setInfo(details); if (!resuming) setPhase('unpaired'); return active
     } catch (cause) {
       if (version === generation.current) {
@@ -1650,7 +1712,11 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       const before = new Set(lanSightings.current.map(key))
       lanSightings.current = seen
       const active = session.current
-      if (active?.networkId && !lanSeen(active.networkId, [active.entry.device_id])?.size) probing.current?.abort()
+      if (active?.networkId && !lanSeen(active.networkId, [active.entry.device_id])?.size) {
+        probing.current?.abort()
+        // The Node no longer advertising here usually means this phone left its LAN.
+        if (active.entry.kind === 'lan' && !active.entry.relay) probeSession(active)
+      }
       const fresh = seen.filter(item => !before.has(key(item)))
       if (fresh.length) void goDirect(fresh)
     })
@@ -1753,14 +1819,57 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     }).catch(cause => { if (mounted && version === generation.current) { setPhase(cause instanceof Error && 'code' in cause && cause.code === 'key_lost' ? 'key_lost' : 'blocked'); setError(messageOf(cause)) } })
     return () => { mounted = false; recoveryPaused.current = true; setupController.abort(); generation.current += 1; reconnect.current = null; if (reconnectTimer.current !== null) clearTimeout(reconnectTimer.current); reconnectTimer.current = null; sensitive.current?.cancel(); sensitive.current = null; connecting.current?.abort(); const previous = session.current; session.current = null; previous?.channel.close(); listeners.current.clear() }
   }, [])
-  useEffect(() => {
-    type Probe = { generation: number; timer: ReturnType<typeof setTimeout> | null }
-    let probe: Probe | null = null
-    let backgroundAt: number | null = platform.foreground() ? null : Date.now()
-    const cancelProbe = () => {
-      if (probe && probe.timer !== null) { clearTimeout(probe.timer); probe.timer = null }
-      probe = null
+  type Probe = { generation: number; timer: ReturnType<typeof setTimeout> | null }
+  const liveProbe = useRef<Probe | null>(null)
+  function cancelProbe() {
+    const probe = liveProbe.current
+    if (probe && probe.timer !== null) { clearTimeout(probe.timer); probe.timer = null }
+    liveProbe.current = null
+  }
+  /**
+   * Asks the session's Node for `info` after `delayMs`; no answer within 5 seconds closes the session and reconnects at
+   * once. For a channel that may be dead without having closed: back in the foreground, on another network, off the LAN.
+   */
+  function probeSession(active: Session, delayMs = 0) {
+    if (liveProbe.current?.generation === active.generation) return
+    cancelProbe()
+    const pending: Probe = { generation: active.generation, timer: null }
+    liveProbe.current = pending
+    const current = () => liveProbe.current === pending && platform.foreground() && session.current === active && generation.current === active.generation
+    const close = () => {
+      if (!current()) return
+      active.channel.close(); retryNow()
     }
+    let resumedTimer = false
+    const startTimer = (): void => {
+      if (!current()) return
+      const dueAt = Date.now() + FOREGROUND_PROBE_MS
+      pending.timer = setTimeout(() => {
+        if (!current()) return
+        // A suspended JS runtime may run this before its queued foreground notification or socket reply.
+        if (!resumedTimer && Date.now() - dueAt > FOREGROUND_GRACE_MS) {
+          resumedTimer = true
+          startTimer()
+        } else close()
+      }, FOREGROUND_PROBE_MS)
+    }
+    const start = () => {
+      pending.timer = null
+      if (!current()) return
+      void active.channel.request('info', {}, startTimer).catch(cause => {
+        const code = isRecord(cause) ? cause.code : undefined
+        const queued = code === 'client_overloaded' || /等待读取超时|排队的读取/.test(messageOf(cause))
+        if (!isResponseError(cause) && !queued) close()
+      }).finally(() => {
+        if (pending.timer !== null) clearTimeout(pending.timer)
+        if (liveProbe.current === pending) liveProbe.current = null
+      })
+    }
+    if (delayMs) pending.timer = setTimeout(start, delayMs)
+    else start()
+  }
+  useEffect(() => {
+    let backgroundAt: number | null = platform.foreground() ? null : Date.now()
     const stopBackground = platform.onBackground?.(() => {
       backgroundAt ??= Date.now()
       cancelProbe()
@@ -1771,45 +1880,30 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       backgroundAt = null
       const active = session.current
       if (!active?.networkId) { retryNow(); return }
-      if (probe?.generation === active.generation) return
-      cancelProbe()
-      const pending: Probe = { generation: active.generation, timer: null }
-      probe = pending
-      const current = () => probe === pending && platform.foreground() && session.current === active && generation.current === active.generation
-      const close = () => {
-        if (current()) active.channel.close()
-      }
-      let resumedTimer = false
-      const startTimer = (): void => {
-        if (!current()) return
-        const dueAt = Date.now() + FOREGROUND_PROBE_MS
-        pending.timer = setTimeout(() => {
-          if (!current()) return
-          // A suspended JS runtime may run this before its queued foreground notification or socket reply.
-          if (!resumedTimer && Date.now() - dueAt > FOREGROUND_GRACE_MS) {
-            resumedTimer = true
-            startTimer()
-          } else close()
-        }, FOREGROUND_PROBE_MS)
-      }
-      const start = () => {
-        pending.timer = null
-        if (!current()) return
-        void active.channel.request('info', {}, startTimer).catch(cause => {
-          const code = isRecord(cause) ? cause.code : undefined
-          const queued = code === 'client_overloaded' || /等待读取超时|排队的读取/.test(messageOf(cause))
-          if (!isResponseError(cause) && !queued) close()
-        }).finally(() => {
-          if (pending.timer !== null) clearTimeout(pending.timer)
-          if (probe === pending) probe = null
-        })
-      }
       // Keep the live channel through a brief app switch; probe once the foreground has settled.
-      if (brief) pending.timer = setTimeout(start, FOREGROUND_GRACE_MS)
-      else start()
+      probeSession(active, brief ? FOREGROUND_GRACE_MS : 0)
     })
     return () => { stop(); stopBackground?.(); cancelProbe() }
   }, [])
+  useEffect(() => platform.onNetworkChange?.(online => {
+    const active = session.current
+    // Offline is not closed: QUIC may move the channel to the next network and a loopback session lives on, so ask
+    // it now and close only when it does not answer, leaving a write sent on it a known outcome when it does.
+    if (active?.networkId) probeSession(active)
+    else if (online) retryNow()
+  }), [])
+  useEffect(() => {
+    const active = session.current
+    if (!ready || !active?.networkId || active.generation !== ready.generation) return
+    const beat = heartbeat(Date.now())
+    const timer = setInterval(() => {
+      if (session.current !== active || generation.current !== active.generation || !platform.foreground()) return
+      const verdict = beat.tick(Date.now(), active.channel.lastFrameAt())
+      if (verdict === 'close') { active.channel.close(); retryNow() }
+      else if (verdict === 'ping') void active.channel.request('info').catch(() => {}).finally(beat.answered)
+    }, HEARTBEAT_TICK_MS)
+    return () => clearInterval(timer)
+  }, [ready])
   useEffect(() => {
     // One tab per origin settles the outbox; a follower takes the leader's new entrance right away.
     const { joinTabs } = platform
@@ -1877,6 +1971,14 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     const timer = setTimeout(() => { void refreshDirectory().catch(() => {}) }, Math.max(due + 1000, 5000))
     return () => clearTimeout(timer)
   }, [joins, nodeClockOffset])
+  // Last of the effects: the provider's run after its children's, so every listener of this connection has subscribed.
+  useEffect(() => {
+    const feed = session.current?.generation === ready?.generation ? session.current?.feed : undefined
+    if (!feed?.backlog) return
+    const held = feed.backlog
+    feed.backlog = null
+    for (const event of held) for (const listener of listeners.current) listener(event)
+  }, [ready])
   function setRotateHint(network: string, recoveryKey: string | null) { try { store(`rotate-hint.${network}`, recoveryKey) } catch {} setDismissals(count => count + 1) }
   const rotateHint = !!ready?.principal.can_manage && !!directory && load(`rotate-hint.${ready.principal.network_id}`) === directory.recovery_key
   const pendingRecovery = ready?.principal.can_manage && directory?.pending && !recoveryHidden(ready.principal.network_id, directory.pending.checkpoint) ? directory.pending : null
@@ -1895,7 +1997,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     async downloadBackup() { if (!sensitive.current?.download) throw new Error('当前没有可下载的恢复文件。'); await sensitive.current.download() },
     async confirmBootstrap(saved) { if (!sensitive.current?.bootstrap) throw new Error('这一步已失效。重新开始创建。'); await sensitive.current.bootstrap(saved) },
     async confirmRecovery(members, onGenerationChanged) { if (!sensitive.current?.recover) throw new Error('这一步已失效。重新选择恢复文件。'); await sensitive.current.recover(members, onGenerationChanged) },
-    cancelSensitive, queued,
+    cancelSensitive, queued, retryAt,
     gateway, defaultGateway: fallbackGateway,
     setGateway(address) {
       const chosen = address === null ? null : validEndpoint(address)

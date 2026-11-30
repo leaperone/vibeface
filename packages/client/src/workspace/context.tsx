@@ -10,6 +10,7 @@ import { requestKey } from "../lib/secure.ts"
 import { notificationForOpening, type Platform } from "../lib/platform.ts"
 import type { Tabs } from "../identity/context.tsx"
 import { progressDisplay, type LiveProgress } from "../lib/progress.ts"
+import { keepsRead, readFinished } from "../lib/replay.ts"
 import { inputTargetKey, inputTaskCommand, isQueuedReceipt, prepareSend, replyUnsettled, retryText } from "../chat/protocol.ts"
 import { taskActive } from "./labels.ts"
 import { byRank, unreadReply } from "../chat/timeline.ts"
@@ -193,6 +194,10 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const dataScope = useRef<string | null>(null)
   const readConnection = useRef<ReadyConnection | null>(null)
   const readGeneration = useRef<number | null>(null)
+  /** The scope of the last session's full read when it ended with one in place; a replaying reconnect keeps it. */
+  const completedRead = useRef<string | null>(null)
+  /** Records or reloads a push started and not yet applied. */
+  const pushReads = useRef(0)
   const conversationReads = useRef(new ConversationReadOwner())
   const latestSnapshot = useRef<ValidatedSnapshot | null>(null)
   const snapshotScope = (id: string) => JSON.stringify([networkId, clientId, connection.principal.epoch, connection.principal.source, connection.principal.can_manage, connection.entry.device_id, id])
@@ -805,15 +810,27 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     initialReads.current = { local: false, workspace: false }
     setBooted(false)
     const stopLedger = platform.outbox.watch?.(() => { try { ledgerGuard() } catch { if (current()) { setLedgerFailed(true); setBooted(false); setError({ text: outboxCorruptNotice }) } } })
-    readConnection.current = null
-    readGeneration.current = null
-    lastWorkspaceReadAt.current = null
-    loadedMessageConnection.current = null
-    onScreen.current = null
-    setFresh(new Set())
+    // The Node replays what the previous session missed, so its full read stands for this one too.
+    const keep = keepsRead(connection.replay, completedRead.current, snapshotScope(activeId.current)) && !connection.catchingUp?.()
+    completedRead.current = null
+    if (keep) {
+      readConnection.current = connection
+      readGeneration.current = connectionGeneration
+      loadedMessageConnection.current = connection
+      if (onScreen.current) onScreen.current = { ...onScreen.current, connection }
+      if (workspaceSource.current) workspaceSource.current = { connection, generation: connectionGeneration }
+      setNodeState((previous) => previous && { ...previous, connection, generation: connectionGeneration })
+    } else {
+      readConnection.current = null
+      readGeneration.current = null
+      lastWorkspaceReadAt.current = null
+      loadedMessageConnection.current = null
+      onScreen.current = null
+      setFresh(new Set())
+      conversationReads.current.clearConfirmation()
+    }
     historyRequests.current.reset()
     setHistoryLoading(new Set())
-    conversationReads.current.invalidate()
     setConversationLoading(false)
     setConversationError(null)
     inFlight.current = new Set()
@@ -829,14 +846,16 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       if (initialBot) writeStorage(scoped("selected-bot"), initialBot)
       const storedConversation = conversationCache ? readStorage(scoped(initialBot ? `conversation-for-bot.${initialBot}` : 'selected-conversation'), null) : null
       const retained = dataScope.current === snapshotScope(activeId.current) && dataRef.current?.conversation?.conversation_id === activeId.current
-      if (retained && (!storedConversation || storedConversation === activeId.current)) setDataOrigin('cache')
+      if (keep) { /* the open chat and its data stay as read */ }
+      else if (retained && (!storedConversation || storedConversation === activeId.current)) setDataOrigin('cache')
       else selectConversation(typeof storedConversation === 'string' ? storedConversation : '')
       void loadPending().then(() => {
         if (!current() || ledgerFailure.current) return
         setBooted(true)
         finishInitialRead("local")
       }, (caught) => showError(caught, "读取待发消息"))
-      void refreshRef.current().catch(showRefreshError)
+      if (keep) finishInitialRead("workspace")
+      else void refreshRef.current().catch(showRefreshError)
     } catch (caught) { showError(caught) }
     const stop = tabs.listen((message) => {
       if (message.networkId !== networkId) return
@@ -847,17 +866,23 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       ignoredNotificationsRef.current = merged
       setIgnoredNotifications(merged)
     })
-    return () => { alive.current = false; progressState.cancel(); conversationReads.current.invalidate(); historyRequests.current.reset(); stop(); stopLedger?.() }
+    return () => {
+      // Only a read finished on this session, its outbox check started, can stand for the next one.
+      const finished = readFinished({ initialRead: initialReads.current === null, refreshing: refreshingRef.current, refreshScheduled: refreshTimer.current !== null, pushReads: pushReads.current })
+      completedRead.current = finished && sameRead() && (!activeId.current || dataRef.current?.conversation?.conversation_id === activeId.current) ? snapshotScope(activeId.current) : null
+      alive.current = false; progressState.cancel(); conversationReads.current.cancel(); historyRequests.current.reset(); stop(); stopLedger?.()
+    }
   }, [connection, connectionGeneration])
 
   useEffect(() => {
     const unsubscribe = connection.subscribe((event) => {
       if (!current()) return
-      if (event.type === "records") { applyRecords(event.value).catch(() => scheduleRefresh()); return }
+      const track = (read: Promise<void>) => { pushReads.current += 1; read.catch(() => scheduleRefresh()).finally(() => { pushReads.current -= 1 }) }
+      if (event.type === "records") { track(applyRecords(event.value)); return }
       if (event.type === "resync") { scheduleRefresh(); return }
       if (event.type === "invalidate") {
         if (event.conversation_id === undefined) scheduleRefresh()
-        else reloadScope(event.conversation_id).catch(() => scheduleRefresh())
+        else track(reloadScope(event.conversation_id))
         return
       }
       if (event.conversation_id !== activeId.current) return

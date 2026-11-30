@@ -1,5 +1,5 @@
-//! Mobile LAN adapter. The transport implementation lives in `vibeface-native-transport`; this
-//! module keeps the existing UniFFI records, objects, functions, and error text stable.
+//! Mobile transport adapter. The transport implementation lives in `vibeface-native-transport`;
+//! one endpoint serves every dial so connections survive the phone changing networks.
 
 use std::{
     future::Future,
@@ -8,7 +8,7 @@ use std::{
 };
 
 use tokio::{runtime::Runtime, sync::OnceCell, task::JoinHandle};
-use vibeface_native_transport::{LanEndpoint, LanError};
+use vibeface_native_transport::{LanEndpoint, LanError, RelayHint};
 use vibeface_secure as secure;
 
 use crate::{Result, SecureError};
@@ -103,19 +103,48 @@ pub async fn lan_prepare() -> Result<()> {
     on_runtime(async { endpoint().await.map(|_| ()) }).await
 }
 
+/// Dials the Node at its direct `addrs` and, when given, through `relay_url` with the
+/// `relay_token` grant its `relay_grant` signed for this endpoint; iroh picks the path.
 #[uniffi::export]
-pub async fn lan_connect(
+pub async fn native_connect(
     device_id: String,
     addrs: Vec<String>,
+    relay_url: Option<String>,
+    relay_token: Option<String>,
     timeout_ms: u32,
 ) -> Result<Arc<LanStream>> {
     on_runtime(async move {
+        let relay = relay_url.as_deref().map(|url| RelayHint {
+            url,
+            token: relay_token.as_deref(),
+        });
         let stream = endpoint()
             .await?
-            .connect(&device_id, &addrs, Duration::from_millis(timeout_ms.into()))
+            .connect(
+                &device_id,
+                &addrs,
+                relay,
+                Duration::from_millis(timeout_ms.into()),
+            )
             .await
             .map_err(transport)?;
         Ok(Arc::new(LanStream { inner: stream }))
+    })
+    .await
+}
+
+/// The device ID of this app's transport key, the `endpoint` a `relay_grant` names.
+#[uniffi::export]
+pub async fn native_endpoint_id() -> Result<String> {
+    on_runtime(async { endpoint().await.map(LanEndpoint::device_id) }).await
+}
+
+/// The app calls this when the phone's network changes, so open connections find a new path.
+#[uniffi::export]
+pub async fn native_network_change() -> Result<()> {
+    on_runtime(async {
+        endpoint().await?.network_change().await;
+        Ok(())
     })
     .await
 }

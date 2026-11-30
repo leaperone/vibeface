@@ -11,6 +11,7 @@ import type { Platform } from '@vibeface/client/lib/platform.ts'
 import { primaryLane, shouldAutoConnect } from '@vibeface/client/identity/connection-lane.ts'
 import { accessOf } from '@vibeface/client/identity/access.ts'
 import { spentInviteText } from '@vibeface/client/lib/errors.ts'
+import { HEARTBEAT_TICK_MS } from '@vibeface/client/lib/heartbeat.ts'
 import { createTransport, joinLink, joinTicket, type DeviceKeys, type LanStream } from '@vibeface/client/lib/transport.ts'
 import { hookHarness, moduleLoader } from '../../lib/test-harness.ts'
 import initCrypto, * as wasm from '../../../generated/vibeface_secure.js'
@@ -175,6 +176,12 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
     verifyState: (state: unknown = directory.state) => ({ free() {}, viewJson: () => JSON.stringify(views.get(state) ?? directory.view), governanceTemplate: (issuer: string, action: string) => JSON.stringify({ issuer, action: JSON.parse(action) }), createRecoveryCheckpoint: (_root: unknown, _next: string, members: string) => JSON.stringify(recoveryCheckpointFixture(JSON.parse(members))), createKeyRotation: () => JSON.stringify({ epoch: 2 }) }),
   }
   const timer = (run: () => void, delay?: number) => { const id = ++nextTimer; timers.set(id, run); timerDelays.set(id, delay); return id }
+  // The live connection's heartbeat ticks apart from the timers these tests step and count.
+  const heartbeats = new Map<number, () => void>()
+  const interval = (run: () => void, delay?: number) => {
+    if (delay !== HEARTBEAT_TICK_MS) return timer(run, delay)
+    const id = ++nextTimer; heartbeats.set(id, run); return id
+  }
   const sandbox = createContext({
     Date: Clock,
     localStorage: { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value) },
@@ -198,7 +205,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
       const value = holds.has('local_setup') ? await holds.get('local_setup')?.promise : localState.setup ?? (local === 'fresh' ? { kind: 'uninitialized', invitation: localInvitation } : { kind: 'initialized', removed: false, entry: localEntry })
       return { status: 200, ok: true, json: async () => value }
     },
-    setTimeout: timer, clearTimeout: (id: number) => timers.delete(id), setInterval: timer, clearInterval: (id: number) => timers.delete(id),
+    setTimeout: timer, clearTimeout: (id: number) => timers.delete(id), setInterval: interval, clearInterval: (id: number) => { timers.delete(id); heartbeats.delete(id) },
   })
   const sourceRoot = fileURLToPath(new URL('../../', import.meta.url))
   const clientRoot = fileURLToPath(new URL('../../../../../packages/client/src/', import.meta.url))
@@ -211,8 +218,10 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
     return load(extname(path) ? path : `${path}.ts`)
   })
   const Provider = load(resolve(clientRoot, 'identity/context.tsx')).DeviceProvider
+  const networkListeners = new Set<(online: boolean) => void>()
   const platform = {
     onForeground(listener: () => void) { foregroundListeners.add(listener); return () => { foregroundListeners.delete(listener) } },
+    onNetworkChange(listener: (online: boolean) => void) { networkListeners.add(listener); return () => { networkListeners.delete(listener) } },
     onBackground(listener: () => void) { backgroundListeners.add(listener); return () => { backgroundListeners.delete(listener) } },
     lan: undefined as Platform['lan'], foreground: () => foreground,
     reserveDeliveryIntent: async () => { throw new Error('unexpected delivery reservation') },
@@ -232,7 +241,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
     afterRender.splice(0).forEach(run => run())
     return props.value
   }
-  return { render, platform, foreground() { foreground = true; foregroundListeners.forEach(listener => listener()) }, background() { foreground = false; backgroundListeners.forEach(listener => listener()) }, advance(ms: number) { elapsed += ms }, enableTabs, broadcast: (value: unknown) => tabReceive?.(JSON.stringify(value)), secure, calls, requests, setupRequests, joinStatus, inviteState, managed, holds, directory, receipt, signatures, sockets, stored, timers, timerDelays, location, openHash, localState, navigations, restarts: () => restarts, verifications: () => verifications, released: () => released, close() { for (const effect of effects.values()) effect.cleanup?.() } }
+  return { render, platform, foreground() { foreground = true; foregroundListeners.forEach(listener => listener()) }, background() { foreground = false; backgroundListeners.forEach(listener => listener()) }, networkChange(online: boolean) { networkListeners.forEach(listener => listener(online)) }, advance(ms: number) { elapsed += ms }, enableTabs, broadcast: (value: unknown) => tabReceive?.(JSON.stringify(value)), secure, calls, requests, setupRequests, joinStatus, inviteState, managed, holds, directory, receipt, signatures, sockets, stored, timers, timerDelays, location, openHash, localState, navigations, restarts: () => restarts, verifications: () => verifications, released: () => released, close() { for (const effect of effects.values()) effect.cleanup?.() } }
 }
 
 const notMember = { principal: null, initialized: true, network_id: network, revoked: false }
@@ -2281,6 +2290,36 @@ test('a long background switch probes a half-open connection immediately and bou
     const reply = deferred(); app.holds.set('info', reply)
     const before = app.calls.length
     app.background(); app.advance(30001); app.foreground()
+    assert.deepEqual(app.calls.slice(before), ['info'])
+    const [id, expire] = [...app.timers.entries()][0]
+    assert.equal(app.timerDelays.get(id), 5000)
+    app.timers.delete(id); expire()
+    assert.equal(app.render().phase, 'reconnecting')
+    reply.resolve({ device_id: target }); await settle()
+  } finally { app.close() }
+})
+
+test('going offline asks the live channel instead of closing it, which QUIC may move to the next network', async () => {
+  const app = deviceHarness({ saved: true })
+  try {
+    app.render(); await settle()
+    const ready = app.render().ready, before = app.calls.length
+    app.networkChange(false)
+    assert.deepEqual(app.calls.slice(before), ['info'])
+    await settle()
+    assert.equal(app.render().ready, ready)
+    assert.equal(app.sockets.length, 1)
+    assert.equal(app.timers.size, 0)
+  } finally { app.close() }
+})
+
+test('going offline closes the live channel once its probe goes unanswered', async () => {
+  const app = deviceHarness({ saved: true })
+  try {
+    app.render(); await settle()
+    const reply = deferred(); app.holds.set('info', reply)
+    const before = app.calls.length
+    app.networkChange(false)
     assert.deepEqual(app.calls.slice(before), ['info'])
     const [id, expire] = [...app.timers.entries()][0]
     assert.equal(app.timerDelays.get(id), 5000)

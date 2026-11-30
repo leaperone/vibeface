@@ -353,11 +353,6 @@ extern "C" {
         RustBuffer now, 
         RustCallStatus *uniffi_out_err
     );
-    /*handle*/ uint64_t uniffi_vibeface_secure_ffi_fn_func_lan_connect(
-        RustBuffer device_id, 
-        RustBuffer addrs, 
-        uint32_t timeout_ms
-    );
     /*handle*/ uint64_t uniffi_vibeface_secure_ffi_fn_func_lan_prepare(
     );
     int8_t uniffi_vibeface_secure_ffi_fn_func_lan_tag_matches(
@@ -365,6 +360,17 @@ extern "C" {
         RustBuffer network_id, 
         RustBuffer device_id, 
         RustCallStatus *uniffi_out_err
+    );
+    /*handle*/ uint64_t uniffi_vibeface_secure_ffi_fn_func_native_connect(
+        RustBuffer device_id, 
+        RustBuffer addrs, 
+        RustBuffer relay_url, 
+        RustBuffer relay_token, 
+        uint32_t timeout_ms
+    );
+    /*handle*/ uint64_t uniffi_vibeface_secure_ffi_fn_func_native_endpoint_id(
+    );
+    /*handle*/ uint64_t uniffi_vibeface_secure_ffi_fn_func_native_network_change(
     );
     RustBuffer ffi_vibeface_secure_ffi_rustbuffer_alloc(
         uint64_t size, 
@@ -589,11 +595,15 @@ extern "C" {
     );
     uint16_t uniffi_vibeface_secure_ffi_checksum_func_verify_membership(
     );
-    uint16_t uniffi_vibeface_secure_ffi_checksum_func_lan_connect(
-    );
     uint16_t uniffi_vibeface_secure_ffi_checksum_func_lan_prepare(
     );
     uint16_t uniffi_vibeface_secure_ffi_checksum_func_lan_tag_matches(
+    );
+    uint16_t uniffi_vibeface_secure_ffi_checksum_func_native_connect(
+    );
+    uint16_t uniffi_vibeface_secure_ffi_checksum_func_native_endpoint_id(
+    );
+    uint16_t uniffi_vibeface_secure_ffi_checksum_func_native_network_change(
     );
     uint16_t uniffi_vibeface_secure_ffi_checksum_method_channel_open_record(
     );
@@ -2518,14 +2528,6 @@ NativeVibefaceSecureFfi::NativeVibefaceSecureFfi(
             return this->cpp_uniffi_vibeface_secure_ffi_fn_func_verify_membership(rt, thisVal, args, count);
         }
     );
-    props["ubrn_uniffi_vibeface_secure_ffi_fn_func_lan_connect"] = jsi::Function::createFromHostFunction(
-        rt,
-        jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_fn_func_lan_connect"),
-        3,
-        [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
-            return this->cpp_uniffi_vibeface_secure_ffi_fn_func_lan_connect(rt, thisVal, args, count);
-        }
-    );
     props["ubrn_uniffi_vibeface_secure_ffi_fn_func_lan_prepare"] = jsi::Function::createFromHostFunction(
         rt,
         jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_fn_func_lan_prepare"),
@@ -2540,6 +2542,30 @@ NativeVibefaceSecureFfi::NativeVibefaceSecureFfi(
         3,
         [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
             return this->cpp_uniffi_vibeface_secure_ffi_fn_func_lan_tag_matches(rt, thisVal, args, count);
+        }
+    );
+    props["ubrn_uniffi_vibeface_secure_ffi_fn_func_native_connect"] = jsi::Function::createFromHostFunction(
+        rt,
+        jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_fn_func_native_connect"),
+        5,
+        [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
+            return this->cpp_uniffi_vibeface_secure_ffi_fn_func_native_connect(rt, thisVal, args, count);
+        }
+    );
+    props["ubrn_uniffi_vibeface_secure_ffi_fn_func_native_endpoint_id"] = jsi::Function::createFromHostFunction(
+        rt,
+        jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_fn_func_native_endpoint_id"),
+        0,
+        [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
+            return this->cpp_uniffi_vibeface_secure_ffi_fn_func_native_endpoint_id(rt, thisVal, args, count);
+        }
+    );
+    props["ubrn_uniffi_vibeface_secure_ffi_fn_func_native_network_change"] = jsi::Function::createFromHostFunction(
+        rt,
+        jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_fn_func_native_network_change"),
+        0,
+        [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
+            return this->cpp_uniffi_vibeface_secure_ffi_fn_func_native_network_change(rt, thisVal, args, count);
         }
     );
     props["ubrn_ffi_vibeface_secure_ffi_rust_future_poll_u8"] = jsi::Function::createFromHostFunction(
@@ -3030,14 +3056,6 @@ NativeVibefaceSecureFfi::NativeVibefaceSecureFfi(
             return this->cpp_uniffi_vibeface_secure_ffi_checksum_func_verify_membership(rt, thisVal, args, count);
         }
     );
-    props["ubrn_uniffi_vibeface_secure_ffi_checksum_func_lan_connect"] = jsi::Function::createFromHostFunction(
-        rt,
-        jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_checksum_func_lan_connect"),
-        0,
-        [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
-            return this->cpp_uniffi_vibeface_secure_ffi_checksum_func_lan_connect(rt, thisVal, args, count);
-        }
-    );
     props["ubrn_uniffi_vibeface_secure_ffi_checksum_func_lan_prepare"] = jsi::Function::createFromHostFunction(
         rt,
         jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_checksum_func_lan_prepare"),
@@ -3052,6 +3070,30 @@ NativeVibefaceSecureFfi::NativeVibefaceSecureFfi(
         0,
         [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
             return this->cpp_uniffi_vibeface_secure_ffi_checksum_func_lan_tag_matches(rt, thisVal, args, count);
+        }
+    );
+    props["ubrn_uniffi_vibeface_secure_ffi_checksum_func_native_connect"] = jsi::Function::createFromHostFunction(
+        rt,
+        jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_checksum_func_native_connect"),
+        0,
+        [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
+            return this->cpp_uniffi_vibeface_secure_ffi_checksum_func_native_connect(rt, thisVal, args, count);
+        }
+    );
+    props["ubrn_uniffi_vibeface_secure_ffi_checksum_func_native_endpoint_id"] = jsi::Function::createFromHostFunction(
+        rt,
+        jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_checksum_func_native_endpoint_id"),
+        0,
+        [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
+            return this->cpp_uniffi_vibeface_secure_ffi_checksum_func_native_endpoint_id(rt, thisVal, args, count);
+        }
+    );
+    props["ubrn_uniffi_vibeface_secure_ffi_checksum_func_native_network_change"] = jsi::Function::createFromHostFunction(
+        rt,
+        jsi::PropNameID::forAscii(rt, "ubrn_uniffi_vibeface_secure_ffi_checksum_func_native_network_change"),
+        0,
+        [this](jsi::Runtime &rt, const jsi::Value &thisVal, const jsi::Value *args, size_t count) -> jsi::Value {
+            return this->cpp_uniffi_vibeface_secure_ffi_checksum_func_native_network_change(rt, thisVal, args, count);
         }
     );
     props["ubrn_uniffi_vibeface_secure_ffi_checksum_method_channel_open_record"] = jsi::Function::createFromHostFunction(
@@ -3961,13 +4003,6 @@ jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_fn_func_verif
         
         return uniffi_jsi::Bridging</*handle*/ uint64_t>::toJs(rt, callInvoker, value);
 }
-jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_fn_func_lan_connect(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
-        auto value = uniffi_vibeface_secure_ffi_fn_func_lan_connect(uniffi::vibeface_secure_ffi::Bridging<RustBuffer>::fromJs(rt, callInvoker, args[0]), uniffi::vibeface_secure_ffi::Bridging<RustBuffer>::fromJs(rt, callInvoker, args[1]), uniffi_jsi::Bridging<uint32_t>::fromJs(rt, callInvoker, args[2])
-        );
-
-        
-        return uniffi_jsi::Bridging</*handle*/ uint64_t>::toJs(rt, callInvoker, value);
-}
 jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_fn_func_lan_prepare(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
         auto value = uniffi_vibeface_secure_ffi_fn_func_lan_prepare(
         );
@@ -3984,6 +4019,27 @@ jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_fn_func_lan_t
 
         
         return uniffi_jsi::Bridging<int8_t>::toJs(rt, callInvoker, value);
+}
+jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_fn_func_native_connect(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+        auto value = uniffi_vibeface_secure_ffi_fn_func_native_connect(uniffi::vibeface_secure_ffi::Bridging<RustBuffer>::fromJs(rt, callInvoker, args[0]), uniffi::vibeface_secure_ffi::Bridging<RustBuffer>::fromJs(rt, callInvoker, args[1]), uniffi::vibeface_secure_ffi::Bridging<RustBuffer>::fromJs(rt, callInvoker, args[2]), uniffi::vibeface_secure_ffi::Bridging<RustBuffer>::fromJs(rt, callInvoker, args[3]), uniffi_jsi::Bridging<uint32_t>::fromJs(rt, callInvoker, args[4])
+        );
+
+        
+        return uniffi_jsi::Bridging</*handle*/ uint64_t>::toJs(rt, callInvoker, value);
+}
+jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_fn_func_native_endpoint_id(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+        auto value = uniffi_vibeface_secure_ffi_fn_func_native_endpoint_id(
+        );
+
+        
+        return uniffi_jsi::Bridging</*handle*/ uint64_t>::toJs(rt, callInvoker, value);
+}
+jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_fn_func_native_network_change(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+        auto value = uniffi_vibeface_secure_ffi_fn_func_native_network_change(
+        );
+
+        
+        return uniffi_jsi::Bridging</*handle*/ uint64_t>::toJs(rt, callInvoker, value);
 }
 jsi::Value NativeVibefaceSecureFfi::cpp_ffi_vibeface_secure_ffi_rust_future_poll_u8(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
         ffi_vibeface_secure_ffi_rust_future_poll_u8(uniffi_jsi::Bridging</*handle*/ uint64_t>::fromJs(rt, callInvoker, args[0]), uniffi::vibeface_secure_ffi::Bridging<UniffiRustFutureContinuationCallback>::fromJs(rt, callInvoker, args[1]), uniffi_jsi::Bridging</*handle*/ uint64_t>::fromJs(rt, callInvoker, args[2])
@@ -4448,13 +4504,6 @@ jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_checksum_func
         
         return uniffi_jsi::Bridging<uint16_t>::toJs(rt, callInvoker, value);
 }
-jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_checksum_func_lan_connect(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
-        auto value = uniffi_vibeface_secure_ffi_checksum_func_lan_connect(
-        );
-
-        
-        return uniffi_jsi::Bridging<uint16_t>::toJs(rt, callInvoker, value);
-}
 jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_checksum_func_lan_prepare(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
         auto value = uniffi_vibeface_secure_ffi_checksum_func_lan_prepare(
         );
@@ -4464,6 +4513,27 @@ jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_checksum_func
 }
 jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_checksum_func_lan_tag_matches(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
         auto value = uniffi_vibeface_secure_ffi_checksum_func_lan_tag_matches(
+        );
+
+        
+        return uniffi_jsi::Bridging<uint16_t>::toJs(rt, callInvoker, value);
+}
+jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_checksum_func_native_connect(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+        auto value = uniffi_vibeface_secure_ffi_checksum_func_native_connect(
+        );
+
+        
+        return uniffi_jsi::Bridging<uint16_t>::toJs(rt, callInvoker, value);
+}
+jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_checksum_func_native_endpoint_id(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+        auto value = uniffi_vibeface_secure_ffi_checksum_func_native_endpoint_id(
+        );
+
+        
+        return uniffi_jsi::Bridging<uint16_t>::toJs(rt, callInvoker, value);
+}
+jsi::Value NativeVibefaceSecureFfi::cpp_uniffi_vibeface_secure_ffi_checksum_func_native_network_change(jsi::Runtime& rt, const jsi::Value& thisVal, const jsi::Value* args, size_t count) {
+        auto value = uniffi_vibeface_secure_ffi_checksum_func_native_network_change(
         );
 
         

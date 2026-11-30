@@ -1,9 +1,10 @@
-//! Native outbound LAN transport used by the Rust client and the mobile FFI adapter.
+//! Native outbound transport used by the Rust client and the mobile FFI adapter: direct
+//! addresses and, when given, the Node's relay, with iroh choosing the path.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
     endpoint::{BindError, Connection, RecvStream, SendStream, presets},
 };
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
@@ -32,6 +33,7 @@ pub enum LanError {
     NoAddress,
     TimedOut,
     InvalidDeviceId(String),
+    InvalidRelay(String),
     Transport(String),
 }
 
@@ -42,39 +44,113 @@ impl fmt::Display for LanError {
             Self::Closed => f.write_str("stream closed"),
             Self::FrameTooLarge => f.write_str("frame too large"),
             Self::UnknownFrame => f.write_str("unknown frame"),
-            Self::NoAddress => f.write_str("no LAN address"),
-            Self::TimedOut => f.write_str("LAN connection timed out"),
-            Self::InvalidDeviceId(error) | Self::Transport(error) => f.write_str(error),
+            Self::NoAddress => f.write_str("no address or relay for the Node"),
+            Self::TimedOut => f.write_str("connection to the Node timed out"),
+            Self::InvalidDeviceId(error) | Self::InvalidRelay(error) | Self::Transport(error) => {
+                f.write_str(error)
+            }
         }
     }
 }
 impl std::error::Error for LanError {}
 
+/// The Node's relay and the grant it signed for this endpoint, which its relay needs from a
+/// device outside the personal network.
+#[derive(Clone, Copy, Debug)]
+pub struct RelayHint<'a> {
+    pub url: &'a str,
+    pub token: Option<&'a str>,
+}
+
+/// One endpoint for every dial, so iroh can move live connections to a new path when the
+/// phone changes networks.
 #[derive(Clone)]
 pub struct LanEndpoint {
     endpoint: Endpoint,
+    /// The credential each relay in the map was given; iroh reads it when it first connects.
+    relays: Arc<std::sync::Mutex<HashMap<RelayUrl, Option<String>>>>,
 }
 
 impl LanEndpoint {
     pub async fn bind() -> Result<Self, BindError> {
+        // The port mapper is not compiled into this minimal iroh, and the App Store build keeps
+        // it out; holepunching through the relay still works without it.
         Ok(Self {
             endpoint: Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Disabled)
+                .relay_mode(RelayMode::Custom(RelayMap::empty()))
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
                 .bind()
                 .await?,
+            relays: Default::default(),
         })
     }
 
     #[cfg(test)]
     fn from_endpoint(endpoint: Endpoint) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            relays: Default::default(),
+        }
+    }
+
+    /// The device ID of this endpoint's key, which a Node's relay grant names.
+    pub fn device_id(&self) -> String {
+        hex_id(self.endpoint.id().as_bytes())
+    }
+
+    /// Tells iroh the network may have changed, so it rebinds and finds its paths again.
+    pub async fn network_change(&self) {
+        self.endpoint.network_change().await;
+    }
+
+    /// Makes `relay` this endpoint's relay with its grant. A held credential is replaced only
+    /// once the relay turned it down or it expired.
+    async fn use_relay(&self, relay: RelayHint<'_>) -> Result<RelayUrl, LanError> {
+        let url: RelayUrl = relay
+            .url
+            .parse()
+            .map_err(|error| LanError::InvalidRelay(format!("invalid relay URL: {error}")))?;
+        let token = relay.token.map(str::to_owned);
+        let denied = {
+            use iroh::Watcher as _;
+            self.endpoint
+                .home_relay_status()
+                .get()
+                .iter()
+                .any(|status| status.url() == &url && status.auth_denied_reason().is_some())
+        };
+        let change = {
+            let mut relays = self.relays.lock().expect("relay credentials");
+            let change = relay_change(relays.get(&url), &token, denied, now_ms());
+            if change.is_some() {
+                relays.insert(url.clone(), token.clone());
+            }
+            change
+        };
+        if let Some(change) = change {
+            if let Some(reason) = change.reason() {
+                // A relay connection keeps the credential it opened with, so a new one
+                // reconnects it and drops every native session going through it.
+                tracing::info!(event = "lan.relay_credential_replaced", %url, reason, "replacing the relay credential reconnects its sessions");
+                self.endpoint.remove_relay(&url).await;
+            }
+            let config = RelayConfig::new(url.clone(), None);
+            let config = match token {
+                Some(token) => config.with_auth_token(token),
+                None => config,
+            };
+            self.endpoint
+                .insert_relay(url.clone(), Arc::new(config))
+                .await;
+        }
+        Ok(url)
     }
 
     pub async fn connect(
         &self,
         device_id: &str,
         addrs: &[String],
+        relay: Option<RelayHint<'_>>,
         timeout: Duration,
     ) -> Result<Arc<LanStream>, LanError> {
         secure::validate_device_id(device_id)
@@ -82,11 +158,14 @@ impl LanEndpoint {
         let id = device_id
             .parse::<EndpointId>()
             .map_err(|error| LanError::InvalidDeviceId(error.to_string()))?;
-        let addrs: Vec<TransportAddr> = addrs
+        let mut addrs: Vec<TransportAddr> = addrs
             .iter()
             .filter_map(|addr| addr.parse().ok())
             .map(TransportAddr::Ip)
             .collect();
+        if let Some(relay) = relay {
+            addrs.push(TransportAddr::Relay(self.use_relay(relay).await?));
+        }
         if addrs.is_empty() {
             return Err(LanError::NoAddress);
         }
@@ -117,8 +196,72 @@ pub async fn lan_connect(
     LanEndpoint::bind()
         .await
         .map_err(|error| LanError::Transport(error.to_string()))?
-        .connect(device_id, addrs, timeout)
+        .connect(device_id, addrs, None, timeout)
         .await
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// When a relay grant expires, read from its signed payload; `None` for a token that is not one.
+fn grant_expiry_ms(token: &str) -> Option<u64> {
+    use base64::Engine as _;
+    let (payload, _) = token.split_once('.')?;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    serde_json::from_slice::<serde_json::Value>(&payload).ok()?["expires_at_ms"].as_u64()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayChange {
+    /// The relay is new to this endpoint.
+    Added,
+    /// The relay turned the held credential down.
+    Denied,
+    /// The held grant expired.
+    Expired,
+}
+
+impl RelayChange {
+    /// Why the relay reconnects; `None` when nothing was connected with the old credential.
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Added => None,
+            Self::Denied => Some("denied"),
+            Self::Expired => Some("expired"),
+        }
+    }
+}
+
+/// Whether `token` replaces the `held` credential of a relay. Replacing one reconnects the
+/// relay and every session on it, so a held one that still admits stays.
+fn relay_change(
+    held: Option<&Option<String>>,
+    token: &Option<String>,
+    denied: bool,
+    now_ms: u64,
+) -> Option<RelayChange> {
+    let Some(held) = held else {
+        return Some(RelayChange::Added);
+    };
+    if held == token {
+        return None;
+    }
+    if denied {
+        return Some(RelayChange::Denied);
+    }
+    held.as_deref()
+        .and_then(grant_expiry_ms)
+        .is_some_and(|expires| expires <= now_ms)
+        .then_some(RelayChange::Expired)
+}
+
+fn hex_id(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn frame(header: [u8; HEADER_BYTES], data: &[u8]) -> Vec<u8> {
@@ -323,6 +466,36 @@ impl LanStream {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_held_credential_is_replaced_only_when_denied_or_expired() {
+        use super::RelayChange::*;
+        use base64::Engine as _;
+        let grant = |expires: u64| {
+            let payload = format!(r#"{{"v":1,"expires_at_ms":{expires}}}"#);
+            Some(format!(
+                "{}.signature",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+            ))
+        };
+        let now = 1_000_000_000;
+        let newer = grant(now + 24 * 3_600_000);
+        let change =
+            |held: Option<String>, denied| super::relay_change(Some(&held), &newer, denied, now);
+        assert_eq!(super::relay_change(None, &newer, false, now), Some(Added));
+        assert_eq!(change(newer.clone(), true), None, "the same credential");
+        assert_eq!(
+            change(grant(now + 1_800_000), false),
+            None,
+            "near expiry still admits"
+        );
+        assert_eq!(change(grant(now + 1_800_000), true), Some(Denied));
+        assert_eq!(change(Some("operator-token".into()), true), Some(Denied));
+        assert_eq!(change(Some("operator-token".into()), false), None);
+        assert_eq!(change(grant(now), false), Some(Expired));
+        assert_eq!(change(None, false), None, "a relay that admits without one");
+        assert_eq!(Added.reason(), None, "nothing to disconnect");
+    }
+
     use super::*;
     use iroh::{
         SecretKey,

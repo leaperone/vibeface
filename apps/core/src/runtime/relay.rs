@@ -6,7 +6,7 @@ use crate::clock::now_ms;
 use crate::net::{
     self, NetworkConfig,
     mesh::record::{Access as RelayAccessKind, Role},
-    relay::{RelayDb, RelayGrant, Usage},
+    relay::{Hold, RelayDb, RelayGrant, Usage},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,8 +33,15 @@ const PROBE_RETRY_MAX: Duration = Duration::from_secs(1800);
 /// An announced relay is checked from outside again this often.
 const PROBE_AGAIN: Duration = Duration::from_secs(1800);
 const ADOPT_EVERY: Duration = Duration::from_secs(300);
+const GRANT_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+const GRANT_MAX_BYTES: u64 = 4 << 30;
+/// Grants one member holds at once; a newer one retires the oldest, so a member cannot take
+/// every relay slot with endpoints of its own.
+const GRANTS_PER_MEMBER: usize = 8;
 /// Table changes re-rank the relays at most this often.
 const ADOPT_GAP: Duration = Duration::from_secs(60);
+/// Grant-admitted connections are checked again this often, for grants that expired.
+const GRANT_SWEEP: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +65,9 @@ pub(crate) struct Volunteer {
     state: std::sync::Mutex<State>,
     pub(super) usage: Arc<Usage>,
     wake: tokio::sync::Notify,
+    /// Each issuing member's live grants, newest last, as `(endpoint, expires_at_ms)`. Kept in
+    /// memory: a restart retires them all and the app asks again on its next session.
+    grants: std::sync::Mutex<HashMap<String, std::collections::VecDeque<(String, u64)>>>,
 }
 
 impl Volunteer {
@@ -83,6 +93,7 @@ impl Volunteer {
             }),
             usage: Usage::new(db),
             wake: tokio::sync::Notify::new(),
+            grants: Default::default(),
         }
     }
 
@@ -324,6 +335,47 @@ impl Runtime {
         Ok(())
     }
 
+    /// A grant for `endpoint`, the transport key of `issuer`'s app, to use the relay this Node
+    /// runs for a day and up to `GRANT_MAX_BYTES`; both `null` when it runs none.
+    pub(crate) async fn relay_grant(&self, issuer: &str, endpoint: &str) -> Result<Value> {
+        vibeface_secure::validate_device_id(endpoint)?;
+        let url = self.relay_config().own_relay()?;
+        let (Some(url), true) = (url, self.relay.lock().await.is_some()) else {
+            return Ok(json!({"relay_url":null,"grant":null}));
+        };
+        let grant = self.issue_grant(issuer, endpoint, GRANT_MAX_BYTES)?;
+        // A grant this one retired admits no new connection, and loses the one it has.
+        self.close_unheld_grants().await;
+        Ok(json!({"relay_url":url.to_string(),"grant":grant}))
+    }
+
+    /// Signs a grant and lists its endpoint among `issuer`'s; past `GRANTS_PER_MEMBER` the
+    /// oldest endpoint stops admitting. Asking again for a listed endpoint makes it the newest.
+    fn issue_grant(&self, issuer: &str, endpoint: &str, max_bytes: u64) -> Result<String> {
+        let expires_at_ms = now_ms() as u64 + GRANT_LIFETIME.as_millis() as u64;
+        let token = RelayGrant {
+            v: 1,
+            relay: self.identity.device_id()?,
+            issuer: issuer.to_owned(),
+            endpoint: endpoint.to_owned(),
+            expires_at_ms,
+            max_bytes: Some(max_bytes),
+        }
+        .token(|payload| {
+            self.identity
+                .sign_payload(net::relay::GRANT_DOMAIN, payload)
+        })?;
+        let now = now_ms() as u64;
+        let mut grants = self.volunteer.grants.lock().expect("relay grants");
+        let held = grants.entry(issuer.to_owned()).or_default();
+        held.retain(|(other, expires)| other != endpoint && *expires > now);
+        held.push_back((endpoint.to_owned(), expires_at_ms));
+        while held.len() > GRANTS_PER_MEMBER {
+            held.pop_front();
+        }
+        Ok(token)
+    }
+
     /// The relay role this Node announces once a neighbor reached its open relay.
     pub(super) fn relay_role(&self) -> Option<Role> {
         let network = self.relay_config();
@@ -342,23 +394,87 @@ impl Runtime {
         })
     }
 
-    /// Whether `token`, a relay grant, admits `device`: this Node signed it for that device, it
-    /// has not expired, and the device has not used up its bytes.
-    pub(super) fn grant_admits(&self, token: &str, device: &str) -> bool {
-        let Ok(own) = self.identity.device_id() else {
-            return false;
-        };
-        let Ok(grant) = RelayGrant::open(token, &own, device, now_ms() as u64) else {
-            return false;
-        };
-        match grant.max_bytes {
-            None => true,
+    /// The grant `token` carries for `device` while it admits, with the bytes it has left: this
+    /// Node signed it, it is still among its issuer's latest, it has not expired, and the device
+    /// has bytes left.
+    fn held_grant(&self, token: &str, device: &str) -> Option<(RelayGrant, u64)> {
+        let own = self.identity.device_id().ok()?;
+        let grant = RelayGrant::open(token, &own, device, now_ms() as u64).ok()?;
+        let listed = self
+            .volunteer
+            .grants
+            .lock()
+            .expect("relay grants")
+            .get(&grant.issuer)
+            // An older grant for a listed endpoint stays good: the app keeps the one its relay
+            // connection opened with until it nears expiry.
+            .is_some_and(|held| held.iter().any(|(endpoint, _)| *endpoint == grant.endpoint));
+        let left = match grant.max_bytes {
+            None => Some(u64::MAX),
             Some(max) => self
                 .volunteer
                 .usage
                 .db()
                 .and_then(|db| db.bytes(device).ok())
-                .is_some_and(|used| used < max),
+                .and_then(|used| max.checked_sub(used))
+                .filter(|left| *left > 0),
+        };
+        let left = left.filter(|_| listed)?;
+        Some((grant, left))
+    }
+
+    /// What `token`, a relay grant, admits `device` under, while the member who asked for it
+    /// still is one: removing a device retires the grants it got.
+    pub(super) async fn grant_admits(&self, token: &str, device: &str) -> Option<Hold> {
+        let (grant, budget) = self.held_grant(token, device)?;
+        self.membership_state()
+            .await
+            .and_then(|state| state.project())
+            .is_ok_and(|view| view.client(&grant.issuer).is_ok())
+            .then_some(Hold {
+                issuer: grant.issuer,
+                budget,
+            })
+    }
+
+    /// Closes the relay connections grants admitted whose grant no longer holds: retired by
+    /// newer ones, expired, or issued by a device that is no longer a member.
+    pub(super) async fn close_unheld_grants(&self) -> usize {
+        let view = self
+            .membership_state()
+            .await
+            .and_then(|state| state.project())
+            .ok();
+        let now = now_ms() as u64;
+        let grants = self.volunteer.grants.lock().expect("relay grants").clone();
+        let closed = self.volunteer.usage.close_unheld(|issuer, endpoint| {
+            view.as_ref()
+                .is_some_and(|view| view.client(issuer).is_ok())
+                && grants.get(issuer).is_some_and(|held| {
+                    held.iter()
+                        .any(|(listed, expires)| listed == endpoint && *expires > now)
+                })
+        });
+        if closed > 0 {
+            tracing::info!(
+                event = "relay.grants_closed",
+                closed,
+                "closed relay connections whose grant ended"
+            );
+        }
+        closed
+    }
+
+    /// Closes grant-admitted connections as soon as the membership changes, and those whose
+    /// grant expired every `GRANT_SWEEP`.
+    pub(super) async fn grant_sweep_loop(self: Arc<Self>) {
+        let mut authority = self.subscribe_client_membership();
+        loop {
+            tokio::select! {
+                changed = authority.changed() => if changed.is_err() { return },
+                _ = tokio::time::sleep(GRANT_SWEEP) => {}
+            }
+            self.close_unheld_grants().await;
         }
     }
 
@@ -445,6 +561,7 @@ impl Runtime {
         };
         let allow_private = self.config.network.mesh.allow_private;
         let mut changes = mesh.changes();
+        let mut moved = net.network_changes();
         loop {
             let started = Instant::now();
             let own = self.relay_config().own_relay().ok().flatten();
@@ -461,14 +578,28 @@ impl Runtime {
                 Ok(adopted) => tracing::debug!(event = "relay.adopted", count = adopted.len()),
                 Err(error) => tracing::warn!(event = "relay.adopt_failed", %error),
             }
-            tokio::time::sleep_until((started + ADOPT_GAP).into()).await;
-            tokio::select! {
-                _ = tokio::time::sleep(ADOPT_EVERY.saturating_sub(ADOPT_GAP)) => {}
-                changed = changes.changed() => if changed.is_err() {
-                    tokio::time::sleep(ADOPT_EVERY).await;
-                },
-            }
+            adopt_wait(started.into(), &mut changes, &mut moved).await;
         }
+    }
+}
+
+/// Until the next ranking: `ADOPT_EVERY` after `started`, or sooner when the mesh records or
+/// this Node's network change, though never within `ADOPT_GAP`. Relays ranked from the old
+/// network may not be the best ones from the new; a change during the gap is kept for after it.
+async fn adopt_wait<A, B>(
+    started: tokio::time::Instant,
+    changes: &mut tokio::sync::watch::Receiver<A>,
+    moved: &mut tokio::sync::watch::Receiver<B>,
+) {
+    tokio::time::sleep_until(started + ADOPT_GAP).await;
+    tokio::select! {
+        _ = tokio::time::sleep_until(started + ADOPT_EVERY) => {}
+        changed = changes.changed() => if changed.is_err() {
+            tokio::time::sleep(ADOPT_EVERY).await;
+        },
+        changed = moved.changed() => if changed.is_err() {
+            tokio::time::sleep(ADOPT_EVERY).await;
+        },
     }
 }
 
@@ -505,6 +636,148 @@ mod tests {
         })
         .await
         .with_context(|| format!("timed out waiting until {what}"))
+    }
+
+    /// A network change right after a ranking waits out the gap, then ranks again at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_network_change_reranks_relays_no_sooner_than_the_gap() {
+        let (_mesh, mut changes) = tokio::sync::watch::channel(0u64);
+        let (moved_tx, mut moved) = tokio::sync::watch::channel(0u8);
+        let started = tokio::time::Instant::now();
+        moved_tx.send_replace(1);
+        adopt_wait(started, &mut changes, &mut moved).await;
+        assert_eq!(started.elapsed(), ADOPT_GAP);
+        let started = tokio::time::Instant::now();
+        adopt_wait(started, &mut changes, &mut moved).await;
+        assert_eq!(started.elapsed(), ADOPT_EVERY, "nothing changed");
+    }
+
+    /// A Node running a relay grants one endpoint a day on it, for a member who stays one and
+    /// holds at most `GRANTS_PER_MEMBER`; one running none grants nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_grant_admits_only_the_endpoint_it_names() -> Result<()> {
+        let listen: SocketAddr = format!("127.0.0.1:{}", free_port()?).parse()?;
+        let (relaying, dir) = node(NetworkConfig {
+            bind: Some("127.0.0.1:0".parse()?),
+            relay_listen: Some(listen),
+            ..Default::default()
+        })
+        .await?;
+        let (plain, plain_dir) = node(NetworkConfig {
+            bind: Some("127.0.0.1:0".parse()?),
+            ..Default::default()
+        })
+        .await?;
+        let result = async {
+            let operator = &relaying.identity;
+            relaying
+                .install_membership(operator.sign_network_fixture(1, vec![operator.device_id()?])?)
+                .await?;
+            let member = operator.fixture_admin().device_id()?;
+            let endpoint = LocalIdentity::generate().device_id()?;
+            let other = LocalIdentity::generate().device_id()?;
+            let granted = relaying.relay_grant(&member, &endpoint).await?;
+            assert_eq!(granted["relay_url"], format!("http://{listen}/"));
+            let token = granted["grant"].as_str().context("a grant")?;
+            let hold = relaying.grant_admits(token, &endpoint).await;
+            assert_eq!(
+                hold,
+                Some(Hold {
+                    issuer: member.clone(),
+                    budget: GRANT_MAX_BYTES
+                })
+            );
+            assert!(
+                relaying.grant_admits(token, &other).await.is_none(),
+                "only the named endpoint"
+            );
+            assert!(
+                plain.grant_admits(token, &endpoint).await.is_none(),
+                "only on this Node's relay"
+            );
+            // Connections the grants admitted, as the relay binds them.
+            let usage = &relaying.volunteer.usage;
+            let connect = |endpoint: &str, hold: Option<Hold>| -> Result<_> {
+                let (front, _, guard) = usage.open_front();
+                let request = iroh_relay::server::ClientRequest::new(
+                    net::endpoint_id(endpoint)?,
+                    iroh_relay::http::ProtocolVersion::V1,
+                    axum::http::Request::builder()
+                        .header(net::relay::FRONT_HEADER, front)
+                        .body(())?
+                        .into_parts()
+                        .0,
+                );
+                ensure!(usage.bind_held(&request, hold), "bound");
+                Ok(guard)
+            };
+            let _connected = connect(&endpoint, hold)?;
+            assert_eq!(relaying.close_unheld_grants().await, 0, "the grant holds");
+            let grant = RelayGrant::open(
+                token,
+                &relaying.identity.device_id()?,
+                &endpoint,
+                now_ms() as u64,
+            )?;
+            assert_eq!(grant.issuer, member);
+            assert_eq!(grant.max_bytes, Some(GRANT_MAX_BYTES));
+            let lifetime = grant.expires_at_ms - now_ms() as u64;
+            assert!(lifetime <= GRANT_LIFETIME.as_millis() as u64 && lifetime > 3_600_000);
+
+            // A member's newer grants retire its oldest.
+            let mut newer = Vec::new();
+            for _ in 0..GRANTS_PER_MEMBER {
+                let endpoint = LocalIdentity::generate().device_id()?;
+                let granted = relaying.relay_grant(&member, &endpoint).await?;
+                newer.push((
+                    granted["grant"].as_str().context("a grant")?.to_owned(),
+                    endpoint,
+                ));
+            }
+            assert!(
+                relaying.grant_admits(token, &endpoint).await.is_none(),
+                "retired"
+            );
+            assert_eq!(
+                relaying.close_unheld_grants().await,
+                1,
+                "the retired grant's connection closes"
+            );
+            for (token, endpoint) in &newer {
+                assert!(relaying.grant_admits(token, endpoint).await.is_some());
+            }
+            // A device that is not a member, or no longer one, opens nothing, and a connection
+            // its grant admitted closes.
+            let stranger = LocalIdentity::generate().device_id()?;
+            let granted = relaying.relay_grant(&stranger, &endpoint).await?;
+            let token = granted["grant"].as_str().context("a grant")?;
+            assert!(relaying.grant_admits(token, &endpoint).await.is_none());
+            let other_endpoint = LocalIdentity::generate().device_id()?;
+            let _stranger = connect(
+                &other_endpoint,
+                Some(Hold {
+                    issuer: stranger.clone(),
+                    budget: GRANT_MAX_BYTES,
+                }),
+            )?;
+            assert_eq!(relaying.close_unheld_grants().await, 2);
+
+            assert!(relaying.relay_grant(&member, "not a device").await.is_err());
+            assert_eq!(
+                plain.relay_grant(&member, &endpoint).await?,
+                json!({"relay_url":null,"grant":null})
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        for node in [&relaying, &plain] {
+            node.stop_network().await;
+            node.shutdown().await;
+        }
+        drop((relaying, plain));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(plain_dir);
+        result
     }
 
     /// B opens its relay; a mesh neighbor reaches it from outside before B announces it.
@@ -608,19 +881,10 @@ mod tests {
 
             // A grant B signed admits its device until it has used its bytes.
             let device = LocalIdentity::generate().device_id()?;
-            let grant = |max_bytes| {
-                RelayGrant {
-                    v: 1,
-                    relay: b_id.clone(),
-                    endpoint: device.clone(),
-                    expires_at_ms: now_ms() as u64 + 60_000,
-                    max_bytes,
-                }
-                .token(|payload| b.identity.sign_payload(net::relay::GRANT_DOMAIN, payload))
-            };
-            assert!(b.grant_admits(&grant(None)?, &device));
-            assert!(b.grant_admits(&grant(Some(1))?, &device));
-            assert!(!b.grant_admits(&grant(Some(0))?, &device), "used up");
+            let issuer = LocalIdentity::generate().device_id()?;
+            let grant = |max_bytes| b.issue_grant(&issuer, &device, max_bytes);
+            assert!(b.held_grant(&grant(1)?, &device).is_some());
+            assert!(b.held_grant(&grant(0)?, &device).is_none(), "used up");
 
             let closed = b
                 .configure_relay(json!({"volunteer":false}))

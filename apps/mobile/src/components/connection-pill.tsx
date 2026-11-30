@@ -23,17 +23,35 @@ const looks: Record<Connection['state'], { label: string; icon: LucideIcon; tone
   online: { label: '在线', icon: ShieldCheck, tone: 'success' },
 }
 
-/** Online straight to the device on the LAN says so; otherwise the state alone. */
-const label = (connection: Connection) => connection.state === 'online' && connection.direct ? '局域网直连' : looks[connection.state].label
-const describe = (connection: Connection) => [connection.entry, connection.state === 'online' ? '已加密' : null, label(connection)].filter(Boolean).join(' · ')
+const paths: Record<NonNullable<Connection['path']>, string> = { lan: '局域网直连', direct: '外网连接', relay: '经转发' }
+
+/** Seconds until `at`, counted down while shown; null once it passed or with no time. */
+function useSecondsUntil(at: number | null) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (at === null) return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [at])
+  return at !== null && at > now ? Math.ceil((at - now) / 1000) : null
+}
+
+/** Online says which way it goes; a reconnect waiting for its next try says when. */
+const label = (connection: Connection, seconds: number | null) =>
+  connection.state === 'online' && connection.path ? paths[connection.path]
+  : (connection.state === 'reconnecting' || connection.state === 'offline') && seconds !== null ? `重连中，${seconds} 秒后重试`
+  : looks[connection.state].label
+const describe = (connection: Connection, seconds: number | null) => [connection.entry, connection.state === 'online' ? '已加密' : null, label(connection, seconds)].filter(Boolean).join(' · ')
 
 /** As the web's connection capsule: the entry device by name, a shield once the encrypted link is up. */
 function ConnectionPill({ connection }: { connection: Connection }) {
   const look = looks[connection.state]
-  return <View accessible accessibilityLabel={describe(connection)} className="min-h-11 flex-row items-center gap-2 px-2 py-2">
+  const seconds = useSecondsUntil(connection.retryAt)
+  return <View accessible accessibilityLabel={describe(connection, seconds)} className="min-h-11 flex-row items-center gap-2 px-2 py-2">
     <Icon as={look.icon} className={cn('size-4', toneText[look.tone])} />
-    <Text className="min-w-0 flex-1 text-sm">{connection.entry || label(connection)}</Text>
-    {connection.entry ? <Text className="text-sm text-muted">{label(connection)}</Text> : null}
+    <Text className="min-w-0 flex-1 text-sm">{connection.entry || label(connection, seconds)}</Text>
+    {connection.entry ? <Text className="text-sm text-muted">{label(connection, seconds)}</Text> : null}
   </View>
 }
 
@@ -55,7 +73,7 @@ export function ConnectionMenu({ connection }: { connection: Connection }) {
   const left = at ? Math.max(8, at.x - 8) : 0
   return <>
     <Button variant="ghost" iconOnly ref={button} onPress={() => button.current?.measureInWindow((x, y, _width, height) => { setAt({ x, y: y + height }); setOpen(true) })}
-      accessibilityRole="button" accessibilityLabel={`连接：${describe(connection)}`} className="size-11 items-center justify-center rounded-pill active:bg-surface-muted">
+      accessibilityRole="button" accessibilityLabel={`连接：${describe(connection, null)}`} className="size-11 items-center justify-center rounded-pill active:bg-surface-muted">
       <Icon as={look.icon} className={cn('size-5', toneText[look.tone])} />
     </Button>
     <Modal transparent statusBarTranslucent navigationBarTranslucent visible={open} animationType={reducedMotion ? 'none' : 'fade'} onRequestClose={() => setOpen(false)}>
