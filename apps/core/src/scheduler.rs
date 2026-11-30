@@ -2347,7 +2347,8 @@ mod tests {
     #[test]
     fn human_reply_guidance_stays_dynamic_and_machine_turns_keep_their_protocol() -> Result<()> {
         let (history, job) = context_fixture();
-        let marker = "When this reply reports work (something you ran, changed, dispatched or checked)";
+        let marker =
+            "When this reply reports work (something you ran, changed, dispatched or checked)";
         let render = |job: &SchedulerJob, schedule: Option<&ScheduleEntry>| {
             materialize_with_limit(
                 &history,
