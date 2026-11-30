@@ -125,9 +125,9 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
   const attach = <Button variant="ghost" iconOnly accessibilityLabel={files.length ? `添加附件，已选 ${files.length} 个` : '添加附件'} disabled={!enabled} onPress={choose}>
     <Icon as={Paperclip} className="text-secondary" />
   </Button>
-  const controls = <View className="flex-row items-center gap-2">
-    {onStop ? <Button iconOnly variant="secondary" accessibilityLabel="停止" onPress={onStop}><Icon as={Square} className="fill-foreground" /></Button> : null}
-    <Button iconOnly accessibilityLabel={sending ? '本地保存中' : sendLabel} accessibilityState={{ busy: sending }} disabled={!canSend}
+  const controls = <View className="flex-row items-center gap-1">
+    {onStop ? <Button iconOnly size="sm" variant="secondary" className="rounded-pill" accessibilityLabel="停止" onPress={onStop}><Icon as={Square} className="fill-foreground" /></Button> : null}
+    <Button iconOnly size="sm" className="rounded-pill" accessibilityLabel={sending ? '本地保存中' : sendLabel} accessibilityState={{ busy: sending }} disabled={!canSend}
       onPress={sending ? undefined : () => { void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); onSend() }}>
       <Icon as={sending ? LoaderCircle : ArrowUp} />
     </Button>
@@ -140,7 +140,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
       <Button variant="ghost" iconOnly accessibilityLabel={`移除 ${file.name}`} disabled={!enabled} onPress={() => { void (async () => { try { await onFiles(files.filter((_, at) => at !== index)) } catch (cause) { Alert.alert('未能移除附件', cause instanceof Error ? cause.message : '请重试。') } })() }}><Icon as={X} /></Button>
     </View>)}
   </ScrollView> : undefined
-  return <View className="gap-2 bg-background px-4 pb-3">
+  return <View className="gap-2 px-4 pb-3">
     <View className="w-full max-w-3xl self-center"><ComposerPanel attachments={attachments} editor={input} compact={!focused && !value}
       leading={<View className="flex-row items-center gap-1">{attach}{target}</View>} trailing={controls} /></View>
     {blocked && value || children ? <View className="w-full max-w-3xl gap-2 self-center px-2">
