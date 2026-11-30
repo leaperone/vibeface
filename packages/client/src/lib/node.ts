@@ -4,12 +4,16 @@ import { failureKinds, humanError, type FailureKind } from './errors.ts'
 
 /**
  * How this device reaches a Node: through a Gateway's web address, over the cookie-bound local page of the computer
- * it runs on, or straight to it on this LAN (the app only) at the `ip:port` it was last seen at.
+ * it runs on, or straight to it on this LAN (the app only) at the `ip:port` it was last seen at. A `lan` entry with
+ * `relay` is the app's native dial across networks: public addresses, hole punching, or the relay the grant opens.
+ * The grant is never stored.
  */
 export type ConnectionEntry =
   | { kind: 'gateway'; address: string; device_id: string }
   | { kind: 'local'; address: string; device_id: string }
-  | { kind: 'lan'; addrs: string[]; device_id: string }
+  | { kind: 'lan'; addrs: string[]; device_id: string; relay?: RelayGrant }
+/** What `relay_grant` answered: the relay to use and the token that lets this app through it. */
+export type RelayGrant = { url: string | null; token: string | null }
 export type PublicIdentity = { deviceId: string }
 /** A Web entry forwards a session to any Node in the network, so a manager reaches another computer through the one it is on. */
 export const throughEntry = (via: ConnectionEntry, deviceId: string): ConnectionEntry | undefined =>
@@ -27,7 +31,14 @@ export type ReadyConnection = {
   isCurrent(): boolean
   /** The entry has not yet seen everything this page showed; keep what is on screen meanwhile. */
   catchingUp?(): boolean
+  /**
+   * How the Node resumed this session's subscription: `events` or `none` means it pushes everything after what this
+   * device saw, so what the previous session read on the same entry stays valid; `resync` needs a full read.
+   */
+  replay?: Replay
 }
+export type Replay = 'events' | 'resync' | 'none'
+export const parseReplay = (value: unknown): Replay => value === 'events' || value === 'none' ? value : 'resync'
 export type Member = { device_id: string; kind: 'node' | 'client'; name: string; manage: boolean }
 type Revocation = { device_id: string; cutoff_seq: number; cutoff_hash: string | null }
 /** A recovery that replaces the directory once `effective_at_ms` passes, unless a manager of this one stops it. */

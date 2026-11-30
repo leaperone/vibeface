@@ -180,10 +180,21 @@ export const secure: NativeSecure = {
     new Membership(call(() => ffi.verifyMembership(stateJson, expectedNetwork, now ?? undefined))),
 }
 
-/** The app's way to Nodes on its LAN: one QUIC stream to a Node, and the tags Nodes advertise there. */
+type NativeStream = Awaited<ReturnType<typeof ffi.lanConnect>>
+/**
+ * The native endpoint calls the Rust side exports with this change.
+ * TODO(merge): replace with the regenerated `ffi` bindings once they include these exports.
+ */
+const endpoint = ffi as unknown as {
+  nativeConnect(deviceId: string, addrs: string[], relayUrl: string | undefined, relayToken: string | undefined, timeoutMs: number): Promise<NativeStream>
+  networkChange(): void
+  endpointId(): string
+}
+
+/** The app's way to Nodes: one QUIC stream to a Node on the LAN or, with a relay grant, across networks. */
 export const lan = {
-  async dial(deviceId: string, addrs: string[], timeoutMs: number): Promise<LanStream> {
-    const stream = await ffi.lanConnect(deviceId, addrs, timeoutMs).catch((error) => { throw reason(error) })
+  async dial(deviceId: string, addrs: string[], timeoutMs: number, relay?: { url: string | null; token: string | null }): Promise<LanStream> {
+    const stream = await endpoint.nativeConnect(deviceId, addrs, relay?.url ?? undefined, relay?.token ?? undefined, timeoutMs).catch((error) => { throw reason(error) })
     // Freed by the garbage collector: a manual free could race a `recv` still in flight.
     return {
       send: (data) => call(() => stream.send(toBuffer(data))),
@@ -197,4 +208,8 @@ export const lan = {
   names: (tag: string, networkId: string, deviceId: string) => ffi.lanTagMatches(tag, networkId, deviceId),
   /** Binds the QUIC endpoint once, so a dial's time goes to dialing; a failure surfaces on that dial. */
   prepare: () => { ffi.lanPrepare().catch(() => {}) },
+  /** The endpoint ID a relay grant names. */
+  endpointId: async () => call(() => endpoint.endpointId()),
+  /** Lets the endpoint rebind and find its paths again after the device changed networks. */
+  networkChange: () => call(() => endpoint.networkChange()),
 }

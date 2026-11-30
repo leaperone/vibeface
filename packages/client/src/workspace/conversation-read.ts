@@ -10,7 +10,9 @@ export class ConversationReadOwner {
   private sequence = 0
   private observed = new Map<string, string>()
   private read = false
-  invalidate() { this.sequence += 1; this.clearConfirmation() }
+  invalidate() { this.cancel(); this.clearConfirmation() }
+  /** Drops reads in flight but keeps what was confirmed, for a session that may carry it over. */
+  cancel() { this.sequence += 1 }
   clearConfirmation() { this.observed.clear(); this.read = false }
   start(current: () => boolean) {
     const sequence = ++this.sequence

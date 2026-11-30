@@ -1,12 +1,16 @@
 import type { OwnedPickedFile } from '../platform/files'
 import type { ChatMessage as TranscriptChatMessage } from '@vibeface/client/chat/types.ts'
 import type { useDevice } from '@vibeface/client/identity/context.tsx'
+import type { ConnectionPath } from '@vibeface/client/lib/entrances.ts'
 import type { AnswerResult, BotReadiness, BotRecord, InputOptions, Question } from '@vibeface/client/workspace/types.ts'
 
 export type { Question }
 
-/** How this phone reaches its network right now. `entry`: the device it goes through, as the person named it; `direct`: straight to it on the LAN. */
-export type Connection = { state: 'connecting' | 'reconnecting' | 'online' | 'syncing' | 'offline'; entry: string; direct: boolean }
+/**
+ * How this phone reaches its network right now. `entry`: the device it goes through, as the person named it; `path`: on
+ * the LAN, straight across networks or through a Gateway, null with no session; `retryAt`: when the next reconnect starts.
+ */
+export type Connection = { state: 'connecting' | 'reconnecting' | 'online' | 'syncing' | 'offline'; entry: string; path: ConnectionPath | null; retryAt: number | null }
 
 /**
  * Where this phone stands with the network. `joining`: the invitation went out and an admin must allow it;

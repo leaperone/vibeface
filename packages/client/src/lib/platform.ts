@@ -68,6 +68,10 @@ export type Platform = {
   /** Calls `listener` before the app may suspend work in the background. */
   onBackground?(listener: () => void): () => void
   foreground(): boolean
+  /** Calls `listener` when the device's network changes: `online` false once it has none at all. */
+  onNetworkChange?(listener: (online: boolean) => void): () => void
+  /** The app's native endpoint, which a relay grant from the Node names; a browser has none. */
+  native?: { endpointId(): Promise<string> }
   /** Opens a sealed file's download or share; completion does not confirm an external saved copy. */
   saveRecovery(bytes: Uint8Array, name: string): void | Promise<void>
   /** A sealed pending file and its index, stored together before recovery is committed. Web uses tab storage. */
