@@ -440,16 +440,23 @@ impl Runtime {
     /// Closes the relay connections grants admitted whose grant no longer holds: retired by
     /// newer ones, expired, or issued by a device that is no longer a member.
     pub(super) async fn close_unheld_grants(&self) -> usize {
-        let view = self
+        // A membership read that fails says nothing about the issuers; closing on it would cut
+        // every granted phone off over a transient store error, so this round is skipped.
+        let view = match self
             .membership_state()
             .await
             .and_then(|state| state.project())
-            .ok();
+        {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(event = "relay.grant_sweep_skipped", error = %format!("{error:#}"), "could not read the membership; relay grants were left as they are");
+                return 0;
+            }
+        };
         let now = now_ms() as u64;
         let grants = self.volunteer.grants.lock().expect("relay grants").clone();
         let closed = self.volunteer.usage.close_unheld(|issuer, endpoint| {
-            view.as_ref()
-                .is_some_and(|view| view.client(issuer).is_ok())
+            view.client(issuer).is_ok()
                 && grants.get(issuer).is_some_and(|held| {
                     held.iter()
                         .any(|(listed, expires)| listed == endpoint && *expires > now)
