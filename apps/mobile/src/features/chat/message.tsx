@@ -7,6 +7,8 @@ import { withUniwind } from 'uniwind'
 import { failureText, replyFailure } from '@vibeface/client/lib/errors.ts'
 import { ActionButton } from '@/components/action'
 import { BotFace, type FaceBot } from '@/components/bot-face'
+import { PresenceClock } from '@/features/chat/presence'
+import type { ReplyPresence } from '@vibeface/client/chat/presence.ts'
 import { MessageBubble } from '@/components/arc/chat'
 import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
@@ -49,7 +51,7 @@ function MessageActionsButton({ choose }: { choose: (() => void) | null }) {
  * `retry`: 重试 after this reply failed or was stopped. Memoised, and the chat passes callbacks that keep their identity:
  * while a reply streams, a row re-renders only when its own message object, time or retry changes.
  */
-export const Message = memo(function Message({ message, bot, time: shown, offline, retry, attachmentScope, readAttachment, onCopy, onShare, onQuote, remember = false, conversationId }: { message: ChatMessage; bot: FaceBot; time?: string; offline: boolean; retry?: () => Promise<unknown>; attachmentScope?: string; readAttachment?: ReadAttachment; remember?: boolean; conversationId?: string } & MessageActionsProps) {
+export const Message = memo(function Message({ message, bot, time: shown, took, activity, offline, retry, attachmentScope, readAttachment, onCopy, onShare, onQuote, remember = false, conversationId }: { message: ChatMessage; bot: FaceBot; time?: string; took?: string; activity?: ReplyPresence; offline: boolean; retry?: () => Promise<unknown>; attachmentScope?: string; readAttachment?: ReadAttachment; remember?: boolean; conversationId?: string } & MessageActionsProps) {
   const user = message.role === 'user'
   const mark = user ? deliveryMark(message.state, message.merged) : null
   const stopped = replyStatusLabel(message.state === 'interrupted' ? 'interrupted' : message.status)
@@ -89,14 +91,15 @@ export const Message = memo(function Message({ message, bot, time: shown, offlin
     {message.text ? <Hold choose={message.state !== 'streaming' ? choose : null}><View accessibilityLiveRegion={message.state === 'streaming' ? 'none' : 'polite'}><Markdown text={message.text} streaming={message.state === 'streaming'} /></View></Hold> : null}
     {attachments}
     {feedback}
-    {message.state === 'streaming' ? <View accessible accessibilityRole="image" accessibilityLabel="正在回复" className="h-6 justify-center">
+    {message.state === 'streaming' ? <View accessible accessibilityRole="image" accessibilityLabel={activity?.label ?? '正在回复'} className="min-h-6 flex-row items-center gap-2">
       <BotFace bot={bot} mood={offline ? 'asleep' : 'replying'} size={24} />
+      {activity ? <><Text numberOfLines={1} className="shrink text-sm text-muted">{activity.label}</Text><PresenceClock presence={activity} /></> : null}
     </View> : null}
     {stopped ? <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
       <View className="flex-row items-center gap-1"><Icon as={failed ? CircleX : CirclePause} className={failed ? 'text-danger' : 'text-muted'} /><Text className={failed ? 'text-sm text-danger' : 'text-sm text-muted'}>{stopped}</Text></View>
       {cause ? <Text numberOfLines={1} className="shrink text-sm text-muted">{cause}</Text> : null}
       {retry ? <ActionButton variant="ghost" icon={RotateCcw} action={retry}>重试</ActionButton> : null}
     </View> : null}
-    {time ? <View className="-mt-1.5">{time}</View> : null}
+    {time || took ? <View className="-mt-1.5 flex-row items-center gap-2">{took ? <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>用时 {took}</Text> : null}{time}</View> : null}
   </Rise>
 })

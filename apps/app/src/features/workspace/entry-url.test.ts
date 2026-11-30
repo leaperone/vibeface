@@ -28,6 +28,7 @@ import type { OutboxItem, OutboxRecord } from '@vibeface/client/lib/outbox.ts'
 import type { JoinRequest, NodeSettingsResponse, ProviderReadiness, ProviderStatus, ReadyConnection } from "@vibeface/client/lib/node.ts"
 import * as workspaceTypes from "@vibeface/client/workspace/types.ts"
 import * as chatTimelineModule from "@vibeface/client/chat/timeline.ts"
+import * as chatPresenceModule from "@vibeface/client/chat/presence.ts"
 import type { HistorySection, InputReceipt, InputOptions, InputTarget, ManagerJob, PendingMessage, WorkRecord, WorkspaceChannel, WorkspaceCommand, WorkspaceDomainState, WorkspaceFilter } from "@vibeface/client/workspace/types.ts"
 import { cardState, nodeName, taskGroup } from "@vibeface/client/workspace/labels.ts"
 import { botReadiness, inputText, parseArtifactPage, parseConversation, pendingChecks, parseNodes, parseCreateBot, parseBot, formatSize, attachmentName, signedOrder } from "@vibeface/client/workspace/model.ts"
@@ -1613,8 +1614,11 @@ test("workspace preserves bot and message requests while routing native decision
             await render().refresh()
             assert.equal(mobile().conversations.chat.replying, true, 'the host turn still runs after accepting a supplement')
             assert.equal(mobile().conversations.chat.stoppable, true)
-            const streaming = mobile([{ kind: 'manager', key: 'host-progress', conversation_id: 'chat', trigger: host.trigger, source_node: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', text: '部分回复', sequence: 1, items: [], needsRefresh: false }]).conversations.chat.messages.find((message) => message.state === 'streaming')
+            const streaming = mobile([{ kind: 'manager', key: 'host-progress', conversation_id: 'chat', trigger: host.trigger, source_node: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', text: '部分回复', sequence: 1, items: [], needsRefresh: false, at: 0 }]).conversations.chat.messages.find((message) => message.state === 'streaming')
             assert.equal(streaming?.in_reply_to, input.message_id, 'the streamed reply retains its host input after a supplement')
+            assert.equal(mobile().conversations.chat.presence?.label, '思考中')
+            const tooling = mobile([{ kind: 'manager', key: 'host-progress', conversation_id: 'chat', trigger: host.trigger, source_node: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', text: '', status: 'running', tool: 'command', sequence: 1, items: [], needsRefresh: false, at: Date.now() }]).conversations.chat.presence
+            assert.equal(tooling?.label, '正在运行命令', 'the row names the running tool, never the raw progress word')
             host.state = 'completed'
             await render().refresh()
             assert.equal(mobile().conversations.chat.replying, true, 'a completed host keeps its activity until its reply syncs')
@@ -1623,6 +1627,7 @@ test("workspace preserves bot and message requests while routing native decision
             const completed = mobile().conversations.chat
             assert.equal(completed.messages.some((message) => message.message_id === reply.message_id), true)
             assert.equal(completed.replying, false, `a ${outcome} supplement never waits for an independent reply`)
+            assert.equal(completed.presence, null)
             assert.equal(completed.stoppable, false)
           }
           conversationMessages = { chat: [input] }
@@ -2187,6 +2192,8 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     if (specifier === '@vibeface/client/lib/entrances.ts') return { connectionPath, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/workspace/types.ts') return { ...workspaceTypes, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/chat/timeline.ts') return { ...chatTimelineModule, ...dependencies[specifier] as object }
+    if (specifier === '@vibeface/client/chat/presence.ts') return { ...chatPresenceModule, ...dependencies[specifier] as object }
+    if (specifier === '@vibeface/client/workspace/elapsed.ts') return { useNow: () => Date.now(), ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/workspace/memory.ts') return preferenceMemory
     if (specifier === '@vibeface/client/workspace/feedback.ts') return resultFeedback
     if (specifier === '@vibeface/client/chat/protocol.ts') return { promptIntent, deliveryMark, sameTarget, ...dependencies[specifier] as object }
@@ -6075,7 +6082,7 @@ test('native attachment results cannot cross a draft scope or survive its disabl
     const live = parityShared()
     const conversation: import('../../../../../apps/mobile/src/data/types.ts').Conversation = {
       origin: { kind: 'network' }, messages: [], before: new Map(), rest: [], answers: new Map(), hidden: new Set(), unread: null,
-      replying: false, status: null, stoppable: false, blocked: null,
+      replying: false, presence: null, stoppable: false, blocked: null,
     }
     const workspace = { get networkId() { return device.ready.principal.network_id }, deviceId: 'phone', bots: [parityBot, { ...parityBot, bot_id: 'other', conversation_id: 'other-chat' }], conversations: { chat: conversation, 'other-chat': { ...conversation } }, members: [], primary: null, actions: { open() {} }, connection: { entry: '工作设备' } }
     const device = { link: { kind: 'online' }, ready: { entry: { device_id: 'gateway' }, principal: { network_id: 'network', can_manage: true } } }
@@ -6150,7 +6157,7 @@ test('native composer preserves local input and visible blockers with compact ch
     const live = { ...parityShared(), nodes: parseNodes({ nodes: [{ ...parityNode, capabilities: { ...parityNode.capabilities, manager_state: 'unverified' } }] }) }
     const conversation: import('../../../../../apps/mobile/src/data/types.ts').Conversation = {
       origin: { kind: 'network' }, messages: [{ message_id: 'one', event_hash: 'one', role: 'user', text: 'hello', created_at_ms: 1 }], before: new Map(), rest: [], answers: new Map(), hidden: new Set(), unread: null,
-      replying: false, status: null, stoppable: false, blocked: null,
+      replying: false, presence: null, stoppable: false, blocked: null,
     }
     const workspace = { networkId: 'network', deviceId: 'phone', bots: [parityBot], conversations: { chat: conversation }, members: [], primary: null, actions: { open() {} }, connection: { entry: '工作设备' } }
     const device = { link: { kind: 'online' }, ready: { entry: { device_id: 'gateway' }, principal: { can_manage: true } }, retryNow: () => { retried++ } }
@@ -7315,7 +7322,7 @@ test('notification question pagination uses questions and pauses failed cursors 
     } }
     const data = shared.data; assert.ok(data)
     shared.data = { ...data, history: { ...data.history, messages: { next_cursor: null, complete: true }, questions: { next_cursor: 'older-questions', complete: false } } }
-    const conversation: import('../../../../../apps/mobile/src/data/types.ts').Conversation = { origin: { kind: 'network' }, messages: [], before: new Map(), rest: [], answers: new Map(), hidden: new Set(), unread: null, replying: false, status: null, stoppable: false, blocked: null }
+    const conversation: import('../../../../../apps/mobile/src/data/types.ts').Conversation = { origin: { kind: 'network' }, messages: [], before: new Map(), rest: [], answers: new Map(), hidden: new Set(), unread: null, replying: false, presence: null, stoppable: false, blocked: null }
     const mobile = native ? nativeChatHarness('android', { 'expo-router': { Stack: { Screen: 'Screen' }, useLocalSearchParams: () => ({ botId: 'bot', message: 'question:q-older' }) }, '@/data/live': { useLive: () => shared }, '@/data/context': { useWorkspace: () => ({ networkId: 'network', deviceId: 'phone', bots: [parityBot], conversations: { chat: conversation }, members: [], primary: null, actions: { open() {} } }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ link: { kind: 'online' } }) } }) : null
     const web = native ? null : conversationHarness(() => shared, {}, { message: 'question:q-older' })
     const render = () => mobile ? mobile.render('default') : web!.render({ active: true })
@@ -7344,7 +7351,7 @@ test('an older question appears after its own history page and stops focus pagin
       conversation.rest = [question]
     } }
     shared.data = { ...shared.data!, history: { ...shared.data!.history, questions: { next_cursor: 'older', complete: false }, messages: { next_cursor: null, complete: true } } }
-    const conversation: import('../../../../../apps/mobile/src/data/types.ts').Conversation = { origin: { kind: 'network' }, messages: [], before: new Map(), rest: [], answers: new Map(), hidden: new Set(), unread: null, replying: false, status: null, stoppable: false, blocked: null }
+    const conversation: import('../../../../../apps/mobile/src/data/types.ts').Conversation = { origin: { kind: 'network' }, messages: [], before: new Map(), rest: [], answers: new Map(), hidden: new Set(), unread: null, replying: false, presence: null, stoppable: false, blocked: null }
     const mobile = native ? nativeChatHarness('ios', { 'expo-router': { Stack: { Screen: 'Screen' }, useLocalSearchParams: () => ({ botId: 'bot', message: 'question:q-old' }) }, '@/data/live': { useLive: () => shared }, '@/data/context': { useWorkspace: () => ({ networkId: 'network', deviceId: 'phone', bots: [parityBot], conversations: { chat: conversation }, members: [], primary: null, actions: { open() {} } }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ link: { kind: 'online' } }) } },) : null
     const web = native ? null : conversationHarness(() => shared, {}, { message: 'question:q-old' })
     const render = () => mobile ? mobile.render('default') : web!.render({ active: true })
@@ -7466,7 +7473,7 @@ test('native routine exit preserves scoped drafts and attachments and clears rou
     const route: { botId: string; routine?: string; notification?: string; message?: string } = { botId: 'bot', routine: 'schedule:check:1000', notification: 'notice', message: 'question:q-routine' }
     const sends: { text: string; names: string[]; options: InputOptions }[] = []
     const shared = { ...parityShared(), fresh: new Set<string>() }; shared.data = parseConversation({ ...context, works: [parityWork()] })
-    const conversation: import('../../../../../apps/mobile/src/data/types.ts').Conversation = { origin: { kind: 'network' }, messages: [], before: new Map(), rest: [], answers: new Map(), hidden: new Set(), unread: null, replying: false, status: null, stoppable: false, blocked: null }
+    const conversation: import('../../../../../apps/mobile/src/data/types.ts').Conversation = { origin: { kind: 'network' }, messages: [], before: new Map(), rest: [], answers: new Map(), hidden: new Set(), unread: null, replying: false, presence: null, stoppable: false, blocked: null }
     const workspace = { networkId: 'network', deviceId: 'phone', bots: [parityBot], conversations: { chat: conversation }, members: [], actions: { open() {}, async send(_id: string, text: string, files: { name: string }[], options: InputOptions) { sends.push({ text, names: files.map((file) => file.name), options }); return true } } }
     class File { uri: string; constructor(uri: string) { this.uri = uri } async arrayBuffer() { return new Uint8Array([1, 2]).buffer } }
     const app = nativeChatHarness(os, { 'expo-router': { Stack: { Screen: 'Screen' }, useLocalSearchParams: () => route, useRouter: () => ({ setParams: (params: typeof route) => Object.assign(route, params) }) }, 'expo-file-system': { File }, '@/data/live': { useLive: () => shared }, '@/data/context': { useWorkspace: () => workspace }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ link: { kind: 'online' } }) } })

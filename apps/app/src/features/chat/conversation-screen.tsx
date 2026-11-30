@@ -16,6 +16,7 @@ import { awaitsDevice,botCanSend,botReach,canRetryJob,canSend,composerHint,input
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
+import { replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -37,6 +38,8 @@ import { ChangeCard } from './change-card'
 import './chat.css'
 import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { HistoryControls } from './history-controls'
+import { ReplyPresenceLine } from './elements/reply-presence'
+import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 
 const emptyList: never[] = []
 // The translated cause alone: an unknown one reads as its own first line, not the generic sentence above it.
@@ -170,8 +173,19 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   // A question waiting on the person is the status already; a spinner under it would say the bot is still thinking.
   const toAnswer = routeRoutine ? [] : questions.filter((question) => awaitsAnswer(question, workspace.answered, folded.answers))
   const asked = toAnswer[0]
-  const stopping = activeJobs.some((job) => job.state === 'cancelling')
-  if (botBusy && !live.length && !asked) entries.push({ key: 'activity', node: <p role="status" className="flex min-h-7 items-center gap-2 text-sm text-secondary">{bot ? <BotFace bot={bot} mood={workspace.connectionOnline && remote?.reachable !== false ? 'thinking' : 'asleep'} size={24} /> : null}{stopping ? '正在停止' : !workspace.connectionOnline || remote?.reachable === false ? '暂时收不到进展' : '思考中'}</p> })
+  // The row under the newest message says what is recorded about it, from the send itself onward; a streaming reply carries only what its text does not show.
+  const awaited = !routeRoutine && newest?.role === 'user' ? newest : null
+  const presenceNow = useNow(5000, pendingMessages.length > 0 || botBusy || Boolean(awaited && Date.now() - awaited.created_at_ms < 20_000))
+  const presence = asked ? null : replyPresence({
+    pending: routeRoutine ? [] : pendingMessages.filter((pending) => !data?.messages.some((message) => message.message_id === pending.message_id)),
+    newestSent: awaited, jobs, progress: workspace.liveProgress, now: presenceNow,
+    sentAt: (id) => data?.messages.find((message) => message.message_id === id)?.created_at_ms,
+    reachable: workspace.connectionOnline && remote?.reachable !== false,
+  })
+  if (presence && !live.length) entries.push({ key: 'activity', node: <ReplyPresenceLine presence={presence} bot={bot} /> })
+  else if (presence && presence.phase !== 'thinking') for (const entry of entries) if ('message' in entry && entry.message.state === 'streaming') entry.presence = presence
+  const answered = newest?.role === 'assistant' && newest.in_reply_to ? entries.find((entry) => 'message' in entry && entry.message.message_id === newest.message_id) : undefined
+  if (answered && 'message' in answered) answered.took = replyDuration(data?.messages.find((message) => message.message_id === newest?.in_reply_to)?.created_at_ms, newest!.created_at_ms) ?? undefined
   entries.push(...waiting)
   // The replies and questions this chat's badge counted when it came on screen start under 新消息.
   const unread = firstUnread(timeline, workspace.fresh, (aside) => 'waiting' in aside && aside.waiting === true && workspace.fresh.has(aside.key))

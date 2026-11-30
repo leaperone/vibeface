@@ -9,7 +9,7 @@ const now = 1_000_000
 type Job = Pick<ManagerJob, "state" | "hold_reason" | "runtime" | "message_id" | "trigger">
 const job = (state: Job["state"], more: Partial<Job> = {}): Job => ({ state, trigger: "message:m1", message_id: "m1", ...more })
 const runtime = (stage: NonNullable<Job["runtime"]>["stage"], attempted_at_ms = now - 2_000) => ({ provider: "codex", stage, attempted_at_ms }) as NonNullable<Job["runtime"]>
-const live = (more: Partial<LiveProgress> = {}): LiveProgress => ({ kind: "manager", key: "k", conversation_id: "c", trigger: "message:m1", source_node: "n", sequence: 1, text: "", items: [], needsRefresh: false, at: now - 1_000, ...more })
+const live = (more: { tool?: string; at?: number } = {}): LiveProgress => ({ kind: "manager", key: "k", conversation_id: "c", trigger: "message:m1", source_node: "n", sequence: 1, text: "", items: [], needsRefresh: false, at: now - 1_000, ...more })
 const presence = (input: Partial<Parameters<typeof replyPresence>[0]>) => replyPresence({ pending: [], jobs: [], progress: [], sentAt: (id) => id === "m1" ? now - 8_000 : undefined, reachable: true, now, ...input })
 const pending = (delivery: "saved" | "uploading" | "submitting" | "accepted" | "unknown", rejected?: string) => ({ message_id: "m1", created_at_ms: now - 300, delivery, rejected })
 

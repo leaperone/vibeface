@@ -1,4 +1,5 @@
 import { Message } from '@/features/chat/elements/message'
+import type { ReplyPresence } from '@vibeface/client/chat/presence.ts'
 import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { messageTimes } from '@vibeface/client/chat/timeline.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -7,7 +8,7 @@ import { useEffect,useLayoutEffect,useRef,useState,type ReactNode } from 'react'
 import styles from './conversation.module.css'
 
 export type ChatEntry =
-  | { key: string; anchor?: boolean; message: ChatMessage; conversationId?: string; schedule?: string; retry?: () => Promise<void>; detail?: string }
+  | { key: string; anchor?: boolean; message: ChatMessage; conversationId?: string; schedule?: string; retry?: () => Promise<void>; detail?: string; presence?: ReplyPresence; took?: string }
   | { key: string; anchor?: undefined; node: ReactNode }
 
 /** Arc chat-thread with unread navigation, anchored history and live streamed content. */
@@ -22,6 +23,10 @@ export function Chat({ entries, empty, focus, remember = false }: { entries: Cha
   const focused = useRef<string | null>(null)
   const newestSend = entries.filter(entry => entry.anchor === true).at(-1)?.key
   const lastSend = useRef(newestSend)
+  // Rows already there when the chat opens stay put; a send, the status under it and a starting reply rise in once.
+  const seen = useRef<Set<string> | null>(null)
+  const entering = (entry: ChatEntry) => seen.current !== null && !seen.current.has(entry.key) && (entry.key === 'activity' || 'message' in entry && (entry.message.state === 'sending' || entry.message.state === 'streaming'))
+  useEffect(() => { if (entries.length) seen.current = new Set(entries.map(entry => entry.key)) },[entries])
   function latest() { const view = viewport.current; if (view) view.scrollTo({ top: view.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); reading.current = false; anchor.current = null; setAway(false) }
   function capture() {
     const view = viewport.current
@@ -63,5 +68,5 @@ export function Chat({ entries, empty, focus, remember = false }: { entries: Cha
   useEffect(() => { const node = content.current, view = viewport.current; if (!node || !view) return; const resize = new ResizeObserver(place); resize.observe(node); resize.observe(view); return () => resize.disconnect() },[entries.length === 0])
   const times = messageTimes(entries.flatMap(entry => 'message' in entry && entry.message.created_at_ms ? [entry.message] : []),now)
   if (!entries.length) return <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">{empty}</div>
-  return <div className={styles.thread}><div ref={viewport} onScroll={capture} className={styles.viewport} role="log" aria-label="聊天记录" aria-live="polite" aria-relevant="additions"><div ref={content} className={styles.messages}>{entries.map(entry => <div key={entry.key} data-history-key={entry.key} tabIndex={-1} className={`${styles.entry} focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-foreground`}>{'message' in entry ? <Message message={entry.message} conversationId={entry.conversationId} schedule={entry.schedule} time={times.get(entry.message.message_id)} retry={entry.retry} detail={entry.detail} remember={remember} /> : entry.node}</div>)}</div></div>{away ? <Button type="button" variant="secondary" className={styles.latest} aria-label="回到最新消息" title="回到最新" onClick={latest}><ArrowDown aria-hidden="true" /></Button> : null}</div>
+  return <div className={styles.thread}><div ref={viewport} onScroll={capture} className={styles.viewport} role="log" aria-label="聊天记录" aria-live="polite" aria-relevant="additions"><div ref={content} className={styles.messages}>{entries.map(entry => <div key={entry.key} data-history-key={entry.key} tabIndex={-1} className={`${styles.entry} ${entering(entry) ? 'message-enter' : ''} focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-foreground`}>{'message' in entry ? <Message message={entry.message} conversationId={entry.conversationId} schedule={entry.schedule} time={times.get(entry.message.message_id)} retry={entry.retry} detail={entry.detail} remember={remember} presence={entry.presence} took={entry.took} /> : entry.node}</div>)}</div></div>{away ? <Button type="button" variant="secondary" className={styles.latest} aria-label="回到最新消息" title="回到最新" onClick={latest}><ArrowDown aria-hidden="true" /></Button> : null}</div>
 }
