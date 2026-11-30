@@ -11,6 +11,7 @@ import type { Platform } from '@vibeface/client/lib/platform.ts'
 import { primaryLane, shouldAutoConnect } from '@vibeface/client/identity/connection-lane.ts'
 import { accessOf } from '@vibeface/client/identity/access.ts'
 import { spentInviteText } from '@vibeface/client/lib/errors.ts'
+import { HEARTBEAT_TICK_MS } from '@vibeface/client/lib/heartbeat.ts'
 import { createTransport, joinLink, joinTicket, type DeviceKeys, type LanStream } from '@vibeface/client/lib/transport.ts'
 import { hookHarness, moduleLoader } from '../../lib/test-harness.ts'
 import initCrypto, * as wasm from '../../../generated/vibeface_secure.js'
@@ -175,6 +176,12 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
     verifyState: (state: unknown = directory.state) => ({ free() {}, viewJson: () => JSON.stringify(views.get(state) ?? directory.view), governanceTemplate: (issuer: string, action: string) => JSON.stringify({ issuer, action: JSON.parse(action) }), createRecoveryCheckpoint: (_root: unknown, _next: string, members: string) => JSON.stringify(recoveryCheckpointFixture(JSON.parse(members))), createKeyRotation: () => JSON.stringify({ epoch: 2 }) }),
   }
   const timer = (run: () => void, delay?: number) => { const id = ++nextTimer; timers.set(id, run); timerDelays.set(id, delay); return id }
+  // The live connection's heartbeat ticks apart from the timers these tests step and count.
+  const heartbeats = new Map<number, () => void>()
+  const interval = (run: () => void, delay?: number) => {
+    if (delay !== HEARTBEAT_TICK_MS) return timer(run, delay)
+    const id = ++nextTimer; heartbeats.set(id, run); return id
+  }
   const sandbox = createContext({
     Date: Clock,
     localStorage: { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value) },
@@ -198,7 +205,7 @@ function deviceHarness({ joining = '', saved = false, local = '', invitation = '
       const value = holds.has('local_setup') ? await holds.get('local_setup')?.promise : localState.setup ?? (local === 'fresh' ? { kind: 'uninitialized', invitation: localInvitation } : { kind: 'initialized', removed: false, entry: localEntry })
       return { status: 200, ok: true, json: async () => value }
     },
-    setTimeout: timer, clearTimeout: (id: number) => timers.delete(id), setInterval: timer, clearInterval: (id: number) => timers.delete(id),
+    setTimeout: timer, clearTimeout: (id: number) => timers.delete(id), setInterval: interval, clearInterval: (id: number) => { timers.delete(id); heartbeats.delete(id) },
   })
   const sourceRoot = fileURLToPath(new URL('../../', import.meta.url))
   const clientRoot = fileURLToPath(new URL('../../../../../packages/client/src/', import.meta.url))
