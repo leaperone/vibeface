@@ -164,7 +164,7 @@ function Live({ children }: { children: ReactNode }) {
   // Only the open chat's own waits keep it running, so the workspace does not re-render for another chat's outbox.
   const awaited = data?.messages.at(-1)
   const presenceNow = useNow(5000, Boolean(data && conversationId && (
-    shared.pendingMessages.some((item) => item.conversation_id === conversationId && awaitsDelivery(item))
+    shared.pendingMessages.some((item) => item.conversation_id === conversationId && item.target.kind === 'bot_main' && awaitsDelivery(item))
     || data.scheduler?.jobs.some((job) => inJobGroup('unfinished', job.state))
     || awaited?.role === 'user' && Math.abs(Date.now() - awaited.created_at_ms) < 20_000)))
   const shown = useMemo(() => {

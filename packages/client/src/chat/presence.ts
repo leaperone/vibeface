@@ -72,8 +72,6 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
     if (connection === 'unreachable') return { phase: 'unreachable', label: 'Bot 所在设备暂时连不上', since, active: false }
     if (!inJobGroup('replying', job.state)) return { phase: 'held', label: job.hold_reason ? holdLabels[job.hold_reason] ?? queueHoldLabels[job.hold_reason] : '排队中', since, active: false }
     const live = heardOf(job)
-    // The question card above is the status then; the turn waits on the person, not the other way round.
-    if (live?.status === 'awaiting_input') return null
     const tool = live?.tools.at(-1)
     if (tool) return { phase: 'tool', label: toolLabels[tool.name] ?? '正在使用工具', since, active: true }
     if (!live && job.runtime?.stage === 'compact') return { phase: 'starting', label: '正在整理上下文', since, active: true }
@@ -88,7 +86,10 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
   }
   const sending = pending.filter(awaitsDelivery).at(-1)
   if (sending) {
-    return sending.delivery === 'accepted'
+    // Nothing confirms a delivery while this device is cut off, so the row does not pretend to work on it.
+    if (connection === 'offline') return { phase: 'offline', label: '本机已断线，重连后发送', since: null, active: false }
+    // The entry device taking it is not the bot's device having it yet.
+    return sending.delivery === 'accepted' && sending.receipt?.stage !== 'entry_accepted'
       ? { phase: 'delivered', label: '已送达，等待处理', since: sending.created_at_ms, active: true }
       : { phase: 'sending', label: '正在确认送达', since: sending.created_at_ms, active: true }
   }
@@ -99,10 +100,10 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
   return null
 }
 
-/** The bot's face for a phase: it thinks only while a turn works, waits while something else must happen first. */
+/** The bot's face for a phase: it thinks only while a turn works. `waiting` is not used: that face means the person must decide. */
 export function presenceMood(phase: ReplyPresence['phase']): Mood {
   return phase === 'offline' || phase === 'unreachable' ? 'asleep'
-    : phase === 'starting' || phase === 'thinking' || phase === 'tool' || phase === 'landing' ? 'thinking' : 'waiting'
+    : phase === 'starting' || phase === 'thinking' || phase === 'tool' || phase === 'landing' ? 'thinking' : 'idle'
 }
 
 /** What a streaming reply's own text does not show; the rest would repeat it. */

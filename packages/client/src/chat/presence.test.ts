@@ -15,13 +15,15 @@ const live = (more: { tools?: string[]; at?: number; status?: string; conversati
 })
 const history: Record<string, number> = { m1: now - 8_000 }
 const presence = (input: Partial<Parameters<typeof replyPresence>[0]>) => replyPresence({ conversationId: "c", pending: [], jobs: [], progress: [], sentAt: (id) => history[id], connection: "online", now, ...input })
-const pending = (delivery: "saved" | "uploading" | "submitting" | "accepted" | "unknown", more: { rejected?: string; stage?: "refused" | "unknown" | "owner_accepted" } = {}) =>
+const pending = (delivery: "saved" | "uploading" | "submitting" | "accepted" | "unknown", more: { rejected?: string; stage?: "refused" | "unknown" | "owner_accepted" | "entry_accepted" } = {}) =>
   ({ message_id: "m9", created_at_ms: now - 300, delivery, rejected: more.rejected, receipt: more.stage ? { stage: more.stage } as NonNullable<Parameters<typeof replyPresence>[0]["pending"][number]["receipt"]> : undefined })
 
 test("a send shows at once, before the Node reports any job", () => {
   assert.deepEqual(presence({ pending: [pending("saved")] }), { phase: "sending", label: "正在确认送达", since: now - 300, active: true })
   assert.equal(presence({ pending: [pending("submitting")] })?.label, "正在确认送达")
   assert.equal(presence({ pending: [pending("accepted", { stage: "owner_accepted" })] })?.label, "已送达，等待处理")
+  assert.equal(presence({ pending: [pending("accepted", { stage: "entry_accepted" })] })?.label, "正在确认送达", "the entry device taking it is not the bot's device having it")
+  assert.deepEqual(presence({ pending: [pending("saved")], connection: "offline" }), { phase: "offline", label: "本机已断线，重连后发送", since: null, active: false })
 })
 
 test("an uncertain or refused send claims nothing", () => {
@@ -66,10 +68,6 @@ test("quiet is said only from what this device itself heard", () => {
   assert.equal(presence({ jobs: [job("running")], progress: [live({ at: now - 61_000, tools: ["command"] })] })?.phase, "tool")
 })
 
-test("a turn waiting on the person leaves the row to the question card", () => {
-  assert.equal(presence({ jobs: [job("running")], progress: [live({ status: "awaiting_input", tools: ["command"] })] }), null)
-})
-
 test("stopping and a lost connection outrank the rest, each saying which side is gone", () => {
   assert.equal(presence({ jobs: [job("cancelling")], progress: [live({ tools: ["command"] })] })?.label, "正在停止")
   assert.equal(presence({ jobs: [job("running")], connection: "offline" })?.label, "本机已断线，重连后继续显示")
@@ -106,14 +104,17 @@ test("tools are tracked one by one, whatever a provider calls running, and a gap
   items = mergeProgress(items, event(6, { type: "text_delta", text: "!" }), 9)
   assert.deepEqual(names(items), [], "the missed event may have been the ending")
   assert.equal(items[0].needsRefresh, true)
+  items = mergeProgress(items, event(7, { type: "tool", item_id: "c", name: "file change", status: "running" }), 10)
+  assert.deepEqual(names(items), ["file change"], "a tool reported after the gap counts again")
+  assert.deepEqual(names(mergeProgress([], event(40, { type: "tool", item_id: "d", name: "command", status: "running" }), 11)), ["command"], "joining a turn midway still shows its tool")
 })
 
 test("the face thinks only while a turn works", () => {
   assert.equal(presenceMood("thinking"), "thinking")
   assert.equal(presenceMood("tool"), "thinking")
-  assert.equal(presenceMood("held"), "waiting")
-  assert.equal(presenceMood("sending"), "waiting")
-  assert.equal(presenceMood("quiet"), "waiting")
+  assert.equal(presenceMood("held"), "idle")
+  assert.equal(presenceMood("sending"), "idle")
+  assert.equal(presenceMood("quiet"), "idle")
   assert.equal(presenceMood("unreachable"), "asleep")
   assert.equal(besideStream("tool"), true)
   assert.equal(besideStream("thinking"), false)

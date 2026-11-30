@@ -93,7 +93,7 @@ export const Message = memo(function Message({ message, bot, time: shown, took, 
     {attachments}
     {feedback}
     {message.state === 'streaming' ? <View accessible accessibilityRole={activity ? 'text' : 'image'} accessibilityLiveRegion={activity ? 'polite' : 'none'} accessibilityLabel={activity?.label ?? '正在回复'} className="min-h-7 flex-row items-center gap-2">
-      <BotFace bot={bot} mood={offline ? 'asleep' : 'replying'} size={24} />
+      <BotFace bot={bot} mood={offline || activity?.phase === 'unreachable' ? 'asleep' : 'replying'} size={24} />
       {activity ? <><Text numberOfLines={1} className="shrink text-sm text-muted">{activity.label}</Text><PresenceClock presence={activity} /></> : null}
     </View> : null}
     {stopped ? <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">

@@ -77,7 +77,8 @@ export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now
   const fields: LiveProgressFields = {
     key, conversation_id: event.conversation_id,
     sequence: event.sequence, text: existing?.text ?? '', items: existing?.items ?? [],
-    status: existing?.status, tools: existing?.tools ?? [], at: now,
+    // A missed event may have been a tool's ending, so a gap forgets the tools known before it; those reported after it count again.
+    status: existing?.status, tools: event.sequence > (existing?.sequence ?? 0) + 1 ? [] : existing?.tools ?? [], at: now,
     needsRefresh: Boolean(existing?.needsRefresh || event.sequence > (existing?.sequence ?? 0) + 1),
   }
   const next: LiveProgress = event.type === 'manager_progress'
@@ -98,8 +99,6 @@ export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now
       next.tools = [...next.tools.filter(tool => tool.item_id !== item_id), ...(ended ? [] : [{ item_id, name: progress.name ?? 'tool' }])]
     }
   }
-  // A missed event may have been a tool's ending; the reload that follows a gap says what still runs.
-  if (next.needsRefresh) next.tools = []
   return current ? previous.map(item => item.key === key ? next : item) : [...previous, next]
 }
 
