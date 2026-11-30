@@ -232,6 +232,9 @@ fn prefix(ip: IpAddr) -> Prefix {
 pub struct Usage {
     db: Option<Arc<RelayDb>>,
     live: Mutex<HashMap<String, Live>>,
+    /// The bytes each grant-admitted endpoint has left, shared by all its connections so
+    /// parallel or quick reconnections cannot each spend a whole grant. Locked after `live`.
+    budgets: Mutex<HashMap<String, Arc<AtomicU64>>>,
 }
 
 struct Live {
@@ -242,18 +245,19 @@ struct Live {
 }
 
 /// What a grant admits a connection under: its issuer's grant must go on holding, and the
-/// connection moves at most `budget` more bytes.
+/// endpoint moves at most `max_bytes` in all through this relay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hold {
     pub issuer: String,
-    pub budget: u64,
+    pub max_bytes: u64,
 }
 
 pub(crate) struct Counter {
     pub(super) read: AtomicU64,
     pub(super) written: AtomicU64,
-    /// Bytes either way left before the front closes the connection.
-    pub(super) budget: AtomicU64,
+    /// Bytes either way the endpoint has left before the front closes the connection; unset
+    /// for a connection no grant limits.
+    pub(super) budget: std::sync::OnceLock<Arc<AtomicU64>>,
     pub(super) stop: tokio::sync::Notify,
 }
 
@@ -262,7 +266,7 @@ impl Default for Counter {
         Self {
             read: AtomicU64::new(0),
             written: AtomicU64::new(0),
-            budget: AtomicU64::new(u64::MAX),
+            budget: std::sync::OnceLock::new(),
             stop: tokio::sync::Notify::new(),
         }
     }
@@ -321,21 +325,63 @@ impl Usage {
             return false;
         }
         let endpoint = super::device_id(&request.endpoint_id());
-        let bound = match self.live.lock().expect("relay usage").get_mut(front) {
-            Some(live) if live.endpoint.is_none() => {
-                live.endpoint = Some(endpoint.clone());
-                if let Some(hold) = hold {
-                    live.counter.budget.store(hold.budget, Ordering::Relaxed);
-                    live.issuer = Some(hold.issuer);
-                }
-                true
-            }
+        let mut live = self.live.lock().expect("relay usage");
+        let bound = match live.get(front) {
+            Some(bound) if bound.endpoint.is_none() => match hold {
+                None => true,
+                Some(hold) => match self.budget(&live, &endpoint, hold.max_bytes) {
+                    Some(budget) => {
+                        let bound = live.get_mut(front).expect("front");
+                        let _ = bound.counter.budget.set(budget);
+                        bound.issuer = Some(hold.issuer);
+                        true
+                    }
+                    None => false,
+                },
+            },
             _ => false,
         };
+        if bound {
+            live.get_mut(front).expect("front").endpoint = Some(endpoint.clone());
+        }
+        drop(live);
         if bound && let Some(db) = &self.db {
             db.add_usage(&endpoint, 0, 0, 1);
         }
         bound
+    }
+
+    /// The budget `endpoint`'s connections share, made from what the store and the live
+    /// connections' unwritten counts leave of `max_bytes` when none is open; `None` once spent.
+    fn budget(
+        &self,
+        live: &HashMap<String, Live>,
+        endpoint: &str,
+        max_bytes: u64,
+    ) -> Option<Arc<AtomicU64>> {
+        let mut budgets = self.budgets.lock().expect("relay budgets");
+        if let Some(budget) = budgets.get(endpoint) {
+            return (budget.load(Ordering::Relaxed) > 0).then(|| budget.clone());
+        }
+        let stored = match &self.db {
+            Some(db) => db.bytes(endpoint).ok()?,
+            None => 0,
+        };
+        let unwritten: u64 = live
+            .values()
+            .filter(|live| live.endpoint.as_deref() == Some(endpoint))
+            .map(|live| {
+                live.counter.read.load(Ordering::Relaxed)
+                    + live.counter.written.load(Ordering::Relaxed)
+            })
+            .sum();
+        let left = max_bytes.saturating_sub(stored.saturating_add(unwritten));
+        if left == 0 {
+            return None;
+        }
+        let budget = Arc::new(AtomicU64::new(left));
+        budgets.insert(endpoint.to_owned(), budget.clone());
+        Some(budget)
     }
 
     fn take(&self, live: &Live) -> Option<(String, u64, u64)> {
@@ -360,21 +406,27 @@ impl Usage {
         closed
     }
 
-    /// Writes what each named connection moved since the last flush.
+    /// Writes what each named connection moved since the last flush. It writes under the lock,
+    /// so a budget made meanwhile finds every byte in the store or in a live count.
     pub(super) fn flush(&self) {
-        let pending: Vec<_> = self
-            .live
-            .lock()
-            .expect("relay usage")
-            .values()
-            .filter_map(|live| self.take(live))
-            .collect();
-        self.write(pending);
+        let live = self.live.lock().expect("relay usage");
+        self.write(live.values().filter_map(|live| self.take(live)).collect());
     }
 
     fn close_front(&self, front: &str) {
-        let live = self.live.lock().expect("relay usage").remove(front);
-        self.write(live.iter().filter_map(|live| self.take(live)).collect());
+        let mut live = self.live.lock().expect("relay usage");
+        let Some(closed) = live.remove(front) else {
+            return;
+        };
+        self.write(self.take(&closed).into_iter().collect());
+        if let Some(endpoint) = &closed.endpoint
+            && closed.counter.budget.get().is_some()
+            && !live.values().any(|other| {
+                other.endpoint.as_ref() == Some(endpoint) && other.counter.budget.get().is_some()
+            })
+        {
+            self.budgets.lock().expect("relay budgets").remove(endpoint);
+        }
     }
 
     fn write(&self, pending: Vec<(String, u64, u64)>) {
@@ -435,12 +487,12 @@ fn rewrite_head(bytes: &[u8], end: usize, front: &str) -> Vec<u8> {
     out
 }
 
-/// Copies `from` to `to`, counting the bytes in `count`, until `budget` runs out.
+/// Copies `from` to `to`, counting the bytes in `count`, until `budget`, once set, runs out.
 pub(super) async fn pump(
     mut from: impl tokio::io::AsyncRead + Unpin,
     mut to: impl tokio::io::AsyncWrite + Unpin,
     count: &AtomicU64,
-    budget: &AtomicU64,
+    budget: &std::sync::OnceLock<Arc<AtomicU64>>,
 ) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut buffer = vec![0u8; 16 * 1024];
@@ -454,6 +506,7 @@ pub(super) async fn pump(
         }
         count.fetch_add(read as u64, Ordering::Relaxed);
         let read = read as u64;
+        let Some(budget) = budget.get() else { continue };
         let mut left = budget.load(Ordering::Relaxed);
         while let Err(now) = budget.compare_exchange_weak(
             left,
@@ -846,6 +899,67 @@ mod tests {
         Ok(())
     }
 
+    /// Two connections of one endpoint, open together or one right after the other, spend one
+    /// grant's bytes between them.
+    #[test]
+    fn an_endpoints_connections_share_one_grant_budget() -> Result<()> {
+        let dir = dir("budget");
+        let db = RelayDb::open(&dir.join("mesh.sqlite3"))?;
+        let key = iroh::SecretKey::generate();
+        let endpoint = super::super::device_id(&key.public());
+        db.add_usage(&endpoint, 40, 0, 0);
+        let usage = Usage::new(Some(db.clone()));
+        let hold = Hold {
+            issuer: "member".into(),
+            max_bytes: 100,
+        };
+        let open = || -> Result<_> {
+            let (front, counter, guard) = usage.open_front();
+            let request = iroh_relay::server::ClientRequest::new(
+                key.public(),
+                iroh_relay::http::ProtocolVersion::V1,
+                axum::http::Request::builder()
+                    .header(FRONT_HEADER, front)
+                    .body(())?
+                    .into_parts()
+                    .0,
+            );
+            Ok(usage
+                .bind_held(&request, Some(hold.clone()))
+                .then_some((counter, guard)))
+        };
+        let spend = |counter: &Counter, bytes: u64| {
+            counter.read.fetch_add(bytes, Ordering::Relaxed);
+            let budget = counter.budget.get().expect("a grant's budget");
+            budget.fetch_sub(bytes.min(budget.load(Ordering::Relaxed)), Ordering::Relaxed);
+        };
+        let (first, first_guard) = open()?.context("the first connection")?;
+        let left = || first.budget.get().unwrap().load(Ordering::Relaxed);
+        assert_eq!(left(), 60, "what the store leaves");
+        spend(&first, 25);
+        let (second, second_guard) = open()?.context("the second connection")?;
+        assert!(Arc::ptr_eq(
+            first.budget.get().unwrap(),
+            second.budget.get().unwrap()
+        ));
+        spend(&second, 30);
+        assert_eq!(left(), 5, "both spend one budget");
+        drop((first_guard, second_guard));
+        assert_eq!(
+            db.bytes(&endpoint)?,
+            95,
+            "the last close writes all it spent"
+        );
+        let (third, third_guard) = open()?.context("a reconnection")?;
+        assert_eq!(third.budget.get().unwrap().load(Ordering::Relaxed), 5);
+        spend(&third, 5);
+        assert!(open()?.is_none(), "a spent budget admits no new connection");
+        drop(third_guard);
+        assert!(open()?.is_none(), "nor does a spent grant in the store");
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     #[test]
     fn a_grant_admits_its_endpoint_until_it_expires() -> Result<()> {
         let operator = crate::crypto::LocalIdentity::generate();
@@ -1004,7 +1118,7 @@ mod tests {
         let usage = Usage::new(None);
         let hold = Hold {
             issuer: "member".into(),
-            budget: u64::MAX,
+            max_bytes: u64::MAX,
         };
         let (relay, url) = held_relay(usage.clone(), Some(hold)).await?;
         let result = async {
@@ -1053,7 +1167,8 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let (mut client, from) = tokio::io::duplex(64);
         let (to, mut relay) = tokio::io::duplex(64);
-        let (count, budget) = (AtomicU64::new(0), AtomicU64::new(10));
+        let (count, budget) = (AtomicU64::new(0), std::sync::OnceLock::new());
+        let _ = budget.set(Arc::new(AtomicU64::new(10)));
         client.write_all(&[1; 8]).await.unwrap();
         let pumped = tokio::spawn(async move {
             pump(from, to, &count, &budget).await;

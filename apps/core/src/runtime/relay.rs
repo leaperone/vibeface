@@ -336,22 +336,23 @@ impl Runtime {
     }
 
     /// A grant for `endpoint`, the transport key of `issuer`'s app, to use the relay this Node
-    /// runs for a day and up to `GRANT_MAX_BYTES`; both `null` when it runs none.
+    /// runs for a day and up to `GRANT_MAX_BYTES`, with when it expires; all `null` when it runs
+    /// none.
     pub(crate) async fn relay_grant(&self, issuer: &str, endpoint: &str) -> Result<Value> {
         vibeface_secure::validate_device_id(endpoint)?;
         let url = self.relay_config().own_relay()?;
         let (Some(url), true) = (url, self.relay.lock().await.is_some()) else {
-            return Ok(json!({"relay_url":null,"grant":null}));
+            return Ok(json!({"relay_url":null,"grant":null,"expires_at_ms":null}));
         };
-        let grant = self.issue_grant(issuer, endpoint, GRANT_MAX_BYTES)?;
+        let (grant, expires_at_ms) = self.issue_grant(issuer, endpoint, GRANT_MAX_BYTES)?;
         // A grant this one retired admits no new connection, and loses the one it has.
         self.close_unheld_grants().await;
-        Ok(json!({"relay_url":url.to_string(),"grant":grant}))
+        Ok(json!({"relay_url":url.to_string(),"grant":grant,"expires_at_ms":expires_at_ms}))
     }
 
     /// Signs a grant and lists its endpoint among `issuer`'s; past `GRANTS_PER_MEMBER` the
     /// oldest endpoint stops admitting. Asking again for a listed endpoint makes it the newest.
-    fn issue_grant(&self, issuer: &str, endpoint: &str, max_bytes: u64) -> Result<String> {
+    fn issue_grant(&self, issuer: &str, endpoint: &str, max_bytes: u64) -> Result<(String, u64)> {
         let expires_at_ms = now_ms() as u64 + GRANT_LIFETIME.as_millis() as u64;
         let token = RelayGrant {
             v: 1,
@@ -373,7 +374,7 @@ impl Runtime {
         while held.len() > GRANTS_PER_MEMBER {
             held.pop_front();
         }
-        Ok(token)
+        Ok((token, expires_at_ms))
     }
 
     /// The relay role this Node announces once a neighbor reached its open relay.
@@ -394,9 +395,9 @@ impl Runtime {
         })
     }
 
-    /// The grant `token` carries for `device` while it admits, with the bytes it has left: this
+    /// The grant `token` carries for `device` while it admits, with the bytes it allows: this
     /// Node signed it, it is still among its issuer's latest, it has not expired, and the device
-    /// has bytes left.
+    /// has bytes left in the store. The relay's usage holds what live connections spent.
     fn held_grant(&self, token: &str, device: &str) -> Option<(RelayGrant, u64)> {
         let own = self.identity.device_id().ok()?;
         let grant = RelayGrant::open(token, &own, device, now_ms() as u64).ok()?;
@@ -409,31 +410,25 @@ impl Runtime {
             // An older grant for a listed endpoint stays good: the app keeps the one its relay
             // connection opened with until it nears expiry.
             .is_some_and(|held| held.iter().any(|(endpoint, _)| *endpoint == grant.endpoint));
-        let left = match grant.max_bytes {
-            None => Some(u64::MAX),
-            Some(max) => self
-                .volunteer
-                .usage
-                .db()
-                .and_then(|db| db.bytes(device).ok())
-                .and_then(|used| max.checked_sub(used))
-                .filter(|left| *left > 0),
+        let max = grant.max_bytes.unwrap_or(u64::MAX);
+        let used = match self.volunteer.usage.db() {
+            Some(db) => db.bytes(device).ok()?,
+            None => 0,
         };
-        let left = left.filter(|_| listed)?;
-        Some((grant, left))
+        (listed && used < max).then_some((grant, max))
     }
 
     /// What `token`, a relay grant, admits `device` under, while the member who asked for it
     /// still is one: removing a device retires the grants it got.
     pub(super) async fn grant_admits(&self, token: &str, device: &str) -> Option<Hold> {
-        let (grant, budget) = self.held_grant(token, device)?;
+        let (grant, max_bytes) = self.held_grant(token, device)?;
         self.membership_state()
             .await
             .and_then(|state| state.project())
             .is_ok_and(|view| view.client(&grant.issuer).is_ok())
             .then_some(Hold {
                 issuer: grant.issuer,
-                budget,
+                max_bytes,
             })
     }
 
@@ -691,7 +686,7 @@ mod tests {
                 hold,
                 Some(Hold {
                     issuer: member.clone(),
-                    budget: GRANT_MAX_BYTES
+                    max_bytes: GRANT_MAX_BYTES
                 })
             );
             assert!(
@@ -703,8 +698,8 @@ mod tests {
                 "only on this Node's relay"
             );
             // Connections the grants admitted, as the relay binds them.
-            let usage = &relaying.volunteer.usage;
-            let connect = |endpoint: &str, hold: Option<Hold>| -> Result<_> {
+            let connect_to = |node: &Runtime, endpoint: &str, hold: Option<Hold>| -> Result<_> {
+                let usage = &node.volunteer.usage;
                 let (front, _, guard) = usage.open_front();
                 let request = iroh_relay::server::ClientRequest::new(
                     net::endpoint_id(endpoint)?,
@@ -718,6 +713,7 @@ mod tests {
                 ensure!(usage.bind_held(&request, hold), "bound");
                 Ok(guard)
             };
+            let connect = |endpoint: &str, hold| connect_to(&relaying, endpoint, hold);
             let _connected = connect(&endpoint, hold)?;
             assert_eq!(relaying.close_unheld_grants().await, 0, "the grant holds");
             let grant = RelayGrant::open(
@@ -728,6 +724,7 @@ mod tests {
             )?;
             assert_eq!(grant.issuer, member);
             assert_eq!(grant.max_bytes, Some(GRANT_MAX_BYTES));
+            assert_eq!(granted["expires_at_ms"], grant.expires_at_ms);
             let lifetime = grant.expires_at_ms - now_ms() as u64;
             assert!(lifetime <= GRANT_LIFETIME.as_millis() as u64 && lifetime > 3_600_000);
 
@@ -764,15 +761,27 @@ mod tests {
                 &other_endpoint,
                 Some(Hold {
                     issuer: stranger.clone(),
-                    budget: GRANT_MAX_BYTES,
+                    max_bytes: GRANT_MAX_BYTES,
                 }),
             )?;
             assert_eq!(relaying.close_unheld_grants().await, 2);
+            // A Node whose membership cannot be read, here one with none installed, keeps the
+            // connections its grants admitted.
+            let _unread = connect_to(
+                &plain,
+                &other_endpoint,
+                Some(Hold {
+                    issuer: stranger.clone(),
+                    max_bytes: GRANT_MAX_BYTES,
+                }),
+            )?;
+            assert!(plain.membership_state().await.is_err());
+            assert_eq!(plain.close_unheld_grants().await, 0);
 
             assert!(relaying.relay_grant(&member, "not a device").await.is_err());
             assert_eq!(
                 plain.relay_grant(&member, &endpoint).await?,
-                json!({"relay_url":null,"grant":null})
+                json!({"relay_url":null,"grant":null,"expires_at_ms":null})
             );
             Ok::<_, anyhow::Error>(())
         }
@@ -889,7 +898,7 @@ mod tests {
             // A grant B signed admits its device until it has used its bytes.
             let device = LocalIdentity::generate().device_id()?;
             let issuer = LocalIdentity::generate().device_id()?;
-            let grant = |max_bytes| b.issue_grant(&issuer, &device, max_bytes);
+            let grant = |max_bytes| b.issue_grant(&issuer, &device, max_bytes).map(|(token, _)| token);
             assert!(b.held_grant(&grant(1)?, &device).is_some());
             assert!(b.held_grant(&grant(0)?, &device).is_none(), "used up");
 

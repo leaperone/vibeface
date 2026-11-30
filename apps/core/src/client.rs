@@ -3016,7 +3016,7 @@ mod tests {
                     json!({"endpoint":endpoint})
                 )
                 .await?,
-                json!({"relay_url":null,"grant":null})
+                json!({"relay_url":null,"grant":null,"expires_at_ms":null})
             );
             let mut stranger = test_session(LocalIdentity::generate().device_id()?);
             assert!(
