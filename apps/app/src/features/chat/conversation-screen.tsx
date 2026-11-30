@@ -177,9 +177,10 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const awaited = !routeRoutine && newest?.role === 'user' ? newest : null
   const onTheWay = routeRoutine ? [] : pendingMessages.filter((pending) => awaitsDelivery(pending) && !data?.messages.some((message) => message.message_id === pending.message_id))
   // Only what the clock alone can change keeps it running, so a long queue hold does not redraw the chat every few seconds.
-  const presenceNow = useNow(5000, !routeRoutine && Boolean(conversationId) && presenceTicks({ conversationId: conversationId ?? '', newestSent: awaited, jobs, progress: workspace.liveProgress, now: Date.now() }))
+  // It only redraws: each render reads the time itself, so a reading taken while the clock was off never decides a phase.
+  useNow(5000, !routeRoutine && Boolean(conversationId) && presenceTicks({ conversationId: conversationId ?? '', newestSent: awaited, jobs, progress: workspace.liveProgress, now: Date.now() }))
   const presence = asked || !conversationId ? null : replyPresence({
-    conversationId, pending: onTheWay, newestSent: awaited, jobs, progress: workspace.liveProgress, now: presenceNow,
+    conversationId, pending: onTheWay, newestSent: awaited, jobs, progress: workspace.liveProgress, now: Date.now(),
     sentAt: (id) => data?.messages.find((message) => message.message_id === id)?.created_at_ms,
     connection: !workspace.connectionOnline ? 'offline' : remote?.reachable === false ? 'unreachable' : 'online',
   })

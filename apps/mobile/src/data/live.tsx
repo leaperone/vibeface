@@ -162,8 +162,9 @@ function Live({ children }: { children: ReactNode }) {
   // Live progress re-renders this far more often than the conversation itself changes.
   // A presence phase turns on this clock: a sent message stops counting as on its way, a heard turn starts counting as quiet.
   // Only what the clock alone can change keeps it running, so a long queue hold does not re-render the workspace every few seconds.
+  // It only redraws: each render reads the time itself, so a reading taken while the clock was off never decides a phase.
   const awaited = data?.messages.at(-1)
-  const presenceNow = useNow(5000, Boolean(data && conversationId && presenceTicks({
+  useNow(5000, Boolean(data && conversationId && presenceTicks({
     conversationId, newestSent: awaited?.role === 'user' ? awaited : null, jobs: data.scheduler?.jobs ?? [], progress: shared.liveProgress, now: Date.now(),
   })))
   const shown = useMemo(() => {
@@ -207,7 +208,7 @@ function Live({ children }: { children: ReactNode }) {
       // As on the web: a question waiting on the person is the status, and a reply already shown ends the wait.
       presence: handedOver || data.questions.some((question) => awaitsAnswer(question, answered, folded.answers)) ? null : replyPresence({
         conversationId, pending: pending.filter((item) => awaitsDelivery(item) && !data.messages.some((message) => message.message_id === item.message_id)),
-        newestSent: newest?.role === 'user' ? newest : null, jobs, progress: shared.liveProgress, now: presenceNow,
+        newestSent: newest?.role === 'user' ? newest : null, jobs, progress: shared.liveProgress, now: Date.now(),
         sentAt: (id) => data.messages.find((message) => message.message_id === id)?.created_at_ms,
         connection: !shared.connectionOnline ? 'offline' : data.scheduler?.remote?.reachable === false ? 'unreachable' : 'online',
       }),

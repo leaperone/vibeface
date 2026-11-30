@@ -16,13 +16,21 @@ export function PresenceClock({ presence }: { presence: ReplyPresence }) {
   return elapsed ? <Text accessibilityElementsHidden importantForAccessibility="no" className="shrink-0 text-sm text-secondary" style={{ fontVariant: ['tabular-nums'] }}>{elapsed}</Text> : null
 }
 
+const said = { label: '', at: 0 }
+
 /**
  * Says a change of state aloud. Android reads a live region; VoiceOver has none, so iOS is told directly. A tool that
  * starts and ends many times a turn is shown, not announced.
  */
 export function usePresenceAnnouncement(presence: ReplyPresence | undefined) {
   const label = presence && announced(presence.phase) ? presence.label : null
-  useEffect(() => { if (label && Platform.OS === 'ios') AccessibilityInfo.announceForAccessibility(label) }, [label])
+  useEffect(() => {
+    if (!label || Platform.OS !== 'ios') return
+    // The same words moving between rows, or a row scrolled away and back, are not news.
+    if (said.label === label && Date.now() - said.at < 30_000) return
+    said.label = label; said.at = Date.now()
+    AccessibilityInfo.announceForAccessibility(label)
+  }, [label])
   return label ? 'polite' as const : 'none' as const
 }
 
