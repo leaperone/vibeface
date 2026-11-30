@@ -259,7 +259,7 @@ fn a_resumed_codex_turn_sends_only_what_changed() -> Result<()> {
     };
     let rule = "Operate only inside this personal network";
     let reply_guidance =
-        "For a human-facing reply, lead with the shortest complete requested result";
+        "When this reply reports work (something you ran, changed, dispatched or checked)";
 
     let ((cursor, _), _) = render(&store, "m1", None, None)?;
     assert!(
