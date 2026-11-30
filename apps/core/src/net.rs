@@ -204,6 +204,9 @@ struct Route {
     /// it only tells networks apart when both sides know it.
     mac: Option<netdev::MacAddr>,
     networks: std::collections::BTreeSet<IpAddr>,
+    /// Has a gateway, link-local ones included: an IPv6-only network's router is often only
+    /// link-local.
+    routed: bool,
 }
 
 impl Route {
@@ -212,6 +215,8 @@ impl Route {
         gateway: Option<&netdev::NetworkDevice>,
         addrs: impl IntoIterator<Item = IpAddr>,
     ) -> Self {
+        let routed =
+            gateway.is_some_and(|device| !device.ipv4.is_empty() || !device.ipv6.is_empty());
         let (gateway, mac) = gateway.map_or_else(Default::default, |device| {
             let v4 = device.ipv4.iter().copied().map(IpAddr::V4);
             let v6 = device.ipv6.iter().copied();
@@ -226,6 +231,7 @@ impl Route {
             gateway,
             mac,
             networks: local_networks(addrs),
+            routed,
         }
     }
 
@@ -334,7 +340,7 @@ impl Networks {
     fn of(default: Route, interfaces: impl IntoIterator<Item = Route>) -> Self {
         let mut physical: Vec<Route> = interfaces
             .into_iter()
-            .filter(|route| !route.gateway.is_empty() && !virtual_interface(&route.interface))
+            .filter(|route| route.routed && !virtual_interface(&route.interface))
             .collect();
         physical.sort_by(|a, b| a.interface.cmp(&b.interface));
         Self { default, physical }
@@ -1987,6 +1993,12 @@ mod tests {
             &["fe80::2", "fe80::1"]
         ))));
         assert!(!home.same(&route(gateway(&["192.168.1.1"], &["2001:db8::1"]))));
+        let ipv6_only = Networks::of(Route::default(), [route(gateway(&[], &["fe80::1"]))]);
+        assert_eq!(
+            ipv6_only.physical.len(),
+            1,
+            "a link-local router still routes"
+        );
     }
 
     #[test]
