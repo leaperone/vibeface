@@ -182,8 +182,8 @@ export const secure: NativeSecure = {
 
 /** The app's way to Nodes: one QUIC stream to a Node over its direct addresses and, when given, its relay with the grant `relay_grant` signed for `endpointId()`; and the tags Nodes advertise on the LAN. */
 export const lan = {
-  async dial(deviceId: string, addrs: string[], timeoutMs: number, relay?: { url: string; token?: string }): Promise<LanStream> {
-    const stream = await ffi.nativeConnect(deviceId, addrs, relay?.url, relay?.token, timeoutMs).catch((error) => { throw reason(error) })
+  async dial(deviceId: string, addrs: string[], timeoutMs: number, relay?: { url: string | null; token: string | null }): Promise<LanStream> {
+    const stream = await ffi.nativeConnect(deviceId, addrs, relay?.url ?? undefined, relay?.token ?? undefined, timeoutMs).catch((error) => { throw reason(error) })
     // Freed by the garbage collector: a manual free could race a `recv` still in flight.
     return {
       send: (data) => call(() => stream.send(toBuffer(data))),

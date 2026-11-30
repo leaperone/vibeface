@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { parseHttpOrigin, parseHttpsOrigin } from './origin.ts'
+
+test('the native dial uses the Node home relay, with the grant token only for the relay that grant opens', () => {
+  const a = 'a'.repeat(64), home = 'https://relay.example.com/'
+  const list: Entrance[] = [{ device_id: a, seq: 1, gateway_url: null, public: false, direct: ['192.168.1.8:7002'], relay: home, last_ok_ms: 0 }]
+  const current = { kind: 'gateway' as const, address: 'https://app.example.com', device_id: a }
+  const native = (grant: { url: string | null; token: string | null }) => candidates(list, current, new Map(), [], grant).find(entry => entry.kind === 'lan')
+  assert.deepEqual(native({ url: null, token: null }), { kind: 'lan', addrs: ['192.168.1.8:7002'], device_id: a, relay: { url: home, token: null } }, 'no grant still dials the open home relay')
+  assert.deepEqual(native({ url: home, token: 't' })?.relay, { url: home, token: 't' }, 'the grant opens the Node relay that is its home')
+  assert.deepEqual(native({ url: 'https://own.example.com/', token: 't' })?.relay, { url: home, token: null }, 'a grant for another relay is not sent to the home relay')
+})
 import { APP_ORIGIN, PUBLIC_GATEWAY, candidates, defaultGateway, gatewaysOf, isPublicUrl, markReached, openEntrances, storedEntrances, storedGateway, verifiedEntrances, type Entrance } from './entrances.ts'
 import { parseEntry, type MembershipView } from './node.ts'
 import { createTransport, lanAddrs, validEndpoint, type DeviceKeys } from './transport.ts'

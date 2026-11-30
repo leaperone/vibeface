@@ -14,6 +14,7 @@ import type { Mood } from "@vibeface/client/avatar/face.ts"
 import { moodLabel } from "@vibeface/client/avatar/mood.ts"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { entryAddress,entryKey } from "@vibeface/client/lib/node.ts"
+import { connectionPath } from "@vibeface/client/lib/entrances.ts"
 import { unreachableText } from "@vibeface/client/lib/transport.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { backTo,tabs } from "@vibeface/client/workspace/home.ts"
@@ -211,7 +212,7 @@ export function ConnectionCapsule({ side = "top" }: { side?: "top" | "bottom" })
       ? { label: terms.readOnly.label, icon: terms.readOnly.icon, tone: "text-warning" }
       : link.kind === "online" && link.catchingUp || workspace.writeNotice || workspace.writeState.state === "aligning" || workspace.data && workspace.incomplete
         ? { label: terms.syncing.label, icon: terms.syncing.icon, tone: "text-info" }
-        : { label: "在线", icon: Wifi, tone: "text-success", encrypted: true }
+        : { label: device.ready && connectionPath(device.ready.entry, entrances ?? []) === "relay" ? "经转发" : "在线", icon: Wifi, tone: "text-success", encrypted: true }
   return <Popover>
     <PopoverTrigger asChild>
       <Button variant="ghost" type="button" className="flex w-full items-center gap-2 text-left" aria-label={name === null ? state.label : `${name} · ${state.encrypted ? `${terms.encrypted.label} · ` : ""}${state.label}`}>

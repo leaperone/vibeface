@@ -6,6 +6,7 @@ import { chatTimeline, firstUnread, mergedOutcomes, sameReplyText, streamReplace
 import { accessOf } from '@vibeface/client/identity/access.ts'
 import { DeviceProvider, useDevice } from '@vibeface/client/identity/context.tsx'
 import { entryAddress, messageOf } from '@vibeface/client/lib/node.ts'
+import { connectionPath } from '@vibeface/client/lib/entrances.ts'
 import { WorkspaceProvider as SharedWorkspace, useWorkspace as useShared } from '@vibeface/client/workspace/context.tsx'
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
 import { mainConversationAttention } from '@vibeface/client/workspace/home.ts'
@@ -75,7 +76,7 @@ function useConnection(): { session: Session; connection: Connection } {
     : entry ? device.entryName(entry) || addressName(entryAddress(entry)) : ''
   const recovering = device.ready && device.phase === 'reconnecting' && (link.kind === 'connecting' || link.kind === 'offline') && link.attempt <= 1
   const state: Connection['state'] = recovering ? 'reconnecting' : name === null ? 'connecting' : link.kind === 'online' ? (link.catchingUp ? 'syncing' : 'online') : link.kind === 'offline' ? 'offline' : 'connecting'
-  return { session, connection: { state, entry: name ?? '', direct: entry?.kind === 'lan' } }
+  return { session, connection: { state, entry: name ?? '', path: device.ready ? connectionPath(device.ready.entry, device.entrances) : null, retryAt: device.retryAt } }
 }
 
 export function useOpenNotificationConversation() {
