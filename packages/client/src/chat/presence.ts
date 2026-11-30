@@ -86,8 +86,12 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
   }
   const sending = pending.filter(awaitsDelivery).at(-1)
   if (sending) {
-    // Nothing confirms a delivery while this device is cut off, so the row does not pretend to work on it.
-    if (connection === 'offline') return { phase: 'offline', label: '本机已断线，重连后发送', since: null, active: false }
+    // Nothing confirms a delivery while this device is cut off, so the row does not pretend to work on it. Only a message
+    // still here is sent on reconnecting; it stays the send's own row, not a note under an older reply.
+    if (connection === 'offline') {
+      const kept = sending.delivery === 'saved' || sending.delivery === 'uploading'
+      return { phase: 'sending', label: kept ? '本机已断线，重连后发送' : '本机已断线，重连后继续显示', since: null, active: false }
+    }
     // The entry device taking it is not the bot's device having it yet.
     return sending.delivery === 'accepted' && sending.receipt?.stage !== 'entry_accepted'
       ? { phase: 'delivered', label: '已送达，等待处理', since: sending.created_at_ms, active: true }

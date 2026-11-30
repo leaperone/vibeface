@@ -23,7 +23,8 @@ test("a send shows at once, before the Node reports any job", () => {
   assert.equal(presence({ pending: [pending("submitting")] })?.label, "正在确认送达")
   assert.equal(presence({ pending: [pending("accepted", { stage: "owner_accepted" })] })?.label, "已送达，等待处理")
   assert.equal(presence({ pending: [pending("accepted", { stage: "entry_accepted" })] })?.label, "正在确认送达", "the entry device taking it is not the bot's device having it")
-  assert.deepEqual(presence({ pending: [pending("saved")], connection: "offline" }), { phase: "offline", label: "本机已断线，重连后发送", since: null, active: false })
+  assert.deepEqual(presence({ pending: [pending("saved")], connection: "offline" }), { phase: "sending", label: "本机已断线，重连后发送", since: null, active: false })
+  assert.equal(presence({ pending: [pending("accepted", { stage: "owner_accepted" })], connection: "offline" })?.label, "本机已断线，重连后继续显示", "a message already handed over is not sent again")
 })
 
 test("an uncertain or refused send claims nothing", () => {
