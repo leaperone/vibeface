@@ -590,10 +590,20 @@ async fn an_unanswered_request_closes_its_connection_but_a_refusal_does_not() ->
         assert!(refused.is_err());
         assert!(sync.close_reason().is_none() && rpc.close_reason().is_none());
         let hello = b.hello(&network).await?;
-        let unanswered = net
-            .request(&peer, net::SYNC, &hello, Duration::from_nanos(1))
-            .await;
-        assert!(unanswered.is_err_and(|error| net::Unanswered::is(&error)));
+        // The timer is coarser than a loopback round trip, so a tiny deadline can still see the
+        // answer; an answered request must succeed and leave the connection alone.
+        let mut unanswered = false;
+        for _ in 0..50 {
+            let result = net
+                .request(&peer, net::SYNC, &hello, Duration::from_nanos(1))
+                .await;
+            if result.as_ref().is_err_and(net::Unanswered::is) {
+                unanswered = true;
+                break;
+            }
+            result?;
+        }
+        assert!(unanswered, "one request went unanswered");
         assert!(sync.close_reason().is_some(), "the SYNC connection closed");
         assert!(
             rpc.close_reason().is_none(),
