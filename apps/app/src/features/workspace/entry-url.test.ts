@@ -2576,7 +2576,7 @@ test('the native Arc composer keeps the same editor and attachment nodes inside 
         assert.equal(root?.type, 'View')
         assert.ok(Array.isArray(root?.props.children))
         assert.equal(root.props.children[0]?.type ?? null, glass ? 'GlassView' : null, 'only iOS 26 draws the panel in system glass')
-        assert.equal(root.props.className.includes('bg-surface'), !glass, 'without glass the panel stays an Arc surface')
+        assert.equal(String(root.props.className).includes('bg-surface'), !glass, 'without glass the panel stays an Arc surface')
         assert.equal(root.props.children[1], attachments)
         const row = root.props.children[2]
         assert.equal(row.props.children[1].type, 'View')
