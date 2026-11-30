@@ -6159,7 +6159,8 @@ test('native composer preserves local input and visible blockers with compact ch
       '@/data/context': { useWorkspace: () => workspace }, '@/data/live': { useLive: () => live }, '@vibeface/client/identity/context.tsx': { useDevice: () => device },
       '@/features/chat/chrome': { useChatChrome: () => ({ kind: 'solid' }) },
     })
-    const composer = componentHarness('../../../../../apps/mobile/src/features/chat/composer.tsx', { 'react-native': { Platform: { OS: os }, TextInput: 'TextInput', View: 'View', Keyboard: { addListener: () => ({ remove() {} }) } } })
+    const keyboard = new Map<string, () => void>()
+    const composer = componentHarness('../../../../../apps/mobile/src/features/chat/composer.tsx', { 'react-native': { Platform: { OS: os }, TextInput: 'TextInput', View: 'View', Keyboard: { addListener: (event: string, listener: () => void) => { keyboard.set(event, listener); return { remove() { keyboard.delete(event) } } } } } })
     const offline = componentHarness('../../../../../apps/mobile/src/components/connection-pill.tsx', {
       '@vibeface/client/identity/context.tsx': { useDevice: () => device }, '@/data/context': { useWorkspace: () => workspace },
       '@vibeface/client/identity/copy.ts': { offlineCopy }, '@vibeface/client/workspace/home.ts': { unreachable }, '@/lib/utils': { cn: (...values: unknown[]) => values.filter(Boolean).join(' ') },
@@ -6208,6 +6209,11 @@ test('native composer preserves local input and visible blockers with compact ch
       ;(empty?.props.onFocus as () => void)()
       composer.render('Composer', { ...props(), value: '' })
       assert.equal(componentText(composer.output).split(conversation.blocked).length - 1, 1, 'focusing an empty composer shows the full reason')
+      let blurred = 0
+      const editorRef = composer.render('Composer', { ...props(), value: '' }).find(({ type }) => type === 'TextInput')?.props.ref as { current: unknown }
+      editorRef.current = { blur: () => { blurred++ } }
+      keyboard.get('keyboardDidHide')?.()
+      assert.equal(blurred, os === 'android' ? 1 : 0, 'only Android blurs the editor when the keyboard hides')
       assert.equal(render().find(({ props }) => props.accessibilityLabel === '发送')?.props.disabled, true)
     } finally { screen.close(); composer.close(); offline.close() }
   }

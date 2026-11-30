@@ -103,7 +103,10 @@ def hex_color(channels):
 
 
 def native_shadow(value, variables):
-    return re.sub(r'oklch\([^)]*\)', lambda match: hex_color(color(match[0], variables)), value)
+    shadow = re.sub(r'oklch\([^)]*\)', lambda match: hex_color(color(match[0], variables)), resolve(value, variables))
+    if '(' in shadow:
+        raise ValueError(f"Unsupported native shadow expression: {value}")
+    return shadow
 
 
 def mix(left, right, amount):
