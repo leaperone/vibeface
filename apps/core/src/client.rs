@@ -3008,16 +3008,18 @@ mod tests {
             );
 
             let endpoint = LocalIdentity::generate().device_id()?;
+            let none = dispatch_wire_fixture(
+                &node,
+                &mut browser,
+                "relay_grant",
+                json!({"endpoint":endpoint}),
+            )
+            .await?;
             assert_eq!(
-                dispatch_wire_fixture(
-                    &node,
-                    &mut browser,
-                    "relay_grant",
-                    json!({"endpoint":endpoint})
-                )
-                .await?,
-                json!({"relay_url":null,"grant":null})
+                none,
+                json!({"relay_url":null,"grant":null,"expires_at_ms":null,"now_ms":none["now_ms"]})
             );
+            assert!(none["now_ms"].is_u64());
             let mut stranger = test_session(LocalIdentity::generate().device_id()?);
             assert!(
                 dispatch_wire_fixture(

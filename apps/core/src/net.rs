@@ -193,43 +193,49 @@ fn local_networks(addrs: impl IntoIterator<Item = IpAddr>) -> std::collections::
         .collect()
 }
 
-/// The network the default route leaves through. Other interfaces, such as container and VM
-/// bridges, come and go without moving this computer; two networks that hand out the same
+/// A network this computer is on through one interface. Two networks that hand out the same
 /// address still differ by their gateway.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct DefaultRoute {
+#[derive(Clone, Debug, Default)]
+struct Route {
     interface: String,
-    /// The gateway's MAC when known, else its addresses.
-    gateway: Vec<String>,
+    /// Without IPv6 link-local routers, which come and go with router advertisements.
+    gateway: std::collections::BTreeSet<IpAddr>,
+    /// The gateway's MAC once resolved. It resolves some time after the gateway's address, so
+    /// it only tells networks apart when both sides know it.
+    mac: Option<netdev::MacAddr>,
     networks: std::collections::BTreeSet<IpAddr>,
+    /// Has a gateway, link-local ones included: an IPv6-only network's router is often only
+    /// link-local.
+    routed: bool,
 }
 
-impl DefaultRoute {
+impl Route {
     fn of(
         interface: String,
         gateway: Option<&netdev::NetworkDevice>,
         addrs: impl IntoIterator<Item = IpAddr>,
     ) -> Self {
-        let gateway = gateway.map_or_else(Vec::new, |device| {
-            if device.mac_addr != netdev::MacAddr::zero() {
-                vec![device.mac_addr.to_string()]
-            } else {
-                let v4 = device.ipv4.iter().map(ToString::to_string);
-                v4.chain(device.ipv6.iter().map(ToString::to_string))
-                    .collect()
-            }
+        let routed =
+            gateway.is_some_and(|device| !device.ipv4.is_empty() || !device.ipv6.is_empty());
+        let (gateway, mac) = gateway.map_or_else(Default::default, |device| {
+            let v4 = device.ipv4.iter().copied().map(IpAddr::V4);
+            let v6 = device.ipv6.iter().copied();
+            let ips = v4
+                .chain(v6.filter(|ip| !ip.is_unicast_link_local()).map(IpAddr::V6))
+                .collect();
+            let mac = (device.mac_addr != netdev::MacAddr::zero()).then_some(device.mac_addr);
+            (ips, mac)
         });
         Self {
             interface,
             gateway,
+            mac,
             networks: local_networks(addrs),
+            routed,
         }
     }
 
-    fn current() -> Self {
-        let Ok(interface) = netdev::get_default_interface() else {
-            return Self::default();
-        };
+    fn from_interface(interface: &netdev::Interface) -> Self {
         let v4 = interface.ipv4.iter().map(|net| IpAddr::V4(net.addr()));
         let v6 = interface.ipv6.iter().map(|net| IpAddr::V6(net.addr()));
         Self::of(
@@ -237,6 +243,143 @@ impl DefaultRoute {
             interface.gateway.as_ref(),
             v4.chain(v6),
         )
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.interface == other.interface
+            && self.gateway == other.gateway
+            && self.networks == other.networks
+            && match (self.mac, other.mac) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+
+    /// Keeps the MAC `previous` knew for the same gateway while this one's is unresolved, so a
+    /// router swapped behind the same address shows once its MAC resolves.
+    fn remember(&mut self, previous: &Self) {
+        if self.mac.is_none()
+            && self.interface == previous.interface
+            && self.gateway == previous.gateway
+        {
+            self.mac = previous.mac;
+        }
+    }
+}
+
+/// Interfaces virtual by kind, for systems such as Windows whose interface names are GUIDs.
+fn virtual_kind(interface: &netdev::Interface) -> bool {
+    use netdev::interface::types::InterfaceType as Kind;
+    const DESCRIPTIONS: &[&str] = &[
+        "tap-windows",
+        "wintun",
+        "wireguard",
+        "openvpn",
+        "tailscale",
+        "zerotier",
+        "vpn",
+    ];
+    let described = [&interface.description, &interface.friendly_name]
+        .into_iter()
+        .flatten()
+        .map(|text| text.to_lowercase())
+        .any(|text| DESCRIPTIONS.iter().any(|known| text.contains(known)));
+    described
+        || interface.is_point_to_point()
+        || matches!(
+            interface.if_type,
+            Kind::Loopback
+                | Kind::Ppp
+                | Kind::Slip
+                | Kind::ProprietaryVirtual
+                | Kind::Tunnel
+                | Kind::Bridge
+                | Kind::PeerToPeerWireless
+        )
+}
+
+/// Interfaces that are virtual or tunnels: their coming and going does not move this computer,
+/// and a full-tunnel VPN pins the default route to one of them.
+fn virtual_interface(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "lo",
+        "docker",
+        "br-",
+        "bridge",
+        "virbr",
+        "veth",
+        "vmnet",
+        "vboxnet",
+        "utun",
+        "tun",
+        "tap",
+        "wg",
+        "tailscale",
+        "zt",
+        "ipsec",
+        "ppp",
+        "gif",
+        "stf",
+        "awdl",
+        "llw",
+        "anpi",
+    ];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// The default route plus every physical interface that has a gateway. A full-tunnel VPN keeps
+/// the default route on its tunnel while Wi-Fi or Ethernet underneath changes, so those count
+/// too; container and VM bridges do not.
+#[derive(Clone, Debug, Default)]
+struct Networks {
+    default: Route,
+    physical: Vec<Route>,
+}
+
+impl Networks {
+    fn of(default: Route, interfaces: impl IntoIterator<Item = Route>) -> Self {
+        let mut physical: Vec<Route> = interfaces
+            .into_iter()
+            .filter(|route| route.routed && !virtual_interface(&route.interface))
+            .collect();
+        physical.sort_by(|a, b| a.interface.cmp(&b.interface));
+        Self { default, physical }
+    }
+
+    fn current() -> Self {
+        let default = netdev::get_default_interface()
+            .map(|interface| Route::from_interface(&interface))
+            .unwrap_or_default();
+        let interfaces = netdev::get_interfaces()
+            .into_iter()
+            .filter(|interface| {
+                interface.is_up() && !interface.is_loopback() && !virtual_kind(interface)
+            })
+            .map(|interface| Route::from_interface(&interface));
+        Self::of(default, interfaces)
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.default.same(&other.default)
+            && self.physical.len() == other.physical.len()
+            && self
+                .physical
+                .iter()
+                .zip(&other.physical)
+                .all(|(a, b)| a.same(b))
+    }
+
+    fn remember(&mut self, previous: &Self) {
+        self.default.remember(&previous.default);
+        for route in &mut self.physical {
+            if let Some(previous) = previous
+                .physical
+                .iter()
+                .find(|previous| previous.interface == route.interface)
+            {
+                route.remember(previous);
+            }
+        }
     }
 }
 
@@ -288,12 +431,12 @@ fn selected_addr(connection: &Connection) -> Option<TransportAddr> {
 
 /// Waits on `watcher` and the clocks until the Net is gone. A change waits a moment for the
 /// updates that follow it, and changes the watcher reports come at most every few seconds.
-/// Only the default route counts as addresses: the endpoint's reflexive ones flap on a public
+/// Only the default route and physical interfaces count as addresses: the endpoint's reflexive ones flap on a public
 /// host and would cut sessions every few seconds.
 async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = EndpointAddr>) {
     let relays =
         |addr: &EndpointAddr| -> HashSet<RelayUrl> { addr.relay_urls().cloned().collect() };
-    let mut seen = (DefaultRoute::current(), relays(&watcher.get()));
+    let mut seen = (Networks::current(), relays(&watcher.get()));
     let mut tick = tokio::time::interval(WAKE_CHECK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clocks = (SystemTime::now(), Instant::now());
@@ -304,9 +447,10 @@ async fn watch_network(net: Weak<Net>, mut watcher: impl iroh::Watcher<Value = E
         let source = tokio::select! {
             updated = watcher.updated() => {
                 let Ok(addr) = updated else { return };
-                let next = (DefaultRoute::current(), relays(&addr));
-                let source = if next.0 != seen.0 {
-                    tracing::info!(event = "net.addresses", route = ?next.0, "this Node's network changed");
+                let mut next = (Networks::current(), relays(&addr));
+                next.0.remember(&seen.0);
+                let source = if !next.0.same(&seen.0) {
+                    tracing::info!(event = "net.addresses", networks = ?next.0, "this Node's network changed");
                     Some(ChangeSource::Addresses)
                 } else if next.1 != seen.1 && !seen.1.is_empty() {
                     Some(ChangeSource::HomeRelay)
@@ -1795,30 +1939,122 @@ mod tests {
     }
 
     #[test]
-    fn only_the_default_route_and_its_gateway_count() {
+    fn a_gateway_counts_by_address_and_by_mac_only_once_both_sides_know_it() {
         let ip = |text: &str| text.parse::<IpAddr>().unwrap();
-        let gateway = |mac: [u8; 6]| netdev::NetworkDevice {
+        let gateway = |mac: [u8; 6], at: &str| netdev::NetworkDevice {
             mac_addr: netdev::MacAddr::from_octets(mac),
-            ipv4: vec!["192.168.1.1".parse().unwrap()],
+            ipv4: vec![at.parse().unwrap()],
             ipv6: Vec::new(),
         };
-        let home = DefaultRoute::of("en0".into(), Some(&gateway([1; 6])), [ip("192.168.1.8")]);
-        assert_ne!(
-            home,
-            DefaultRoute::of("en0".into(), Some(&gateway([2; 6])), [ip("192.168.1.8")]),
+        let route = |name: &str, mac, at| {
+            Route::of(name.into(), Some(&gateway(mac, at)), [ip("192.168.1.8")])
+        };
+        let home = route("en0", [1; 6], "192.168.1.1");
+        assert!(
+            !home.same(&route("en0", [2; 6], "192.168.1.1")),
             "another router handing out the same address is another network"
         );
-        assert_ne!(
-            home,
-            DefaultRoute::of("en5".into(), Some(&gateway([1; 6])), [ip("192.168.1.8")])
+        assert!(!home.same(&route("en5", [1; 6], "192.168.1.1")));
+        assert!(!home.same(&route("en0", [1; 6], "192.168.1.254")));
+        let unresolved = route("en0", [0; 6], "192.168.1.1");
+        assert!(
+            unresolved.same(&home) && home.same(&unresolved),
+            "the gateway's MAC resolving later is no change"
         );
-        let unresolved =
-            DefaultRoute::of("en0".into(), Some(&gateway([0; 6])), [ip("192.168.1.8")]);
+        assert!(!unresolved.same(&route("en0", [0; 6], "192.168.1.254")));
+
+        // Another router behind the same address: its MAC is unknown in the first round and
+        // resolves in the next.
+        let mut swapped = route("en0", [0; 6], "192.168.1.1");
+        swapped.remember(&home);
+        assert!(swapped.same(&home));
+        let mut resolved = route("en0", [2; 6], "192.168.1.1");
+        resolved.remember(&swapped);
+        assert!(
+            !resolved.same(&swapped),
+            "the new router shows once resolved"
+        );
+        let mut elsewhere = route("en0", [0; 6], "192.168.1.254");
+        elsewhere.remember(&home);
+        assert_eq!(elsewhere.mac, None, "only the same gateway keeps a MAC");
+    }
+
+    #[test]
+    fn gateways_compare_as_a_set_without_ipv6_link_local_routers() {
+        let gateway = |v4: &[&str], v6: &[&str]| netdev::NetworkDevice {
+            mac_addr: netdev::MacAddr::zero(),
+            ipv4: v4.iter().map(|ip| ip.parse().unwrap()).collect(),
+            ipv6: v6.iter().map(|ip| ip.parse().unwrap()).collect(),
+        };
+        let route = |device| Route::of("en0".into(), Some(&device), []);
+        let home = route(gateway(&["192.168.1.1", "192.168.1.2"], &["fe80::1"]));
+        assert!(home.same(&route(gateway(
+            &["192.168.1.2", "192.168.1.1"],
+            &["fe80::2", "fe80::1"]
+        ))));
+        assert!(!home.same(&route(gateway(&["192.168.1.1"], &["2001:db8::1"]))));
+        let ipv6_only = Networks::of(Route::default(), [route(gateway(&[], &["fe80::1"]))]);
         assert_eq!(
-            unresolved.gateway,
-            ["192.168.1.1"],
-            "without a MAC the gateway address counts"
+            ipv6_only.physical.len(),
+            1,
+            "a link-local router still routes"
         );
+    }
+
+    #[test]
+    fn interfaces_virtual_by_kind_are_not_physical() {
+        use netdev::interface::types::InterfaceType;
+        let interface = |kind, description: &str| {
+            let mut interface = netdev::Interface::dummy();
+            interface.name = "{4d36e972-e325-11ce-bfc1-08002be10318}".into();
+            interface.if_type = kind;
+            interface.description = Some(description.into());
+            interface
+        };
+        let ethernet = InterfaceType::Ethernet;
+        assert!(!virtual_kind(&interface(ethernet, "Intel(R) Ethernet")));
+        assert!(virtual_kind(&interface(ethernet, "TAP-Windows Adapter V9")));
+        assert!(virtual_kind(&interface(InterfaceType::Tunnel, "")));
+        assert!(virtual_kind(&interface(
+            InterfaceType::ProprietaryVirtual,
+            ""
+        )));
+    }
+
+    #[test]
+    fn physical_interfaces_count_under_a_vpn_and_bridges_do_not() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let gateway = |at: &str| netdev::NetworkDevice {
+            mac_addr: netdev::MacAddr::zero(),
+            ipv4: vec![at.parse().unwrap()],
+            ipv6: Vec::new(),
+        };
+        let route = |name: &str, at: Option<&str>, addr: &str| {
+            Route::of(name.into(), at.map(gateway).as_ref(), [ip(addr)])
+        };
+        let vpn = || route("utun4", None, "10.8.0.2");
+        let home = Networks::of(vpn(), [route("en0", Some("192.168.1.1"), "192.168.1.8")]);
+        let cafe = Networks::of(vpn(), [route("en0", Some("172.16.0.1"), "172.16.0.9")]);
+        assert!(
+            !home.same(&cafe),
+            "Wi-Fi changes under a full-tunnel VPN whose default route stays"
+        );
+        let with_bridges = Networks::of(
+            vpn(),
+            [
+                route("en0", Some("192.168.1.1"), "192.168.1.8"),
+                route("docker0", None, "172.17.0.1"),
+                route("br-1a2b", Some("172.18.0.1"), "172.18.0.2"),
+                route("vmnet8", Some("192.168.64.1"), "192.168.64.2"),
+                route("utun5", Some("10.9.0.1"), "10.9.0.2"),
+                route("en7", None, "169.254.3.3"),
+            ],
+        );
+        assert!(home.same(&with_bridges), "bridges and tunnels come and go");
+        assert!(!home.same(&Networks::of(
+            route("en0", Some("192.168.1.1"), "192.168.1.8"),
+            [route("en0", Some("192.168.1.1"), "192.168.1.8")]
+        )));
     }
 
     #[test]

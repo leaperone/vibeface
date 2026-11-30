@@ -17,6 +17,10 @@ pub use vibeface_protocol::client_frame::MAX_PAYLOAD_BYTES as MAX_FRAME_BYTES;
 
 const MAX_MESSAGE_RECORDS: usize =
     (secure::MAX_APPLICATION_MESSAGE + 4).div_ceil(secure::RECORD_PLAINTEXT);
+/// A held grant this close to expiry gives way to a newer one. Iroh reads a relay's credential
+/// only when it starts the relay connection, so replacing it reconnects every session on the
+/// relay; doing it within this window keeps that to once a grant, before a roam needs it.
+const RENEW_BEFORE_MS: u64 = 3_600_000;
 const MAX_QUEUED_FRAMES: usize = MAX_MESSAGE_RECORDS + 1;
 const MAX_QUEUED_BYTES: usize = secure::MAX_APPLICATION_MESSAGE
     + 4
@@ -104,7 +108,7 @@ impl LanEndpoint {
     }
 
     /// Makes `relay` this endpoint's relay with its grant. A held credential is replaced only
-    /// once the relay turned it down or it expired.
+    /// once the relay turned it down, it expired, or it expires within `RENEW_BEFORE_MS`.
     async fn use_relay(&self, relay: RelayHint<'_>) -> Result<RelayUrl, LanError> {
         let url: RelayUrl = relay
             .url
@@ -224,6 +228,8 @@ enum RelayChange {
     Denied,
     /// The held grant expired.
     Expired,
+    /// The held grant expires within `RENEW_BEFORE_MS`.
+    Expiring,
 }
 
 impl RelayChange {
@@ -233,12 +239,16 @@ impl RelayChange {
             Self::Added => None,
             Self::Denied => Some("denied"),
             Self::Expired => Some("expired"),
+            Self::Expiring => Some("expiring"),
         }
     }
 }
 
 /// Whether `token` replaces the `held` credential of a relay. Replacing one reconnects the
-/// relay and every session on it, so a held one that still admits stays.
+/// relay and every session on it, so a held one that admits for a while yet stays. A grant the
+/// relay turned down is tried again even when it is the one offered: the Node may have refused
+/// it over a passing error, and the app has no newer one until it asks, so each dial retries it
+/// at most once.
 fn relay_change(
     held: Option<&Option<String>>,
     token: &Option<String>,
@@ -248,16 +258,20 @@ fn relay_change(
     let Some(held) = held else {
         return Some(RelayChange::Added);
     };
-    if held == token {
+    if held == token && (token.is_none() || !denied) {
         return None;
     }
     if denied {
         return Some(RelayChange::Denied);
     }
-    held.as_deref()
-        .and_then(grant_expiry_ms)
-        .is_some_and(|expires| expires <= now_ms)
-        .then_some(RelayChange::Expired)
+    let expires = held.as_deref().and_then(grant_expiry_ms)?;
+    if expires <= now_ms {
+        Some(RelayChange::Expired)
+    } else if expires - now_ms < RENEW_BEFORE_MS {
+        Some(RelayChange::Expiring)
+    } else {
+        None
+    }
 }
 
 fn hex_id(bytes: &[u8]) -> String {
@@ -467,7 +481,7 @@ impl LanStream {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_held_credential_is_replaced_only_when_denied_or_expired() {
+    fn a_held_credential_is_replaced_only_when_denied_or_near_expiry() {
         use super::RelayChange::*;
         use base64::Engine as _;
         let grant = |expires: u64| {
@@ -482,11 +496,26 @@ mod tests {
         let change =
             |held: Option<String>, denied| super::relay_change(Some(&held), &newer, denied, now);
         assert_eq!(super::relay_change(None, &newer, false, now), Some(Added));
-        assert_eq!(change(newer.clone(), true), None, "the same credential");
+        assert_eq!(change(newer.clone(), false), None, "the same credential");
+        assert_eq!(
+            change(newer.clone(), true),
+            Some(Denied),
+            "the same credential, turned down"
+        );
+        assert_eq!(
+            super::relay_change(Some(&None), &None, true, now),
+            None,
+            "no credential to try again"
+        );
         assert_eq!(
             change(grant(now + 1_800_000), false),
+            Some(Expiring),
+            "30 minutes left"
+        );
+        assert_eq!(
+            change(grant(now + 10 * 3_600_000), false),
             None,
-            "near expiry still admits"
+            "10 hours left"
         );
         assert_eq!(change(grant(now + 1_800_000), true), Some(Denied));
         assert_eq!(change(Some("operator-token".into()), true), Some(Denied));
