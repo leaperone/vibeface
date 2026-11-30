@@ -70,6 +70,8 @@
       --danger-border: #e4bfc3;
       --info-subtle: #e8f0f6;
       --info-border: #bacbd8;
+      --arc-shadow-floating: 0 20px 48px #0000001b, 0 3px 10px #0000000b;
+      --arc-shadow-resting: 0 1px 2px #00000009;
     }
     @variant dark {
       --background: #141414;
@@ -112,6 +114,8 @@
       --danger-border: #573d41;
       --info-subtle: #23282b;
       --info-border: #3f4d55;
+      --arc-shadow-floating: 0 22px 55px #00000057;
+      --arc-shadow-resting: 0 1px 2px #0000002e;
     }
   }
 }
@@ -189,4 +193,6 @@
   --text-4xl--line-height: 57.2px;
   --text-5xl: 72px;
   --text-5xl--line-height: 79.2px;
+  --shadow-floating: var(--arc-shadow-floating);
+  --shadow-resting: var(--arc-shadow-resting);
 }

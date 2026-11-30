@@ -5975,7 +5975,7 @@ test('native composer adds photos and files without replacing current attachment
     let sheet: { options: string[]; cancelButtonIndex: number } | undefined, sheetSelect: ((index: number) => void) | undefined
     const app = componentHarness('../../../../../apps/mobile/src/features/chat/composer.tsx', {
       'react-native': {
-        Platform: { OS: os }, TextInput: 'TextInput', View: 'View',
+        Platform: { OS: os }, TextInput: 'TextInput', View: 'View', Keyboard: { addListener: () => ({ remove() {} }) },
         ActionSheetIOS: { showActionSheetWithOptions(options: typeof sheet, select: typeof sheetSelect) { sheet = options; sheetSelect = select } },
         Alert: { alert(title: string, message?: string, buttons?: NativeButton[]) { alerts.push({ title, message, buttons }) } },
       },
@@ -6087,7 +6087,7 @@ test('native attachment results cannot cross a draft scope or survive its disabl
     })
     const composer = componentHarness('../../../../../apps/mobile/src/features/chat/composer.tsx', {
       'react-native': {
-        Platform: { OS: os }, TextInput: 'TextInput', View: 'View',
+        Platform: { OS: os }, TextInput: 'TextInput', View: 'View', Keyboard: { addListener: () => ({ remove() {} }) },
         ActionSheetIOS: { showActionSheetWithOptions(_options: unknown, select: (index: number) => void) { selected = () => select(source === 'photos' ? 0 : 1) } },
         Alert: { alert(_title: string, _message?: string, buttons?: NativeButton[]) { selected = buttons?.[source === 'photos' ? 0 : 1]?.onPress } },
       },
@@ -6159,7 +6159,7 @@ test('native composer preserves local input and visible blockers with compact ch
       '@/data/context': { useWorkspace: () => workspace }, '@/data/live': { useLive: () => live }, '@vibeface/client/identity/context.tsx': { useDevice: () => device },
       '@/features/chat/chrome': { useChatChrome: () => ({ kind: 'solid' }) },
     })
-    const composer = componentHarness('../../../../../apps/mobile/src/features/chat/composer.tsx', { 'react-native': { Platform: { OS: os }, TextInput: 'TextInput', View: 'View' } })
+    const composer = componentHarness('../../../../../apps/mobile/src/features/chat/composer.tsx', { 'react-native': { Platform: { OS: os }, TextInput: 'TextInput', View: 'View', Keyboard: { addListener: () => ({ remove() {} }) } } })
     const offline = componentHarness('../../../../../apps/mobile/src/components/connection-pill.tsx', {
       '@vibeface/client/identity/context.tsx': { useDevice: () => device }, '@/data/context': { useWorkspace: () => workspace },
       '@vibeface/client/identity/copy.ts': { offlineCopy }, '@vibeface/client/workspace/home.ts': { unreachable }, '@/lib/utils': { cn: (...values: unknown[]) => values.filter(Boolean).join(' ') },
@@ -6202,6 +6202,12 @@ test('native composer preserves local input and visible blockers with compact ch
       assert.equal(componentText(composer.output).split(conversation.blocked).length - 1, 1, 'a draft shows the write blocker beside any actionable children')
       composer.render('Composer', { ...props(), value: '' })
       assert.equal(componentText(composer.output).includes(conversation.blocked), false, 'an empty unfocused composer keeps the full reason out of the way')
+      composer.render('Composer', { ...props(), value: '', files: [{ uri: 'file://a', name: 'a.txt' }] })
+      assert.equal(componentText(composer.output).split(conversation.blocked).length - 1, 1, 'a held attachment also explains why it cannot be sent')
+      const empty = composer.render('Composer', { ...props(), value: '' }).find(({ type }) => type === 'TextInput')
+      ;(empty?.props.onFocus as () => void)()
+      composer.render('Composer', { ...props(), value: '' })
+      assert.equal(componentText(composer.output).split(conversation.blocked).length - 1, 1, 'focusing an empty composer shows the full reason')
       assert.equal(render().find(({ props }) => props.accessibilityLabel === '发送')?.props.disabled, true)
     } finally { screen.close(); composer.close(); offline.close() }
   }

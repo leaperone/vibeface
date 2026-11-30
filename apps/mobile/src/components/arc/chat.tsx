@@ -10,7 +10,7 @@ const glass = Platform.OS === 'ios' && isLiquidGlassAvailable() && isGlassEffect
 
 /** Arc ai-chat's input dock. Compact puts the controls beside a one-line editor; the editor keeps its tree slot so focus survives the switch. */
 export function ComposerPanel({ attachments, editor, leading, trailing, compact }: { attachments?: ReactNode; editor: ReactNode; leading: ReactNode; trailing: ReactNode; compact: boolean }) {
-  return <View className={cn('gap-1 rounded-panel p-1', !glass && 'border border-border bg-surface shadow-[0_20px_48px_rgba(0,0,0,0.105),0_3px_10px_rgba(0,0,0,0.045)] dark:shadow-[0_22px_55px_rgba(0,0,0,0.34)]')}>
+  return <View className={cn('gap-1 rounded-panel p-1', !glass && 'border border-border bg-surface shadow-floating')}>
     {glass ? <GlassView pointerEvents="none" glassEffectStyle="regular" style={[StyleSheet.absoluteFill, { borderRadius: arcTokens.radius.panel, borderCurve: 'continuous' }]} /> : null}
     {attachments}
     <View className="flex-row items-center gap-1">
