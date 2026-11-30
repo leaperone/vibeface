@@ -1,18 +1,24 @@
+import { arcTokens } from '@vibeface/theme/tokens'
+import { GlassView, isGlassEffectAPIAvailable } from 'expo-glass-effect'
 import type { ComponentProps, ReactNode } from 'react'
-import { TextInput, View } from 'react-native'
+import { Platform, StyleSheet, TextInput, View } from 'react-native'
 import { caret } from './input'
 import { cn } from '@/lib/utils'
 
+// iOS 26+ draws the panel in system Liquid Glass, which also honors Reduce Transparency; elsewhere it stays an Arc surface.
+const glass = Platform.OS === 'ios' && isGlassEffectAPIAvailable()
+
 /** Arc ai-chat's input dock. Compact puts the controls beside a one-line editor; the editor keeps its tree slot so focus survives the switch. */
 export function ComposerPanel({ attachments, editor, leading, trailing, compact }: { attachments?: ReactNode; editor: ReactNode; leading: ReactNode; trailing: ReactNode; compact: boolean }) {
-  return <View className="gap-2 rounded-panel border border-border bg-surface p-2">
+  return <View className={cn('gap-1 rounded-panel p-1 shadow-[0_6px_28px_rgba(0,0,0,0.15)] dark:shadow-[0_6px_28px_rgba(0,0,0,0.35)]', !glass && 'border border-border bg-surface')}>
+    {glass ? <GlassView pointerEvents="none" glassEffectStyle="regular" style={[StyleSheet.absoluteFill, { borderRadius: arcTokens.radius.panel, borderCurve: 'continuous' }]} /> : null}
     {attachments}
-    <View className="flex-row items-center gap-2">
+    <View className="flex-row items-center gap-1">
       {compact ? leading : null}
       <View className="min-w-0 flex-1">{editor}</View>
       {compact ? trailing : null}
     </View>
-    {compact ? null : <View className="flex-row items-center justify-between gap-2">{leading}{trailing}</View>}
+    {compact ? null : <View className="flex-row items-center justify-between gap-1">{leading}{trailing}</View>}
   </View>
 }
 /** Arc chat bubbles stay neutral; assistant messages use the full content column. */

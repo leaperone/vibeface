@@ -2559,7 +2559,12 @@ const elementText = (node: unknown): string => typeof node === 'string' ? node :
   : node && typeof node === 'object' && 'props' in node && node.props && typeof node.props === 'object' && 'children' in node.props ? elementText(node.props.children) : ''
 
 test('the native Arc composer keeps the same editor and attachment nodes inside its panel', () => {
-  const app = componentHarness('../../../../../apps/mobile/src/components/arc/chat.tsx', { 'react-native': { View: 'View', TextInput: 'TextInput' }, '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') } })
+  const app = componentHarness('../../../../../apps/mobile/src/components/arc/chat.tsx', {
+    'react-native': { View: 'View', TextInput: 'TextInput', Platform: { OS: 'ios' }, StyleSheet: { absoluteFill: {} } },
+    'expo-glass-effect': { GlassView: 'GlassView', isGlassEffectAPIAvailable: () => true },
+    '@vibeface/theme/tokens': { arcTokens: { radius: { panel: 26 } } },
+    '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') },
+  })
   const editor = { type: 'TextInput', props: { value: '保留输入中的草稿', selection: { start: 2, end: 2 } } }
   const attachments = { type: 'View', props: { children: '待发送文件' } }
   const leading = { type: 'Button', props: { children: '附件' } }
@@ -2569,11 +2574,16 @@ test('the native Arc composer keeps the same editor and attachment nodes inside 
       const root = app.render('ComposerPanel', { editor, attachments, leading, trailing, compact }).at(-1)
       assert.equal(root?.type, 'View')
       assert.ok(Array.isArray(root?.props.children))
-      assert.equal(root.props.children[0], attachments)
-      const row = root.props.children[1]
+      assert.equal(root.props.children[0]?.type, 'GlassView', 'iOS 26 draws the panel in system glass')
+      assert.ok(!root.props.className.includes('bg-surface'), 'glass replaces the solid surface')
+      assert.equal(root.props.children[1], attachments)
+      const row = root.props.children[2]
+      assert.equal(row.props.children[1].type, 'View')
       assert.equal(row.props.children[1].props.children, editor, 'layout leaves the editor and its selection intact')
       assert.deepEqual([row.props.children[0], row.props.children[2]], compact ? [leading, trailing] : [null, null])
-      assert.equal(root.props.children[2] === null, compact, 'the separate action row appears only when expanded')
+      const actions = root.props.children[3]
+      assert.equal(actions === null, compact, 'the separate action row appears only when expanded')
+      if (!compact) assert.deepEqual([...actions.props.children], [leading, trailing])
     }
   } finally { app.close() }
 })
