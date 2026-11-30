@@ -6196,8 +6196,12 @@ test('native composer preserves local input and visible blockers with compact ch
         assert.equal(links.filter(({ props }) => props.href === (state === 'none' ? '/ai' : '/device/worker')).length, 1)
       }
       conversation.blocked = '当前设备仅可查看'
-      assert.equal(render().find(({ type }) => type === 'TextInput')?.props.placeholder, conversation.blocked)
-      assert.equal(componentText(composer.output).split(conversation.blocked).length - 1, 1, 'the write blocker remains visible beside any actionable children')
+      const blockedInput = render().find(({ type }) => type === 'TextInput')
+      assert.equal(blockedInput?.props.placeholder, '暂不能发送', 'a short placeholder keeps the empty composer on one line')
+      assert.equal(blockedInput?.props.accessibilityHint, conversation.blocked)
+      assert.equal(componentText(composer.output).split(conversation.blocked).length - 1, 1, 'a draft shows the write blocker beside any actionable children')
+      composer.render('Composer', { ...props(), value: '' })
+      assert.equal(componentText(composer.output).includes(conversation.blocked), false, 'an empty unfocused composer keeps the full reason out of the way')
       assert.equal(render().find(({ props }) => props.accessibilityLabel === '发送')?.props.disabled, true)
     } finally { screen.close(); composer.close(); offline.close() }
   }

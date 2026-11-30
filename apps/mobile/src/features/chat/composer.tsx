@@ -20,7 +20,7 @@ type Props<Selected extends Attachment> = {
   onFiles: (files: Selected[]) => void | Promise<void>
   onPickFiles: (files: PickedAttachment[]) => void | Promise<void>
   attachmentScope: string
-  /** Why sending is off, in place of the placeholder, or under the box while it holds a draft; null when it is allowed. */
+  /** Why sending is off, shown under the box once it is focused or holds a draft; null when it is allowed. */
   blocked: string | null
   sending: boolean
   onSend: () => void
@@ -132,7 +132,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
       <Icon as={sending ? LoaderCircle : ArrowUp} />
     </Button>
   </View>
-  const input = <ComposerInput maxFontSizeMultiplier={2} accessibilityLabel={label} placeholder={blocked ?? placeholder} multiline maxLength={100000}
+  const input = <ComposerInput maxFontSizeMultiplier={2} accessibilityLabel={label} accessibilityHint={blocked ?? undefined} placeholder={blocked ? '暂不能发送' : placeholder} multiline maxLength={100000}
     value={value} onChangeText={onChange} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} />
   const attachments = files.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerClassName="gap-2 px-2 pt-2">
     {files.map((file, index) => <View key={`${file.uri}:${index}`} className="max-w-60 flex-row items-center gap-2 rounded-control bg-surface-muted ps-3">
@@ -143,8 +143,8 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
   return <View className="gap-2 px-4 pb-3">
     <View className="w-full max-w-3xl self-center"><ComposerPanel attachments={attachments} editor={input} compact={!focused && !value}
       leading={<View className="flex-row items-center gap-1">{attach}{target}</View>} trailing={controls} /></View>
-    {blocked && value || children ? <View className="w-full max-w-3xl gap-2 self-center px-2">
-      {blocked && value ? <Text className="text-sm text-muted">{blocked}</Text> : null}
+    {blocked && (value || focused) || children ? <View className="w-full max-w-3xl gap-2 self-center px-2">
+      {blocked && (value || focused) ? <Text className="text-sm text-muted">{blocked}</Text> : null}
       {children}
     </View> : null}
   </View>
