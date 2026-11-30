@@ -23,7 +23,7 @@ const looks: Record<Connection['state'], { label: string; icon: LucideIcon; tone
   online: { label: '在线', icon: ShieldCheck, tone: 'success' },
 }
 
-const paths: Record<NonNullable<Connection['path']>, string> = { lan: '局域网直连', direct: '外网直连', relay: '经转发' }
+const paths: Record<NonNullable<Connection['path']>, string> = { lan: '局域网直连', direct: '外网连接', relay: '经转发' }
 
 /** Seconds until `at`, counted down while shown; null once it passed or with no time. */
 function useSecondsUntil(at: number | null) {
