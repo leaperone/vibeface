@@ -19,8 +19,8 @@ export type ChangedEvent =
 type LiveProgressFields = {
   key: string; conversation_id: string
   sequence: number; text: string; status?: string; items: { item_id: string; text: string }[]; needsRefresh: boolean
-  /** The tool running right now, as the Node names it; unset between tools. */
-  tool?: string
+  /** The tools running right now, oldest first, each as the Node names it. */
+  tools: { item_id: string; name: string }[]
   /** When this device last heard anything for it, by this device's clock. */
   at: number
 }
@@ -77,7 +77,7 @@ export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now
   const fields: LiveProgressFields = {
     key, conversation_id: event.conversation_id,
     sequence: event.sequence, text: existing?.text ?? '', items: existing?.items ?? [],
-    status: existing?.status, tool: existing?.tool, at: now,
+    status: existing?.status, tools: existing?.tools ?? [], at: now,
     needsRefresh: Boolean(existing?.needsRefresh || event.sequence > (existing?.sequence ?? 0) + 1),
   }
   const next: LiveProgress = event.type === 'manager_progress'
@@ -92,8 +92,14 @@ export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now
     next.text = next.items.map(item => item.text).join('\n\n')
   } else if (progress.type === 'status' || progress.type === 'tool') {
     next.status = progress.text ?? progress.status ?? progress.name
-    if (progress.type === 'tool') next.tool = progress.status === 'running' ? progress.name : undefined
+    if (progress.type === 'tool') {
+      // Providers word a running tool differently (running, in_progress, pending); only an ending is said the same way.
+      const item_id = progress.item_id ?? progress.name ?? 'tool', ended = ['completed', 'failed', 'cancelled', 'declined'].includes(progress.status ?? '')
+      next.tools = [...next.tools.filter(tool => tool.item_id !== item_id), ...(ended ? [] : [{ item_id, name: progress.name ?? 'tool' }])]
+    }
   }
+  // A missed event may have been a tool's ending; the reload that follows a gap says what still runs.
+  if (next.needsRefresh) next.tools = []
   return current ? previous.map(item => item.key === key ? next : item) : [...previous, next]
 }
 

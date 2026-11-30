@@ -90,13 +90,13 @@ export function Message({ message, conversationId, schedule, time: shown, retry,
       <span className="sr-only">Bot：</span>
       <Markdown text={message.text} streaming={message.state === 'streaming'} />
     </div>
-    {message.state === 'streaming' && presence ? <ReplyPresenceLine presence={presence} bot={selectedBot} /> : message.state === 'streaming' ? <span role="img" aria-label="正在回复" className="flex h-6 items-center">{selectedBot ? <BotFace bot={selectedBot} mood={connectionOnline ? 'replying' : 'asleep'} size={24} /> : <LoaderCircle aria-hidden="true" className={`size-4 text-secondary ${connectionOnline ? 'animate-spin' : ''}`} />}</span> : null}
+    {message.state === 'streaming' && presence ? <ReplyPresenceLine presence={presence} bot={selectedBot} /> : message.state === 'streaming' ? <span role="img" aria-label="正在回复" className="flex min-h-7 items-center">{selectedBot ? <BotFace bot={selectedBot} mood={connectionOnline ? 'replying' : 'asleep'} size={24} /> : <LoaderCircle aria-hidden="true" className={`size-4 text-secondary ${connectionOnline ? 'animate-spin' : ''}`} />}</span> : null}
     {failed ? <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
       <span className="flex items-center gap-1 text-danger"><CircleX aria-hidden="true" className="size-4" />{ended}</span>
       {cause ? <span className="text-secondary">{cause}</span> : null}
       {again}
     </span>
       : ended ? <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-secondary"><span className="flex items-center gap-1"><CirclePause aria-hidden="true" className="size-4" />{ended}</span>{cause ? <span>{cause}</span> : null}{again}</span> : null}
-    {took ? <span className="flex items-center gap-2 text-sm text-secondary"><span>用时 {took}</span>{time}</span> : time}
+    {took ? <span className="flex items-center gap-2 text-sm text-secondary">{time}<span>用时 {took}</span></span> : time}
   </div>
 }

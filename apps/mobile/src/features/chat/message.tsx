@@ -48,7 +48,8 @@ function MessageActionsButton({ choose }: { choose: (() => void) | null }) {
 /**
  * The person's message in a bubble on the right; a bot's reply as plain text across the full width; another bot's in a
  * bubble under its name, as on the web. While a reply streams the bot's face moves under it, greyed while offline.
- * `retry`: 重试 after this reply failed or was stopped. Memoised, and the chat passes callbacks that keep their identity:
+ * `retry`: 重试 after this reply failed or was stopped. `activity`: what a streaming reply's text does not show, such as a
+ * running tool. `took`: how long the newest finished reply took. Memoised, and the chat passes callbacks that keep their identity:
  * while a reply streams, a row re-renders only when its own message object, time or retry changes.
  */
 export const Message = memo(function Message({ message, bot, time: shown, took, activity, offline, retry, attachmentScope, readAttachment, onCopy, onShare, onQuote, remember = false, conversationId }: { message: ChatMessage; bot: FaceBot; time?: string; took?: string; activity?: ReplyPresence; offline: boolean; retry?: () => Promise<unknown>; attachmentScope?: string; readAttachment?: ReadAttachment; remember?: boolean; conversationId?: string } & MessageActionsProps) {
@@ -91,7 +92,7 @@ export const Message = memo(function Message({ message, bot, time: shown, took, 
     {message.text ? <Hold choose={message.state !== 'streaming' ? choose : null}><View accessibilityLiveRegion={message.state === 'streaming' ? 'none' : 'polite'}><Markdown text={message.text} streaming={message.state === 'streaming'} /></View></Hold> : null}
     {attachments}
     {feedback}
-    {message.state === 'streaming' ? <View accessible accessibilityRole="image" accessibilityLabel={activity?.label ?? '正在回复'} className="min-h-6 flex-row items-center gap-2">
+    {message.state === 'streaming' ? <View accessible accessibilityRole={activity ? 'text' : 'image'} accessibilityLiveRegion={activity ? 'polite' : 'none'} accessibilityLabel={activity?.label ?? '正在回复'} className="min-h-7 flex-row items-center gap-2">
       <BotFace bot={bot} mood={offline ? 'asleep' : 'replying'} size={24} />
       {activity ? <><Text numberOfLines={1} className="shrink text-sm text-muted">{activity.label}</Text><PresenceClock presence={activity} /></> : null}
     </View> : null}
@@ -100,6 +101,6 @@ export const Message = memo(function Message({ message, bot, time: shown, took, 
       {cause ? <Text numberOfLines={1} className="shrink text-sm text-muted">{cause}</Text> : null}
       {retry ? <ActionButton variant="ghost" icon={RotateCcw} action={retry}>重试</ActionButton> : null}
     </View> : null}
-    {time || took ? <View className="-mt-1.5 flex-row items-center gap-2">{took ? <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>用时 {took}</Text> : null}{time}</View> : null}
+    {time || took ? <View className="-mt-1.5 flex-row items-center gap-2">{time}{took ? <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>用时 {took}</Text> : null}</View> : null}
   </Rise>
 })

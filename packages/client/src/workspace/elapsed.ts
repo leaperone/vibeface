@@ -31,8 +31,9 @@ export function useElapsed(start: number | null | undefined, end: number | null 
 export function useNow(everyMs: number, active: boolean): number {
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
-    if (!active) return
+    // Also when it stops: a caller deciding `active` from the time must not keep the reading that said it was still active.
     setNow(Date.now())
+    if (!active) return
     const timer = setInterval(() => setNow(Date.now()), everyMs)
     return () => clearInterval(timer)
   }, [everyMs, active])

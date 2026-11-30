@@ -3,81 +3,127 @@ import test from "node:test"
 import type { LiveProgress } from "../lib/progress.ts"
 import { mergeProgress } from "../lib/progress.ts"
 import type { ManagerJob } from "../workspace/types.ts"
-import { presenceElapsed, replyDuration, replyPresence } from "./presence.ts"
+import { besideStream, presenceElapsed, presenceMood, replyDuration, replyPresence } from "./presence.ts"
 
 const now = 1_000_000
-type Job = Pick<ManagerJob, "state" | "hold_reason" | "runtime" | "message_id" | "trigger">
+type Job = Pick<ManagerJob, "state" | "hold_reason" | "runtime" | "message_id" | "reply_message_id" | "trigger">
 const job = (state: Job["state"], more: Partial<Job> = {}): Job => ({ state, trigger: "message:m1", message_id: "m1", ...more })
 const runtime = (stage: NonNullable<Job["runtime"]>["stage"], attempted_at_ms = now - 2_000) => ({ provider: "codex", stage, attempted_at_ms }) as NonNullable<Job["runtime"]>
-const live = (more: { tool?: string; at?: number } = {}): LiveProgress => ({ kind: "manager", key: "k", conversation_id: "c", trigger: "message:m1", source_node: "n", sequence: 1, text: "", items: [], needsRefresh: false, at: now - 1_000, ...more })
-const presence = (input: Partial<Parameters<typeof replyPresence>[0]>) => replyPresence({ pending: [], jobs: [], progress: [], sentAt: (id) => id === "m1" ? now - 8_000 : undefined, reachable: true, now, ...input })
-const pending = (delivery: "saved" | "uploading" | "submitting" | "accepted" | "unknown", rejected?: string) => ({ message_id: "m1", created_at_ms: now - 300, delivery, rejected })
+const live = (more: { tools?: string[]; at?: number; status?: string; conversation_id?: string } = {}): LiveProgress => ({
+  kind: "manager", key: "k", conversation_id: more.conversation_id ?? "c", trigger: "message:m1", source_node: "n", sequence: 1, text: "", items: [], needsRefresh: false,
+  at: more.at ?? now - 1_000, status: more.status, tools: (more.tools ?? []).map((name, index) => ({ item_id: `t${index}`, name })),
+})
+const history: Record<string, number> = { m1: now - 8_000 }
+const presence = (input: Partial<Parameters<typeof replyPresence>[0]>) => replyPresence({ conversationId: "c", pending: [], jobs: [], progress: [], sentAt: (id) => history[id], connection: "online", now, ...input })
+const pending = (delivery: "saved" | "uploading" | "submitting" | "accepted" | "unknown", more: { rejected?: string; stage?: "refused" | "unknown" | "owner_accepted" } = {}) =>
+  ({ message_id: "m9", created_at_ms: now - 300, delivery, rejected: more.rejected, receipt: more.stage ? { stage: more.stage } as NonNullable<Parameters<typeof replyPresence>[0]["pending"][number]["receipt"]> : undefined })
 
 test("a send shows at once, before the Node reports any job", () => {
-  assert.deepEqual(presence({ pending: [pending("saved")] }), { phase: "sending", label: "正在发送", since: now - 300, active: true })
-  assert.equal(presence({ pending: [pending("submitting")] })?.label, "正在发送")
-  assert.equal(presence({ pending: [pending("accepted")] })?.label, "已送达，等待开始")
+  assert.deepEqual(presence({ pending: [pending("saved")] }), { phase: "sending", label: "正在确认送达", since: now - 300, active: true })
+  assert.equal(presence({ pending: [pending("submitting")] })?.label, "正在确认送达")
+  assert.equal(presence({ pending: [pending("accepted", { stage: "owner_accepted" })] })?.label, "已送达，等待处理")
 })
 
 test("an uncertain or refused send claims nothing", () => {
   assert.equal(presence({ pending: [pending("unknown")] }), null)
-  assert.equal(presence({ pending: [pending("saved", "refused")] }), null)
+  assert.equal(presence({ pending: [pending("saved", { rejected: "refused" })] }), null)
+  assert.equal(presence({ pending: [pending("accepted", { stage: "refused" })] }), null, "a refusal arrives as an accepted delivery with a refused receipt")
+  assert.equal(presence({ pending: [pending("accepted", { stage: "unknown" })] }), null)
 })
 
 test("a sent message in the history bridges to its job, briefly and only while no job answered it", () => {
   const newestSent = { message_id: "m1", created_at_ms: now - 2_000 }
   assert.equal(presence({ newestSent })?.phase, "delivered")
   assert.equal(presence({ newestSent: { ...newestSent, created_at_ms: now - 20_000 } }), null)
+  assert.equal(presence({ newestSent: { ...newestSent, created_at_ms: now + 90_000 } }), null, "another device's fast clock does not stretch the wait")
   assert.equal(presence({ newestSent, jobs: [job("failed")] }), null)
 })
 
-test("a waiting job names its queue hold", () => {
+test("a waiting job names its queue hold in the chat's words", () => {
   assert.deepEqual(presence({ jobs: [job("queued", { hold_reason: "provider_serial" })] }), { phase: "held", label: "等待 AI 空闲", since: now - 8_000, active: false })
+  assert.equal(presence({ jobs: [job("queued", { hold_reason: "active_turn" })] })?.label, "等上一条回复完成")
   assert.equal(presence({ jobs: [job("pending_delivery")] })?.label, "排队中")
 })
 
-test("a starting turn names the provider stage until progress arrives", () => {
-  assert.equal(presence({ jobs: [job("running", { runtime: runtime("launch") })] })?.label, "正在启动 AI 程序")
+test("a starting turn names its provider until progress arrives", () => {
+  assert.equal(presence({ jobs: [job("running", { runtime: runtime("launch") })] })?.label, "正在启动 Codex")
+  assert.equal(presence({ jobs: [job("running", { runtime: runtime("authentication") })] })?.label, "正在启动 Codex")
+  assert.equal(presence({ jobs: [job("running", { runtime: runtime("compact") })] })?.label, "正在整理上下文")
   assert.equal(presence({ jobs: [job("running", { runtime: runtime("run") })] })?.label, "思考中")
+  assert.equal(presence({ jobs: [job("running", { runtime: runtime("read_back") })] })?.label, "思考中")
   assert.equal(presence({ jobs: [job("running", { runtime: runtime("launch") })], progress: [live()] })?.label, "思考中")
 })
 
 test("a running tool is named, and an unknown one stays generic", () => {
-  assert.deepEqual(presence({ jobs: [job("running")], progress: [live({ tool: "command" })] }), { phase: "tool", label: "正在运行命令", since: now - 8_000, active: true })
-  assert.equal(presence({ jobs: [job("running")], progress: [live({ tool: "tool" })] })?.label, "正在使用工具")
+  assert.deepEqual(presence({ jobs: [job("running")], progress: [live({ tools: ["command"] })] }), { phase: "tool", label: "正在运行命令", since: now - 8_000, active: true })
+  assert.equal(presence({ jobs: [job("running")], progress: [live({ tools: ["tool"] })] })?.label, "正在使用工具")
+  assert.equal(presence({ jobs: [job("running")], progress: [live({ tools: ["command"], conversation_id: "other" })] })?.label, "思考中", "another conversation's progress is not this one's")
 })
 
-test("a silent turn says it waits on the provider, unless a tool is running", () => {
-  const silent = [live({ at: now - 61_000 })]
-  assert.deepEqual(presence({ jobs: [job("running", { runtime: runtime("run", now - 90_000) })], progress: silent }), { phase: "stalled", label: "还在等 Codex 响应", since: now - 8_000, active: false })
-  assert.equal(presence({ jobs: [job("running")], progress: [live({ at: now - 61_000, tool: "command" })] })?.phase, "tool")
+test("quiet is said only from what this device itself heard", () => {
+  assert.deepEqual(presence({ jobs: [job("running", { runtime: runtime("run", now - 90_000) })], progress: [live({ at: now - 61_000 })] }), { phase: "quiet", label: "已超过 1 分钟没有新进展", since: now - 8_000, active: false })
+  assert.equal(presence({ jobs: [job("running", { runtime: runtime("run", now - 600_000) })] })?.phase, "thinking", "a reload that lost its progress, or another device's clock, proves no silence")
+  assert.equal(presence({ jobs: [job("running")], progress: [live({ at: now - 61_000, tools: ["command"] })] })?.phase, "tool")
 })
 
-test("stopping and an unreachable device outrank the rest", () => {
-  assert.equal(presence({ jobs: [job("cancelling")], progress: [live({ tool: "command" })] })?.label, "正在停止")
-  assert.equal(presence({ jobs: [job("running")], reachable: false })?.label, "暂时收不到进展")
+test("a turn waiting on the person leaves the row to the question card", () => {
+  assert.equal(presence({ jobs: [job("running")], progress: [live({ status: "awaiting_input", tools: ["command"] })] }), null)
 })
 
-test("the running reply is described, not a message queued behind it", () => {
+test("stopping and a lost connection outrank the rest, each saying which side is gone", () => {
+  assert.equal(presence({ jobs: [job("cancelling")], progress: [live({ tools: ["command"] })] })?.label, "正在停止")
+  assert.equal(presence({ jobs: [job("running")], connection: "offline" })?.label, "本机已断线，重连后继续显示")
+  assert.equal(presence({ jobs: [job("running")], connection: "unreachable" })?.label, "Bot 所在设备暂时连不上")
+})
+
+test("the turn holding the reply is described, not a message queued behind it or steered into it", () => {
   assert.equal(presence({ jobs: [job("queued", { trigger: "message:m2", message_id: "m2", hold_reason: "active_turn" }), job("running")] })?.label, "思考中")
+  const steered = presence({ jobs: [job("steering", { trigger: "message:m2", message_id: "m2" }), job("running")], progress: [live({ tools: ["command"] })] })
+  assert.equal(steered?.label, "正在运行命令")
+  assert.equal(steered?.since, now - 8_000)
 })
 
-test("tool events set and clear the running tool without disturbing the status other screens read", () => {
+test("a reply this device already shows ends the row, and one produced elsewhere keeps it until it lands", () => {
+  history.r1 = now - 100
+  try {
+    assert.equal(presence({ jobs: [job("running", { reply_message_id: "r1" })], progress: [live({ tools: ["command"] })] }), null, "the snapshot may still say running after the reply arrived")
+    assert.equal(presence({ jobs: [job("completed", { reply_message_id: "r1" })] }), null)
+  } finally { delete history.r1 }
+  assert.deepEqual(presence({ jobs: [job("completed", { reply_message_id: "r1" })] }), { phase: "landing", label: "正在取回回复", since: null, active: true })
+})
+
+test("tools are tracked one by one, whatever a provider calls running, and a gap forgets them", () => {
   const event = (sequence: number, progress: object) => ({ type: "manager_progress" as const, conversation_id: "c", trigger: "message:m1", source_node: "n", sequence, progress }) as Parameters<typeof mergeProgress>[1]
-  let items = mergeProgress([], event(1, { type: "tool", name: "command", status: "running" }), 5)
-  assert.equal(items[0].tool, "command")
-  assert.equal(items[0].status, "running")
-  assert.equal(items[0].at, 5)
-  items = mergeProgress(items, event(2, { type: "text_delta", text: "hi" }), 6)
-  assert.equal(items[0].tool, "command")
-  items = mergeProgress(items, event(3, { type: "tool", name: "command", status: "completed" }), 7)
-  assert.equal(items[0].tool, undefined)
-  assert.equal(items[0].at, 7)
+  const names = (items: LiveProgress[]) => items[0].tools.map((tool) => tool.name)
+  let items = mergeProgress([], event(1, { type: "tool", item_id: "a", name: "command", status: "running" }), 5)
+  items = mergeProgress(items, event(2, { type: "tool", item_id: "b", name: "web search", status: "in_progress" }), 6)
+  assert.deepEqual(names(items), ["command", "web search"])
+  assert.equal(items[0].status, "in_progress", "the status other screens read is untouched")
+  items = mergeProgress(items, event(3, { type: "text_delta", text: "hi" }), 7)
+  items = mergeProgress(items, event(4, { type: "tool", item_id: "a", name: "command", status: "completed" }), 8)
+  assert.deepEqual(names(items), ["web search"], "one tool ending leaves the other running")
+  assert.equal(items[0].at, 8)
+  items = mergeProgress(items, event(6, { type: "text_delta", text: "!" }), 9)
+  assert.deepEqual(names(items), [], "the missed event may have been the ending")
+  assert.equal(items[0].needsRefresh, true)
 })
 
-test("the clock appears only after a real wait", () => {
+test("the face thinks only while a turn works", () => {
+  assert.equal(presenceMood("thinking"), "thinking")
+  assert.equal(presenceMood("tool"), "thinking")
+  assert.equal(presenceMood("held"), "waiting")
+  assert.equal(presenceMood("sending"), "waiting")
+  assert.equal(presenceMood("quiet"), "waiting")
+  assert.equal(presenceMood("unreachable"), "asleep")
+  assert.equal(besideStream("tool"), true)
+  assert.equal(besideStream("thinking"), false)
+  assert.equal(besideStream("held"), false)
+})
+
+test("the clock appears only after a real wait and never counts below zero", () => {
   assert.equal(presenceElapsed({ since: now - 3_000 }, now), null)
   assert.equal(presenceElapsed({ since: now - 12_000 }, now), "12 秒")
+  assert.equal(presenceElapsed({ since: now + 30_000 }, now), null)
   assert.equal(presenceElapsed({ since: null }, now), null)
   assert.equal(replyDuration(now - 41_000, now), "41 秒")
   assert.equal(replyDuration(now - 2_000, now), null)

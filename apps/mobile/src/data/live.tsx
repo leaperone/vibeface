@@ -14,7 +14,7 @@ import { inboxItems, waitingItems, type InboxItem } from '@vibeface/client/works
 import { addressName, deviceOnline, entryLabel } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness, parsePendingMessage } from '@vibeface/client/workspace/model.ts'
 import { workspaceTaskCounts } from '@vibeface/client/workspace/presentation.ts'
-import { replyPresence } from '@vibeface/client/chat/presence.ts'
+import { awaitsDelivery, replyPresence } from '@vibeface/client/chat/presence.ts'
 import type { PendingMessage } from '@vibeface/client/chat/types.ts'
 import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 import { notificationBadgeCount, notificationPreferences, notificationUnreadCounts, watchNotificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
@@ -160,10 +160,13 @@ function Live({ children }: { children: ReactNode }) {
   const conversations: Record<string, Conversation> = { ...cachedConversations }
   if (data && conversationId && shared.dataOrigin === 'cache') conversations[conversationId] = cachedConversation({ networkId, deviceId: me ?? '', conversationId, savedAt: cached.find((record) => record.conversationId === conversationId)?.savedAt ?? Date.now(), payload: data }, shared.pendingMessages)
   // Live progress re-renders this far more often than the conversation itself changes.
-  // A presence phase turns on this clock: a sent message stops counting as on its way, a silent turn starts counting as stalled.
+  // A presence phase turns on this clock: a sent message stops counting as on its way, a heard turn starts counting as quiet.
+  // Only the open chat's own waits keep it running, so the workspace does not re-render for another chat's outbox.
   const awaited = data?.messages.at(-1)
-  const presenceNow = useNow(5000, Boolean(data && (shared.pendingMessages.length > 0 || data.scheduler?.jobs.some((job) => inJobGroup('unfinished', job.state))
-    || awaited?.role === 'user' && Date.now() - awaited.created_at_ms < 20_000)))
+  const presenceNow = useNow(5000, Boolean(data && conversationId && (
+    shared.pendingMessages.some((item) => item.conversation_id === conversationId && awaitsDelivery(item))
+    || data.scheduler?.jobs.some((job) => inJobGroup('unfinished', job.state))
+    || awaited?.role === 'user' && Math.abs(Date.now() - awaited.created_at_ms) < 20_000)))
   const shown = useMemo(() => {
     if (!data || shared.dataOrigin !== 'network') return null
     // An answer is a user message, shown inside its question instead of as a bubble, as on the web.
@@ -202,11 +205,12 @@ function Live({ children }: { children: ReactNode }) {
       replying: Boolean(live) || !handedOver && jobs.some((job) => inJobGroup('unfinished', job.state) && !(job.reply_message_id && data.messages.some((message) => message.message_id === job.reply_message_id))
         || inJobGroup('produced', job.state) && job.reply_message_id && job.message_id
         && !data.messages.some((message) => message.message_id === job.reply_message_id) && messages.some((message) => message.message_id === job.message_id)),
-      presence: replyPresence({
-        pending: pending.filter((item) => !data.messages.some((message) => message.message_id === item.message_id)),
+      // As on the web: a question waiting on the person is the status, and a reply already shown ends the wait.
+      presence: handedOver || data.questions.some((question) => awaitsAnswer(question, answered, folded.answers)) ? null : replyPresence({
+        conversationId, pending: pending.filter((item) => awaitsDelivery(item) && !data.messages.some((message) => message.message_id === item.message_id)),
         newestSent: newest?.role === 'user' ? newest : null, jobs, progress: shared.liveProgress, now: presenceNow,
         sentAt: (id) => data.messages.find((message) => message.message_id === id)?.created_at_ms,
-        reachable: shared.connectionOnline,
+        connection: !shared.connectionOnline ? 'offline' : data.scheduler?.remote?.reachable === false ? 'unreachable' : 'online',
       }),
       stoppable: Boolean(stopJob && shared.writable),
       blocked: shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读',

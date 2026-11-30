@@ -13,7 +13,7 @@ import { awaitsDevice, botReach, botCanSend, composerHint, inputTargetKey, input
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { heldMessages, mergedOutcomes, messageTimes, sameReplyText } from '@vibeface/client/chat/timeline.ts'
-import { replyDuration, type ReplyPresence } from '@vibeface/client/chat/presence.ts'
+import { besideStream, replyDuration } from '@vibeface/client/chat/presence.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples, useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -50,7 +50,6 @@ import { mobilePlatform } from '@/platform'
 
 /** One row of the chat: a message, or a question or status line between them. */
 type Entry = { key: string; message: ChatMessage; time?: string; took?: string; grouped: boolean } | (Row & { attached?: boolean })
-const thinking: ReplyPresence = { phase: 'thinking', label: '思考中', since: null, active: true }
 
 
 function awayFromLatest(event: NativeScrollEvent, inset: Pick<NativeScrollEvent['contentInset'], 'top' | 'bottom'>, ios: boolean) {
@@ -97,10 +96,12 @@ function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, bot: 
   rows.push(...chat.rest.map(question))
   const unreadAt = rows.findIndex((row) => ('message' in row ? row.message.message_id : row.key) === chat.unread)
   if (unreadAt >= 0) rows.splice(unreadAt, 0, { key: 'unread', node: <View className="flex-row items-center gap-3"><View className="h-px flex-1 bg-foreground/40" /><Text className="text-sm text-foreground">新消息</Text><View className="h-px flex-1 bg-foreground/40" /></View> })
-  // The row under the newest message says what is recorded about it, from the send itself onward. A reply that finished
-  // on its device but has not synced here yet still counts, so the row hands over to it instead of vanishing a frame early.
-  const presence = chat.presence ?? (chat.replying ? thinking : null)
-  if (presence && !chat.messages.some((message) => message.state === 'streaming')) rows.push({ key: 'activity', node: <PresenceRow presence={presence} bot={bot} offline={offline} /> })
+  // The row under the newest message says what is recorded about it, from the send itself onward. While the last reply
+  // still streams, only a new message's own wait gets a row; the rest sits under that reply.
+  const streaming = chat.messages.some((message) => message.state === 'streaming')
+  if (chat.presence && (!streaming || chat.presence.phase === 'sending' || chat.presence.phase === 'delivered' || chat.presence.phase === 'held')) {
+    rows.push({ key: 'activity', node: <PresenceRow presence={chat.presence} bot={bot} offline={offline} /> })
+  }
   return rows.reverse()
 }
 
@@ -297,7 +298,7 @@ export default function ChatScreen() {
   const retry = asked && live && !blocked && !unknown ? retryAsked : undefined
   const read = live ? readAttachment : undefined
   // Under a streaming reply only what its text does not show: a running tool, a stall, a stop. Kept stable so rows do not re-render per delta.
-  const busy = chat?.presence && chat.presence.phase !== 'thinking' ? chat.presence : undefined
+  const busy = chat?.presence && besideStream(chat.presence.phase) ? chat.presence : undefined
   const activity = useMemo(() => busy, [busy?.phase, busy?.label, busy?.since, busy?.active])
   const renderItem = useCallback(({ item }: { item: Entry }) => !('message' in item) ? <>{item.node}</> : bot
     ? <Message message={item.message} bot={bot} time={item.time} took={item.took} activity={item.message.state === 'streaming' ? activity : undefined} offline={offline} retry={item.message === newest ? retry : undefined} attachmentScope={attachmentScope} readAttachment={read} onQuote={quote} remember={!routine && canRememberMessage(item.message, device.ready?.principal.device_id, bot.bot_id)} conversationId={id} />

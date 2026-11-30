@@ -1614,10 +1614,10 @@ test("workspace preserves bot and message requests while routing native decision
             await render().refresh()
             assert.equal(mobile().conversations.chat.replying, true, 'the host turn still runs after accepting a supplement')
             assert.equal(mobile().conversations.chat.stoppable, true)
-            const streaming = mobile([{ kind: 'manager', key: 'host-progress', conversation_id: 'chat', trigger: host.trigger, source_node: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', text: '部分回复', sequence: 1, items: [], needsRefresh: false, at: 0 }]).conversations.chat.messages.find((message) => message.state === 'streaming')
+            const streaming = mobile([{ kind: 'manager', key: 'host-progress', conversation_id: 'chat', trigger: host.trigger, source_node: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', text: '部分回复', sequence: 1, items: [], tools: [], needsRefresh: false, at: 0 }]).conversations.chat.messages.find((message) => message.state === 'streaming')
             assert.equal(streaming?.in_reply_to, input.message_id, 'the streamed reply retains its host input after a supplement')
             assert.equal(mobile().conversations.chat.presence?.label, '思考中')
-            const tooling = mobile([{ kind: 'manager', key: 'host-progress', conversation_id: 'chat', trigger: host.trigger, source_node: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', text: '', status: 'running', tool: 'command', sequence: 1, items: [], needsRefresh: false, at: Date.now() }]).conversations.chat.presence
+            const tooling = mobile([{ kind: 'manager', key: 'host-progress', conversation_id: 'chat', trigger: host.trigger, source_node: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', text: '', status: 'in_progress', tools: [{ item_id: 'call', name: 'command' }], sequence: 1, items: [], needsRefresh: false, at: Date.now() }]).conversations.chat.presence
             assert.equal(tooling?.label, '正在运行命令', 'the row names the running tool, never the raw progress word')
             host.state = 'completed'
             await render().refresh()
