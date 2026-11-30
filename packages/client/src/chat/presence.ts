@@ -104,10 +104,25 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
   return null
 }
 
-/** The bot's face for a phase: it thinks only while a turn works. `waiting` is not used: that face means the person must decide. */
-export function presenceMood(phase: ReplyPresence['phase']): Mood {
-  return phase === 'offline' || phase === 'unreachable' ? 'asleep'
+/**
+ * The bot's face: it thinks only while a turn works and sleeps while cut off, a send held back by this device's lost
+ * connection included. `waiting` is not used: that face means the person must decide.
+ */
+export function presenceMood({ phase, active }: Pick<ReplyPresence, 'phase' | 'active'>): Mood {
+  return phase === 'offline' || phase === 'unreachable' || phase === 'sending' && !active ? 'asleep'
     : phase === 'starting' || phase === 'thinking' || phase === 'tool' || phase === 'landing' ? 'thinking' : 'idle'
+}
+
+/** A change worth saying aloud; a tool starting or ending many times a turn is not. */
+export const announced = (phase: ReplyPresence['phase']) => phase !== 'tool' && phase !== 'thinking' && phase !== 'starting' && phase !== 'landing'
+
+/**
+ * Whether a phase can change by the clock alone, so a screen needs to look again without any event: a sent message
+ * about to stop counting as on its way, or a turn this device heard from that may go quiet.
+ */
+export function presenceTicks({ conversationId, newestSent, jobs, progress, now }: Pick<PresenceInput, 'conversationId' | 'newestSent' | 'jobs' | 'progress' | 'now'>): boolean {
+  return Boolean(newestSent && Math.abs(now - newestSent.created_at_ms) < DELIVERED_GRACE_MS + 5_000 && !jobs.some((item) => item.message_id === newestSent.message_id))
+    || jobs.some((item) => inJobGroup('replying', item.state)) && progress.some((item) => item.kind === 'manager' && item.conversation_id === conversationId)
 }
 
 /** What a streaming reply's own text does not show; the rest would repeat it. */

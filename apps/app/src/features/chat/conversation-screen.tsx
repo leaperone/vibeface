@@ -16,7 +16,7 @@ import { awaitsDevice,botCanSend,botReach,canRetryJob,canSend,composerHint,input
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
-import { awaitsDelivery,besideStream,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
+import { awaitsDelivery,besideStream,presenceTicks,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -176,7 +176,8 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   // The row under the newest message says what is recorded about it, from the send itself onward; a streaming reply carries only what its text does not show.
   const awaited = !routeRoutine && newest?.role === 'user' ? newest : null
   const onTheWay = routeRoutine ? [] : pendingMessages.filter((pending) => awaitsDelivery(pending) && !data?.messages.some((message) => message.message_id === pending.message_id))
-  const presenceNow = useNow(5000, !routeRoutine && (onTheWay.length > 0 || botBusy || Boolean(awaited && Math.abs(Date.now() - awaited.created_at_ms) < 20_000)))
+  // Only what the clock alone can change keeps it running, so a long queue hold does not redraw the chat every few seconds.
+  const presenceNow = useNow(5000, !routeRoutine && Boolean(conversationId) && presenceTicks({ conversationId: conversationId ?? '', newestSent: awaited, jobs, progress: workspace.liveProgress, now: Date.now() }))
   const presence = asked || !conversationId ? null : replyPresence({
     conversationId, pending: onTheWay, newestSent: awaited, jobs, progress: workspace.liveProgress, now: presenceNow,
     sentAt: (id) => data?.messages.find((message) => message.message_id === id)?.created_at_ms,

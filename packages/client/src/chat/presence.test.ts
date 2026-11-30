@@ -3,7 +3,7 @@ import test from "node:test"
 import type { LiveProgress } from "../lib/progress.ts"
 import { mergeProgress } from "../lib/progress.ts"
 import type { ManagerJob } from "../workspace/types.ts"
-import { besideStream, presenceElapsed, presenceMood, replyDuration, replyPresence } from "./presence.ts"
+import { announced, besideStream, presenceElapsed, presenceMood, presenceTicks, replyDuration, replyPresence } from "./presence.ts"
 
 const now = 1_000_000
 type Job = Pick<ManagerJob, "state" | "hold_reason" | "runtime" | "message_id" | "reply_message_id" | "trigger">
@@ -25,6 +25,8 @@ test("a send shows at once, before the Node reports any job", () => {
   assert.equal(presence({ pending: [pending("accepted", { stage: "entry_accepted" })] })?.label, "正在确认送达", "the entry device taking it is not the bot's device having it")
   assert.deepEqual(presence({ pending: [pending("saved")], connection: "offline" }), { phase: "sending", label: "本机已断线，重连后发送", since: null, active: false })
   assert.equal(presence({ pending: [pending("accepted", { stage: "owner_accepted" })], connection: "offline" })?.label, "本机已断线，重连后继续显示", "a message already handed over is not sent again")
+  assert.equal(presence({ pending: [pending("uploading")], connection: "offline" })?.label, "本机已断线，重连后发送")
+  assert.equal(presence({ pending: [pending("submitting")], connection: "offline" })?.label, "本机已断线，重连后继续显示")
 })
 
 test("an uncertain or refused send claims nothing", () => {
@@ -110,16 +112,30 @@ test("tools are tracked one by one, whatever a provider calls running, and a gap
   assert.deepEqual(names(mergeProgress([], event(40, { type: "tool", item_id: "d", name: "command", status: "running" }), 11)), ["command"], "joining a turn midway still shows its tool")
 })
 
-test("the face thinks only while a turn works", () => {
-  assert.equal(presenceMood("thinking"), "thinking")
-  assert.equal(presenceMood("tool"), "thinking")
-  assert.equal(presenceMood("held"), "idle")
-  assert.equal(presenceMood("sending"), "idle")
-  assert.equal(presenceMood("quiet"), "idle")
-  assert.equal(presenceMood("unreachable"), "asleep")
+test("the face thinks only while a turn works and sleeps while cut off", () => {
+  const mood = (phase: Parameters<typeof presenceMood>[0]["phase"], active = true) => presenceMood({ phase, active })
+  assert.equal(mood("thinking"), "thinking")
+  assert.equal(mood("tool"), "thinking")
+  assert.equal(mood("held", false), "idle")
+  assert.equal(mood("sending"), "idle")
+  assert.equal(mood("sending", false), "asleep", "a send held back by a lost connection")
+  assert.equal(mood("quiet", false), "idle")
+  assert.equal(mood("unreachable", false), "asleep")
   assert.equal(besideStream("tool"), true)
   assert.equal(besideStream("thinking"), false)
   assert.equal(besideStream("held"), false)
+  assert.equal(announced("tool"), false)
+  assert.equal(announced("offline"), true)
+})
+
+test("the clock is watched only when it alone can change the row", () => {
+  const ticks = (input: Partial<Parameters<typeof presenceTicks>[0]>) => presenceTicks({ conversationId: "c", jobs: [], progress: [], now, ...input })
+  assert.equal(ticks({ jobs: [job("queued", { hold_reason: "provider_serial" })] }), false, "a long hold changes by an event, not by time")
+  assert.equal(ticks({ jobs: [job("running")] }), false, "a turn not heard from cannot go quiet")
+  assert.equal(ticks({ jobs: [job("running")], progress: [live()] }), true)
+  assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 2_000 } }), true)
+  assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 60_000 } }), false)
+  assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 2_000 }, jobs: [job("completed")] }), false)
 })
 
 test("the clock appears only after a real wait and never counts below zero", () => {
