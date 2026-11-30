@@ -452,7 +452,8 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   function scheduleReconnect(immediate = false) {
     const target = reconnect.current
     if (!target || reconnectTimer.current !== null || switching.current) return
-    const delay = immediate ? 0 : linkRef.current.kind === 'offline' ? linkRef.current.retryInMs : 1000
+    // ±30% jitter so clients dropped together by a Gateway restart do not return together.
+    const delay = immediate ? 0 : (linkRef.current.kind === 'offline' ? linkRef.current.retryInMs : 1000) * (0.7 + Math.random() * 0.6)
     reconnectTimer.current = setTimeout(async () => {
       reconnectTimer.current = null
       if (reconnect.current !== target) return
