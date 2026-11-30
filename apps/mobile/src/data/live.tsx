@@ -14,7 +14,7 @@ import { inboxItems, waitingItems, type InboxItem } from '@vibeface/client/works
 import { addressName, deviceOnline, entryLabel } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness, parsePendingMessage } from '@vibeface/client/workspace/model.ts'
 import { workspaceTaskCounts } from '@vibeface/client/workspace/presentation.ts'
-import { awaitsDelivery, presenceTicks, replyPresence } from '@vibeface/client/chat/presence.ts'
+import { pendingOnTheWay, presenceTicks, replyConnection, replyPresence } from '@vibeface/client/chat/presence.ts'
 import type { PendingMessage } from '@vibeface/client/chat/types.ts'
 import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 import { notificationBadgeCount, notificationPreferences, notificationUnreadCounts, watchNotificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
@@ -207,10 +207,10 @@ function Live({ children }: { children: ReactNode }) {
         && !data.messages.some((message) => message.message_id === job.reply_message_id) && messages.some((message) => message.message_id === job.message_id)),
       // As on the web: a question waiting on the person is the status, and a reply already shown ends the wait.
       presence: handedOver || data.questions.some((question) => awaitsAnswer(question, answered, folded.answers)) ? null : replyPresence({
-        conversationId, pending: pending.filter((item) => awaitsDelivery(item) && !data.messages.some((message) => message.message_id === item.message_id)),
+        conversationId, pending: pendingOnTheWay(pending, data.messages),
         newestSent: newest?.role === 'user' ? newest : null, jobs, progress: shared.liveProgress, now: Date.now(),
         sentAt: (id) => data.messages.find((message) => message.message_id === id)?.created_at_ms,
-        connection: !shared.connectionOnline ? 'offline' : data.scheduler?.remote?.reachable === false ? 'unreachable' : 'online',
+        connection: replyConnection(shared.connectionOnline, data.scheduler?.remote?.reachable),
       }),
       stoppable: Boolean(stopJob && shared.writable),
       blocked: shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读',

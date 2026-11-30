@@ -16,7 +16,7 @@ import { awaitsDevice,botCanSend,botReach,canRetryJob,canSend,composerHint,input
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
-import { awaitsDelivery,besideStream,presenceTicks,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
+import { besideStream,pendingOnTheWay,presenceOwnRow,presenceTicks,replyConnection,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -175,18 +175,17 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const asked = toAnswer[0]
   // The row under the newest message says what is recorded about it, from the send itself onward; a streaming reply carries only what its text does not show.
   const awaited = !routeRoutine && newest?.role === 'user' ? newest : null
-  const onTheWay = routeRoutine ? [] : pendingMessages.filter((pending) => awaitsDelivery(pending) && !data?.messages.some((message) => message.message_id === pending.message_id))
+  const onTheWay = routeRoutine ? [] : pendingOnTheWay(pendingMessages, data?.messages ?? [])
   // Only what the clock alone can change keeps it running, so a long queue hold does not redraw the chat every few seconds.
   // It only redraws: each render reads the time itself, so a reading taken while the clock was off never decides a phase.
   useNow(5000, !routeRoutine && Boolean(conversationId) && presenceTicks({ conversationId: conversationId ?? '', newestSent: awaited, jobs, progress: workspace.liveProgress, now: Date.now() }))
   const presence = asked || !conversationId ? null : replyPresence({
     conversationId, pending: onTheWay, newestSent: awaited, jobs, progress: workspace.liveProgress, now: Date.now(),
     sentAt: (id) => data?.messages.find((message) => message.message_id === id)?.created_at_ms,
-    connection: !workspace.connectionOnline ? 'offline' : remote?.reachable === false ? 'unreachable' : 'online',
+    connection: replyConnection(workspace.connectionOnline, remote?.reachable),
   })
   // While the last reply still streams, a new message's own wait gets its own row instead of sitting under that reply.
-  const ownRow = presence && (!live.length || presence.phase === 'sending' || presence.phase === 'delivered' || presence.phase === 'held')
-  if (presence && ownRow) entries.push({ key: 'activity', node: <ReplyPresenceLine presence={presence} bot={bot} /> })
+  if (presenceOwnRow(presence, live.length > 0)) entries.push({ key: 'activity', node: <ReplyPresenceLine presence={presence} bot={bot} /> })
   else if (presence && besideStream(presence.phase)) for (const entry of entries) if ('message' in entry && entry.message.state === 'streaming') entry.presence = presence
   const answered = newest?.role === 'assistant' && newest.in_reply_to ? entries.find((entry) => 'message' in entry && entry.message.message_id === newest.message_id) : undefined
   if (answered && 'message' in answered) answered.took = replyDuration(data?.messages.find((message) => message.message_id === newest?.in_reply_to)?.created_at_ms, newest!.created_at_ms) ?? undefined

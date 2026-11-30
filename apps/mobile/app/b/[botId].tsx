@@ -13,7 +13,7 @@ import { awaitsDevice, botReach, botCanSend, composerHint, inputTargetKey, input
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { heldMessages, mergedOutcomes, messageTimes, sameReplyText } from '@vibeface/client/chat/timeline.ts'
-import { besideStream, replyDuration } from '@vibeface/client/chat/presence.ts'
+import { besideStream, presenceOwnRow, replyDuration } from '@vibeface/client/chat/presence.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples, useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -99,7 +99,7 @@ function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, bot: 
   // The row under the newest message says what is recorded about it, from the send itself onward. While the last reply
   // still streams, only a new message's own wait gets a row; the rest sits under that reply.
   const streaming = chat.messages.some((message) => message.state === 'streaming')
-  if (chat.presence && (!streaming || chat.presence.phase === 'sending' || chat.presence.phase === 'delivered' || chat.presence.phase === 'held')) {
+  if (presenceOwnRow(chat.presence, streaming)) {
     rows.push({ key: 'activity', node: <PresenceRow presence={chat.presence} bot={bot} offline={offline} /> })
   }
   return rows.reverse()

@@ -21,9 +21,9 @@ export type ReplyPresence = {
 }
 
 /** A running turn this device heard from, then not for this long, is quiet rather than thinking. */
-export const QUIET_AFTER_MS = 60_000
+const QUIET_AFTER_MS = 60_000
 /** The clock stays hidden for a wait shorter than this. */
-export const ELAPSED_AFTER_MS = 5_000
+const ELAPSED_AFTER_MS = 5_000
 /** A sent message already in the history counts as awaiting its job for this long. */
 const DELIVERED_GRACE_MS = 15_000
 
@@ -54,8 +54,25 @@ type PresenceInput = {
 }
 
 /** Still on its way: a refused or unconfirmed send is the inbox's to explain, not a wait. */
-export const awaitsDelivery = (item: Pick<PendingMessage, 'delivery' | 'rejected' | 'receipt'>) =>
+const awaitsDelivery = (item: Pick<PendingMessage, 'delivery' | 'rejected' | 'receipt'>) =>
   !item.rejected && item.delivery !== 'unknown' && item.receipt?.stage !== 'refused' && item.receipt?.stage !== 'unknown'
+
+/** This device's connection as the presence row records it. */
+export const replyConnection = (online: boolean, reachable: boolean | undefined): PresenceInput['connection'] =>
+  !online ? 'offline' : reachable === false ? 'unreachable' : 'online'
+
+/** Sends still on the way: awaiting delivery and not yet in this device's history. */
+export function pendingOnTheWay<T extends Pick<PendingMessage, 'message_id' | 'delivery' | 'rejected' | 'receipt'>>(
+  pending: readonly T[],
+  messages: readonly { message_id: string }[],
+): T[] {
+  return pending.filter((item) => awaitsDelivery(item) && !messages.some((message) => message.message_id === item.message_id))
+}
+
+/** A new send's wait gets its own row while an older reply still streams; the rest sits under that reply. */
+export function presenceOwnRow(presence: ReplyPresence | null, streaming: boolean): presence is ReplyPresence {
+  return presence != null && (!streaming || presence.phase === 'sending' || presence.phase === 'delivered' || presence.phase === 'held')
+}
 
 export function replyPresence({ conversationId, pending, newestSent, jobs, progress, sentAt, connection, now }: PresenceInput): ReplyPresence | null {
   const landed = (id: string | undefined) => id !== undefined && sentAt(id) !== undefined

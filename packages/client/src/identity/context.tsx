@@ -29,7 +29,7 @@ import type { KeyValue, LanSighting, LocalLaunch, Platform } from '../lib/platfo
 import { connectLogSink, failureFields, logSource, reportLog } from '../lib/web-log.ts'
 import { recordFailure, requestConversation } from '../lib/error-ref.ts'
 import { storageOf } from '../workspace/storage.ts'
-import { renewGrant } from './relay-grant.ts'
+import { renewGrant, type HeldGrant } from './relay-grant.ts'
 
 type Phase = 'initializing' | 'blocked' | 'key_lost' | 'disconnected' | 'connecting' | 'reconnecting' | 'unpaired' | 'removed' | 'restarting' | 'erasing' | 'erase_failed' | 'ready'
 type Review = { kind: 'bootstrap'; networkId: string } | { kind: 'recovery'; networkId: string; members: Member[]; newManager: Member; requiredNode: string }
@@ -40,7 +40,7 @@ type Sensitive = { cancel(): void; download?: () => Promise<void>; bootstrap?: (
  */
 type Session = { channel: DeviceChannel; entry: ConnectionEntry; info: EntryInfo; generation: number; networkId?: string; feed?: { networkId: string; backlog: ChangedEvent[] | null } }
 /** A relay grant as cached for one network until it expires. */
-type CachedGrant = RelayGrant & { networkId: string; expiresAt: number }
+type CachedGrant = HeldGrant & { networkId: string }
 type Reconnect = { entry: ConnectionEntry; networkId: string; attempt: number }
 type AuthenticatedEntry = Pick<Reconnect, 'entry' | 'networkId'>
 type GenerationChanged = (transition: ActionTransition<number>) => void
