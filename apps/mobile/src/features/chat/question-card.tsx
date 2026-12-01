@@ -4,7 +4,7 @@ import { Link } from 'expo-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { humanError } from '@vibeface/client/lib/errors.ts'
 import { providerNames } from '@vibeface/client/lib/node.ts'
-import { answerText, approvalNote, attentionLabel, approvalTask, ignoredAnswer, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
+import { answerText, approvalNote, attentionLabel, approvalTask, bulkIgnoreLabels, bulkIgnoreSummary, ignoredAnswer, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
 import type { AnswerResult } from '@vibeface/client/workspace/types.ts'
 import { ArrowUp, CircleAlert, CircleCheck, CircleSlash, CircleX, FolderOpen, Hand, Info, ListChecks, LoaderCircle, MessageCircleQuestionMark, Laptop, RotateCw, TriangleAlert, X, type LucideIcon } from 'lucide-react-native'
 import { useRef, useState } from 'react'
@@ -148,5 +148,35 @@ function Meta({ icon, label, children }: { icon: LucideIcon; label: string; chil
   return <View accessible accessibilityLabel={`${label} ${children}`} className="min-w-0 flex-row items-center gap-1">
     <Icon as={icon} className="size-4 text-muted" />
     <Text numberOfLines={1} className="text-sm text-muted">{children}</Text>
+  </View>
+}
+
+/**
+ * Ignores every given question. The first press asks, naming the approvals it would decline; the second does it, and the
+ * line under it says how it ended.
+ */
+export function IgnoreQuestions({ questions }: { questions: readonly Question[] }) {
+  const live = useLive()
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState('')
+  const [error, setError] = useState('')
+  if (!live || !questions.length && !note) return null
+  const labels = bulkIgnoreLabels(questions)
+  const press = async () => {
+    if (!confirming) { setNote(''); setError(''); return setConfirming(true) }
+    setBusy(true)
+    try { setNote(bulkIgnoreSummary(await live.ignoreQuestions(questions))) }
+    catch (cause) { setError(humanError(cause instanceof Error ? cause.message : '', undefined, '这次忽略')) }
+    setBusy(false)
+    setConfirming(false)
+  }
+  return <View className="items-end gap-1">
+    {questions.length ? <Button variant={confirming ? 'secondary' : 'ghost'} disabled={!live.writable || busy} accessibilityState={{ disabled: !live.writable || busy, busy }} onPress={() => void press()}>
+      <Icon as={busy ? LoaderCircle : CircleSlash} /><Text>{confirming ? labels.confirm : labels.ask}</Text>
+    </Button> : null}
+    {confirming && !busy ? <Button variant="ghost" onPress={() => setConfirming(false)}><Text>取消</Text></Button> : null}
+    {note ? <Text accessibilityLiveRegion="polite" className="text-sm text-secondary">{note}</Text> : null}
+    <ErrorText error={error} />
   </View>
 }

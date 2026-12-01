@@ -10,7 +10,7 @@ import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
-import { answerText,approvalNote,approvalTask,attentionLabel,heldApproval,ignoredAnswer,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
+import { answerText,approvalNote,approvalTask,attentionLabel,bulkIgnoreLabels,bulkIgnoreSummary,heldApproval,ignoredAnswer,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
 import type { Question,Severity } from "@vibeface/client/workspace/types.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import buttonStyles from "@vibeface/uiarc/button/button.module.css"
@@ -168,4 +168,26 @@ function Meta({ icon: Icon, label, title, compact = false, children }: { icon: L
   return <span className={compact ? "inline-flex min-w-0 items-center gap-1 max-sm:hidden" : "inline-flex min-w-0 items-center gap-1"} title={title}>
     <Icon aria-hidden="true" className="size-4 shrink-0" /><span className="sr-only">{label} </span><span className="truncate">{children}</span>
   </span>
+}
+
+/**
+ * Ignores every given question. The first press asks, naming the approvals it would decline; the second does it. Moving
+ * away from the button takes the question back.
+ */
+export function IgnoreQuestions({ questions }: { questions: readonly Question[] }) {
+  const workspace = useWorkspace()
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  if (!questions.length) return null
+  const labels = bulkIgnoreLabels(questions)
+  const press = async () => {
+    if (!confirming) return setConfirming(true)
+    setBusy(true)
+    await workspace.run(async () => { workspace.announce(bulkIgnoreSummary(await workspace.ignoreQuestions(questions))) }, "忽略待处理问题")
+    setBusy(false)
+    setConfirming(false)
+  }
+  return <Button type="button" variant={confirming ? "secondary" : "ghost"} disabled={!workspace.writable || busy} aria-busy={busy || undefined} onBlur={() => setConfirming(false)} onClick={() => void press()}>
+    <CircleSlash aria-hidden="true" />{confirming ? labels.confirm : labels.ask}
+  </Button>
 }

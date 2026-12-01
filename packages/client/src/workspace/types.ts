@@ -613,7 +613,8 @@ export type Question = {
   closed: CloseReason | null
 }
 /** `already_answered`: another answer stood first; `text` is the one that stands. */
-export type AnswerResult = { status: "answered" | "already_answered"; text: string }
+/** `closed`: the Node no longer held the request the card asked about, so the answer closed the card instead. */
+export type AnswerResult = { status: "answered" | "already_answered"; text: string } | { status: "closed"; text: "" }
 /** An answer this browser sent whose outcome it has not seen; trying again sends the same signed request. */
 export type PendingAnswer = { question_id: string; text: string }
 /** A session no bot started that this bot looks after; `muted`: the person stopped following it here. */

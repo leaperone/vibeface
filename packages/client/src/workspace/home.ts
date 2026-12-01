@@ -62,7 +62,9 @@ export function mainConversationAttention({
     mainNotifications.push(item)
     latestNotification.set(item.conversation_id, item)
   }
-  const waiting = questions.filter((item) => matchesMain(item) && awaitsAnswer(item, answered))
+  // A question counts while it still waits and its notice is unread here: once the person has seen the card, the bot's
+  // face keeps saying it waits on them, and the badge stops.
+  const waiting = new Set(questions.filter((item) => matchesMain(item) && awaitsAnswer(item, answered)).map((item) => `question:${item.question_id}`))
   return { latestNotification, unread: unreadCounts(mainNotifications, waiting) }
 }
 

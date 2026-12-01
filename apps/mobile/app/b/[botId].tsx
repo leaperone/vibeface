@@ -42,7 +42,8 @@ import { useChatDraftOwner, useDraftView, type ChatDraftOwner } from '@/features
 import { chatDrafts } from '@/platform/native-chat-drafts'
 import { readingPositions } from '@/platform/reading-position'
 import { chatMessageLocation, visibleChatMessageIds, type VisibleChatMessage } from '@/platform/chat-location'
-import { QuestionCard } from '@/features/chat/question-card'
+import { IgnoreQuestions, QuestionCard } from '@/features/chat/question-card'
+import { questionOpen } from '@vibeface/client/workspace/questions.ts'
 import { useChatSummary, type Row } from '@/features/chat/work'
 import { RecoveryAlert } from '@/features/recovery/recovery'
 import { useWide } from '@/lib/layout'
@@ -94,12 +95,15 @@ function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, bot: 
     rows.push(...(failures.get(message.message_id) ?? []).map((row) => ({ ...row, attached: true })))
   }
   rows.push(...chat.rest.map(question))
+  // One card is ignored on the card; a pile gets one action for all of it, at the end where the person is.
+  const open = [...chat.before.values()].flat().concat(chat.rest).filter((item) => questionOpen(item) && !chat.answers.has(item.question_id))
+  if (open.length > 1) rows.push({ key: 'ignore-questions', node: <IgnoreQuestions questions={open} /> })
   const unreadAt = rows.findIndex((row) => ('message' in row ? row.message.message_id : row.key) === chat.unread)
   if (unreadAt >= 0) rows.splice(unreadAt, 0, { key: 'unread', node: <View className="flex-row items-center gap-3"><View className="h-px flex-1 bg-foreground/40" /><Text className="text-sm text-foreground">新消息</Text><View className="h-px flex-1 bg-foreground/40" /></View> })
   // The row under the newest message says what is recorded about it, from the send itself onward. While the last reply
   // still streams, only a new message's own wait gets a row; the rest sits under that reply.
   const streaming = chat.messages.some((message) => message.state === 'streaming')
-  if (presenceOwnRow(chat.presence, streaming)) {
+  if (chat.presence && presenceOwnRow(chat.presence, streaming)) {
     rows.push({ key: 'activity', node: <PresenceRow presence={chat.presence} bot={bot} offline={offline} /> })
   }
   return rows.reverse()

@@ -137,11 +137,14 @@ export function firstUnread<M extends Pick<TranscriptMessage, "message_id" | "ev
 export const unreadReply = (notification: Pick<NotificationRecord, "kind">) => ["manager_response", "manager_attention", "bot_message"].includes(notification.kind)
 
 /**
- * What a chat's badge counts, per conversation: replies not read here and questions still waiting on the person.
- * A finished task reports through a reply and an asked question waits as itself, so their own notifications add nothing.
+ * What a chat's badge counts, per conversation: replies and waiting questions this device has not read. `waiting` holds
+ * the `question:<id>` focus of each question still open, so a settled one's leftover notice adds nothing. A finished
+ * task reports through a reply, so its own notification adds nothing either.
  */
-export function unreadCounts(notifications: readonly NotificationRecord[], waiting: readonly { conversation_id: string }[]): Record<string, number> {
+export function unreadCounts(notifications: readonly NotificationRecord[], waiting: ReadonlySet<string>): Record<string, number> {
   const counts: Record<string, number> = {}
-  for (const item of [...notifications.filter(unreadReply), ...waiting]) counts[item.conversation_id] = (counts[item.conversation_id] ?? 0) + 1
+  for (const item of notifications) {
+    if (unreadReply(item) || item.kind === "question" && item.focus !== undefined && waiting.has(item.focus)) counts[item.conversation_id] = (counts[item.conversation_id] ?? 0) + 1
+  }
   return counts
 }

@@ -5,7 +5,7 @@ import { Chat,type ChatEntry } from '@/components/arc/conversation-thread'
 import { ActionCard,Dot,EmptyState,InlineError,PageActions,PrimaryMark } from '@/components/arc/product-kit'
 import { RoutedAction } from "@/components/arc/routed-action"
 import { ActionButton } from '@/features/workspace/present'
-import { QuestionCard } from '@/features/workspace/question-card'
+import { IgnoreQuestions,QuestionCard } from '@/features/workspace/question-card'
 import { ConfirmCard } from '@/features/workspace/task-activity'
 import { InputQueue,WorkspaceInputStatus } from '@/features/workspace/workspace-chat'
 import { ChatSkeleton,ConnectionNotice,useCreateBot } from '@/features/workspace/workspace-shell'
@@ -185,11 +185,13 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
     connection: replyConnection(workspace.connectionOnline, remote?.reachable),
   })
   // While the last reply still streams, a new message's own wait gets its own row instead of sitting under that reply.
-  if (presenceOwnRow(presence, live.length > 0)) entries.push({ key: 'activity', node: <ReplyPresenceLine presence={presence} bot={bot} /> })
+  if (presence && presenceOwnRow(presence, live.length > 0)) entries.push({ key: 'activity', node: <ReplyPresenceLine presence={presence} bot={bot} /> })
   else if (presence && besideStream(presence.phase)) for (const entry of entries) if ('message' in entry && entry.message.state === 'streaming') entry.presence = presence
   const answered = newest?.role === 'assistant' && newest.in_reply_to ? entries.find((entry) => 'message' in entry && entry.message.message_id === newest.message_id) : undefined
   if (answered && 'message' in answered) answered.took = replyDuration(data?.messages.find((message) => message.message_id === newest?.in_reply_to)?.created_at_ms, newest!.created_at_ms) ?? undefined
   entries.push(...waiting)
+  // One card is ignored on the card; a pile gets one action for all of it, at the end where the person is.
+  if (toAnswer.length > 1) entries.push({ key: 'ignore-questions', node: <div className="flex justify-end"><IgnoreQuestions questions={toAnswer} /></div> })
   // The replies and questions this chat's badge counted when it came on screen start under 新消息.
   const unread = firstUnread(timeline, workspace.fresh, (aside) => 'waiting' in aside && aside.waiting === true && workspace.fresh.has(aside.key))
   const unreadAt = unread ? entries.findIndex((entry) => entry.key === ('key' in unread ? unread.key : unread.message_id)) : -1

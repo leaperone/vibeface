@@ -91,11 +91,14 @@ test("新消息 starts at the late report, and the badge counted exactly what fo
   const notifications = [
     { notification_id: "h-report", conversation_id: "chat", kind: "manager_response", text: "已看过任务结果。" },
     { notification_id: "work-finished", conversation_id: "chat", kind: "work_finished", text: "完成" },
-    { notification_id: "asked", conversation_id: "chat", kind: "question", text: "要继续吗" },
+    { notification_id: "asked", conversation_id: "chat", kind: "question", text: "要继续吗", focus: "question:open" },
+    { notification_id: "asked-before", conversation_id: "chat", kind: "question", text: "先停吗", focus: "question:answered" },
   ]
   const questions = [{ id: "answered", created_at_ms: at(15, 59) - 1, waiting: false }, { id: "open", created_at_ms: now + minute, waiting: true }]
-  const counts = unreadCounts(notifications, questions.filter((item) => item.waiting).map(() => ({ conversation_id: "chat" })))
-  assert.deepEqual(counts, { chat: 2 }, "a reply and the question waiting on the person; the task and the question are not counted twice")
+  const waiting = new Set(questions.filter((item) => item.waiting).map((item) => `question:${item.id}`))
+  const counts = unreadCounts(notifications, waiting)
+  assert.deepEqual(counts, { chat: 2 }, "a reply and the unread question still waiting; the task and the settled question add nothing")
+  assert.deepEqual(unreadCounts(notifications.filter((item) => item.notification_id !== "asked"), waiting), { chat: 1 }, "a waiting question whose notice was read here no longer counts")
 
   const timeline = chatTimeline(late, questions)
   const fresh = new Set(notifications.map((item) => item.notification_id))
@@ -135,7 +138,7 @@ test("a message from another day names the day, and another year the year", () =
 
 test("another bot's message counts as unread and starts 新消息", () => {
   const rows = [message("m1", 1, 10), { ...message("b1", 2, 20), role: "bot" as const }]
-  const counts = unreadCounts([{ notification_id: "h-b1", conversation_id: "chat", kind: "bot_message", text: "看一下备份" }], [])
+  const counts = unreadCounts([{ notification_id: "h-b1", conversation_id: "chat", kind: "bot_message", text: "看一下备份" }], new Set())
   assert.deepEqual(counts, { chat: 1 })
   const timeline = chatTimeline(rows)
   assert.equal(firstUnread(timeline, new Set(["h-b1"]), () => false), timeline.messages[1])

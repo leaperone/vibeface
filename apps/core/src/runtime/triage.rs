@@ -2750,10 +2750,17 @@ impl Runtime {
     /// The user's answer, signed by their device, to a question in any chat.
     pub(super) async fn answer_question(&self, access: &Access, input: &Value) -> Result<Value> {
         ensure!(access.is_user(), "only the user answers questions");
+        let question_id = super::id(input, "question_id")?;
+        if self
+            .close_lost_question(access.network_id(), &question_id)
+            .await?
+        {
+            return Ok(json!({"status":"closed","question_id":question_id}));
+        }
         let answered = self
             .post_answer(
                 access.network_id(),
-                &super::id(input, "question_id")?,
+                &question_id,
                 super::field(input, "text")?,
                 Some(super::attestation(input)?),
                 AnswerAuthority::Signed,
@@ -2763,6 +2770,37 @@ impl Runtime {
             json!({"status":answered.0,"question_id":answered.1.answers,"message":answered.1,
             "receipt":answered.2}),
         )
+    }
+
+    /// A card about a request this Node asked for and no longer holds can never be acted on, so the person's
+    /// answer to it, 忽略 included, closes it instead of failing. False when the question is anything else.
+    async fn close_lost_question(&self, network: &str, question: &str) -> Result<bool> {
+        if lock(&self.triage.requests)
+            .values()
+            .any(|request| request.question_id.as_deref() == Some(question))
+        {
+            return Ok(false);
+        }
+        let identity = self.identity.clone();
+        let actor_network = network.to_owned();
+        let question_id = question.to_owned();
+        let closed = self
+            .store
+            .call("triage.close_lost_question", move |store| {
+                store.close_lost_question(&identity, &actor_network, &question_id, now_ms())
+            })
+            .await?;
+        let Some((scope, event)) = closed else {
+            return Ok(false);
+        };
+        tracing::info!(
+            event = "question.closed",
+            conversation_id = scope,
+            question_id = question,
+            "an answered question about a lost request was closed"
+        );
+        self.publish_changed(network, &scope, Changed::Event(&event.hash));
+        Ok(true)
     }
 
     /// Persists the answer before returning. A held request queues private control work,

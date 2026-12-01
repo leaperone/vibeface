@@ -70,7 +70,7 @@ export function pendingOnTheWay<T extends Pick<PendingMessage, 'message_id' | 'd
 }
 
 /** A new send's wait gets its own row while an older reply still streams; the rest sits under that reply. */
-export function presenceOwnRow(presence: ReplyPresence | null, streaming: boolean): presence is ReplyPresence {
+export function presenceOwnRow(presence: ReplyPresence | null, streaming: boolean): boolean {
   return presence != null && (!streaming || presence.phase === 'sending' || presence.phase === 'delivered' || presence.phase === 'held')
 }
 
