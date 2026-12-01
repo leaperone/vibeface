@@ -229,7 +229,7 @@ jobs:
       - name: Install desktop CI libraries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libasound2-dev libudev-dev libvulkan-dev libclang-dev libssl-dev libzstd-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev libx11-dev libxext-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xinput-dev libxcb-cursor-dev libxcb-sync-dev libxcb-present-dev libxcb-dri3-dev xvfb xauth xdotool imagemagick mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libasound2-dev libudev-dev libvulkan-dev libssl-dev libzstd-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev libx11-dev libxext-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xinput-dev libxcb-cursor-dev libxcb-sync-dev libxcb-present-dev libxcb-dri3-dev xvfb xauth xdotool imagemagick mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: gpui-feature-check
