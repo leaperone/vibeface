@@ -181,7 +181,17 @@ def workflow_and_installer():
     assert 'python3 -B scripts/ci-package-linux.py ' in package
     native = re.search(r"(?ms)^  package-native:\n(.*?)(?=^  \w|\Z)", workflow)[1]
     assert "    needs: plan\n" in native
-    assert "needs.plan.outputs.package_mode == 'web' && needs.plan.outputs.delivery == 'false'" in native
+    assert "    if: needs.plan.outputs.package == 'true' && needs.plan.outputs.package_mode == 'web'\n" in native
+    probe = native.split("      - name: Build the locked delivery probe for Linux acceptance\n", 1)[1].split("      - uses:", 1)[0]
+    assert "needs.plan.outputs.delivery == 'true'" in probe
+    assert "cargo fmt --manifest-path tests/fixtures/delivery-probe/Cargo.toml -- --check" in probe
+    assert "cargo build --manifest-path tests/fixtures/delivery-probe/Cargo.toml --locked" in probe
+    assert "sha256sum vibeface-delivery-probe > PROBE.sha256" in probe
+    accept = package.split("      - name: Verify packaged free mesh and charity delivery over real Node processes\n", 1)[1].split("      - uses:", 1)[0]
+    assert "needs.plan.outputs.delivery == 'true'" in accept
+    assert '== "$(<PROBE.sha256)"' in accept
+    assert '--delivery-probe "$probe"' in accept
+    assert "package_mode != 'web' || needs.plan.outputs.delivery" not in package
     assert "name: crypto-web-${{ github.sha }}" in package and "name: web-${{ github.sha }}" in package
     workflow_contract_self_test()
     quick = re.search(r"(?ms)^  quick-check:\n(.*?)(?=^  \w|\Z)", workflow)[1]

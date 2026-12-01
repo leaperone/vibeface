@@ -381,7 +381,7 @@ jobs:
   package-native:
     name: Build Linux package inputs
     needs: plan
-    if: needs.plan.outputs.package == 'true' && needs.plan.outputs.package_mode == 'web' && needs.plan.outputs.delivery == 'false'
+    if: needs.plan.outputs.package == 'true' && needs.plan.outputs.package_mode == 'web'
     runs-on: ubuntu-24.04
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -410,6 +410,17 @@ jobs:
           cp "target/$target/release/vibeface" "target/$target/release/vibeface-core" "$native"
           (cd "$native"; sha256sum vibeface vibeface-core > SHA256SUMS)
           printf '%s\n%s\n' "$SOURCE_SHA" "$target" > "$native/SOURCE"
+      - name: Build the locked delivery probe for Linux acceptance
+        if: needs.plan.outputs.delivery == 'true'
+        env:
+          VIBEFACE_PROBE_SOURCE_ROOT: ${{ github.workspace }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.artifacts/delivery-probe/target
+        run: |
+          cargo fmt --manifest-path tests/fixtures/delivery-probe/Cargo.toml -- --check
+          cargo build --manifest-path tests/fixtures/delivery-probe/Cargo.toml --locked
+          native="$PWD/.artifacts/ci-native"
+          cp "$CARGO_TARGET_DIR/debug/vibeface-delivery-probe" "$native/"
+          (cd "$native"; sha256sum vibeface-delivery-probe > PROBE.sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: upload
         with:
@@ -424,7 +435,7 @@ jobs:
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.package == 'true' &&
       needs.crypto-web.result == 'success' && needs.web.result == 'success' &&
-      (needs.plan.outputs.package_mode != 'web' || needs.plan.outputs.delivery != 'false' ||
+      (needs.plan.outputs.package_mode != 'web' ||
        (needs.package-native.result == 'success' && needs.package-native.outputs.artifact_id != ''))
     name: Native package and acceptance (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
@@ -598,10 +609,21 @@ jobs:
           PACKAGE: ${{ steps.unpack.outputs.package }}
           VIBEFACE_PROBE_SOURCE_ROOT: ${{ github.workspace }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/.artifacts/delivery-probe/target
+          PREPARED_NATIVE_ID: ${{ needs.package-native.outputs.artifact_id }}
         run: |
-          cargo fmt --manifest-path tests/fixtures/delivery-probe/Cargo.toml -- --check
-          cargo build --manifest-path tests/fixtures/delivery-probe/Cargo.toml --locked
-          python3 scripts/verify-node.py --delivery-charity --binary "$PACKAGE/vibeface" --core-binary "$PACKAGE/vibeface-core" --crypto-module "$PACKAGE/web/vibeface_secure.js" --artifacts "$PWD/.artifacts/ci-delivery" --delivery-probe "$CARGO_TARGET_DIR/debug/vibeface-delivery-probe" --delivery-source-root "$PWD" --delivery-profile "$PWD/crates/delivery/proof/profile.json"
+          if [[ -n "$PREPARED_NATIVE_ID" ]]; then
+            # The preceding package step already validated this artifact's source and target.
+            native="$PWD/.artifacts/ci-native"
+            probe="$native/vibeface-delivery-probe"
+            [[ -f "$probe" && ! -L "$probe" && -f "$native/PROBE.sha256" && ! -L "$native/PROBE.sha256" ]]
+            (cd "$native"; [[ "$(sha256sum vibeface-delivery-probe)" == "$(<PROBE.sha256)" ]])
+            chmod +x "$probe"
+          else
+            cargo fmt --manifest-path tests/fixtures/delivery-probe/Cargo.toml -- --check
+            cargo build --manifest-path tests/fixtures/delivery-probe/Cargo.toml --locked
+            probe="$CARGO_TARGET_DIR/debug/vibeface-delivery-probe"
+          fi
+          python3 scripts/verify-node.py --delivery-charity --binary "$PACKAGE/vibeface" --core-binary "$PACKAGE/vibeface-core" --crypto-module "$PACKAGE/web/vibeface_secure.js" --artifacts "$PWD/.artifacts/ci-delivery" --delivery-probe "$probe" --delivery-source-root "$PWD" --delivery-profile "$PWD/crates/delivery/proof/profile.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() && needs.plan.outputs.delivery == 'true' && matrix.target == 'x86_64-unknown-linux-gnu' }}
         with:
