@@ -219,7 +219,17 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {persist-credentials: false}
-      - uses: ./.github/actions/native-desktop
+      # Run the GPUI test dependencies without installing release packaging tools.
+      - uses: ./.github/actions/ubuntu-apt
+        with: {apply: 'true'}
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: '1.98.1'
+          components: rustfmt, clippy
+      - name: Install desktop CI libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libasound2-dev libudev-dev libvulkan-dev libclang-dev libssl-dev libzstd-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev libx11-dev libxext-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-xinput-dev libxcb-cursor-dev libxcb-sync-dev libxcb-present-dev libxcb-dri3-dev xvfb xauth xdotool imagemagick mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: gpui-feature-check
