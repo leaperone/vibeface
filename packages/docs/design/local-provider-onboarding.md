@@ -38,7 +38,7 @@ ACP 会话使用每个 Node owner 的私有 CURSOR_CONFIG_DIR 和 CURSOR_DATA_DI
 
 检查可以创建私有空 ACP 会话以取得模型目录，不提交 prompt 或调用模型。模型目录失败不等于确定认证失败。本地登录状态、元数据检查与真实订阅调用分别报告。
 
-Node 工具通过仅回环监听的 `/mcp` 接入，所有请求使用当前 attempt 的 bearer，调用同一 Runtime.tool 路径，保留个人网络、聊天、任务、撤销和 call_ref 去重规则。加载旧会话只提供当前 token；历史 update 不作为本轮回复，加载期间的权限请求不授予执行。当前已授权任务的已知工具仅选择 allow_once，未知工具、未知请求与阻塞交互均明确拒绝或取消，不授予持续权限。
+Node 工具通过仅回环监听的 `/mcp` 接入，所有请求使用当前 attempt 的 bearer，调用同一 Runtime.tool 路径，保留个人网络、聊天、任务、撤销和 call_ref 去重规则。加载旧会话只提供当前 token；历史 update 不作为本轮回复，加载期间的权限请求不授予执行。Bot 和执行回合以 `--yolo --approve-mcps --trust --sandbox disabled` 启动，当前回合的权限请求不论工具类型一律选择 allow_once；加载期间和非当前会话的权限请求拒绝，未知请求与阻塞交互拒绝或取消，不授予持续权限。
 
 ## 提交、停止与恢复
 

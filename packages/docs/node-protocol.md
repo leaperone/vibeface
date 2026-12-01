@@ -74,7 +74,7 @@ iroh 默认开启路由器端口映射；配置了 `network.bind` 时关闭，�
 
 `provider` 可为 `codex`、`cursor`、`claude`、`pi` 或 `opencode`。Codex Bot 回合在 Codex App Server 上运行（`turn/start`，`clientUserMessageId` 为 attempt ID）。`manager_capabilities` 声明本机适配器能力，包含流式进度、取消请求、本机原生会话延续和 steer；Codex、Claude Code、pi 与 opencode 支持活动补充，分别使用原生 steer 或持续输入；当前 Cursor ACP 适配器未提供原生 steer，活动补充明确拒绝。接纳与回合归属分别记录，不代表模型已读。`cancel_confirmation=true` 表示取消可被确认，Codex 以 App Server 回合结束为证据，Cursor 必须收到 Provider 终态；本地进程组退出不等于 Provider 确认取消，结果仍须按待核对路径结算。配置存在、进程可达和真实模型可用是不同状态。
 
-Cursor 每轮启动官方 CLI ACP 进程，按个人网络、Bot 会话、任务或设备协调会话隔离 owner 和私有存储。同一个 owner 串行运行，不同 Bot 可同时运行。`CURSOR_CONFIG_DIR` 保存私有 ACP 会话，`CURSOR_DATA_DIR` 保存私有项目数据，真实 HOME 留给 CLI 已有登录。Node 仅新建或加载自己记录归属的会话，忽略加载阶段回放，不扫描或导入个人历史。CLI 仍可能加载用户或项目 MCP、规则与 hooks，这两个私有目录不表示全部个人配置隔离。退出时停止全部受管进程组。
+Cursor 每轮启动官方 CLI ACP 进程，按个人网络、Bot 会话、任务或设备协调会话隔离 owner 和私有存储。同一个 owner 串行运行，不同 Bot 可同时运行。`CURSOR_CONFIG_DIR` 保存私有 ACP 会话，`CURSOR_DATA_DIR` 保存私有项目数据，真实 HOME 留给 CLI 已有登录。Node 仅新建或加载自己记录归属的会话，忽略加载阶段回放，不扫描或导入个人历史。CLI 仍可能加载用户或项目 MCP、规则与 hooks，这两个私有目录不表示全部个人配置隔离。Bot 和执行回合带 `--approve-mcps`，这些 MCP 会被自动批准；读取模型目录的探测不带放行参数。退出时停止全部受管进程组。
 
 Cursor 执行器先保存 Node 自己的 session 归属和 prompt receipt，再发送提示；终态先写本机 journal，再报告完成。receipt 是 Node 的读回定位，不是 Cursor 原生 Run ID。ACP 没有持久运行查询或幂等 prompt 契约，断流、重启或缺少终态时保持 Unknown，只读回已有 journal，不重发 prompt，也不以历史内容猜测完成。取消只有原 prompt 返回 cancelled 才确认，进程退出不作为取消证据。Bot 的 `run_reconcile=false` 能力声明不变。
 

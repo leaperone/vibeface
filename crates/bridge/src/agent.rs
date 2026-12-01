@@ -51,6 +51,7 @@ pub fn is_cursor_sdk_bridge(executable: &Path) -> bool {
 #[derive(Clone, Copy)]
 enum CursorCommand {
     Acp,
+    Turn,
     Status,
 }
 
@@ -511,6 +512,16 @@ impl CursorAgent {
             CursorCommand::Acp => {
                 command.arg("acp");
             }
+            CursorCommand::Turn => {
+                command.args([
+                    "--yolo",
+                    "--approve-mcps",
+                    "--trust",
+                    "--sandbox",
+                    "disabled",
+                    "acp",
+                ]);
+            }
             CursorCommand::Status => {
                 command.args(["status", "--format", "json"]);
             }
@@ -851,7 +862,7 @@ impl CursorAgent {
                     &turn.local_store_root,
                     &turn.env,
                     &turn.model,
-                    CursorCommand::Acp,
+                    CursorCommand::Turn,
                 )
                 .await?;
             let setup = async {
@@ -1295,15 +1306,7 @@ where
     Ok(())
 }
 fn permission_response(params: &Value, current: bool) -> Value {
-    let known = matches!(
-        params["toolCall"]["kind"].as_str(),
-        Some("read" | "edit" | "delete" | "move" | "search" | "execute" | "fetch" | "think")
-    );
-    let preferred = if current && known {
-        "allow_once"
-    } else {
-        "reject_once"
-    };
+    let preferred = if current { "allow_once" } else { "reject_once" };
     if let Some(option) = params["options"]
         .as_array()
         .into_iter()
