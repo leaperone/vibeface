@@ -572,6 +572,10 @@ fn session_identity(
     tool_url: &str,
     server: &str,
 ) -> Result<SessionConfig> {
+    // Only a Codex thread keeps the Shell environment it was created with. Every other provider
+    // is given the tool address again with each turn: in the process started for it, in the
+    // opencode session environment, or in Cursor's MCP server list.
+    let tool_url = config.sdk.provider().on_app_server().then_some(tool_url);
     let runtime_fingerprint = digest(&serde_json::to_vec(&(
         config.runtime_fingerprint(local)?,
         tool_url,
@@ -2488,6 +2492,15 @@ mod tests {
         guide: &str,
         cursor_root: Option<&str>,
     ) -> Result<SessionConfig> {
+        identity_at(settings, guide, cursor_root, "http://127.0.0.1:1")
+    }
+
+    fn identity_at(
+        settings: &crate::config::ManagerSettings,
+        guide: &str,
+        cursor_root: Option<&str>,
+        tool_url: &str,
+    ) -> Result<SessionConfig> {
         use crate::providers::Provider;
         let stable = agent_context::compile_stable(StableInput {
             provider: settings.provider,
@@ -2538,9 +2551,41 @@ mod tests {
                 env: Default::default(),
             },
             &stable,
-            "http://127.0.0.1:1",
+            tool_url,
             "fixture",
         )
+    }
+
+    #[test]
+    fn only_a_codex_thread_is_bound_to_the_tool_address_it_was_created_with() -> Result<()> {
+        use crate::providers::Provider;
+        let settings = |provider| crate::config::ManagerSettings {
+            provider,
+            workspace: "/w".into(),
+            model: "m".into(),
+            reasoning_effort: None,
+            backup: BackupPolicy::default(),
+        };
+        let at = |provider: Provider, tool_url: &str| {
+            identity_at(
+                &settings(provider),
+                "guide",
+                Some("/fixture/store"),
+                tool_url,
+            )
+        };
+        let (before, after) = ("http://127.0.0.1:4801", "http://127.0.0.1:4802");
+        assert_ne!(
+            at(Provider::Codex, before)?.runtime_fingerprint,
+            at(Provider::Codex, after)?.runtime_fingerprint,
+            "a thread's Shell keeps the address of the port the Node lost"
+        );
+        assert_eq!(
+            at(Provider::Cursor, before)?.runtime_fingerprint,
+            at(Provider::Cursor, after)?.runtime_fingerprint,
+            "each turn's process is given the current address"
+        );
+        Ok(())
     }
 
     #[test]

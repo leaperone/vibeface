@@ -395,3 +395,88 @@ fn a_restored_session_the_provider_no_longer_has_is_replaced_whole() -> Result<(
     assert_eq!(messages(&store, &net, &next)?, Vec::<Value>::new());
     Ok(())
 }
+
+#[test]
+fn a_confirmed_stop_keeps_the_native_session_and_an_unconfirmed_end_drops_it() -> Result<()> {
+    for confirmed in [true, false] {
+        let net = net()?;
+        let mut store = store(&net)?;
+        bot_conversation(&mut store, &net)?;
+        let codex = config(Provider::Codex, "a");
+        turn(&mut store, &net, &codex, "m1", "thread-a")?;
+        let stopped = claim(&mut store, &net, &codex, "m2")?;
+        let attempt = stopped.job.state.attempt().context("attempt")?.clone();
+        let trigger = stopped.job.trigger.clone();
+        store.mark_started("c", &trigger, &attempt.id)?;
+        store.record_manager_turn(
+            &attempt.id,
+            "fixture",
+            "thread-a",
+            Some("turn"),
+            &stopped.shown,
+        )?;
+        store.request_manager_cancel(&net.a, &net.network, "c", &trigger)?;
+        assert!(
+            !store.manager_attempt_allowed_with_version(
+                &net.network,
+                &net.a.device_id()?,
+                "c",
+                &trigger,
+                &attempt.id,
+                attempt.permission_version
+            )?,
+            "the stop ends the attempt's tool permission at once"
+        );
+        let outcome = if confirmed {
+            JobOutcome::Cancelled("用户停止了回复".into())
+        } else {
+            JobOutcome::Interrupted {
+                failure: vibeface_bridge::failure::ExecFailure::new(
+                    vibeface_bridge::failure::FailureKind::Unknown,
+                    "the provider did not confirm the stop",
+                ),
+                process_unconfirmed: true,
+            }
+        };
+        store.finish_job(
+            &net.a,
+            &net.network,
+            "c",
+            &trigger,
+            &attempt.id,
+            outcome,
+            "partial",
+            9,
+        )?;
+        let native: Option<String> = store.connection.query_row(
+            "SELECT native_id FROM scheduler_sessions WHERE conversation_id='c' AND scope='main'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !confirmed {
+            assert_eq!(native, None, "nobody knows where the thread's turn stands");
+            continue;
+        }
+        assert_eq!(native.as_deref(), Some("thread-a"));
+        let next = claim(&mut store, &net, &codex, "m3")?;
+        assert!(next.invalidation.is_none());
+        assert_eq!(next.previous_native_id.as_deref(), Some("thread-a"));
+        assert_eq!(next.previous_token.as_deref(), Some("token-thread-a"));
+        assert_eq!(next.covers.as_ref(), Some(&stopped.job.basis));
+        assert_ne!(
+            next.job
+                .state
+                .attempt()
+                .context("attempt")?
+                .permission_version,
+            attempt.permission_version,
+            "the next attempt runs under its own permission"
+        );
+        assert_eq!(
+            messages(&store, &net, &next)?,
+            [json!("partial")],
+            "the thread took m2; the stopped reply is news to it"
+        );
+    }
+    Ok(())
+}

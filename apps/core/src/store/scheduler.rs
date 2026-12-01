@@ -1052,14 +1052,19 @@ fn manager_turn(connection: &Connection, attempt_id: &str) -> Result<Option<(Str
         .optional()?)
 }
 
-fn fence(session: &mut SchedulerSession) -> Result<()> {
-    session.native_id = None;
-    session.native_token = None;
+/// Ends the tool permission of the attempt the session runs now.
+fn revoke_attempt(session: &mut SchedulerSession) -> Result<()> {
     session.permission_version = session
         .permission_version
         .checked_add(1)
         .context("scheduler permission version overflow")?;
     Ok(())
+}
+
+fn fence(session: &mut SchedulerSession) -> Result<()> {
+    session.native_id = None;
+    session.native_token = None;
+    revoke_attempt(session)
 }
 
 /// Whether `covers` holds every event `basis` names.
@@ -5472,7 +5477,9 @@ impl Store {
             job.state = JobState::Cancelling {
                 attempt: attempt.clone(),
             };
-            fence(&mut session)?;
+            // The native session outlives a stop the provider confirms: the turn ended there,
+            // so the next one resumes it. An end nobody confirmed drops it as interrupted.
+            revoke_attempt(&mut session)?;
         }
         save_job(&tx, &job)?;
         save_session(&tx, &session)?;
