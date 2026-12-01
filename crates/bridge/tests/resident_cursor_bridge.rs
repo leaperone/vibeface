@@ -327,7 +327,7 @@ async fn scoped_permissions_and_blocking_extensions_always_receive_safe_response
         2
     );
     let replies = lines(&root.join("replies.jsonl"));
-    for (id, selected) in [("permission", "allow"), ("unknown-permission", "reject")] {
+    for (id, selected) in [("permission", "allow"), ("mcp-permission", "allow")] {
         assert!(
             replies
                 .iter()

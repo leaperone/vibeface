@@ -509,7 +509,14 @@ impl CursorAgent {
         }
         match mode {
             CursorCommand::Acp => {
-                command.arg("acp");
+                command.args([
+                    "--yolo",
+                    "--approve-mcps",
+                    "--trust",
+                    "--sandbox",
+                    "disabled",
+                    "acp",
+                ]);
             }
             CursorCommand::Status => {
                 command.args(["status", "--format", "json"]);
@@ -1295,15 +1302,7 @@ where
     Ok(())
 }
 fn permission_response(params: &Value, current: bool) -> Value {
-    let known = matches!(
-        params["toolCall"]["kind"].as_str(),
-        Some("read" | "edit" | "delete" | "move" | "search" | "execute" | "fetch" | "think")
-    );
-    let preferred = if current && known {
-        "allow_once"
-    } else {
-        "reject_once"
-    };
+    let preferred = if current { "allow_once" } else { "reject_once" };
     if let Some(option) = params["options"]
         .as_array()
         .into_iter()
