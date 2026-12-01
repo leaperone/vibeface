@@ -407,7 +407,7 @@ jobs:
           path: .artifacts/ci-native/
           if-no-files-found: error
           compression-level: 1
-          retention-days: 7
+          retention-days: 14
 
   package:
     needs: [plan, crypto-web, web, package-native]
