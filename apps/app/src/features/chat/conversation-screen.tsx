@@ -17,7 +17,7 @@ import { useNotificationRecord } from '@vibeface/client/chat/use-notification-re
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { besideStream,pendingOnTheWay,presenceOwnRow,presenceTicks,replyConnection,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
-import { requestRuns } from '@vibeface/client/chat/runs.ts'
+import { requestRuns,runOutcome,taskOpen } from '@vibeface/client/chat/runs.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -27,13 +27,13 @@ import { botCopy,placeChanges,scheduleName,scheduleTrigger } from '@vibeface/cli
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
 import { chatTaskState,nodeName,staleTaskLabel,taskActive,taskCopy,taskLabel,taskStale } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness,historySections,pendingChecks } from '@vibeface/client/workspace/model.ts'
-import { awaitsAnswer,foldAnswers,workApproval } from '@vibeface/client/workspace/questions.ts'
+import { awaitsAnswer,foldAnswers,questionParts,workApproval } from '@vibeface/client/workspace/questions.ts'
 import { networkKey,storageOf } from '@vibeface/client/workspace/storage.ts'
-import { inJobGroup,type InputTarget,type ManagerJob,type PendingMessage,type SentBotMessage,type WorkRecord } from '@vibeface/client/workspace/types.ts'
+import { inJobGroup,type InputTarget,type ManagerJob,type PendingMessage,type Question,type SentBotMessage,type WorkRecord } from '@vibeface/client/workspace/types.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import buttonStyles from '@vibeface/uiarc/button/button.module.css'
 import { Drawer,DrawerContent } from "@vibeface/uiarc/drawer/drawer.tsx"
-import { ArrowRightLeft,Bot,ChevronRight,CircleCheck,CircleQuestionMark,CircleStop,CircleX,Crown,Hourglass,Laptop,ListChecks,LoaderCircle,MessageSquareOff,MessageSquareReply,Plus,RotateCcw,Send,Unplug,WifiOff } from 'lucide-react'
+import { ArrowRightLeft,Bot,ChevronRight,CircleCheck,CircleQuestionMark,CircleStop,CircleX,Crown,Hourglass,Laptop,ListChecks,LoaderCircle,MessageCircleQuestionMark,MessageSquare,MessageSquareOff,MessageSquareReply,Paperclip,Plus,RotateCcw,Send,Unplug,WifiOff } from 'lucide-react'
 import { useEffect,useMemo,useRef,useState,type ReactNode,type RefObject } from 'react'
 import { ChangeCard } from './change-card'
 import './chat.css'
@@ -114,8 +114,11 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
     const asking = workApproval({ work, conversationId, questions: data?.questions ?? [], answered: workspace.answered })
     const state = shown === 'running' && asking ? 'waiting' : shown
     const attention = state === 'waiting' || confirming.has(work.work_id) || currentWorks.has(work.work_id) && (taskStale(state, workspace.connectionOnline) || ['failed', 'rejected', 'dispatch_rejected', 'dispatch_unverified', 'unknown', 'unverified', 'awaiting_confirmation'].includes(state))
-    return { id: work.work_id, state, attention, device: work.target_node, work }
+    const stale = taskStale(state, workspace.connectionOnline) || !workspace.connectionOnline && state === 'awaiting_children'
+    const away = state === 'dispatch_waiting' && workspace.nodes.some((node) => node.device_id === work.target_node && !node.online)
+    return { id: work.work_id, state, attention, stale, away, device: work.target_node, work }
   })
+  const byId = new Map(tasks.map((task) => [task.id, task]))
 
   const changes = data?.changes ?? emptyList
   const placedChanges = useMemo(() => placeChanges(data?.messages ?? [], changes), [data?.messages, changes])
@@ -129,13 +132,23 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   ], merged), [data?.messages, questions, workspace.answered, folded, merged])
 
   // One request reads as one run in the activity drawer: its tasks, what the bot wrote other bots for it and what it asked.
-  const grouped = useMemo(() => requestRuns({ messages: data?.messages ?? emptyList, works: data?.works ?? emptyList, sent: data?.sent ?? emptyList, questions, jobs }), [data?.messages, data?.works, data?.sent, questions, jobs])
+  // A run spins only while one of its tasks spins as its row shows it, so an offline device or a stale state never reads as progress.
+  const grouped = requestRuns({ messages: data?.messages ?? emptyList, works, sent: data?.sent ?? emptyList, questions, jobs, underWay: (work) => {
+    const task = byId.get(work.work_id)
+    return Boolean(task && taskActive(task.state) && !task.stale && !task.away)
+  } })
   const sentRow = (item: SentBotMessage) => <SentToBot key={item.message_id} sent={item} to={workspace.bots.find((bot) => bot.conversation_id === item.to) ?? { name: '另一个 Bot' }} />
-  const runs: RunGroup[] = grouped.runs.map((run) => ({
-    id: run.message_id, text: run.text, active: run.active,
-    tasks: run.works.flatMap((work) => tasks.find((task) => task.id === work.work_id) ?? []),
-    rest: <>{run.sent.map(sentRow)}{run.questions.map((question) => <QuestionCard key={question.question_id} question={question} answer={folded.answers.get(question.question_id)} />)}</>,
-  }))
+  const runs: RunGroup[] = grouped.runs.map((run) => {
+    const runTasks = run.works.flatMap((work) => byId.get(work.work_id) ?? [])
+    // A question still waiting is answered in the chat, so here it is one line leading there; a settled one shows its result.
+    const asking = run.questions.filter((question) => awaitsAnswer(question, workspace.answered, folded.answers))
+    const active = run.active && workspace.connectionOnline
+    return {
+      id: run.message_id, text: run.text, files: run.files, active, asking, tasks: runTasks,
+      ended: !active && !asking.length && runTasks.every((task) => !task.attention && !task.stale && !taskOpen(task.state)),
+      rest: <>{run.sent.map(sentRow)}{run.questions.filter((question) => !asking.includes(question)).map((question) => <QuestionCard key={question.question_id} question={question} answer={folded.answers.get(question.question_id)} inTask />)}</>,
+    }
+  })
 
   // 重试 sits on the newest reply when it failed or was stopped; it reads the conversation again first and words what it sends by what the reply may have done.
   const newest = data?.messages.at(-1)
@@ -207,7 +220,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const unreadAt = unread ? entries.findIndex((entry) => entry.key === ('key' in unread ? unread.key : unread.message_id)) : -1
   if (unreadAt >= 0) entries.splice(unreadAt, 0, { key: 'unread', node: <p className="flex items-center gap-3 text-sm text-foreground before:h-px before:flex-1 before:bg-foreground/40 after:h-px after:flex-1 after:bg-foreground/40">新消息</p> })
 
-  // Everything waiting on the person lives in the activity drawer; the header badge counts it.
+  // What waits on the person besides a question lives under 要处理 in the activity drawer, and the header badge counts it; a question waits in the chat itself.
   const reconciling = jobs.filter((job) => job.state === 'reconciling' || job.pending_check)
   const undecided = (pending: PendingMessage) => pending.rejected || pending.delivery === 'unknown' || pending.receipt?.stage === 'unknown'
   const inputStatus = (pending: PendingMessage) => <div key={pending.message_id} className="grid gap-2"><p className="line-clamp-2 text-sm">{pending.text}</p><WorkspaceInputStatus pending={pending} /></div>
@@ -364,9 +377,13 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   )
 }
 
-type TaskRow = { id: string; state: string; attention: boolean; device: string; work: WorkRecord }
-/** One request of the person and what it turned into: its tasks, then `rest`, the messages to other bots and the questions. */
-type RunGroup = { id: string; text: string; active: boolean; tasks: TaskRow[]; rest: ReactNode }
+/** `stale`: the connection is down, so its state is not known; `away`: it waits for a device that is offline. */
+type TaskRow = { id: string; state: string; attention: boolean; stale: boolean; away: boolean; device: string; work: WorkRecord }
+/**
+ * One request of the person and what it turned into: its tasks, the questions still waiting (`asking`), then `rest`, the messages
+ * to other bots and the settled questions. `ended`: nothing of it runs or waits on the person, so it folds to its heading.
+ */
+type RunGroup = { id: string; text: string; files: boolean; active: boolean; ended: boolean; tasks: TaskRow[]; asking: Question[]; rest: ReactNode }
 
 function TaskIcon({ state, stale, away = false }: { state: string; stale: boolean; away?: boolean }) {
   const failed = ['failed', 'rejected', 'dispatch_rejected'].includes(state)
@@ -383,7 +400,7 @@ function ActivitySection({ title, children }: { title: string; children: ReactNo
 
 /**
  * The header's 动态 drawer: what waits on the person and what is in flight (`before`), this chat's tasks, then records (`after`).
- * `runs`: the tasks whose request is known, grouped under it, newest request first; the other tasks follow under 任务.
+ * The tasks no request of the person started come first under 任务, then `runs`, the others grouped under their request; all newest first.
  */
 function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen, from, before, after }: { tasks: TaskRow[]; runs: RunGroup[]; botId: string; attention: number; open: boolean; onOpenChange: (open: boolean) => void; onOpen: (from: HTMLElement | null) => void; from: RefObject<HTMLElement | null>; before: ReactNode; after: ReactNode }) {
   const workspace = useWorkspace()
@@ -391,11 +408,12 @@ function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen
   const trigger = useRef<HTMLButtonElement>(null)
   useEffect(() => () => { from.current = null }, [])
   const leave = () => { from.current = null; onOpenChange(false) }
+  // The ended runs the person opened, by request.
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set())
   const inRun = new Set(runs.flatMap((run) => run.tasks.map((task) => task.id)))
-  const loose = tasks.filter((task) => !inRun.has(task.id))
+  const loose = tasks.filter((task) => !inRun.has(task.id)).reverse()
   const row = (task: TaskRow) => {
-    const stale = taskStale(task.state, workspace.connectionOnline) || !workspace.connectionOnline && task.state === 'awaiting_children'
-    const away = task.state === 'dispatch_waiting' && workspace.nodes.some((node) => node.device_id === task.device && !node.online)
+    const { stale, away } = task
     return <li key={task.id}><Link to="/b/$botId/work/$workId" params={{ botId, workId: task.id }} onClick={leave} className="-mx-2 flex min-h-11 min-w-0 items-start gap-2 rounded-control px-2 py-3 hover:bg-surface-muted/60 active:bg-surface-muted">
       <TaskIcon state={task.state} stale={stale} away={away} />
       <span className="grid min-w-0 flex-1 gap-1"><span className="break-words font-medium">{task.work.title || '任务'}</span><span className="flex min-w-0 flex-wrap gap-x-1 text-sm text-secondary"><span>{stale ? staleTaskLabel : away ? taskCopy.away : taskLabel(task.state)}</span><span aria-hidden="true">·</span><span className="min-w-0 break-words">{nodeName(task.device, { nodes: workspace.nodes, directory })}</span><Elapsed dot start={task.work.dispatched_at_ms} end={task.work.finished_at_ms} active={(taskActive(task.state) || task.state === 'waiting') && !stale} /></span></span>
@@ -410,15 +428,34 @@ function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen
           {workspace.connectionOnline && workspace.incomplete ? <p role="status" className="text-sm text-secondary">同步中</p> : null}
           {before}
           {!workspace.data ? <p role="status" className="text-sm text-secondary">正在读取</p> : <>
-            {runs.map((run) => <section key={run.id} className="grid min-w-0 gap-3">
-              <h3 className="flex min-w-0 items-center gap-2 text-sm font-medium text-secondary">
-                <Link to="/b/$botId" params={{ botId }} search={{ message: run.id }} onClick={leave} title={run.text} className="hit-area relative flex min-w-0 rounded-control underline-offset-4 hover:text-foreground hover:underline"><span className="truncate">{run.text}</span></Link>
-                {run.active && workspace.connectionOnline ? <><LoaderCircle aria-hidden="true" className="size-4 shrink-0 animate-spin text-info motion-reduce:animate-none" /><span className="sr-only">{taskLabel('running')}</span></> : null}
-              </h3>
-              {run.tasks.length ? <ul className="divide-y">{run.tasks.map(row)}</ul> : null}
-              {run.rest}
-            </section>)}
+            {/* Tasks no request of the person started come first, so one still running is not buried under past requests. */}
             {loose.length ? <ActivitySection title="任务"><ul className="divide-y">{loose.map(row)}</ul></ActivitySection> : null}
+            {runs.map((run) => {
+              const folded = run.ended && !unfolded.has(run.id)
+              const result = run.ended && run.tasks.length ? runOutcome(run.tasks.map((task) => task.state)) : null
+              const Mark = run.files ? Paperclip : MessageSquare
+              return <section key={run.id} className="grid min-w-0 gap-3">
+                <h3 className="flex min-w-0 items-center gap-2 text-sm font-medium text-foreground">
+                  <Mark aria-hidden="true" className="size-4 shrink-0 text-secondary" />
+                  <Link to="/b/$botId" params={{ botId }} search={{ message: run.id }} onClick={leave} title={run.text} className="hit-area relative flex min-w-0 rounded-control underline-offset-4 hover:underline"><span className="truncate">{run.text}</span></Link>
+                  {run.active ? <><LoaderCircle aria-hidden="true" className="size-4 shrink-0 animate-spin text-info motion-reduce:animate-none" /><span className="sr-only">{taskLabel('running')}</span></> : null}
+                  {result ? <><TaskIcon state={result} stale={false} /><span className="sr-only">{taskLabel(result)}</span></> : null}
+                  {run.ended ? <Button type="button" variant="ghost" size="sm" className="ms-auto shrink-0" aria-expanded={!folded} aria-label={folded ? '展开' : '收起'} title={folded ? '展开' : '收起'}
+                    onClick={() => setUnfolded((current) => { const next = new Set(current); if (folded) next.add(run.id); else next.delete(run.id); return next })}>
+                    <ChevronRight aria-hidden="true" className={`size-4 transition-transform duration-200 motion-reduce:transition-none ${folded ? '' : 'rotate-90'}`} />
+                  </Button> : null}
+                </h3>
+                {folded ? null : <>
+                  {run.tasks.length ? <ul className="divide-y">{run.tasks.map(row)}</ul> : null}
+                  {run.asking.map((question) => <Link key={question.question_id} to="/b/$botId" params={{ botId }} search={{ message: `question:${question.question_id}` }} onClick={leave} className="-mx-2 flex min-h-11 min-w-0 items-center gap-2 rounded-control px-2 py-2 hover:bg-surface-muted/60 active:bg-surface-muted">
+                    <MessageCircleQuestionMark aria-hidden="true" className="size-4 shrink-0 text-warning" /><span className="sr-only">待回答：</span>
+                    <span className="min-w-0 flex-1 truncate font-medium">{questionParts(question.text).ask}</span>
+                    <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" />
+                  </Link>)}
+                  {run.rest}
+                </>}
+              </section>
+            })}
           </>}
           {after}
           <RoutedAction variant="secondary" className="justify-self-start" to="/tasks" onClick={leave}>查看任务对话</RoutedAction>

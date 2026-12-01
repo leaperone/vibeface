@@ -27,7 +27,7 @@ function triggerKind(trigger: string) {
   if (trigger.startsWith("bot_message:")) return { label: "Bot 协作消息", detail: "Bot 之间的消息" }
   if (trigger.startsWith("task:")) return { label: "执行工作", detail: "执行任务" }
   if (trigger.startsWith("work:")) return { label: "工作结果", detail: "结果记录" }
-  if (trigger.startsWith("work_question:")) return { label: "工作提问", detail: "工作向 Bot 提问" }
+  if (trigger.startsWith("work_question:")) return { label: "任务提问" }
   if (trigger.startsWith("schedule:")) return { label: "定时任务", detail: "定时提醒" }
   if (trigger.startsWith("message:")) return { label: "用户消息", detail: "普通消息" }
   return { label: "队列项目", detail: "未知触发" }
@@ -92,7 +92,7 @@ function JobRow({ job, data, botId, nodes }: { job: ManagerJob; data: Conversati
       <span className="grid size-7 shrink-0 place-items-center rounded-control bg-surface-muted text-secondary"><Clock3 aria-hidden="true" className="size-4" /></span>
       <span className="min-w-0 flex-1">
         <span className="block truncate font-medium" title={job.trigger}>{kind.label}</span>
-        <span className="block truncate text-sm text-secondary">{kind.detail}</span>
+        {kind.detail ? <span className="block truncate text-sm text-secondary">{kind.detail}</span> : null}
       </span>
       <StatusPill tone={unknown ? "warning" : schedulerTone(job.state)}>{schedulerStatus(unknown ? "unknown" : job.state).label}</StatusPill>
     </div>

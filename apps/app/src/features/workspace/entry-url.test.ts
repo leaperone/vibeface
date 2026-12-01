@@ -3963,16 +3963,17 @@ test('the activity drawer reads one request as one run and keeps what has no kno
     works: [parityWork({ work_id: 'root' }), complete('next', 'work:root'), complete('later', 'message:two'), complete('routine', 'schedule:daily:100')] })
   const app = componentHarness('../chat/conversation-screen.tsx', {
     '@vibeface/client/workspace/context.tsx': { useWorkspace: () => shared }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
-    '@vibeface/client/workspace/labels.ts': taskLabels, '@/lib/glossary': { terms: { approval: { icon: 'ApprovalIcon' } } },
+    '@vibeface/client/workspace/labels.ts': taskLabels, '@/lib/glossary': { terms: { approval: { icon: 'ApprovalIcon' } } }, '@vibeface/client/workspace/questions.ts': workspaceQuestions,
   }, {}, 'TaskHistory')
   const harness = conversationHarness(() => shared)
   try {
     const screen = harness.render({ active: true })
     const history = screen.find(({ type }) => typeof type === 'function' && type.name === 'TaskHistory')
     assert.ok(history)
-    const runs = history.props.runs as { id: string; text: string; active: boolean; tasks: { id: string }[] }[]
-    assert.deepEqual(runs.map((run) => [run.id, run.active, run.tasks.map((task) => task.id)]), [['two', false, ['later']], ['one', true, ['root', 'next']]], 'newest request first, each with the works that lead back to it')
-    assert.equal(screen.filter(({ type, props }) => type === 'QuestionCard' && (props.question as { question_id: string }).question_id === 'approval').length, 2, 'the question its work asked sits in the chat and under its request')
+    const runs = history.props.runs as { id: string; text: string; active: boolean; ended: boolean; tasks: { id: string }[]; asking: { question_id: string }[] }[]
+    assert.deepEqual(runs.map((run) => [run.id, run.active, run.ended, run.tasks.map((task) => task.id), run.asking.map((question) => question.question_id)]), [['two', false, true, ['later'], []], ['one', false, false, ['next', 'root'], ['approval']]],
+      'newest request first, its works newest first; a task waiting on its question does not spin, and the request stays open')
+    assert.equal(screen.filter(({ type, props }) => type === 'QuestionCard' && (props.question as { question_id: string }).question_id === 'approval').length, 1, 'the question waiting is answered in the chat only')
     assert.equal(screen.filter(({ type }) => typeof type === 'function' && type.name === 'SentToBot').length, 1)
     assert.equal(screen.some(({ type, props }) => typeof type === 'function' && type.name === 'ActivitySection' && props.title === '发给其他 Bot'), true, 'a message to another bot names no request, so it keeps its own section')
     // The sheet's open state lives in the screen, so each look renders both.
@@ -3982,16 +3983,21 @@ test('the activity drawer reads one request as one run and keeps what has no kno
       return app.render('TaskHistory', current.props)
     }
     const requests = drawer().filter(({ type, props }) => type === 'Link' && props.to === '/b/$botId')
-    assert.deepEqual(requests.map(({ props }) => [(props.search as { message: string }).message, props.title]), [['two', '继续'], ['one', '核对项目\n再发一份报告']], 'a request leads to its message in the chat')
-    assert.equal(drawer().filter(({ type, props }) => type === 'Link' && props.to === '/b/$botId/work/$workId').length, 4, 'every task is listed once')
+    assert.deepEqual(requests.map(({ props }) => [(props.search as { message: string }).message, props.title]), [['two', '继续'], ['one', '核对项目\n再发一份报告'], ['question:approval', undefined]], 'a request leads to its message in the chat, a question waiting to its card there')
+    const taskLinks = () => drawer().filter(({ type, props }) => type === 'Link' && props.to === '/b/$botId/work/$workId').map(({ props }) => (props.params as { workId: string }).workId)
+    assert.deepEqual(taskLinks(), ['routine', 'next', 'root'], 'a task no request of the person started comes first; an ended request folds to its heading')
+    drawer().find(({ type, props }) => type === 'Button' && props['aria-expanded'] === false)?.props.onClick?.()
+    assert.deepEqual(taskLinks(), ['routine', 'later', 'next', 'root'], 'opened, it lists its tasks again')
     const flat = drawer().filter(({ type }) => typeof type === 'function' && type.name === 'ActivitySection')
     assert.deepEqual(flat.map(({ props }) => props.title), ['任务'])
     assert.match(componentText(flat[0]), /核对项目/)
-    assert.equal(drawer().filter(({ type, props }) => type === 'Link' && props.to === '/b/$botId/work/$workId' && (props.params as { workId: string }).workId === 'routine').length, 1, 'a task no request of the person started stays under 任务')
-    assert.equal(drawer().filter(({ type }) => type === 'LoaderCircle').length, 1, 'only the request still under way says so')
+    assert.equal(drawer().filter(({ type }) => type === 'LoaderCircle').length, 0, 'a task waiting on the person is no progress')
+    shared.answered = { approval: '继续' }
+    assert.equal(drawer().filter(({ type }) => type === 'LoaderCircle').length, 1, 'answered, only the request still under way says so')
     shared.connectionOnline = false
     assert.equal(drawer().filter(({ type }) => type === 'LoaderCircle').length, 0, 'offline, what is recorded as running is not shown as running')
     shared.connectionOnline = true
+    shared.answered = {}
     drawer().find(({ type }) => type === 'Button')?.props.onClick?.()
     assert.equal(drawer().find(({ type }) => type === 'Drawer')?.props.open, true)
     drawer().find(({ type, props }) => type === 'Link' && props.to === '/b/$botId')?.props.onClick?.()
@@ -6009,16 +6015,22 @@ test('native chat activity reads one request as one run and leaves the other tas
     '@/data/live': { useLive: () => shared }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
     '@vibeface/client/chat/protocol.ts': { replyUnsettled, runtimeLabel }, '@vibeface/client/workspace/model.ts': workspaceModel,
     '@vibeface/client/workspace/bot-settings.ts': { placeChanges, scheduleTrigger }, '@vibeface/client/workspace/labels.ts': taskLabels,
-    '@vibeface/client/workspace/questions.ts': { questionOpen, foldAnswers }, '@vibeface/client/lib/errors.ts': errors,
+    '@vibeface/client/workspace/questions.ts': { questionOpen, foldAnswers, awaitsAnswer, questionParts }, '@vibeface/client/lib/errors.ts': errors,
   })
   type Row = { key: string; node: HarnessElement }
   const read = () => {
     page.render('useChatActivity', 'chat')
-    const { runs, tasks } = page.output as { runs: { key: string; text: string; active: boolean; rows: Row[] }[]; tasks: Row[] }
-    return { runs: runs.map((run) => [run.key, run.text, run.active, run.rows.map((row) => row.key).join()]), tasks: tasks.map((row) => row.key) }
+    const { runs, tasks } = page.output as { runs: { key: string; text: string; active: boolean; ended: boolean; result: string | null; rows: Row[] }[]; tasks: Row[] }
+    return { runs: runs.map((run) => [run.key, run.text, run.active, run.ended, run.result, run.rows.map((row) => row.key).join()]), tasks: tasks.map((row) => row.key) }
   }
   try {
-    assert.deepEqual(read(), { runs: [['two', '继续', false, 'task:later'], ['one', '核对项目', true, 'task:root,task:next,question:approval']], tasks: ['task:routine'] }, 'newest request first; a run lists its tasks in the order they started, then what they asked')
+    assert.deepEqual(read(), { runs: [['two', '继续', false, true, 'completed', 'task:later'], ['one', '核对项目', false, false, null, 'task:next,task:root,question:approval']], tasks: ['task:routine'] },
+      'newest request first, its tasks newest first, then what they asked; a task waiting on its question does not spin, and its request stays open')
+    page.render('useChatActivity', 'chat')
+    const asking = (page.output as { runs: { rows: Row[] }[] }).runs[1].rows.at(-1)!.node
+    assert.equal(typeof asking.type === 'function' && asking.type.name, 'AskingLine', 'the question waiting is one line leading to the chat, not a second card to answer')
+    shared.data = { ...shared.data!, questions: [] }
+    assert.deepEqual(read().runs.map(([key, , active]) => [key, active]), [['two', false], ['one', true]], 'with no question, its running task spins')
     shared.connectionOnline = false
     assert.deepEqual(read().runs.map(([key, , active]) => [key, active]), [['two', false], ['one', false]], 'offline, what is recorded as running is not shown as running')
   } finally { page.close() }

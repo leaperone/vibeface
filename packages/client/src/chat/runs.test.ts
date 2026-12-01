@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { shownState, taskActive } from "../workspace/labels.ts"
 import type { DispatchState, ManagerJob, WorkRecord, WorkState } from "../workspace/types.ts"
 import { requestRuns } from "./runs.ts"
 import type { TranscriptMessage } from "./types.ts"
@@ -21,23 +22,24 @@ const shape = (result: ReturnType<typeof requestRuns<WorkRecord, { message_id: s
   runs: result.runs.map((run) => [run.message_id, run.works.map((item) => item.work_id), run.sent.map((item) => item.message_id), run.questions.map((item) => item.question_id)]),
   loose: [result.loose.works.map((item) => item.work_id), result.loose.sent.map((item) => item.message_id), result.loose.questions.map((item) => item.question_id)],
 })
-const none = { messages: [], works: [], sent: [], questions: [], jobs: [] }
+// With its device online and the connection up, a work runs as its record says.
+type Input = Parameters<typeof requestRuns<WorkRecord, { message_id: string; trigger?: string }, ReturnType<typeof question>>>[0]
+const none: Input = { messages: [], works: [], sent: [], questions: [], jobs: [], underWay: (item) => taskActive(shownState(item)) }
 
-test("works sit under the request that started them, newest request first", () => {
-  const messages = [message("m1", { text: "  重做登录页\n并发到测试环境 " }), reply("r1", "m1"), message("m2", { text: "", attachments: [{ hash: "a", size: 1, name: "日志.txt" }, { hash: "b", size: 1, name: "截图.png" }] })]
-  const result = requestRuns({ ...none, messages, works: [work("a", "message:m1"), work("b", "message:m2"), work("c", "message:m1")] })
-  assert.deepEqual(shape(result), { runs: [["m2", ["b"], [], []], ["m1", ["a", "c"], [], []]], loose: [[], [], []] }, "by the chat's order, not by clocks; a run keeps its works in the order given")
-  assert.equal(result.runs[1].text, "重做登录页\n并发到测试环境")
-  assert.equal(result.runs[0].text, "日志.txt、截图.png", "a request of files alone reads as their names")
+test("works sit under the request that started them, newest first", () => {
+  const messages = [message("m1", { text: "  重做登录页\n并发到测试环境 " }), reply("r1", "m1"), message("m2", { text: "", attachments: [{ hash: "a", size: 1, name: "日志.txt" }, { hash: "b", size: 1, name: "截图.png" }] }), message("m3", { text: "  " })]
+  const result = requestRuns({ ...none, messages, works: [work("a", "message:m1"), work("b", "message:m2"), work("c", "message:m1"), work("d", "message:m3")] })
+  assert.deepEqual(shape(result), { runs: [["m3", ["d"], [], []], ["m2", ["b"], [], []], ["m1", ["c", "a"], [], []]], loose: [[], [], []] }, "requests by the chat's order, not by clocks; a run's works newest first")
+  assert.deepEqual(result.runs.map((run) => [run.text, run.files]), [["消息", false], ["日志.txt、截图.png", true], ["重做登录页\n并发到测试环境", false]], "a request of files alone reads as their names, an empty one as 消息")
   assert.equal(result.runs[0].created_at_ms, 1)
 })
 
 test("a follow-up work leads back through the works before it to the person's message", () => {
   const messages = [message("m1"), reply("r1", "m1")]
   const works = [work("root", "message:m1"), work("after-result", "work:root"), work("by-task", "task:after-result"), work("deep", "work:by-task")]
-  assert.deepEqual(shape(requestRuns({ ...none, messages, works })), { runs: [["m1", ["root", "after-result", "by-task", "deep"], [], []]], loose: [[], [], []] })
+  assert.deepEqual(shape(requestRuns({ ...none, messages, works })), { runs: [["m1", ["deep", "by-task", "after-result", "root"], [], []]], loose: [[], [], []] })
   const broken = [work("a", "work:b"), work("b", "task:a"), work("lost", "work:gone"), work("ok", "message:m1")]
-  assert.deepEqual(shape(requestRuns({ ...none, messages, works: broken })), { runs: [["m1", ["ok"], [], []]], loose: [["a", "b", "lost"], [], []] }, "a cycle or a missing work ends nowhere")
+  assert.deepEqual(shape(requestRuns({ ...none, messages, works: broken })), { runs: [["m1", ["ok"], [], []]], loose: [["lost", "b", "a"], [], []] }, "a cycle or a missing work ends nowhere")
 })
 
 test("what no recorded field ties to a request of the person stays loose", () => {
@@ -45,9 +47,9 @@ test("what no recorded field ties to a request of the person stays loose", () =>
   const works = [work("ok", "message:m1"), work("unloaded", "message:older"), work("by-reply", "message:r1"), work("by-bot", "bot_message:from-bot"), work("by-schedule", "schedule:daily:100"), work("after-schedule", "work:by-schedule"), work("untagged", "")]
   const sent = [{ message_id: "s1" }, { message_id: "s2", trigger: "work:ok" }, { message_id: "s3", trigger: "bot_message:from-bot" }]
   const questions = [question("settings", "provider-setup-1"), question("other-device", "t-ok", "mini")]
-  assert.deepEqual(shape(requestRuns({ messages, works: [...works, running("on", "message:m1", { thread_id: "t-ok" })], sent, questions, jobs: [] })), {
-    runs: [["m1", ["ok", "on"], ["s2"], []]],
-    loose: [["unloaded", "by-reply", "by-bot", "by-schedule", "after-schedule", "untagged"], ["s1", "s3"], ["settings", "other-device"]],
+  assert.deepEqual(shape(requestRuns({ ...none, messages, works: [...works, running("on", "message:m1", { thread_id: "t-ok" })], sent, questions })), {
+    runs: [["m1", ["on", "ok"], ["s2"], []]],
+    loose: [["untagged", "after-schedule", "by-schedule", "by-bot", "by-reply", "unloaded"], ["s3", "s1"], ["other-device", "settings"]],
   }, "a sent message joins a run only through a trigger; a question only through its work's device and session")
   assert.deepEqual(requestRuns(none), { runs: [], loose: { works: [], sent: [], questions: [] } })
 })
@@ -56,7 +58,7 @@ test("a question belongs to the request of the work whose session asked it", () 
   const messages = [message("m1"), message("m2")]
   const works = [running("a", "message:m1", { thread_id: "t1" }), work("b", "message:m2", { thread_id: "t2" }), running("continued", "message:m2", { thread: "t3" })]
   const questions = [question("q1", "t1"), question("q2", "t2"), question("q3", "t3")]
-  assert.deepEqual(shape(requestRuns({ ...none, messages, works, questions })), { runs: [["m2", ["b", "continued"], [], ["q2", "q3"]], ["m1", ["a"], [], ["q1"]]], loose: [[], [], []] })
+  assert.deepEqual(shape(requestRuns({ ...none, messages, works, questions })), { runs: [["m2", ["continued", "b"], [], ["q3", "q2"]], ["m1", ["a"], [], ["q1"]]], loose: [[], [], []] })
   const shared = [...works, running("later", "message:m2", { thread: "t1" })]
   assert.deepEqual(shape(requestRuns({ ...none, messages, works: shared, questions })).loose[2], ["q1"], "a session two requests ran on does not say which one asked")
   const unknown = [...works, running("routine", "schedule:daily:100", { thread_id: "t1" })]
@@ -71,17 +73,17 @@ test("a work the bot starts after an answer continues the request that asked", (
   ]
   const questions = [question("q1", "t1"), question("settings", "provider-setup-1")]
   assert.deepEqual(shape(requestRuns({ ...none, messages, works, questions })), {
-    runs: [["m1", ["first", "resumed", "next"], [], ["q1"]]],
-    loose: [["after-settings", "after-gone"], [], ["settings"]],
+    runs: [["m1", ["next", "resumed", "first"], [], ["q1"]]],
+    loose: [["after-gone", "after-settings"], [], ["settings"]],
   }, "the answer is not a request of its own, and the work it started does not hide where its question came from")
   const loop = [work("only", "message:a-q1", { thread_id: "t1" })]
-  assert.deepEqual(shape(requestRuns({ ...none, messages, works: loop, questions })), { runs: [], loose: [["only"], [], ["q1", "settings"]] })
+  assert.deepEqual(shape(requestRuns({ ...none, messages, works: loop, questions })), { runs: [], loose: [["only"], [], ["settings", "q1"]] })
 })
 
-test("a run is active while a reply or a work of it is under way", () => {
+test("a run is active while a reply or a work of it is really under way", () => {
   const messages = [message("m1"), reply("r1", "m1"), message("m2"), message("m3")]
   const works = [work("done", "message:m1"), work("other", "message:m2")]
-  const active = (input: Partial<Parameters<typeof requestRuns>[0]>) => Object.fromEntries(requestRuns({ ...none, messages, works, ...input }).runs.map((run) => [run.message_id, run.active]))
+  const active = (input: Partial<Input>) => Object.fromEntries(requestRuns({ ...none, messages, works, ...input }).runs.map((run) => [run.message_id, run.active]))
   assert.deepEqual(active({}), { m2: false, m1: false })
   assert.deepEqual(active({ jobs: [job("message:m1", "running")] }), { m2: false, m1: true }, "the bot still replies to the request")
   assert.deepEqual(active({ jobs: [job("work:done", "queued")] }), { m2: false, m1: true }, "or to the result of one of its works")
@@ -90,4 +92,7 @@ test("a run is active while a reply or a work of it is under way", () => {
   assert.deepEqual(active({ works: [dispatch("not-taken", "message:m2", "dispatch_waiting"), work("taken", "message:m1", { state: "accepted", outcome: null })] }), { m2: true, m1: true })
   const settled = [work("failed", "message:m1", { outcome: "failed" }), work("unverified", "message:m1", { state: "unverified", outcome: null }), dispatch("refused", "message:m2", "dispatch_rejected")]
   assert.deepEqual(active({ works: settled, questions: [question("open", "t1")] }), { m2: false, m1: false }, "a work that ended, or that only the person can settle, is not under way")
+  const shown = [running("stale", "message:m1"), dispatch("away", "message:m2", "dispatch_waiting")]
+  assert.deepEqual(active({ works: shown, underWay: () => false }), { m2: false, m1: false }, "a work the screen shows as stale, or as waiting for an offline device, marks no run")
+  assert.deepEqual(active({ works: shown, underWay: (item) => item.work_id === "away", jobs: [job("message:m1", "running")] }), { m2: true, m1: true }, "while its reply runs, the request does")
 })
