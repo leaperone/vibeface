@@ -40,7 +40,7 @@ pub enum PrimaryReminder {
 /// What `notify_silent_work` did.
 #[derive(Debug, PartialEq)]
 pub enum SilentNotice {
-    Written(ChangeRecord),
+    Written(Box<ChangeRecord>),
     /// The bot has this silent period's notice already, or the work no longer runs.
     Told,
     /// Another Node schedules the work's conversation, or its bot is gone; nothing was written.
@@ -1585,7 +1585,9 @@ impl Store {
             params![noticed_key, at.to_string()],
         )?;
         tx.commit()?;
-        Ok(record.map_or(SilentNotice::NotOwner, SilentNotice::Written))
+        Ok(record.map_or(SilentNotice::NotOwner, |record| {
+            SilentNotice::Written(Box::new(record))
+        }))
     }
 
     /// Whether turn `trigger` of `scope` may read this device's log and health: a turn of the
