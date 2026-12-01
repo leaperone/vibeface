@@ -714,6 +714,7 @@ pub(super) fn works_query(
             continues,
             parent,
             thread,
+            isolation,
             ..
         } = serde_json::from_str(&dispatch)?
         else {
@@ -759,6 +760,7 @@ pub(super) fn works_query(
             continues,
             parent,
             thread,
+            isolation,
             phase,
             summary,
             thread_id,

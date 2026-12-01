@@ -300,6 +300,8 @@ impl WorkRecord {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Signal {
+    /// Another writer uses the work's directory; the work stays accepted and starts later.
+    Waiting,
     ThreadCreated(String),
     TurnStarted {
         turn_id: String,
@@ -361,6 +363,7 @@ pub fn accept(spec: WorkSpec, at: i64) -> (WorkRecord, EventBody) {
         continues: spec.continues.clone(),
         parent: spec.parent.clone(),
         thread: spec.thread.clone(),
+        isolation: None,
     };
     let state = match spec.thread {
         Some(thread) => WorkState::Starting {
@@ -415,6 +418,7 @@ fn finish_failed(
 }
 
 const DISCONNECTED: &str = "AI 工具断开了。重连后再确认结果。";
+const RESOURCE_WAIT: &str = "等待正在使用的工作目录释放";
 /// The Agent bound a thread, then no turn showed up by the window's end. Its `turn/start` may
 /// still be in flight, so the work is neither started nor refused.
 const SEND_UNSEEN: &str = "发送时限过了还没看到这次回合，不知道是否已开始";
@@ -480,6 +484,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
         (state, Signal::SubmissionUnverified(reason)) if !state.finished() => {
             unverified(record, state.handle().cloned(), &reason, true)
         }
+        (Accepted, Signal::Waiting) => progress(record, WorkPhase::Waiting, RESOURCE_WAIT),
         (Accepted | Starting { thread: None }, Signal::ThreadCreated(thread)) => {
             record.state = Starting {
                 thread: Some(thread),

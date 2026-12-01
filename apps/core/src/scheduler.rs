@@ -1541,10 +1541,14 @@ pub(crate) fn dispatch_row(dispatch: &Dispatch) -> Value {
 }
 
 pub(crate) fn work_row(work: &WorkProjection) -> Value {
-    json!({"work_id":work.work_id,"target_node":work.target_node,"kind":work.kind,"cwd":work.cwd,
+    let mut row = json!({"work_id":work.work_id,"target_node":work.target_node,"kind":work.kind,"cwd":work.cwd,
         "prompt":prefix(&work.prompt,500),"phase":work.phase,"progress":prefix(&work.summary,500),
         "outcome":work.outcome,"result":prefix(&work.result_text,1_000),
-        "failure_reason":work.failure_reason,"failure":work.failure})
+        "failure_reason":work.failure_reason,"failure":work.failure});
+    if let Some(isolation) = &work.isolation {
+        row["isolation"] = json!(isolation);
+    }
+    row
 }
 
 /// The history one turn's prompt reads, built by `Store::turn_history` at the job's basis.
@@ -1775,6 +1779,14 @@ fn compile_dynamic_with_limit(
             event["work"] = json!({"work_id":work.work_id,"title":work.title,
                 "session":work.thread_id,"agent":work.kind,"target_node":work.target_node,
                 "outcome":work.outcome});
+        }
+        // The works section may leave an old work out; its result still says where it ran.
+        if let Some(isolation) = works
+            .iter()
+            .find(|work| job.trigger == crate::scheduling::work_trigger(&work.work_id))
+            .and_then(|work| work.isolation.as_ref())
+        {
+            event["isolation"] = json!(isolation);
         }
         event
     });
@@ -2323,6 +2335,56 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|row| row["state"] == "dispatch_waiting")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_work_result_turn_names_the_worktree_its_work_ran_in() -> Result<()> {
+        let (history, mut job) = context_fixture();
+        job.trigger = crate::scheduling::work_trigger("w1");
+        job.kind = TriggerKind::WorkResult;
+        let isolation = json!({"kind":"worktree","source":"/repo","worktree":"/data/works/w1",
+            "branch":"vibeface/w1"});
+        let works: Vec<WorkProjection> = ["w0", "w1"]
+            .into_iter()
+            .map(|work_id| {
+                let mut work = json!({
+                    "work_id":work_id,"conversation_id":"c","target_node":"a",
+                    "trigger":"message:m30","dispatcher":"a","kind":"codex","cwd":"/work",
+                    "model":null,"resolved":{"provider":"codex","model":null},
+                    "title":"work","prompt":"p","call_ref":work_id,"summary":"",
+                    "result_text":"done","outcome":"completed","state":"finished",
+                    "dispatched_at_ms":null,
+                });
+                if work_id == "w1" {
+                    work["isolation"] = isolation.clone();
+                }
+                serde_json::from_value(work)
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let (dynamic, _) = compile_dynamic_with_limit(
+            &history,
+            &job,
+            &works,
+            &[],
+            json!({}),
+            None,
+            &[],
+            None,
+            PROMPT_LIMIT,
+            DynamicExtras::default(),
+        )?;
+        assert_eq!(
+            dynamic.trigger.event.context("trigger event")?["isolation"],
+            isolation
+        );
+        let rows = &dynamic.works.entries;
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| (row["work_id"] == "w1") == (row["isolation"] == isolation)),
+            "only the isolated work's row names a worktree: {rows:?}"
         );
         Ok(())
     }

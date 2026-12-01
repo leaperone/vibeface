@@ -8,7 +8,7 @@ import type {
   ConversationMemoryConflict, ConversationHistory, HistoryCoverage, HistoryPage, HistorySection, DeliveryRecord, AnswerResult, BotReadiness, CloseReason, ConversationPayload, ConversationSummary, NodeInfo, NotificationRecord, Outlet, Question, QuestionChoice, QuestionSubject, SessionHandoff, Severity, TriageSettings,
   SchedulerSnapshot, ConflictVersion, WriteStatus, WorkRecord, WorkState, DispatchState, WorkOutcome, BotRecord, CreateBotRequest, PendingBot, PendingCheck, CoordinationCheck,
   BotChange, BotChangeRecord, Overwritten, BotSchedule, BotSkill, BotSettings, SentBotMessage, FieldEdit, ModelEdit, BotModels, ConfirmReason, ConversationRecords, OpenWork, OpenWorkCard, WorkCard, SkillSet, SteerOutcome, Busy,
-  WorkPhase, WorkDetail, SubagentProgress, SubagentStatus, SubagentTool, OverviewBot, OverviewNode, OverviewConsistency, OverviewTaskState, OverviewTask, OverviewQuestion, OverviewJob, OverviewCoverage, WorkspaceOverview, OverviewDeliveryState, OverviewRelation, OverviewConversation, OverviewSession,
+  WorkPhase, WorkIsolation, WorkDetail, SubagentProgress, SubagentStatus, SubagentTool, OverviewBot, OverviewNode, OverviewConsistency, OverviewTaskState, OverviewTask, OverviewQuestion, OverviewJob, OverviewCoverage, WorkspaceOverview, OverviewDeliveryState, OverviewRelation, OverviewConversation, OverviewSession,
   AgentLane, QueueHoldReason, ContextProjection, ManagerJob, ScopeJob, SentCoverage, MemoryConflict,
   InputTarget, InputIntent, InputReceipt, InputNotSaved, InputControlAction, QueuedInput, ScopeContext, SessionScope, WorkspaceChannel, WorkspaceTask, WorkspaceAssignment, WorkspaceCommand, WorkspaceCommandResult, WorkspaceCommandNotSaved, WorkspaceDomainState, WorkspaceHistory, WorkspaceHistoryBody, WorkspaceInputBody, WorkspaceSpeaker, MessageSearchScope, MessageSearchPage,
   NodeObservation, NodeReport, NodeSessionPath, SelectedNodePath,
@@ -556,11 +556,16 @@ function workOutcome(value: unknown): WorkOutcome | null {
 }
 function workPhase(value: unknown): WorkPhase {
   switch (value) {
-    case "started": case "running": case "interrupting": case "finishing": return value
+    case "waiting": case "started": case "running": case "interrupting": case "finishing": return value
     default: throw new Error("任务阶段无法识别。")
   }
 }
 function optionalPhase(value: unknown): WorkPhase | undefined { return value == null ? undefined : workPhase(value) }
+function workIsolation(value: unknown): WorkIsolation {
+  const data = record(value)
+  if (data.kind !== "worktree") throw new Error("任务的运行位置无法识别。")
+  return { kind: data.kind, source: text(data.source), worktree: text(data.worktree), branch: text(data.branch) }
+}
 function workKind(value: unknown): WorkRecord["kind"] {
   if (value == null) return undefined
   if (value === "task" || providerIds.includes(value as ProviderId)) return value as WorkRecord["kind"]
@@ -592,6 +597,7 @@ function work(value: unknown): WorkRecord {
     dispatcher: text(data.dispatcher), call_ref: text(data.call_ref),
     continues: data.continues === null ? null : text(data.continues), parent: data.parent === null ? null : text(data.parent),
     thread: data.thread === null ? null : text(data.thread), phase: data.phase === null ? null : workPhase(data.phase),
+    ...(data.isolation == null ? {} : { isolation: workIsolation(data.isolation) }),
     dispatched_at_ms: data.dispatched_at_ms == null ? null : number(data.dispatched_at_ms), finished_at_ms: data.finished_at_ms == null ? null : number(data.finished_at_ms) }
 }
 /** Requests this device still carries: an untaken dispatch shows as its own task row, a stop marks its work. */

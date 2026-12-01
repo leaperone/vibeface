@@ -1,7 +1,7 @@
 import { type MembershipView, type ProviderId } from "../lib/node.ts"
 import type { LiveProgress } from "../lib/progress.ts"
 import { confirmReason } from "./model.ts"
-import type { AgentLane, ContextProjection, MemoryEntry, NodeInfo, OverviewCoverage, OverviewTask, QueueHoldReason, ResolvedModel, SessionHandoff, SubagentTool, SubagentUsage, WorkCard, WorkRecord } from "./types.ts"
+import type { AgentLane, ContextProjection, MemoryEntry, NodeInfo, OverviewCoverage, OverviewTask, QueueHoldReason, ResolvedModel, SessionHandoff, SubagentTool, SubagentUsage, WorkCard, WorkIsolation, WorkRecord } from "./types.ts"
 import { isJobState, type JobState } from "./types.ts"
 
 export const subagentToolLabels = { command: '执行命令', file_change: '修改文件', web_search: '检索网页', tool: '调用工具' } satisfies Record<SubagentTool['kind'], string>
@@ -42,6 +42,7 @@ export const queueHoldLabels: Record<QueueHoldReason, string> = {
   resource_conflict: '等待正在使用的工作目录释放', start_retry: '启动没成功，稍后自动重试',
 }
 export const agentLaneLabels: Record<AgentLane, string> = { main: '主对话', task: '独立任务', schedule_routine: '定时任务', bot_message: 'Bot 消息' }
+export const workIsolationLabels: Record<WorkIsolation['kind'], string> = { worktree: '在单独的工作副本里运行' }
 
 const stateNames: Record<string, string> = {
   accepted: "已接收",

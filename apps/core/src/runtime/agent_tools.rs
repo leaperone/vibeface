@@ -1495,6 +1495,25 @@ impl Runtime {
                 "cwd must be an absolute path; omit it to use the target Node's Bot workspace"
             );
         }
+        let isolated = match args["isolation"].as_str() {
+            None if args["isolation"].is_null() => false,
+            Some("worktree") => true,
+            _ => bail!("isolation takes only \"worktree\""),
+        };
+        if isolated {
+            ensure!(
+                target == local,
+                "isolation makes a worktree on this device; another device's bot chooses where its task runs"
+            );
+            ensure!(
+                thread.is_none() && args["continues"].is_null(),
+                "a follow-up runs where the original ran; leave isolation out with thread or continues"
+            );
+            ensure!(
+                requested_cwd.is_some(),
+                "isolation needs cwd: a directory inside the git repository to branch from"
+            );
+        }
         let request = WorkRequest {
             work_id,
             conversation: scope.into(),
@@ -1516,7 +1535,14 @@ impl Runtime {
             let dispatch = self.send_dispatch(network, request, false).await?;
             return Ok(dispatch_outcome(&dispatch));
         }
-        let admitted = self.accept_dispatch(network, request, args).await?;
+        let (admitted, isolation) = if isolated {
+            let (admitted, isolation) = self
+                .accept_isolated_dispatch(network, request, args)
+                .await?;
+            (admitted, Some(isolation))
+        } else {
+            (self.accept_dispatch(network, request, args).await?, None)
+        };
         async {
             let (spec, record, created) = (admitted.spec, admitted.record, admitted.created);
             let thread = match &spec.continues {
@@ -1532,59 +1558,166 @@ impl Runtime {
                 .find(|work| &work.work_id == original)
                 .and_then(|work| work.thread_id),
             };
-            let may_send = created
-                && self
-                    .start_work(
-                        self.work_executor(&record)?,
-                        network,
-                        &spec,
-                        thread.as_deref(),
-                        args,
-                    )
-                    .await?;
-            let record = match created {
-                true => ({
-                    let arg0 = (record.work_id).to_owned();
-                    self.store
-                        .call("agent_tools.work_record", move |store| {
-                            store.work_record(&arg0)
-                        })
-                        .await
-                }?)
-                .context("work not found on this device")?,
-                false => record,
-            };
-            let expected_turn_id = if may_send {
-                {
-                    let arg0 = (network).to_owned();
-                    let arg1 = (record.work_id).to_owned();
-                    self.store
-                        .call("agent_tools.work_native_execution", move |store| {
-                            store.work_native_execution(&arg0, &arg1)
-                        })
-                        .await
-                }?
-                .map(|execution| execution.turn_id)
-            } else {
-                None
-            };
-            // Only the sender of a new thread gets the work's own access, to start it with.
-            let work_access = may_send
-                .then(|| self.work_launch(&record.work_id))
-                .flatten()
-                .filter(|_| thread.is_none())
-                .map(|launch| json!({"env":launch.env,"guide":launch.guide}));
-            Ok(work_execution(&record.state)
-                .with(Approval::Unknown)
-                .result(
-                    json!({"work_id":record.work_id,"call_ref":call_ref,"state":record.state,
-            "expected_turn_id":expected_turn_id,
-            "may_send":may_send,"send_by_ms":record.send_by_ms,"cwd":spec.cwd,"thread_id":thread,
-            "model":spec.model,"resolved":spec.resolved,"work_access":work_access}),
-                ))
+            let mut tracked = self
+                .start_tracked(network, &spec, record, created, thread, args)
+                .await?;
+            if let Some(isolation) = isolation {
+                tracked.value["isolation"] = json!(isolation);
+            }
+            Ok(tracked)
         }
         .await
         .map_err(uncertain)
+    }
+
+    /// Has the provider start a registered work when `start` says this call may, and reports
+    /// the work as `track_work` answers: `may_send` when the caller sends the Codex turn itself,
+    /// `waiting` while another writer uses its directory.
+    async fn start_tracked(
+        self: &Arc<Self>,
+        network: &str,
+        spec: &WorkSpec,
+        record: crate::work::WorkRecord,
+        start: bool,
+        thread: Option<String>,
+        args: &Value,
+    ) -> Result<ToolOutcome> {
+        let may_send = start
+            && self
+                .start_work(
+                    self.work_executor(&record)?,
+                    network,
+                    spec,
+                    thread.as_deref(),
+                    args,
+                )
+                .await?;
+        let (record, waits) = {
+            let arg0 = (record.work_id).to_owned();
+            self.store
+                .call("agent_tools.work_record", move |store| {
+                    Ok((store.work_record(&arg0)?, store.work_waits(&arg0)?))
+                })
+                .await
+        }?;
+        let record = record.context("work not found on this device")?;
+        let expected_turn_id = if may_send {
+            {
+                let arg0 = (network).to_owned();
+                let arg1 = (record.work_id).to_owned();
+                self.store
+                    .call("agent_tools.work_native_execution", move |store| {
+                        store.work_native_execution(&arg0, &arg1)
+                    })
+                    .await
+            }?
+            .map(|execution| execution.turn_id)
+        } else {
+            None
+        };
+        // Only the sender of a new thread gets the work's own access, to start it with.
+        let work_access = may_send
+            .then(|| self.work_launch(&record.work_id))
+            .flatten()
+            .filter(|_| thread.is_none())
+            .map(|launch| json!({"env":launch.env,"guide":launch.guide}));
+        let mut tracked = json!({"work_id":record.work_id,"call_ref":spec.call_ref,"state":record.state,
+            "expected_turn_id":expected_turn_id,
+            "may_send":may_send,"send_by_ms":record.send_by_ms,"cwd":spec.cwd,"thread_id":thread,
+            "model":spec.model,"resolved":spec.resolved,"work_access":work_access});
+        if waits {
+            tracked["waiting"] = json!("resource_conflict");
+        }
+        Ok(work_execution(&record.state)
+            .with(Approval::Unknown)
+            .result(tracked))
+    }
+
+    /// Starts the works that waited for another writer to leave their directory, longest first,
+    /// once it is free, as their dispatch would have; one the user stopped meanwhile ends
+    /// instead. The Node sends a Codex work's turn here itself, since the turn that dispatched
+    /// it is over.
+    pub(super) async fn start_waiting_works(self: &Arc<Self>, network: &str) -> Result<()> {
+        let _pass = self.peer_delivery_locks.lock("waiting_works").await;
+        let call_network = network.to_owned();
+        let waiting = self
+            .store
+            .call("agent_tools.waiting_works", move |store| {
+                store
+                    .waiting_works(&call_network)?
+                    .into_iter()
+                    .map(|(spec, thread, args)| {
+                        let stopped = store.stop_request(&spec.work_id)?.is_some()
+                            || store.peer_cancelled(
+                                &call_network,
+                                &spec.conversation,
+                                &spec.work_id,
+                            )?;
+                        let free = store.work_native_resources_available(
+                            &call_network,
+                            &spec.work_id,
+                            &spec.cwd,
+                        )?;
+                        Ok((spec, thread, args, stopped, free))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await?;
+        let socket = self.codex.socket();
+        for (spec, thread, args, stopped, free) in waiting {
+            if stopped {
+                self.end_stopped_wait(network, &spec.work_id).await?;
+                continue;
+            }
+            if !free {
+                continue;
+            }
+            let record = {
+                let work_id = spec.work_id.clone();
+                self.store
+                    .call("agent_tools.work_record", move |store| {
+                        store.work_record(&work_id)
+                    })
+                    .await
+            }?
+            .context("work not found on this device")?;
+            let WorkKind::Agent(provider) = spec.kind else {
+                continue;
+            };
+            let send = json!({"prompt":spec.prompt,"call_ref":spec.call_ref,"agent":provider,
+                "effort":args["effort"],"images":args["images"]});
+            let (node, spec, scope, args) = (self, &spec, spec.conversation.as_str(), &args);
+            let (record, thread) = (&record, &thread);
+            let started = vibeface_control::agent::dispatch(
+                &send,
+                |_| async { bail!("a waiting work is read back by its work ID") },
+                |_| async move {
+                    node.start_tracked(network, spec, record.clone(), true, thread.clone(), args)
+                        .await
+                },
+                |work_id, report| async move { node.bind_work(network, scope, &work_id, report).await },
+                |send| async move { Ok(node.ready(network, &send).await) },
+                Some(&socket),
+            );
+            // The send window bounds a start as it bounds the dispatching Agent's own send.
+            let window = Duration::from_millis(
+                (crate::work::SEND_WINDOW_MS + crate::work::RECONCILE_GRACE_MS) as u64,
+            );
+            match tokio::time::timeout(window, started).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(event = "work.waiting_start_failed", %error, work_id = spec.work_id, "a waiting work did not start")
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        event = "work.waiting_start_failed",
+                        work_id = spec.work_id,
+                        "a waiting work's start outran its send window; the reconcile settles it"
+                    )
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The `wait_work` answer: the agent, and for a Codex thread the App Server that has it.

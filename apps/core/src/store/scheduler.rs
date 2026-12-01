@@ -1947,6 +1947,7 @@ mod trigger_boundary_tests {
             continues: None,
             parent: None,
             thread: None,
+            isolation: None,
             phase: None,
             summary: String::new(),
             thread_id: None,
@@ -2769,6 +2770,11 @@ fn stage_memory_from(
     Ok(Execution::Pending.result(result))
 }
 
+/// Another writer holds the directory. A work refused with it at its first reservation has
+/// reserved nothing.
+pub(crate) const RESOURCE_CONFLICT: &str =
+    "resource_conflict: work resources are reserved by another active execution";
+
 impl Store {
     pub(crate) fn work_native_execution(
         &self,
@@ -2880,11 +2886,21 @@ impl Store {
             params![key, serde_json::to_string(&value)?],
         )?;
         if !super::workspace::work_resources_available_from(&tx, network, &registered)? {
-            return Err(ExecFailure::new(
-                FailureKind::WriterBusy,
-                "resource_conflict: work resources are reserved by another active execution",
-            )
-            .into());
+            return Err(ExecFailure::new(FailureKind::WriterBusy, RESOURCE_CONFLICT).into());
+        }
+        // A work that waited for this directory gets its send window from now.
+        if tx.execute(
+            "DELETE FROM identity_meta WHERE key=?",
+            [super::work::wait_key(&work.work_id)],
+        )? > 0
+        {
+            tx.execute(
+                "UPDATE work_runs SET send_by_ms=?2 WHERE work_id=?1",
+                params![
+                    work.work_id,
+                    crate::clock::now_ms() + crate::work::SEND_WINDOW_MS
+                ],
+            )?;
         }
         tx.commit()?;
         Ok(true)
@@ -2938,11 +2954,7 @@ impl Store {
             "work no longer permits its first native input"
         );
         if !super::workspace::work_resources_available_from(&tx, network, &registered)? {
-            return Err(ExecFailure::new(
-                FailureKind::WriterBusy,
-                "resource_conflict: work resources are reserved by another active execution",
-            )
-            .into());
+            return Err(ExecFailure::new(FailureKind::WriterBusy, RESOURCE_CONFLICT).into());
         }
         reservation["first_input_started_at_ms"] = json!(crate::clock::now_ms());
         reservation["native_thread"] = json!(thread);

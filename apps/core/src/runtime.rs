@@ -56,6 +56,7 @@ mod triage;
 mod work;
 mod work_access;
 mod work_input;
+mod work_isolation;
 mod workspace;
 pub(crate) use cursor::record_reply as record_cursor_reply;
 pub(crate) use health::{MAX_LOG_READ, health_turn_tool, runs_health_turns};
@@ -1757,7 +1758,7 @@ impl Runtime {
     fn allowed_path(&self, path: &str) -> Result<PathBuf> {
         let path = execution_directory::CanonicalExecutionPath::resolve(Path::new(path))
             .context("execution path does not exist")?;
-        path.authorize(&self.settings_snapshot().roots)
+        path.authorize_work(&self.data_dir, &self.settings_snapshot().roots)
             .map_err(anyhow::Error::from)
     }
 }
