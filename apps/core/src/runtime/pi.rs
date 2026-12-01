@@ -1546,6 +1546,8 @@ impl Executor for Pi {
                 }
                 None => None,
             };
+            // Each work is its own process, so its own access is in that process's environment.
+            let access = node.work_launch(&work.work_id);
             let prepared = async {
                 let pointer = |session: &str, gone: &'static str| -> Result<Pointer> {
                     self.pointer(session)?
@@ -1589,7 +1591,10 @@ impl Executor for Pi {
                     ),
                     (None, None) => Origin::New,
                 };
-                let mut prompt = json!({"type":"prompt","message":work.prompt});
+                let mut prompt = json!({"type":"prompt","message":match &access {
+                    Some(access) => access.prompt(&work.prompt),
+                    None => work.prompt.clone(),
+                }});
                 if let Some(paths) = args["images"].as_array() {
                     let mut images = Vec::new();
                     for path in paths {
@@ -1632,7 +1637,11 @@ impl Executor for Pi {
                     Origin::Resume { cwd, .. } => cwd.clone(),
                     Origin::New | Origin::Fork(_) => PathBuf::from(&work.cwd),
                 },
-                env: node.provider_env(Provider::Pi),
+                env: {
+                    let mut env = node.provider_env(Provider::Pi);
+                    env.extend(access.into_iter().flat_map(|access| access.env));
+                    env
+                },
                 args: launch_args,
                 guide: None,
             };

@@ -1129,7 +1129,7 @@ async fn mcp(State(app): State<App>, headers: HeaderMap, Json(input): Json<Value
         "ping" => json!({}),
         "tools/list" => {
             let tools: Vec<Value> = crate::providers::Provider::Cursor.tools_for(crate::scheduling::TriggerKind::Human)
-                .into_iter().map(|(name,tool)| json!({"name":name,"description":tool.description,"inputSchema":tool.input_schema})).collect();
+                .into_iter().filter(|_| access.work_id().is_none()).map(|(name,tool)| json!({"name":name,"description":tool.description,"inputSchema":tool.input_schema})).collect();
             json!({"tools":tools})
         }
         "tools/call" => {

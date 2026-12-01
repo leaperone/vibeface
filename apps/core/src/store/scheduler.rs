@@ -2521,7 +2521,7 @@ fn admit_ended_from(
             TriggerKind::Schedule => SessionScope::Routine {
                 trigger: trigger.into(),
             },
-            TriggerKind::WorkResult | TriggerKind::Answer => {
+            TriggerKind::WorkResult | TriggerKind::Answer | TriggerKind::WorkQuestion => {
                 trigger_scope_from(connection, network, conversation, trigger)?
             }
             _ => SessionScope::Main,
@@ -3800,6 +3800,22 @@ pub(crate) fn chain_depth(
                 }
                 continue;
             }
+            // A question's turn is as deep as a result turn of the work that asked.
+            Ok(Trigger::WorkQuestion(question_id)) => {
+                let (_, work_id) = super::work_question::asked_work_from(
+                    connection,
+                    network,
+                    &conversation,
+                    question_id,
+                )?
+                .context("the work question is not stored here")?;
+                (conversation, trigger) = cause_from(connection, network, &work_id)?
+                    .context("the work is not stored here")?;
+                if matches!(Trigger::decode(&trigger), Ok(Trigger::Work(_))) {
+                    dispatched = dispatched.saturating_add(1);
+                }
+                continue;
+            }
             _ => bail!("unknown trigger {trigger}"),
         };
         return Ok(started.saturating_add(dispatched));
@@ -4058,6 +4074,17 @@ fn report_origin_from(
             Ok(Trigger::Work(work_id) | Trigger::Task(work_id)) => {
                 match cause_from(connection, network, work_id)? {
                     Some((_, cause)) => trigger = cause,
+                    None => return Ok(None),
+                }
+            }
+            Ok(Trigger::WorkQuestion(question_id)) => {
+                match super::work_question::asked_work_from(
+                    connection,
+                    network,
+                    conversation,
+                    question_id,
+                )? {
+                    Some((_, work_id)) => trigger = work_trigger(&work_id),
                     None => return Ok(None),
                 }
             }
@@ -4367,6 +4394,36 @@ pub(crate) fn admit_work_result_from(
         return queue_delivery_from(connection, network, conversation, &trigger).map(Some);
     }
     admit_report_from(connection, network, conversation, work_id)
+}
+
+/// A question a running work asked wakes the bot that dispatched it, in the session the work's
+/// result reports to and whatever the user chose about reports. Another Node's question waits in
+/// the outbox for the owner. Idempotent by the question's trigger.
+pub(crate) fn admit_work_question_from(
+    connection: &Connection,
+    network: &str,
+    local: &str,
+    conversation: &str,
+    question_id: &str,
+) -> Result<AdmissionReceipt> {
+    let trigger = work_question_trigger(question_id);
+    let owner = conversation_from(connection, network, conversation)?.and_then(|c| c.owner);
+    if owner.as_deref() != Some(local) {
+        return queue_delivery_from(connection, network, conversation, &trigger);
+    }
+    let (_, work_id) =
+        super::work_question::asked_work_from(connection, network, conversation, question_id)?
+            .context("the work question has not reached this device")?;
+    let reply_to = report_origin_from(connection, network, conversation, &work_trigger(&work_id))?
+        .map_or_else(|| question_id.to_owned(), |origin| origin.reply_to);
+    admit_from(
+        connection,
+        network,
+        conversation,
+        &trigger,
+        TriggerKind::WorkQuestion,
+        &reply_to,
+    )
 }
 
 /// The reply's status, the failure it shows, and its text when the turn said nothing. The

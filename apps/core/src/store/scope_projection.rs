@@ -262,6 +262,18 @@ fn target_from(
                     Source::Message(message.into())
                 }
                 Ok(Trigger::Work(work_id)) => Source::Work(work_id.into()),
+                // A work's question goes where its result goes.
+                Ok(Trigger::WorkQuestion(question_id)) => {
+                    match super::work_question::asked_work_from(
+                        connection,
+                        network,
+                        &conversation,
+                        question_id,
+                    )? {
+                        Some((_, work_id)) => Source::Work(work_id),
+                        None => return Ok(Destination::Unknown),
+                    }
+                }
                 Ok(Trigger::Assignment(assignment_id)) => {
                     let Some(assignment) =
                         workspace::workspace_assignment_from(connection, network, assignment_id)?

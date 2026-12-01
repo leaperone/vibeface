@@ -39,7 +39,7 @@ macro_rules! tools {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Tool { $($variant),+ }
         impl Tool {
-            pub const ALL: [Self; 40] = [$(Self::$variant),+];
+            pub const ALL: [Self; 42] = [$(Self::$variant),+];
             pub fn name(self) -> &'static str {
                 match self { $(Self::$variant => $name),+ }
             }
@@ -86,6 +86,9 @@ pub enum Effect {
     Wake,
     /// Changes a bot or creates one; only a turn the user's own message started gets these.
     Settings,
+    /// What a dispatched work may do about itself: leave a note, ask its dispatcher. No bot
+    /// turn is offered these, and a work's own access is offered nothing else.
+    Worker,
 }
 
 impl Effect {
@@ -95,7 +98,13 @@ impl Effect {
             Effect::Read | Effect::Work => true,
             Effect::Wake => kind != TriggerKind::AgentTask,
             Effect::Settings => kind == TriggerKind::Human,
+            Effect::Worker => false,
         }
+    }
+
+    /// Whether a dispatched work's own access is offered tools with this effect.
+    pub fn offered_to_work(self) -> bool {
+        self == Effect::Worker
     }
 }
 
@@ -489,6 +498,16 @@ impl Tool {
                 json!({"node":string()}),
                 &[],
             ),
+            Tool::WorkNote => (
+                "Leave a short progress note on this work. The bot that dispatched it and the user see it as the work's current progress.",
+                json!({"text":{"type":"string","minLength":1,"maxLength":crate::model::MAX_WORK_NOTE_CHARS}}),
+                &["text"],
+            ),
+            Tool::AskDispatcher => (
+                "Ask the bot that dispatched this work a question. It returns at once: the answer arrives later as a new message in this session.",
+                json!({"question":{"type":"string","minLength":1,"maxLength":crate::model::MAX_WORK_QUESTION_BYTES}}),
+                &["question"],
+            ),
             Tool::TrackWork | Tool::BindWork | Tool::WaitWork => return None,
         })
     }
@@ -851,6 +870,56 @@ mod tests {
         assert!(Tool::describe(json!({"tool":"dispatch_work"}), health, true).is_err());
         assert!(Tool::describe(json!({"tool":"read_logs"}), health, true).is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn a_dispatched_work_is_offered_only_its_two_tools_and_no_bot_turn_is_offered_them() {
+        let work_tools: Vec<_> = Tool::ALL
+            .into_iter()
+            .filter(|tool| tool.effect().offered_to_work())
+            .collect();
+        assert_eq!(work_tools, [Tool::WorkNote, Tool::AskDispatcher]);
+        for kind in [
+            TriggerKind::Human,
+            TriggerKind::Answer,
+            TriggerKind::WorkResult,
+            TriggerKind::AgentTask,
+            TriggerKind::WorkspaceTask,
+            TriggerKind::Schedule,
+            TriggerKind::BotMessage,
+            TriggerKind::WorkQuestion,
+        ] {
+            for tool in &work_tools {
+                assert!(!tool.effect().offered(kind), "{kind:?}");
+                assert!(!tool.catalog_visible(Some(kind), false), "{kind:?}");
+                assert!(!configs_for(kind, |_| true).contains_key(tool.name()));
+            }
+        }
+        assert!(!Tool::WorkNote.catalog_visible(None, false));
+        assert!(Tool::describe(json!({"tool":"ask_dispatcher"}), None, false).is_err());
+        // A question's turn dispatches the answer into the work's session, wakes like a result's
+        // turn and changes no settings.
+        assert!(Effect::Work.offered(TriggerKind::WorkQuestion));
+        assert!(Effect::Wake.offered(TriggerKind::WorkQuestion));
+        assert!(!Effect::Settings.offered(TriggerKind::WorkQuestion));
+        assert!(Tool::invocation("work_note", json!({"text":"reading"})).is_ok());
+        assert!(Tool::invocation("ask_dispatcher", json!({"question":"which branch?"})).is_ok());
+        for (name, args) in [
+            ("work_note", json!({})),
+            ("work_note", json!({"text":""})),
+            ("work_note", json!({"text":"x".repeat(501)})),
+            ("work_note", json!({"text":"a","work_id":"other"})),
+            (
+                "ask_dispatcher",
+                json!({"question":"q","conversation_id":"other"}),
+            ),
+            ("ask_dispatcher", json!({"question":"q".repeat(2001)})),
+        ] {
+            assert!(
+                Tool::invocation(name, args.clone()).is_err(),
+                "{name} {args}"
+            );
+        }
     }
 
     #[test]

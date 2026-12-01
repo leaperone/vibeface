@@ -238,7 +238,7 @@ export type ManagerJob = {
 }
 export type ScopeJob = {
   conversation_id: string; trigger: string; scope: SessionScope; state: JobState; sequence: number
-  kind: 'human' | 'answer' | 'work_result' | 'agent_task' | 'workspace_task' | 'schedule' | 'bot_message'
+  kind: 'human' | 'answer' | 'work_result' | 'agent_task' | 'workspace_task' | 'schedule' | 'bot_message' | 'work_question'
   lane: AgentLane; source_node: string; owner: string | null; message_id: string | null; reply_message_id: string
   hold_reason?: QueueHoldReason
 }

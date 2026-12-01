@@ -546,6 +546,7 @@ fn maximal_signed_work_events_measure_the_complete_history_response() -> Result<
             thread_id: None,
             turn_id: None,
             subagent: None,
+            question: None,
         },
         EventBody::WorkFinished {
             work_id: "maximal-work".into(),

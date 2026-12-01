@@ -27,6 +27,8 @@ pub enum TriggerKind {
     Schedule,
     /// Another bot's message to this one.
     BotMessage,
+    /// A work this conversation dispatched asks its dispatcher something while it runs.
+    WorkQuestion,
 }
 
 /// The source of a trigger, independent of the local session that owns its writer.
@@ -42,7 +44,7 @@ pub enum AgentLane {
 impl TriggerKind {
     pub const fn lane(self) -> AgentLane {
         match self {
-            Self::Human | Self::Answer | Self::WorkResult => AgentLane::Main,
+            Self::Human | Self::Answer | Self::WorkResult | Self::WorkQuestion => AgentLane::Main,
             Self::AgentTask | Self::WorkspaceTask => AgentLane::Task,
             Self::Schedule => AgentLane::ScheduleRoutine,
             Self::BotMessage => AgentLane::BotMessage,
@@ -59,6 +61,7 @@ impl TriggerKind {
                 | Self::WorkspaceTask
                 | Self::Schedule
                 | Self::BotMessage
+                | Self::WorkQuestion
         )
     }
 }
@@ -159,16 +162,18 @@ pub(crate) enum TriggerTag {
     Assignment,
     BotMessage,
     Schedule,
+    WorkQuestion,
 }
 
 impl TriggerTag {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Message,
         Self::Work,
         Self::Task,
         Self::Assignment,
         Self::BotMessage,
         Self::Schedule,
+        Self::WorkQuestion,
     ];
 
     fn name(self) -> &'static str {
@@ -179,6 +184,7 @@ impl TriggerTag {
             Self::Assignment => "assignment",
             Self::BotMessage => "bot_message",
             Self::Schedule => "schedule",
+            Self::WorkQuestion => "work_question",
         }
     }
 
@@ -189,7 +195,7 @@ impl TriggerTag {
     pub(crate) fn allows_peer_delivery(self) -> bool {
         matches!(
             self,
-            Self::Message | Self::Work | Self::Assignment | Self::BotMessage
+            Self::Message | Self::Work | Self::Assignment | Self::BotMessage | Self::WorkQuestion
         )
     }
 }
@@ -201,7 +207,12 @@ pub(crate) enum Trigger<'a> {
     Task(&'a str),
     Assignment(&'a str),
     BotMessage(&'a str),
-    Schedule { id: &'a str, slot_ms: i64 },
+    Schedule {
+        id: &'a str,
+        slot_ms: i64,
+    },
+    /// The ID of a question a dispatched work asked; see `WorkQuestion::id`.
+    WorkQuestion(&'a str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -231,6 +242,7 @@ impl<'a> Trigger<'a> {
             TriggerTag::Task => Self::Task(id()?),
             TriggerTag::Assignment => Self::Assignment(id()?),
             TriggerTag::BotMessage => Self::BotMessage(id()?),
+            TriggerTag::WorkQuestion => Self::WorkQuestion(id()?),
             TriggerTag::Schedule => {
                 let (id, slot) = value.split_once(':').ok_or(TriggerError::InvalidSchedule)?;
                 vibeface_protocol::validate_id(id).map_err(|_| TriggerError::InvalidSchedule)?;
@@ -251,6 +263,7 @@ impl<'a> Trigger<'a> {
             Self::Assignment(id) => (TriggerTag::Assignment, id),
             Self::BotMessage(id) => (TriggerTag::BotMessage, id),
             Self::Schedule { id, .. } => (TriggerTag::Schedule, id),
+            Self::WorkQuestion(id) => (TriggerTag::WorkQuestion, id),
         }
     }
 
@@ -346,6 +359,11 @@ pub(crate) fn task_work_signal<'a>(
 /// A message another bot wrote to this conversation.
 pub fn bot_message_trigger(message_id: &str) -> String {
     Trigger::BotMessage(message_id).to_string()
+}
+
+/// A question a dispatched work asked the bot that dispatched it.
+pub fn work_question_trigger(question_id: &str) -> String {
+    Trigger::WorkQuestion(question_id).to_string()
 }
 
 /// The schedule IDs of the Node's health reminders; a bot's own schedules start `schedule-`.
@@ -1017,6 +1035,7 @@ mod lane_tests {
             ("task:ID_1.foo", Trigger::Task("ID_1.foo")),
             ("assignment:ID_1.foo", Trigger::Assignment("ID_1.foo")),
             ("bot_message:ID_1.foo", Trigger::BotMessage("ID_1.foo")),
+            ("work_question:ID_1.foo", Trigger::WorkQuestion("ID_1.foo")),
             (
                 "schedule:ID_1.foo:0",
                 Trigger::Schedule {
@@ -1105,5 +1124,10 @@ mod lane_tests {
         assert_eq!(TriggerKind::AgentTask.lane(), AgentLane::Task);
         assert_eq!(TriggerKind::Schedule.lane(), AgentLane::ScheduleRoutine);
         assert_eq!(TriggerKind::BotMessage.lane(), AgentLane::BotMessage);
+        assert_eq!(TriggerKind::WorkQuestion.lane(), AgentLane::Main);
+        assert_eq!(
+            serde_json::to_value(TriggerKind::WorkQuestion).unwrap(),
+            "work_question"
+        );
     }
 }

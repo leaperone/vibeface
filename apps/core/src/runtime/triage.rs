@@ -39,6 +39,11 @@ const BATCH: usize = 20;
 /// A batch can name up to `BATCH` bots, so each one's part of the prompt stays small.
 const BOT_INSTRUCTIONS_BYTES: usize = 1000;
 const BOT_NOTES_BYTES: usize = 1000;
+/// A bot whose session holds a request is decided for with its whole instructions, while the
+/// batch has this much room for them; a bot past it gets the start, like the others.
+const HELD_INSTRUCTIONS_BYTES: usize = 2 * crate::model::MAX_INSTRUCTIONS_BYTES;
+/// How much of its work's dispatch prompt an event with a held request carries.
+const WORK_PROMPT_BYTES: usize = 2000;
 const SCAN_EVERY: Duration = Duration::from_secs(300);
 const SCAN_WINDOW_MS: i64 = 24 * 3600 * 1000;
 const SEEN_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
@@ -644,9 +649,50 @@ fn own_turn(store: &crate::store::Store, event: &SealedAgentEvent) -> Result<boo
                 .is_some()))
 }
 
-/// What the coordination Agent knows of a bot: the start of its instructions and its newest
-/// notes that fit, each within its own byte budget.
-fn bot_context(bot: &crate::model::Bot, notes: &[crate::model::MemoryEntry]) -> Value {
+/// The bots of a batch as the coordination Agent sees them. `held` marks a bot one of whose
+/// sessions holds a request: its instructions come whole while `HELD_INSTRUCTIONS_BYTES` lasts.
+fn bot_contexts(bots: &[(crate::model::Bot, Vec<crate::model::MemoryEntry>, bool)]) -> Vec<Value> {
+    let mut room = HELD_INSTRUCTIONS_BYTES;
+    bots.iter()
+        .map(|(bot, notes, held)| {
+            let whole = *held && bot.instructions.len() <= room;
+            if whole {
+                room -= bot.instructions.len();
+            }
+            bot_context(
+                bot,
+                notes,
+                if whole {
+                    crate::model::MAX_INSTRUCTIONS_BYTES
+                } else {
+                    BOT_INSTRUCTIONS_BYTES
+                },
+            )
+        })
+        .collect()
+}
+
+/// The work a bot dispatched into `session`, for an event of that session: the one still
+/// open, else the newest. Its title and prompt say what the session was asked to do.
+fn work_context(works: &[crate::model::WorkProjection], session: &str) -> Option<Value> {
+    works
+        .iter()
+        .filter(|work| work.thread_id.as_deref() == Some(session))
+        .max_by_key(|work| (work.outcome.is_none(), work.dispatched_at_ms))
+        .map(|work| {
+            json!({"work_id":work.work_id,"title":work.title,
+                "prompt":crate::scheduler::prefix(&work.prompt, WORK_PROMPT_BYTES),
+                "prompt_truncated":work.prompt.len() > WORK_PROMPT_BYTES})
+        })
+}
+
+/// What the coordination Agent knows of a bot: its instructions within `instructions_bytes`
+/// and its newest notes that fit their own byte budget.
+fn bot_context(
+    bot: &crate::model::Bot,
+    notes: &[crate::model::MemoryEntry],
+    instructions_bytes: usize,
+) -> Value {
     let mut left = BOT_NOTES_BYTES;
     let kept: Vec<&str> = notes
         .iter()
@@ -661,7 +707,8 @@ fn bot_context(bot: &crate::model::Bot, notes: &[crate::model::MemoryEntry]) -> 
         })
         .collect();
     json!({"conversation_id":bot.conversation_id,"name":bot.name,
-        "instructions":crate::scheduler::prefix(&bot.instructions, BOT_INSTRUCTIONS_BYTES),
+        "instructions":crate::scheduler::prefix(&bot.instructions, instructions_bytes),
+        "instructions_truncated":bot.instructions.len() > instructions_bytes,
         "memory":kept,"memory_omitted":notes.len() - kept.len()})
 }
 
@@ -2083,8 +2130,7 @@ impl Runtime {
                 .store
                 .call("triage.prepare_offer", move |store| {
                     let mut offered = Vec::new();
-                    let mut bots = Vec::new();
-                    let mut seen = HashSet::new();
+                    let mut bots: Vec<(crate::model::Bot, Vec<_>, bool)> = Vec::new();
                     for event in &events {
                         let owner = owner(store, &network, event)?;
                         let bot = match &owner {
@@ -2098,18 +2144,34 @@ impl Runtime {
                             }
                             (None, None) => None,
                         };
-                        if let Some(bot) = bot
-                            && seen.insert(bot.conversation_id.clone())
-                        {
-                            let notes = store.memories(&network, &bot.conversation_id)?;
-                            bots.push(bot_context(&bot, &notes));
+                        // A held request is decided with the bot's whole instructions and
+                        // the task its session was given in view.
+                        let held = event.request_id().is_some();
+                        if let Some(bot) = bot {
+                            match bots
+                                .iter_mut()
+                                .find(|(known, ..)| known.conversation_id == bot.conversation_id)
+                            {
+                                Some(known) => known.2 |= held,
+                                None => {
+                                    let notes = store.memories(&network, &bot.conversation_id)?;
+                                    bots.push((bot, notes, held));
+                                }
+                            }
                         }
+                        let work = match &owner {
+                            Some(scope) if held => work_context(
+                                &store.works(&network, scope)?,
+                                &event.observation().session_id,
+                            ),
+                            _ => None,
+                        };
                         offered.push((
                             shared_event(event, &roots),
-                            json!({"conversation_id":owner,"name":name}),
+                            json!({"conversation_id":owner,"name":name,"work":work}),
                         ));
                     }
-                    Ok((offered, bots))
+                    Ok((offered, bot_contexts(&bots)))
                 })
                 .await
                 .map_err(manager::ManagerError::not_started)?;

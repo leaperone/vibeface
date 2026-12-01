@@ -714,6 +714,7 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
             work_id,
             turn_id,
             subagent,
+            question,
             ..
         } => {
             id(work_id)?;
@@ -722,6 +723,20 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
                     .as_deref()
                     .context("subagent progress requires a work attempt")?)?;
                 subagent.validate().map_err(anyhow::Error::msg)?;
+            }
+            if let Some(question) = question {
+                ensure!(
+                    subagent.is_none()
+                        && question.question_id
+                            == crate::model::WorkQuestion::id(work_id, &question.text),
+                    "a work question is named by its work and text"
+                );
+                ensure!(
+                    !question.text.trim().is_empty()
+                        && question.text.len() <= crate::model::MAX_WORK_QUESTION_BYTES,
+                    "a work question is 1-{} bytes",
+                    crate::model::MAX_WORK_QUESTION_BYTES
+                );
             }
         }
         EventBody::WorkFinished { work_id, .. } => id(work_id)?,

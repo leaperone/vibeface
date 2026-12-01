@@ -1898,11 +1898,18 @@ impl Executor for Opencode {
                 self.switch_model(&conn, &session, &model).await?;
             }
             let message = work_message(id);
-            let mut body = json!({"id":message,"text":work.prompt});
+            // The session's Shell environment is replaced for each work, so it carries this
+            // work's own access and nothing of the work before it.
+            let access = node.work_launch(id);
+            let mut body = json!({"id":message,"text":match &access {
+                Some(access) => access.prompt(&work.prompt),
+                None => work.prompt.clone(),
+            }});
             if !files.is_empty() {
                 body["files"] = json!(files);
             }
-            if let Err(error) = self.environment(&conn, &session, &BTreeMap::new()).await {
+            let tool_env = access.map(|access| access.env).unwrap_or_default();
+            if let Err(error) = self.environment(&conn, &session, &tool_env).await {
                 return reject(ExecFailure::new(
                     FailureKind::Transport,
                     format!("opencode: {error:#}"),

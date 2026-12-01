@@ -153,13 +153,19 @@ impl Runtime {
         args: &Value,
     ) -> Result<bool> {
         let error = match self.work_start_lease(network, work, thread).await {
-            Ok(_lease) => match executor
-                .start_or_resume(self, network, work, thread, args)
-                .await
-            {
-                Ok(may_send) => return Ok(may_send),
-                Err(error) => error,
-            },
+            Ok(_lease) => {
+                self.grant_work_access(network, work, thread).await;
+                match executor
+                    .start_or_resume(self, network, work, thread, args)
+                    .await
+                {
+                    Ok(may_send) => return Ok(may_send),
+                    Err(error) => {
+                        self.revoke_work_access(&work.work_id).await;
+                        error
+                    }
+                }
+            }
             Err(error) => {
                 let (work_id, original_thread) = (work.work_id.clone(), work.thread.clone());
                 let not_started = self.store.call("executor.not_started", move |store| Ok( !store.work_native_submission_reserved(&work_id)?

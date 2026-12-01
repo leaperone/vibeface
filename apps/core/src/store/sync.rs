@@ -393,8 +393,22 @@ impl Store {
                     message_id,
                 )?
             }
+            Ok(Trigger::WorkQuestion(question_id)) => {
+                if super::work_question::asked_work_from(&tx, network, conversation, question_id)?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                super::scheduler::admit_work_question_from(
+                    &tx,
+                    network,
+                    local,
+                    conversation,
+                    question_id,
+                )?
+            }
             _ => anyhow::bail!(AdmissionRejected::new(
-                "only user and bot messages, assignments and work results are delivered"
+                "only user and bot messages, assignments, work results and work questions are delivered"
             )),
         };
         tx.commit()?;

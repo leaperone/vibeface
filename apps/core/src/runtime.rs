@@ -54,6 +54,7 @@ mod scheduler_history;
 mod settings;
 mod triage;
 mod work;
+mod work_access;
 mod work_input;
 mod workspace;
 pub(crate) use cursor::record_reply as record_cursor_reply;
@@ -160,6 +161,12 @@ pub enum AgentAccess {
         conversation_id: String,
     },
     Invocation(RegisteredInvocation),
+    /// A dispatched work's own access: its two tools, while that work runs here.
+    Work {
+        network_id: String,
+        conversation_id: String,
+        work_id: String,
+    },
 }
 
 impl Access {
@@ -192,7 +199,7 @@ impl Access {
 impl AgentAccess {
     pub fn network_id(&self) -> &str {
         match self {
-            Self::ReadOnly { network_id, .. } => network_id,
+            Self::ReadOnly { network_id, .. } | Self::Work { network_id, .. } => network_id,
             Self::Invocation(invocation) => invocation.network_id(),
         }
     }
@@ -201,6 +208,9 @@ impl AgentAccess {
         match self {
             Self::ReadOnly {
                 conversation_id, ..
+            }
+            | Self::Work {
+                conversation_id, ..
             } => conversation_id,
             Self::Invocation(invocation) => invocation.conversation_id(),
         }
@@ -208,8 +218,16 @@ impl AgentAccess {
 
     fn invocation(&self) -> Option<&RegisteredInvocation> {
         match self {
-            Self::ReadOnly { .. } => None,
+            Self::ReadOnly { .. } | Self::Work { .. } => None,
             Self::Invocation(invocation) => Some(invocation),
+        }
+    }
+
+    /// The work whose own access this is.
+    pub fn work_id(&self) -> Option<&str> {
+        match self {
+            Self::Work { work_id, .. } => Some(work_id),
+            Self::ReadOnly { .. } | Self::Invocation(_) => None,
         }
     }
 }
@@ -391,6 +409,7 @@ pub struct Runtime {
     outbox_wakeup: tokio::sync::Notify,
     pub events: broadcast::Sender<Update>,
     pub agent_tokens: Mutex<HashMap<String, AgentAccess>>,
+    work_grants: std::sync::Mutex<work_access::WorkGrants>,
     pub(crate) manager_controls: Mutex<HashMap<String, Arc<manager_control::ActiveManager>>>,
     #[cfg(test)]
     pub(crate) claim_to_start_barrier:
@@ -674,6 +693,7 @@ impl Runtime {
             outbox_wakeup: tokio::sync::Notify::new(),
             events,
             agent_tokens: Mutex::new(HashMap::new()),
+            work_grants: Default::default(),
             manager_controls: Mutex::new(HashMap::new()),
             #[cfg(test)]
             claim_to_start_barrier: std::sync::Mutex::new(None),
@@ -1253,6 +1273,9 @@ impl Runtime {
                 Some(self.manager_tool_lease(invocation).await?)
             }
             Access::User { .. } | Access::Agent(AgentAccess::ReadOnly { .. }) => None,
+            Access::Agent(AgentAccess::Work { .. }) => {
+                bail!("a dispatched work reads nothing through the Node")
+            }
         };
         self.rpc_inner(access, input).await
     }

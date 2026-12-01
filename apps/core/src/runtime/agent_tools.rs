@@ -154,6 +154,9 @@ impl Runtime {
         args: Value,
         stage: &mut FailureStage,
     ) -> Result<ToolOutcome> {
+        if access.work_id().is_some() {
+            return self.run_work_tool(&access, tool, &args, stage).await;
+        }
         let _work = self.maintenance.enter()?;
         let scope = access.conversation_id().to_owned();
         self.require_conversation(access.network_id(), &scope)
@@ -309,6 +312,9 @@ impl Runtime {
             Tool::Search => Tool::search(args, kind, health_turn),
             Tool::Describe => Tool::describe(args, kind, health_turn),
             Tool::Call => unreachable!("discovery calls are resolved before admission"),
+            Tool::WorkNote | Tool::AskDispatcher => {
+                bail!("{name} belongs to a dispatched work's own access")
+            }
             Tool::HistorySearch | Tool::HistoryRead => {
                 self.agent_history(&access, &scope, tool, &args).await
             }
@@ -1562,13 +1568,19 @@ impl Runtime {
             } else {
                 None
             };
+            // Only the sender of a new thread gets the work's own access, to start it with.
+            let work_access = may_send
+                .then(|| self.work_launch(&record.work_id))
+                .flatten()
+                .filter(|_| thread.is_none())
+                .map(|launch| json!({"env":launch.env,"guide":launch.guide}));
             Ok(work_execution(&record.state)
                 .with(Approval::Unknown)
                 .result(
                     json!({"work_id":record.work_id,"call_ref":call_ref,"state":record.state,
             "expected_turn_id":expected_turn_id,
             "may_send":may_send,"send_by_ms":record.send_by_ms,"cwd":spec.cwd,"thread_id":thread,
-            "model":spec.model,"resolved":spec.resolved}),
+            "model":spec.model,"resolved":spec.resolved,"work_access":work_access}),
                 ))
         }
         .await
