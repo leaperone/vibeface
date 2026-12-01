@@ -45,12 +45,25 @@ jobs:
           out=Path(sys.argv[1])
           uri,name,size,*_=next(shlex.split(x) for x in (out/"plan.txt").read_text().splitlines()
               if x.startswith("'") and shlex.split(x)[1].startswith("mesa-vulkan-drivers_"))
-          link=urlsplit(uri)
-          assert link.scheme in ("http","https") and not link.query and not link.fragment
-          assert link.netloc in {"azure.archive.ubuntu.com","us-west-2.ec2.archive.ubuntu.com","archive.ubuntu.com","security.ubuntu.com"}
-          assert link.path.startswith("/ubuntu/pool/") and ".." not in unquote(link.path).split("/")
-          assert link.netloc != "archive.ubuntu.com", "default origin and proposed origin must differ"
-          filename=unquote(link.path).removeprefix("/ubuntu/")
+          logical=urlsplit(uri)
+          assert not logical.query and not logical.fragment
+          prefix, pool, suffix=logical.path.partition("/pool/")
+          assert pool and ".." not in unquote(suffix).split("/")
+          if logical.scheme=="mirror+file":
+              mirrors=Path(unquote(prefix)).resolve(strict=True)
+              assert mirrors.is_relative_to("/etc/apt") and mirrors.is_file()
+              link=urlsplit(next(line.split()[0] for line in mirrors.read_text().splitlines()
+                                if line.strip() and not line.lstrip().startswith("#")))
+          else:
+              assert prefix=="/ubuntu"
+              link=logical
+          origin=link.netloc
+          allowed={"azure.archive.ubuntu.com","us-west-2.ec2.archive.ubuntu.com","archive.ubuntu.com","security.ubuntu.com"}
+          assert link.scheme in ("http","https") and origin in allowed, f"unsupported APT URI scheme: {logical.scheme}"
+          assert not link.query and not link.fragment
+          assert origin!="archive.ubuntu.com", "configured first origin and proposed origin must differ"
+          filename="pool/"+unquote(suffix)
+          url_path="/ubuntu/pool/"+suffix
           signed=[dict(line.split(": ",1) for line in block.splitlines() if re.match(r"^[A-Za-z0-9-]+: ",line))
                   for block in (out/"signed-metadata.txt").read_text().split("\n\n")]
           identities={f["SHA256"] for f in signed if f.get("Filename")==filename and f.get("Size")==size}
@@ -58,7 +71,8 @@ jobs:
           assert re.fullmatch(r"[a-f0-9]{64}",expected)
           first=os.environ["FIRST"]
           assert first in ("stock","official")
-          urls={"stock":uri,"official":urlunsplit((link.scheme,"archive.ubuntu.com",link.path,"",""))}
+          urls={"stock":urlunsplit((link.scheme,origin,url_path,"","")),
+                "official":urlunsplit((link.scheme,"archive.ubuntu.com",url_path,"",""))}
           rows=[]
           for arm in (first, "stock" if first=="official" else "official"):
               payload=out/(arm+".deb")
@@ -74,7 +88,7 @@ jobs:
                   rows.append({"arm":arm,"ok":ok,"curl_exit":r.returncode,"timings":r.stdout.split()})
               finally:
                   payload.unlink(missing_ok=True)
-          result={"default_origin":link.netloc,"protocol":link.scheme,"package":name,"bytes":int(size),
+          result={"default_origin":origin,"apt_uri_scheme":logical.scheme,"protocol":link.scheme,"package":name,"bytes":int(size),
                   "expected_sha256":expected,"fields":["http","dns_s","connect_s","ttfb_s","total_s","bytes"],"arms":rows}
           (out/"result.json").write_text(json.dumps(result,indent=2)+"\n")
           print("Ubuntu apt mirror pair: "+json.dumps(result))
