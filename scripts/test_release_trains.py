@@ -98,6 +98,24 @@ class ReleaseTrains(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no scheduled release'):
             hourly.reconcile_app('www', 'a' * 40, '2026111802', {}, None)
 
+    def test_manual_web_release_requires_green_dispatch_and_only_reconciles_app(self):
+        now = datetime.fromisoformat('2026-12-01T09:00:00Z')
+        base = 'a' * 40
+        with (patch.object(hourly, 'require_coordinator_context'), patch.object(release_context, 'git'),
+              patch.object(hourly, 'green_main', return_value=base),
+              patch.object(hourly, 'latest_release_tags', return_value={}) as latest,
+              patch.object(hourly, 'reconcile_app', return_value={'status': 'dispatched', 'tag': 'test'}) as reconcile,
+              patch.dict(os.environ, {'GITHUB_SHA': base, 'GITHUB_EVENT_NAME': 'workflow_dispatch'}),
+              patch('sys.stdout', new_callable=StringIO)):
+            self.assertEqual(set(hourly.run_hourly(now, 'app')), {'app'})
+            latest.assert_called_once_with(('app',))
+            reconcile.assert_called_once_with('app', base, '2026120109', {}, None)
+            with self.assertRaisesRegex(ValueError, 'daily coordinator owns'):
+                hourly.run_hourly(datetime.fromisoformat('2026-12-01T02:10:00Z'), 'app')
+            with patch.dict(os.environ, {'GITHUB_SHA': 'b' * 40}), self.assertRaisesRegex(ValueError, 'successful push CI'):
+                hourly.run_hourly(now, 'app')
+            reconcile.assert_called_once()
+
     def test_coordinator_requires_the_release_app_tag_token(self):
         with patch.dict(os.environ, {'GH_TOKEN': 'offline', 'GITHUB_REPOSITORY': hourly.REPO,
                                      'GITHUB_REF': 'refs/heads/main', 'RELEASE_TAG_TOKEN': ''}, clear=True):

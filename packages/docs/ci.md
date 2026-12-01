@@ -23,7 +23,7 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 | --- | --- | --- | --- |
 | `ci.yml` | CI / Core | main push、merge queue、手动、复用调用 | 自动按累计差异选核心检查；手动与复用调用执行扩展检查 |
 | `hourly.yml` | Release / Core Hourly | UTC 每小时 17 分、成功的 main push CI 完成后、手动 | 仅对账 Core，按输入变化发布 Hourly Tag |
-| `daily.yml` | Release / Clients Daily | 洛杉矶时间每日 18:00（含夏令时） | 启动客户端批次，构建完成时间可能更晚 |
+| `daily.yml` | Release / Clients Daily | 洛杉矶时间每日 18:00（含夏令时）、手动 | 定时启动客户端批次；手动只发布 Web App |
 | `release-core.yml` | Release / Core | `core-v*` push、手动 | 四平台 Core；完整发布后自动部署公共 Node |
 | `release-app.yml` | Release / Web App | `app-v*` push、手动 | 静态 Web App；完整发布后自动部署 App |
 | `release.yml` | Release / CLI | `cli-v*` push、手动 | 四平台 CLI 运行包，消费精确 Core、App 依赖；完整发布后分发同版本 npm 包 |
@@ -140,7 +140,7 @@ python3 scripts/check-delivery.py --sandbox
 
 ## 定期、手动和发布检查
 
-`hourly.yml` 在 UTC 每小时 17 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 仅在洛杉矶时间每日 18:00 定时启动客户端批次。批次固定通过 main push CI 的源码和 UTC 小时版本后缀，继续使用 Hourly 渠道。
+`hourly.yml` 在 UTC 每小时 17 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 在洛杉矶时间每日 18:00 定时启动客户端批次。批次固定通过 main push CI 的源码和 UTC 小时版本后缀，继续使用 Hourly 渠道。手动执行 `gh workflow run daily.yml --ref main` 只对账 Web App，不发布 CLI、Desktop 或 Mobile。目标 main 提交须通过 push CI；每日 18:00 所在小时保留给定时批次。
 
 协调器用 `vibeface-release` GitHub App 的短期 token（仓库变量 `VIBEFACE_RELEASE_APP_ID`、secret `VIBEFACE_RELEASE_APP_PRIVATE_KEY`，仅 contents/workflows 写权限）推送生成的 tag，其余 API 与派发仍用 `GITHUB_TOKEN`；tag 推送触发的发布运行会被复用，不重复派发。
 

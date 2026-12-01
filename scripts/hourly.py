@@ -256,13 +256,21 @@ def reconcile_app(app, base, batch, pins, previous_tag):
     return {'status': 'dispatched', 'tag': tag, 'runs': [r['html_url'] for r in runs]}
 
 
-def run_hourly(now):
+def run_hourly(now, app='core'):
     require_coordinator_context()
     batch = now.astimezone(datetime.timezone.utc).strftime('%Y%m%d%H')
     release_context.git('fetch', '--quiet', 'origin', 'main', '--tags')
     base = green_main()
-    previous = latest_release_tags(('core',))
-    outcomes = {'core': reconcile_app('core', base, batch, {}, previous.get('core'))}
+    if app == 'app':
+        release_format.require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+                               and base == os.environ.get('GITHUB_SHA'), 'manual Web release needs successful push CI on the dispatched main commit')
+        release_format.require(now.astimezone(ZoneInfo(CLIENT_TIME_ZONE)).hour != CLIENT_RELEASE_HOUR,
+                               'the daily coordinator owns this release hour')
+    previous = latest_release_tags((app,))
+    outcomes = {app: reconcile_app(app, base, batch, {}, previous.get(app))}
+    if app == 'app':
+        release_format.require(outcomes[app]['status'] in PENDING | {'unchanged'},
+                               f"Web release not dispatched: {outcomes[app]['status']} ({outcomes[app]['tag']})")
     print(json.dumps({'batch': batch, 'main_commit': base, 'applications': outcomes}, indent=2))
     return outcomes
 
@@ -436,6 +444,8 @@ def main():
     args = parser.parse_args()
     if args.self_test:
         self_test()
+    elif args.clients and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
+        run_hourly(datetime.datetime.now(datetime.timezone.utc), 'app')
     elif args.clients:
         run_clients()
     else:
