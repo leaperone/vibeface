@@ -450,12 +450,12 @@ impl Store {
         Ok(last)
     }
 
-    /// What the bot of `conversation` wrote to other bots, oldest first.
-    pub fn sent_bot_messages(
+    /// What the bot of `conversation` wrote to other bots, oldest first, each with its event.
+    fn sent_bot_rows(
         &self,
         network: &str,
         conversation: &str,
-    ) -> Result<Vec<SentBotMessage>> {
+    ) -> Result<Vec<(SentBotMessage, String)>> {
         let mut statement = self.connection.prepare(
             "SELECT m.message_id,m.conversation_id,m.text,m.created_at_ms,
                 (SELECT r.message_id FROM messages r WHERE r.network_id=?1 AND r.conversation_id=?2
@@ -480,43 +480,58 @@ impl Store {
                 r.get::<_, String>(5)?,
             ))
         })?;
-        rows.map(|row| -> Result<SentBotMessage> {
-            let (mut message, hash) = row?;
-            if let Some(EventBody::BotMessaged { cause, .. }) =
-                log::event_from(&self.connection, network, &hash)?.map(|event| event.body)
-            {
-                message.trigger = cause;
-            }
-            Ok(message)
-        })
-        .collect()
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// What the main session of `conversation` wrote to other bots, oldest first, and how many
-    /// other messages it sent from turns not known to be its main session's.
+    /// What the bot of `conversation` wrote to other bots, oldest first.
+    pub fn sent_bot_messages(
+        &self,
+        network: &str,
+        conversation: &str,
+    ) -> Result<Vec<SentBotMessage>> {
+        Ok(self
+            .sent_bot_rows(network, conversation)?
+            .into_iter()
+            .map(|(message, _)| message)
+            .collect())
+    }
+
+    /// The newest `limit` messages the main session of `conversation` wrote to other bots,
+    /// oldest first, each under the turn that sent it, and how many others it sent: older ones,
+    /// and those from turns not known to be its main session's.
     pub fn main_sent_bot_messages(
         &self,
         network: &str,
         conversation: &str,
+        limit: usize,
     ) -> Result<(Vec<SentBotMessage>, usize)> {
+        let rows = self.sent_bot_rows(network, conversation)?;
+        let total = rows.len();
         let mut main = Vec::new();
-        let mut omitted = 0;
-        for message in self.sent_bot_messages(network, conversation)? {
-            let is_main = match &message.trigger {
-                Some(trigger) => super::scope_projection::trigger_is_main_from(
-                    &self.connection,
-                    network,
-                    conversation,
-                    trigger,
-                )?,
-                None => false,
+        // Newest first, so only the rows that can be listed are decoded.
+        for (mut message, hash) in rows.into_iter().rev() {
+            if main.len() == limit {
+                break;
+            }
+            let Some(EventBody::BotMessaged {
+                cause: Some(trigger),
+                ..
+            }) = log::event_from(&self.connection, network, &hash)?.map(|event| event.body)
+            else {
+                continue;
             };
-            if is_main {
+            if super::scope_projection::trigger_is_main_from(
+                &self.connection,
+                network,
+                conversation,
+                &trigger,
+            )? {
+                message.trigger = Some(trigger);
                 main.push(message);
-            } else {
-                omitted += 1;
             }
         }
+        main.reverse();
+        let omitted = total - main.len();
         Ok((main, omitted))
     }
 

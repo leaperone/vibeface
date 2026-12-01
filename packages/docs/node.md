@@ -122,7 +122,7 @@ Bot 通过本机 `vibeface tool` 命令调用限定到当前网络和聊天的�
 |---|---|---|---|
 | Claude Code | `claude` | 先用私有登录；明确未登录时借用本机 CLI 访问令牌，或使用现有认证环境。**AI 服务** 提供带私有 `CLAUDE_CONFIG_DIR` 的 `claude auth login` | 每轮和每个任务一个 `claude -p` 进程，`bypassPermissions` |
 | pi | npm 包 `@earendil-works/pi-coding-agent` 的 `pi` | pi 里的 `/login`，或所用服务的密钥变量 | 每轮和每个任务一个 `pi --mode rpc --no-extensions` 进程 |
-| opencode | `opencode` | **AI 服务** 提供带私有 XDG 与 DB 路径的 `opencode --standalone auth login`，或现有认证环境 | 回环地址上的一个 `opencode serve`；Node 建的会话允许全部工具、拒绝提问，规则排在本人配置之后。子 Agent 的会话不带这些规则 |
+| opencode | `opencode` | **AI 服务** 提供带私有 XDG 与 DB 路径的 `opencode --standalone auth login`，或现有认证环境 | 回环地址上的一个 `opencode serve`；Node 建的会话允许全部工具、拒绝提问，规则排在本人配置之后。Bot 的常驻指令写入会话指令条目（`PUT /api/experimental/session/{id}/instructions/entries/vibeface`），每个会话写一次，压缩上下文不丢；opencode 不支持该接口时回合失败并提示升级。子 Agent 的会话不带这些规则 |
 
 #### opencode 自定义模型服务
 

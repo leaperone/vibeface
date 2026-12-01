@@ -1716,7 +1716,7 @@ fn the_chat_lists_what_its_main_session_sent_under_its_turn() -> Result<()> {
         None,
         11,
     )?;
-    let (sent, omitted) = origin.main_sent_bot_messages(&net.network, "c")?;
+    let (sent, omitted) = origin.main_sent_bot_messages(&net.network, "c", 50)?;
     assert_eq!(
         sent.iter()
             .map(|row| (row.message_id.as_str(), row.trigger.as_deref()))
@@ -1725,5 +1725,11 @@ fn the_chat_lists_what_its_main_session_sent_under_its_turn() -> Result<()> {
         "the main session's message carries the turn that sent it"
     );
     assert_eq!(omitted, 1, "a task session's message is only counted");
+    let (none, beyond) = origin.main_sent_bot_messages(&net.network, "c", 0)?;
+    assert_eq!(
+        (none.len(), beyond),
+        (0, 2),
+        "past the limit a message is only counted"
+    );
     Ok(())
 }

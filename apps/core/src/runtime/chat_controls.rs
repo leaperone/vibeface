@@ -407,7 +407,7 @@ impl Runtime {
                     let changes = store.conversation_changes_page(network, scope, None, 50)?;
                     let overwritten =
                         store.conversation_overwritten_page(network, scope, None, 50)?;
-                    let sent = store.main_sent_bot_messages(network, scope)?;
+                    let sent = store.main_sent_bot_messages(network, scope, 50)?;
                     let questions = store.conversation_questions_page(network, scope, None, 50)?;
                     let sessions = store.conversation_sessions_page(network, scope, None, 50)?;
                     let skills = store.conversation_skills_page(network, scope, None, 50)?;

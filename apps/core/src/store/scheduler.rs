@@ -3778,9 +3778,9 @@ pub(crate) fn live_schedule(
 
 /// How many automatic wakes led to the turn of `trigger`: none for the user's own message, an
 /// answer or a routing turn; a schedule's own depth; a bot message's hops; and for a work, the
-/// depth of the turn that dispatched it, one more when that turn was itself a work's result. So a
-/// dispatch in a turn the user started begins a new chain, and each follow-up a result turn
-/// dispatches on its own counts.
+/// depth of the turn that dispatched it, one more when a work woke that turn (its result or its
+/// question). So a dispatch in a turn the user started begins a new chain, and each follow-up a
+/// result or question turn dispatches on its own counts.
 pub(crate) fn chain_depth(
     connection: &Connection,
     network: &str,
