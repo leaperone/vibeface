@@ -1,0 +1,89 @@
+name: Trial / Ubuntu apt mirror throughput
+on:
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/_ubuntu-apt-mirror-trial.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'perf/ubuntu-apt-mirror-trial'
+    name: Ubuntu apt mirror pair ${{ matrix.pair }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pair: 1, first: stock}
+          - {pair: 2, first: official}
+          - {pair: 3, first: stock}
+          - {pair: 4, first: official}
+          - {pair: 5, first: stock}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/ubuntu-apt
+        with: {apply: 'true'}
+      - name: Compare one signed package on the same runner
+        shell: bash
+        env:
+          FIRST: ${{ matrix.first }}
+        run: |
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          out="$PWD/.artifacts/ubuntu-apt-mirror-trial"
+          mkdir -p "$out"
+          sudo apt-get update -qq
+          sudo apt-get --print-uris --download-only --reinstall -y --no-install-recommends install mesa-vulkan-drivers | tee "$out/plan.txt" >/dev/null
+          apt-cache show mesa-vulkan-drivers > "$out/signed-metadata.txt"
+          python3 -B - "$out" <<'PY'
+          import hashlib, json, os, re, shlex, subprocess, sys
+          from pathlib import Path
+          from urllib.parse import unquote, urlsplit, urlunsplit
+          out=Path(sys.argv[1])
+          uri,name,size,*_=next(shlex.split(x) for x in (out/"plan.txt").read_text().splitlines()
+              if x.startswith("'") and shlex.split(x)[1].startswith("mesa-vulkan-drivers_"))
+          link=urlsplit(uri)
+          assert link.scheme in ("http","https") and not link.query and not link.fragment
+          assert link.netloc in {"azure.archive.ubuntu.com","us-west-2.ec2.archive.ubuntu.com","archive.ubuntu.com","security.ubuntu.com"}
+          assert link.path.startswith("/ubuntu/pool/") and ".." not in unquote(link.path).split("/")
+          assert link.netloc != "archive.ubuntu.com", "default origin and proposed origin must differ"
+          filename=unquote(link.path).removeprefix("/ubuntu/")
+          signed=[dict(line.split(": ",1) for line in block.splitlines() if re.match(r"^[A-Za-z0-9-]+: ",line))
+                  for block in (out/"signed-metadata.txt").read_text().split("\n\n")]
+          identities={f["SHA256"] for f in signed if f.get("Filename")==filename and f.get("Size")==size}
+          expected,=identities
+          assert re.fullmatch(r"[a-f0-9]{64}",expected)
+          first=os.environ["FIRST"]
+          assert first in ("stock","official")
+          urls={"stock":uri,"official":urlunsplit((link.scheme,"archive.ubuntu.com",link.path,"",""))}
+          rows=[]
+          for arm in (first, "stock" if first=="official" else "official"):
+              payload=out/(arm+".deb")
+              try:
+                  r=subprocess.run(["curl","--fail","--silent","--show-error","--max-time","600",
+                      "--output",str(payload),"--write-out",
+                      "%{http_code}\t%{time_namelookup}\t%{time_connect}\t%{time_starttransfer}\t%{time_total}\t%{size_download}",
+                      urls[arm]],text=True,capture_output=True)
+                  ok=False
+                  if r.returncode==0 and payload.stat().st_size==int(size):
+                      with payload.open("rb") as f:
+                          ok=hashlib.file_digest(f,"sha256").hexdigest()==expected
+                  rows.append({"arm":arm,"ok":ok,"curl_exit":r.returncode,"timings":r.stdout.split()})
+              finally:
+                  payload.unlink(missing_ok=True)
+          result={"default_origin":link.netloc,"protocol":link.scheme,"package":name,"bytes":int(size),
+                  "expected_sha256":expected,"fields":["http","dns_s","connect_s","ttfb_s","total_s","bytes"],"arms":rows}
+          (out/"result.json").write_text(json.dumps(result,indent=2)+"\n")
+          print("Ubuntu apt mirror pair: "+json.dumps(result))
+          assert all(r["ok"] for r in rows), "both origins must return the signed bytes"
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: ubuntu-apt-mirror-pair-${{ matrix.pair }}
+          path: .artifacts/ubuntu-apt-mirror-trial/result.json
+          if-no-files-found: warn
+          retention-days: 7
