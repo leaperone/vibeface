@@ -17,6 +17,8 @@ export type InputOptions = {
   /** Runs synchronously after signing, before enqueue; throwing prevents the enqueue attempt. */
   onPrepared?: (input: Pick<PendingMessage, 'message_id' | 'conversation_id' | 'target'>) => void
   onSaved?: (input: PendingMessage) => void
+  /** Typed by the person in the chat: open cards on the same target are answered 忽略 first, which declines a held approval. */
+  supersede?: boolean
 }
 export type SessionScope = { kind: 'main' } | { kind: 'workspace_task'; task_id: string } | { kind: 'task'; work_id: string } | { kind: 'routine'; trigger: string }
 export type InputReceipt = {

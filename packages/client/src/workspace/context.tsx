@@ -11,7 +11,7 @@ import { notificationForOpening, type Platform } from "../lib/platform.ts"
 import type { Tabs } from "../identity/context.tsx"
 import { progressDisplay, type LiveProgress } from "../lib/progress.ts"
 import { keepsRead, readFinished } from "../lib/replay.ts"
-import { inputTargetKey, inputTaskCommand, isQueuedReceipt, prepareSend, replyUnsettled, retryText } from "../chat/protocol.ts"
+import { inputTargetKey, inputTaskCommand, isQueuedReceipt, prepareSend, replyUnsettled, retryText, sameTarget } from "../chat/protocol.ts"
 import { taskActive } from "./labels.ts"
 import { byRank, unreadReply } from "../chat/timeline.ts"
 import {
@@ -29,7 +29,7 @@ import { createConversationCache } from "./conversation-cache.ts"
 import { ConversationReadOwner, markVisibleMessagesRead, readConversationSnapshot } from "./conversation-read.ts"
 import type { ValidatedSnapshot } from "./conversation-snapshot.ts"
 import { notificationPreferences, notificationPreview, systemNotifications } from "./system-notifications.ts"
-import { answerId, ignoredAnswer, questionInboxDismissible, questionInboxKey } from "./questions.ts"
+import { answerId, awaitsAnswer, ignoredAnswer, questionInboxDismissible, questionInboxKey } from "./questions.ts"
 import { memoryController, memoryResultLabel, memorySaved } from "./memory.ts"
 import { networkKey, newId, storageOf } from "./storage.ts"
 import type {
@@ -167,6 +167,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const workspaceSource = useRef<{ connection: ReadyConnection; generation: number } | null>(null)
   /** Answers this browser saw land, by question, until the network's own reads show them. */
   const [answered, setAnswered] = useState<Readonly<Record<string, string>>>({})
+  const questionsRef = useRef(questions), answeredRef = useRef(answered)
+  questionsRef.current = questions; answeredRef.current = answered
   const [pendingAnswers, setPendingAnswers] = useState<PendingAnswer[]>([])
   const answersRef = useRef<PendingAnswer[]>([])
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([])
@@ -1374,6 +1376,15 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       const body = { ...prepared.body, ...(attachments.length ? { attachments } : {}) }
       const attestation = await attest(id, writeBody({ method: "message", params: body }, clientId))
       if (renderedConnection.current !== connection || !alive.current) throw new Error('工作区已切换，输入仍留在编辑器。')
+      // Only once the message is ready to save: it sets aside the cards still open on its target, declining a held approval, before the Bot reads it.
+      if (options?.supersede && intent !== 'new_task') {
+        // A card the Node could not tie to a target shows in Bot Main, so a Main message sets it aside too.
+        for (const question of questionsRef.current.filter((question) => question.conversation_id === id && (question.target ? sameTarget(question.target, target) : target.kind === 'bot_main') && awaitsAnswer(question, answeredRef.current))) {
+          await answerQuestion(question, ignoredAnswer).catch(() => undefined)
+        }
+        ledgerGuard()
+        if (renderedConnection.current !== connection || !alive.current) throw new Error('工作区已切换，输入仍留在编辑器。')
+      }
       options?.onPrepared?.({ message_id: body.message_id, conversation_id: id, target: body.target })
       const queued = await enqueue(outbox, { key: prefix + writeKeySuffix({ method: 'message', params: body }), method: 'message', scope_id: id, params: { ...body, attestation }, created_at_ms: prepared.pending.created_at_ms, uploads, delivery: 'saved', ...(prerequisite ? { prerequisite } : {}) })
       if (localTask) localTask.saved = true

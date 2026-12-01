@@ -194,7 +194,7 @@ test("a held approval reads 忽略 and the person's own words as a refusal and k
   assert.deepEqual(settledLabel(approval, "忽略"), { label: "已忽略", mark: "ignored" })
   assert.deepEqual(settledLabel(approval, "先跑测试"), { label: "已拒绝 · 先跑测试", mark: "declined" })
   assert.deepEqual(settledLabel(question, "先跑测试"), { label: "已回答 · 先跑测试", mark: "answered" }, "an ordinary question's words are an answer")
-  assert.equal(approvalNote(approval), "只允许这一次；忽略或自己写回答都算拒绝。")
+  assert.equal(approvalNote(approval), "只允许这一次；自己写回答或直接发新消息都算拒绝。")
   assert.equal(approvalNote(denyOnly), null, "an approval that cannot be allowed has no note")
   assert.equal(approvalNote(question), null)
 })

@@ -447,7 +447,7 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
       if (!current()) return
       activity.saving()
       const saved = await shared.sendMessage(prepared.snapshot.text, prepared.uploads, undefined, {
-        target, intent: promptIntent(prepared.snapshot.text), conversation_id: bot.conversation_id,
+        target, intent: promptIntent(prepared.snapshot.text), conversation_id: bot.conversation_id, supersede: true,
         ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
         onSaved: input => {
           // Clearing belongs to the captured durable draft even when saving selects a newly created task.
