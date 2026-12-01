@@ -688,6 +688,9 @@ pub struct ClaimedJob {
     pub covers: Option<VersionVector>,
     /// The bot and works the resumed native session was last shown; empty with no `covers`.
     pub shown: Shown,
+    /// Set when the resumed native session sat parked while another one answered: only this
+    /// Node's replies within this basis are its own, the later ones it has not seen.
+    pub parked_at: Option<VersionVector>,
     pub session_generation: u64,
     pub handoff_revision: u64,
     pub handoff_source: VersionVector,
@@ -886,6 +889,9 @@ pub(crate) struct SchedulerSession {
     pub covers: VersionVector,
     /// Moves with `covers`: what the native session's turns were shown of the bot and works.
     pub shown: Shown,
+    /// The basis at which the native session was parked before it came back; see
+    /// `ClaimedJob::parked_at`. It stops mattering once `covers` includes it.
+    pub parked_at: Option<VersionVector>,
     pub owner_epoch: u64,
     pub stable_fingerprint: Option<String>,
     pub runtime_fingerprint: Option<String>,
@@ -908,6 +914,7 @@ impl SchedulerSession {
             native_token: None,
             covers: VersionVector::new(),
             shown: Shown::default(),
+            parked_at: None,
             owner_epoch: 0,
             stable_fingerprint: None,
             runtime_fingerprint: None,

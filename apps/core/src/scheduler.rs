@@ -1412,6 +1412,9 @@ pub(crate) struct TurnHistory {
     pub question: Option<EventBody>,
     /// The Node whose native session resumes: it already holds the replies it wrote.
     pub resumed_by: Option<String>,
+    /// Set when that session sat parked: the Node's replies after this basis came from another
+    /// provider's session, so the resumed one reads them.
+    pub parked_at: Option<VersionVector>,
     /// Attachments the prompt shows that are not on this device.
     pub pending_blobs: BTreeSet<String>,
 }
@@ -1428,6 +1431,10 @@ impl TurnHistory {
     /// A reply the resumed session completed itself; a stopped or failed one may never have run there.
     fn seen_by_session(&self, event: &Event) -> bool {
         self.resumed_by.as_deref() == Some(event.author.as_str())
+            && self
+                .parked_at
+                .as_ref()
+                .is_none_or(|parked_at| covered(event, parked_at))
             && matches!(
                 event.body,
                 EventBody::MessagePosted {
@@ -2035,6 +2042,7 @@ mod tests {
                 checkpoint: None,
                 question: None,
                 resumed_by: None,
+                parked_at: None,
                 pending_blobs: BTreeSet::from([digest(&30_u64.to_be_bytes())]),
             },
             job,

@@ -1172,12 +1172,62 @@ table "scheduler_sessions" {
     type    = text
     default = "{}"
   }
+  column "parked_at" {
+    null = true
+    type = text
+  }
   primary_key {
     columns = [column.conversation_id, column.scope]
   }
   index "scheduler_sessions_active" {
     columns = [column.conversation_id, column.provider, column.scope]
     where = "active IS NOT NULL"
+  }
+}
+table "scheduler_native_sessions" {
+  schema = schema.main
+  column "conversation_id" {
+    null = false
+    type = text
+  }
+  column "scope" {
+    null = false
+    type = text
+  }
+  column "provider" {
+    null = false
+    type = text
+  }
+  column "native_id" {
+    null = false
+    type = text
+  }
+  column "native_token" {
+    null = true
+    type = text
+  }
+  column "covers" {
+    null = false
+    type = text
+  }
+  column "shown" {
+    null = false
+    type = text
+  }
+  column "stable_fingerprint" {
+    null = false
+    type = text
+  }
+  column "runtime_fingerprint" {
+    null = false
+    type = text
+  }
+  column "parked_at" {
+    null = false
+    type = text
+  }
+  primary_key {
+    columns = [column.conversation_id, column.scope, column.provider]
   }
 }
 table "scheduler_jobs" {

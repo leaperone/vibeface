@@ -488,7 +488,7 @@ fn save_job(connection: &Connection, job: &SchedulerJob) -> Result<()> {
     Ok(())
 }
 
-const SESSION_COLUMNS: &str = "conversation_id,next_sequence,active,native_id,covers,owner_epoch,stable_fingerprint,permission_version,native_token,shown,scope,runtime_fingerprint,provider,sdk_config,session_generation,handoff_revision,handoff_source";
+const SESSION_COLUMNS: &str = "conversation_id,next_sequence,active,native_id,covers,owner_epoch,stable_fingerprint,permission_version,native_token,shown,scope,runtime_fingerprint,provider,sdk_config,session_generation,handoff_revision,handoff_source,parked_at";
 
 fn query_sessions(
     connection: &Connection,
@@ -512,6 +512,7 @@ fn query_sessions(
                     stable_fingerprint: r.get(6)?,
                     permission_version: r.get(7)?,
                     shown: Default::default(),
+                    parked_at: None,
                     scope: SessionScope::Main,
                     runtime_fingerprint: r.get(11)?,
                     provider: None,
@@ -526,15 +527,17 @@ fn query_sessions(
                 r.get::<_, Option<String>>(12)?,
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, String>(16)?,
+                r.get::<_, Option<String>>(17)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
         .map(
-            |(session, covers, shown, scope, provider, sdk_config, handoff_source)| {
+            |(session, covers, shown, scope, provider, sdk_config, handoff_source, parked_at)| {
                 Ok(SchedulerSession {
                     covers: serde_json::from_str(&covers)?,
                     shown: serde_json::from_str(&shown)?,
+                    parked_at: parked_at.as_deref().map(serde_json::from_str).transpose()?,
                     scope: SessionScope::from_storage_key(&scope)?,
                     provider: provider.as_deref().map(super::enum_from).transpose()?,
                     sdk_config,
@@ -574,14 +577,15 @@ fn load_job_session(connection: &Connection, job: &SchedulerJob) -> Result<Sched
 fn save_session(connection: &Connection, session: &SchedulerSession) -> Result<()> {
     connection.execute(
         &format!(
-            "INSERT INTO scheduler_sessions({SESSION_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            "INSERT INTO scheduler_sessions({SESSION_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(conversation_id,scope) DO UPDATE SET
                next_sequence=MAX(scheduler_sessions.next_sequence,excluded.next_sequence), active=excluded.active,
                native_id=excluded.native_id, covers=excluded.covers, owner_epoch=excluded.owner_epoch,
                stable_fingerprint=excluded.stable_fingerprint, permission_version=excluded.permission_version,
                native_token=excluded.native_token, shown=excluded.shown, runtime_fingerprint=excluded.runtime_fingerprint,
                provider=excluded.provider, sdk_config=excluded.sdk_config, session_generation=excluded.session_generation,
-               handoff_revision=excluded.handoff_revision, handoff_source=excluded.handoff_source"
+               handoff_revision=excluded.handoff_revision, handoff_source=excluded.handoff_source,
+               parked_at=excluded.parked_at"
         ),
         params![
             session.conversation_id,
@@ -601,6 +605,11 @@ fn save_session(connection: &Connection, session: &SchedulerSession) -> Result<(
             session.session_generation,
             session.handoff_revision,
             serde_json::to_string(&session.handoff_source)?,
+            session
+                .parked_at
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
         ],
     )?;
     Ok(())
@@ -1053,6 +1062,173 @@ fn fence(session: &mut SchedulerSession) -> Result<()> {
     Ok(())
 }
 
+/// Whether `covers` holds every event `basis` names.
+fn includes(covers: &VersionVector, basis: &VersionVector) -> bool {
+    basis
+        .iter()
+        .all(|(author, seq)| covers.get(author).is_some_and(|have| have >= seq))
+}
+
+/// A provider's native session set aside while its conversation goes on under another provider
+/// or configuration, with the cursor and the shown digests it had.
+struct ParkedSession {
+    native_id: String,
+    native_token: Option<String>,
+    covers: VersionVector,
+    shown: Shown,
+    parked_at: VersionVector,
+}
+
+/// Sets the session's native session aside under its provider, as of `at`, and takes out the one
+/// parked for `config`. One built under other fingerprints is dropped instead: it holds
+/// instructions, tools or grants the configuration no longer gives.
+fn swap_parked_session(
+    connection: &Connection,
+    session: &SchedulerSession,
+    config: &SessionConfig,
+    at: &VersionVector,
+) -> Result<Option<ParkedSession>> {
+    let scope = session.scope.storage_key();
+    let target = super::enum_text(&config.provider);
+    let parked = connection
+        .query_row(
+            "SELECT native_id,native_token,covers,shown,parked_at FROM scheduler_native_sessions
+             WHERE conversation_id=? AND scope=? AND provider=? AND stable_fingerprint=? AND runtime_fingerprint=?",
+            params![
+                session.conversation_id,
+                scope,
+                target,
+                config.stable_fingerprint,
+                config.runtime_fingerprint
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(|(native_id, native_token, covers, shown, parked_at)| {
+            Ok::<_, anyhow::Error>(ParkedSession {
+                native_id,
+                native_token,
+                covers: serde_json::from_str(&covers)?,
+                shown: serde_json::from_str(&shown)?,
+                parked_at: serde_json::from_str(&parked_at)?,
+            })
+        })
+        .transpose()?;
+    connection.execute(
+        "DELETE FROM scheduler_native_sessions WHERE conversation_id=? AND scope=? AND provider=?",
+        params![session.conversation_id, scope, target],
+    )?;
+    // A session with no cursor has nothing a later turn could resume from, and a routine
+    // never resumes.
+    if let (Some(native_id), Some(provider), Some(stable_fingerprint), Some(runtime_fingerprint)) = (
+        &session.native_id,
+        session.provider,
+        &session.stable_fingerprint,
+        &session.runtime_fingerprint,
+    ) && !session.covers.is_empty()
+        && !matches!(session.scope, SessionScope::Routine { .. })
+    {
+        // Parked again before it caught up, it still misses the replies written while it was away.
+        let parked_at = session
+            .parked_at
+            .as_ref()
+            .filter(|parked_at| !includes(&session.covers, parked_at))
+            .unwrap_or(at);
+        let shown = Shown {
+            bot: session.shown.bot.clone(),
+            works: session.shown.works.clone(),
+            memory: session.shown.memory.clone(),
+            dynamic: session.shown.dynamic.clone(),
+            ..Shown::default()
+        };
+        connection.execute(
+            "INSERT OR REPLACE INTO scheduler_native_sessions(conversation_id,scope,provider,native_id,native_token,covers,shown,stable_fingerprint,runtime_fingerprint,parked_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                session.conversation_id,
+                scope,
+                super::enum_text(&provider),
+                native_id,
+                session.native_token,
+                serde_json::to_string(&session.covers)?,
+                serde_json::to_string(&shown)?,
+                stable_fingerprint,
+                runtime_fingerprint,
+                serde_json::to_string(parked_at)?,
+            ],
+        )?;
+    }
+    Ok(parked)
+}
+
+/// Makes a parked native session the session's own again, after `invalidate_session`.
+fn resume_parked_session(session: &mut SchedulerSession, parked: ParkedSession) {
+    session.native_id = Some(parked.native_id);
+    session.native_token = parked.native_token;
+    session.covers = parked.covers;
+    session.shown.bot = parked.shown.bot;
+    session.shown.works = parked.shown.works;
+    session.shown.memory = parked.shown.memory;
+    session.shown.dynamic = parked.shown.dynamic;
+    session.parked_at = Some(parked.parked_at);
+}
+
+/// Ends every native session kept for the conversation's scope: a new owner epoch, or a turn
+/// this Node no longer holds, leaves none of them resumable here.
+fn drop_parked_sessions(connection: &Connection, session: &SchedulerSession) -> Result<()> {
+    connection.execute(
+        "DELETE FROM scheduler_native_sessions WHERE conversation_id=? AND scope=?",
+        params![session.conversation_id, session.scope.storage_key()],
+    )?;
+    Ok(())
+}
+
+/// What a turn resumes of the session's native session at `basis`.
+struct Resumed {
+    native_id: Option<String>,
+    token: Option<String>,
+    covers: Option<VersionVector>,
+    shown: Shown,
+    parked_at: Option<VersionVector>,
+}
+
+fn resumed_at(session: &SchedulerSession, basis: &VersionVector) -> Resumed {
+    let resumable = !matches!(session.scope, SessionScope::Routine { .. })
+        && session.native_id.is_some()
+        && includes(basis, &session.covers);
+    let covers = resumable
+        .then(|| session.covers.clone())
+        .filter(|covers| !covers.is_empty());
+    Resumed {
+        native_id: resumable.then(|| session.native_id.clone()).flatten(),
+        token: resumable.then(|| session.native_token.clone()).flatten(),
+        parked_at: covers.as_ref().and_then(|covers| {
+            session
+                .parked_at
+                .clone()
+                .filter(|parked_at| !includes(covers, parked_at))
+        }),
+        shown: if covers.is_some() {
+            session.shown.clone()
+        } else {
+            Shown {
+                session_generation: session.shown.session_generation,
+                session_lineage: session.shown.session_lineage.clone(),
+                ..Shown::default()
+            }
+        },
+        covers,
+    }
+}
+
 fn invalidate_session(
     session: &mut SchedulerSession,
     basis: &VersionVector,
@@ -1086,6 +1262,7 @@ fn invalidate_session(
     };
     fence(session)?;
     session.covers.clear();
+    session.parked_at = None;
     let mut lineage = std::mem::take(&mut session.shown.session_lineage);
     if let (Some(stable_fingerprint), Some(runtime_fingerprint), Some(provider)) = (
         session.stable_fingerprint.clone(),
@@ -4829,6 +5006,7 @@ impl Store {
         } else {
             conversation_from(&tx, network, &job.conversation_id)?.map_or(0, |c| c.owner_epoch)
         };
+        let basis = log::version_vector_from(&tx, network)?;
         let invalidation = if session.stable_fingerprint.as_deref()
             != Some(config.stable_fingerprint.as_str())
             || session.runtime_fingerprint.as_deref() != Some(config.runtime_fingerprint.as_str())
@@ -4846,33 +5024,23 @@ impl Store {
             } else {
                 "runtime_configuration_changed"
             };
+            let parked = if session.owner_epoch != owner_epoch {
+                drop_parked_sessions(&tx, &session)?;
+                None
+            } else {
+                swap_parked_session(&tx, &session, config, &basis)?
+            };
             let invalidation = invalidate_session(&mut session, &job.basis, config, reason)?;
             session.owner_epoch = owner_epoch;
+            if let Some(parked) = parked {
+                resume_parked_session(&mut session, parked);
+            }
             Some(invalidation)
         } else {
             None
         };
-        job.basis = log::version_vector_from(&tx, network)?;
-        let resumable = !matches!(session.scope, SessionScope::Routine { .. })
-            && session.native_id.is_some()
-            && session
-                .covers
-                .iter()
-                .all(|(author, seq)| job.basis.get(author).is_some_and(|have| have >= seq));
-        let previous_native_id = resumable.then(|| session.native_id.clone()).flatten();
-        let previous_token = resumable.then(|| session.native_token.clone()).flatten();
-        let covers = resumable
-            .then(|| session.covers.clone())
-            .filter(|covers| !covers.is_empty());
-        let shown = if covers.is_some() {
-            session.shown.clone()
-        } else {
-            Shown {
-                session_generation: session.shown.session_generation,
-                session_lineage: session.shown.session_lineage.clone(),
-                ..Shown::default()
-            }
-        };
+        job.basis = basis;
+        let resumed = resumed_at(&session, &job.basis);
         job.state = JobState::Claimed {
             attempt: ManagerAttempt {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -4886,10 +5054,11 @@ impl Store {
         tx.commit()?;
         Ok(Some(ClaimedJob {
             job,
-            previous_native_id,
-            previous_token,
-            covers,
-            shown,
+            previous_native_id: resumed.native_id,
+            previous_token: resumed.token,
+            covers: resumed.covers,
+            shown: resumed.shown,
+            parked_at: resumed.parked_at,
             session_generation: session.session_generation,
             handoff_revision: session.handoff_revision,
             handoff_source: session.handoff_source.clone(),
@@ -4975,24 +5144,27 @@ impl Store {
         } else {
             "runtime_configuration_changed"
         };
+        // The provider that failed never started this turn, so its native session is as its
+        // last turn left it.
+        let parked = swap_parked_session(&tx, &session, config, &job.basis)?;
         let invalidation = invalidate_session(&mut session, &job.basis, config, reason)?;
+        if let Some(parked) = parked {
+            resume_parked_session(&mut session, parked);
+        }
         if let JobState::Claimed { attempt } | JobState::Running { attempt } = &mut job.state {
             attempt.permission_version = session.permission_version;
         }
-        let shown = Shown {
-            session_generation: session.shown.session_generation,
-            session_lineage: session.shown.session_lineage.clone(),
-            ..Shown::default()
-        };
+        let resumed = resumed_at(&session, &job.basis);
         save_job(&tx, &job)?;
         save_session(&tx, &session)?;
         tx.commit()?;
         Ok(ClaimedJob {
             job,
-            previous_native_id: None,
-            previous_token: None,
-            covers: None,
-            shown,
+            previous_native_id: resumed.native_id,
+            previous_token: resumed.token,
+            covers: resumed.covers,
+            shown: resumed.shown,
+            parked_at: resumed.parked_at,
             session_generation: session.session_generation,
             handoff_revision: session.handoff_revision,
             handoff_source: session.handoff_source,
@@ -5348,6 +5520,7 @@ impl Store {
                 attempt: attempt.clone(),
             };
             fence(&mut session)?;
+            drop_parked_sessions(&tx, &session)?;
             save_job(&tx, &job)?;
             save_session(&tx, &session)?;
             fenced.push((session.conversation_id, trigger, attempt.id));
@@ -5566,13 +5739,14 @@ impl Store {
             .optional()?)
     }
 
-    /// The conversation whose own reply thread this is: its session's native thread, or the
-    /// thread a reply or agent task runs on now.
+    /// The conversation whose own reply thread this is: its session's native thread, one parked
+    /// for another provider or configuration, or the thread a reply or agent task runs on now.
     pub fn native_thread_conversation(&self, thread_id: &str) -> Result<Option<String>> {
         Ok(self
             .connection
             .query_row(
                 "SELECT conversation_id FROM scheduler_sessions WHERE native_id=?1
+                 UNION SELECT conversation_id FROM scheduler_native_sessions WHERE native_id=?1
                  UNION SELECT j.conversation_id FROM manager_turns t
                     JOIN scheduler_jobs j ON j.attempt_id=t.attempt_id WHERE t.thread_id=?1
                  LIMIT 1",

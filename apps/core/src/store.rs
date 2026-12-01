@@ -604,6 +604,7 @@ impl Store {
             trigger,
             question,
             resumed_by: resumed.map(|(_, node)| node.to_owned()),
+            parked_at: None,
             pending_blobs: Default::default(),
         })
     }

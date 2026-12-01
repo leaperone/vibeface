@@ -502,6 +502,7 @@ impl TurnAttempt {
             )
             .await;
         history.pending_blobs = pending.clone();
+        history.parked_at = claimed.parked_at.clone();
         if let Some(fresh) = &mut fresh_history {
             fresh.pending_blobs = pending;
         }
@@ -1066,8 +1067,14 @@ impl TurnAttempt {
                 stable: next.stable,
                 config: next.config,
                 server: next.server,
+                // A native session that sat parked for the backup keeps the token it was built with.
+                token: self
+                    .claimed
+                    .previous_token
+                    .clone()
+                    .filter(|_| !next.session_config.provider.instance_per_bot())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 session_config: next.session_config,
-                token: uuid::Uuid::new_v4().to_string(),
             },
             activation: self.phase.activation(),
         };
