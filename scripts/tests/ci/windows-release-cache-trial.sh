@@ -31,6 +31,6 @@ cargo build --release --locked -p "$app" --target "$target" 2>&1 | tee "$out/$ar
 elapsed=$((SECONDS-start))
 binary="target/$target/release/$app.exe"
 python -B scripts/verify-windows-imports.py "$binary"
-expected="$(python -B -c 'import tomllib; print(tomllib.load(open("apps/core/Cargo.toml", "rb"))["package"]["version"])')"
-[[ "$("$binary" --version)" == "$app $expected" ]]
+expected="$(python -B -c 'import tomllib; print(tomllib.load(open("apps/core/Cargo.toml", "rb"))["package"]["version"])' | tr -d '\r')"
+[[ "$("$binary" --version | tr -d '\r')" == "$app $expected" ]]
 printf '{"arm":"%s","compile_seconds":%d,"source":"%s","verified":true}\n' "$arm" "$elapsed" "$GITHUB_SHA" | tee "$out/$arm.json"
