@@ -2480,6 +2480,16 @@ impl Store {
         }
     }
 
+    /// See `ensure_dispatch_depth`; `trigger` is the one the new work would carry.
+    pub(crate) fn ensure_dispatch_depth(
+        &self,
+        network: &str,
+        conversation: &str,
+        trigger: &str,
+    ) -> Result<()> {
+        ensure_dispatch_depth(&self.connection, network, conversation, trigger)
+    }
+
     pub(crate) fn input_attachment_events(
         &self,
         network: &str,
@@ -3232,7 +3242,9 @@ pub(crate) fn live_schedule(
 
 /// How many automatic wakes led to the turn of `trigger`: none for the user's own message, an
 /// answer or a routing turn; a schedule's own depth; a bot message's hops; and for a work, the
-/// depth of the turn that dispatched it.
+/// depth of the turn that dispatched it, one more when that turn was itself a work's result. So a
+/// dispatch in a turn the user started begins a new chain, and each follow-up a result turn
+/// dispatches on its own counts.
 pub(crate) fn chain_depth(
     connection: &Connection,
     network: &str,
@@ -3240,17 +3252,14 @@ pub(crate) fn chain_depth(
     trigger: &str,
 ) -> Result<u8> {
     let (mut conversation, mut trigger) = (conversation.to_owned(), trigger.to_owned());
+    let mut dispatched = 0_u8;
     for _ in 0..64 {
-        match Trigger::decode(&trigger) {
-            Ok(Trigger::Message(_)) => return Ok(0),
+        let started = match Trigger::decode(&trigger) {
+            Ok(Trigger::Message(_)) => 0,
             Ok(Trigger::Schedule {
                 id: schedule_id, ..
-            }) => {
-                return Ok(
-                    super::bot_settings::schedule_from(connection, network, schedule_id)?
-                        .map_or(MAX_CHAIN_DEPTH, |entry| entry.schedule.depth),
-                );
-            }
+            }) => super::bot_settings::schedule_from(connection, network, schedule_id)?
+                .map_or(MAX_CHAIN_DEPTH, |entry| entry.schedule.depth),
             Ok(Trigger::BotMessage(message_id)) => {
                 let message = message_from(connection, network, &conversation, message_id)?
                     .context("the bot message is not stored here")?;
@@ -3259,16 +3268,39 @@ pub(crate) fn chain_depth(
                 let EventBody::BotMessaged { hops, .. } = event.body else {
                     bail!("{message_id} is not a message from another bot");
                 };
-                return Ok(hops);
+                hops
             }
             Ok(Trigger::Work(work_id) | Trigger::Task(work_id)) => {
                 (conversation, trigger) = cause_from(connection, network, work_id)?
                     .context("the work is not stored here")?;
+                if matches!(Trigger::decode(&trigger), Ok(Trigger::Work(_))) {
+                    dispatched = dispatched.saturating_add(1);
+                }
+                continue;
             }
             _ => bail!("unknown trigger {trigger}"),
-        }
+        };
+        return Ok(started.saturating_add(dispatched));
     }
     Ok(MAX_CHAIN_DEPTH)
+}
+
+/// Refuses a dispatch from a work's result turn once `MAX_CHAIN_DEPTH` automatic wakes led to
+/// it: the work would report back as one more. Any other turn's work stays at that turn's depth.
+pub(crate) fn ensure_dispatch_depth(
+    connection: &Connection,
+    network: &str,
+    conversation: &str,
+    trigger: &str,
+) -> Result<()> {
+    if !matches!(Trigger::decode(trigger), Ok(Trigger::Work(_))) {
+        return Ok(());
+    }
+    ensure!(
+        chain_depth(connection, network, conversation, trigger)? < MAX_CHAIN_DEPTH,
+        "{MAX_CHAIN_DEPTH} automatic follow-ups already ran since the user's last message, so dispatch_work is refused here; report to the user what is done and what remains, and continue when they answer"
+    );
+    Ok(())
 }
 
 /// A time this long before a schedule's first local observation still runs, so "starting now" runs;

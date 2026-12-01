@@ -349,7 +349,7 @@ Memory 的 metadata 为 `{epoch, revision, control_revision, source_event_hash, 
 
 负责人每 30 秒检查本机负责的会话中已启用的 schedule，只取不晚于当前时间的最近一个时刻 `slot_ms`，错过的不补跑。运行前负责人写一条 `schedule_run_claimed` 领取这个时刻；时刻已过去超过 10 分钟（设备关机或休眠）时同样写领取，但不运行，只记一条 `schedule.skipped_late` 日志。本机只按已保存或已同步到的有效领取记录去重，重启、同步和换负责人后也一样，一次性提醒同样如此。schedule 定义、启停和负责人变更使用事件首次在本机落库的 `seen_at_ms`，不再使用写入方设备的墙钟，因此写入方时钟偏快或偏慢不会改变本机的首次运行和接管宽限。旧负责人在尚未收到换负责人记录时不会暂停定时；断网超过宽限期且领取记录尚未同步时，新旧负责人都可能执行同一时刻。同一 schedule 仍在排队时不领取下一个时刻。早于最近一次修改 5 分钟以上的时刻不运行，所以暂停后恢复不会补跑。新负责人不领取、不运行早于或等于换到它的 `conversation_owner` 记录首次在本机落库的 `seen_at_ms` 的时刻：旧负责人可能已在断开期间运行过它，领取还没传过来。换到它之后的 5 分钟宽限期内（`TAKEOVER_GRACE_MS`），新负责人也不领取任何时刻，留给还没看到换负责人的旧负责人把领取传过来；宽限期满时，最近一个没有领取的时刻照常领取并运行，只是晚一些。schedule 轮可以派发工作和设提醒，不提供修改 bot 的工具，回复的 `in_reply_to` 为该 trigger，由它派发的工作结果也回复这个 trigger。领取前 schedule 已暂停或删除，或这个时刻的领取胜者不是本机时，job 取消。换负责人时未开始的 schedule job 直接丢弃，由新负责人按自己的检查运行。
 
-`bot_message:<message_id>` 由写入 `BotMessaged` 的发送方负责人接纳（对方会话也归它调度时），否则进 outbox，经 `deliver` 交给对方负责人。同步只存消息，不排 job。每个轮次有深度：本人消息和回答为 0，schedule 轮取其 `depth`，bot 消息轮取 `hops`，工作结果和 Agent 任务沿派发链继承；提醒和 bot 消息的深度为当前加一，超过 4 时拒绝。
+`bot_message:<message_id>` 由写入 `BotMessaged` 的发送方负责人接纳（对方会话也归它调度时），否则进 outbox，经 `deliver` 交给对方负责人。同步只存消息，不排 job。每个轮次有深度：本人消息和回答为 0，schedule 轮取其 `depth`，bot 消息轮取 `hops`，工作结果和 Agent 任务沿派发链继承，其中由工作结果轮派发的工作（含交给其他设备的任务）再加一；提醒和 bot 消息的深度为当前加一，超过 4 时拒绝。工作结果轮的深度已到 4 时，`dispatch_work`（含 `continues` 和 `thread`）同样拒绝，不登记工作，错误要求 bot 向本人汇报；本人消息或回答触发的轮次派发时重新从 0 计。
 
 job 状态为 `queued`、`steering`、`claimed`、`running`、`cancelling`、`reconciling`、`completed`、`failed`、`cancelled`、`interrupted` 或 `steered`，后五种是终态。普通继续输入解析到确切的活动 attempt，附件全部验证后先登记 `steering` 再调用 Provider。显式 Defer 不参与活动补充。同目标的旧输入和未准备附件阻止后续输入越过，不同目标的投递与回读独立运行。Provider 明确拒绝才回到 `queued`，超时或写入结果未知保留核对，不能直接重发。
 

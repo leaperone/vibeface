@@ -1450,7 +1450,13 @@ impl Runtime {
                     let job = store
                         .scheduler_job(&scope, manager.trigger())?
                         .context("this turn is not registered here")?;
-                    store.scheduler_work_trigger(&network, &local, &job)
+                    let trigger = store.scheduler_work_trigger(&network, &local, &job)?;
+                    store
+                        .ensure_dispatch_depth(&network, &scope, &trigger)
+                        .map_err(|error| {
+                            Execution::NotStarted.with(Approval::Denied).failure(error)
+                        })?;
+                    Ok(trigger)
                 })
                 .await?
         };

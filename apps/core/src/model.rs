@@ -204,8 +204,8 @@ pub const MAX_ACTIVE_SCHEDULES: usize = 20;
 /// A one-shot time is set at least this far ahead, and at most `ONCE_MAX_LEAD_MS`.
 pub const ONCE_MIN_LEAD_MS: i64 = 60_000;
 pub const ONCE_MAX_LEAD_MS: i64 = 366 * 24 * 60 * 60_000;
-/// How many automatic wakes (reminders a bot sets itself, messages between bots)
-/// may follow one message of the user.
+/// How many automatic wakes (reminders a bot sets itself, messages between bots, works a
+/// work's result turn dispatches) may follow one message of the user.
 pub const MAX_CHAIN_DEPTH: u8 = 4;
 pub const MAX_MEMORY_CHARS: usize = 500;
 pub const MAX_MEMORIES: usize = 50;
