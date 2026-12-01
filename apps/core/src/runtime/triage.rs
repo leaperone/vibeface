@@ -1293,18 +1293,26 @@ impl Runtime {
             if let (Some(question), None) = (&request.question_id, request.answer_by_ms) {
                 let network = self.network_id().await?;
                 let question = question.to_owned();
-                let answered = self
+                let (answered, closed) = self
                     .store
                     .call("triage.expire_question", move |store| {
                         Ok(store
                             .question(&network, &question)?
-                            .is_some_and(|question| !question["answer"].is_null()))
+                            .map(|question| {
+                                (!question["answer"].is_null(), !question["closed"].is_null())
+                            })
+                            .unwrap_or_default())
                     })
                     .await?;
-                if answered
-                    && let Some(held) = lock(&self.triage.requests).get_mut(&request.request_id)
-                {
-                    held.answer_by_ms = Some(now + AGENT_ANSWER_WITHIN.as_millis() as i64);
+                if answered {
+                    if let Some(held) = lock(&self.triage.requests).get_mut(&request.request_id) {
+                        held.answer_by_ms = Some(now + AGENT_ANSWER_WITHIN.as_millis() as i64);
+                    }
+                } else if closed {
+                    // A card closed while its request was being asked again can take no answer, so the
+                    // request would wait without a deadline: it gets its fallback instead.
+                    self.answer_request(&request.request_id, None, "fallback")
+                        .await?;
                 }
             } else if request.answer_by_ms.is_some_and(|by| by <= now) {
                 self.answer_request(&request.request_id, None, "fallback")
@@ -2753,19 +2761,22 @@ impl Runtime {
         let question_id = super::id(input, "question_id")?;
         // Only 忽略 may close a card whose request this Node does not hold: it declines either way. Any other answer keeps
         // the retryable refusal, since a request dropped by a reconnect comes back and can still take it.
-        if super::field(input, "text")?.trim() == crate::store::triage::IGNORED_ANSWER
-            && self
+        let attestation = super::attestation(input)?;
+        if super::field(input, "text")?.trim() == crate::store::triage::IGNORED_ANSWER {
+            let _work = self.maintenance.enter()?;
+            if self
                 .close_lost_question(access.network_id(), &question_id)
                 .await?
-        {
-            return Ok(json!({"status":"closed","question_id":question_id}));
+            {
+                return Ok(json!({"status":"closed","question_id":question_id}));
+            }
         }
         let answered = self
             .post_answer(
                 access.network_id(),
                 &question_id,
                 super::field(input, "text")?,
-                Some(super::attestation(input)?),
+                Some(attestation),
                 AnswerAuthority::Signed,
             )
             .await?;
@@ -2846,6 +2857,8 @@ impl Runtime {
             !text.trim().is_empty() && text.len() <= 4000,
             "an answer is 1-4000 bytes"
         );
+        // Stored as it is compared: 忽略 with stray whitespace from any entrance is still 忽略 to every reader.
+        let text = text.trim();
         let node = self.identity.device_id()?;
         let question_body = {
             let network = network.to_owned();
