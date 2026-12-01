@@ -277,6 +277,46 @@ impl Runtime {
         }
     }
 
+    /// Whether `provider` waits on a launch change: only the Node's Codex App Server and
+    /// `opencode serve` outlive a turn, every other provider starts a process for each one.
+    pub(crate) fn provider_launch_pending(
+        &self,
+        provider: Provider,
+        local: &providers::Local,
+    ) -> bool {
+        match provider {
+            Provider::Codex => self.codex.configuration_pending(
+                &local.codex_target(
+                    self.manager()
+                        .is_some_and(|manager| manager.provider.on_app_server()),
+                ),
+            ),
+            Provider::Opencode => self
+                .opencode
+                .launch_differs(&local.bin(provider), &local.launch_env(provider)),
+            Provider::Cursor | Provider::Claude | Provider::Pi => false,
+        }
+    }
+
+    /// Marks a launch lease refused while a launch change waits for running turns and work,
+    /// so the job keeps waiting; once applied, a refused lease counts as a failed start.
+    fn launch_lease_error(
+        &self,
+        provider: Provider,
+        local: &providers::Local,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        if self
+            .pending_provider_launches
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && self.provider_launch_pending(provider, local)
+        {
+            error.context(crate::scheduler::LaunchPending)
+        } else {
+            error
+        }
+    }
+
     pub(crate) fn providers(&self) -> providers::Local {
         self.providers
             .lock()
@@ -340,10 +380,12 @@ impl Runtime {
             Provider::Codex => Sdk::Codex {
                 socket: self.codex.socket(),
                 launch: Some(std::sync::Arc::new(std::sync::Mutex::new(
-                    self.codex.lease(
-                        format!("manager:{}", uuid::Uuid::new_v4()),
-                        &local.codex_target(true),
-                    )?,
+                    self.codex
+                        .lease(
+                            format!("manager:{}", uuid::Uuid::new_v4()),
+                            &local.codex_target(true),
+                        )
+                        .map_err(|error| self.launch_lease_error(Provider::Codex, local, error))?,
                 ))),
             },
             Provider::Claude => Sdk::Claude {
@@ -357,10 +399,16 @@ impl Runtime {
             Provider::Opencode => Sdk::Opencode {
                 server: self.opencode.clone(),
                 bin: local.bin(Provider::Opencode),
-                launch: Some(std::sync::Arc::new(self.opencode.lease(
-                    &local.bin(Provider::Opencode),
-                    &local.launch_env(Provider::Opencode),
-                )?)),
+                launch: Some(std::sync::Arc::new(
+                    self.opencode
+                        .lease(
+                            &local.bin(Provider::Opencode),
+                            &local.launch_env(Provider::Opencode),
+                        )
+                        .map_err(|error| {
+                            self.launch_lease_error(Provider::Opencode, local, error)
+                        })?,
+                )),
             },
         };
         Ok(ManagerConfig {
@@ -396,6 +444,15 @@ impl Runtime {
     }
 
     pub(crate) async fn refresh_provider_login(&self, provider: Provider) -> Result<()> {
+        if provider == Provider::Opencode
+            && self
+                .pending_provider_launches
+                .load(std::sync::atomic::Ordering::SeqCst)
+            && self.provider_launch_pending(provider, &self.providers())
+        {
+            // A deferred `opencode serve` change is applied before its next turn takes a lease.
+            self.apply_provider_launches().await?;
+        }
         if provider != Provider::Codex {
             return Ok(());
         }
@@ -900,6 +957,7 @@ impl Runtime {
             local.launch_env(Provider::Opencode),
         );
         self.pending_provider_launches.store(false, SeqCst);
+        self.schedule_wakeup.notify_one();
         Ok(true)
     }
 
@@ -1672,6 +1730,16 @@ mod tests {
         let changed = node.provider_probe_snapshot(Provider::Codex).await;
         assert_ne!(initial.config_id, changed.config_id);
         assert!(!node.apply_provider_launches().await?);
+        node.pending_provider_launches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let local = node.providers();
+        assert!(node.provider_launch_pending(Provider::Codex, &local));
+        for provider in [Provider::Pi, Provider::Claude, Provider::Cursor] {
+            assert!(
+                !node.provider_launch_pending(provider, &local),
+                "{provider:?} starts a process per turn, so a deferred launch does not hold it"
+            );
+        }
         assert!(
             node.codex
                 .configuration_pending(&node.providers().codex_target(false))
@@ -1685,6 +1753,17 @@ mod tests {
                 .configuration_pending(&node.providers().codex_target(false))
         );
         assert!(node.manager().is_none() && node.providers().switches.execution.is_empty());
+        node.pending_provider_launches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let local = node.providers();
+        for provider in [Provider::Codex, Provider::Opencode] {
+            assert!(
+                !node.provider_launch_pending(provider, &local),
+                "{provider:?} waits only on a change to its own launch, not on another provider's"
+            );
+        }
+        node.pending_provider_launches
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         {
             let _save = node.config_save.lock().await;
             node.write_providers(

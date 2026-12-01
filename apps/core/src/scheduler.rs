@@ -317,6 +317,21 @@ impl std::fmt::Display for Unstartable {
     }
 }
 
+/// Context on a preparation that waits for a launch change of the Node's Codex App Server or
+/// `opencode serve`; it is applied once no turn or work uses them, so the job keeps retrying.
+#[derive(Debug)]
+pub(crate) struct LaunchPending;
+
+impl std::fmt::Display for LaunchPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the provider is waiting for running turns and work to finish before it restarts with the new settings")
+    }
+}
+
+pub(crate) fn launch_pending(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<LaunchPending>().is_some()
+}
+
 /// The failure a job ends with when its session's preparation can never succeed.
 pub(crate) fn start_refusal(error: &anyhow::Error) -> Option<ExecFailure> {
     error

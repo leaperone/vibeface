@@ -318,16 +318,19 @@ impl Opencode {
         Ok(OpencodeLease(self.launch.clone()))
     }
 
+    /// Whether saved settings differ from the launch `opencode serve` runs or is about to.
+    pub(crate) fn launch_differs(&self, bin: &Path, env: &BTreeMap<String, String>) -> bool {
+        let launch = self.launch.lock().expect("launch");
+        launch.current.bin != bin || launch.current.env != *env || launch.pending.is_some()
+    }
+
     pub(crate) fn configuration_pending(&self, bin: &Path, env: &BTreeMap<String, String>) -> bool {
         let expected = Launch {
             bin: bin.to_owned(),
             env: env.clone(),
         };
-        {
-            let launch = self.launch.lock().expect("launch");
-            if launch.current != expected || launch.pending.is_some() {
-                return true;
-            }
+        if self.launch_differs(bin, env) {
+            return true;
         }
         if self.users.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             return false;

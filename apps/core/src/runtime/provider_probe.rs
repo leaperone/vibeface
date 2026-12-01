@@ -199,17 +199,7 @@ impl Runtime {
             probe.launch = LaunchCheck::Failed { issue };
             return probe;
         }
-        if self
-            .pending_provider_launches
-            .load(std::sync::atomic::Ordering::SeqCst)
-            || provider.on_app_server()
-                && self.codex.configuration_pending(
-                    &local.codex_target(
-                        self.manager()
-                            .is_some_and(|manager| manager.provider.on_app_server()),
-                    ),
-                )
-        {
+        if self.provider_launch_pending(provider, &local) {
             if !matches!(probe.launch, LaunchCheck::Failed { .. }) {
                 probe.launch = LaunchCheck::Starting;
             }

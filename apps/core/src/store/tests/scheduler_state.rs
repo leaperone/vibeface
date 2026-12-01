@@ -1605,6 +1605,7 @@ fn a_failed_preparation_backs_off_without_blocking_others_and_ends_after_its_att
             (Provider::Codex, "generation".into()),
             &limits,
             None,
+            false,
             "local tool listener is not ready",
             at,
         )
@@ -1676,6 +1677,74 @@ fn a_failed_preparation_backs_off_without_blocking_others_and_ends_after_its_att
 }
 
 #[test]
+fn a_preparation_waiting_on_a_provider_launch_retries_without_counting_a_failure() -> Result<()> {
+    use crate::scheduling::{
+        LAUNCH_WAIT_MS, START_ATTEMPTS, SessionKey, SessionScope, start_retry_delay_ms,
+    };
+    use crate::store::scheduler::StartSettlement;
+    let net = net()?;
+    let (mut store, _) = bot_with_message(&net)?;
+    say(&mut store, &net, "held", true)?;
+    let limits = crate::config::SchedulingLimits::default();
+    let key = SessionKey {
+        conversation_id: "c".into(),
+        scope: SessionScope::Main,
+    };
+    let accepted: i64 = store.connection.query_row(
+        "SELECT accepted_at_ms FROM scheduler_jobs WHERE trigger='message:held'",
+        [],
+        |row| row.get(0),
+    )?;
+    let wait = |store: &mut Store, at: i64| -> Result<(i64, u32)> {
+        let Some(StartSettlement::Retrying {
+            trigger,
+            retry_at_ms,
+        }) = store.settle_failed_start(
+            &net.a,
+            &net.network,
+            &key,
+            "boot",
+            (Provider::Codex, "generation".into()),
+            &limits,
+            None,
+            true,
+            "the provider launch change is pending",
+            at,
+        )?
+        else {
+            bail!("a job waiting on a launch change is retried");
+        };
+        let failures = store.connection.query_row(
+            "SELECT start_failures FROM scheduler_jobs WHERE trigger=?",
+            [&trigger],
+            |row| row.get(0),
+        )?;
+        store.connection.execute(
+            "UPDATE scheduler_jobs SET retry_at_ms=1 WHERE trigger=?",
+            [&trigger],
+        )?;
+        Ok((retry_at_ms - at, failures))
+    };
+    for attempt in 0..=START_ATTEMPTS {
+        assert_eq!(
+            wait(&mut store, accepted + 1)?,
+            (start_retry_delay_ms(1), 0),
+            "attempt {attempt}"
+        );
+    }
+    assert_eq!(
+        wait(&mut store, accepted + LAUNCH_WAIT_MS)?,
+        (start_retry_delay_ms(1), 1),
+        "past the wait limit a refused launch counts like any failed start"
+    );
+    assert_eq!(
+        wait(&mut store, accepted + LAUNCH_WAIT_MS)?,
+        (start_retry_delay_ms(2), 2)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_preparation_that_cannot_heal_ends_only_the_job_next_in_line() -> Result<()> {
     use crate::scheduling::{SessionKey, SessionScope};
     use crate::store::scheduler::StartSettlement;
@@ -1700,6 +1769,7 @@ fn a_preparation_that_cannot_heal_ends_only_the_job_next_in_line() -> Result<()>
                 FailureKind::Unknown,
                 "这个任务已不存在，没有开始。",
             )),
+            false,
             "task not found",
             7,
         )

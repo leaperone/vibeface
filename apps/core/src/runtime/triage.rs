@@ -1969,19 +1969,16 @@ impl Runtime {
         prompt: impl FnOnce(&str) -> Result<String>,
     ) -> Result<()> {
         let launch = self.manager_controls.lock().await;
-        if self
-            .pending_provider_launches
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(manager::ManagerError::not_started(anyhow::anyhow!(
-                "provider settings are pending"
-            )));
-        }
         let providers = self.providers();
         let settings = self
             .manager()
             .context("no coordination Agent is configured")
             .map_err(manager::ManagerError::not_started)?;
+        if self.provider_launch_pending(settings.provider, &providers) {
+            return Err(manager::ManagerError::not_started(anyhow::anyhow!(
+                "provider settings are pending"
+            )));
+        }
         let mut config = self
             .manager_config(settings, &providers)
             .map_err(manager::ManagerError::not_started)?;

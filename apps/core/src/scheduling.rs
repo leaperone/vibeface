@@ -697,6 +697,9 @@ pub fn order_queue(jobs: &mut [SchedulerJob]) {
 
 /// How many times in a row a session's preparation may fail before its job ends failed.
 pub const START_ATTEMPTS: u32 = 6;
+/// How long after acceptance a job may wait on a provider launch change without counting its
+/// failed starts; past it, a launch that never frees up ends the job like any failed start.
+pub const LAUNCH_WAIT_MS: i64 = 30 * 60_000;
 
 /// The wait after the `failures`-th failed preparation in a row: 10 s doubling to 5 min.
 pub fn start_retry_delay_ms(failures: u32) -> i64 {

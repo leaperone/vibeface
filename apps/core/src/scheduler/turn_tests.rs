@@ -708,3 +708,30 @@ async fn a_provider_that_comes_back_resumes_its_session_or_rebuilds_a_lost_one()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_deferred_launch_change_does_not_fail_a_turn_on_a_per_turn_provider() -> Result<()> {
+    let fixture = Fixture::new(false, "reply").await?;
+    let result = async {
+        // A bot that applies a settings card mid-turn leaves the launch change deferred.
+        let pending = &fixture.node.pending_provider_launches;
+        pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        let readiness = fixture
+            .node
+            .provider_readiness(Provider::Pi, "fixture")
+            .await;
+        assert!(
+            readiness.can_attempt(),
+            "Pi starts a process per turn: {readiness:?}"
+        );
+        let invocation = fixture.run().await?.context("invocation")?;
+        assert_eq!(invocation["state"], "completed", "{invocation}");
+        assert!(
+            pending.load(std::sync::atomic::Ordering::SeqCst),
+            "the Pi turn neither waited for nor applied the launch change"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
