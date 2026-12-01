@@ -151,32 +151,37 @@ function Meta({ icon, label, children }: { icon: LucideIcon; label: string; chil
   </View>
 }
 
+/** A second press this soon after the first is the same double tap, not a decision. */
+const CONFIRM_ARMS_AFTER_MS = 400
+
 /**
  * Ignores every given question. The first press asks and says what it costs; 确认 does it, 取消 takes it back, and the
  * line under it says how it ended. The question is asked about the cards shown then: when that set changes, it has to
- * be asked again.
+ * be asked again. While it runs the cards leave the list one by one, so the run keeps the set it started with and
+ * stays on screen until it ends.
  */
 export function IgnoreQuestions({ questions }: { questions: readonly Question[] }) {
   const live = useLive()
   const shown = questions.map((question) => question.question_id).join('\n')
-  const [asked, setAsked] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [asked, setAsked] = useState<{ shown: string; at: number } | null>(null)
+  const [running, setRunning] = useState<readonly Question[] | null>(null)
   const [note, setNote] = useState('')
   const [error, setError] = useState('')
-  if (!live || !questions.length && !note) return null
-  const labels = bulkIgnoreLabels(questions)
-  const confirming = asked === shown
+  if (!live || !questions.length && !running && !note) return null
+  const labels = bulkIgnoreLabels(running ?? questions)
+  const busy = running !== null
   const say = (text: string) => { if (Platform.OS === 'ios') AccessibilityInfo.announceForAccessibility(text) }
-  const ask = () => { setNote(''); setError(''); setAsked(shown); say(`${labels.confirm}？${labels.consequence}`) }
+  const ask = () => { setNote(''); setError(''); setAsked({ shown, at: Date.now() }); say(`${labels.confirm}？${labels.consequence}`) }
   const ignore = async () => {
-    setBusy(true)
+    if (!asked || Date.now() - asked.at < CONFIRM_ARMS_AFTER_MS) return
+    setRunning(questions)
     try { const summary = bulkIgnoreSummary(await live.ignoreQuestions(questions)); setNote(summary); say(summary) }
     catch (cause) { setError(humanError(cause instanceof Error ? cause.message : '', undefined, '这次忽略')) }
-    setBusy(false)
+    setRunning(null)
     setAsked(null)
   }
   return <View className="items-end gap-2">
-    {!questions.length ? null : !confirming ? <Button variant="ghost" disabled={!live.writable} accessibilityState={{ disabled: !live.writable }} onPress={ask}>
+    {!questions.length && !busy ? null : !busy && asked?.shown !== shown ? <Button variant="ghost" disabled={!live.writable} accessibilityState={{ disabled: !live.writable }} onPress={ask}>
       <Icon as={CircleSlash} /><Text>{labels.ask}</Text>
     </Button> : <>
       <Text accessibilityLiveRegion="polite" className="text-right text-sm text-secondary">{labels.consequence}</Text>

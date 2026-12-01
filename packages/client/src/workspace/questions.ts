@@ -162,7 +162,7 @@ export function attentionLabel(question: Pick<Question, 'attention'>): string {
  * 忽略 declines an approval the Node still holds, so the person is told how many approvals are among them first.
  */
 export function bulkIgnoreLabels(questions: readonly Question[]) {
-  const approvals = questions.filter((question) => question.attention?.kind === "approval").length
+  const approvals = questions.filter(heldApproval).length
   return {
     ask: `全部忽略（${questions.length}）`,
     confirm: `确认忽略 ${questions.length} 个`,

@@ -171,29 +171,34 @@ function Meta({ icon: Icon, label, title, compact = false, children }: { icon: L
   </span>
 }
 
+/** A second press this soon after the first is the same double click, not a decision. */
+const CONFIRM_ARMS_AFTER_MS = 400
+
 /**
  * Ignores every given question. The first press asks and says what it costs; 确认 does it, 取消 or Escape takes it back.
- * The question is asked about the cards shown then: when that set changes, it has to be asked again.
+ * The question is asked about the cards shown then: when that set changes, it has to be asked again. While it runs the
+ * cards leave the list one by one, so the run keeps the set it started with and stays on screen until it ends.
  */
 export function IgnoreQuestions({ questions }: { questions: readonly Question[] }) {
   const workspace = useWorkspace()
   const shown = questions.map((question) => question.question_id).join("\n")
-  const [asked, setAsked] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  if (!questions.length) return null
-  const labels = bulkIgnoreLabels(questions)
-  const confirming = asked === shown
-  const ask = () => { setAsked(shown); workspace.announce(`${labels.confirm}？${labels.consequence}`) }
+  const [asked, setAsked] = useState<{ shown: string; at: number } | null>(null)
+  const [running, setRunning] = useState<readonly Question[] | null>(null)
+  if (!questions.length && !running) return null
+  const labels = bulkIgnoreLabels(running ?? questions)
+  const ask = () => { setAsked({ shown, at: Date.now() }); workspace.announce(`${labels.confirm}？${labels.consequence}`) }
   const ignore = async () => {
-    setBusy(true)
+    if (!asked || Date.now() - asked.at < CONFIRM_ARMS_AFTER_MS) return
+    setRunning(questions)
     await workspace.run(async () => { workspace.announce(bulkIgnoreSummary(await workspace.ignoreQuestions(questions))) }, "忽略待处理问题")
-    setBusy(false)
+    setRunning(null)
     setAsked(null)
   }
-  if (!confirming) return <Button type="button" variant="ghost" disabled={!workspace.writable} onClick={ask}><CircleSlash aria-hidden="true" />{labels.ask}</Button>
-  return <div className="flex min-w-0 flex-wrap items-center justify-end gap-2" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setAsked(null) }}>
+  if (!running && asked?.shown !== shown) return <Button type="button" variant="ghost" disabled={!workspace.writable} onClick={ask}><CircleSlash aria-hidden="true" />{labels.ask}</Button>
+  // Escape is this control's own cancel; an open panel behind it must not close with it.
+  return <div className="flex min-w-0 flex-wrap items-center justify-end gap-2" onKeyDown={(event) => { if (event.key === "Escape" && !running) { event.preventDefault(); setAsked(null) } }}>
     <p className="min-w-0 text-sm text-secondary">{labels.consequence}</p>
-    <Button type="button" variant="ghost" disabled={busy} onClick={() => setAsked(null)}>取消</Button>
-    <Button type="button" variant="danger" autoFocus loading={busy} onClick={() => void ignore()}><CircleSlash aria-hidden="true" />{labels.confirm}</Button>
+    <Button type="button" variant="ghost" disabled={running !== null} onClick={() => setAsked(null)}>取消</Button>
+    <Button type="button" variant="danger" autoFocus loading={running !== null} onClick={() => void ignore()}><CircleSlash aria-hidden="true" />{labels.confirm}</Button>
   </div>
 }
