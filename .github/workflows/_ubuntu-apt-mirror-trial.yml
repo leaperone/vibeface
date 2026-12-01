@@ -12,7 +12,7 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'perf/ubuntu-apt-mirror-trial'
     name: Ubuntu apt mirror pair ${{ matrix.pair }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 38
     strategy:
       fail-fast: false
       matrix:
@@ -22,99 +22,103 @@ jobs:
           - {pair: 3, first: stock}
           - {pair: 4, first: official}
           - {pair: 5, first: stock}
+          - {pair: 6, first: official}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {persist-credentials: false}
       - uses: ./.github/actions/ubuntu-apt
         with: {apply: 'true'}
-      - name: Compare one signed package on the same runner
+      - name: Compare full signed Desktop downloads through native APT
         shell: bash
         env:
           FIRST: ${{ matrix.first }}
         run: |
           [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
           out="$PWD/.artifacts/ubuntu-apt-mirror-trial"
-          mkdir -p "$out"
-          sudo apt-get update -qq
-          sudo apt-get --print-uris --download-only --reinstall -y --no-install-recommends install mesa-vulkan-drivers | tee "$out/plan.txt" >/dev/null
-          apt-cache show mesa-vulkan-drivers > "$out/signed-metadata.txt"
+          mkdir -p "$out/cache"
           python3 -B - "$out" <<'PY'
-          import hashlib, json, os, re, shlex, subprocess, sys
+          import os, re, sys
           from pathlib import Path
-          from urllib.parse import unquote, urlsplit, urlunsplit
-          out=Path(sys.argv[1])
-          uri,name,size,*_=next(shlex.split(x) for x in (out/"plan.txt").read_text().splitlines()
-              if x.startswith("'") and shlex.split(x)[1].startswith("mesa-vulkan-drivers_"))
-          logical=urlsplit(uri)
-          assert not logical.query and not logical.fragment
-          prefix, pool, suffix=logical.path.partition("/pool/")
-          assert pool and ".." not in unquote(suffix).split("/")
-          if logical.scheme=="mirror+file":
-              mirrors=Path(unquote(prefix)).resolve(strict=True)
-              assert mirrors.is_relative_to("/etc/apt") and mirrors.is_file()
-              link=urlsplit(next(line.split()[0] for line in mirrors.read_text().splitlines()
-                                if line.strip() and not line.lstrip().startswith("#")))
-          else:
-              assert prefix=="/ubuntu"
-              link=logical
-          origin=link.netloc
-          allowed={"azure.archive.ubuntu.com","us-west-2.ec2.archive.ubuntu.com","archive.ubuntu.com","security.ubuntu.com"}
-          assert link.scheme in ("http","https") and origin in allowed, f"unsupported APT URI scheme: {logical.scheme}"
-          assert not link.query and not link.fragment
-          assert origin!="archive.ubuntu.com", "configured first origin and proposed origin must differ"
-          filename="pool/"+unquote(suffix)
-          url_path="/ubuntu/pool/"+suffix
-          signed=[dict(line.split(": ",1) for line in block.splitlines() if re.match(r"^[A-Za-z0-9-]+: ",line))
-                  for block in (out/"signed-metadata.txt").read_text().split("\n\n")]
-          identities={f["SHA256"] for f in signed if f.get("Filename")==filename and f.get("Size")==size}
-          expected,=identities
-          assert re.fullmatch(r"[a-f0-9]{64}",expected)
-          first=os.environ["FIRST"]
-          assert first in ("stock","official")
-          urls={"stock":urlunsplit((link.scheme,origin,url_path,"","")),
-                "official":urlunsplit((link.scheme,"archive.ubuntu.com",url_path,"",""))}
-          rows=[]
-          for arm in (first, "stock" if first=="official" else "official"):
-              payload=out/(arm+".deb")
-              try:
-                  r=subprocess.run(["curl","--fail","--silent","--show-error","--max-time","600",
-                      "--output",str(payload),"--write-out",
-                      "%{http_code}\t%{time_namelookup}\t%{time_connect}\t%{time_starttransfer}\t%{time_total}\t%{size_download}",
-                      urls[arm]],text=True,capture_output=True)
-                  ok=False
-                  if r.returncode==0 and payload.stat().st_size==int(size):
-                      with payload.open("rb") as f:
-                          ok=hashlib.file_digest(f,"sha256").hexdigest()==expected
-                  rows.append({"arm":arm,"ok":ok,"curl_exit":r.returncode,"timings":r.stdout.split()})
-              finally:
-                  payload.unlink(missing_ok=True)
-          result={"default_origin":origin,"apt_uri_scheme":logical.scheme,"protocol":link.scheme,"package":name,"bytes":int(size),
-                  "expected_sha256":expected,"fields":["http","dns_s","connect_s","ttfb_s","total_s","bytes"],"arms":rows}
-          (out/"result.json").write_text(json.dumps(result,indent=2)+"\n")
-          print("Ubuntu apt mirror pair: "+json.dumps(result))
-          assert all(r["ok"] for r in rows), "both origins must return the signed bytes"
+          from urllib.parse import urlsplit
+
+          out = Path(sys.argv[1])
+          stock = Path("/etc/apt/sources.list.d/ubuntu.sources").read_text()
+          uris = re.findall(r"^URIs: (mirror\+file:[^\s]+)$", stock, re.M)
+          if not uris:
+              print("No paired APT transfer: no stock mirror list.")
+              sys.exit(0)
+          uri, = uris
+          mirrors = Path(urlsplit(uri).path).resolve(strict=True)
+          assert mirrors.is_relative_to("/etc/apt") and mirrors.is_file()
+          origin = urlsplit(next(line.split()[0] for line in mirrors.read_text().splitlines()
+                                 if line.strip() and not line.lstrip().startswith("#")))
+          print(f"APT mirror cohort: {origin.hostname} image={os.environ.get('ImageVersion', 'unknown')}", flush=True)
+          if not origin.hostname or not origin.hostname.endswith(".ec2.archive.ubuntu.com"):
+              sys.exit(0)
+          assert origin.scheme in {"http", "https"} and origin.path.rstrip("/") == "/ubuntu"
+          assert "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg" in stock
+          (out / "stock.sources").write_text(stock)
+          (out / "official.sources").write_text(stock.replace(
+              f"URIs: {uri}\n", f"URIs: {origin.scheme}://archive.ubuntu.com/ubuntu\n", 1))
           PY
-      - name: Measure the unchanged Desktop package plan through APT
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
-          out="$PWD/.artifacts/ubuntu-apt-mirror-trial"
-          archives="$out/apt-downloads"
-          mkdir -p "$archives"
+          if [[ ! -f "$out/stock.sources" ]]; then
+            echo 'No paired APT transfer: runner is outside the EC2 cohort.'
+            exit 0
+          fi
           pkg_list="$(sed -n 's/^          sudo apt-get install -y --no-install-recommends //p' .github/workflows/ci.yml)"
           [[ "$pkg_list" =~ ^[a-z0-9-]+(\ [a-z0-9-]+)*$ ]]
           read -ra deps <<< "$pkg_list"
-          # Print transport tuning only; omit proxy URLs and all other apt configuration.
-          apt-config dump | awk '/^Acquire::(Queue-Mode|http(s)?::(Dl-Limit|Pipeline-Depth))[ ]/ { print }' | tee "$out/apt-transport.txt"
-          timeout 720 sudo apt-get --download-only -y --no-install-recommends -o "Dir::Cache::archives=$archives" install "${deps[@]}" | tee "$out/apt-fetch-log.txt"
+          if [[ "$FIRST" == stock ]]; then second=official; else second=stock; fi
+          cache=/var/cache/apt
+          # _apt can reach this mount without opening the runner's home directory.
+          sudo mount --bind "$out/cache" "$cache"
+          trap 'sudo umount "$cache"' EXIT
+          for arm in stock official; do
+            sudo install -d -m 0755 "$cache/$arm" "$cache/$arm/lists" "$cache/$arm/archives"
+            sudo install -d -o _apt -m 0700 "$cache/$arm/lists/partial" "$cache/$arm/archives/partial"
+            sudo install -m 0644 "$out/$arm.sources" "$cache/$arm/ubuntu.sources"
+            sudo -u _apt test -r "$cache/$arm/ubuntu.sources"
+            sudo -u _apt test -w "$cache/$arm/lists/partial"
+            sudo -u _apt test -w "$cache/$arm/archives/partial"
+          done
+          apt_arm() {
+            local arm="$1"
+            shift
+            timeout 540 sudo apt-get -o APT::Sandbox::User=_apt -o "Dir::Etc::sourcelist=$cache/$arm/ubuntu.sources" \
+              -o Dir::Etc::sourceparts=- -o "Dir::State::lists=$cache/$arm/lists" \
+              -o "Dir::Cache::archives=$cache/$arm/archives" "$@"
+          }
+          export LC_ALL=C
+          for arm in "$FIRST" "$second"; do
+            apt_arm "$arm" -o APT::Update::Error-Mode=any update 2>&1 | tee "$out/$arm-update.log"
+            apt_arm "$arm" --print-uris --download-only -y --no-install-recommends install "${deps[@]}" \
+              | tee "$out/$arm-plan.log"
+          done
+          for arm in stock official; do
+            awk -F"'" 'NF >= 3 && $1 == "" {sub(/^ /, "", $3); print $3}' "$out/$arm-plan.log" \
+              | LC_ALL=C sort > "$out/$arm-plan.txt"
+            test -s "$out/$arm-plan.txt"
+          done
+          cmp "$out/stock-plan.txt" "$out/official-plan.txt"
+          for arm in "$FIRST" "$second"; do
+            start="$(date +%s%N)"
+            apt_arm "$arm" --download-only -y --no-install-recommends install "${deps[@]}" \
+              2>&1 | tee "$out/$arm-fetch.log"
+            echo "APT pair transfer: $arm $(( ($(date +%s%N) - start) / 1000000 )) ms" | tee "$out/$arm-time.txt"
+            if grep -Fi 'unsandboxed as root' "$out/$arm-update.log" "$out/$arm-fetch.log"; then exit 1; fi
+            (
+              cd "$cache/$arm/archives"
+              sha256sum -- *.deb | LC_ALL=C sort > "$out/$arm-hashes.txt"
+            )
+          done
+          [[ "$(wc -l < "$out/stock-hashes.txt")" == "$(wc -l < "$out/stock-plan.txt")" ]]
+          cmp "$out/stock-hashes.txt" "$out/official-hashes.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
           name: ubuntu-apt-mirror-pair-${{ matrix.pair }}
           path: |
-            .artifacts/ubuntu-apt-mirror-trial/result.json
-            .artifacts/ubuntu-apt-mirror-trial/apt-transport.txt
-            .artifacts/ubuntu-apt-mirror-trial/apt-fetch-log.txt
-          if-no-files-found: warn
+            .artifacts/ubuntu-apt-mirror-trial/*.log
+            .artifacts/ubuntu-apt-mirror-trial/*.txt
+          if-no-files-found: ignore
           retention-days: 7
