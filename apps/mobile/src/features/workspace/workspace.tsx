@@ -220,6 +220,7 @@ function ChannelForm({ source, shared, isCurrent }: { source: ChannelSource; sha
     {conflict ? <Text role="status" className="text-sm text-warning">频道设置已在其他地方更新。当前编辑已保留，保存仍使用打开时的版本；请返回后重新打开以读取最新设置。</Text> : null}{error ? <ErrorText error={error} /> : null}<Button disabled={Boolean(busy) || !shared.writable} onPress={() => void run('save-channel', async ({ current }) => {
       if (!isCurrent()) return
       if (!title.trim() || !members.length || !members.includes(coordinator)) throw new Error('请填写频道名称，选择成员并将默认协调 Bot 加入成员。')
+      if (!purpose.trim()) throw new Error('请填写频道目标。')
       const configuration = { channel_id: draft.channel_id, title: title.trim(), purpose: purpose.trim(), members, coordinator_bot: coordinator, coordinator_node: node }
       const command: Extract<WorkspaceCommand, { kind: 'create_channel' | 'configure_channel' }> = submission.current ?? (draft.kind === 'edit' ? { kind: 'configure_channel', ...configuration, expected_revision: draft.expected_revision, owner_epoch: draft.owner_epoch } : { kind: 'create_channel', ...configuration })
       submission.current = command

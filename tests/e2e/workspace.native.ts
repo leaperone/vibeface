@@ -390,7 +390,7 @@ test('native workspace routes preserve Task input and directed Channel results',
   await expect(backButton).toHaveAccessibleName(/^(任务|Back)$/);
   await backButton.click();
   await screen.getByRole('button', '消息', { exact: true }).click();
-  await screen.getByRole('link', '管理频道', { exact: true }).click();
+  await screen.getByRole('link', '查看频道', { exact: true }).click();
   await screen.getByRole('link', '新频道', { exact: true }).click();
   await textbox('频道目标').fill('手机定向交给本人 Reviewer', { timeout: 30000 });
   await textbox('频道名称').fill('原生协作频道');

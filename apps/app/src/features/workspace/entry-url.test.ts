@@ -2487,8 +2487,15 @@ test('Mobile channel drafts load once, retain their revision and reset with thei
 
     assert.equal(field('频道名称')?.value, '')
     change('频道名称', '新频道')
+    const beforeCreate = commands.length
+    press('创建频道')
+    await settleComponent()
+    assert.equal(commands.length, beforeCreate, 'a missing purpose never starts an immutable submission')
+    assert.equal(render().find(({ type }) => type === 'ErrorText')?.props.error, '请填写频道目标。')
+    assert.equal(field('频道目标')?.editable, true)
+    change('频道目标', '测试频道设置回读')
     save = pendingResult(); press('创建频道')
-    assert.deepEqual(JSON.parse(JSON.stringify(commands.at(-1))), { kind: 'create_channel', channel_id: 'new-1', title: '新频道', purpose: '', members: ['a', 'b'], coordinator_bot: 'a', coordinator_node: 'entry' })
+    assert.deepEqual(JSON.parse(JSON.stringify(commands.at(-1))), { kind: 'create_channel', channel_id: 'new-1', title: '新频道', purpose: '测试频道设置回读', members: ['a', 'b'], coordinator_bot: 'a', coordinator_node: 'entry' })
     form?.close(); form = undefined
     save.resolve(undefined); await settleComponent()
     assert.deepEqual(navigations, ['/channel/one'], 'an unmounted form never navigates after save')
