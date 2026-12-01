@@ -78,7 +78,7 @@ def build(service, tag, output):
             checked(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--entrypoint', 'nginx', identity, '-t'])
             static_smoke(identity, context / 'component', component, info['source_sha'])
         archive = output / f'{component}.image.tar.gz'
-        with gzip.open(archive, 'wb') as compressed:
+        with gzip.open(archive, 'wb', compresslevel=6) as compressed:
             process = subprocess.Popen(['docker', 'save', identity], stdout=subprocess.PIPE)
             shutil.copyfileobj(process.stdout, compressed)
             process.stdout.close()
