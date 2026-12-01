@@ -379,7 +379,7 @@ Cursor 已发送的回合遇到 bridge 崩溃、断流或超时后记为 `reconc
 
 ## 动态工具目录与上下文观测
 
-Provider 初始只收到 `tool_search`、`tool_describe`、`tool_call`、`context`、`read_skill` 和 `call_lookup`。`tool_search { query?, offset?, limit? }` 返回本轮有权发现的领域工具及 `more/next`；`tool_describe { tool }` 返回原始 schema 和 effect；`tool_call { tool, arguments, call_ref? }` 进入同一领域 router，先解析实际目标再执行权限检查。目录不授予权限，也不能包装私有内部工具或再次嵌套发现工具。稳定指纹覆盖完整目录，未初始展示的 schema 变化同样会失效会话。
+Provider 初始只收到 `tool_search`、`tool_describe`、`tool_call`、`context`、`read_skill`、`call_lookup` 和 `dispatch_work`（Cursor 的 MCP `tools/list` 相同）。`dispatch_work` 直接列出是为了派工不必先经一轮发现；只回复任务的轮次不列出它，健康提醒开启的轮次里 router 照常拒绝，线程模式下 `trigger.unavailable_tools` 会点名它。`tool_search { query?, offset?, limit? }` 返回本轮有权发现的领域工具及 `more/next`；`tool_describe { tool }` 返回原始 schema 和 effect；`tool_call { tool, arguments, call_ref? }` 进入同一领域 router，先解析实际目标再执行权限检查。目录不授予权限，也不能包装私有内部工具或再次嵌套发现工具。稳定指纹覆盖完整目录，未初始展示的 schema 变化同样会失效会话。
 
 `conversation.scheduler.context` 是本机或可达 owner 报告的限长观测，只包含 stable/dynamic 指纹、session generation、各分段 coverage、字节数、Provider 和真实阶段。`compiled` 仅表示已编译，不表示已发送；实际 Provider 回合回调和终态才推进 `started/completed/failed/cancelled/interrupted/unknown`。owner 不可达时不以入口的 Provider 状态代替。
 

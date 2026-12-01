@@ -480,7 +480,7 @@ pub fn bot_instructions(
     };
     let executable = tool_executable(cli);
     let discovery = if tools.contains_key("tool_search") {
-        "Only discovery tools and essential reads are listed initially. Use tool_search with a query to find a tool, tool_describe with {\"tool\":\"TOOL_NAME\"} to read its full schema, then tool_call with {\"tool\":\"TOOL_NAME\",\"arguments\":{}}. The described target's permissions and call_ref requirement still apply. You can also call a discovered tool directly through this scoped CLI; dispatch_work uses the CLI's work execution flow. "
+        "Only discovery tools, essential reads and dispatch_work are listed initially. Use tool_search with a query to find a tool, tool_describe with {\"tool\":\"TOOL_NAME\"} to read its full schema, then tool_call with {\"tool\":\"TOOL_NAME\",\"arguments\":{}}. The described target's permissions and call_ref requirement still apply. You can also call a discovered tool directly through this scoped CLI; dispatch_work uses the CLI's work execution flow. "
     } else {
         ""
     };
@@ -1124,7 +1124,22 @@ pub(crate) mod tests {
         assert!(catalog.contains("tool_call\n"));
         assert!(catalog.contains("context\n"));
         assert!(catalog.contains("read_skill\n"));
-        assert!(!catalog.contains("dispatch_work\n"));
+        assert!(catalog.contains("\n\ndispatch_work\nHand file changes"));
+        assert!(!catalog.contains("work_status\n") && !catalog.contains("message_bot\n"));
+        // Each listing stays name, one description line, one schema line.
+        for listing in catalog
+            .split("\n\n")
+            .take_while(|part| *part != "standing rule")
+        {
+            assert_eq!(listing.lines().count(), 3, "{listing}");
+            assert!(
+                listing
+                    .lines()
+                    .nth(2)
+                    .unwrap()
+                    .starts_with("JSON schema: {")
+            );
+        }
         assert_eq!(
             bot_instructions(None, &tools, "standing rule", false),
             "standing rule"
