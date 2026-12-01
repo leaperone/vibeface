@@ -5359,8 +5359,9 @@ impl Store {
 
     /// Settles a session whose preparation failed before any claim, for the job the claim would
     /// have taken: `refusal` ends it now, since waiting cannot help; otherwise it waits out a
-    /// backoff and ends after `START_ATTEMPTS` failures in a row. A job that is not next in line
-    /// stops nobody and is left alone.
+    /// backoff and ends after `START_ATTEMPTS` failures in a row. While `waiting` on a provider
+    /// launch change it retries at the first backoff without counting a failure. A job that is
+    /// not next in line stops nobody and is left alone.
     #[expect(
         clippy::too_many_arguments,
         reason = "the same gates as the claim, plus the failure to record"
@@ -5374,6 +5375,7 @@ impl Store {
         (provider, generation): (Provider, String),
         limits: &crate::config::SchedulingLimits,
         refusal: Option<ExecFailure>,
+        waiting: bool,
         cause: &str,
         at: i64,
     ) -> Result<Option<StartSettlement>> {
@@ -5399,12 +5401,12 @@ impl Store {
             "SELECT start_failures FROM scheduler_jobs WHERE conversation_id=? AND trigger=?",
             params![job.conversation_id, job.trigger],
             |row| row.get::<_, u32>(0),
-        )? + 1;
+        )? + u32::from(!waiting);
         // A job with signs of an earlier start is never recorded as not started; it only waits.
         let failure = match refusal {
             _ if started_evidence(&job) => None,
             Some(failure) => Some(failure),
-            None if failures >= START_ATTEMPTS => Some(ExecFailure::new(
+            None if !waiting && failures >= START_ATTEMPTS => Some(ExecFailure::new(
                 FailureKind::Unknown,
                 format!("连续 {failures} 次没能开始准备，已停止重试：{cause}"),
             )),
@@ -5423,7 +5425,8 @@ impl Store {
                 at,
             )?)),
             None => {
-                let retry_at_ms = at.saturating_add(start_retry_delay_ms(failures));
+                let retry_at_ms =
+                    at.saturating_add(start_retry_delay_ms(if waiting { 1 } else { failures }));
                 tx.execute(
                     "UPDATE scheduler_jobs SET start_failures=?,retry_at_ms=? WHERE conversation_id=? AND trigger=?",
                     params![failures, retry_at_ms, job.conversation_id, job.trigger],

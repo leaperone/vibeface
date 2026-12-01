@@ -284,15 +284,17 @@ impl Runtime {
         provider: Provider,
         local: &providers::Local,
     ) -> bool {
-        if provider.on_app_server() {
-            return self.codex.configuration_pending(
-                &local.codex_target(
-                    self.manager()
-                        .is_some_and(|manager| manager.provider.on_app_server()),
-                ),
-            );
-        }
-        self.provider_configuration_pending(provider, local)
+        matches!(provider, Provider::Codex | Provider::Opencode)
+            && self
+                .pending_provider_launches
+                .load(std::sync::atomic::Ordering::SeqCst)
+            || provider.on_app_server()
+                && self.codex.configuration_pending(
+                    &local.codex_target(
+                        self.manager()
+                            .is_some_and(|manager| manager.provider.on_app_server()),
+                    ),
+                )
     }
 
     pub(crate) fn providers(&self) -> providers::Local {
@@ -414,6 +416,14 @@ impl Runtime {
     }
 
     pub(crate) async fn refresh_provider_login(&self, provider: Provider) -> Result<()> {
+        if provider == Provider::Opencode
+            && self
+                .pending_provider_launches
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // A deferred `opencode serve` change is applied before its next turn takes a lease.
+            self.apply_provider_launches().await?;
+        }
         if provider != Provider::Codex {
             return Ok(());
         }

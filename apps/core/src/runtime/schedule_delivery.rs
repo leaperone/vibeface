@@ -862,6 +862,7 @@ impl Runtime {
         };
         let generation = self.provider_generation(provider, &self.providers())?;
         let refusal = crate::scheduler::start_refusal(error);
+        let waiting = crate::scheduler::launch_pending(error);
         let cause = crate::logging::scrub(&format!("{error:#}"));
         let settled = {
             let identity = self.identity.clone();
@@ -879,6 +880,7 @@ impl Runtime {
                         (provider, generation),
                         &limits,
                         refusal,
+                        waiting,
                         &cause,
                         now_ms(),
                     )

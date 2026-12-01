@@ -317,6 +317,21 @@ impl std::fmt::Display for Unstartable {
     }
 }
 
+/// Context on a preparation that waits for a launch change of the Node's Codex App Server or
+/// `opencode serve`; it is applied once no turn or work uses them, so the job keeps retrying.
+#[derive(Debug)]
+pub(crate) struct LaunchPending;
+
+impl std::fmt::Display for LaunchPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the provider is waiting for running turns and work to finish before it restarts with the new settings")
+    }
+}
+
+pub(crate) fn launch_pending(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<LaunchPending>().is_some()
+}
+
 /// The failure a job ends with when its session's preparation can never succeed.
 pub(crate) fn start_refusal(error: &anyhow::Error) -> Option<ExecFailure> {
     error
@@ -586,7 +601,15 @@ async fn prepare_turn_from(
             | crate::providers::StablePromptPlacement::SessionInstructions
             | crate::providers::StablePromptPlacement::UserTurnPrefix => stable.rendered.clone(),
         },
-        ..node.manager_config(settings.clone(), &provider_local)?
+        ..node
+            .manager_config(settings.clone(), &provider_local)
+            .map_err(|error| {
+                if node.provider_configuration_pending(provider, &provider_local) {
+                    error.context(LaunchPending)
+                } else {
+                    error
+                }
+            })?
     };
     node.prepare_manager_login(&mut config).await?;
     if let Some(instance) = &instance {
@@ -691,17 +714,6 @@ async fn turn(
             };
         }
     };
-    // A launch change waits until no turn or work uses the provider. The job stays queued
-    // meanwhile; the next scheduler tick retries and applying it wakes the scheduler.
-    let provider = prepared.config.sdk.provider();
-    if node.provider_launch_pending(provider, &node.providers()) {
-        node.pending_provider_launches
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        node.apply_provider_launches().await?;
-        if node.provider_launch_pending(provider, &node.providers()) {
-            return Ok(None);
-        }
-    }
     let Some(mut turn) =
         turn::TurnAttempt::claim(node, network, conversation, scope, prepared).await?
     else {
