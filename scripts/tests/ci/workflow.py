@@ -172,8 +172,7 @@ def workflow_and_installer():
     assert "fetch-depth: 0" in workflow.split("\n  ci-gate:\n", 1)[1]
     for job in ("rust-check", "rust-fast", "rust-slow"):
         block = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  \w|\Z)", workflow)[1]
-        dependency = "[plan, quick-check]" if job == "rust-check" else "plan"
-        assert f"    needs: {dependency}\n" in block
+        assert "    needs: plan\n" in block
         assert "actions/download-artifact@" not in block
     package = re.search(r"(?ms)^  package:\n(.*?)(?=^  \w|\Z)", workflow)[1]
     assert "    needs: [plan, crypto-web, web]\n" in package

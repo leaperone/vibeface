@@ -7,7 +7,7 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 
 `.github/workflows/ci.yml` 使用 `scripts/ci.py` 选择检查范围、Rust 测试分组和必需任务。常规 CI 运行生成计划，`ci-gate` 要求选中的任务全部成功。没有顶层 `paths` 筛选。
 
-开发分支的 PR 不触发 GitHub Actions，也不要求 CI 状态；需要远端验证时手动运行 `CI / Core`。Actions 只保留核心 CI、发布和部署入口：桌面四平台、Windows native、移动端构建与验收、原生诊断和付费交付实验入口已移除，iOS 模拟器等界面验收不在 CI 中运行。`CI / Core` 由 `main` push、手动运行或 merge queue 触发，不含定时入口。Core、App、CLI、Desktop、Mobile 和 www 各自使用 `<app>-v<version>` Tag 与独立发布入口。Core、App、www 完整发布后自动派发各自服务部署。合并、CI 通过、发布和部署各有自己的验收结果。
+面向 main 的 PR 自动运行 `CI / Core`，按实际合并快照选择受影响的核心检查。需要扩展验证时手动运行同一工作流。Actions 只保留核心 CI、发布和部署入口：桌面四平台、Windows native、移动端构建与验收、原生诊断和付费交付实验入口已移除，iOS 模拟器等界面验收不在 CI 中运行。`CI / Core` 由 PR、`main` push、手动运行或 merge queue 触发，不含定时入口。Core、App、CLI、Desktop、Mobile 和 www 各自使用 `<app>-v<version>` Tag 与独立发布入口。Core、App、www 完整发布后自动派发各自服务部署。合并、CI 通过、发布和部署各有自己的验收结果。
 
 ## CI 与 preflight 路径登记
 
@@ -21,7 +21,7 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 
 | 文件 | Actions 名称 | 触发方式 | 用途 |
 | --- | --- | --- | --- |
-| `ci.yml` | CI / Core | main push、merge queue、手动、复用调用 | 自动按累计差异选核心检查；手动与复用调用执行扩展检查 |
+| `ci.yml` | CI / Core | PR、main push、merge queue、手动、复用调用 | PR 按合并快照选核心检查；main push 按累计差异选核心检查；手动与复用调用执行扩展检查 |
 | `hourly.yml` | Release / Core Hourly | UTC 每小时 17 分、成功的 main push CI 完成后、手动 | 仅对账 Core，按输入变化发布 Hourly Tag |
 | `daily.yml` | Release / Clients Daily | 洛杉矶时间每日 18:00（含夏令时） | 启动客户端批次，构建完成时间可能更晚 |
 | `release-core.yml` | Release / Core | `core-v*` push、手动 | 四平台 Core；完整发布后自动部署公共 Node |
@@ -39,16 +39,18 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 | --- | --- | --- |
 | 编辑反馈 | Web 的 Vite HMR、按需 Rust 增量构建 | 辅助开发，不证明重启、恢复或制品可用 |
 | 本地相关检查 | `ci.py plan`、选中包的检查与进程专项 | 核对本次改动涉及的行为 |
-| PR 验收 | 独立工作树和同一个 PR，创建后及最终 HEAD 执行 `preflight --no-merge` | 检查固定 base、HEAD、范围及必要证据；preflight 本身不合并，由 Shipping 合并 |
+| PR 验收 | 独立工作树和同一个 PR，最终 HEAD 执行 `preflight --no-merge` | 检查固定 base、HEAD、范围及必要证据；preflight 本身不合并，由 Shipping 合并 |
 | 合并后检查 | Shipping 合并后核对 `main` 的 `ci-gate` | 证明该运行选中的检查成功，不发布应用 |
 | 制品发布 | 各应用的精确 Tag 与发布入口 | 核对该应用的完整制品与最终清单；服务应用随后部署，CLI 随后分发 npm |
 | 服务部署 | 自动派发或独立 deploy 命令与对应部署 workflow | 消费已发布版本，核对实际运行版本和服务行为 |
 
-## main 与 merge queue 的核心检查
+## PR、main 与 merge queue 的核心检查
 
-开发分支 PR 不运行本节检查。`main` push 按路径运行核心检查；merge queue 无路径筛选，执行整个工作区的核心检查。
+PR 从目标分支基线与 GitHub 生成的合并快照计算差异；未分类路径仍触发整个工作区的核心检查。`main` push 按路径运行核心检查；merge queue 无路径筛选，执行整个工作区的核心检查。
 
 自动 `main` push 从同仓库 `ci.yml` 最近的成功 main push 运行中选择已验证的祖先提交，以该提交到当前 HEAD 的累计差异选取检查。较早的 Rust 提交被取消或跳过后，后续文档提交仍包含未通过的 Rust 差异。查询只读最近 100 条成功运行，排除当前运行、相同 HEAD、其他分支和事件；无可信祖先、API 失败、无 token 或历史不匹配时选择全部核心检查，绝不退回事件的 `before`。CI 规则文件本身的变化也会选取全部核心检查。
+
+Actions 摘要记录各任务和步骤的耗时；若 GitHub API 无法提供数据，验收结论仍由选中的检查决定。
 
 计划冻结 `coverage_base`、`coverage_head` 和原因。`ci-gate` 在完整 Git 历史中核对当前提交及事件，用冻结范围重新生成路径和检查选择，不再次查询成功运行。手动、复用调用和 merge queue 保持各自的全范围规则。本地显式 `--base`、`--head` 使用指定范围，不查询 GitHub。
 
@@ -146,7 +148,7 @@ python3 scripts/check-delivery.py --sandbox
 
 客户端协调器按构建输入和依赖 pin 决定是否创建新 Tag，并跟踪各个组件的发布运行。已有同批次 Tag 时沿用其中记录的 main parent。官网只通过精确 Tag 和 `publish=true` 手动发布。[构建与发布](releasing.md)
 
-手动 `CI / Core` 执行完整扩展检查，不受路径影响，只验证和生成制品。merge queue 执行整个工作区核心检查，不启用慢测试、MSRV 或四平台打包。开发分支 PR 不触发 Core。六条应用发布流程只等待本应用的生产者。本应用的平台失败会阻止完整发布，其他应用失败不会阻塞本应用。
+手动 `CI / Core` 执行完整扩展检查，不受路径影响，只验证和生成制品。merge queue 执行整个工作区核心检查，不启用慢测试、MSRV 或四平台打包。PR 不运行扩展检查。六条应用发布流程只等待本应用的生产者。本应用的平台失败会阻止完整发布，其他应用失败不会阻塞本应用。
 
 发布来源门要求精确 Tag、源码和成功 main push CI 对齐。脱离 main 的 Hourly 提交必须只有一个 main parent，且只能包含所选应用的机械版本与依赖变更。Stable、RC 的源码必须位于 main。每个应用的 `release.json` 最后写入，包含 contracts 和精确依赖 pin；CLI 包的字段与校验见 [CLI 包的构建信息](releasing.md#cli-包的构建信息)。Core、App、www 的部署等待对应完整发布，`release-dispatch.py` 核对派发的运行并等待真实终态。
 
@@ -279,7 +281,7 @@ Rust 快、慢组在计划生成后直接开始，Clippy 另等待静态快检�
 
 ## 缓存与并发
 
-Core 的 concurrency group 包含调用方 workflow、事件、Git ref 和 package policy。标准 Core 的首次 main push 或手动验证会取消同组旧运行，main 累计覆盖选择仍保留未验证的改动；重跑仅在 `run_attempt > 1` 时追加 `run_id`，不取消新提交的运行。Core 的 schedule 和 merge queue 不取消同组正在执行的检查。
+Core 的 concurrency group 包含调用方 workflow、事件、Git ref 和 package policy。标准 Core 的首次 PR、main push 或手动验证会取消同组旧运行，main 累计覆盖选择仍保留未验证的改动；重跑仅在 `run_attempt > 1` 时追加 `run_id`，不取消新提交的运行。Core 的 schedule 和 merge queue 不取消同组正在执行的检查。
 
 Core 和每日客户端协调器、各应用发布与部署分别遵守自己的并发规则。每个应用的同一 Tag 发布单独串行，构建验证与真实发布分组。
 

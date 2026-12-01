@@ -142,7 +142,7 @@ jobs:
       - uses: ./.github/actions/setup-js
         with: {pnpm: 'true'}
       - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --filter 'vibeface-www...'
       - name: Check and build the static www portal
         run: |
           pnpm --filter vibeface-www run typecheck
@@ -232,7 +232,7 @@ jobs:
 
   rust-check:
     name: Rust lint and minimum version
-    needs: [plan, quick-check]
+    needs: plan
     if: needs.plan.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
@@ -781,25 +781,33 @@ jobs:
           CI_PACKAGE_POLICY: ${{ inputs.package_policy || 'standard' }}
         run: python3 scripts/ci.py gate --needs-env CI_NEEDS --package-policy-env CI_PACKAGE_POLICY
       - name: Record job timing evidence
-        if: always()
+        if: ${{ !cancelled() }}
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > .artifacts-ci-jobs.json
-          python3 - .artifacts-ci-jobs.json >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          mkdir -p .artifacts/ci-timings
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > .artifacts/ci-timings/jobs.json
+          python3 - .artifacts/ci-timings/jobs.json >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json
           import sys
           from datetime import datetime
+          from html import escape
 
-          jobs = json.load(open(sys.argv[1]))["jobs"]
-          print("\n### CI job timing\n")
-          print("| Job | Result | Started | Completed | Seconds |")
-          print("| --- | --- | --- | --- | ---: |")
-          for job in jobs:
-              started = job.get("started_at")
-              completed = job.get("completed_at")
-              seconds = ""
-              if started and completed:
-                  seconds = f"{(datetime.fromisoformat(completed.replace('Z', '+00:00')) - datetime.fromisoformat(started.replace('Z', '+00:00'))).total_seconds():.1f}"
-              print(f"| {job['name']} | {job['conclusion'] or job['status']} | {started or ''} | {completed or ''} | {seconds} |")
+          def elapsed(row):
+              start, end = row.get("started_at"), row.get("completed_at")
+              return (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds() if start and end else None
+
+          print("\n### CI job and step timing")
+          for page in json.load(open(sys.argv[1])):
+              for job in page["jobs"]:
+                  seconds = elapsed(job)
+                  duration = f"{seconds:.0f}s" if seconds is not None else "pending"
+                  result = job["conclusion"] or job["status"]
+                  print(f"\n<details><summary>{escape(job['name'])} · {result} · {duration}</summary>\n")
+                  for step in job.get("steps", []):
+                      seconds = elapsed(step)
+                      if seconds is not None:
+                          print(f"- {escape(step['name'])}: {seconds:.0f}s ({step['conclusion']})")
+                  print("\n</details>")
           PY
