@@ -691,6 +691,17 @@ async fn turn(
             };
         }
     };
+    // A launch change waits until no turn or work uses the provider. The job stays queued
+    // meanwhile; the next scheduler tick retries and applying it wakes the scheduler.
+    let provider = prepared.config.sdk.provider();
+    if node.provider_launch_pending(provider, &node.providers()) {
+        node.pending_provider_launches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        node.apply_provider_launches().await?;
+        if node.provider_launch_pending(provider, &node.providers()) {
+            return Ok(None);
+        }
+    }
     let Some(mut turn) =
         turn::TurnAttempt::claim(node, network, conversation, scope, prepared).await?
     else {

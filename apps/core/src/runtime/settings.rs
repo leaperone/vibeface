@@ -277,6 +277,24 @@ impl Runtime {
         }
     }
 
+    /// Whether `provider` waits on a launch change: only the Node's Codex App Server and
+    /// `opencode serve` outlive a turn, every other provider starts a process for each one.
+    pub(crate) fn provider_launch_pending(
+        &self,
+        provider: Provider,
+        local: &providers::Local,
+    ) -> bool {
+        if provider.on_app_server() {
+            return self.codex.configuration_pending(
+                &local.codex_target(
+                    self.manager()
+                        .is_some_and(|manager| manager.provider.on_app_server()),
+                ),
+            );
+        }
+        self.provider_configuration_pending(provider, local)
+    }
+
     pub(crate) fn providers(&self) -> providers::Local {
         self.providers
             .lock()
@@ -900,6 +918,7 @@ impl Runtime {
             local.launch_env(Provider::Opencode),
         );
         self.pending_provider_launches.store(false, SeqCst);
+        self.schedule_wakeup.notify_one();
         Ok(true)
     }
 
@@ -1672,6 +1691,16 @@ mod tests {
         let changed = node.provider_probe_snapshot(Provider::Codex).await;
         assert_ne!(initial.config_id, changed.config_id);
         assert!(!node.apply_provider_launches().await?);
+        node.pending_provider_launches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let local = node.providers();
+        assert!(node.provider_launch_pending(Provider::Codex, &local));
+        for provider in [Provider::Pi, Provider::Claude, Provider::Cursor] {
+            assert!(
+                !node.provider_launch_pending(provider, &local),
+                "{provider:?} starts a process per turn, so a deferred launch does not hold it"
+            );
+        }
         assert!(
             node.codex
                 .configuration_pending(&node.providers().codex_target(false))
