@@ -28,6 +28,9 @@ pub struct SentBotMessage {
     /// The first message the other bot sent back naming this one as what it answers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replied_by: Option<String>,
+    /// The trigger of the sender's turn that wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
 }
 
 fn validate_definition(
@@ -458,21 +461,63 @@ impl Store {
                 (SELECT r.message_id FROM messages r WHERE r.network_id=?1 AND r.conversation_id=?2
                     AND r.in_reply_to=m.message_id AND r.role='bot'
                     AND json_extract(r.sender,'$.conversation_id')=m.conversation_id
-                    ORDER BY r.rank LIMIT 1)
+                    ORDER BY r.rank LIMIT 1),
+                m.event_hash
              FROM messages m
              WHERE m.network_id=?1 AND m.role='bot' AND json_extract(m.sender,'$.conversation_id')=?2
              ORDER BY m.created_at_ms,m.rank",
         )?;
         let rows = statement.query_map(params![network, conversation], |r| {
-            Ok(SentBotMessage {
-                message_id: r.get(0)?,
-                to: r.get(1)?,
-                text: r.get(2)?,
-                created_at_ms: r.get(3)?,
-                replied_by: r.get(4)?,
-            })
+            Ok((
+                SentBotMessage {
+                    message_id: r.get(0)?,
+                    to: r.get(1)?,
+                    text: r.get(2)?,
+                    created_at_ms: r.get(3)?,
+                    replied_by: r.get(4)?,
+                    trigger: None,
+                },
+                r.get::<_, String>(5)?,
+            ))
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        rows.map(|row| -> Result<SentBotMessage> {
+            let (mut message, hash) = row?;
+            if let Some(EventBody::BotMessaged { cause, .. }) =
+                log::event_from(&self.connection, network, &hash)?.map(|event| event.body)
+            {
+                message.trigger = cause;
+            }
+            Ok(message)
+        })
+        .collect()
+    }
+
+    /// What the main session of `conversation` wrote to other bots, oldest first, and how many
+    /// other messages it sent from turns not known to be its main session's.
+    pub fn main_sent_bot_messages(
+        &self,
+        network: &str,
+        conversation: &str,
+    ) -> Result<(Vec<SentBotMessage>, usize)> {
+        let mut main = Vec::new();
+        let mut omitted = 0;
+        for message in self.sent_bot_messages(network, conversation)? {
+            let is_main = match &message.trigger {
+                Some(trigger) => super::scope_projection::trigger_is_main_from(
+                    &self.connection,
+                    network,
+                    conversation,
+                    trigger,
+                )?,
+                None => false,
+            };
+            if is_main {
+                main.push(message);
+            } else {
+                omitted += 1;
+            }
+        }
+        Ok((main, omitted))
     }
 
     pub fn bot_for_conversation(&self, network: &str, scope: &str) -> Result<Option<Bot>> {

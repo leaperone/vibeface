@@ -907,11 +907,15 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
             text,
             hops,
             reply_to,
+            cause,
         } => {
             id(message_id)?;
             id(&from.conversation_id)?;
             if let Some(reply_to) = reply_to {
                 id(reply_to)?;
+            }
+            if let Some(cause) = cause {
+                ensure!(Trigger::decode(cause).is_ok(), "invalid bot message cause");
             }
             ensure!(
                 from.conversation_id != event.scope_id && event.scope_id != BOTS_SCOPE,

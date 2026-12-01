@@ -1128,6 +1128,9 @@ pub enum EventBody {
         hops: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to: Option<String>,
+        /// The trigger of the sending bot's turn that wrote it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<String>,
     },
     /// Deterministic excerpts recorded by the owner at Store settlement; covered events stay stored.
     ContextCheckpoint {

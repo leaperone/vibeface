@@ -1,7 +1,7 @@
 use super::super::bot_settings::ChangeRequest;
 use super::super::test_support::{
-    Net, all_accepted, bot, bot_reply, bot_with_message, conversation, listed, net, prompt_data,
-    rename, save_schedule, save_skill, second_bot, signed_user, store, sync, user,
+    Net, all_accepted, bot, bot_reply, bot_with_message, conversation, isolated_task, listed, net,
+    prompt_data, rename, save_schedule, save_skill, second_bot, signed_user, store, sync, user,
     workspace_command_fixture, workspace_fixture, workspace_input_fixture, workspace_task_command,
 };
 use super::super::*;
@@ -632,6 +632,7 @@ fn a_bot_message_wakes_the_other_bot_once() -> Result<()> {
             text: "deep".into(),
             hops: MAX_CHAIN_DEPTH + 1,
             reply_to: None,
+            cause: None,
         },
         blobs: vec![],
     });
@@ -1684,5 +1685,45 @@ fn bot_names_stay_unique_and_the_primary_has_a_named_successor() -> Result<()> {
         )
         .unwrap_err();
     assert!(renamed.to_string().contains("换个名字"), "{renamed}");
+    Ok(())
+}
+
+#[test]
+fn the_chat_lists_what_its_main_session_sent_under_its_turn() -> Result<()> {
+    let net = net()?;
+    let (mut origin, _) = bot_with_message(&net)?;
+    second_bot(&mut origin, &net, "Ops")?;
+    let work = isolated_task(&mut origin, &net, "sent-task")?;
+    let (main, _, _) = origin.message_bot(
+        &net.a,
+        &net.network,
+        "c",
+        "message:m1",
+        "s1",
+        "Ops",
+        "From the chat",
+        None,
+        10,
+    )?;
+    origin.message_bot(
+        &net.a,
+        &net.network,
+        "c",
+        &crate::scheduling::task_trigger(&work.work_id),
+        "s2",
+        "Ops",
+        "From a task",
+        None,
+        11,
+    )?;
+    let (sent, omitted) = origin.main_sent_bot_messages(&net.network, "c")?;
+    assert_eq!(
+        sent.iter()
+            .map(|row| (row.message_id.as_str(), row.trigger.as_deref()))
+            .collect::<Vec<_>>(),
+        [(main.message_id.as_str(), Some("message:m1"))],
+        "the main session's message carries the turn that sent it"
+    );
+    assert_eq!(omitted, 1, "a task session's message is only counted");
     Ok(())
 }

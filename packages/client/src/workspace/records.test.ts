@@ -180,7 +180,8 @@ test('global open works and confirmation cards retain their exact ChannelTask so
 
 test('scope_jobs preserves registered Routine metadata without exposing private ManagerJob fields', () => {
   const routine = { conversation_id: 'chat', trigger: 'schedule:routine:1', kind: 'schedule', scope: { kind: 'routine', trigger: 'schedule:routine:1' }, state: 'running', sequence: 2, lane: 'schedule_routine', source_node: 'owner', owner: 'owner', message_id: null, reply_message_id: 'routine-reply', context: { private: 'private-context' }, failure: { detail: 'private-failure' }, partial_text: 'private-stream' }
-  const snapshot = parseConversation({ ...shown, deliveries: [], scheduler: { jobs: shown.scheduler?.jobs ?? [], scope_jobs: [routine], unanswered: [] }, sent_coverage: { scope: 'main', omitted_unknown: 2 } }, 'chat')
+  const snapshot = parseConversation({ ...shown, deliveries: [], scheduler: { jobs: shown.scheduler?.jobs ?? [], scope_jobs: [routine], unanswered: [] }, sent: [{ message_id: 's1', to: 'other', text: 'Check', created_at_ms: 1, trigger: 'message:m1' }, { message_id: 's2', to: 'other', text: 'Again', created_at_ms: 2 }], sent_coverage: { scope: 'main', omitted_unknown: 2 } }, 'chat')
+  assert.deepEqual(snapshot.sent.map((item) => item.trigger), ['message:m1', undefined])
   assert.equal(snapshot.scopeJobs[0].scope.kind, 'routine')
   assert.equal(snapshot.scopeJobs[0].message_id, null)
   assert.deepEqual(snapshot.scheduler?.jobs.map((job) => job.trigger), ['a'])

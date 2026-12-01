@@ -3,14 +3,6 @@ use super::{conversation_history::HistoryBoundary, history_page_collector::Histo
 use vibeface_protocol::history::{HISTORY_MAX_LIMIT, HistoryPage, HistorySection};
 
 impl Store {
-    /// Coverage counts do not need the outgoing message text or its attachment metadata.
-    pub fn sent_bot_message_count(&self, network: &str, conversation: &str) -> Result<usize> {
-        Ok(self.connection.query_row(
-            "SELECT count(*) FROM messages WHERE network_id=?1 AND role='bot' AND json_extract(sender,'$.conversation_id')=?2",
-            params![network, conversation], |row| row.get(0),
-        )?)
-    }
-
     pub fn conversation_works_page(
         &self,
         network: &str,

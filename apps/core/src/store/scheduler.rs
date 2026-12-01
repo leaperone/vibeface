@@ -1021,7 +1021,7 @@ fn job_hold_with(
     }
     if job.kind == TriggerKind::AgentTask || matches!(job.scope, SessionScope::WorkspaceTask { .. })
     {
-        // Duplicate checks count separately, while orphan checks count only towards the machine.
+        // As for the machine, a task's check whose turn still holds its session is that same task.
         let task_limit = i64::try_from(limits.task_limit).unwrap_or(i64::MAX);
         let task_full: bool = connection.query_row(
             "SELECT (SELECT count(*) FROM (SELECT 1 FROM scheduler_sessions
@@ -1029,7 +1029,9 @@ fn job_hold_with(
                     AND (scope GLOB 'task:*' OR scope GLOB 'workspace_task:*') LIMIT ?2))
              + (SELECT count(*) FROM (SELECT 1 FROM pending_checks c
                 JOIN scheduler_jobs j ON j.conversation_id=c.conversation_id AND j.trigger=c.trigger
-                WHERE c.conversation_id=?1 AND (j.kind='agent_task' OR j.scope GLOB 'workspace_task:*') LIMIT ?2)) >= ?2",
+                WHERE c.conversation_id=?1 AND (j.kind='agent_task' OR j.scope GLOB 'workspace_task:*')
+                    AND NOT EXISTS(SELECT 1 FROM scheduler_sessions s
+                        WHERE s.conversation_id=c.conversation_id AND s.active=c.trigger) LIMIT ?2)) >= ?2",
             params![key.conversation_id, task_limit], |row| row.get(0),
         )?;
         if task_full {
@@ -6813,6 +6815,10 @@ mod hold_query_tests {
                     job.conversation_id == key.conversation_id
                         && (job.kind == TriggerKind::AgentTask
                             || matches!(job.scope, SessionScope::WorkspaceTask { .. }))
+                        && !active.iter().any(|session| {
+                            session.conversation_id == job.conversation_id
+                                && session.active.as_deref() == Some(job.trigger.as_str())
+                        })
                 })
                 .count();
             if active_tasks + pending_tasks >= limits.task_limit {

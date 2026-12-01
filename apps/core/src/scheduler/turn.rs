@@ -625,9 +625,11 @@ impl TurnAttempt {
                     coverage: dynamic.coverage.clone(),
                     stable_bytes: stable.rendered.len(),
                     dynamic_bytes: dynamic.rendered.len(),
+                    // A parked session taken back keeps its context; nothing was started over.
                     invalidation_reason: claimed
                         .invalidation
                         .as_ref()
+                        .filter(|_| claimed.previous_native_id.is_none())
                         .map(|value| value.reason.clone()),
                     stage: crate::scheduling::ContextStage::Compiled,
                     session_status: None,

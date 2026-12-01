@@ -311,7 +311,8 @@ mod tests {
         for (call_ref, extra, why) in [
             ("r1", json!({"cwd":plain}), "git repository"),
             ("r2", json!({"thread":"t-1"}), "follow-up"),
-            ("r3", json!({"continues":"w-0"}), "follow-up"),
+            // An unknown earlier work is refused by the scope check, still before anything.
+            ("r3", json!({"continues":"w-0"}), "task scope"),
             ("r4", json!({"target_node":"another-device"}), "this device"),
             ("r5", json!({"agent":"claude"}), "claude"),
             ("r6", json!({"isolation":"copy"}), "worktree"),

@@ -306,7 +306,7 @@ Memory 的 metadata 为 `{epoch, revision, control_revision, source_event_hash, 
 
 普通刷新和 `records` 推送不是“删除所有未出现记录”的指令。同一依据下，已加载的旧页应按稳定身份保留；推送没有提供的列表不能被当作空列表。较早页不能覆盖读取期间已经更新的同 ID 记录。完整的权威分区替换、依据失效或明确清空须阻止晚到旧请求把移除的记录重新加回。更早页的合并保持当前阅读位置；搜索当前已读取记录不能表示搜索了尚未读取的历史。
 
-`sent` 不在上述 19 个分页分区内。当前会话响应的 `sent` 为空，并以 `sent_coverage={scope:"main", omitted_unknown:<数量>}` 标明省略；不能据此宣称已读完 Bot 发往其他会话的消息。`workspace_overview` 和 `workspace_history` 也有各自的范围与覆盖契约，不与会话游标混用。
+`sent` 不在上述 19 个分页分区内，按时间从旧到新列出本会话主会话发往其他 Bot 的消息：`message_id`、`to`、`text`、`created_at_ms`、可选的 `replied_by`，以及发出它的轮次 `trigger`。`BotMessaged.cause` 记录发出它的轮次 trigger，只有该 trigger 能解析到本会话主会话时才列入；其余（任务、例行等其他会话范围发出的，或无 `cause` 的）计入 `sent_coverage={scope:"main", omitted_unknown:<数量>}`，不能据此宣称已读完 Bot 发往其他会话的消息。`workspace_overview` 和 `workspace_history` 也有各自的范围与覆盖契约，不与会话游标混用。
 
 ## 可靠调度回执
 

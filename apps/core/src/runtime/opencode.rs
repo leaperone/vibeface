@@ -743,6 +743,25 @@ impl Opencode {
         Ok(())
     }
 
+    /// Attaches the stable instructions to the session itself rather than to a message, so a
+    /// compaction that summarizes the history keeps them whole.
+    async fn instruct(&self, conn: &Conn, session: &str, instructions: &str) -> Result<()> {
+        let (status, body) = self
+            .call(
+                conn,
+                Method::PUT,
+                &format!("/api/experimental/session/{session}/instructions/entries/vibeface"),
+                &[],
+                Some(&json!({"value":instructions})),
+            )
+            .await?;
+        ensure!(
+            status == 204,
+            "opencode refused the instructions ({status}): {body}"
+        );
+        Ok(())
+    }
+
     /// Creates a session in `directory`; its ID. The session's own rules allow every tool but
     /// questions, which nobody answers: they come after the agent's and the user's configured
     /// rules, and the last that matches wins. A subagent's session does not take them.
@@ -1139,6 +1158,11 @@ impl Opencode {
         self.environment(&conn, &session, &env)
             .await
             .map_err(|e| failed(native, own(&format!("set the tool environment: {e}"))))?;
+        if !instructions.is_empty() {
+            self.instruct(&conn, &session, &instructions)
+                .await
+                .map_err(|e| failed(native, own(&format!("set the instructions: {e}"))))?;
+        }
         let (events_tx, mut events) =
             transport::json_channel(transport::QUEUE_ITEMS, transport::QUEUE_BYTES);
         let (up, ready) = tokio::sync::oneshot::channel();
@@ -1159,11 +1183,7 @@ impl Opencode {
         };
         // Progress is best effort: the turn goes on without the stream after a while.
         let _ = tokio::time::timeout(Duration::from_secs(5), ready).await;
-        let first = json!({"id":message,"text":if instructions.is_empty() {
-            prompt.to_owned()
-        } else {
-            format!("{instructions}\n\n{prompt}")
-        }});
+        let first = json!({"id":message,"text":prompt});
         let live = Live {
             turn: message.clone(),
             conn: conn.clone(),
@@ -2164,6 +2184,9 @@ mod tests {
         permission: Value,
         model: Value,
         environment: Value,
+        /// The `vibeface` instruction entry and how many times it was put.
+        instructions: Value,
+        instruction_puts: usize,
         busy: bool,
         messages: Vec<Value>,
         inbox: Vec<Value>,
@@ -2427,6 +2450,20 @@ mod tests {
         StatusCode::NO_CONTENT
     }
 
+    async fn instruct(
+        State(api): State<Api>,
+        UrlPath(id): UrlPath<String>,
+        Json(body): Json<Value>,
+    ) -> StatusCode {
+        let mut fake = api.fake.lock().unwrap();
+        let Some(session) = fake.sessions.get_mut(&id) else {
+            return StatusCode::NOT_FOUND;
+        };
+        session.instructions = body["value"].clone();
+        session.instruction_puts += 1;
+        StatusCode::NO_CONTENT
+    }
+
     async fn prompt(
         State(api): State<Api>,
         UrlPath(session): UrlPath<String>,
@@ -2434,18 +2471,21 @@ mod tests {
     ) -> (StatusCode, Json<Value>) {
         let id = body["id"].as_str().unwrap_or_default().to_owned();
         let text = body["text"].as_str().unwrap_or_default().to_owned();
-        let text = text
-            .strip_prefix("Answer briefly.\n\n")
-            .unwrap_or(&text)
-            .to_owned();
         let mut fake = api.fake.lock().unwrap();
-        let env = fake
+        let (env, instructions, puts) = fake
             .sessions
             .get(&session)
-            .map(|session| session.environment.clone())
+            .map(|session| {
+                (
+                    session.environment.clone(),
+                    session.instructions.clone(),
+                    session.instruction_puts,
+                )
+            })
             .unwrap_or_default();
         fake.prompts
-            .push(json!({"session":session,"body":body,"env":env}));
+            .push(json!({"session":session,"body":body,"env":env,
+            "instructions":instructions,"instruction_puts":puts}));
         let Some(found) = fake.sessions.get_mut(&session) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -2600,6 +2640,10 @@ mod tests {
                 .route(
                     "/api/session/{id}/environment",
                     axum::routing::put(environment),
+                )
+                .route(
+                    "/api/experimental/session/{id}/instructions/entries/vibeface",
+                    axum::routing::put(instruct),
                 )
                 .route("/api/session/{id}/prompt", post(prompt))
                 .route("/api/session/{id}/interrupt", post(abort))
@@ -2974,10 +3018,8 @@ mod tests {
         let prompts = place.prompts();
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0]["session"], replacement.as_str());
-        assert_eq!(
-            prompts[0]["body"]["text"],
-            format!("Answer briefly.\n\n{full}")
-        );
+        assert_eq!(prompts[0]["body"]["text"], full);
+        assert_eq!(prompts[0]["instructions"], "Answer briefly.");
         Ok(())
     }
 
@@ -2991,10 +3033,9 @@ mod tests {
         let config = bot(&place, &server, "attempt-1", &turns);
         let (first, _, _) = turn(&place, &config, "hello", None, never.clone()).await;
         let session = first?.session_id.context("session")?;
-        assert_eq!(
-            place.prompts()[0]["body"]["text"],
-            "Answer briefly.\n\nhello"
-        );
+        assert_eq!(place.prompts()[0]["body"]["text"], "hello");
+        assert_eq!(place.prompts()[0]["instructions"], "Answer briefly.");
+        assert_eq!(place.prompts()[0]["instruction_puts"], 1);
 
         // The session has seen a turn: the scheduler sends a delta and keeps a whole prompt by.
         let seen = |client: &str| {
@@ -3010,8 +3051,9 @@ mod tests {
         assert_eq!(next?.session_id.as_deref(), Some(session.as_str()));
         let sent = &place.prompts()[1];
         assert_eq!(sent["session"], session.as_str());
+        assert_eq!(sent["body"]["text"], "more");
         assert_eq!(
-            sent["body"]["text"], "more",
+            sent["instruction_puts"], 1,
             "the session keeps its instructions"
         );
         assert_eq!(
@@ -3023,10 +3065,8 @@ mod tests {
         let config = bot(&place, &server, "attempt-3", &turns);
         let (unseen, _, _) = turn(&place, &config, "again", Some(&session), never.clone()).await;
         unseen?;
-        assert_eq!(
-            place.prompts()[2]["body"]["text"],
-            "Answer briefly.\n\nagain"
-        );
+        assert_eq!(place.prompts()[2]["body"]["text"], "again");
+        assert_eq!(place.prompts()[2]["instruction_puts"], 2);
 
         // opencode no longer has the session: its replacement starts with them.
         let (rebuilt, _, _) = turn(
@@ -3042,7 +3082,8 @@ mod tests {
         assert_ne!(replacement, session);
         let sent = &place.prompts()[3];
         assert_eq!(sent["session"], replacement.as_str());
-        assert_eq!(sent["body"]["text"], "Answer briefly.\n\nwhole context");
+        assert_eq!(sent["body"]["text"], "whole context");
+        assert_eq!(sent["instructions"], "Answer briefly.");
         Ok(())
     }
 
@@ -3088,10 +3129,8 @@ mod tests {
         );
         let sent = &place.prompts()[0];
         assert_eq!(sent["session"], session.as_str());
-        assert_eq!(
-            sent["body"],
-            json!({"id":message,"text":"Answer briefly.\n\nhello"})
-        );
+        assert_eq!(sent["body"], json!({"id":message,"text":"hello"}));
+        assert_eq!(sent["instructions"], "Answer briefly.");
         assert_eq!(sent["env"]["VIBEFACE_NODE_URL"], "http://127.0.0.1:9");
         assert_eq!(sent["env"]["VIBEFACE_TOOL_TOKEN"], "tool-token-fixture");
         for name in [

@@ -1263,7 +1263,7 @@ function questionChoice(value: unknown): QuestionChoice {
 }
 function sentBotMessage(value: unknown): SentBotMessage {
   const data = record(value)
-  return { message_id: text(data.message_id), to: text(data.to), text: text(data.text), created_at_ms: number(data.created_at_ms), ...(data.replied_by == null ? {} : { replied_by: text(data.replied_by) }) }
+  return { message_id: text(data.message_id), to: text(data.to), text: text(data.text), created_at_ms: number(data.created_at_ms), ...(data.replied_by == null ? {} : { replied_by: text(data.replied_by) }), ...(data.trigger == null ? {} : { trigger: text(data.trigger) }) }
 }
 function sessionHandoff(value: unknown): SessionHandoff {
   const data = record(value)

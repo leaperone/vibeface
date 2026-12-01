@@ -1945,6 +1945,7 @@ impl Store {
                 text: text.into(),
                 hops,
                 reply_to: reply_to.map(Into::into),
+                cause: Some(trigger.into()),
             },
             vec![],
             at,

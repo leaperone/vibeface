@@ -82,6 +82,7 @@ BotMessaged {
 	text: String,         // 最多 4000 字节
 	hops: u8,             // 1 至 4
 	reply_to: Option<String>, // 所回答的那条消息的 message_id
+	cause: Option<String>,    // 发出它的那一轮的 trigger
 }
 ```
 
