@@ -2162,6 +2162,47 @@ fn admit_ended_from(
     Ok(job.receipt(network))
 }
 
+/// A delivery that never reached the conversation's owner ends its trigger on this Node,
+/// cancelled with `evidence`, so the sender reads it as ended instead of still on its way. A
+/// trigger with no turn of its own to show (an assignment) is reported by the mailbox alone.
+pub(crate) fn record_undelivered_from(
+    connection: &Connection,
+    network: &str,
+    conversation: &str,
+    trigger: &str,
+    evidence: &str,
+) -> Result<()> {
+    let (kind, reply_to) = match Trigger::decode(trigger) {
+        Ok(Trigger::Message(message_id)) => {
+            let answer = message_from(connection, network, conversation, message_id)?
+                .is_some_and(|message| message.answers.is_some());
+            let kind = if answer {
+                TriggerKind::Answer
+            } else {
+                TriggerKind::Human
+            };
+            (kind, message_id.to_owned())
+        }
+        Ok(Trigger::BotMessage(message_id)) => (TriggerKind::BotMessage, message_id.to_owned()),
+        Ok(Trigger::Work(work_id)) => (
+            TriggerKind::WorkResult,
+            report_origin_from(connection, network, conversation, trigger)?
+                .map_or_else(|| work_id.to_owned(), |origin| origin.reply_to),
+        ),
+        _ => return Ok(()),
+    };
+    admit_ended_from(
+        connection,
+        network,
+        conversation,
+        trigger,
+        kind,
+        &reply_to,
+        Some(evidence),
+    )?;
+    Ok(())
+}
+
 fn staged_memory_result(staged: &StagedMemory) -> Value {
     json!({
         "state":"staged",

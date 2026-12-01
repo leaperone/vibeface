@@ -337,7 +337,7 @@ Memory 的 metadata 为 `{epoch, revision, control_revision, source_event_hash, 
 }
 ```
 
-会话负责人由 `ConversationOwner` 决定。入口不是负责人时，消息写入入口自己的日志并留在本机 outbox，回执 `state=pending_delivery`。入口通过持久 PeerEnvelope 短准入投递，远端先保存命令并返回 `saved`，缺失的事件由后台同步补齐，只有 `owner_accepted` 才结清入口 outbox。同一逻辑目标按 sequence 顺序投递，不同目标独立推进，同一远端设备的其他 scope 不等待慢请求。未知且没有保存证据的命令阻止同目标后项越过。首次发送前在 Store 内绑定目标 Node，可能已发送后只查询原身份，不自动转投另一 Node。客户端保存入口回执后继续回读逐条输入状态，历史确认接纳后才清理普通本地 outbox 项，拒绝或未知项继续保留。
+会话负责人由 `ConversationOwner` 决定。入口不是负责人时，消息写入入口自己的日志并留在本机 outbox，回执 `state=pending_delivery`。入口通过持久 PeerEnvelope 短准入投递，远端先保存命令并返回 `saved`，缺失的事件由后台同步补齐，只有 `owner_accepted` 才结清入口 outbox。同一逻辑目标按 sequence 顺序投递，不同目标独立推进，同一远端设备的其他 scope 不等待慢请求。未知且没有保存证据的命令阻止同目标后项越过。首次发送前在 Store 内绑定目标 Node，可能已发送后只查询原身份，不自动转投另一 Node。客户端保存入口回执后继续回读逐条输入状态，历史确认接纳后才清理普通本地 outbox 项，拒绝或未知项继续保留。请求发出前就失败（目标离线或已被移除）的投递仍是未送达；满 7 天仍未送达且目标没有保存证据时，入口把它记为 dead：再保留 7 天备查，不再投递，不占 200 条在途上限，本机把该 trigger 记为已取消，诊断包的 `dead_deliveries` 列出它。请求发出后失败或回执不明的投递为 unknown，之后的失败不会把它改回未送达，也不受这个期限影响，只按原命令身份核对。
 
 远端只将明确的权限、原始意图、owner epoch 或取消等业务拒绝记为 `rejected`。存储、IO、队列及其他结果未明的错误保留原命令的 `saved` 或 `waiting_dependencies`，按同一 command ID 重试；已存在的 owner receipt、Work 或停止事实优先用于对账，回执保存失败也不会重新执行工作。
 

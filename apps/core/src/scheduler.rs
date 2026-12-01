@@ -1033,10 +1033,19 @@ pub(crate) fn bot_value(
                 .iter()
                 .find(|bot| bot.conversation_id == message.to)
                 .map(|bot| bot.name.as_str());
-            json!({"message_id":message.message_id,"to":{"conversation_id":message.to,"name":name},
-                "text":prefix(&message.text,500),"created_at_ms":message.created_at_ms})
+            let mut row = json!({"message_id":message.message_id,"to":{"conversation_id":message.to,"name":name},
+                "text":prefix(&message.text,500),"created_at_ms":message.created_at_ms});
+            // Its device was never reached and delivery stopped; the other bot has not seen it.
+            if store.delivery_dead(
+                network,
+                &message.to,
+                &crate::scheduling::bot_message_trigger(&message.message_id),
+            )? {
+                row["state"] = json!("undelivered");
+            }
+            Ok(row)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let bots: Vec<Value> = others
         .iter()
         .filter(|bot| bot.conversation_id != conversation)
