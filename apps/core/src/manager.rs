@@ -174,7 +174,8 @@ pub struct TurnBinding {
     pub record: TurnRecorder,
     pub started: Option<agent::RunStarted>,
     /// The prompt for a new session, sent when the previous session is gone: the turn's
-    /// own prompt leaves out context that only the previous session had seen.
+    /// own prompt leaves out context that only the previous session had seen. Set only when
+    /// that session has confirmed seeing an earlier turn.
     pub fresh_prompt: Option<String>,
 }
 

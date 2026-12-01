@@ -461,7 +461,8 @@ impl TurnAttempt {
         let thread = provider.prompt_mode() == crate::providers::PromptMode::Thread;
         let local = node.identity.device_id()?;
         // A resumed thread the backend no longer has is replaced by a new one, which needs it all.
-        let wants_fresh = thread && claimed.previous_native_id.is_some();
+        // With no cursor the turn's own prompt is already whole.
+        let wants_fresh = thread && claimed.covers.is_some();
         let (mut history, mut fresh_history) = {
             let network = network.clone();
             let conversation = conversation.clone();
