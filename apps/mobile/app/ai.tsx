@@ -25,7 +25,7 @@ import { cn } from '@/lib/utils'
  */
 export default function AiScreen() {
   const { ready } = useDevice()
-  if (!ready) return null
+  if (!ready) return <EmptyState icon={Sparkles} title="连接到节点后可查看 Bot 与任务设置" className="flex-1 justify-center" />
   if (!ready.principal.can_manage && ready.principal.source !== 'local_session') return <EmptyState icon={Sparkles} title="只有管理设备能修改" className="flex-1 justify-center" />
   return <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
     <Section icon={Sparkles} title={ready.info.name || 'AI'}><AiSettings /></Section>

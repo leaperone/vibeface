@@ -393,9 +393,13 @@ export function ReplaceRecovery() {
   return <View className="gap-4">
     <Text className="text-sm text-muted">{recoveryCopy.replaceHint}</Text>
     <FilePick picked={picked} onPick={change(pickFile)} disabled={locked} />
-    <Input {...passwordProps} accessibilityLabel="旧密码" placeholder="旧密码" value={oldPassword} onChangeText={change(setOldPassword)} editable={!locked} />
     <View className="gap-1.5">
-      <Input {...passwordProps} accessibilityLabel="新密码" placeholder="新密码" value={password} onChangeText={change(setPassword)} editable={!locked} />
+      <Text className="text-sm font-medium">旧密码</Text>
+      <Input {...passwordProps} accessibilityLabel="旧密码" value={oldPassword} onChangeText={change(setOldPassword)} editable={!locked} />
+    </View>
+    <View className="gap-1.5">
+      <Text className="text-sm font-medium">新密码</Text>
+      <Input {...passwordProps} accessibilityLabel="新密码" value={password} onChangeText={change(setPassword)} editable={!locked} />
       <PasswordStrength password={password} tried={tried} />
     </View>
     {status ? <Text role="status" className="text-sm text-success">{status}</Text> : null}

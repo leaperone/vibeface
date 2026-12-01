@@ -46,7 +46,7 @@ export default function SwitchNetwork() {
       {sole ? <View className="flex-row items-start gap-2"><Icon as={Crown} className="mt-1 text-warning" /><Text className="min-w-0 flex-1">{eraseSoleManagerText(self)}</Text></View> : null}
       <Text className="text-muted">{switchCopy.erase(self)}</Text>
       <ErrorText error={error} />
-      <View className="flex-row justify-end gap-2">
+      <View className="flex-row flex-wrap justify-end gap-2">
         <Button variant="ghost" onPress={() => router.back()}><Text>取消</Text></Button>
         <Button variant="danger" disabled={busy !== null || !matches()} onPress={() => void run('switch', change)}><Icon as={ArrowRightLeft} /><Text>{switchCopy.confirm}</Text></Button>
       </View>

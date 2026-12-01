@@ -1,5 +1,5 @@
 import { Card } from '@/components/arc/surface'
-import { SelectionItem } from '@/components/arc/selection'
+import { RadioMark, SelectionItem } from '@/components/arc/selection'
 import { Link, Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router'
 import { BrainCircuit, ChevronRight, CircleQuestionMark, ListChecks, MessagesSquare, Plus, Reply, Search, Settings, X } from 'lucide-react-native'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
@@ -164,8 +164,9 @@ export function ChannelSettingsScreen({ channelId }: { channelId?: string }) {
   const loaded = ownedRead?.kind === 'ready' ? ownedRead.channel : null
   const channel = loaded && (!cached || loaded.revision > cached.revision) ? loaded : cached
   if (!shared || !ready || channelId !== undefined && (ownedRead?.kind !== 'ready' || !channel)) {
-    const title = ownedRead?.kind === 'error' ? ownedRead.error : ownedRead?.kind === 'missing' ? '没有找到这个频道' : '正在读取频道设置'
-    const retry = ownedRead?.kind === 'error' || ownedRead?.kind === 'missing'
+    const title = !connected ? (channelId === undefined ? '连接到节点后可创建频道' : '连接到节点后可读取频道设置')
+      : ownedRead?.kind === 'error' ? ownedRead.error : ownedRead?.kind === 'missing' ? '没有找到这个频道' : '正在读取频道设置'
+    const retry = connected && (ownedRead?.kind === 'error' || ownedRead?.kind === 'missing')
     return <View className="flex-1"><Stack.Screen options={{ title: channelId !== undefined ? '频道设置' : '新频道' }} /><EmptyState icon={MessagesSquare} title={title} className="flex-1 justify-center" action={retry ? <Button variant="secondary" onPress={() => setAttempt((current) => current + 1)}><Text>重新读取</Text></Button> : undefined} /></View>
   }
   const source: ChannelSource = channelId !== undefined && channel ? { kind: 'edit', channel } : { kind: 'create', node: ready.entry.device_id }
@@ -188,10 +189,35 @@ function ChannelForm({ source, shared, isCurrent }: { source: ChannelSource; sha
   const { error, busy, run } = useRun()
   return <KeyboardAwareScrollView mode="layout" keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12"><Stack.Screen options={{ title: draft.kind === 'edit' ? '频道设置' : '新频道' }} />
     <View className="gap-2"><Text nativeID="channel-title-label" className="text-sm font-medium">频道名称</Text><Input editable={!submission.current} accessibilityLabel="频道名称" accessibilityLabelledBy="channel-title-label" value={title} onChangeText={(value) => setDraft((current) => ({ ...current, title: value }))} maxLength={512} placeholder="例如：官网改版" /></View><View className="gap-2"><Text nativeID="channel-purpose-label" className="text-sm font-medium">频道目标</Text><Input editable={!submission.current} accessibilityLabel="频道目标" accessibilityLabelledBy="channel-purpose-label" value={purpose} onChangeText={(value) => setDraft((current) => ({ ...current, purpose: value }))} maxLength={8192} multiline placeholder="说明这个频道要完成什么" /></View>
-    <Text role="heading" className="text-sm font-medium">Bot 成员</Text><View className="gap-2">{shared.bots.map((bot) => <SelectionItem key={bot.bot_id} accessibilityRole="checkbox" accessibilityState={{ checked: members.includes(bot.bot_id) }} accessibilityLabel={bot.name} disabled={Boolean(submission.current)} className={cn('min-h-11 flex-row items-center gap-3 rounded-panel border px-3 py-2', members.includes(bot.bot_id) ? 'border-accent bg-accent-subtle' : 'border-border bg-surface')} onPress={() => setDraft((current) => ({ ...current, members: current.members.includes(bot.bot_id) ? current.members.filter((value) => value !== bot.bot_id) : [...current.members, bot.bot_id] }))}><Text className="flex-1">{bot.name}</Text><Text>{members.includes(bot.bot_id) ? '已加入' : '加入'}</Text></SelectionItem>)}</View>
-    <Text role="heading" className="text-sm font-medium">默认协调 Bot</Text><View className="flex-row flex-wrap gap-2">{shared.bots.filter((bot) => members.includes(bot.bot_id)).map((bot) => <Button key={bot.bot_id} variant={coordinator === bot.bot_id ? 'primary' : 'secondary'} disabled={Boolean(submission.current)} onPress={() => setDraft((current) => ({ ...current, coordinator_bot: bot.bot_id }))} accessibilityState={{ selected: coordinator === bot.bot_id }}><Text>{bot.name}</Text></Button>)}</View>
-    <Text role="heading" className="text-sm font-medium">协调设备</Text><View className="gap-2">{shared.nodes.filter((item) => !item.revoked).map((item) => <Button key={item.device_id} variant={node === item.device_id ? 'primary' : 'secondary'} disabled={Boolean(submission.current)} onPress={() => setDraft((current) => ({ ...current, coordinator_node: item.device_id }))} accessibilityState={{ selected: node === item.device_id }}><Text>{item.name}{item.online ? '' : ' · 离线'}</Text></Button>)}</View>
-    <Text className="text-sm text-muted">频道消息由默认协调 Bot 承接。</Text>{conflict ? <Text role="status" className="text-sm text-warning">频道设置已在其他地方更新。当前编辑已保留，保存仍使用打开时的版本；请返回后重新打开以读取最新设置。</Text> : null}{error ? <ErrorText error={error} /> : null}<Button disabled={Boolean(busy) || !shared.writable} onPress={() => void run('save-channel', async ({ current }) => {
+    <View className="gap-2">
+      <Text role="heading" className="text-sm font-medium">Bot 成员</Text>
+      {shared.bots.map((bot) => {
+        const checked = members.includes(bot.bot_id)
+        return <SelectionItem key={bot.bot_id} accessibilityRole="checkbox" accessibilityState={{ checked }} accessibilityLabel={bot.name} disabled={Boolean(submission.current)} className="min-h-12"
+          onPress={() => setDraft((current) => ({ ...current, members: current.members.includes(bot.bot_id) ? current.members.filter((value) => value !== bot.bot_id) : [...current.members, bot.bot_id] }))}>
+          <Text className="min-w-0 flex-1">{bot.name}</Text>
+          <Text className="text-sm text-muted">{checked ? '已加入' : '加入'}</Text>
+        </SelectionItem>
+      })}
+    </View>
+    <View className="gap-2" accessibilityRole="radiogroup" accessibilityLabel="默认协调 Bot">
+      <Text role="heading" className="text-sm font-medium">默认协调 Bot</Text>
+      <Text className="text-sm text-muted">{members.length ? '频道消息由这个 Bot 承接。' : '先选择 Bot 成员，再指定默认协调 Bot。'}</Text>
+      {shared.bots.filter((bot) => members.includes(bot.bot_id)).map((bot) => <SelectionItem key={bot.bot_id} className="min-h-12"
+        accessibilityRole="radio" accessibilityState={{ checked: coordinator === bot.bot_id }} disabled={Boolean(submission.current)}
+        onPress={() => setDraft((current) => ({ ...current, coordinator_bot: bot.bot_id }))}>
+        <RadioMark checked={coordinator === bot.bot_id} /><Text className="min-w-0 flex-1">{bot.name}</Text>
+      </SelectionItem>)}
+    </View>
+    <View className="gap-2" accessibilityRole="radiogroup" accessibilityLabel="协调设备">
+      <Text role="heading" className="text-sm font-medium">协调设备</Text>
+      {shared.nodes.filter((item) => !item.revoked).map((item) => <SelectionItem key={item.device_id} className="min-h-12"
+        accessibilityRole="radio" accessibilityState={{ checked: node === item.device_id }} disabled={Boolean(submission.current)}
+        onPress={() => setDraft((current) => ({ ...current, coordinator_node: item.device_id }))}>
+        <RadioMark checked={node === item.device_id} /><Text className="min-w-0 flex-1">{item.name}{item.online ? '' : ' · 离线'}</Text>
+      </SelectionItem>)}
+    </View>
+    {conflict ? <Text role="status" className="text-sm text-warning">频道设置已在其他地方更新。当前编辑已保留，保存仍使用打开时的版本；请返回后重新打开以读取最新设置。</Text> : null}{error ? <ErrorText error={error} /> : null}<Button disabled={Boolean(busy) || !shared.writable} onPress={() => void run('save-channel', async ({ current }) => {
       if (!isCurrent()) return
       if (!title.trim() || !members.length || !members.includes(coordinator)) throw new Error('请填写频道名称，选择成员并将默认协调 Bot 加入成员。')
       const configuration = { channel_id: draft.channel_id, title: title.trim(), purpose: purpose.trim(), members, coordinator_bot: coordinator, coordinator_node: node }

@@ -30,7 +30,8 @@ export default function BotAbout() {
   const { botId } = useLocalSearchParams<{ botId: string }>()
   const shared = useLive()
   const bot = shared?.bots.find((item) => item.bot_id === botId)
-  if (!shared || !bot) return <EmptyState icon={Bot} title={botCopy.notFound} className="flex-1 justify-center" />
+  if (!shared) return <EmptyState icon={WifiOff} title="连接到节点后可查看 Bot 设置" className="flex-1 justify-center" />
+  if (!bot) return <EmptyState icon={Bot} title={botCopy.notFound} className="flex-1 justify-center" />
   return <About bot={bot} shared={shared} />
 }
 
@@ -66,14 +67,9 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
     </View>
     <SettingsGroup><SettingsRow icon={MessagesSquare} label="上下文和协作" description="共享摘要、外部会话记录和后台工作" href={`/b/${bot.bot_id}/context`} />
       <SettingsRow icon={MessageSquareWarning} label="报告问题" href={{ pathname: '/report', params: { conversation: bot.conversation_id } }} /></SettingsGroup>
-    {owner || models.length ? <SettingsGroup>
-      {owner ? <SettingsRow icon={Laptop} label="运行设备">
-        {ownerNode && !ownerNode.online ? <Icon as={WifiOff} accessibilityLabel="离线" className="size-4 text-warning" /> : null}
-        <Text numberOfLines={1} className="max-w-[50%] text-muted">{nodeName(owner, lookup)}</Text>
-      </SettingsRow> : null}
-      {models.length ? models.map(([provider, model]) => <SettingsRow key={provider} icon={providerIcons[provider]} label={`${providerNames[provider]} 模型偏好`}>
-        <Text numberOfLines={1} className={cn('max-w-[50%] text-muted', model && 'font-mono text-sm')}>{model || '设备默认'}</Text>
-      </SettingsRow>) : <SettingsRow icon={Cpu} label="模型"><Text className="text-muted">设备默认</Text></SettingsRow>}
+    {owner || models.length ? <SettingsGroup title="运行与模型">
+      {owner ? <SettingsRow icon={Laptop} label="运行设备" description={[nodeName(owner, lookup), ownerNode && !ownerNode.online ? '离线' : null].filter(Boolean).join(' · ')} /> : null}
+      {models.length ? models.map(([provider, model]) => <SettingsRow key={provider} icon={providerIcons[provider]} label={`${providerNames[provider]} 模型偏好`} description={model || '设备默认'} />) : <SettingsRow icon={Cpu} label="模型"><Text className="text-muted">设备默认</Text></SettingsRow>}
       {models.map(([provider]) => <SettingsRow key={`effort:${provider}`} icon={Cpu} label={`${providerNames[provider]} 推理强度`}><Text className="text-sm text-muted">{bot.reasoning_efforts?.[provider] ?? '设备默认'}</Text></SettingsRow>)}
     </SettingsGroup> : null}
     {empty ? <View className="flex-row items-center gap-2"><Icon as={Inbox} className="size-4 text-muted" /><Text className="text-sm text-muted">{botCopy.empty}</Text></View> : null}

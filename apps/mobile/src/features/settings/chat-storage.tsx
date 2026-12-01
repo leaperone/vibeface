@@ -22,10 +22,12 @@ export function ChatStorage() {
   const { busy, error, run } = useRun()
   if (!scope.networkId || !scope.deviceId) return null
   return <SettingsGroup title="存储">
-    <SettingsRow icon={HardDrive} label="本地聊天记录" description={`${stats.conversations + other.conversations} 段对话 · ${size(stats.bytes + other.bytes)}；最多保留 ${size(stats.maxBytes + other.maxBytes)}。`} />
-    <View className="gap-2 px-4 py-3"><Text className="text-sm text-muted">清除当前网络的聊天、任务和频道离线副本，草稿和待发消息保留。联网后可以重新读取。</Text><Button variant="secondary" disabled={busy !== null || !stats.conversations && !other.conversations} onPress={() => void run('clear-history-cache', async () => { localConversations.clear(scope); localWorkspaceHistory.clear(scope); refresh((value) => value + 1) })}><Text>清除聊天缓存</Text></Button></View>
-    <SettingsRow icon={Paperclip} label="已下载附件" description={media ? `${media.files} 个文件 · ${size(media.bytes)}` : '暂时无法读取附件缓存容量。'} />
-    <View className="gap-2 px-4 py-3"><Text className="text-sm text-muted">清除本机下载副本后，附件需要联网重新打开。未发送的草稿附件保留。</Text><Button variant="secondary" disabled={busy !== null || media?.files === 0} onPress={() => void run('clear-media-cache', async () => { await clearAttachmentCache(); setMedia(attachmentCacheStats()) })}><Text>清除附件缓存</Text></Button></View>
+    <SettingsRow icon={HardDrive} label="本地聊天记录" description={`${stats.conversations + other.conversations} 段对话 · ${size(stats.bytes + other.bytes)}；最多保留 ${size(stats.maxBytes + other.maxBytes)}。`}>
+      <View className="basis-full gap-2 ps-11"><Text className="text-sm text-muted">清除当前网络的聊天、任务和频道离线副本，草稿和待发消息保留。联网后可以重新读取。</Text><Button variant="secondary" className="self-start" disabled={busy !== null || !stats.conversations && !other.conversations} onPress={() => void run('clear-history-cache', async () => { localConversations.clear(scope); localWorkspaceHistory.clear(scope); refresh((value) => value + 1) })}><Text>清除聊天缓存</Text></Button></View>
+    </SettingsRow>
+    <SettingsRow icon={Paperclip} label="已下载附件" description={media ? `${media.files} 个文件 · ${size(media.bytes)}` : '暂时无法读取附件缓存容量。'}>
+      <View className="basis-full gap-2 ps-11"><Text className="text-sm text-muted">清除本机下载副本后，附件需要联网重新打开。未发送的草稿附件保留。</Text><Button variant="secondary" className="self-start" disabled={busy !== null || media?.files === 0} onPress={() => void run('clear-media-cache', async () => { await clearAttachmentCache(); setMedia(attachmentCacheStats()) })}><Text>清除附件缓存</Text></Button></View>
+    </SettingsRow>
     {error ? <View className="px-4 pb-3"><ErrorText error={error} /></View> : null}
   </SettingsGroup>
 }

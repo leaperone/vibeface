@@ -1,4 +1,4 @@
-import { Check, CircleCheck, CircleHelp, CircleX, Copy, Inbox, Layers, LoaderCircle, MessageSquareShare, Plus, Trash2, X, Zap, type LucideIcon } from 'lucide-react-native'
+import { Check, CircleCheck, CircleHelp, CircleX, Copy, Inbox, Layers, LoaderCircle, MessageSquareShare, Plus, Trash2, WifiOff, X, Zap, type LucideIcon } from 'lucide-react-native'
 import { useEffect, useState } from 'react'
 import { Linking, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
@@ -26,7 +26,7 @@ const outlets: [Outlet, string, LucideIcon][] = [['record', waitingCopy.outlets.
  */
 export default function ExternalChat() {
   const { ready } = useDevice()
-  if (!ready) return null
+  if (!ready) return <EmptyState icon={WifiOff} title="连接到节点后可查看外部聊天设置" className="flex-1 justify-center" />
   if (!ready.principal.can_manage && ready.principal.source !== 'local_session') return <EmptyState icon={MessageSquareShare} title="只有管理设备能修改" className="flex-1 justify-center" />
   return <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
     <Triage />

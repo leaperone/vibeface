@@ -33,7 +33,7 @@ export default function Settings() {
   const { theme, hasAdaptiveThemes } = useUniwind()
   const current = hasAdaptiveThemes ? 'system' : theme
   const [confirming, setConfirming] = useState<'leave' | 'reset' | null>(null)
-  const { busy, error, run } = useRun()
+  const { busy, error, run, clear } = useRun()
   const scroll = useRef<ScrollViewInstance>(null)
   const reveal = useRef(false)
   const devicesAt = useRef(0)
@@ -43,7 +43,7 @@ export default function Settings() {
   const nodeScreen = useNodeScreen(workspace.members.some(member => member.kind === 'node'))
   const orderedMembers = [...workspace.members].sort((a, b) => Number(b.entry) - Number(a.entry) || Number(b.kind === 'node') - Number(a.kind === 'node'))
   useEffect(() => { if (device.ready) device.refreshDirectory().catch(() => {}) }, [device.ready])
-  const open = (which: 'leave' | 'reset') => { void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning); reveal.current = true; setConfirming(which) }
+  const open = (which: 'leave' | 'reset') => { clear(); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning); reveal.current = true; setConfirming(which) }
   const reset = () => factoryReset(device)
   // The confirmation opens at the foot of the page, below the fold on a phone.
   return <ScrollView ref={scroll} onContentSizeChange={() => { if (reveal.current) { reveal.current = false; scroll.current?.scrollToEnd() } }} contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
@@ -75,7 +75,7 @@ export default function Settings() {
       <SettingsRow href="/lab" icon={FlaskConical} label="实验室" />
     </SettingsGroup>
     <View className="gap-3">
-      <SettingsGroup>
+      <SettingsGroup title="断开与重置">
         <SettingsRow icon={LogOut} tone="danger" label={`断开${self}`} description={exitCopy.leave} onPress={() => open('leave')} />
         <SettingsRow icon={RotateCcw} tone="danger" label="恢复出厂设置" description={exitCopy.reset} onPress={() => open('reset')} />
       </SettingsGroup>
