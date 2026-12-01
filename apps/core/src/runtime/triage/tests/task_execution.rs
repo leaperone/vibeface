@@ -604,3 +604,147 @@ async fn task_turns_use_frozen_models_and_never_automatic_backup_but_human_turns
     }
     Ok(())
 }
+
+/// The incident: after the Bot changed provider, an answer waiting in a finished task's session
+/// could never be prepared, stayed first in line and stopped every other conversation.
+#[tokio::test]
+async fn a_reply_left_in_a_replaced_providers_task_ends_failed_and_frees_other_conversations()
+-> Result<()> {
+    use crate::scheduling::{JobState, SessionConfig, SessionKey, SessionScope, TurnExecution};
+    with_node(async |node, admin, dir| {
+        with_agent(&node);
+        controlled_pi(&node, &dir, "reply")?;
+        for scope in ["c", "d", "e"] {
+            bot(&node, &admin, scope, "Bot", &[]).await?;
+        }
+        let network = node.network_id().await?;
+        // Accepted for Pi while this device's Bot runs Codex; its work ends at the refusal.
+        let request = queued_task(&node, &admin, "c", "replaced", Provider::Pi, Some("fake/frozen")).await?;
+        node.finish_incompatible_tasks(&network, None).await?;
+        assert_refused_task(&node, &network, &request, FailureKind::ExecutionDisabled).await?;
+        let task_scope = SessionScope::Task {
+            work_id: request.work_id.clone(),
+        };
+        let main = |conversation: &str| SessionKey {
+            conversation_id: conversation.into(),
+            scope: SessionScope::Main,
+        };
+        let claim = |store: &mut crate::store::Store,
+                     identity: &LocalIdentity,
+                     network: &str,
+                     key: &SessionKey| {
+            store.claim_next_in_session(
+                identity,
+                network,
+                key,
+                crate::scheduler::boot_id(),
+                &SessionConfig {
+                    stable_fingerprint: "stable".into(),
+                    runtime_fingerprint: "runtime".into(),
+                    provider: Provider::Codex,
+                },
+                &crate::config::SchedulingLimits::default(),
+            )
+        };
+        {
+            let (identity, admin, network) = (node.identity.clone(), admin.clone(), network.clone());
+            let scope = task_scope.storage_key();
+            let blocked = main("d");
+            node.store
+                .call("triage.test.stuck_answer", move |store| {
+                    for (conversation, id) in [("c", "late-answer"), ("d", "d-1"), ("e", "e-1")] {
+                        let sequence = store.messages(&network, conversation)?.len() as u64 + 1;
+                        let input = signed_main_input(
+                            &admin,
+                            &network,
+                            conversation,
+                            id,
+                            id,
+                            vec![],
+                            sequence,
+                        )?;
+                        store.post_input_fixture(&identity, &network, input, now_ms())?;
+                    }
+                    // The person's answer to a question the task asked waits in the task's session.
+                    assert_eq!(
+                        store.connection.execute(
+                            "UPDATE scheduler_jobs SET kind='answer',scope=?1 WHERE trigger='message:late-answer'",
+                            [&scope],
+                        )?,
+                        1
+                    );
+                    assert!(
+                        claim(store, &identity, &network, &blocked)?.is_none(),
+                        "the answer is first in line, so no other conversation may start"
+                    );
+                    Ok(())
+                })
+                .await?;
+        }
+        // Their own consumers would need a real provider; the tick only has to clear the queue.
+        for conversation in ["c", "d", "e"] {
+            assert!(
+                node.schedule_workers
+                    .lock()
+                    .await
+                    .insert((network.clone(), main(conversation)))
+            );
+        }
+        node.schedule_tick().await?;
+        let ended = {
+            let network = network.clone();
+            node.store
+                .call("triage.test.stuck_answer_ended", move |store| {
+                    let job = store
+                        .scheduler_job("c", "message:late-answer")?
+                        .context("answer")?;
+                    let reply = store
+                        .message(&network, "c", &job.message_id)?
+                        .context("the person sees a failed reply to the answer")?;
+                    assert_eq!(reply.status, Some(crate::model::ReplyStatus::Failed));
+                    assert_eq!(reply.failure, Some(FailureKind::ExecutionDisabled));
+                    assert_eq!(reply.in_reply_to.as_deref(), Some("late-answer"));
+                    Ok(job)
+                })
+                .await?
+        };
+        let JobState::Failed { failure, .. } = &ended.state else {
+            anyhow::bail!("the answer ended {:?}", ended.state);
+        };
+        assert_eq!(failure.kind, FailureKind::ExecutionDisabled);
+        let runtime = ended.runtime.as_ref().context("runtime")?;
+        assert_eq!(runtime.execution, TurnExecution::NotStarted);
+        assert_eq!(runtime.provider, Provider::Pi);
+        node.schedule_tick().await?;
+        {
+            let (identity, network) = (node.identity.clone(), network.clone());
+            let (first, second) = (main("d"), main("e"));
+            let ended = ended.clone();
+            node.store
+                .call("triage.test.other_conversations_start", move |store| {
+                    assert_eq!(
+                        store.scheduler_job("c", &ended.trigger)?.as_ref(),
+                        Some(&ended),
+                        "the ended answer is not tried again"
+                    );
+                    for key in [first, second] {
+                        let claimed = claim(store, &identity, &network, &key)?
+                            .with_context(|| format!("{} can start", key.conversation_id))?;
+                        assert_eq!(claimed.job.conversation_id, key.conversation_id);
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        // The task's work keeps the one ending it already had.
+        assert_refused_task(&node, &network, &request, FailureKind::ExecutionDisabled).await?;
+        for conversation in ["c", "d", "e"] {
+            node.schedule_workers
+                .lock()
+                .await
+                .remove(&(network.clone(), main(conversation)));
+        }
+        Ok(())
+    })
+    .await
+}

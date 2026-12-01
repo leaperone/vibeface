@@ -430,7 +430,7 @@ function agentLane(value: unknown): AgentLane | undefined {
 function queueHold(value: unknown): QueueHoldReason | undefined {
   switch (value) {
     case null: case undefined: return undefined
-    case 'active_turn': case 'steering_settlement': case 'provider_serial': case 'task_limit': case 'machine_slot': case 'pending_check': case 'backend_config_pending': case 'attachment_preparation': case 'earlier_input': case 'resource_conflict': return value
+    case 'active_turn': case 'steering_settlement': case 'provider_serial': case 'task_limit': case 'machine_slot': case 'pending_check': case 'backend_config_pending': case 'attachment_preparation': case 'earlier_input': case 'resource_conflict': case 'start_retry': return value
     default: throw new Error('未知的排队原因。')
   }
 }

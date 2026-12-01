@@ -77,6 +77,7 @@ fn add_job(store: &Store, index: usize, attempt: &str, source: bool, network: &s
         message_id: format!("reply-{index}"),
         runtime: None,
         pending_check: false,
+        accepted_at_ms: 0,
         tool_calls: false,
         state,
     };

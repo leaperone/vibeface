@@ -65,6 +65,8 @@ pub enum QueueHoldReason {
     MachineSlot,
     PendingCheck,
     BackendConfigPending,
+    /// Preparing the session's next turn failed; it is tried again after a backoff.
+    StartRetry,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -578,6 +580,10 @@ pub struct SchedulerJob {
     pub pending_check: bool,
     #[serde(skip)]
     pub tool_calls: bool,
+    /// When this Node accepted the job, later than every job then queued. `sequence` counts
+    /// within one session only, so this is what orders sessions against each other.
+    #[serde(skip)]
+    pub accepted_at_ms: i64,
     #[serde(flatten)]
     pub state: JobState,
 }
@@ -615,15 +621,11 @@ impl SchedulerJob {
         }
     }
 
-    pub fn priority(&self) -> (bool, u64, &str, &str) {
-        (
-            !matches!(
-                self.kind,
-                TriggerKind::Human | TriggerKind::Answer | TriggerKind::WorkspaceTask
-            ),
-            self.sequence,
-            &self.conversation_id,
-            &self.trigger,
+    /// Whether the job yields to people's messages, answers and workspace tasks.
+    fn background(&self) -> bool {
+        !matches!(
+            self.kind,
+            TriggerKind::Human | TriggerKind::Answer | TriggerKind::WorkspaceTask
         )
     }
 
@@ -635,6 +637,37 @@ impl SchedulerJob {
             state: self.state.name().into(),
         }
     }
+}
+
+/// Sorts jobs into the order they may start: people's input before background triggers, then
+/// the session whose job has waited longest, then `sequence` within a session.
+pub fn order_queue(jobs: &mut [SchedulerJob]) {
+    let mut waiting = BTreeMap::new();
+    for job in jobs.iter() {
+        let accepted = waiting
+            .entry((job.background(), job.session_key()))
+            .or_insert(job.accepted_at_ms);
+        *accepted = job.accepted_at_ms.min(*accepted);
+    }
+    jobs.sort_by_cached_key(|job| {
+        let session = (job.background(), job.session_key());
+        let accepted = waiting[&session];
+        (
+            session.0,
+            accepted,
+            session.1,
+            job.sequence,
+            job.trigger.clone(),
+        )
+    });
+}
+
+/// How many times in a row a session's preparation may fail before its job ends failed.
+pub const START_ATTEMPTS: u32 = 6;
+
+/// The wait after the `failures`-th failed preparation in a row: 10 s doubling to 5 min.
+pub fn start_retry_delay_ms(failures: u32) -> i64 {
+    (10_000_i64 << failures.saturating_sub(1).min(5)).min(300_000)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

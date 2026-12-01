@@ -387,7 +387,7 @@ Provider 初始只收到 `tool_search`、`tool_describe`、`tool_call`、`contex
 
 `scheduler.jobs`、`scheduler.scope_jobs`、`bot_settings.memory_staged_count` 和 `bot_settings.memory_conflicts` 属于入口本机。远端负责人的观察分别位于 `scheduler.remote.jobs`、`scheduler.remote.scope_jobs`、`scheduler.remote.memory_staged_count` 和 `scheduler.remote.memory_conflicts`，不能写进入口的本机列表。两类 Memory 冲突只公开身份、epoch/revision 和原因，不含候选文本。负责人不可达时保留空的远端观察及未完成覆盖状态，不用本机状态冒充负责人状态。
 
-队列的 `lane` 按触发来源区分 `main/task/schedule_routine/bot_message`；main 和 bot_message 共用主会话，task 按 work_id、routine 按 trigger 隔离 session 和 worker。`hold_reason` 来自实际 claim gate，可为 `active_turn`、`steering_settlement`、`provider_serial`、`task_limit`、`machine_slot`、`pending_check` 或 `backend_config_pending`。pending check 只阻止与该未知结果共享执行边界的回合；不会自动重放写操作。`context.session_status` 为可选的 `{resumable,pending_generation}`，无可验证配置观察时省略，配置从下一回合生效。
+队列的 `lane` 按触发来源区分 `main/task/schedule_routine/bot_message`；main 和 bot_message 共用主会话，task 按 work_id、routine 按 trigger 隔离 session 和 worker。`hold_reason` 来自实际 claim gate，可为 `active_turn`、`steering_settlement`、`provider_serial`、`task_limit`、`machine_slot`、`pending_check`、`backend_config_pending`、`attachment_preparation`、`earlier_input`、`resource_conflict` 或 `start_retry`。`start_retry` 表示该会话领取前的准备失败，正在退避，到时自动重试，期间不挡住其他会话。pending check 只阻止与该未知结果共享执行边界的回合；不会自动重放写操作。`context.session_status` 为可选的 `{resumable,pending_generation}`，无可验证配置观察时省略，配置从下一回合生效。
 
 ## 工作
 

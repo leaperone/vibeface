@@ -243,7 +243,7 @@ export type ScopeJob = {
   hold_reason?: QueueHoldReason
 }
 export type AgentLane = 'main' | 'task' | 'schedule_routine' | 'bot_message'
-export type QueueHoldReason = 'active_turn' | 'steering_settlement' | 'provider_serial' | 'task_limit' | 'machine_slot' | 'pending_check' | 'backend_config_pending' | 'attachment_preparation' | 'earlier_input' | 'resource_conflict'
+export type QueueHoldReason = 'active_turn' | 'steering_settlement' | 'provider_serial' | 'task_limit' | 'machine_slot' | 'pending_check' | 'backend_config_pending' | 'attachment_preparation' | 'earlier_input' | 'resource_conflict' | 'start_retry'
 export type ContextProjection = {
   scope: SessionScope
   sources: { kind: 'trigger' | 'message' | 'work' | 'dispatch' | 'checkpoint' | 'handoff' | 'memory' | 'question' | 'attachment'; event_id?: string; author?: string; seq?: number; reference?: string }[]

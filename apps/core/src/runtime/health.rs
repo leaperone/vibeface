@@ -2047,6 +2047,7 @@ mod tests {
             message_id: "reply".into(),
             runtime: None,
             pending_check: false,
+            accepted_at_ms: 0,
             tool_calls: false,
             state,
         };

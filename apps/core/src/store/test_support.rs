@@ -141,7 +141,7 @@ impl Store {
         self.recover_scheduler_jobs(identity, network, boot)?;
         let mut queued = self.scheduler_jobs(conversation)?;
         queued.retain(|job| matches!(job.state, JobState::Queued));
-        queued.sort_by(|left, right| left.priority().cmp(&right.priority()));
+        crate::scheduling::order_queue(&mut queued);
         for job in queued {
             let resolved = if job.kind == TriggerKind::AgentTask {
                 self.works(network, conversation)?

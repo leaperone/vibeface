@@ -60,6 +60,7 @@ fn an_oversized_turn_prompt_keeps_the_newest_context_and_fits() -> Result<()> {
         runtime: None,
 
         pending_check: false,
+        accepted_at_ms: 0,
 
         tool_calls: false,
     };
@@ -399,6 +400,7 @@ fn job_at(store: &Store, net: &Net, trigger: &str) -> Result<SchedulerJob> {
         runtime: None,
 
         pending_check: false,
+        accepted_at_ms: 0,
 
         tool_calls: false,
     })

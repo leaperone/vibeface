@@ -10,7 +10,7 @@ use vibeface_bridge::failure::{ExecFailure, ProviderStage};
 
 pub(crate) mod overview;
 
-const JOB_COLUMNS: &str = "conversation_id,trigger,kind,sequence,basis,reply_to,message_id,state,attempt_id,attempt_boot,attempt_permission,detail,failure,runtime,tool_calls,scope";
+const JOB_COLUMNS: &str = "conversation_id,trigger,kind,sequence,basis,reply_to,message_id,state,attempt_id,attempt_boot,attempt_permission,detail,failure,runtime,tool_calls,scope,accepted_at_ms";
 
 /// Kept only by the live consumer; a restarted process cannot refund an old attempt.
 pub(crate) struct SchedulerBudgetReservation {
@@ -39,6 +39,7 @@ struct DbJobRow {
     runtime: Option<String>,
     tool_calls: bool,
     scope: String,
+    accepted_at_ms: i64,
     pending_check: bool,
 }
 
@@ -61,6 +62,7 @@ impl DbJobRow {
             runtime: row.get("runtime")?,
             tool_calls: row.get("tool_calls")?,
             scope: row.get("scope")?,
+            accepted_at_ms: row.get("accepted_at_ms")?,
             pending_check: row.get("pending_check")?,
         })
     }
@@ -87,6 +89,7 @@ impl TryFrom<DbJobRow> for SchedulerJob {
             runtime,
             tool_calls,
             scope,
+            accepted_at_ms,
             pending_check,
         } = row;
         let attempt = match (id, boot, permission) {
@@ -160,6 +163,7 @@ impl TryFrom<DbJobRow> for SchedulerJob {
                 .transpose()?,
             tool_calls,
             pending_check,
+            accepted_at_ms,
             state,
         })
     }
@@ -379,6 +383,8 @@ pub(crate) fn apply_workspace_input_control_from(
             job.state = JobState::Queued;
             job.runtime = None;
             job.pending_check = false;
+            // A retried input queues behind what waits now, not at its first place.
+            job.accepted_at_ms = accept_time_from(connection)?;
             job.basis = log::version_vector_from(connection, network)?;
             job.message_id = format!(
                 "reply-{}",
@@ -455,13 +461,14 @@ fn save_job(connection: &Connection, job: &SchedulerJob) -> Result<()> {
     };
     connection.execute(
         &format!(
-            "INSERT INTO scheduler_jobs({JOB_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            "INSERT INTO scheduler_jobs({JOB_COLUMNS}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(conversation_id,trigger) DO UPDATE SET
              kind=excluded.kind,sequence=excluded.sequence,basis=excluded.basis,
              reply_to=excluded.reply_to,message_id=excluded.message_id,state=excluded.state,
              attempt_id=excluded.attempt_id,attempt_boot=excluded.attempt_boot,
              attempt_permission=excluded.attempt_permission,detail=excluded.detail,
-             failure=excluded.failure,runtime=excluded.runtime,tool_calls=excluded.tool_calls,scope=excluded.scope"
+             failure=excluded.failure,runtime=excluded.runtime,tool_calls=excluded.tool_calls,scope=excluded.scope,
+             accepted_at_ms=excluded.accepted_at_ms"
         ),
         params![
             job.conversation_id,
@@ -483,9 +490,21 @@ fn save_job(connection: &Connection, job: &SchedulerJob) -> Result<()> {
                 .transpose()?,
             job.tool_calls,
             job.scope.storage_key(),
+            job.accepted_at_ms,
         ],
     )?;
     Ok(())
+}
+
+/// The acceptance time of a job admitted now: later than every job still waiting, even when the
+/// clock stepped back.
+fn accept_time_from(connection: &Connection) -> Result<i64> {
+    let waiting: Option<i64> = connection.query_row(
+        "SELECT MAX(accepted_at_ms) FROM scheduler_jobs WHERE state='queued'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(crate::clock::now_ms().max(waiting.map_or(0, |waiting| waiting.saturating_add(1))))
 }
 
 const SESSION_COLUMNS: &str = "conversation_id,next_sequence,active,native_id,covers,owner_epoch,stable_fingerprint,permission_version,native_token,shown,scope,runtime_fingerprint,provider,sdk_config,session_generation,handoff_revision,handoff_source";
@@ -773,6 +792,20 @@ fn job_hold_with(
         return Ok(None);
     }
     let key = job.session_key();
+    // Preparation is per session, so every job of a session waits out its retry together.
+    let retrying: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scheduler_jobs
+            WHERE conversation_id=?1 AND scope=?2 AND state='queued' AND retry_at_ms>?3)",
+        params![
+            key.conversation_id,
+            key.scope.storage_key(),
+            crate::clock::now_ms()
+        ],
+        |row| row.get(0),
+    )?;
+    if retrying {
+        return Ok(Some(QueueHoldReason::StartRetry));
+    }
     let fixed_assignment = match overview {
         Some(facts) => facts.assignment_for_job(connection, network, local, job)?,
         None => {
@@ -952,6 +985,214 @@ fn job_hold_with(
         return Ok(Some(QueueHoldReason::MachineSlot));
     }
     Ok(None)
+}
+
+/// The queued job that may start next on this machine, whichever session it belongs to. One
+/// order for all sessions keeps people's messages ahead of background work while the machine
+/// and task slots are shared, and gives every concurrent consumer the same answer. Queued jobs
+/// that can no longer run here are settled on the way.
+fn next_startable_from(
+    tx: &Connection,
+    blob_dir: &Path,
+    identity: &LocalIdentity,
+    network: &str,
+    boot: &str,
+    provider: Provider,
+    limits: &crate::config::SchedulingLimits,
+) -> Result<Option<SchedulerJob>> {
+    let local = identity.device_id()?;
+    for mut session in query_sessions(tx, "active IS NOT NULL", [])? {
+        recover_session(tx, blob_dir, identity, network, &mut session, boot)?;
+        save_session(tx, &session)?;
+    }
+    let mut queued = query_jobs(tx, "state='queued'", [])?;
+    order_queue(&mut queued);
+    let mut selected = None;
+    for mut job in queued {
+        let owned = conversation_from(tx, network, &job.conversation_id)?
+            .and_then(|conversation| conversation.owner)
+            .as_deref()
+            == Some(local.as_str());
+        if !owned && job.kind != TriggerKind::AgentTask {
+            hand_off_from(tx, network, &job.conversation_id)?;
+            continue;
+        }
+        let deleted = super::bots::bot_deleted_from(tx, network, &job.conversation_id)?;
+        if deleted {
+            let outcome = JobOutcome::Cancelled(BOT_DELETED.into());
+            let change = TaskJobChange::Ended {
+                outcome: &outcome,
+                text: "",
+            };
+            if let Some((work_id, signal)) = task_work_signal(&job.trigger, change) {
+                super::work::apply_signal_from(
+                    tx,
+                    blob_dir,
+                    identity,
+                    network,
+                    work_id,
+                    signal,
+                    crate::clock::now_ms(),
+                )?;
+            }
+        }
+        let scope_refusal = if matches!(job.scope, SessionScope::WorkspaceTask { .. }) {
+            if let Some(route) = super::workspace::input_route_from(
+                tx,
+                network,
+                &job.conversation_id,
+                &job.reply_to,
+            )? {
+                let resolved =
+                    super::workspace::resolve_input_target_from(tx, network, &route.target)?;
+                (route.expected_revision != resolved.task_revision)
+                    .then_some("task_input_revision_changed_before_start")
+            } else if let Ok(Trigger::Assignment(id)) = Trigger::decode(&job.trigger) {
+                match super::workspace::workspace_assignment_from(tx, network, id)? {
+                    Some(assignment)
+                        if super::workspace::assignment_admission_allowed_from(
+                            tx,
+                            network,
+                            &assignment,
+                        )? =>
+                    {
+                        None
+                    }
+                    _ => Some("assignment_changed_before_start"),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let evidence = match job.kind {
+            _ if scope_refusal.is_some() => scope_refusal,
+            _ if deleted => Some(BOT_DELETED),
+            TriggerKind::Schedule if live_schedule(tx, network, &job)?.is_none() => {
+                Some("定时任务已暂停或删除")
+            }
+            TriggerKind::Schedule if !holds_schedule_claim(tx, network, &local, &job)? => {
+                Some("这次定时已由另一台设备领取")
+            }
+            TriggerKind::AgentTask
+                if super::reduce::work_from(tx, network, &job.reply_to)?
+                    .is_none_or(|work| work.target_node != local) =>
+            {
+                Some("任务不属于这台设备")
+            }
+            TriggerKind::AgentTask if super::work::run_finished(tx, &job.reply_to)? => {
+                Some("任务结果已由你确认")
+            }
+            // A restored backup, or a new owner retrying a delivery, may queue a trigger
+            // some device already answered: its turn's effects happened once already.
+            TriggerKind::Human
+            | TriggerKind::Answer
+            | TriggerKind::BotMessage
+            | TriggerKind::Schedule
+                if replied_from(tx, network, &job.conversation_id, &job.reply_to)? =>
+            {
+                Some("已在别处回复")
+            }
+            _ => None,
+        };
+        if let Some(evidence) = evidence {
+            if scope_refusal.is_some() {
+                post_reply_from(
+                    tx,
+                    blob_dir,
+                    identity,
+                    network,
+                    &job,
+                    (ReplyStatus::Stopped, None),
+                    evidence.to_owned(),
+                    crate::clock::now_ms(),
+                )?;
+            }
+            job.state = JobState::Cancelled {
+                attempt: None,
+                evidence: evidence.into(),
+            };
+            save_job(tx, &job)?;
+            continue;
+        }
+        if job_hold_from(tx, blob_dir, network, &local, &job, provider, limits)?.is_some() {
+            continue;
+        }
+        selected = Some(job);
+        break;
+    }
+    Ok(selected)
+}
+
+/// Whether a queued job carries signs that an earlier attempt may have started.
+fn started_evidence(job: &SchedulerJob) -> bool {
+    job.pending_check
+        || job.tool_calls
+        || job
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.execution != TurnExecution::NotStarted)
+}
+
+/// Ends a queued job as failed before any attempt ran, through the same reply and work ending
+/// as a turn that failed to start.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the job, the runtime it never reached and its failure end together"
+)]
+fn fail_unstarted_from(
+    tx: &Connection,
+    blob_dir: &Path,
+    identity: &LocalIdentity,
+    network: &str,
+    mut job: SchedulerJob,
+    boot: &str,
+    (provider, model, generation): (Provider, Option<String>, String),
+    failure: ExecFailure,
+    at: i64,
+) -> Result<SchedulerJob> {
+    let mut session = load_job_session(tx, &job)?;
+    let attempt = ManagerAttempt {
+        id: uuid::Uuid::new_v4().to_string(),
+        boot: boot.into(),
+        permission_version: session.permission_version,
+    };
+    job.runtime = Some(TurnRuntime {
+        provider,
+        model,
+        reasoning_effort: None,
+        generation,
+        session_generation: session.session_generation,
+        delivery_id: attempt.id.clone(),
+        stage: ProviderStage::Validate,
+        execution: TurnExecution::NotStarted,
+        attempted_at_ms: at,
+        switched_from: None,
+        switch_reason: None,
+    });
+    job.state = JobState::Claimed { attempt };
+    tx.execute(
+        "UPDATE scheduler_jobs SET start_failures=0,retry_at_ms=0 WHERE conversation_id=? AND trigger=?",
+        params![job.conversation_id, job.trigger],
+    )?;
+    end_job_from(
+        tx,
+        blob_dir,
+        identity,
+        network,
+        &mut session,
+        job,
+        JobOutcome::Failed(failure),
+        "",
+        at,
+    )
+}
+
+/// What `settle_failed_start` did with the job that could not be prepared.
+pub(crate) enum StartSettlement {
+    Ended(Box<SchedulerJob>),
+    Retrying { trigger: String, retry_at_ms: i64 },
 }
 
 pub(crate) fn pending_checks_from(connection: &Connection) -> Result<Vec<PendingCheck>> {
@@ -2005,6 +2246,7 @@ pub(crate) fn admit_assignment_from(
         runtime: None,
         pending_check: false,
         tool_calls: false,
+        accepted_at_ms: accept_time_from(connection)?,
         state: JobState::Queued,
     };
     session.next_sequence = session
@@ -2089,6 +2331,7 @@ fn admit_ended_from(
         runtime: None,
         pending_check: false,
         tool_calls: false,
+        accepted_at_ms: accept_time_from(connection)?,
         state: match ended {
             Some(evidence) => JobState::Cancelled {
                 attempt: None,
@@ -4453,13 +4696,18 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Sessions with a turn to start or to watch. One waiting out a start retry is left out, so
+    /// its preparation is not repeated before then.
     pub fn pending_scheduler_sessions(&self) -> Result<Vec<SessionKey>> {
         let mut jobs = query_jobs(
             &self.connection,
-            "state IN ('queued','claimed','running','cancelling')",
-            [],
+            "state IN ('queued','claimed','running','cancelling')
+             AND NOT EXISTS(SELECT 1 FROM scheduler_jobs r
+                WHERE r.conversation_id=scheduler_jobs.conversation_id AND r.scope=scheduler_jobs.scope
+                    AND r.state='queued' AND r.retry_at_ms>?1)",
+            [crate::clock::now_ms()],
         )?;
-        jobs.sort_by(|a, b| a.priority().cmp(&b.priority()));
+        order_queue(&mut jobs);
         let mut seen = std::collections::BTreeSet::new();
         Ok(jobs
             .into_iter()
@@ -4595,6 +4843,8 @@ impl Store {
         Ok(true)
     }
 
+    /// Ends what waits in a task's session once the task's provider is no longer this device's
+    /// Bot: nothing there can start, and an unheld queued job stops every other session's claim.
     pub fn refuse_queued_tasks(
         &mut self,
         identity: &LocalIdentity,
@@ -4611,65 +4861,134 @@ impl Store {
         authorize_node_from(&tx, network, &local)?;
         let queued = query_jobs(
             &tx,
-            "kind='agent_task' AND state='queued' AND (?1 IS NULL OR conversation_id=?1)
+            "state='queued' AND scope GLOB 'task:*' AND (?1 IS NULL OR conversation_id=?1)
              AND EXISTS(SELECT 1 FROM works w WHERE w.network_id=?2 AND w.target_node=?3
-                AND w.work_id=scheduler_jobs.reply_to AND w.conversation_id=scheduler_jobs.conversation_id
+                AND w.work_id=substr(scheduler_jobs.scope,6) AND w.conversation_id=scheduler_jobs.conversation_id
                 AND w.dispatch IS NOT NULL)",
             params![conversation, network, local],
         )?;
         let mut ended = Vec::new();
-        for mut job in queued {
-            if job.pending_check
-                || job.tool_calls
-                || job
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.execution != TurnExecution::NotStarted)
-            {
+        for job in queued {
+            let SessionScope::Task { work_id } = &job.scope else {
+                continue;
+            };
+            if started_evidence(&job) {
                 continue;
             }
-            if super::work::run_finished(&tx, &job.reply_to)? {
+            if job.kind == TriggerKind::AgentTask {
+                // The claim cancels a task whose result is already settled; its work must not
+                // get a second ending. A reply to that task still has nobody left to write it.
+                if super::work::run_finished(&tx, work_id)? {
+                    continue;
+                }
+            } else if load_job_session(&tx, &job)?.active.is_some() {
+                // The task's running turn keeps its old provider and may still take the reply.
                 continue;
             }
-            let work = super::reduce::work_from(&tx, network, &job.reply_to)?
+            let work = super::reduce::work_from(&tx, network, work_id)?
                 .context("agent task work missing")?;
             let Some((generation, failure)) = refusal(&work.resolved)? else {
                 continue;
             };
-            let mut session = load_job_session(&tx, &job)?;
-            let attempt = ManagerAttempt {
-                id: uuid::Uuid::new_v4().to_string(),
-                boot: boot.into(),
-                permission_version: session.permission_version,
-            };
-            job.runtime = Some(TurnRuntime {
-                provider: work.resolved.provider,
-                model: work.resolved.model,
-                reasoning_effort: None,
-                generation,
-                session_generation: session.session_generation,
-                delivery_id: attempt.id.clone(),
-                stage: ProviderStage::Validate,
-                execution: TurnExecution::NotStarted,
-                attempted_at_ms: at,
-                switched_from: None,
-                switch_reason: None,
-            });
-            job.state = JobState::Claimed { attempt };
-            ended.push(end_job_from(
+            // With the Bot turned off a reply waits for it, like any message; only the task ends.
+            if job.kind != TriggerKind::AgentTask && failure.kind == FailureKind::NoBot {
+                continue;
+            }
+            ended.push(fail_unstarted_from(
                 &tx,
                 &self.blob_dir,
                 identity,
                 network,
-                &mut session,
                 job,
-                JobOutcome::Failed(failure),
-                "",
+                boot,
+                (work.resolved.provider, work.resolved.model, generation),
+                failure,
                 at,
             )?);
         }
         tx.commit()?;
         Ok(ended)
+    }
+
+    /// Settles a session whose preparation failed before any claim, for the job the claim would
+    /// have taken: `refusal` ends it now, since waiting cannot help; otherwise it waits out a
+    /// backoff and ends after `START_ATTEMPTS` failures in a row. A job that is not next in line
+    /// stops nobody and is left alone.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the same gates as the claim, plus the failure to record"
+    )]
+    pub(crate) fn settle_failed_start(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        key: &SessionKey,
+        boot: &str,
+        (provider, generation): (Provider, String),
+        limits: &crate::config::SchedulingLimits,
+        refusal: Option<ExecFailure>,
+        cause: &str,
+        at: i64,
+    ) -> Result<Option<StartSettlement>> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let local = identity.device_id()?;
+        authorize_node_from(&tx, network, &local)?;
+        let Some(job) = next_startable_from(
+            &tx,
+            &self.blob_dir,
+            identity,
+            network,
+            boot,
+            provider,
+            limits,
+        )?
+        .filter(|job| job.session_key() == *key) else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let failures = tx.query_row(
+            "SELECT start_failures FROM scheduler_jobs WHERE conversation_id=? AND trigger=?",
+            params![job.conversation_id, job.trigger],
+            |row| row.get::<_, u32>(0),
+        )? + 1;
+        // A job with signs of an earlier start is never recorded as not started; it only waits.
+        let failure = match refusal {
+            _ if started_evidence(&job) => None,
+            Some(failure) => Some(failure),
+            None if failures >= START_ATTEMPTS => Some(ExecFailure::new(
+                FailureKind::Unknown,
+                format!("连续 {failures} 次没能开始准备，已停止重试：{cause}"),
+            )),
+            None => None,
+        };
+        let settled = match failure {
+            Some(failure) => StartSettlement::Ended(Box::new(fail_unstarted_from(
+                &tx,
+                &self.blob_dir,
+                identity,
+                network,
+                job,
+                boot,
+                (provider, None, generation),
+                failure,
+                at,
+            )?)),
+            None => {
+                let retry_at_ms = at.saturating_add(start_retry_delay_ms(failures));
+                tx.execute(
+                    "UPDATE scheduler_jobs SET start_failures=?,retry_at_ms=? WHERE conversation_id=? AND trigger=?",
+                    params![failures, retry_at_ms, job.conversation_id, job.trigger],
+                )?;
+                StartSettlement::Retrying {
+                    trigger: job.trigger,
+                    retry_at_ms,
+                }
+            }
+        };
+        tx.commit()?;
+        Ok(Some(settled))
     }
 
     /// Claim and every resource gate share one transaction. A held background candidate never
@@ -4687,138 +5006,15 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let local = identity.device_id()?;
-        for mut session in query_sessions(&tx, "active IS NOT NULL", [])? {
-            recover_session(&tx, &self.blob_dir, identity, network, &mut session, boot)?;
-            save_session(&tx, &session)?;
-        }
-        let mut queued = query_jobs(&tx, "state='queued'", [])?;
-        queued.sort_by(|a, b| a.priority().cmp(&b.priority()));
-        let mut selected = None;
-        for mut job in queued {
-            let owned = conversation_from(&tx, network, &job.conversation_id)?
-                .and_then(|conversation| conversation.owner)
-                .as_deref()
-                == Some(local.as_str());
-            if !owned && job.kind != TriggerKind::AgentTask {
-                hand_off_from(&tx, network, &job.conversation_id)?;
-                continue;
-            }
-            let deleted = super::bots::bot_deleted_from(&tx, network, &job.conversation_id)?;
-            if deleted {
-                let outcome = JobOutcome::Cancelled(BOT_DELETED.into());
-                let change = TaskJobChange::Ended {
-                    outcome: &outcome,
-                    text: "",
-                };
-                if let Some((work_id, signal)) = task_work_signal(&job.trigger, change) {
-                    super::work::apply_signal_from(
-                        &tx,
-                        &self.blob_dir,
-                        identity,
-                        network,
-                        work_id,
-                        signal,
-                        crate::clock::now_ms(),
-                    )?;
-                }
-            }
-            let scope_refusal = if matches!(job.scope, SessionScope::WorkspaceTask { .. }) {
-                if let Some(route) = super::workspace::input_route_from(
-                    &tx,
-                    network,
-                    &job.conversation_id,
-                    &job.reply_to,
-                )? {
-                    let resolved =
-                        super::workspace::resolve_input_target_from(&tx, network, &route.target)?;
-                    (route.expected_revision != resolved.task_revision)
-                        .then_some("task_input_revision_changed_before_start")
-                } else if let Ok(Trigger::Assignment(id)) = Trigger::decode(&job.trigger) {
-                    match super::workspace::workspace_assignment_from(&tx, network, id)? {
-                        Some(assignment)
-                            if super::workspace::assignment_admission_allowed_from(
-                                &tx,
-                                network,
-                                &assignment,
-                            )? =>
-                        {
-                            None
-                        }
-                        _ => Some("assignment_changed_before_start"),
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let evidence = match job.kind {
-                _ if scope_refusal.is_some() => scope_refusal,
-                _ if deleted => Some(BOT_DELETED),
-                TriggerKind::Schedule if live_schedule(&tx, network, &job)?.is_none() => {
-                    Some("定时任务已暂停或删除")
-                }
-                TriggerKind::Schedule if !holds_schedule_claim(&tx, network, &local, &job)? => {
-                    Some("这次定时已由另一台设备领取")
-                }
-                TriggerKind::AgentTask
-                    if super::reduce::work_from(&tx, network, &job.reply_to)?
-                        .is_none_or(|work| work.target_node != local) =>
-                {
-                    Some("任务不属于这台设备")
-                }
-                TriggerKind::AgentTask if super::work::run_finished(&tx, &job.reply_to)? => {
-                    Some("任务结果已由你确认")
-                }
-                // A restored backup, or a new owner retrying a delivery, may queue a trigger
-                // some device already answered: its turn's effects happened once already.
-                TriggerKind::Human
-                | TriggerKind::Answer
-                | TriggerKind::BotMessage
-                | TriggerKind::Schedule
-                    if replied_from(&tx, network, &job.conversation_id, &job.reply_to)? =>
-                {
-                    Some("已在别处回复")
-                }
-                _ => None,
-            };
-            if let Some(evidence) = evidence {
-                if scope_refusal.is_some() {
-                    post_reply_from(
-                        &tx,
-                        &self.blob_dir,
-                        identity,
-                        network,
-                        &job,
-                        (ReplyStatus::Stopped, None),
-                        evidence.to_owned(),
-                        crate::clock::now_ms(),
-                    )?;
-                }
-                job.state = JobState::Cancelled {
-                    attempt: None,
-                    evidence: evidence.into(),
-                };
-                save_job(&tx, &job)?;
-                continue;
-            }
-            if job_hold_from(
-                &tx,
-                &self.blob_dir,
-                network,
-                &local,
-                &job,
-                config.provider,
-                limits,
-            )?
-            .is_some()
-            {
-                continue;
-            }
-            selected = Some(job);
-            break;
-        }
+        let selected = next_startable_from(
+            &tx,
+            &self.blob_dir,
+            identity,
+            network,
+            boot,
+            config.provider,
+            limits,
+        )?;
         let Some(mut job) = selected.filter(|job| job.session_key() == *key) else {
             tx.commit()?;
             return Ok(None);
@@ -4882,6 +5078,10 @@ impl Store {
         };
         session.active = Some(job.trigger.clone());
         save_job(&tx, &job)?;
+        tx.execute(
+            "UPDATE scheduler_jobs SET start_failures=0,retry_at_ms=0 WHERE conversation_id=? AND trigger=?",
+            params![job.conversation_id, job.trigger],
+        )?;
         save_session(&tx, &session)?;
         tx.commit()?;
         Ok(Some(ClaimedJob {
@@ -6242,6 +6442,7 @@ mod hold_query_tests {
             message_id: format!("reply-{trigger}"),
             runtime: None,
             pending_check: false,
+            accepted_at_ms: 0,
             tool_calls: false,
             state: JobState::Queued,
         }
@@ -6667,6 +6868,7 @@ mod db_row_codec_tests {
             }),
             tool_calls: true,
             pending_check: false,
+            accepted_at_ms: 0,
             state,
         }
     }
@@ -6758,7 +6960,7 @@ mod db_row_codec_tests {
         drop(store);
         let store = Store::open(&path)?;
         assert_eq!(query_jobs(&store.connection, "1", [])?, expected);
-        let mut query = store.connection.prepare("SELECT EXISTS(SELECT 1 FROM pending_checks p WHERE p.attempt_id=scheduler_jobs.attempt_id) AS pending_check,scope,tool_calls,runtime,failure,detail,attempt_permission,attempt_boot,attempt_id,state,message_id,reply_to,basis,sequence,kind,trigger,conversation_id FROM scheduler_jobs ORDER BY sequence")?;
+        let mut query = store.connection.prepare("SELECT EXISTS(SELECT 1 FROM pending_checks p WHERE p.attempt_id=scheduler_jobs.attempt_id) AS pending_check,accepted_at_ms,scope,tool_calls,runtime,failure,detail,attempt_permission,attempt_boot,attempt_id,state,message_id,reply_to,basis,sequence,kind,trigger,conversation_id FROM scheduler_jobs ORDER BY sequence")?;
         let rows = query
             .query_map([], DbJobRow::from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;

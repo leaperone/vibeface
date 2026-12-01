@@ -300,6 +300,30 @@ pub(crate) fn task_start_failure(
     }
 }
 
+/// Context on a preparation failure that waiting cannot heal, in words the person reads. Its
+/// job ends failed at once; every other preparation failure is retried after a backoff.
+#[derive(Debug)]
+pub(crate) struct Unstartable(pub(crate) ExecFailure);
+
+impl Unstartable {
+    fn new(detail: &str) -> Self {
+        Self(ExecFailure::new(FailureKind::Unknown, detail))
+    }
+}
+
+impl std::fmt::Display for Unstartable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The failure a job ends with when its session's preparation can never succeed.
+pub(crate) fn start_refusal(error: &anyhow::Error) -> Option<ExecFailure> {
+    error
+        .downcast_ref::<Unstartable>()
+        .map(|refusal| refusal.0.clone())
+}
+
 fn turn_settings(
     mut settings: crate::config::ManagerSettings,
     bot: Option<&Bot>,
@@ -375,53 +399,67 @@ async fn prepare_turn_from(
         let local = node.identity.device_id()?;
         let actor_settings = settings.clone();
         let allowed_roots = local_settings.roots.clone();
-        local_settings.roots = node
-            .store
-            .call("scheduler.prepare_assignment", move |store| {
-                let settings = actor_settings;
-                let task = store
-                    .workspace_task(&network, &task_id)?
-                    .context("task not found")?;
-                let assignment = task
-                    .current_assignment
-                    .as_ref()
-                    .map(|id| store.workspace_assignment(&network, id))
-                    .transpose()?
-                    .flatten()
-                    .context("task has no execution assignment")?;
-                ensure!(
-                    assignment.execution_node == local,
-                    "task assignment belongs to another Node"
-                );
-                Runtime::validate_assignment_roots(&assignment.resource_roots)
-                    .map_err(ManagerError::not_started)?;
-                let mut allowed = allowed_roots;
-                allowed.push(settings.workspace.clone());
-                let allowed = allowed
-                    .into_iter()
-                    .map(|root| root.canonicalize().map_err(Into::into))
-                    .collect::<Result<Vec<_>>>()?;
-                let roots = assignment
-                    .resource_roots
-                    .iter()
-                    .map(|root| PathBuf::from(root).canonicalize().map_err(Into::into))
-                    .collect::<Result<Vec<_>>>()?;
-                ensure!(
-                    !roots.is_empty()
-                        && roots
-                            .iter()
-                            .all(|root| allowed.iter().any(|allowed| root.starts_with(allowed))),
-                    "task resource permission was revoked"
-                );
-                ensure!(
-                    roots
+        local_settings.roots =
+            node.store
+                .call("scheduler.prepare_assignment", move |store| {
+                    let settings = actor_settings;
+                    let task = store
+                        .workspace_task(&network, &task_id)?
+                        .context("task not found")
+                        .context(Unstartable::new("这个任务已不存在，没有开始。"))?;
+                    let assignment = task
+                        .current_assignment
+                        .as_ref()
+                        .map(|id| store.workspace_assignment(&network, id))
+                        .transpose()?
+                        .flatten()
+                        .context("task has no execution assignment")?;
+                    if assignment.execution_node != local {
+                        return Err(anyhow::anyhow!("task assignment belongs to another Node")
+                            .context(Unstartable::new(
+                                "这个任务已交给另一台设备执行，没有在这台设备开始。",
+                            )));
+                    }
+                    Runtime::validate_assignment_roots(&assignment.resource_roots)
+                        .map_err(ManagerError::not_started)
+                        .context(Unstartable::new(
+                            "任务指定的文件夹已不存在或已变化，没有开始。",
+                        ))?;
+                    let mut allowed = allowed_roots;
+                    allowed.push(settings.workspace.clone());
+                    let allowed = allowed
+                        .into_iter()
+                        .map(|root| root.canonicalize().map_err(Into::into))
+                        .collect::<Result<Vec<_>>>()?;
+                    let roots = assignment
+                        .resource_roots
                         .iter()
-                        .any(|root| settings.workspace.starts_with(root)),
-                    "task workspace is outside its assignment snapshot"
-                );
-                Ok(roots)
-            })
-            .await?;
+                        .map(|root| PathBuf::from(root).canonicalize().map_err(Into::into))
+                        .collect::<Result<Vec<_>>>()?;
+                    if roots.is_empty()
+                        || !roots
+                            .iter()
+                            .all(|root| allowed.iter().any(|allowed| root.starts_with(allowed)))
+                    {
+                        return Err(anyhow::anyhow!("task resource permission was revoked")
+                            .context(Unstartable::new(
+                                "这台设备已不再允许使用任务指定的文件夹，没有开始。",
+                            )));
+                    }
+                    if !roots
+                        .iter()
+                        .any(|root| settings.workspace.starts_with(root))
+                    {
+                        return Err(anyhow::anyhow!(
+                            "task workspace is outside its assignment snapshot"
+                        )
+                        .context(Unstartable::new(
+                            "Bot 的工作文件夹已不在任务指定的文件夹内，没有开始。",
+                        )));
+                    }
+                    Ok(roots)
+                })
+                .await?;
     }
     let resolved = if let SessionScope::Task { work_id } = scope {
         let network = network.to_owned();
@@ -431,7 +469,10 @@ async fn prepare_turn_from(
                 .call("scheduler.task_selection", move |store| {
                     Ok(store
                         .work(&network, &work_id)?
-                        .context("accepted task work missing")?
+                        .context("accepted task work missing")
+                        .context(Unstartable::new(
+                            "这条消息所属的任务已不在这台设备上，没有开始。",
+                        ))?
                         .resolved)
                 })
                 .await?,
@@ -442,14 +483,14 @@ async fn prepare_turn_from(
     if let Some(resolved) = &resolved
         && let Some(failure) = task_start_failure(Some(settings.provider), resolved.provider)
     {
-        return Err(ManagerError {
+        return Err(anyhow::Error::from(ManagerError {
             stage: ProviderStage::Validate,
             outcome: manager::ManagerFailure::Failed,
             start: manager::StartEvidence::NotStarted,
             session_id: None,
-            failure,
-        }
-        .into());
+            failure: failure.clone(),
+        })
+        .context(Unstartable(failure)));
     }
     let (stable_bot, stable_skills, bot_model, settings) = {
         let network = network.to_owned();
@@ -631,7 +672,24 @@ async fn turn(
     {
         return Ok(Some(invocation_value(&job, &network)));
     }
-    let Some(mut turn) = turn::TurnAttempt::claim(node, network, conversation, scope).await? else {
+    // No attempt exists before the claim, so a failure here would leave the job queued and
+    // unheld for good, and with it every other session's claim.
+    let prepared = match prepare_turn(&node, &network, &conversation, &scope).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let session = SessionKey {
+                conversation_id: conversation,
+                scope,
+            };
+            return match node.settle_failed_start(&network, &session, &error).await? {
+                Some(job) => Ok(Some(invocation_value(&job, &network))),
+                None => Err(error),
+            };
+        }
+    };
+    let Some(mut turn) =
+        turn::TurnAttempt::claim(node, network, conversation, scope, prepared).await?
+    else {
         return Ok(None);
     };
     let execution = std::panic::AssertUnwindSafe(turn.execute())
@@ -2017,6 +2075,7 @@ mod tests {
             message_id: "reply".into(),
             runtime: None,
             pending_check: false,
+            accepted_at_ms: 0,
             tool_calls: false,
             state: JobState::Queued,
         };
@@ -2208,6 +2267,7 @@ mod tests {
             message_id: "reply".into(),
             runtime: None,
             pending_check: false,
+            accepted_at_ms: 0,
             tool_calls: false,
             state: JobState::Queued,
         };

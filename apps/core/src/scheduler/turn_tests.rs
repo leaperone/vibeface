@@ -195,11 +195,13 @@ impl Fixture {
     }
 
     async fn owner(&self) -> Result<TurnAttempt> {
+        let prepared = prepare_turn(&self.node, &self.network, "c", &self.scope).await?;
         let mut owner = TurnAttempt::claim(
             self.node.clone(),
             self.network.clone(),
             "c".into(),
             self.scope.clone(),
+            prepared,
         )
         .await?
         .context("claimed turn")?;

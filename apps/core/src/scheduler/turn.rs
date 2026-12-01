@@ -240,6 +240,7 @@ impl TurnAttempt {
         network: String,
         conversation: String,
         scope: SessionScope,
+        prepared: PreparedTurn,
     ) -> Result<Option<Self>> {
         let PreparedTurn {
             permission_epoch,
@@ -251,7 +252,7 @@ impl TurnAttempt {
             config,
             server,
             session_config,
-        } = prepare_turn(&node, &network, &conversation, &scope).await?;
+        } = prepared;
         let provider = session_config.provider;
         if node.provider_configuration_pending(provider, &provider_local) {
             return Ok(None);

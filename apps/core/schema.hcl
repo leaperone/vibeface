@@ -1252,6 +1252,21 @@ table "scheduler_jobs" {
     type    = text
     default = ""
   }
+  column "accepted_at_ms" {
+    null    = false
+    type    = integer
+    default = 0
+  }
+  column "retry_at_ms" {
+    null    = false
+    type    = integer
+    default = 0
+  }
+  column "start_failures" {
+    null    = false
+    type    = integer
+    default = 0
+  }
   primary_key {
     columns = [column.conversation_id, column.trigger]
   }

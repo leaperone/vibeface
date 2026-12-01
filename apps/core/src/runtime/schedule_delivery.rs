@@ -151,7 +151,7 @@ impl Runtime {
                         .into_iter()
                         .filter(|job| job.session_key() == key && job.state == JobState::Queued)
                         .collect::<Vec<_>>();
-                    jobs.sort_by(|left, right| left.priority().cmp(&right.priority()));
+                    crate::scheduling::order_queue(&mut jobs);
                     Ok(jobs
                         .first()
                         .map(|job| store.queued_workspace_input(&network, &job.reply_to))
@@ -818,6 +818,110 @@ impl Runtime {
         }
     }
 
+    /// Whether the session's assignment and input are in place for a claim.
+    async fn scope_ready(&self, network: &str, key: &SessionKey) -> Result<bool> {
+        if let crate::scheduling::SessionScope::WorkspaceTask { task_id } = &key.scope {
+            let roots = Self::workspace_execution_roots(self.settings_snapshot())?;
+            if self
+                .store
+                .call("ensure_workspace_assignment", {
+                    let identity = self.identity.to_owned();
+                    let network = network.to_owned();
+                    let task_id = task_id.to_owned();
+                    move |store| {
+                        store.ensure_workspace_assignment(
+                            &identity,
+                            &network,
+                            &task_id,
+                            &roots,
+                            now_ms(),
+                        )
+                    }
+                })
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        self.prepare_scope_input(network, key).await
+    }
+
+    /// Preparation failed before the claim, so the job has no attempt to fail. If it is the
+    /// one every claim would take next, it ends failed when waiting cannot help or its retries
+    /// are used up, and waits out a backoff otherwise. Returns the job when it ended.
+    pub(crate) async fn settle_failed_start(
+        &self,
+        network: &str,
+        key: &SessionKey,
+        error: &anyhow::Error,
+    ) -> Result<Option<SchedulerJob>> {
+        // With the Bot off nothing is claimed anywhere; the whole queue waits for it.
+        let Some(provider) = self.manager().map(|manager| manager.provider) else {
+            return Ok(None);
+        };
+        let generation = self.provider_generation(provider, &self.providers())?;
+        let refusal = crate::scheduler::start_refusal(error);
+        let cause = crate::logging::scrub(&format!("{error:#}"));
+        let settled = {
+            let identity = self.identity.clone();
+            let network = network.to_owned();
+            let key = key.clone();
+            let limits = self.config.scheduling;
+            let cause = cause.clone();
+            self.store
+                .call("schedule_delivery.settle_failed_start", move |store| {
+                    store.settle_failed_start(
+                        &identity,
+                        &network,
+                        &key,
+                        crate::scheduler::boot_id(),
+                        (provider, generation),
+                        &limits,
+                        refusal,
+                        &cause,
+                        now_ms(),
+                    )
+                })
+                .await?
+        };
+        let scope = key.conversation_id.as_str();
+        match settled {
+            Some(crate::store::scheduler::StartSettlement::Ended(job)) => {
+                tracing::warn!(
+                    event = "schedule.start_failed",
+                    conversation_id = scope,
+                    trigger = job.trigger,
+                    cause,
+                    "a queued job could not start and ended failed"
+                );
+                self.publish_changed(network, scope, Changed::Job(&job.trigger));
+                if job.kind == crate::scheduling::TriggerKind::AgentTask {
+                    self.publish_changed(network, scope, Changed::Work(&job.reply_to));
+                }
+                self.wake_scheduler()?;
+                Ok(Some(*job))
+            }
+            Some(crate::store::scheduler::StartSettlement::Retrying {
+                trigger,
+                retry_at_ms,
+            }) => {
+                tracing::warn!(
+                    event = "schedule.start_retry",
+                    conversation_id = scope,
+                    trigger,
+                    retry_at_ms,
+                    cause,
+                    "a queued job could not start; other sessions go first until its retry"
+                );
+                self.publish_changed(network, scope, Changed::Job(&trigger));
+                self.wake_scheduler()?;
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+
     async fn drain_schedule(self: &Arc<Self>, network: &str, key: &SessionKey) -> Result<bool> {
         let scope = key.conversation_id.as_str();
         let mut ran = false;
@@ -825,33 +929,16 @@ impl Runtime {
             if !self.writable() {
                 return Ok(ran);
             }
-            if let crate::scheduling::SessionScope::WorkspaceTask { task_id } = &key.scope {
-                let roots = Self::workspace_execution_roots(self.settings_snapshot())?;
-                if self
-                    .store
-                    .call("ensure_workspace_assignment", {
-                        let identity = self.identity.to_owned();
-                        let network = network.to_owned();
-                        let task_id = task_id.to_owned();
-                        let roots = roots.to_owned();
-                        move |store| {
-                            store.ensure_workspace_assignment(
-                                &identity,
-                                &network,
-                                &task_id,
-                                &roots,
-                                now_ms(),
-                            )
-                        }
-                    })
-                    .await?
-                    .is_none()
-                {
-                    return Ok(ran);
-                }
-            }
-            if !self.prepare_scope_input(network, key).await? {
-                return Ok(ran);
+            match self.scope_ready(network, key).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(ran),
+                Err(error) => match self.settle_failed_start(network, key, &error).await? {
+                    Some(_) => {
+                        ran = true;
+                        continue;
+                    }
+                    None => return Err(error),
+                },
             }
             let Some(result) = crate::scheduler::run(
                 self.clone(),
@@ -2498,6 +2585,139 @@ mod tests {
         }.await;
         node.shutdown().await;
         let _ = std::fs::remove_file(socket);
+        drop(node);
+        std::fs::remove_dir_all(directory)?;
+        result
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_prepare_shows_why_lets_others_start_and_ends_after_its_attempts()
+    -> Result<()> {
+        use crate::runtime::test_support::{bot, node};
+        use crate::scheduling::{START_ATTEMPTS, SessionConfig, SessionScope, TurnExecution};
+        let (node, admin, directory) = node().await?;
+        let result = async {
+            {
+                let mut settings = node.settings.lock().unwrap();
+                settings.manager =
+                    Some(manager_settings(Provider::Pi, directory.clone(), "fixture".into()));
+                let mut providers = node.providers.lock().unwrap();
+                providers.switches.execution = [Provider::Pi].into();
+                providers.bins.insert(
+                    Provider::Pi,
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures")
+                        .join(if cfg!(windows) { "fake-pi.cmd" } else { "fake-pi" }),
+                );
+            }
+            // No tool listener is set: preparation fails before any claim, and may heal later.
+            bot(&node, &admin, "c", "Flaky", &[]).await?;
+            bot(&node, &admin, "d", "Healthy", &[]).await?;
+            let network = node.network_id().await?;
+            for scope in ["c", "d"] {
+                let (identity, admin, network) =
+                    (node.identity.clone(), admin.clone(), network.clone());
+                node.store
+                    .call("fixture_queue_input", move |store| {
+                        let input = signed_main_input(
+                            &admin,
+                            &network,
+                            scope,
+                            &format!("{scope}-1"),
+                            "hello",
+                            vec![],
+                            1,
+                        )?;
+                        store.post_input_fixture(&identity, &network, input, now_ms())?;
+                        Ok(())
+                    })
+                    .await?;
+            }
+            let key = SessionKey {
+                conversation_id: "c".into(),
+                scope: SessionScope::Main,
+            };
+            let run =
+                || crate::scheduler::run(node.clone(), network.clone(), "c".into(), SessionScope::Main);
+            for failures in 1..START_ATTEMPTS {
+                let error = run().await.expect_err("preparation fails without a tool listener");
+                assert!(format!("{error:#}").contains("local tool listener is not ready"));
+                let projection = node.scheduler_projection()?;
+                let (identity, network, key) = (node.identity.clone(), network.clone(), key.clone());
+                let limits = node.config.scheduling;
+                node.store
+                    .call("fixture_start_retry", move |store| {
+                        let job = store.scheduler_job("c", "message:c-1")?.context("job")?;
+                        assert_eq!(job.state, JobState::Queued, "failure {failures}");
+                        assert_eq!(
+                            projection.job(store, &network, &job, &[])?["hold_reason"],
+                            "start_retry"
+                        );
+                        assert_eq!(
+                            projection.scope_job(store, &network, &job)?["hold_reason"],
+                            "start_retry"
+                        );
+                        assert!(!store.pending_scheduler_sessions()?.contains(&key));
+                        if failures == 1 {
+                            let other = store
+                                .claim_next_in_session(
+                                    &identity,
+                                    &network,
+                                    &SessionKey {
+                                        conversation_id: "d".into(),
+                                        scope: SessionScope::Main,
+                                    },
+                                    crate::scheduler::boot_id(),
+                                    &SessionConfig {
+                                        stable_fingerprint: "stable".into(),
+                                        runtime_fingerprint: "runtime".into(),
+                                        provider: Provider::Pi,
+                                    },
+                                    &limits,
+                                )?
+                                .context("another conversation starts while this one backs off")?;
+                            assert_eq!(other.job.trigger, "message:d-1");
+                        }
+                        // The retry time passes.
+                        store.connection.execute(
+                            "UPDATE scheduler_jobs SET retry_at_ms=1 WHERE conversation_id='c'",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+            }
+            let ended = run().await?.context("the last attempt ends the job")?;
+            assert_eq!(ended["state"], "failed");
+            assert!(
+                ended["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("local tool listener is not ready")),
+                "{ended}"
+            );
+            let network = network.clone();
+            node.store
+                .call("fixture_start_failed", move |store| {
+                    let job = store.scheduler_job("c", "message:c-1")?.context("job")?;
+                    assert!(
+                        matches!(&job.state, JobState::Failed { failure, .. } if failure.kind == FailureKind::Unknown)
+                    );
+                    assert_eq!(
+                        job.runtime.as_ref().context("runtime")?.execution,
+                        TurnExecution::NotStarted
+                    );
+                    let reply = store
+                        .message(&network, "c", &job.message_id)?
+                        .context("the conversation shows a failed reply")?;
+                    assert_eq!(reply.status, Some(ReplyStatus::Failed));
+                    assert_eq!(reply.in_reply_to.as_deref(), Some("c-1"));
+                    Ok(())
+                })
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        node.shutdown().await;
         drop(node);
         std::fs::remove_dir_all(directory)?;
         result

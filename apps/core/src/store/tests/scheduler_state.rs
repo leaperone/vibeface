@@ -1254,3 +1254,260 @@ fn rejected_backup_switches_leave_jobs_sessions_and_checks_unchanged() -> Result
     }
     Ok(())
 }
+
+/// A conversation with its own bot and one more queued message from the person.
+fn queued_conversation(store: &mut Store, net: &Net, conversation: &str, id: &str) -> Result<()> {
+    let bot_id = format!("bot-{conversation}");
+    if store.conversation(&net.network, conversation)?.is_none() {
+        let owner = net
+            .a
+            .owner_fixture(&net.network, conversation, &net.a.device_id()?)?;
+        store.create_conversation(&net.a, &net.network, conversation, "t", owner, 1)?;
+        let created = net.a.fixture_admin().attest(
+            &net.network,
+            conversation,
+            EventBody::BotCreated {
+                bot_id: bot_id.clone(),
+                name: conversation.into(),
+                instructions: String::new(),
+                project: None,
+                attestation: None,
+                cause: None,
+            },
+        )?;
+        store.append_event(&net.a, &net.network, conversation, created, vec![], 2)?;
+    }
+    let input = net.a.fixture_admin().attest(
+        &net.network,
+        conversation,
+        EventBody::InputPosted {
+            message_id: id.into(),
+            target: crate::workspace::InputTarget::BotMain { bot_id },
+            intent: crate::workspace::InputIntent::Continue,
+            sequence: 1,
+            expected_revision: None,
+            text: id.into(),
+            attachments: vec![],
+            report_results: Some(true),
+            attestation: None,
+        },
+    )?;
+    store.post_input_fixture(&net.a, &net.network, input, 3)?;
+    Ok(())
+}
+
+fn main_claim(
+    store: &mut Store,
+    net: &Net,
+    conversation: &str,
+) -> Result<Option<crate::scheduling::ClaimedJob>> {
+    store.claim_next_in_session(
+        &net.a,
+        &net.network,
+        &crate::scheduling::SessionKey {
+            conversation_id: conversation.into(),
+            scope: crate::scheduling::SessionScope::Main,
+        },
+        "boot",
+        &crate::scheduling::SessionConfig {
+            stable_fingerprint: "stable".into(),
+            runtime_fingerprint: "runtime".into(),
+            provider: Provider::Codex,
+        },
+        &crate::config::SchedulingLimits::default(),
+    )
+}
+
+#[test]
+fn sessions_start_in_acceptance_order_and_keep_their_own_sequence() -> Result<()> {
+    let net = net()?;
+    let (mut store, _) = bot_with_message(&net)?;
+    say(&mut store, &net, "old-first", true)?;
+    say(&mut store, &net, "old-second", true)?;
+    // A long-lived session counts far past a new one; inside it the sequence still decides,
+    // here against the acceptance order.
+    store.connection.execute_batch(
+        "UPDATE scheduler_jobs SET sequence=59 WHERE trigger='message:old-first';
+         UPDATE scheduler_jobs SET sequence=58 WHERE trigger='message:old-second';",
+    )?;
+    queued_conversation(&mut store, &net, "new", "new-first")?;
+    let accepted = |store: &Store, conversation: &str, trigger: &str| -> Result<i64> {
+        Ok(store
+            .scheduler_job(conversation, trigger)?
+            .context("job")?
+            .accepted_at_ms)
+    };
+    assert!(
+        accepted(&store, "c", "message:old-first")? < accepted(&store, "c", "message:old-second")?
+            && accepted(&store, "c", "message:old-second")?
+                < accepted(&store, "new", "message:new-first")?,
+        "each accepted job is later than every job still waiting"
+    );
+    assert!(
+        main_claim(&mut store, &net, "new")?.is_none(),
+        "a new session's low sequence does not pass a session that has waited longer"
+    );
+    assert_eq!(
+        main_claim(&mut store, &net, "c")?
+            .context("older session")?
+            .job
+            .trigger,
+        "message:old-second"
+    );
+    assert_eq!(
+        main_claim(&mut store, &net, "new")?
+            .context("the next session once the older one is busy")?
+            .job
+            .trigger,
+        "message:new-first"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_preparation_backs_off_without_blocking_others_and_ends_after_its_attempts() -> Result<()>
+{
+    use crate::scheduling::{
+        QueueHoldReason, START_ATTEMPTS, SessionKey, SessionScope, TurnExecution,
+        start_retry_delay_ms,
+    };
+    use crate::store::scheduler::StartSettlement;
+    use vibeface_bridge::failure::FailureKind;
+    let net = net()?;
+    let (mut store, _) = bot_with_message(&net)?;
+    say(&mut store, &net, "flaky", true)?;
+    queued_conversation(&mut store, &net, "other", "waiting")?;
+    let limits = crate::config::SchedulingLimits::default();
+    let key = SessionKey {
+        conversation_id: "c".into(),
+        scope: SessionScope::Main,
+    };
+    let settle = |store: &mut Store, at: i64| {
+        store.settle_failed_start(
+            &net.a,
+            &net.network,
+            &key,
+            "boot",
+            (Provider::Codex, "generation".into()),
+            &limits,
+            None,
+            "local tool listener is not ready",
+            at,
+        )
+    };
+    let now = crate::clock::now_ms();
+    for failures in 1..START_ATTEMPTS {
+        let Some(StartSettlement::Retrying {
+            trigger,
+            retry_at_ms,
+        }) = settle(&mut store, now)?
+        else {
+            bail!("failure {failures} should back off");
+        };
+        assert_eq!(trigger, "message:flaky");
+        assert_eq!(retry_at_ms, now + start_retry_delay_ms(failures));
+        let job = store.scheduler_job("c", &trigger)?.context("flaky")?;
+        assert_eq!(job.state, JobState::Queued);
+        assert_eq!(
+            store.scheduler_job_hold(
+                &net.network,
+                &net.a.device_id()?,
+                &job,
+                Provider::Codex,
+                &limits
+            )?,
+            Some(QueueHoldReason::StartRetry)
+        );
+        assert!(
+            !store.pending_scheduler_sessions()?.contains(&key),
+            "its preparation is not repeated before the retry time"
+        );
+        assert!(
+            settle(&mut store, now)?.is_none(),
+            "a job waiting out its retry is not next in line and counts no failure"
+        );
+        if failures == 1 {
+            main_claim(&mut store, &net, "other")?
+                .context("another session claims while the first backs off")?;
+        }
+        // The retry time passes.
+        store.connection.execute(
+            "UPDATE scheduler_jobs SET retry_at_ms=1 WHERE trigger='message:flaky'",
+            [],
+        )?;
+        assert!(store.pending_scheduler_sessions()?.contains(&key));
+    }
+    let Some(StartSettlement::Ended(ended)) = settle(&mut store, now)? else {
+        bail!("the last attempt ends the job");
+    };
+    let JobState::Failed { failure, .. } = &ended.state else {
+        bail!("ended {:?}", ended.state);
+    };
+    assert_eq!(failure.kind, FailureKind::Unknown);
+    assert!(failure.detail.contains("local tool listener is not ready"));
+    assert_eq!(
+        ended.runtime.as_ref().context("runtime")?.execution,
+        TurnExecution::NotStarted
+    );
+    let reply = store
+        .message(&net.network, "c", &ended.message_id)?
+        .context("the person sees a failed reply")?;
+    assert_eq!(reply.status, Some(ReplyStatus::Failed));
+    assert_eq!(reply.in_reply_to.as_deref(), Some("flaky"));
+    assert!(
+        settle(&mut store, now)?.is_none(),
+        "nothing is left to retry"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_preparation_that_cannot_heal_ends_only_the_job_next_in_line() -> Result<()> {
+    use crate::scheduling::{SessionKey, SessionScope};
+    use crate::store::scheduler::StartSettlement;
+    use vibeface_bridge::failure::{ExecFailure, FailureKind};
+    let net = net()?;
+    let (mut store, _) = bot_with_message(&net)?;
+    say(&mut store, &net, "first", true)?;
+    queued_conversation(&mut store, &net, "later", "second")?;
+    let limits = crate::config::SchedulingLimits::default();
+    let refuse = |store: &mut Store, conversation: &str| {
+        store.settle_failed_start(
+            &net.a,
+            &net.network,
+            &SessionKey {
+                conversation_id: conversation.into(),
+                scope: SessionScope::Main,
+            },
+            "boot",
+            (Provider::Codex, "generation".into()),
+            &limits,
+            Some(ExecFailure::new(
+                FailureKind::Unknown,
+                "这个任务已不存在，没有开始。",
+            )),
+            "task not found",
+            7,
+        )
+    };
+    assert!(
+        refuse(&mut store, "later")?.is_none(),
+        "a job behind another session's stops nobody and stays queued"
+    );
+    assert_eq!(
+        store
+            .scheduler_job("later", "message:second")?
+            .context("second")?
+            .state,
+        JobState::Queued
+    );
+    let Some(StartSettlement::Ended(ended)) = refuse(&mut store, "c")? else {
+        bail!("the job next in line ends at once");
+    };
+    assert!(matches!(
+        &ended.state,
+        JobState::Failed { failure, .. } if failure.detail == "这个任务已不存在，没有开始。"
+    ));
+    main_claim(&mut store, &net, "later")?.context("the next session is free to start")?;
+    Ok(())
+}
