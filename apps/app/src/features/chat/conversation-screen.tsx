@@ -17,6 +17,7 @@ import { useNotificationRecord } from '@vibeface/client/chat/use-notification-re
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { besideStream,pendingOnTheWay,presenceOwnRow,presenceTicks,replyConnection,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
+import { requestRuns } from '@vibeface/client/chat/runs.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -126,6 +127,15 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const timeline = useMemo(() => chatTimeline(data?.messages ?? [], [
     ...questions.map((question) => ({ key: `question:${question.question_id}`, created_at_ms: question.created_at_ms, waiting: awaitsAnswer(question, workspace.answered, folded.answers), node: <div id={`question-${question.question_id}`} className="scroll-mb-4"><QuestionCard question={question} answer={folded.answers.get(question.question_id)} /></div> })),
   ], merged), [data?.messages, questions, workspace.answered, folded, merged])
+
+  // One request reads as one run in the activity drawer: its tasks, what the bot wrote other bots for it and what it asked.
+  const grouped = useMemo(() => requestRuns({ messages: data?.messages ?? emptyList, works: data?.works ?? emptyList, sent: data?.sent ?? emptyList, questions, jobs }), [data?.messages, data?.works, data?.sent, questions, jobs])
+  const sentRow = (item: SentBotMessage) => <SentToBot key={item.message_id} sent={item} to={workspace.bots.find((bot) => bot.conversation_id === item.to) ?? { name: '另一个 Bot' }} />
+  const runs: RunGroup[] = grouped.runs.map((run) => ({
+    id: run.message_id, text: run.text, active: run.active,
+    tasks: run.works.flatMap((work) => tasks.find((task) => task.id === work.work_id) ?? []),
+    rest: <>{run.sent.map(sentRow)}{run.questions.map((question) => <QuestionCard key={question.question_id} question={question} answer={folded.answers.get(question.question_id)} />)}</>,
+  }))
 
   // 重试 sits on the newest reply when it failed or was stopped; it reads the conversation again first and words what it sends by what the reply may have done.
   const newest = data?.messages.at(-1)
@@ -271,7 +281,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const chooseFirst = (example: string) => { if (text.trim() || files.length) return; setText(example); welcome.dismiss(); document.getElementById('message-text')?.focus() }
 
   if (missing) return <section className="conversation-screen" aria-label="对话"><Chat key="missing" entries={[]} empty={<NoBot />} /></section>
-  const history = active && bot ? <TaskHistory key={`task-history:${conversationId}`} tasks={tasks} botId={bot.bot_id} attention={attention} open={activityOpen} onOpenChange={setActivityOpen} onOpen={openActivity} from={activityFrom}
+  const history = active && bot ? <TaskHistory key={`task-history:${conversationId}`} tasks={tasks} runs={runs} botId={bot.bot_id} attention={attention} open={activityOpen} onOpenChange={setActivityOpen} onOpen={openActivity} from={activityFrom}
     before={<>
       {cards.length || requery ? <ActivitySection title="要处理">{cards}{requery && !reconciling.length ? <div className="grid gap-2"><p className="text-sm text-secondary">再查一次只会更新记录，不会重新执行。</p><ActionButton variant="ghost" className="justify-self-start" disabled={!workspace.connectionOnline} action={() => workspace.refresh()}>再查一次</ActionButton></div> : null}</ActivitySection> : null}
       {sending.length ? <ActivitySection title="发送中">{sending.map(inputStatus)}</ActivitySection> : null}
@@ -279,7 +289,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
     </>}
     after={<>
       {changeGroups.length ? <ActivitySection title="最近改动">{changeGroups.map((records) => <ChangeCard key={records[0].change_id} records={records} schedules={data?.bot_settings?.schedules ?? []} overwritten={data?.overwritten ?? []} />)}</ActivitySection> : null}
-      {data?.sent?.length ? <ActivitySection title="发给其他 Bot">{data.sent.map((sent) => <SentToBot key={sent.message_id} sent={sent} to={workspace.bots.find((item) => item.conversation_id === sent.to) ?? { name: '另一个 Bot' }} />)}</ActivitySection> : null}
+      {grouped.loose.sent.length ? <ActivitySection title="发给其他 Bot">{grouped.loose.sent.map(sentRow)}</ActivitySection> : null}
       {runtime ? <ActivitySection title="运行信息"><p className="text-sm text-secondary">{runtimeLabel(runtime)}</p></ActivitySection> : null}
     </>} /> : null
   if (bot && !data) return <section className="conversation-screen" aria-label="对话">{history}<ChatSkeleton /></section>
@@ -355,6 +365,8 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
 }
 
 type TaskRow = { id: string; state: string; attention: boolean; device: string; work: WorkRecord }
+/** One request of the person and what it turned into: its tasks, then `rest`, the messages to other bots and the questions. */
+type RunGroup = { id: string; text: string; active: boolean; tasks: TaskRow[]; rest: ReactNode }
 
 function TaskIcon({ state, stale, away = false }: { state: string; stale: boolean; away?: boolean }) {
   const failed = ['failed', 'rejected', 'dispatch_rejected'].includes(state)
@@ -369,13 +381,27 @@ function ActivitySection({ title, children }: { title: string; children: ReactNo
   return <section className="grid gap-3"><h3 className="text-sm font-medium text-secondary">{title}</h3>{children}</section>
 }
 
-/** The header's 动态 drawer: what waits on the person and what is in flight (`before`), this chat's tasks, then records (`after`). */
-function TaskHistory({ tasks, botId, attention, open, onOpenChange, onOpen, from, before, after }: { tasks: TaskRow[]; botId: string; attention: number; open: boolean; onOpenChange: (open: boolean) => void; onOpen: (from: HTMLElement | null) => void; from: RefObject<HTMLElement | null>; before: ReactNode; after: ReactNode }) {
+/**
+ * The header's 动态 drawer: what waits on the person and what is in flight (`before`), this chat's tasks, then records (`after`).
+ * `runs`: the tasks whose request is known, grouped under it, newest request first; the other tasks follow under 任务.
+ */
+function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen, from, before, after }: { tasks: TaskRow[]; runs: RunGroup[]; botId: string; attention: number; open: boolean; onOpenChange: (open: boolean) => void; onOpen: (from: HTMLElement | null) => void; from: RefObject<HTMLElement | null>; before: ReactNode; after: ReactNode }) {
   const workspace = useWorkspace()
   const { directory } = useDevice()
   const trigger = useRef<HTMLButtonElement>(null)
   useEffect(() => () => { from.current = null }, [])
   const leave = () => { from.current = null; onOpenChange(false) }
+  const inRun = new Set(runs.flatMap((run) => run.tasks.map((task) => task.id)))
+  const loose = tasks.filter((task) => !inRun.has(task.id))
+  const row = (task: TaskRow) => {
+    const stale = taskStale(task.state, workspace.connectionOnline) || !workspace.connectionOnline && task.state === 'awaiting_children'
+    const away = task.state === 'dispatch_waiting' && workspace.nodes.some((node) => node.device_id === task.device && !node.online)
+    return <li key={task.id}><Link to="/b/$botId/work/$workId" params={{ botId, workId: task.id }} onClick={leave} className="-mx-2 flex min-h-11 min-w-0 items-start gap-2 rounded-control px-2 py-3 hover:bg-surface-muted/60 active:bg-surface-muted">
+      <TaskIcon state={task.state} stale={stale} away={away} />
+      <span className="grid min-w-0 flex-1 gap-1"><span className="break-words font-medium">{task.work.title || '任务'}</span><span className="flex min-w-0 flex-wrap gap-x-1 text-sm text-secondary"><span>{stale ? staleTaskLabel : away ? taskCopy.away : taskLabel(task.state)}</span><span aria-hidden="true">·</span><span className="min-w-0 break-words">{nodeName(task.device, { nodes: workspace.nodes, directory })}</span><Elapsed dot start={task.work.dispatched_at_ms} end={task.work.finished_at_ms} active={(taskActive(task.state) || task.state === 'waiting') && !stale} /></span></span>
+      <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" />
+    </Link></li>
+  }
   return <>
     <PageActions><Button ref={trigger} type="button" variant="ghost" size="sm" aria-label={attention ? `动态，${attention} 项要处理` : '动态'} title={attention ? `动态，${attention} 项要处理` : '动态'} onClick={() => onOpen(trigger.current)}><span className="relative inline-flex"><ListChecks aria-hidden="true" />{attention ? <Dot tone="warning" className="absolute -end-1 -top-1 ring-2 ring-surface" /> : null}</span></Button></PageActions>
     <Drawer open={open} onOpenChange={onOpenChange}>
@@ -383,15 +409,17 @@ function TaskHistory({ tasks, botId, attention, open, onOpenChange, onOpen, from
         <div className="grid content-start gap-6">
           {workspace.connectionOnline && workspace.incomplete ? <p role="status" className="text-sm text-secondary">同步中</p> : null}
           {before}
-          {!workspace.data ? <p role="status" className="text-sm text-secondary">正在读取</p> : tasks.length ? <ActivitySection title="任务"><ul className="divide-y">{tasks.map((task) => {
-            const stale = taskStale(task.state, workspace.connectionOnline) || !workspace.connectionOnline && task.state === 'awaiting_children'
-            const away = task.state === 'dispatch_waiting' && workspace.nodes.some((node) => node.device_id === task.device && !node.online)
-            return <li key={task.id}><Link to="/b/$botId/work/$workId" params={{ botId, workId: task.id }} onClick={leave} className="-mx-2 flex min-h-11 min-w-0 items-start gap-2 rounded-control px-2 py-3 hover:bg-surface-muted/60 active:bg-surface-muted">
-              <TaskIcon state={task.state} stale={stale} away={away} />
-              <span className="grid min-w-0 flex-1 gap-1"><span className="break-words font-medium">{task.work.title || '任务'}</span><span className="flex min-w-0 flex-wrap gap-x-1 text-sm text-secondary"><span>{stale ? staleTaskLabel : away ? taskCopy.away : taskLabel(task.state)}</span><span aria-hidden="true">·</span><span className="min-w-0 break-words">{nodeName(task.device, { nodes: workspace.nodes, directory })}</span><Elapsed dot start={task.work.dispatched_at_ms} end={task.work.finished_at_ms} active={(taskActive(task.state) || task.state === 'waiting') && !stale} /></span></span>
-              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" />
-            </Link></li>
-          })}</ul></ActivitySection> : null}
+          {!workspace.data ? <p role="status" className="text-sm text-secondary">正在读取</p> : <>
+            {runs.map((run) => <section key={run.id} className="grid min-w-0 gap-3">
+              <h3 className="flex min-w-0 items-center gap-2 text-sm font-medium text-secondary">
+                <Link to="/b/$botId" params={{ botId }} search={{ message: run.id }} onClick={leave} title={run.text} className="hit-area relative flex min-w-0 rounded-control underline-offset-4 hover:text-foreground hover:underline"><span className="truncate">{run.text}</span></Link>
+                {run.active && workspace.connectionOnline ? <><LoaderCircle aria-hidden="true" className="size-4 shrink-0 animate-spin text-info motion-reduce:animate-none" /><span className="sr-only">{taskLabel('running')}</span></> : null}
+              </h3>
+              {run.tasks.length ? <ul className="divide-y">{run.tasks.map(row)}</ul> : null}
+              {run.rest}
+            </section>)}
+            {loose.length ? <ActivitySection title="任务"><ul className="divide-y">{loose.map(row)}</ul></ActivitySection> : null}
+          </>}
           {after}
           <RoutedAction variant="secondary" className="justify-self-start" to="/tasks" onClick={leave}>查看任务对话</RoutedAction>
         </div>

@@ -1,16 +1,18 @@
 import { Stack, useFocusEffect, useLocalSearchParams } from 'expo-router'
-import { ListChecks } from 'lucide-react-native'
+import { ListChecks, LoaderCircle } from 'lucide-react-native'
 import { useCallback, useRef, useState } from 'react'
 import { View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { messageOf } from '@vibeface/client/lib/node.ts'
+import { taskLabel } from '@vibeface/client/workspace/labels.ts'
 import { EmptyState } from '@/components/kit'
 import { Button } from '@/components/arc/button'
+import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useLive } from '@/data/live'
 import { useChatActivity, type Row } from '@/features/chat/work'
 
-/** Everything about a bot's chat besides its messages: what needs the person, inputs on their way, tasks, changes and runtimes. */
+/** Everything about a bot's chat besides its messages: what needs the person, inputs on their way, each request with what it started, the other tasks, changes and runtimes. */
 export default function BotActivity() {
   const { botId } = useLocalSearchParams<{ botId: string }>()
   const shared = useLive()
@@ -40,14 +42,21 @@ export default function BotActivity() {
   if (!loaded || !activity) return <>{title}<EmptyState icon={ListChecks}
     title={readError ?? (!shared || !shared.connectionOnline ? '连接后再读取' : !bot ? '找不到这个 Bot' : '正在读取')}
     action={shared?.connectionOnline && bot ? <Button variant="secondary" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button> : undefined} className="flex-1 justify-center" /></>
-  const sections = ([['要处理', activity.todo], ['发送中', activity.sending], ['任务', activity.tasks], ['最近改动', activity.changes], ['运行信息', activity.runtime]] satisfies [string, Row[]][])
-    .filter(([, data]) => data.length).map(([key, data]) => ({ key, data }))
+  const section = (name: string, data: Row[]) => ({ key: name, title: name, data, active: false })
+  const sections = [
+    section('要处理', activity.todo), section('发送中', activity.sending),
+    ...activity.runs.map((run) => ({ key: `run:${run.key}`, title: run.text, data: run.rows, active: run.active })),
+    section('任务', activity.tasks), section('最近改动', activity.changes), section('运行信息', activity.runtime),
+  ].filter(({ data }) => data.length)
   if (!sections.length) return <>{title}<EmptyState icon={ListChecks} title="暂无动态" className="flex-1 justify-center" /></>
   // ponytail: plain ScrollView; a virtualized list would unmount a half-typed note in a card scrolled far away.
   return <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-8 p-4 pb-10">
     {title}
-    {sections.map(({ key, data }) => <View key={key} className="gap-3">
-      <Text role="heading" className="text-sm font-medium text-muted">{key}</Text>
+    {sections.map(({ key, title: heading, data, active }) => <View key={key} className="gap-3">
+      <View className="flex-row items-center gap-2">
+        <Text role="heading" numberOfLines={1} className="shrink text-sm font-medium text-muted">{heading}</Text>
+        {active ? <Icon as={LoaderCircle} accessibilityLabel={taskLabel('running')} className="size-4 text-muted" /> : null}
+      </View>
       {data.map((row) => <View key={row.key}>{row.node}</View>)}
     </View>)}
   </KeyboardAwareScrollView>

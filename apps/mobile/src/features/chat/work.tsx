@@ -7,12 +7,13 @@ import { Pressable, View } from 'react-native'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { failureText, taskError, workFailure, type FailureKind } from '@vibeface/client/lib/errors.ts'
 import { replyUnsettled, runtimeLabel, sameTarget } from '@vibeface/client/chat/protocol.ts'
+import { requestRuns } from '@vibeface/client/chat/runs.ts'
 import { unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/node.ts'
 import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
 import { chatTaskState, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
-import { questionOpen } from '@vibeface/client/workspace/questions.ts'
+import { foldAnswers, questionOpen } from '@vibeface/client/workspace/questions.ts'
 import { avatarChangeWords } from '@vibeface/client/avatar/pick.ts'
 import type { AvatarEdit, BotChange, BotChangeRecord, InputControlAction, ManagerJob, Overwritten, PendingCheck, QueuedInput, ScheduleView, SkillSet, WorkRecord } from '@vibeface/client/workspace/types.ts'
 import { BotFace } from '@/components/bot-face'
@@ -27,6 +28,7 @@ import { useLive } from '@/data/live'
 import { touchRow } from '@/lib/layout'
 import { cn } from '@/lib/utils'
 import { InputStatus } from '@/features/workspace/workspace'
+import { QuestionCard } from './question-card'
 
 export type Row = { key: string; node: ReactNode }
 
@@ -95,7 +97,10 @@ export function useChatSummary(conversationId: string): Summary {
   }, [data, nodes, pendingMessages, workspaceState, conversationId])
 }
 
-/** The activity page: what needs the person, inputs on their way, then tasks, changes and runtimes, newest first. */
+/**
+ * The activity page: what needs the person, inputs on their way, then tasks, changes and runtimes, newest first.
+ * `runs`: each request of the person with the tasks it started and the questions they asked; `tasks` keeps the rest.
+ */
 export function useChatActivity(conversationId: string, botId: string) {
   const shared = useLive()
   const { directory } = useDevice()
@@ -111,6 +116,10 @@ export function useChatActivity(conversationId: string, botId: string) {
     if (work.turn_id && !turns.has(turn)) turns.set(turn, work.title)
     return { key: `task:${work.work_id}`, node: <TaskCard work={work} state={state} stale={stale} away={away} joined={joined} botId={botId} device={nodeName(work.target_node, lookup)} agent={taskAgent(work)} progress={taskProgress(work, shared.liveProgress)} /> }
   })
+  // Messages to other bots stay on the context page, so a run here holds tasks and questions only.
+  const grouped = requestRuns({ messages: data.messages, works: data.works, sent: [], questions: data.questions, jobs })
+  const answers = foldAnswers(data.messages, data.questions).answers
+  const inRun = new Set(grouped.runs.flatMap((run) => run.works.map((work) => `task:${work.work_id}`)))
   const changes = placeChanges(data.messages, data.changes)
   const schedules = data.bot_settings.schedules
   const { ownerAway } = need
@@ -124,7 +133,11 @@ export function useChatActivity(conversationId: string, botId: string) {
       ...need.lost.map((pending): Row => ({ key: `delivery:${pending.message_id}`, node: <InputStatus pending={pending} /> })),
     ],
     sending: need.sending.map((pending): Row => ({ key: `delivery:${pending.message_id}`, node: <InputStatus pending={pending} /> })),
-    tasks: tasks.reverse(),
+    runs: grouped.runs.map((run) => ({ key: run.message_id, text: run.text, active: run.active && shared.connectionOnline, rows: [
+      ...tasks.filter((row) => run.works.some((work) => row.key === `task:${work.work_id}`)),
+      ...run.questions.map((question): Row => ({ key: `question:${question.question_id}`, node: <QuestionCard question={question} answer={answers.get(question.question_id)} /> })),
+    ] })),
+    tasks: tasks.filter((row) => !inRun.has(row.key)).reverse(),
     changes: [...changes.first, ...[...changes.after.values()].flat()].map((records): Row => ({ key: `change:${records[0].change_id}`, node: <ChangeCard records={records} schedules={schedules} overwritten={data.overwritten} /> })).reverse(),
     runtime: jobs.flatMap((job): Row[] => job.runtime ? [{ key: `runtime:${job.trigger}`, node: <Text className="text-sm text-muted">{runtimeLabel(job.runtime)}</Text> }] : []).reverse(),
   }
