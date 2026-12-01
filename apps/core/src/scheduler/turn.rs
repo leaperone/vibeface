@@ -905,16 +905,7 @@ impl TurnAttempt {
     }
 
     async fn reserve_and_activate(&mut self) -> Result<()> {
-        if self.budget.is_none()
-            && matches!(
-                self.job.kind,
-                TriggerKind::WorkResult
-                    | TriggerKind::AgentTask
-                    | TriggerKind::WorkspaceTask
-                    | TriggerKind::Schedule
-                    | TriggerKind::BotMessage
-            )
-        {
+        if self.budget.is_none() && self.job.kind.budgeted() {
             let (network, job, limit) = (
                 self.network.clone(),
                 self.job.clone(),
@@ -1230,7 +1221,61 @@ impl TurnAttempt {
             .await
     }
 
+    /// The day's budget ran out before anything started: with its tools fenced, the job goes
+    /// back to the queue and waits there. `None` leaves the turn to end as a failure.
+    async fn hold_for_budget(&mut self) -> Option<SchedulerJob> {
+        if !self.fence_tools().await {
+            return None;
+        }
+        let (network, conversation, trigger, attempt_id, limit) = (
+            self.network.clone(),
+            self.conversation.clone(),
+            self.job.trigger.clone(),
+            self.attempt.id.clone(),
+            self.node.config.daily_decision_limit,
+        );
+        self.node
+            .store
+            .call("scheduler.hold_for_scheduler_budget", move |store| {
+                if !store.hold_for_scheduler_budget(
+                    &network,
+                    &conversation,
+                    &trigger,
+                    &attempt_id,
+                    boot_id(),
+                    limit,
+                    crate::clock::now_ms(),
+                )? {
+                    return Ok(None);
+                }
+                store.scheduler_job(&conversation, &trigger)
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub(super) async fn finish(mut self, execution: Result<RecordedReply>) -> Result<Value> {
+        if execution.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<crate::store::scheduler::BudgetExhausted>()
+                .is_some()
+        }) && let Some(job) = self.hold_for_budget().await
+        {
+            self.node.finish_manager_attempt(&self.attempt.id).await;
+            tracing::info!(
+                event = "agent.turn.held",
+                trigger = job.trigger,
+                reason = "budget_exhausted",
+                "the day's automatic turns are used up; the turn stays queued"
+            );
+            self.node.publish_changed(
+                &self.network,
+                &self.conversation,
+                Changed::Job(&job.trigger),
+            );
+            return Ok(invocation_value(&job, &self.network));
+        }
         let mut final_result = match execution {
             Ok(recorded) => Ok(recorded.0),
             Err(error) => self.record_error(error).await.map(|recorded| recorded.0),

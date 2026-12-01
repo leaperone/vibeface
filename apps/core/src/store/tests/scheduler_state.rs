@@ -600,6 +600,147 @@ fn scheduler_budget_reservations_share_an_atomic_daily_limit() -> Result<()> {
     Ok(())
 }
 
+/// A task turn the day's budget (limit 0) turned away at `at_ms`, and whether it was requeued.
+fn turned_away_by_budget(net: &Net, at_ms: i64) -> Result<(Store, SchedulerJob, bool)> {
+    let boot = crate::scheduler::boot_id();
+    let (mut store, _) = bot_with_message(net)?;
+    isolated_task(&mut store, net, "budgeted")?;
+    let job = store
+        .claim_next_fixture(&net.a, &net.network, "c", boot, "budget")?
+        .context("claim")?
+        .job;
+    assert_eq!(job.kind, crate::scheduling::TriggerKind::AgentTask);
+    let refused = store
+        .reserve_scheduler_budget(&net.network, &job, 1, 0, at_ms)
+        .err()
+        .context("the budget has no room")?;
+    assert!(
+        refused
+            .downcast_ref::<crate::store::scheduler::BudgetExhausted>()
+            .is_some()
+    );
+    let attempt = job.state.attempt().context("attempt")?.id.clone();
+    // As a live agent task is: marked running at registration, with nothing started yet.
+    store.mark_started("c", &job.trigger, &attempt)?;
+    let held = store.hold_for_scheduler_budget(
+        &net.network,
+        "c",
+        &job.trigger,
+        &attempt,
+        boot,
+        0,
+        at_ms,
+    )?;
+    Ok((store, job, held))
+}
+
+#[test]
+fn an_exhausted_budget_holds_automatic_turns_queued_and_lets_the_users_message_run() -> Result<()> {
+    use crate::scheduling::{QueueHoldReason, SessionScope};
+    let net = net()?;
+    let (mut store, job, held) = turned_away_by_budget(&net, crate::clock::now_ms())?;
+    assert!(held);
+    let queued = store.scheduler_job("c", &job.trigger)?.context("job")?;
+    assert_eq!(queued.state, JobState::Queued, "held, not failed");
+    assert!(
+        store
+            .works(&net.network, "c")?
+            .iter()
+            .all(|work| work.outcome.is_none()),
+        "a held turn does not end its work as failed"
+    );
+    let limits = crate::config::SchedulingLimits::default();
+    let local = net.a.device_id()?;
+    assert_eq!(
+        store.scheduler_job_hold(&net.network, &local, &queued, Provider::Codex, &limits)?,
+        Some(QueueHoldReason::BudgetExhausted)
+    );
+    assert!(
+        isolated_claim(
+            &mut store,
+            &net,
+            queued.session_scope(),
+            Provider::Codex,
+            limits
+        )?
+        .is_none(),
+        "it is not claimed again while the budget is used up"
+    );
+    say(&mut store, &net, "human-beside-budget", true)?;
+    let human = isolated_claim(
+        &mut store,
+        &net,
+        SessionScope::Main,
+        Provider::Codex,
+        limits,
+    )?
+    .context("the held task does not stand in front of the user's message")?;
+    assert_eq!(human.job.trigger, "message:human-beside-budget");
+    // Room again (a refund, or a higher limit after a restart) ends the hold the same day.
+    store.connection.execute(
+        "DELETE FROM identity_meta WHERE key LIKE 'scheduler-budget-hold:%'",
+        [],
+    )?;
+    assert_eq!(
+        store.scheduler_job_hold(&net.network, &local, &queued, Provider::Codex, &limits)?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn a_budget_hold_ends_with_its_utc_day_and_only_takes_an_unstarted_turn() -> Result<()> {
+    let net = net()?;
+    // Turned away on 1970-01-01; today is another day, so the same queued job runs again.
+    let (mut store, job, held) = turned_away_by_budget(&net, 0)?;
+    assert!(held);
+    let queued = store.scheduler_job("c", &job.trigger)?.context("job")?;
+    let limits = crate::config::SchedulingLimits::default();
+    assert_eq!(
+        store.scheduler_job_hold(
+            &net.network,
+            &net.a.device_id()?,
+            &queued,
+            Provider::Codex,
+            &limits
+        )?,
+        None
+    );
+    let again = store
+        .claim_next_fixture(
+            &net.a,
+            &net.network,
+            "c",
+            crate::scheduler::boot_id(),
+            "budget",
+        )?
+        .context("claimed again on the next day")?
+        .job;
+    let attempt = again.state.attempt().context("attempt")?.id.clone();
+    record_execution_evidence_fixture(&mut store, &net, &again, "started")?;
+    assert!(
+        !store.hold_for_scheduler_budget(
+            &net.network,
+            "c",
+            &again.trigger,
+            &attempt,
+            crate::scheduler::boot_id(),
+            0,
+            crate::clock::now_ms(),
+        )?,
+        "a started turn is never put back to run twice"
+    );
+    assert_eq!(
+        store
+            .scheduler_job("c", &again.trigger)?
+            .context("job")?
+            .state,
+        again.state,
+        "it stays with its attempt"
+    );
+    Ok(())
+}
+
 #[test]
 fn restart_recovers_each_scope_and_unknown_turns_are_never_replayed() -> Result<()> {
     use crate::scheduling::{QueueHoldReason, SessionScope};

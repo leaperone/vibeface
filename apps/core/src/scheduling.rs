@@ -48,6 +48,19 @@ impl TriggerKind {
             Self::BotMessage => AgentLane::BotMessage,
         }
     }
+
+    /// Whether a turn of this kind takes one of the day's automatic turns; the user's own
+    /// message and answer never do.
+    pub const fn budgeted(self) -> bool {
+        matches!(
+            self,
+            Self::WorkResult
+                | Self::AgentTask
+                | Self::WorkspaceTask
+                | Self::Schedule
+                | Self::BotMessage
+        )
+    }
 }
 
 /// Why a queued job is waiting. This is projection metadata only. The durable job state and
@@ -65,6 +78,8 @@ pub enum QueueHoldReason {
     MachineSlot,
     PendingCheck,
     BackendConfigPending,
+    /// The day's automatic turns are used up; the job waits for the next UTC day.
+    BudgetExhausted,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

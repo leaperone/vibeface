@@ -387,7 +387,7 @@ Provider 初始只收到 `tool_search`、`tool_describe`、`tool_call`、`contex
 
 `scheduler.jobs`、`scheduler.scope_jobs`、`bot_settings.memory_staged_count` 和 `bot_settings.memory_conflicts` 属于入口本机。远端负责人的观察分别位于 `scheduler.remote.jobs`、`scheduler.remote.scope_jobs`、`scheduler.remote.memory_staged_count` 和 `scheduler.remote.memory_conflicts`，不能写进入口的本机列表。两类 Memory 冲突只公开身份、epoch/revision 和原因，不含候选文本。负责人不可达时保留空的远端观察及未完成覆盖状态，不用本机状态冒充负责人状态。
 
-队列的 `lane` 按触发来源区分 `main/task/schedule_routine/bot_message`；main 和 bot_message 共用主会话，task 按 work_id、routine 按 trigger 隔离 session 和 worker。`hold_reason` 来自实际 claim gate，可为 `active_turn`、`steering_settlement`、`provider_serial`、`task_limit`、`machine_slot`、`pending_check` 或 `backend_config_pending`。pending check 只阻止与该未知结果共享执行边界的回合；不会自动重放写操作。`context.session_status` 为可选的 `{resumable,pending_generation}`，无可验证配置观察时省略，配置从下一回合生效。
+队列的 `lane` 按触发来源区分 `main/task/schedule_routine/bot_message`；main 和 bot_message 共用主会话，task 按 work_id、routine 按 trigger 隔离 session 和 worker。`hold_reason` 来自实际 claim gate，可为 `active_turn`、`steering_settlement`、`provider_serial`、`task_limit`、`machine_slot`、`pending_check`、`backend_config_pending` 或 `budget_exhausted`（每日非本人触发回合的额度用完，UTC 次日恢复）。pending check 只阻止与该未知结果共享执行边界的回合；不会自动重放写操作。`context.session_status` 为可选的 `{resumable,pending_generation}`，无可验证配置观察时省略，配置从下一回合生效。
 
 ## 工作
 
@@ -640,4 +640,4 @@ P 的 `ready_windows` 表示已耐久收到 Hold 请求，不表示已经揭钥�
 
 协调 Agent 总是完全权限，没有自主度设置和只读汇报轮。
 
-`daily_decision_limit` 只限制每个 Node、每个个人网络的 UTC 每日结果汇报轮和其他非本人触发的轮次；协调 Agent 的分诊唤醒按同一上限另行计数。本人显式回答原请求的私有回答控制不受预算暂停影响，仍计入分诊次数。额度用完时保留未审阅事件，尚未得到本人答案的挂起请求仍按原期限兜底；额度恢复后只重新审阅事件，不重放原工具或已执行的工作。分诊调用先预留额度，只有当前进程确认模型未启动时才退还原日额度；启动后失败、结果未知或 Node 重启时不退款，也不自动重跑该批事件。预算不是 token 或账单上限。
+`daily_decision_limit` 只限制每个 Node、每个个人网络的 UTC 每日结果汇报轮和其他非本人触发的轮次；协调 Agent 的分诊唤醒按同一上限另行计数。本人显式回答原请求的私有回答控制不受预算暂停影响，仍计入分诊次数。额度用完时保留未审阅事件，尚未得到本人答案的挂起请求仍按原期限兜底；额度恢复后只重新审阅事件，不重放原工具或已执行的工作。分诊调用先预留额度，只有当前进程确认模型未启动时才退还原日额度；启动后失败、结果未知或 Node 重启时不退款，也不自动重跑该批事件。Bot 的自动轮次额度用完时，结果汇报轮和其他非本人触发的轮次保持排队（`hold_reason` 为 `budget_exhausted`），不记失败；UTC 次日、额度被退还或 Node 重启后重新判断。预算不是 token 或账单上限。

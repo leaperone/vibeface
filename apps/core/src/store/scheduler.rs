@@ -22,6 +22,55 @@ pub(crate) struct SchedulerBudgetReservation {
     units: u64,
 }
 
+/// The day's automatic turns ran out before this turn could take one; its job is queued again.
+#[derive(Debug)]
+pub(crate) struct BudgetExhausted;
+
+impl std::fmt::Display for BudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("daily model budget exhausted")
+    }
+}
+
+impl std::error::Error for BudgetExhausted {}
+
+/// The UTC day a reservation found used up, at the limit it was held to. Jobs that need the
+/// budget stay queued while it stands: until the day ends, a refund makes room, or this process
+/// (which may come back with another limit) is gone.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BudgetHold {
+    day: String,
+    limit: u64,
+    boot: String,
+}
+
+fn budget_hold_key(network: &str) -> String {
+    format!("scheduler-budget-hold:{network}")
+}
+
+fn budget_exhausted_from(connection: &Connection, network: &str) -> Result<bool> {
+    let hold: Option<String> = connection
+        .query_row(
+            "SELECT value FROM identity_meta WHERE key=?",
+            [budget_hold_key(network)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(hold) = hold else {
+        return Ok(false);
+    };
+    let hold: BudgetHold = serde_json::from_str(&hold)?;
+    if hold.boot != crate::scheduler::boot_id() {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT ?2=date(?3/1000,'unixepoch') AND COALESCE(
+            (SELECT used FROM budget_days WHERE network_id=?1 AND day=?2),0)>=?4",
+        params![network, hold.day, crate::clock::now_ms(), hold.limit],
+        |row| row.get(0),
+    )?)
+}
+
 struct DbJobRow {
     conversation_id: String,
     trigger: String,
@@ -771,6 +820,9 @@ fn job_hold_with(
     } = storage;
     if !matches!(job.state, JobState::Queued) {
         return Ok(None);
+    }
+    if job.kind.budgeted() && budget_exhausted_from(connection, network)? {
+        return Ok(Some(QueueHoldReason::BudgetExhausted));
     }
     let key = job.session_key();
     let fixed_assignment = match overview {
@@ -4550,7 +4602,9 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let next = used.checked_add(units).context("budget overflow")?;
-        ensure!(next <= limit, "daily model budget exhausted");
+        if next > limit {
+            return Err(BudgetExhausted.into());
+        }
         tx.execute(
             "INSERT INTO budget_days(network_id,day,used) VALUES(?,?,?) ON CONFLICT(network_id,day) DO UPDATE SET used=excluded.used",
             params![network, day, next],
@@ -4564,6 +4618,60 @@ impl Store {
             day,
             units,
         })
+    }
+
+    /// Puts a turn the day's budget turned away back in the queue, where it and every other
+    /// turn that needs the budget wait until there is room again. Called only after the
+    /// attempt's tool token was revoked; `false` when the attempt already left evidence.
+    #[expect(clippy::too_many_arguments, reason = "the attempt and its budget day")]
+    pub(crate) fn hold_for_scheduler_budget(
+        &mut self,
+        network: &str,
+        conversation: &str,
+        trigger: &str,
+        attempt_id: &str,
+        boot: &str,
+        limit: u64,
+        at_ms: i64,
+    ) -> Result<bool> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut job = load_job(&tx, conversation, trigger)?.context("scheduler job missing")?;
+        if job
+            .state
+            .attempt()
+            .is_none_or(|attempt| attempt.id != attempt_id || attempt.boot != boot)
+        {
+            return Ok(false);
+        }
+        // An agent task is marked running at registration, before it asks for the budget.
+        if let JobState::Running { attempt } = &job.state {
+            job.state = JobState::Claimed {
+                attempt: attempt.clone(),
+            };
+        }
+        let mut session = load_job_session(&tx, &job)?;
+        if !requeue_unstarted_claim_from(&tx, &mut session, &mut job)? {
+            return Ok(false);
+        }
+        save_session(&tx, &session)?;
+        let day: String =
+            tx.query_row("SELECT date(?/1000,'unixepoch')", [at_ms], |row| row.get(0))?;
+        tx.execute(
+            "INSERT INTO identity_meta(key,value) VALUES(?,?)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                budget_hold_key(network),
+                serde_json::to_string(&BudgetHold {
+                    day,
+                    limit,
+                    boot: boot.into(),
+                })?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn refund_scheduler_budget(

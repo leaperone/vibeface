@@ -301,7 +301,7 @@ test("context state and queue reasons survive records without replacing a remote
   for (const privateValue of ['private-source-prompt', 'must-not-enter-client-state', 'private context', 'private-native-id', 'private-memory-token', 'private-conflict-text', 'private-conflict-signature']) assert(!JSON.stringify(next).includes(privateValue))
   const invalid = (extra: Record<string, unknown>) => snapshot({ scheduler: { jobs: [], scope_jobs: [], unanswered: [], context: { ...context, ...extra } } })
   for (const extra of [{ stage: 'invented' }, { stable_fingerprint: 'invalid' }, { inputs: [{ ...context.inputs[0], stage: 'read' }] }, { session_status: { resumable: 'yes', pending_generation: false } }, { coverage: { ...context.coverage, bot_indexes_omitted: { skills: -1 } } }]) assert.throws(() => invalid(extra))
-  for (const hold_reason of ['provider_serial', 'task_limit', 'machine_slot', 'pending_check', 'backend_config_pending', 'attachment_preparation', 'earlier_input', 'resource_conflict']) {
+  for (const hold_reason of ['provider_serial', 'task_limit', 'machine_slot', 'pending_check', 'backend_config_pending', 'budget_exhausted', 'attachment_preparation', 'earlier_input', 'resource_conflict']) {
     assert.equal(snapshot({ scheduler: { jobs: [{ scope: mainScope, trigger: 'a', state: 'queued', hold_reason }], scope_jobs: [], unanswered: [] } }).scheduler?.jobs[0].hold_reason, hold_reason)
   }
 })
