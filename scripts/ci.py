@@ -242,7 +242,10 @@ def event_plan(args):
     forced = event in {"schedule", "workflow_dispatch", "merge_group"} or ref_type == "tag"
     if not base and event == "pull_request":
         pr = payload["pull_request"]
-        base, head = pr["base"]["sha"], pr["head"]["sha"]
+        base = pr["base"]["sha"]
+        # GitHub checks out the synthetic merge commit for pull_request jobs;
+        # freeze coverage against that same commit so the gate validates what ran.
+        head = os.environ.get("GITHUB_SHA") if os.environ.get("GITHUB_ACTIONS") == "true" else pr["head"]["sha"]
     elif not base and automatic_main_push(event):
         head = os.environ["GITHUB_SHA"]
         if payload.get("after") != head:

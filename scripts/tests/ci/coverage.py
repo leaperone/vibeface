@@ -138,7 +138,7 @@ def changed_ranges_and_metadata(scratch):
         assert set(changed_paths(new_base, pr_head, "pull_request", cwd=directory)) == set(paths)
         event_file = Path(directory) / "event.json"
         arguments = argparse.Namespace(event=None, base=new_base, head=pr_head)
-        environment = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF_TYPE": "branch", "GITHUB_EVENT_PATH": str(event_file)}
+        environment = {"GITHUB_ACTIONS": "false", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF_TYPE": "branch", "GITHUB_EVENT_PATH": str(event_file)}
         fixture_git = git
         with patch.dict(os.environ, environment), patch("ci.git", side_effect=lambda *args, **kwargs: fixture_git(*args, cwd=directory)), patch("ci.changed_paths", return_value=paths) as diff, patch("ci.release_metadata", return_value={"channel": "hourly"}):
             for draft in (True, False):
@@ -148,6 +148,15 @@ def changed_ranges_and_metadata(scratch):
                 diff.assert_called_with(new_base, pr_head, "pull_request")
                 assert selected == dict(make_plan(paths), coverage_base=new_base, coverage_head=pr_head, coverage_reason="event-range", baseline_run_id=None)
                 assert selected["test_tiers"] == ["fast"]
+        git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "user.name=CI self-test", "-c", "user.email=ci@example.invalid", "merge", "--quiet", "--no-ff", "--no-edit", pr_head, cwd=directory)
+        merge_head = git("rev-parse", "HEAD", cwd=directory).decode().strip()
+        environment.update(GITHUB_ACTIONS="true", GITHUB_SHA=merge_head)
+        with patch.dict(os.environ, environment), patch("ci.git", side_effect=lambda *args, **kwargs: fixture_git(*args, cwd=directory)), patch("ci.release_metadata", return_value={"channel": "hourly"}):
+            selected = event_plan(arguments)
+            assert selected["coverage_head"] == merge_head != pr_head
+            assert selected["changed_files"] == len(paths)
+            needs = {"plan": {"result": "success"}, **{job: {"result": "success"} for job in selected["required_jobs"]}}
+            gate(needs, selected)
         coverage_self_test(directory, base, new_base)
         for version, channel in (("1.2.3", "stable"), ("1.2.3-rc.2", "rc"), ("1.2.3-hourly.2026101923", "hourly")):
             cargo_metadata = {"packages": [{"name": "vibeface", "version": version, "rust_version": "1.89"}]}

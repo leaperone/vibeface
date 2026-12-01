@@ -3,6 +3,8 @@ run-name: >-
   Core · ${{ github.event_name }} · ${{ github.ref_name }} · ${{ inputs.package_policy || 'standard' }}
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   merge_group:
@@ -22,7 +24,7 @@ on:
 
 concurrency:
   group: ci-core-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.package_policy || 'standard' }}${{ inputs.package_policy == 'linux-native' && format('-proof-{0}', github.run_id) || (github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '') }}
-  cancel-in-progress: ${{ inputs.package_policy != 'linux-native' && github.run_attempt == 1 && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+  cancel-in-progress: ${{ inputs.package_policy != 'linux-native' && github.run_attempt == 1 && (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
 
 permissions:
   contents: read
@@ -140,7 +142,7 @@ jobs:
       - uses: ./.github/actions/setup-js
         with: {pnpm: 'true'}
       - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --filter 'vibeface-www...'
       - name: Check and build the static www portal
         run: |
           pnpm --filter vibeface-www run typecheck
@@ -230,7 +232,7 @@ jobs:
 
   rust-check:
     name: Rust lint and minimum version
-    needs: [plan, quick-check]
+    needs: plan
     if: needs.plan.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
@@ -597,6 +599,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: node-package-${{ matrix.target }}-${{ github.sha }}
+          compression-level: 0
           path: |
             .artifacts/packages/*.tar.gz
             .artifacts/packages/*.tar.gz.sha256
@@ -660,6 +663,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm-package-${{ github.sha }}
+          compression-level: 0
           path: .artifacts/npm/leaperone-vibeface-*.tgz*
           if-no-files-found: error
           retention-days: 14
@@ -765,6 +769,9 @@ jobs:
     if: always()
     needs: [plan, quick-check, crypto-web, web, web-tests, mobile-check, desktop-check, www, rust-check, rust-fast, rust-slow, delivery, package, npm-package, npm-smoke]
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -775,3 +782,39 @@ jobs:
           CI_NEEDS: ${{ toJSON(needs) }}
           CI_PACKAGE_POLICY: ${{ inputs.package_policy || 'standard' }}
         run: python3 scripts/ci.py gate --needs-env CI_NEEDS --package-policy-env CI_PACKAGE_POLICY
+      - name: Record job timing evidence
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p .artifacts/ci-timings
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > .artifacts/ci-timings/jobs.json
+          python3 - .artifacts/ci-timings/jobs.json >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import sys
+          from datetime import datetime
+          from html import escape
+
+          def elapsed(start, end):
+              if not start or not end:
+                  return None
+              seconds = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+              return seconds if seconds >= 0 else None
+
+          print("\n### CI job and step timing")
+          for page in json.load(open(sys.argv[1])):
+              for job in page["jobs"]:
+                  result = job["conclusion"] or job["status"]
+                  seconds = elapsed(job.get("started_at"), job.get("completed_at"))
+                  duration = f" · {seconds:.0f}s" if seconds is not None and result != "skipped" else ""
+                  queue = elapsed(job.get("created_at"), job.get("started_at"))
+                  if queue is not None and result != "skipped":
+                      duration += f" · {queue:.0f}s queued"
+                  print(f"\n<details><summary>{escape(job['name'])} · {result}{duration}</summary>\n")
+                  for step in job.get("steps", []):
+                      seconds = elapsed(step.get("started_at"), step.get("completed_at"))
+                      if seconds is not None:
+                          print(f"- {escape(step['name'])}: {seconds:.0f}s ({step['conclusion']})")
+                  print("\n</details>")
+          PY
