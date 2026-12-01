@@ -37,6 +37,38 @@ pub enum PrimaryReminder {
     Existing(ChangeRecord),
 }
 
+/// What `notify_silent_work` did.
+#[derive(Debug, PartialEq)]
+pub enum SilentNotice {
+    Written(ChangeRecord),
+    /// The bot has this silent period's notice already, or the work no longer runs.
+    Told,
+    /// Another Node schedules the work's conversation; this one wrote nothing.
+    NotOwner,
+}
+
+/// A one-time reminder the Node writes for a bot, a minute from `at`: `note` is its prompt and
+/// the note's first line its name.
+fn node_reminder(note: &str, at: i64) -> Result<Schedule> {
+    let reminder = Schedule {
+        name: note
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .chars()
+            .take(MAX_SCHEDULE_NAME_CHARS)
+            .collect(),
+        prompt: note.into(),
+        first_run_at_ms: at + ONCE_MIN_LEAD_MS,
+        every_minutes: None,
+        enabled: true,
+        depth: 1,
+    };
+    reminder.validate()?;
+    Ok(reminder)
+}
+
 /// What a settings or reminder tool asked for, tagged by the tool's name; the writer adds the
 /// values it replaces.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -1416,23 +1448,7 @@ impl Store {
         if let Some(existing) = change_from(&tx, network, &change_id)? {
             return Ok(PrimaryReminder::Existing(existing));
         }
-        let name: String = note
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or_default()
-            .chars()
-            .take(MAX_SCHEDULE_NAME_CHARS)
-            .collect();
-        let after = Schedule {
-            name,
-            prompt: note.into(),
-            first_run_at_ms: at + ONCE_MIN_LEAD_MS,
-            every_minutes: None,
-            enabled: true,
-            depth: 1,
-        };
-        after.validate()?;
+        let after = node_reminder(note, at)?;
         room_for_schedule(&tx, network, &scope, None, at)?;
         log::append_from(
             &tx,
@@ -1455,6 +1471,81 @@ impl Store {
         let record = change_from(&tx, network, &change_id)?.context("change was not projected")?;
         tx.commit()?;
         Ok(PrimaryReminder::Written(record))
+    }
+
+    /// Tells the bot that dispatched the running work `work_id` that it shows no progress, as a
+    /// one-time reminder in the bot's own conversation, so its turn can read the work and stop
+    /// it. Each silent period is told once, and a restart does not tell it again: the notice is
+    /// kept with the time it was written, and only a progress event after that time
+    /// (`last_event_ms`) starts a new period. Only the Node that schedules the conversation
+    /// writes it.
+    pub fn notify_silent_work(
+        &mut self,
+        identity: &crate::crypto::LocalIdentity,
+        network: &str,
+        work_id: &str,
+        last_event_ms: i64,
+        note: &str,
+        at: i64,
+    ) -> Result<SilentNotice> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let noticed_key = format!("work-silent-notice:{work_id}");
+        let noticed: Option<String> = tx
+            .query_row(
+                "SELECT value FROM identity_meta WHERE key=?",
+                [&noticed_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(noticed) = noticed
+            && last_event_ms <= noticed.parse::<i64>()?
+        {
+            return Ok(SilentNotice::Told);
+        }
+        let scope: Option<String> = tx
+            .query_row(
+                "SELECT conversation_id FROM work_runs WHERE work_id=? AND state='running'",
+                [work_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(scope) = scope else {
+            return Ok(SilentNotice::Told);
+        };
+        let owner = super::conversation_from(&tx, network, &scope)?.and_then(|c| c.owner);
+        if owner.as_deref() != Some(identity.device_id()?.as_str()) {
+            return Ok(SilentNotice::NotOwner);
+        }
+        let digest = change_digest(&scope, "node", &format!("silent-{work_id}-{at}"));
+        room_for_schedule(&tx, network, &scope, None, at)?;
+        log::append_from(
+            &tx,
+            &self.blob_dir,
+            identity,
+            network,
+            &scope,
+            EventBody::BotChanged {
+                change_id: format!("change-{digest}"),
+                cause: None,
+                change: BotChange::Schedule {
+                    schedule_id: format!("schedule-{digest}"),
+                    before: None,
+                    after: Some(node_reminder(note, at)?),
+                },
+            },
+            vec![],
+            at,
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO identity_meta(key,value) VALUES(?,?)",
+            params![noticed_key, at.to_string()],
+        )?;
+        let record = change_from(&tx, network, &format!("change-{digest}"))?
+            .context("change was not projected")?;
+        tx.commit()?;
+        Ok(SilentNotice::Written(record))
     }
 
     /// Whether turn `trigger` of `scope` may read this device's log and health: a turn of the
