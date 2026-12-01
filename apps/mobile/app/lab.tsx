@@ -62,7 +62,7 @@ export default function Lab() {
         {status ? <Text role="status" className="basis-full ps-11 text-sm text-success">{status}</Text> : null}
         {error ? <View className="basis-full ps-11"><ErrorText error={error} /></View> : null}
       </SettingsRow></> : null}
-      {shared ? null : <Text className="text-sm text-muted">连接到节点后可报告问题和查看诊断信息。</Text>}
+      {shared ? null : <Text className="text-sm text-muted">连接到节点后可查看此设备可用的排查选项。</Text>}
     </SettingsGroup>
   </ScrollView>
 }

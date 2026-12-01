@@ -202,7 +202,7 @@ function ChannelForm({ source, shared, isCurrent }: { source: ChannelSource; sha
     </View>
     <View className="gap-2" accessibilityRole="radiogroup" accessibilityLabel="默认协调 Bot">
       <Text role="heading" className="text-sm font-medium">默认协调 Bot</Text>
-      <Text className="text-sm text-muted">{members.length ? '频道消息由这个 Bot 承接。' : '先选择 Bot 成员，再指定默认协调 Bot。'}</Text>
+      <Text className="text-sm text-muted">{members.includes(coordinator) ? '频道消息由这个 Bot 承接。' : '从 Bot 成员中选择一个 Bot 来承接频道消息。'}</Text>
       {shared.bots.filter((bot) => members.includes(bot.bot_id)).map((bot) => <SelectionItem key={bot.bot_id} className="min-h-12"
         accessibilityRole="radio" accessibilityState={{ checked: coordinator === bot.bot_id }} disabled={Boolean(submission.current)}
         onPress={() => setDraft((current) => ({ ...current, coordinator_bot: bot.bot_id }))}>
