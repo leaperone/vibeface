@@ -269,7 +269,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: test-opt1
+          shared-key: ${{ join(fromJSON(needs.plan.outputs.plan).rust_packages, ',') == 'vibeface-core' && 'test-opt1-core' || 'test-opt1' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run affected Rust tests except the exact heavy scenarios
         env:
@@ -301,7 +301,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: test-opt1
+          shared-key: test-opt1-core
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the exact heavy Node scenarios
         env:
