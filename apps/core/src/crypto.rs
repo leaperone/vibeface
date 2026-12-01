@@ -891,9 +891,13 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
             from,
             text,
             hops,
+            reply_to,
         } => {
             id(message_id)?;
             id(&from.conversation_id)?;
+            if let Some(reply_to) = reply_to {
+                id(reply_to)?;
+            }
             ensure!(
                 from.conversation_id != event.scope_id && event.scope_id != BOTS_SCOPE,
                 "a bot messages another bot's conversation"

@@ -572,6 +572,7 @@ fn shared_records_never_carry_a_known_credential() -> Result<()> {
         "s1",
         "Ops",
         &format!("Use {key} for the backups"),
+        None,
         5,
     )?;
     let trigger = message_trigger("m1");

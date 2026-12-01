@@ -25,6 +25,9 @@ pub struct SentBotMessage {
     pub to: String,
     pub text: String,
     pub created_at_ms: i64,
+    /// The first message the other bot sent back naming this one as what it answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replied_by: Option<String>,
 }
 
 fn validate_definition(
@@ -451,9 +454,14 @@ impl Store {
         conversation: &str,
     ) -> Result<Vec<SentBotMessage>> {
         let mut statement = self.connection.prepare(
-            "SELECT message_id,conversation_id,text,created_at_ms FROM messages
-             WHERE network_id=?1 AND role='bot' AND json_extract(sender,'$.conversation_id')=?2
-             ORDER BY created_at_ms,rank",
+            "SELECT m.message_id,m.conversation_id,m.text,m.created_at_ms,
+                (SELECT r.message_id FROM messages r WHERE r.network_id=?1 AND r.conversation_id=?2
+                    AND r.in_reply_to=m.message_id AND r.role='bot'
+                    AND json_extract(r.sender,'$.conversation_id')=m.conversation_id
+                    ORDER BY r.rank LIMIT 1)
+             FROM messages m
+             WHERE m.network_id=?1 AND m.role='bot' AND json_extract(m.sender,'$.conversation_id')=?2
+             ORDER BY m.created_at_ms,m.rank",
         )?;
         let rows = statement.query_map(params![network, conversation], |r| {
             Ok(SentBotMessage {
@@ -461,6 +469,7 @@ impl Store {
                 to: r.get(1)?,
                 text: r.get(2)?,
                 created_at_ms: r.get(3)?,
+                replied_by: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

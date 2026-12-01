@@ -204,8 +204,8 @@ pub const MAX_ACTIVE_SCHEDULES: usize = 20;
 /// A one-shot time is set at least this far ahead, and at most `ONCE_MAX_LEAD_MS`.
 pub const ONCE_MIN_LEAD_MS: i64 = 60_000;
 pub const ONCE_MAX_LEAD_MS: i64 = 366 * 24 * 60 * 60_000;
-/// How many automatic wakes (reminders a bot sets itself, messages between bots)
-/// may follow one message of the user.
+/// How many automatic wakes (reminders a bot sets itself, messages between bots, works a
+/// work's result turn dispatches) may follow one message of the user.
 pub const MAX_CHAIN_DEPTH: u8 = 4;
 pub const MAX_MEMORY_CHARS: usize = 500;
 pub const MAX_MEMORIES: usize = 50;
@@ -1089,12 +1089,15 @@ pub enum EventBody {
         reply: String,
     },
     /// In the receiving bot's conversation, written by the sender's scheduling Node.
-    /// `message_id` derives from the sending turn and the tool's `call_ref`.
+    /// `message_id` derives from the sending turn and the tool's `call_ref`. `reply_to` is the
+    /// message of this conversation's bot, stored in the sender's conversation, that it answers.
     BotMessaged {
         message_id: String,
         from: Sender,
         text: String,
         hops: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
     },
     /// Deterministic excerpts recorded by the owner at Store settlement; covered events stay stored.
     ContextCheckpoint {

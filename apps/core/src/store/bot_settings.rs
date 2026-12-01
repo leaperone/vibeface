@@ -1798,9 +1798,10 @@ impl Store {
     }
 
     /// Posts `text` from the bot of `scope` into another bot's conversation and queues the
-    /// turn that wakes it, once. The same `call_ref` in the same turn returns the stored message
-    /// and writes nothing; other text under it is refused. Returns the message, its receipt and
-    /// whether it was written.
+    /// turn that wakes it, once. `reply_to` names the message that bot sent this one which `text`
+    /// answers. The same `call_ref` in the same turn returns the stored message and writes
+    /// nothing; another text or `reply_to` under it is refused. Returns the message, its receipt
+    /// and whether it was written.
     #[expect(
         clippy::too_many_arguments,
         reason = "the turn, its tool call and the message"
@@ -1814,6 +1815,7 @@ impl Store {
         call_ref: &str,
         to: &str,
         text: &str,
+        reply_to: Option<&str>,
         at: i64,
     ) -> Result<(Message, AdmissionReceipt, bool)> {
         vibeface_protocol::validate_id(call_ref).map_err(anyhow::Error::msg)?;
@@ -1828,7 +1830,7 @@ impl Store {
         let bot_trigger = bot_message_trigger(&message_id);
         if let Some(existing) = message_from(&tx, network, &target, &message_id)? {
             ensure!(
-                existing.text == text,
+                existing.text == text && existing.in_reply_to.as_deref() == reply_to,
                 "call_ref {call_ref} already sent another message; use a new call_ref for a new message"
             );
             let receipt = AdmissionReceipt {
@@ -1852,6 +1854,19 @@ impl Store {
             sent < BOT_MESSAGES_PER_HOUR,
             "this bot already sent {BOT_MESSAGES_PER_HOUR} messages to other bots in the last hour"
         );
+        if let Some(reply_to) = reply_to {
+            let answered = message_from(&tx, network, scope, reply_to)?.filter(|message| {
+                message.role == Role::Bot
+                    && message
+                        .sender
+                        .as_ref()
+                        .is_some_and(|sender| sender.conversation_id == target)
+            });
+            ensure!(
+                answered.is_some(),
+                "reply_to must be the message_id of a message that bot sent you; leave it out for a new request"
+            );
+        }
         let hops = next_depth(super::scheduler::chain_depth(&tx, network, scope, trigger)?)?;
         log::append_from(
             &tx,
@@ -1867,6 +1882,7 @@ impl Store {
                 },
                 text: text.into(),
                 hops,
+                reply_to: reply_to.map(Into::into),
             },
             vec![],
             at,

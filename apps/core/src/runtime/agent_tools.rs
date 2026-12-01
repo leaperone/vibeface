@@ -655,6 +655,7 @@ impl Runtime {
                     let arg4 = (field(&args, "call_ref")?).to_owned();
                     let arg5 = (field(&args, "bot")?).to_owned();
                     let arg6 = (field(&args, "text")?).to_owned();
+                    let reply_to = args["reply_to"].as_str().map(str::to_owned);
                     self.store
                         .tool_transaction("agent_tools.message_bot", move |store| {
                             store.message_bot(
@@ -665,6 +666,7 @@ impl Runtime {
                                 &arg4,
                                 &arg5,
                                 &arg6,
+                                reply_to.as_deref(),
                                 now_ms(),
                             )
                         })
@@ -1448,7 +1450,13 @@ impl Runtime {
                     let job = store
                         .scheduler_job(&scope, manager.trigger())?
                         .context("this turn is not registered here")?;
-                    store.scheduler_work_trigger(&network, &local, &job)
+                    let trigger = store.scheduler_work_trigger(&network, &local, &job)?;
+                    store
+                        .ensure_dispatch_depth(&network, &scope, &trigger)
+                        .map_err(|error| {
+                            Execution::NotStarted.with(Approval::Denied).failure(error)
+                        })?;
+                    Ok(trigger)
                 })
                 .await?
         };

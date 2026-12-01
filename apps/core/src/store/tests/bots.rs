@@ -1,7 +1,7 @@
 use super::super::bot_settings::ChangeRequest;
 use super::super::test_support::{
-    Net, all_accepted, bot, bot_reply, bot_with_message, conversation, listed, net, rename,
-    save_schedule, save_skill, second_bot, signed_user, store, sync, user,
+    Net, all_accepted, bot, bot_reply, bot_with_message, conversation, listed, net, prompt_data,
+    rename, save_schedule, save_skill, second_bot, signed_user, store, sync, user,
     workspace_command_fixture, workspace_fixture, workspace_input_fixture, workspace_task_command,
 };
 use super::super::*;
@@ -525,6 +525,7 @@ fn a_bot_message_wakes_the_other_bot_once() -> Result<()> {
             call_ref,
             to,
             text,
+            None,
             at,
         )
     };
@@ -569,6 +570,7 @@ fn a_bot_message_wakes_the_other_bot_once() -> Result<()> {
         "s1",
         "Helper",
         "Done",
+        None,
         12,
     )?;
     let hops = context_after(
@@ -629,11 +631,214 @@ fn a_bot_message_wakes_the_other_bot_once() -> Result<()> {
             },
             text: "deep".into(),
             hops: MAX_CHAIN_DEPTH + 1,
+            reply_to: None,
         },
         blobs: vec![],
     });
     let forged = forged.unwrap_err();
     assert!(forged.to_string().contains("hops deep"), "{forged}");
+    Ok(())
+}
+
+#[test]
+fn a_bot_reply_names_the_message_it_answers() -> Result<()> {
+    let net = net()?;
+    let (mut origin, _) = bot_with_message(&net)?;
+    second_bot(&mut origin, &net, "Ops")?;
+    let (watcher, _) = origin.create_bot_in_turn(
+        &net.a,
+        &net.network,
+        "c",
+        "message:m1",
+        "b1",
+        ("Watcher", "Watch the logs.", None),
+        9,
+    )?;
+    let send = |store: &mut Store,
+                from: &str,
+                trigger: &str,
+                call_ref: &str,
+                to: &str,
+                text: &str,
+                reply_to: Option<&str>,
+                at| {
+        store.message_bot(
+            &net.a,
+            &net.network,
+            from,
+            trigger,
+            call_ref,
+            to,
+            text,
+            reply_to,
+            at,
+        )
+    };
+    let (question, _, _) = send(
+        &mut origin,
+        "c",
+        "message:m1",
+        "ask",
+        "Ops",
+        "Is the backup done?",
+        None,
+        10,
+    )?;
+    let (unanswered, _, _) = send(
+        &mut origin,
+        "c",
+        "message:m1",
+        "ask-2",
+        "Ops",
+        "And the logs?",
+        None,
+        11,
+    )?;
+    assert_eq!(question.in_reply_to, None);
+    let asked = bot_message_trigger(&question.message_id);
+
+    // Only a message the recipient sent the caller can be answered.
+    for (from, trigger, to, reply_to) in [
+        ("d", asked.as_str(), "Helper", "bot-message-unknown"),
+        ("d", asked.as_str(), "Helper", "m1"),
+        (
+            "d",
+            asked.as_str(),
+            watcher.conversation_id.as_str(),
+            question.message_id.as_str(),
+        ),
+        ("c", "message:m1", "Ops", question.message_id.as_str()),
+    ] {
+        let refused = send(
+            &mut origin,
+            from,
+            trigger,
+            "wrong",
+            to,
+            "Yes",
+            Some(reply_to),
+            12,
+        )
+        .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("reply_to must be the message_id"),
+            "{refused}"
+        );
+    }
+    for conversation in ["c", watcher.conversation_id.as_str()] {
+        assert!(
+            origin
+                .scheduler_jobs(conversation)?
+                .iter()
+                .all(|job| job.kind != TriggerKind::BotMessage),
+            "a refused reply wakes nobody"
+        );
+    }
+
+    let answer = Some(question.message_id.as_str());
+    let (reply, _, written) = send(
+        &mut origin,
+        "d",
+        &asked,
+        "answer",
+        "Helper",
+        "Yes, at 03:00",
+        answer,
+        13,
+    )?;
+    assert!(written);
+    assert_eq!(reply.in_reply_to.as_deref(), answer);
+    let (again, _, written) = send(
+        &mut origin,
+        "d",
+        &asked,
+        "answer",
+        "Helper",
+        "Yes, at 03:00",
+        answer,
+        14,
+    )?;
+    assert!(!written && again.message_id == reply.message_id);
+    let changed = send(
+        &mut origin,
+        "d",
+        &asked,
+        "answer",
+        "Helper",
+        "Yes, at 03:00",
+        None,
+        14,
+    )
+    .unwrap_err();
+    assert!(changed.to_string().contains("another message"), "{changed}");
+
+    // The asking bot sees which of its messages got an answer.
+    let sent = origin.sent_bot_messages(&net.network, "c")?;
+    assert_eq!(
+        sent.iter()
+            .map(|row| (row.message_id.as_str(), row.replied_by.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                question.message_id.as_str(),
+                Some(reply.message_id.as_str())
+            ),
+            (unanswered.message_id.as_str(), None)
+        ]
+    );
+    let bot = crate::scheduler::bot_value(&origin, &net.network, "c", 100)?;
+    assert_eq!(bot["sent"][0]["replied_by"], json!(reply.message_id));
+    assert!(bot["sent"][1].get("replied_by").is_none());
+
+    // Its turn for the answer carries the question beside it.
+    let trigger = bot_message_trigger(&reply.message_id);
+    let job = origin
+        .scheduler_jobs("c")?
+        .into_iter()
+        .find(|job| job.trigger == trigger)
+        .context("the reply's turn")?;
+    assert_eq!(job.kind, TriggerKind::BotMessage);
+    let history = origin.turn_history(&net.network, "c", &job, None)?;
+    let (prompt, _) =
+        crate::scheduler::materialize(&history, &job, &[], &[], json!({}), None, &[], None)?;
+    let data = prompt_data(&prompt)?;
+    assert_eq!(
+        data["trigger"]["event"]["body"]["reply_to"],
+        json!(question.message_id)
+    );
+    assert_eq!(
+        data["trigger"]["question"],
+        json!({"message_id":question.message_id,"text":"Is the backup done?"})
+    );
+    assert!(prompt.contains("message_bot with reply_to set to this message's message_id"));
+
+    // A new request carries nothing beside it.
+    let first = origin
+        .scheduler_jobs("d")?
+        .into_iter()
+        .find(|job| job.trigger == asked)
+        .context("the question's turn")?;
+    let history = origin.turn_history(&net.network, "d", &first, None)?;
+    let (prompt, _) =
+        crate::scheduler::materialize(&history, &first, &[], &[], json!({}), None, &[], None)?;
+    let data = prompt_data(&prompt)?;
+    assert_eq!(
+        data["trigger"]["event"]["body"]["text"],
+        json!("Is the backup done?")
+    );
+    assert!(data["trigger"]["question"].is_null());
+
+    // A replica that syncs the events reads the same pairing.
+    let mut other = store(&net)?;
+    all_accepted(&mut other, &net, &origin)?;
+    assert_eq!(
+        other.sent_bot_messages(&net.network, "c")?[0]
+            .replied_by
+            .as_deref(),
+        Some(reply.message_id.as_str())
+    );
     Ok(())
 }
 

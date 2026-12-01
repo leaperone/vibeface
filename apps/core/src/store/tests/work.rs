@@ -5,7 +5,7 @@ use super::super::test_support::{
 };
 use super::super::*;
 use crate::providers::Provider;
-use crate::scheduling::{TriggerKind, message_trigger, work_trigger};
+use crate::scheduling::{TriggerKind, message_trigger, task_trigger, work_trigger};
 use crate::work::{RequestedWorkKind, Signal, WorkRequest, WorkSpec};
 use serde_json::json;
 use vibeface_bridge::failure::{ExecFailure, FailureKind};
@@ -117,6 +117,88 @@ fn work_retries_never_start_twice_and_results_report_back() -> Result<()> {
     assert_eq!(
         (works.len(), works[0].outcome, works[0].result_text.as_str()),
         (1, Some(WorkOutcome::Completed), "done")
+    );
+    Ok(())
+}
+
+/// A result turn that dispatches again is one more automatic wake; the user's own turn starts
+/// the count over.
+#[test]
+fn works_dispatched_from_results_count_toward_the_chain_cap() -> Result<()> {
+    use super::super::scheduler::chain_depth;
+    use crate::model::MAX_CHAIN_DEPTH;
+    let net = net()?;
+    let mut store = store(&net)?;
+    bot_conversation(&mut store, &net)?;
+    let local = net.a.device_id()?;
+    let dispatch = |store: &mut Store, trigger: &str, call_ref: &str, at| -> Result<String> {
+        store.ensure_dispatch_depth(&net.network, "c", trigger)?;
+        let spec = WorkSpec {
+            cwd: format!("/work/{call_ref}"),
+            ..work_spec(&local, trigger, call_ref, Provider::Codex)
+        };
+        let id = spec.work_id.clone();
+        store.accept_work_fixture(&net.a, &net.network, spec, at)?;
+        Ok(id)
+    };
+    let depth =
+        |store: &Store, trigger: &str| chain_depth(&store.connection, &net.network, "c", trigger);
+
+    store.post_input_fixture(
+        &net.a,
+        &net.network,
+        signed_user(&net, "m1", "do it", true)?,
+        2,
+    )?;
+    let mut trigger = message_trigger("m1");
+    let mut depths = vec![];
+    for round in 0..=MAX_CHAIN_DEPTH {
+        let id = dispatch(
+            &mut store,
+            &trigger,
+            &format!("round-{round}"),
+            3 + i64::from(round),
+        )?;
+        trigger = work_trigger(&id);
+        depths.push(depth(&store, &trigger)?);
+        assert_eq!(
+            depth(&store, &task_trigger(&id))?,
+            depths[usize::from(round)],
+            "a task another device runs is as deep as the work it is"
+        );
+    }
+    assert_eq!(depths, (0..=MAX_CHAIN_DEPTH).collect::<Vec<_>>());
+
+    let works = store.works(&net.network, "c")?.len();
+    let refused = dispatch(&mut store, &trigger, "one-more", 20).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("dispatch_work is refused here; report to the user"),
+        "{refused}"
+    );
+    assert_eq!(
+        store.works(&net.network, "c")?.len(),
+        works,
+        "nothing was registered"
+    );
+
+    // The user's next message starts a new chain, also for what follows its first work.
+    store.post_input_fixture(
+        &net.a,
+        &net.network,
+        signed_user(&net, "m2", "go on", true)?,
+        30,
+    )?;
+    let first = dispatch(&mut store, &message_trigger("m2"), "again", 31)?;
+    assert_eq!(depth(&store, &work_trigger(&first))?, 0);
+    let second = dispatch(&mut store, &work_trigger(&first), "again-2", 32)?;
+    assert_eq!(depth(&store, &work_trigger(&second))?, 1);
+    // A bot message or reminder turn keeps its own depth for the work it dispatches directly.
+    assert!(
+        store
+            .ensure_dispatch_depth(&net.network, "c", "bot_message:unknown")
+            .is_ok()
     );
     Ok(())
 }

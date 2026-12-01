@@ -81,12 +81,14 @@ BotMessaged {
 	from: Sender { conversation_id, name },
 	text: String,         // 最多 4000 字节
 	hops: u8,             // 1 至 4
+	reply_to: Option<String>, // 所回答的那条消息的 message_id
 }
 ```
 
-- 工具 `message_bot {call_ref, bot, text}`：`bot` 是对方的会话 ID、bot ID 或名称（不区分大小写，须唯一），不能是自己。提示词的 `bot.bots` 列出其他 bot 的会话 ID 和名称。
+- 工具 `message_bot {call_ref, bot, text, reply_to?}`：`bot` 是对方的会话 ID、bot ID 或名称（不区分大小写，须唯一），不能是自己。提示词的 `bot.bots` 列出其他 bot 的会话 ID 和名称。
+- 回答对方发来的消息时，`reply_to` 填那条消息的 `message_id`。它必须是对方发给本 bot 的 bot 消息，否则拒绝，不写事件也不唤醒。对方被这条回答唤醒的轮次里，`trigger.question` 带上它当初发出的原消息（`message_id` 和最多 2000 字节的 `text`）；它的 `bot.sent` 里，已收到回答的条目带 `replied_by`（最早那条回答的 `message_id`）。消息投影的 `in_reply_to` 记录 `reply_to`。
 - 发送方会话的调度 Node 把事件写进对方会话。对方的调度 Node 是自己时直接排 `bot_message:<message_id>`，否则进发件箱，按用户消息的投递路径交给对方的调度 Node，以回执结束。`admit_delivery` 认 `bot_message:` 前缀。同步只存消息，不排任务，所以同步和恢复不会重放唤醒。
-- 重试幂等：同一轮同一 `call_ref` 得到同一个 `message_id`；已存在且内容相同时返回原消息，不同就拒绝。触发器只排一次，所以对方只被唤醒一次。
+- 重试幂等：同一轮同一 `call_ref` 得到同一个 `message_id`；已存在且内容和 `reply_to` 都相同时返回原消息，不同就拒绝。触发器只排一次，所以对方只被唤醒一次。
 - 对方的轮次是 `TriggerKind::BotMessage`，提示词标明发送者，内容是另一个 bot 的请求，不是本人的授权；能派发工作，不能改设置。回复写在对方自己的聊天里，`in_reply_to` 是这条消息。
 - 聊天里这条消息显示为来自那个 bot 的消息（`role=bot`，带 `sender`）。`MessagePosted` 不能用 `role=bot`。
 
@@ -128,7 +130,7 @@ BotMessaged {
 
 `remind` 在本人轮次写的事件 `cause` 指向本人的消息；其他轮次 `cause` 为空，入库时只接受“新建一次性 schedule”这一种无 `cause` 的修改。
 
-**防循环。** 每个轮次有一个深度：本人消息和回答为 0；schedule 轮取该 schedule 的 `depth`；bot 消息轮取消息的 `hops`；工作结果和 Agent 任务沿派发链取源头轮次的深度。`remind` 新建的提醒深度为当前轮次加 1，`message_bot` 的 `hops` 同样加 1，超过 4 拒绝。于是一条本人消息之后，提醒与互发消息最多再自动唤醒 4 层。另有三道上限：
+**防循环。** 每个轮次有一个深度：本人消息和回答为 0；schedule 轮取该 schedule 的 `depth`；bot 消息轮取消息的 `hops`；工作结果和 Agent 任务沿派发链取源头轮次的深度，链上每有一个工作是由工作结果轮派发的（含交给其他设备的任务）就加 1。`remind` 新建的提醒深度为当前轮次加 1，`message_bot` 的 `hops` 同样加 1，超过 4 拒绝；工作结果轮的深度已到 4 时 `dispatch_work` 也拒绝，要求 bot 向本人汇报。于是一条本人消息之后，提醒、互发消息与结果轮续派的工作合计最多再自动唤醒 4 层；本人消息或回答触发的轮次重新从 0 计。另有三道上限：
 
 - 每个 bot 最多 20 个活动 schedule；
 - 每个 bot 每小时最多发 10 条消息给其他 bot；

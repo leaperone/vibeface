@@ -249,6 +249,7 @@ fn serial_provider_gates_only_its_actual_bot_instance() -> Result<()> {
         "serial-other",
         "d",
         "other input",
+        None,
         5,
     )?;
     let other = store

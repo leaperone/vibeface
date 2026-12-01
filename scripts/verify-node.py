@@ -1821,9 +1821,13 @@ def fixture_manager(run, initial, bot):
         bot.end("failed")
         return
     initial_tools = {"tool_search", "tool_describe", "tool_call", "context", "read_skill", "call_lookup"}
+    if not reply_only:
+        # A reply-only task turn is listed reads only; every other turn dispatches without discovery.
+        initial_tools.add("dispatch_work")
     require(set(initial["custom_tools"]) == initial_tools
             and len(initial["custom_tools"]) == len(initial_tools),
-            "the provider initially receives exactly discovery and the required history/skill/read-back tools")
+            "the provider initially receives exactly discovery, the required history/skill/read-back tools and, "
+            "where the turn may dispatch, dispatch_work")
     require(set(initial["custom_tool_schemas"]) == initial_tools,
             "every initially exposed tool has exactly one advertised schema")
     require(not (initial_tools & set(context["trigger"].get("unavailable_tools") or [])),
