@@ -105,6 +105,22 @@ impl<'a> TurnExecutionContext<'a> {
         )
     }
 
+    /// The stable instructions an adapter puts in front of the turn's own text, for a provider
+    /// with no place of its own for them. A session that has seen an earlier turn keeps the ones
+    /// that turn carried, so only a new session, or one no turn was confirmed in, gets them.
+    pub(crate) fn turn_prefix(&self, resumed: bool) -> String {
+        let seen = self
+            .config
+            .turn_binding
+            .as_ref()
+            .is_some_and(|turn| turn.fresh_prompt.is_some());
+        if resumed && seen {
+            String::new()
+        } else {
+            self.instructions()
+        }
+    }
+
     /// The adapter has checked whether the previous session is usable.
     pub(crate) fn prompt_for_session(&self, resumed: bool) -> &'a str {
         if !resumed && self.previous.is_some() {

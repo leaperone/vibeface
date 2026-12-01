@@ -65,6 +65,52 @@ impl CanonicalExecutionPath {
         }
         Ok(self.0)
     }
+
+    /// `authorize` for a work's directory. A work's own worktree lies in the Node's data
+    /// directory, outside every root, so it is allowed exactly while the directory it was made
+    /// from is: removing that root revokes the worktree with it.
+    pub(super) fn authorize_work(
+        self,
+        data_dir: &Path,
+        roots: &[PathBuf],
+    ) -> Result<PathBuf, DirectoryAuthorizationError> {
+        let Some(source) = worktree_source(data_dir, &self.0) else {
+            return self.authorize(roots);
+        };
+        Self::resolve(&source)
+            .map_err(|_| DirectoryAuthorizationError::OutsideRoots)?
+            .authorize(roots)?;
+        if !std::fs::metadata(&self.0)
+            .map_err(DirectoryAuthorizationError::Metadata)?
+            .is_dir()
+        {
+            return Err(DirectoryAuthorizationError::NotDirectory);
+        }
+        Ok(self.0)
+    }
+}
+
+/// Where the Node keeps the worktrees it makes for works: `<work_id>/` is the checkout and
+/// `<work_id>.source` names the directory it was made from.
+pub(super) fn worktrees_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("works")
+}
+
+pub(super) fn worktree_source_file(data_dir: &Path, work_id: &str) -> PathBuf {
+    worktrees_dir(data_dir).join(format!("{work_id}.source"))
+}
+
+/// The directory a work's worktree holding the canonical `path` was made from; `None` for a
+/// path that is in no such worktree.
+pub(super) fn worktree_source(data_dir: &Path, path: &Path) -> Option<PathBuf> {
+    let worktrees = worktrees_dir(data_dir).canonicalize().ok()?;
+    let work_id = path.strip_prefix(worktrees).ok()?.components().next()?;
+    let source = std::fs::read_to_string(worktree_source_file(
+        data_dir,
+        work_id.as_os_str().to_str()?,
+    ))
+    .ok()?;
+    Some(PathBuf::from(source))
 }
 
 #[cfg(test)]

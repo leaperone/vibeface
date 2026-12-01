@@ -290,7 +290,7 @@ impl Runtime {
             messages,
             changes,
             overwritten,
-            omitted_sent,
+            (sent, omitted_sent),
             questions,
             sessions,
             skills,
@@ -407,7 +407,7 @@ impl Runtime {
                     let changes = store.conversation_changes_page(network, scope, None, 50)?;
                     let overwritten =
                         store.conversation_overwritten_page(network, scope, None, 50)?;
-                    let omitted_sent = store.sent_bot_message_count(network, scope)?;
+                    let sent = store.main_sent_bot_messages(network, scope, 50)?;
                     let questions = store.conversation_questions_page(network, scope, None, 50)?;
                     let sessions = store.conversation_sessions_page(network, scope, None, 50)?;
                     let skills = store.conversation_skills_page(network, scope, None, 50)?;
@@ -444,7 +444,7 @@ impl Runtime {
                         messages,
                         changes,
                         overwritten,
-                        omitted_sent,
+                        sent,
                         questions,
                         sessions,
                         skills,
@@ -508,8 +508,8 @@ impl Runtime {
             "deliveries":&deliveries.items,
             "changes":&changes.items,
             "overwritten":&overwritten.items,
-            "sent":[],
-            "sent_coverage":{"scope":"main","omitted_unknown":omitted_sent},
+            "sent":sent,
+            "sent_coverage":{"scope":"main","omitted":omitted_sent},
             "questions":&questions.items,
             "sessions":&sessions.items,
             "bot_settings":{"skills":skill_values,"schedules":schedule_values,"memory":&memory.items,

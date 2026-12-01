@@ -25,6 +25,12 @@ pub struct SentBotMessage {
     pub to: String,
     pub text: String,
     pub created_at_ms: i64,
+    /// The first message the other bot sent back naming this one as what it answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replied_by: Option<String>,
+    /// The trigger of the sender's turn that wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
 }
 
 fn validate_definition(
@@ -444,26 +450,89 @@ impl Store {
         Ok(last)
     }
 
+    /// What the bot of `conversation` wrote to other bots, oldest first, each with its event.
+    fn sent_bot_rows(
+        &self,
+        network: &str,
+        conversation: &str,
+    ) -> Result<Vec<(SentBotMessage, String)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT m.message_id,m.conversation_id,m.text,m.created_at_ms,
+                (SELECT r.message_id FROM messages r WHERE r.network_id=?1 AND r.conversation_id=?2
+                    AND r.in_reply_to=m.message_id AND r.role='bot'
+                    AND json_extract(r.sender,'$.conversation_id')=m.conversation_id
+                    ORDER BY r.rank LIMIT 1),
+                m.event_hash
+             FROM messages m
+             WHERE m.network_id=?1 AND m.role='bot' AND json_extract(m.sender,'$.conversation_id')=?2
+             ORDER BY m.created_at_ms,m.rank",
+        )?;
+        let rows = statement.query_map(params![network, conversation], |r| {
+            Ok((
+                SentBotMessage {
+                    message_id: r.get(0)?,
+                    to: r.get(1)?,
+                    text: r.get(2)?,
+                    created_at_ms: r.get(3)?,
+                    replied_by: r.get(4)?,
+                    trigger: None,
+                },
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// What the bot of `conversation` wrote to other bots, oldest first.
     pub fn sent_bot_messages(
         &self,
         network: &str,
         conversation: &str,
     ) -> Result<Vec<SentBotMessage>> {
-        let mut statement = self.connection.prepare(
-            "SELECT message_id,conversation_id,text,created_at_ms FROM messages
-             WHERE network_id=?1 AND role='bot' AND json_extract(sender,'$.conversation_id')=?2
-             ORDER BY created_at_ms,rank",
-        )?;
-        let rows = statement.query_map(params![network, conversation], |r| {
-            Ok(SentBotMessage {
-                message_id: r.get(0)?,
-                to: r.get(1)?,
-                text: r.get(2)?,
-                created_at_ms: r.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(self
+            .sent_bot_rows(network, conversation)?
+            .into_iter()
+            .map(|(message, _)| message)
+            .collect())
+    }
+
+    /// The newest `limit` messages the main session of `conversation` wrote to other bots,
+    /// oldest first, each under the turn that sent it, and how many others it sent: older ones,
+    /// and those from turns not known to be its main session's.
+    pub fn main_sent_bot_messages(
+        &self,
+        network: &str,
+        conversation: &str,
+        limit: usize,
+    ) -> Result<(Vec<SentBotMessage>, usize)> {
+        let rows = self.sent_bot_rows(network, conversation)?;
+        let total = rows.len();
+        let mut main = Vec::new();
+        // Newest first, so only the rows that can be listed are decoded.
+        for (mut message, hash) in rows.into_iter().rev() {
+            if main.len() == limit {
+                break;
+            }
+            let Some(EventBody::BotMessaged {
+                cause: Some(trigger),
+                ..
+            }) = log::event_from(&self.connection, network, &hash)?.map(|event| event.body)
+            else {
+                continue;
+            };
+            if super::scope_projection::trigger_is_main_from(
+                &self.connection,
+                network,
+                conversation,
+                &trigger,
+            )? {
+                message.trigger = Some(trigger);
+                main.push(message);
+            }
+        }
+        main.reverse();
+        let omitted = total - main.len();
+        Ok((main, omitted))
     }
 
     pub fn bot_for_conversation(&self, network: &str, scope: &str) -> Result<Option<Bot>> {

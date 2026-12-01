@@ -63,6 +63,8 @@ Node 每分钟检查以下问题。连续两轮都发现才算问题出现，只
 
 循环检测比较 Codex 命令、MCP 和动态工具的完整调用与结果；文件变更只统计明确失败。缺少完整结果或本机证据超过 64 KiB 时不比较相等，仍可统计明确失败。其他 Provider 保留原有停滞检查。
 
+运行中的工作超过 20 分钟没有任何进展事件时，Node 还会提醒派出它的 Bot 一次：在这个 Bot 自己的会话里写一条一次性提醒，约 1 分钟后触发，和 Bot 自己设的提醒一样计入每日额度，日志记 `work.silent_notice`（info）。提醒写明工作编号和最后一次进展的时间；这一轮 Bot 可以用 `work_status` 查看后继续等待，或用 `interrupt_work` 停止。Node 不自动停止工作。同一段沉默只提醒一次，Node 重启后也不重复；工作之后又有进展、再沉默满 20 分钟才会再提醒。沉默从这三者中最晚的算起：本次运行第一次看到该工作在运行、最近一次进展事件、最近一次保存的进度。执行很长的命令时 Agent 也可能暂时没有进展，所以这只是提醒。opencode 运行中不上报进展，不提醒；只有调度该会话的 Node 写这条提醒，所以派到其他设备执行的工作不提醒。
+
 两轮之间隔了 3 分钟以上（例如电脑睡眠后醒来）时，这一轮不下结论：工作进展和同步的计时都从此刻重新开始，上一轮的发现不再算数。
 
 输出当前问题（检查、对象、开始时间、详情）和最近 1 小时按事件统计的 warn、error 条数，`--json` 输出 `{checked_at_ms, problems: [{check, subject, since_ms, detail, conversation_id?}], last_hour: {warn: {事件: 条数}, error: {…}}}`。
@@ -164,6 +166,7 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 - 写入状态、冲突数量和每台对端的连通情况：`reachable`、`synced_ms`、`path`（`direct` 或 `relay`）、`rtt_ms`，以及本次启动以来的 `path_changes` 和 `disconnects`。这两项只统计本机拨给该对端的同步（SYNC）连接，一次断网只计一次：`path_changes` 是这些连接换到另一条路径的次数，直连换了地址也算；`disconnects` 是这些连接因对端关闭、空闲超时或网络中断而结束的次数，本机主动关闭或丢弃的不计，对端拨进来的连接也不计；另有 `redials`（第一次之后又拨的同步连接数）和 `last_error`（同步仍失败时最近一次的原因）；
 - `network`：home relay 及其是否已连接（`home_relays`），本次启动以来最近一次网络变化的时间和来源（`last_change`，来源为 `addresses`、`home_relay` 或 `wake`）；
 - `health`：与 `vibeface health --json` 相同的健康检查结果；
+- `dead_deliveries`：从未送到目标设备、已停止投递的条目，含会话、trigger、入队时间、尝试次数和最近一次错误；
 - 分诊预算的已用额度、上限、下次尝试时间，以及待审阅、处理中和结果未知的事件数；
 - 时间范围内的 `node.log` 记录（最多 20000 条，已脱敏）和 `service.stderr.log` 最后 50 行。
 

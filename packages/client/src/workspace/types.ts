@@ -123,14 +123,16 @@ export type BotReadiness = "ready" | "starting" | "needs_setup" | "unverified"
 export type ConversationSummary = { conversation_id: string; title: string; owner: string | null; owner_epoch: number }
 /** Where a work stands in the signed DAG. */
 export type WorkState = "accepted" | "running" | "interrupting" | "finished" | "unverified"
-/** The phase recorded by a WorkProgress event. */
-export type WorkPhase = "started" | "running" | "interrupting" | "finishing"
+/** The phase recorded by a WorkProgress event. `waiting`: accepted, and held until another writer leaves its directory. */
+export type WorkPhase = "waiting" | "started" | "running" | "interrupting" | "finishing"
 /** A dispatch this device still carries: the target has not taken it, refused it, or was removed before saying. Not in the DAG yet. */
 export type DispatchState = "dispatch_waiting" | "dispatch_rejected" | "dispatch_unverified"
 /** A stop this device still carries: its device has not confirmed it, or the deadline passed. */
 export type StopState = "stop_waiting" | "stop_timed_out"
 export type WorkOutcome = "completed" | "failed" | "interrupted" | "rejected" | "unverified"
 export type ResolvedModel = { provider: ProviderId; model: string | null }
+/** A checkout its device made for one work: a git worktree at `worktree` on `branch`, from the repository holding `source`. The device never merges or removes it. */
+export type WorkIsolation = { kind: "worktree"; source: string; worktree: string; branch: string }
 type WorkFields = {
   work_id: string
   target?: InputTarget
@@ -163,6 +165,8 @@ type WorkRelations = {
   continues: string | null
   parent: string | null
   thread: string | null
+  /** Set when `cwd` is in a checkout made for this work alone. */
+  isolation?: WorkIsolation
   phase: WorkPhase | null
   /** When the target took it and, for a result the target reported, when it ended; both by the target's clock. */
   dispatched_at_ms: number | null
@@ -238,12 +242,12 @@ export type ManagerJob = {
 }
 export type ScopeJob = {
   conversation_id: string; trigger: string; scope: SessionScope; state: JobState; sequence: number
-  kind: 'human' | 'answer' | 'work_result' | 'agent_task' | 'workspace_task' | 'schedule' | 'bot_message'
+  kind: 'human' | 'answer' | 'work_result' | 'agent_task' | 'workspace_task' | 'schedule' | 'bot_message' | 'work_question'
   lane: AgentLane; source_node: string; owner: string | null; message_id: string | null; reply_message_id: string
   hold_reason?: QueueHoldReason
 }
 export type AgentLane = 'main' | 'task' | 'schedule_routine' | 'bot_message'
-export type QueueHoldReason = 'active_turn' | 'steering_settlement' | 'provider_serial' | 'task_limit' | 'machine_slot' | 'pending_check' | 'backend_config_pending' | 'attachment_preparation' | 'earlier_input' | 'resource_conflict'
+export type QueueHoldReason = 'active_turn' | 'steering_settlement' | 'provider_serial' | 'task_limit' | 'machine_slot' | 'pending_check' | 'backend_config_pending' | 'attachment_preparation' | 'earlier_input' | 'resource_conflict' | 'start_retry' | 'budget_exhausted'
 export type ContextProjection = {
   scope: SessionScope
   sources: { kind: 'trigger' | 'message' | 'work' | 'dispatch' | 'checkpoint' | 'handoff' | 'memory' | 'question' | 'attachment'; event_id?: string; author?: string; seq?: number; reference?: string }[]
@@ -409,8 +413,9 @@ export type ConversationPayload = {
   sent: SentBotMessage[]
   sent_coverage: SentCoverage
 }
-export type SentCoverage = { scope: 'main'; omitted_unknown: number }
-export type SentBotMessage = { message_id: string; to: string; text: string; created_at_ms: number }
+export type SentCoverage = { scope: 'main'; omitted: number }
+/** `trigger`: the turn of this chat's main session that sent it. */
+export type SentBotMessage = { message_id: string; to: string; text: string; created_at_ms: number; replied_by?: string; trigger?: string }
 /** "chat" while a conversation route is on screen; reading it acknowledges ordinary notifications. */
 export type WorkspaceView = "chat" | "tasks" | "other"
 /** One version of an event, as a Node keeps it when two copies of a device wrote the same place. */

@@ -340,7 +340,7 @@ test("conversation snapshots parse bot changes strictly", () => {
     history_authority: "authority", history: completeHistory(),
   conversation: { conversation_id: "chat", title: "t", owner: null, owner_epoch: 0 }, messages: [],
     works: [], deliveries: [], checks: [], local_node: "n", questions: [], sessions: [],
-    sent: [], sent_coverage: { scope: 'main', omitted_unknown: 0 }, overwritten: [],
+    sent: [], sent_coverage: { scope: 'main', omitted: 0 }, overwritten: [],
     bot_settings: {
       skills: [{ skill_id: "s", name: "发布", description: "发版步骤" }],
       schedules: [
@@ -381,15 +381,15 @@ test("conversation snapshots parse bot changes strictly", () => {
   assert.deepEqual(parseConversation({ ...base, changes: [{ ...base.changes[0], change: backToDefault }] }, "chat").changes[0]?.change, backToDefault)
   assert.throws(() => parseConversation({ ...base, changes: [{ ...base.changes[0], change: { kind: "profile", avatar: { before: null, after: { outline: "cloud", eyes: "wide", hue: 70 } } } }] }, "chat"))
   assert.throws(() => parseConversation({ ...base, changes: [{ ...base.changes[1], change: { kind: "skill", skill_id: "s", before: null, after: null } }] }, "chat"))
-  assert.deepEqual(parseConversation({ ...base, sent: [{ message_id: "bm", to: "ops", text: "看看备份", created_at_ms: 7 }] }, "chat").sent,
-    [{ message_id: "bm", to: "ops", text: "看看备份", created_at_ms: 7 }])
+  assert.deepEqual(parseConversation({ ...base, sent: [{ message_id: "bm", to: "ops", text: "看看备份", created_at_ms: 7 }, { message_id: "bn", to: "ops", text: "好了吗", created_at_ms: 8, replied_by: "br" }] }, "chat").sent,
+    [{ message_id: "bm", to: "ops", text: "看看备份", created_at_ms: 7 }, { message_id: "bn", to: "ops", text: "好了吗", created_at_ms: 8, replied_by: "br" }])
 })
 
 test("a change another device replaced reads as one line and asks for it back the usual way", () => {
   const base = {
     history_authority: "authority", history: completeHistory(),
   conversation: { conversation_id: "chat", title: "t", owner: null, owner_epoch: 0 }, messages: [], works: [], deliveries: [], checks: [], local_node: "n",
-    questions: [], sessions: [], sent: [], sent_coverage: { scope: 'main', omitted_unknown: 0 }, changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } },
+    questions: [], sessions: [], sent: [], sent_coverage: { scope: 'main', omitted: 0 }, changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } },
   }
   assert.deepEqual(parseConversation(base, "chat").overwritten, [])
   const item = (value: Record<string, unknown>) => parseConversation({ ...base, overwritten: [{ change_id: "c1", by: "dev-b", ...value }] }, "chat").overwritten[0]!

@@ -582,6 +582,16 @@ impl Store {
                     }
                 }
                 Ok(Trigger::Task(work_id)) => return Ok(format!("work:{work_id}")),
+                Ok(Trigger::WorkQuestion(question_id)) => {
+                    let (_, work_id) = super::work_question::asked_work_from(
+                        &self.connection,
+                        network,
+                        conversation,
+                        question_id,
+                    )?
+                    .context("delivery question source not found")?;
+                    trigger = crate::scheduling::work_trigger(&work_id);
+                }
                 Ok(Trigger::Assignment(assignment_id)) => {
                     let assignment =
                         self.delivery_assignment(network, conversation, assignment_id)?;
@@ -653,6 +663,20 @@ impl Store {
                     work_id,
                 )?
                 .context("work result not found")?;
+                Ok((
+                    None,
+                    event.event.created_at_ms.max(0) as u64,
+                    vec![event.hash],
+                ))
+            }
+            Ok(Trigger::WorkQuestion(question_id)) => {
+                let (event, _) = super::work_question::asked_work_from(
+                    &self.connection,
+                    network,
+                    conversation,
+                    question_id,
+                )?
+                .context("work question not found")?;
                 Ok((
                     None,
                     event.event.created_at_ms.max(0) as u64,

@@ -60,6 +60,7 @@ fn an_oversized_turn_prompt_keeps_the_newest_context_and_fits() -> Result<()> {
         runtime: None,
 
         pending_check: false,
+        accepted_at_ms: 0,
 
         tool_calls: false,
     };
@@ -399,6 +400,7 @@ fn job_at(store: &Store, net: &Net, trigger: &str) -> Result<SchedulerJob> {
         runtime: None,
 
         pending_check: false,
+        accepted_at_ms: 0,
 
         tool_calls: false,
     })
@@ -946,6 +948,7 @@ fn the_bot_prompt_lists_the_newest_messages_it_sent_other_bots() -> Result<()> {
             &format!("ask-{i}"),
             "Docs",
             &format!("Question {i}: {}", "please check the docs. ".repeat(40)),
+            None,
             10 + i * 3_600_001,
         )?;
     }

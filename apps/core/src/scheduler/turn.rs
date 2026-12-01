@@ -240,6 +240,7 @@ impl TurnAttempt {
         network: String,
         conversation: String,
         scope: SessionScope,
+        prepared: PreparedTurn,
     ) -> Result<Option<Self>> {
         let PreparedTurn {
             permission_epoch,
@@ -251,7 +252,7 @@ impl TurnAttempt {
             config,
             server,
             session_config,
-        } = prepare_turn(&node, &network, &conversation, &scope).await?;
+        } = prepared;
         let provider = session_config.provider;
         if node.provider_configuration_pending(provider, &provider_local) {
             return Ok(None);
@@ -461,7 +462,8 @@ impl TurnAttempt {
         let thread = provider.prompt_mode() == crate::providers::PromptMode::Thread;
         let local = node.identity.device_id()?;
         // A resumed thread the backend no longer has is replaced by a new one, which needs it all.
-        let wants_fresh = thread && claimed.previous_native_id.is_some();
+        // With no cursor the turn's own prompt is already whole.
+        let wants_fresh = thread && claimed.covers.is_some();
         let (mut history, mut fresh_history) = {
             let network = network.clone();
             let conversation = conversation.clone();
@@ -502,6 +504,7 @@ impl TurnAttempt {
             )
             .await;
         history.pending_blobs = pending.clone();
+        history.parked_at = claimed.parked_at.clone();
         if let Some(fresh) = &mut fresh_history {
             fresh.pending_blobs = pending;
         }
@@ -556,21 +559,12 @@ impl TurnAttempt {
         let ((prompt, shown_now), fresh) = {
             let uses_handoff =
                 node.compact_or_handoff(provider)? == crate::providers::CompactionMode::Handoff;
-            let handoff = claimed.invalidation.as_ref().filter(|value| uses_handoff && value.source_provider.is_some()).map(|invalidation| {
-        agent_context::ContextHandoff {
-            schema_version: agent_context::SCHEMA_VERSION,
-            source_provider: invalidation.source_provider.expect("existing session provider"),
-            target_provider: invalidation.target_provider,
-            basis: invalidation.source_basis.clone(),
-            source_fingerprint: invalidation.old_stable_fingerprint.clone().unwrap_or_default(),
-            generation: invalidation.generation,
-            handoff_revision: invalidation.handoff_revision.clone(),
-            recent_context: "The new provider session rebuilds from the recorded DAG basis. Use context to read older events.".into(),
-            open_work: works.iter().filter(|work| work.outcome.is_none()).map(|work| work.work_id.clone()).collect(),
-            decisions: vec![],
-            reason: invalidation.reason.clone(),
-        }
-    });
+            let handoff_for = |history: &TurnHistory| match &claimed.invalidation {
+                Some(invalidation) if uses_handoff => {
+                    context_handoff(invalidation, history, &works)
+                }
+                _ => Ok(None),
+            };
             let unseen = Shown {
                 session_generation: claimed.shown.session_generation,
                 ..Shown::default()
@@ -599,6 +593,7 @@ impl TurnAttempt {
                 "compiled stable instructions exceed the provider input limit"
             );
             let render = |history: &TurnHistory, seen: Option<&Shown>| -> Result<_> {
+                let handoff = handoff_for(history)?;
                 let (dynamic, mut shown) = compile_dynamic_with_limit(
                     history,
                     job,
@@ -630,9 +625,11 @@ impl TurnAttempt {
                     coverage: dynamic.coverage.clone(),
                     stable_bytes: stable.rendered.len(),
                     dynamic_bytes: dynamic.rendered.len(),
+                    // A parked session taken back keeps its context; nothing was started over.
                     invalidation_reason: claimed
                         .invalidation
                         .as_ref()
+                        .filter(|_| claimed.previous_native_id.is_none())
                         .map(|value| value.reason.clone()),
                     stage: crate::scheduling::ContextStage::Compiled,
                     session_status: None,
@@ -905,16 +902,7 @@ impl TurnAttempt {
     }
 
     async fn reserve_and_activate(&mut self) -> Result<()> {
-        if self.budget.is_none()
-            && matches!(
-                self.job.kind,
-                TriggerKind::WorkResult
-                    | TriggerKind::AgentTask
-                    | TriggerKind::WorkspaceTask
-                    | TriggerKind::Schedule
-                    | TriggerKind::BotMessage
-            )
-        {
+        if self.budget.is_none() && self.job.kind.budgeted() {
             let (network, job, limit) = (
                 self.network.clone(),
                 self.job.clone(),
@@ -1066,8 +1054,14 @@ impl TurnAttempt {
                 stable: next.stable,
                 config: next.config,
                 server: next.server,
+                // A native session that sat parked for the backup keeps the token it was built with.
+                token: self
+                    .claimed
+                    .previous_token
+                    .clone()
+                    .filter(|_| !next.session_config.provider.instance_per_bot())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 session_config: next.session_config,
-                token: uuid::Uuid::new_v4().to_string(),
             },
             activation: self.phase.activation(),
         };
@@ -1230,7 +1224,61 @@ impl TurnAttempt {
             .await
     }
 
+    /// The day's budget ran out before anything started: with its tools fenced, the job goes
+    /// back to the queue and waits there. `None` leaves the turn to end as a failure.
+    async fn hold_for_budget(&mut self) -> Option<SchedulerJob> {
+        if !self.fence_tools().await {
+            return None;
+        }
+        let (network, conversation, trigger, attempt_id, limit) = (
+            self.network.clone(),
+            self.conversation.clone(),
+            self.job.trigger.clone(),
+            self.attempt.id.clone(),
+            self.node.config.daily_decision_limit,
+        );
+        self.node
+            .store
+            .call("scheduler.hold_for_scheduler_budget", move |store| {
+                if !store.hold_for_scheduler_budget(
+                    &network,
+                    &conversation,
+                    &trigger,
+                    &attempt_id,
+                    boot_id(),
+                    limit,
+                    crate::clock::now_ms(),
+                )? {
+                    return Ok(None);
+                }
+                store.scheduler_job(&conversation, &trigger)
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub(super) async fn finish(mut self, execution: Result<RecordedReply>) -> Result<Value> {
+        if execution.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<crate::store::scheduler::BudgetExhausted>()
+                .is_some()
+        }) && let Some(job) = self.hold_for_budget().await
+        {
+            self.node.finish_manager_attempt(&self.attempt.id).await;
+            tracing::info!(
+                event = "agent.turn.held",
+                trigger = job.trigger,
+                reason = "budget_exhausted",
+                "the day's automatic turns are used up; the turn stays queued"
+            );
+            self.node.publish_changed(
+                &self.network,
+                &self.conversation,
+                Changed::Job(&job.trigger),
+            );
+            return Ok(invocation_value(&job, &self.network));
+        }
         let mut final_result = match execution {
             Ok(recorded) => Ok(recorded.0),
             Err(error) => self.record_error(error).await.map(|recorded| recorded.0),

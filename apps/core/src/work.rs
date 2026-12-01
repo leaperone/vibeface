@@ -300,6 +300,8 @@ impl WorkRecord {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Signal {
+    /// Another writer uses the work's directory; the work stays accepted and starts later.
+    Waiting,
     ThreadCreated(String),
     TurnStarted {
         turn_id: String,
@@ -314,6 +316,14 @@ pub enum Signal {
         at_ms: i64,
     },
     Subagent(crate::model::SubagentProgress),
+    /// A note the work's own agent left with `work_note`. Its caller rate-limits it, so the
+    /// provider's own progress never holds it back.
+    Note {
+        summary: String,
+        at_ms: i64,
+    },
+    /// The work's own agent asked its dispatcher with `ask_dispatcher`.
+    Asked(crate::model::WorkQuestion, i64),
     InterruptRequested,
     TurnCompleted {
         turn_id: String,
@@ -353,6 +363,7 @@ pub fn accept(spec: WorkSpec, at: i64) -> (WorkRecord, EventBody) {
         continues: spec.continues.clone(),
         parent: spec.parent.clone(),
         thread: spec.thread.clone(),
+        isolation: None,
     };
     let state = match spec.thread {
         Some(thread) => WorkState::Starting {
@@ -407,6 +418,7 @@ fn finish_failed(
 }
 
 const DISCONNECTED: &str = "AI 工具断开了。重连后再确认结果。";
+const RESOURCE_WAIT: &str = "等待正在使用的工作目录释放";
 /// The Agent bound a thread, then no turn showed up by the window's end. Its `turn/start` may
 /// still be in flight, so the work is neither started nor refused.
 const SEND_UNSEEN: &str = "发送时限过了还没看到这次回合，不知道是否已开始";
@@ -446,6 +458,7 @@ fn progress(record: &WorkRecord, phase: WorkPhase, summary: &str) -> Option<Even
         thread_id: handle.map(|handle| handle.thread_id.clone()),
         turn_id: handle.map(|handle| handle.turn_id.clone()),
         subagent: None,
+        question: None,
     })
 }
 
@@ -471,6 +484,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
         (state, Signal::SubmissionUnverified(reason)) if !state.finished() => {
             unverified(record, state.handle().cloned(), &reason, true)
         }
+        (Accepted, Signal::Waiting) => progress(record, WorkPhase::Waiting, RESOURCE_WAIT),
         (Accepted | Starting { thread: None }, Signal::ThreadCreated(thread)) => {
             record.state = Starting {
                 thread: Some(thread),
@@ -528,6 +542,25 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
             record.progress = summary;
             record.progress_at_ms = at_ms;
             progress(record, WorkPhase::Running, &record.progress.clone())
+        }
+        (Running { .. }, Signal::Note { summary, at_ms }) => {
+            let summary: String = summary.chars().take(MAX_WORK_NOTE_CHARS).collect();
+            if summary.trim().is_empty() || summary == record.progress {
+                return None;
+            }
+            record.progress = summary;
+            record.progress_at_ms = at_ms;
+            progress(record, WorkPhase::Running, &record.progress.clone())
+        }
+        (Running { .. }, Signal::Asked(asked, at_ms)) => {
+            let shown: String = asked.text.chars().take(200).collect();
+            record.progress = format!("问派工方：{shown}");
+            record.progress_at_ms = at_ms;
+            let mut event = progress(record, WorkPhase::Running, &record.progress.clone())?;
+            if let EventBody::WorkProgress { question, .. } = &mut event {
+                *question = Some(asked);
+            }
+            Some(event)
         }
         (Running { handle }, Signal::InterruptRequested) => {
             record.state = Interrupting { handle };
@@ -822,6 +855,57 @@ mod tests {
             transition(&mut work, update("改代码", 15_000)),
             Some(EventBody::WorkProgress { ref summary, .. }) if summary == "改代码"
         ));
+    }
+
+    #[test]
+    fn a_work_note_and_question_land_on_the_progress_of_a_running_work_only() {
+        let note = |summary: &str, at_ms| Signal::Note {
+            summary: summary.into(),
+            at_ms,
+        };
+        let asked = || WorkQuestion {
+            question_id: WorkQuestion::id("w", "which branch?"),
+            text: "which branch?".into(),
+        };
+        let mut idle = record();
+        assert!(transition(&mut idle, note("early", 1)).is_none());
+        assert!(transition(&mut idle, Signal::Asked(asked(), 1)).is_none());
+        let mut work = running();
+        // The provider's own progress does not hold a note back, and a note bounds its text.
+        transition(
+            &mut work,
+            Signal::Progress {
+                summary: "读代码".into(),
+                at_ms: 10_000,
+            },
+        );
+        assert!(matches!(
+            transition(&mut work, note(&"字".repeat(600), 10_001)),
+            Some(EventBody::WorkProgress { ref summary, question: None, turn_id: Some(_), .. })
+                if summary.chars().count() == MAX_WORK_NOTE_CHARS
+        ));
+        assert!(transition(&mut work, note(&"字".repeat(600), 10_002)).is_none());
+        assert!(transition(&mut work, note("  ", 10_003)).is_none());
+        let event = transition(&mut work, Signal::Asked(asked(), 10_004)).expect("question");
+        assert_eq!(event.subject(), Some(asked().question_id.as_str()));
+        assert_eq!(event.work_id(), Some("w"));
+        assert!(matches!(
+            event,
+            EventBody::WorkProgress { ref summary, question: Some(ref question), .. }
+                if summary == "问派工方：which branch?" && *question == asked()
+        ));
+        let mut ended = running();
+        transition(
+            &mut ended,
+            Signal::TurnCompleted {
+                turn_id: "tu".into(),
+                status: TurnStatus::Completed,
+                text: "done".into(),
+                error: None,
+            },
+        );
+        assert!(transition(&mut ended, note("late", 20_000)).is_none());
+        assert!(transition(&mut ended, Signal::Asked(asked(), 20_000)).is_none());
     }
 
     #[test]

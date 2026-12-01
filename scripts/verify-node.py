@@ -1821,9 +1821,15 @@ def fixture_manager(run, initial, bot):
         bot.end("failed")
         return
     initial_tools = {"tool_search", "tool_describe", "tool_call", "context", "read_skill", "call_lookup"}
+    # A reply-only task turn is listed reads only; every other turn dispatches without discovery.
+    # The npm acceptance also drives the published baseline, which still finds dispatch_work
+    # through discovery; the Core unit test pins the current catalog.
+    if not reply_only and "dispatch_work" in initial["custom_tools"]:
+        initial_tools.add("dispatch_work")
     require(set(initial["custom_tools"]) == initial_tools
             and len(initial["custom_tools"]) == len(initial_tools),
-            "the provider initially receives exactly discovery and the required history/skill/read-back tools")
+            "the provider initially receives exactly discovery, the required history/skill/read-back tools and, "
+            "where the turn may dispatch, dispatch_work")
     require(set(initial["custom_tool_schemas"]) == initial_tools,
             "every initially exposed tool has exactly one advertised schema")
     require(not (initial_tools & set(context["trigger"].get("unavailable_tools") or [])),
@@ -1988,7 +1994,7 @@ def fixture_manager(run, initial, bot):
             if send.get("conflict_text") else None
         fixture_record(run, "manager-sends.jsonl", {"trigger": trigger, "label": label, "sent": sent,
                        "conflict": None if conflict is None else {"code": conflict.returncode, "error": conflict.stderr[-500:]}})
-    if tool_kind in ("schedule", "bot_message"):
+    if tool_kind in ("schedule", "bot_message", "work_question"):
         tool("update_profile", {"call_ref": tool_kind + "-rename", "name": "forbidden"}, expected=False,
              rejection="is not offered in")
     rename = re.match(r"^(rename yourself to|改名为|改名叫)\s*(.+)$", body.get("text", "")) if main_human else None
@@ -2581,6 +2587,14 @@ def work_checks(run, workspace, a, network, passed):
             and starts[0]["message"]["params"].get("sandboxPolicy") == {"type": "dangerFullAccess"}
             and starts[0]["message"]["params"].get("clientUserMessageId") == work_id,
             "the Agent's CLI starts the thread and turn itself with full access, keyed by the work ID")
+    work_env = (threads[0]["message"]["params"].get("config") or {}).get("shell_environment_policy.set") or {}
+    work_guide = threads[0]["message"]["params"].get("developerInstructions") or ""
+    require(set(work_env) == {"VIBEFACE_NODE_URL", "VIBEFACE_TOOL_TOKEN"} and work_env["VIBEFACE_TOOL_TOKEN"]
+            and " tool work_note --json " in work_guide and " tool ask_dispatcher --json " in work_guide
+            and "dispatch_work" not in work_guide and "message_bot" not in work_guide
+            and work_env["VIBEFACE_TOOL_TOKEN"] not in work_guide
+            and work_env["VIBEFACE_TOOL_TOKEN"] not in json.dumps(starts[0]["message"]["params"]),
+            "a new work thread starts with that work's own scoped access and its two-command guide, never in the prompt")
     require(threads[0]["connection"] == starts[0]["connection"], "the Shell CLI's own App Server connection sends the start")
     replies = [message for message in snapshot(name)["messages"] if message["role"] == "assistant"]
     require(len(replies) == 2 and all(message["in_reply_to"] == name for message in replies),

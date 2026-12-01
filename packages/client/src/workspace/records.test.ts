@@ -36,7 +36,7 @@ const shown = parseConversation({
   conversation: { conversation_id: "chat", title: "", owner: "gateway", owner_epoch: 1 },
   messages: [message("m1", 1), message("m3", 3)], works: [work("w1"), work("w2")],
   deliveries: [{ state: "dispatch_waiting", work_id: "w9", target_node: "worker", cwd: "/w" }, { state: "stop_waiting", work_id: "w1", target_node: "worker" }],
-  scheduler: { jobs: [{ scope: mainScope, trigger: "a", state: "queued" }], scope_jobs: [], unanswered: ["m1"] }, checks: [], local_node: "gateway", changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, sent: [], sent_coverage: { scope: 'main', omitted_unknown: 0 },
+  scheduler: { jobs: [{ scope: mainScope, trigger: "a", state: "queued" }], scope_jobs: [], unanswered: ["m1"] }, checks: [], local_node: "gateway", changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, sent: [], sent_coverage: { scope: 'main', omitted: 0 },
   questions: [], sessions: [],
 }, "chat")
 const records = (extra: Record<string, unknown> = {}) => {
@@ -180,17 +180,18 @@ test('global open works and confirmation cards retain their exact ChannelTask so
 
 test('scope_jobs preserves registered Routine metadata without exposing private ManagerJob fields', () => {
   const routine = { conversation_id: 'chat', trigger: 'schedule:routine:1', kind: 'schedule', scope: { kind: 'routine', trigger: 'schedule:routine:1' }, state: 'running', sequence: 2, lane: 'schedule_routine', source_node: 'owner', owner: 'owner', message_id: null, reply_message_id: 'routine-reply', context: { private: 'private-context' }, failure: { detail: 'private-failure' }, partial_text: 'private-stream' }
-  const snapshot = parseConversation({ ...shown, deliveries: [], scheduler: { jobs: shown.scheduler?.jobs ?? [], scope_jobs: [routine], unanswered: [] }, sent_coverage: { scope: 'main', omitted_unknown: 2 } }, 'chat')
+  const snapshot = parseConversation({ ...shown, deliveries: [], scheduler: { jobs: shown.scheduler?.jobs ?? [], scope_jobs: [routine], unanswered: [] }, sent: [{ message_id: 's1', to: 'other', text: 'Check', created_at_ms: 1, trigger: 'message:m1' }, { message_id: 's2', to: 'other', text: 'Again', created_at_ms: 2 }], sent_coverage: { scope: 'main', omitted: 2 } }, 'chat')
+  assert.deepEqual(snapshot.sent.map((item) => item.trigger), ['message:m1', undefined])
   assert.equal(snapshot.scopeJobs[0].scope.kind, 'routine')
   assert.equal(snapshot.scopeJobs[0].message_id, null)
   assert.deepEqual(snapshot.scheduler?.jobs.map((job) => job.trigger), ['a'])
   assert(!JSON.stringify(snapshot.scopeJobs).includes('private-'))
-  const changed = parseConversation({ ...snapshot, scheduler: { ...snapshot.scheduler, scope_jobs: [{ ...routine, state: 'queued', sequence: 3 }] }, sent_coverage: { scope: 'main', omitted_unknown: 3 } })
+  const changed = parseConversation({ ...snapshot, scheduler: { ...snapshot.scheduler, scope_jobs: [{ ...routine, state: 'queued', sequence: 3 }] }, sent_coverage: { scope: 'main', omitted: 3 } })
   const updated = mergeConversationSnapshot(snapshot, changed, snapshot)
   assert.equal(updated.scopeJobs.length, 1)
   assert.equal(updated.scopeJobs[0].sequence, 3)
   assert.equal(updated.scheduler?.scope_jobs[0].state, 'queued')
-  assert.equal(updated.sent_coverage.omitted_unknown, 3)
+  assert.equal(updated.sent_coverage.omitted, 3)
   assert.throws(() => parseConversation({ ...snapshot, scheduler: { ...snapshot.scheduler, scope_jobs: [{ ...routine, conversation_id: 'another-chat' }] } }))
 })
 
@@ -204,6 +205,18 @@ test('an exact shared Work detail can include an ended Work while keeping covera
   assert.equal(parseWorkDetail({ ...detail, work: { ...detail.work, target: null } }).work.target, null)
   assert.throws(() => parseWorkDetail({ ...detail, coverage: { source: 'native_transcript', complete: true } }))
   assert.throws(() => parseWorkDetail({ ...detail, work: { ...detail.work, source_events: Array.from({ length: 65 }, (_, index) => `event-${index}`) } }))
+})
+
+test('a work keeps its own worktree and a wait for its directory', () => {
+  const isolation = { kind: 'worktree', source: '/repo', worktree: '/data/works/w', branch: 'vibeface/w' }
+  const detail = (extra: Record<string, unknown>) => parseWorkDetail({ work: { ...work('held', { state: 'accepted', phase: 'waiting', summary: '等待正在使用的工作目录释放', ...extra }), conversation_id: 'chat', target: null, source_events: [] }, subagents: [], coverage: { source: 'shared_history', complete: false } }).work
+  const held = detail({ isolation })
+  assert.deepEqual(held.isolation, isolation)
+  assert.equal(held.phase, 'waiting')
+  assert.equal(held.state, 'accepted')
+  assert.equal('isolation' in detail({}), false)
+  assert.throws(() => detail({ isolation: { ...isolation, kind: 'copy' } }))
+  assert.throws(() => detail({ isolation: { kind: 'worktree', source: '/repo' } }))
 })
 
 test('work subagent details retain only safe fields and validate attribution and reported usage', () => {
@@ -301,7 +314,7 @@ test("context state and queue reasons survive records without replacing a remote
   for (const privateValue of ['private-source-prompt', 'must-not-enter-client-state', 'private context', 'private-native-id', 'private-memory-token', 'private-conflict-text', 'private-conflict-signature']) assert(!JSON.stringify(next).includes(privateValue))
   const invalid = (extra: Record<string, unknown>) => snapshot({ scheduler: { jobs: [], scope_jobs: [], unanswered: [], context: { ...context, ...extra } } })
   for (const extra of [{ stage: 'invented' }, { stable_fingerprint: 'invalid' }, { inputs: [{ ...context.inputs[0], stage: 'read' }] }, { session_status: { resumable: 'yes', pending_generation: false } }, { coverage: { ...context.coverage, bot_indexes_omitted: { skills: -1 } } }]) assert.throws(() => invalid(extra))
-  for (const hold_reason of ['provider_serial', 'task_limit', 'machine_slot', 'pending_check', 'backend_config_pending', 'attachment_preparation', 'earlier_input', 'resource_conflict']) {
+  for (const hold_reason of ['provider_serial', 'task_limit', 'machine_slot', 'pending_check', 'backend_config_pending', 'attachment_preparation', 'earlier_input', 'resource_conflict', 'start_retry', 'budget_exhausted']) {
     assert.equal(snapshot({ scheduler: { jobs: [{ scope: mainScope, trigger: 'a', state: 'queued', hold_reason }], scope_jobs: [], unanswered: [] } }).scheduler?.jobs[0].hold_reason, hold_reason)
   }
 })

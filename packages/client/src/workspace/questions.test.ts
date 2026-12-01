@@ -13,7 +13,7 @@ const row = (question_id: string, created_at_ms: number, extra: Record<string, u
 const snapshot = (extra: Record<string, unknown>) => ({
   history_authority: "authority", history: completeHistory(),
   conversation: { conversation_id: "chat", title: "Bot", owner: "gateway", owner_epoch: 1 }, messages: [], works: [], deliveries: [],
-  checks: [], local_node: "gateway", changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, sent: [], sent_coverage: { scope: 'main', omitted_unknown: 0 }, questions: [], sessions: [], ...extra,
+  checks: [], local_node: "gateway", changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, sent: [], sent_coverage: { scope: 'main', omitted: 0 }, questions: [], sessions: [], ...extra,
 })
 
 test("questions parse from the list and the chat snapshot, and fail closed on shapes the web cannot show", () => {

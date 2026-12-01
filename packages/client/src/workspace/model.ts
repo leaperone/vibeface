@@ -8,7 +8,7 @@ import type {
   ConversationMemoryConflict, ConversationHistory, HistoryCoverage, HistoryPage, HistorySection, DeliveryRecord, AnswerResult, BotReadiness, CloseReason, ConversationPayload, ConversationSummary, NodeInfo, NotificationRecord, Outlet, Question, QuestionChoice, QuestionSubject, SessionHandoff, Severity, TriageSettings,
   SchedulerSnapshot, ConflictVersion, WriteStatus, WorkRecord, WorkState, DispatchState, WorkOutcome, BotRecord, CreateBotRequest, PendingBot, PendingCheck, CoordinationCheck,
   BotChange, BotChangeRecord, Overwritten, BotSchedule, BotSkill, BotSettings, SentBotMessage, FieldEdit, ModelEdit, BotModels, ConfirmReason, ConversationRecords, OpenWork, OpenWorkCard, WorkCard, SkillSet, SteerOutcome, Busy,
-  WorkPhase, WorkDetail, SubagentProgress, SubagentStatus, SubagentTool, OverviewBot, OverviewNode, OverviewConsistency, OverviewTaskState, OverviewTask, OverviewQuestion, OverviewJob, OverviewCoverage, WorkspaceOverview, OverviewDeliveryState, OverviewRelation, OverviewConversation, OverviewSession,
+  WorkPhase, WorkIsolation, WorkDetail, SubagentProgress, SubagentStatus, SubagentTool, OverviewBot, OverviewNode, OverviewConsistency, OverviewTaskState, OverviewTask, OverviewQuestion, OverviewJob, OverviewCoverage, WorkspaceOverview, OverviewDeliveryState, OverviewRelation, OverviewConversation, OverviewSession,
   AgentLane, QueueHoldReason, ContextProjection, ManagerJob, ScopeJob, SentCoverage, MemoryConflict,
   InputTarget, InputIntent, InputReceipt, InputNotSaved, InputControlAction, QueuedInput, ScopeContext, SessionScope, WorkspaceChannel, WorkspaceTask, WorkspaceAssignment, WorkspaceCommand, WorkspaceCommandResult, WorkspaceCommandNotSaved, WorkspaceDomainState, WorkspaceHistory, WorkspaceHistoryBody, WorkspaceInputBody, WorkspaceSpeaker, MessageSearchScope, MessageSearchPage,
   NodeObservation, NodeReport, NodeSessionPath, SelectedNodePath,
@@ -430,7 +430,7 @@ function agentLane(value: unknown): AgentLane | undefined {
 function queueHold(value: unknown): QueueHoldReason | undefined {
   switch (value) {
     case null: case undefined: return undefined
-    case 'active_turn': case 'steering_settlement': case 'provider_serial': case 'task_limit': case 'machine_slot': case 'pending_check': case 'backend_config_pending': case 'attachment_preparation': case 'earlier_input': case 'resource_conflict': return value
+    case 'active_turn': case 'steering_settlement': case 'provider_serial': case 'task_limit': case 'machine_slot': case 'pending_check': case 'backend_config_pending': case 'attachment_preparation': case 'earlier_input': case 'resource_conflict': case 'start_retry': case 'budget_exhausted': return value
     default: throw new Error('未知的排队原因。')
   }
 }
@@ -492,14 +492,14 @@ function schedulerSnapshot(value: unknown): SchedulerSnapshot | null {
 }
 function scopeJob(value: unknown): ScopeJob {
   const data = record(value), kind = data.kind, lane = agentLane(data.lane)
-  if (kind !== 'human' && kind !== 'answer' && kind !== 'work_result' && kind !== 'agent_task' && kind !== 'workspace_task' && kind !== 'schedule' && kind !== 'bot_message') throw new Error('目标任务的触发类型无法识别。')
+  if (kind !== 'human' && kind !== 'answer' && kind !== 'work_result' && kind !== 'agent_task' && kind !== 'workspace_task' && kind !== 'schedule' && kind !== 'bot_message' && kind !== 'work_question') throw new Error('目标任务的触发类型无法识别。')
   if (!lane) throw new Error('目标任务缺少任务通道。')
   return { conversation_id: text(data.conversation_id), trigger: text(data.trigger), kind, scope: parseSessionScope(data.scope), state: jobState(data.state), sequence: number(data.sequence), lane, source_node: text(data.source_node), owner: data.owner === null ? null : text(data.owner), message_id: data.message_id === null ? null : text(data.message_id), reply_message_id: text(data.reply_message_id), ...(data.hold_reason == null ? {} : { hold_reason: queueHold(data.hold_reason) }) }
 }
 function sentCoverage(value: unknown): SentCoverage {
   const data = record(value)
   if (data.scope !== 'main') throw new Error('Bot 发出消息的来源范围无法确认。')
-  return { scope: data.scope, omitted_unknown: number(data.omitted_unknown) }
+  return { scope: data.scope, omitted: number(data.omitted) }
 }
 function jobState(value: unknown) {
   const state = text(value)
@@ -556,11 +556,16 @@ function workOutcome(value: unknown): WorkOutcome | null {
 }
 function workPhase(value: unknown): WorkPhase {
   switch (value) {
-    case "started": case "running": case "interrupting": case "finishing": return value
+    case "waiting": case "started": case "running": case "interrupting": case "finishing": return value
     default: throw new Error("任务阶段无法识别。")
   }
 }
 function optionalPhase(value: unknown): WorkPhase | undefined { return value == null ? undefined : workPhase(value) }
+function workIsolation(value: unknown): WorkIsolation {
+  const data = record(value)
+  if (data.kind !== "worktree") throw new Error("任务的运行位置无法识别。")
+  return { kind: data.kind, source: text(data.source), worktree: text(data.worktree), branch: text(data.branch) }
+}
 function workKind(value: unknown): WorkRecord["kind"] {
   if (value == null) return undefined
   if (value === "task" || providerIds.includes(value as ProviderId)) return value as WorkRecord["kind"]
@@ -592,6 +597,7 @@ function work(value: unknown): WorkRecord {
     dispatcher: text(data.dispatcher), call_ref: text(data.call_ref),
     continues: data.continues === null ? null : text(data.continues), parent: data.parent === null ? null : text(data.parent),
     thread: data.thread === null ? null : text(data.thread), phase: data.phase === null ? null : workPhase(data.phase),
+    ...(data.isolation == null ? {} : { isolation: workIsolation(data.isolation) }),
     dispatched_at_ms: data.dispatched_at_ms == null ? null : number(data.dispatched_at_ms), finished_at_ms: data.finished_at_ms == null ? null : number(data.finished_at_ms) }
 }
 /** Requests this device still carries: an untaken dispatch shows as its own task row, a stop marks its work. */
@@ -1257,7 +1263,7 @@ function questionChoice(value: unknown): QuestionChoice {
 }
 function sentBotMessage(value: unknown): SentBotMessage {
   const data = record(value)
-  return { message_id: text(data.message_id), to: text(data.to), text: text(data.text), created_at_ms: number(data.created_at_ms) }
+  return { message_id: text(data.message_id), to: text(data.to), text: text(data.text), created_at_ms: number(data.created_at_ms), ...(data.replied_by == null ? {} : { replied_by: text(data.replied_by) }), ...(data.trigger == null ? {} : { trigger: text(data.trigger) }) }
 }
 function sessionHandoff(value: unknown): SessionHandoff {
   const data = record(value)

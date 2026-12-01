@@ -87,6 +87,8 @@ impl TryFrom<String> for WorkKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkPhase {
+    /// Accepted, and held back until another writer leaves its directory.
+    Waiting,
     Started,
     Running,
     Interrupting,
@@ -204,12 +206,33 @@ pub const MAX_ACTIVE_SCHEDULES: usize = 20;
 /// A one-shot time is set at least this far ahead, and at most `ONCE_MAX_LEAD_MS`.
 pub const ONCE_MIN_LEAD_MS: i64 = 60_000;
 pub const ONCE_MAX_LEAD_MS: i64 = 366 * 24 * 60 * 60_000;
-/// How many automatic wakes (reminders a bot sets itself, messages between bots)
-/// may follow one message of the user.
+/// How many automatic wakes (reminders a bot sets itself, messages between bots, works a
+/// work's result turn dispatches) may follow one message of the user.
 pub const MAX_CHAIN_DEPTH: u8 = 4;
 pub const MAX_MEMORY_CHARS: usize = 500;
 pub const MAX_MEMORIES: usize = 50;
 pub const MAX_BOT_MESSAGE_BYTES: usize = 4000;
+/// A question a dispatched work asks its dispatcher, and a progress note it leaves.
+pub const MAX_WORK_QUESTION_BYTES: usize = 2000;
+pub const MAX_WORK_NOTE_CHARS: usize = 500;
+
+/// A dispatched work's question to the bot that dispatched it. The ID is derived from the work
+/// and the text, so asking the same thing again names the same question.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkQuestion {
+    pub question_id: String,
+    pub text: String,
+}
+
+impl WorkQuestion {
+    pub fn id(work_id: &str, text: &str) -> String {
+        format!(
+            "wq-{}",
+            crate::crypto::digest(&serde_json::to_vec(&(work_id, text)).expect("strings"))
+        )
+    }
+}
 pub const BOT_MESSAGES_PER_HOUR: usize = 10;
 /// Bots one message of the user may have a bot create.
 pub const BOTS_PER_TURN: usize = 3;
@@ -948,6 +971,9 @@ pub enum EventBody {
         /// An existing App Server thread the prompt went into.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<String>,
+        /// Set when `cwd` is in a checkout the target made for this work alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation: Option<WorkIsolation>,
     },
     WorkProgress {
         work_id: String,
@@ -959,6 +985,10 @@ pub enum EventBody {
         turn_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent: Option<SubagentProgress>,
+        /// What the work's own agent asked the bot that dispatched it; a `work_question` turn
+        /// finds this event by the question's ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<WorkQuestion>,
     },
     /// Written by the target, including `unverified`. The user settles an unknown result through
     /// any entry Node, signed; the causal owner may also record it as `unverified`.
@@ -1089,12 +1119,18 @@ pub enum EventBody {
         reply: String,
     },
     /// In the receiving bot's conversation, written by the sender's scheduling Node.
-    /// `message_id` derives from the sending turn and the tool's `call_ref`.
+    /// `message_id` derives from the sending turn and the tool's `call_ref`. `reply_to` is the
+    /// message of this conversation's bot, stored in the sender's conversation, that it answers.
     BotMessaged {
         message_id: String,
         from: Sender,
         text: String,
         hops: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+        /// The trigger of the sending bot's turn that wrote it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<String>,
     },
     /// Deterministic excerpts recorded by the owner at Store settlement; covered events stay stored.
     ContextCheckpoint {
@@ -1177,6 +1213,10 @@ impl EventBody {
             | Self::BotMessaged { message_id, .. } => Some(message_id),
             Self::WorkspaceCommanded { command_id, .. } => Some(command_id),
             Self::QuestionAsked { question_id, .. } => Some(question_id),
+            Self::WorkProgress {
+                question: Some(question),
+                ..
+            } => Some(&question.question_id),
             Self::MemoryControlled { memory_id, .. }
             | Self::BotChanged {
                 change: BotChange::Memory { memory_id, .. },
@@ -1376,6 +1416,20 @@ pub struct Notification {
     pub kind: String,
     pub text: String,
 }
+/// A checkout the target Node made so a work shares no directory with another writer. The Node
+/// never merges or removes it; the dispatching bot reviews `branch`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkIsolation {
+    /// A git worktree at `worktree` on the new branch `branch`, made from the HEAD of the
+    /// repository that holds `source`, the directory the work was dispatched for.
+    Worktree {
+        source: String,
+        worktree: String,
+        branch: String,
+    },
+}
+
 /// DAG projection of one `work_id`; the target Node's local state machine is the authority.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkProjection {
@@ -1395,6 +1449,8 @@ pub struct WorkProjection {
     pub parent: Option<String>,
     /// The existing thread a send went into; `thread_id` is the thread the work runs in.
     pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<WorkIsolation>,
     pub phase: Option<WorkPhase>,
     pub summary: String,
     pub thread_id: Option<String>,
@@ -1427,8 +1483,8 @@ impl WorkStatus {
             (Some(_), _) => Self::Finished,
             (None, _) if kind == WorkKind::Task => Self::Running,
             (None, Some(WorkPhase::Interrupting)) => Self::Interrupting,
+            (None, None | Some(WorkPhase::Waiting)) => Self::Accepted,
             (None, Some(_)) => Self::Running,
-            (None, None) => Self::Accepted,
         }
     }
 }

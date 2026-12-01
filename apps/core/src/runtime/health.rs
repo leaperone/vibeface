@@ -6,7 +6,7 @@
 use super::*;
 use crate::logging::{Filter, Level, Source};
 use crate::scheduling::health_turn;
-use crate::store::bot_settings::PrimaryReminder;
+use crate::store::bot_settings::{PrimaryReminder, SilentNotice};
 use crate::work::WorkState;
 use std::collections::VecDeque;
 
@@ -15,6 +15,9 @@ const INTERVAL: Duration = Duration::from_secs(60);
 const ASLEEP_MS: i64 = 3 * INTERVAL.as_millis() as i64;
 /// ponytail: one fixed limit; per-provider limits if long silent turns trip it.
 const WORK_STALL_MS: i64 = 10 * 60_000;
+/// A running work this long without a progress event is told to the bot that dispatched it,
+/// once. An agent can stay quiet through a long command, so this only tells: nothing is stopped.
+const WORK_SILENT_MS: i64 = 20 * 60_000;
 const TOOL_WINDOW_MS: i64 = 5 * 60_000;
 const TOOL_REPEAT_LIMIT: usize = 6;
 const MAX_TOOL_WORKS: usize = 128;
@@ -269,6 +272,8 @@ pub(crate) struct HealthState {
     pending: BTreeSet<ProblemKey>,
     /// The last progress event of each running work.
     progress: HashMap<String, i64>,
+    /// Since when this Node has seen each work running; its silence counts from then.
+    running_since: HashMap<String, i64>,
     /// Private digests only; no arguments or outputs enter health, logs or shared history.
     tools: HashMap<String, ToolHistory>,
     /// When the App Server's current run of missed probes began.
@@ -297,6 +302,7 @@ impl HealthState {
             problems: BTreeMap::new(),
             pending: BTreeSet::new(),
             progress: HashMap::new(),
+            running_since: HashMap::new(),
             tools: HashMap::new(),
             app_server_missed: None,
             handed: Vec::new(),
@@ -374,6 +380,7 @@ impl HealthState {
             self.checked_ms = Some(now);
             self.baseline_ms = now;
             self.pending.clear();
+            self.running_since.clear();
             self.tools.clear();
             self.app_server_missed = None;
         }
@@ -598,6 +605,64 @@ fn stalled_works(
             })
         })
         .collect()
+}
+
+/// A running work with no progress event for `WORK_SILENT_MS`.
+#[derive(Debug, PartialEq)]
+struct SilentWork {
+    work_id: String,
+    conversation_id: String,
+    /// Its last progress event, 0 when it has reported none; a later one ends this silence.
+    last_event_ms: i64,
+    since_ms: i64,
+}
+
+/// The works to tell their dispatching bots about. Progress is every provider event of the
+/// work and its persisted summaries; a restart loses the former, so silence then counts from
+/// when this run first saw the work. opencode reports nothing while it works, so its silence
+/// says nothing and is left out.
+fn silent_works(
+    state: &mut HealthState,
+    records: &[crate::work::WorkRecord],
+    now: i64,
+) -> Vec<SilentWork> {
+    let running: Vec<_> = records
+        .iter()
+        .filter(|record| matches!(record.state, WorkState::Running { .. }))
+        .filter(|record| record.kind != WorkKind::Agent(Provider::Opencode))
+        .collect();
+    state
+        .running_since
+        .retain(|work, _| running.iter().any(|record| &record.work_id == work));
+    running
+        .into_iter()
+        .filter_map(|record| {
+            let seen = *state
+                .running_since
+                .entry(record.work_id.clone())
+                .or_insert(now);
+            let last_event_ms = (state.progress.get(&record.work_id).copied())
+                .unwrap_or(0)
+                .max(record.progress_at_ms);
+            let since_ms = last_event_ms.max(seen);
+            (now - since_ms > WORK_SILENT_MS).then(|| SilentWork {
+                work_id: record.work_id.clone(),
+                conversation_id: record.conversation.clone(),
+                last_event_ms,
+                since_ms,
+            })
+        })
+        .collect()
+}
+
+/// The reminder the dispatching bot gets for a silent work.
+fn silent_note(silent: &SilentWork, now: i64) -> String {
+    format!(
+        "Node 提示：你派发的一项工作很久没有新进展。\n工作：{}\n最后一次进展：{}（Unix 毫秒），已过去 {} 分钟\n\n它仍在运行，Node 不会自动停止它；执行很长的命令时也可能暂时没有进展。先用 work_status 读这项工作，再决定继续等待，还是用 interrupt_work 停止它；需要本人决定时告诉本人。同一段沉默只提示这一次。这条提示来自 Node 的检查，不是本人的消息，也不是你自己设的提醒。",
+        silent.work_id,
+        silent.since_ms,
+        (now - silent.since_ms) / 60_000,
+    )
 }
 
 fn looping_works(
@@ -1026,9 +1091,18 @@ impl Runtime {
         {
             Ok(records) => {
                 ran.extend([Check::WorkStalled, Check::WorkLooping]);
-                let mut state = self.health.lock().expect("health");
-                found.extend(stalled_works(&mut state, &records, now));
-                found.extend(looping_works(&mut state, &records, now));
+                let silent = {
+                    let mut state = self.health.lock().expect("health");
+                    found.extend(stalled_works(&mut state, &records, now));
+                    found.extend(looping_works(&mut state, &records, now));
+                    silent_works(&mut state, &records, now)
+                };
+                for silent in silent {
+                    if let Err(error) = self.notify_silent_work(&silent, now).await {
+                        tracing::debug!(%error, work_id = silent.work_id,
+                            "a silent work's notice waits for the next round");
+                    }
+                }
             }
             Err(error) => tracing::debug!(%error, "the work check waits for the next round"),
         }
@@ -1104,6 +1178,53 @@ impl Runtime {
                 Ok(()) => {}
             }
         }
+    }
+
+    /// Wakes the bot that dispatched a silent work with a one-time reminder in its own
+    /// conversation, where its turn can read the work and stop it; the read-only turn the
+    /// primary bot gets for `work.stalled` can do neither. The store keeps the notice, so a
+    /// silent period is told once across rounds and restarts.
+    async fn notify_silent_work(&self, silent: &SilentWork, now: i64) -> Result<()> {
+        if self.manager().is_none() || !self.writable() {
+            return Ok(());
+        }
+        let Some(network) = self.store.call("network", |store| store.network()).await? else {
+            return Ok(());
+        };
+        let identity = self.identity.clone();
+        let (work_id, last_event_ms) = (silent.work_id.clone(), silent.last_event_ms);
+        let note = silent_note(silent, now);
+        let noticed = {
+            let network = network.clone();
+            self.store
+                .call("health.notify_silent_work", move |store| {
+                    store.notify_silent_work(
+                        &identity,
+                        &network,
+                        &work_id,
+                        last_event_ms,
+                        &note,
+                        now,
+                    )
+                })
+                .await?
+        };
+        if let SilentNotice::Written(change) = noticed {
+            self.publish_changed(
+                &network,
+                &change.conversation_id,
+                Changed::Event(&change.event_hash),
+            );
+            self.schedule_wakeup.notify_one();
+            tracing::info!(
+                event = "work.silent_notice",
+                conversation_id = silent.conversation_id,
+                work_id = silent.work_id,
+                since_ms = silent.since_ms,
+                "the dispatching bot was told its work shows no progress"
+            );
+        }
+        Ok(())
     }
 
     /// One read the App Server answers at once; `None` while it is not connected, or when the
@@ -1409,6 +1530,68 @@ mod tests {
             progress: String::new(),
             progress_at_ms: 0,
         }
+    }
+
+    #[test]
+    fn a_work_is_silent_once_no_progress_reached_this_run_for_the_limit() {
+        let mut state = HealthState::new(0);
+        let records = [running_work()];
+        let first_seen = 1_000;
+        assert!(silent_works(&mut state, &records, first_seen).is_empty());
+        assert!(silent_works(&mut state, &records, first_seen + WORK_SILENT_MS).is_empty());
+        let silent = silent_works(&mut state, &records, first_seen + WORK_SILENT_MS + 1);
+        assert_eq!(
+            silent,
+            [SilentWork {
+                work_id: "work".into(),
+                conversation_id: "conversation".into(),
+                last_event_ms: 0,
+                since_ms: first_seen,
+            }],
+            "silence counts from when this run first saw the work, not from the Node's start"
+        );
+
+        // A provider event or a persisted summary moves the silence on.
+        let event = first_seen + WORK_SILENT_MS + 2;
+        state.progressed("work", event);
+        assert!(silent_works(&mut state, &records, event + WORK_SILENT_MS).is_empty());
+        let again = silent_works(&mut state, &records, event + WORK_SILENT_MS + 1);
+        assert_eq!((again[0].last_event_ms, again[0].since_ms), (event, event));
+        let mut summarized = running_work();
+        summarized.progress_at_ms = event + WORK_SILENT_MS;
+        assert!(silent_works(&mut state, &[summarized], event + WORK_SILENT_MS + 1).is_empty());
+
+        // After sleep the time asleep is not silence.
+        let asleep = event + 10 * WORK_SILENT_MS;
+        state.checked_ms = Some(event);
+        assert!(state.woke(asleep));
+        for at in [asleep, asleep + WORK_SILENT_MS] {
+            assert!(silent_works(&mut state, &records, at).is_empty());
+        }
+        assert_eq!(
+            silent_works(&mut state, &records, asleep + WORK_SILENT_MS + 1)[0].since_ms,
+            asleep
+        );
+
+        // Only running works that report progress count.
+        let mut opencode = running_work();
+        opencode.kind = WorkKind::Agent(Provider::Opencode);
+        let mut waiting = running_work();
+        waiting.state = WorkState::Accepted;
+        let mut fresh = HealthState::new(0);
+        for at in [0, 10 * WORK_SILENT_MS] {
+            assert!(silent_works(&mut fresh, &[opencode.clone(), waiting.clone()], at).is_empty());
+        }
+        let note = silent_note(&again[0], event + WORK_SILENT_MS + 60_000);
+        assert!(
+            note.lines()
+                .next()
+                .is_some_and(|line| line.chars().count() <= 120)
+                && note.contains("工作：work")
+                && note.contains("interrupt_work")
+                && note.contains(&format!("已过去 {} 分钟", WORK_SILENT_MS / 60_000 + 1)),
+            "{note}"
+        );
     }
 
     #[test]
@@ -2047,6 +2230,7 @@ mod tests {
             message_id: "reply".into(),
             runtime: None,
             pending_check: false,
+            accepted_at_ms: 0,
             tool_calls: false,
             state,
         };

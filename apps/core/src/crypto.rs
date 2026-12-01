@@ -714,6 +714,7 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
             work_id,
             turn_id,
             subagent,
+            question,
             ..
         } => {
             id(work_id)?;
@@ -722,6 +723,20 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
                     .as_deref()
                     .context("subagent progress requires a work attempt")?)?;
                 subagent.validate().map_err(anyhow::Error::msg)?;
+            }
+            if let Some(question) = question {
+                ensure!(
+                    subagent.is_none()
+                        && question.question_id
+                            == crate::model::WorkQuestion::id(work_id, &question.text),
+                    "a work question is named by its work and text"
+                );
+                ensure!(
+                    !question.text.trim().is_empty()
+                        && question.text.len() <= crate::model::MAX_WORK_QUESTION_BYTES,
+                    "a work question is 1-{} bytes",
+                    crate::model::MAX_WORK_QUESTION_BYTES
+                );
             }
         }
         EventBody::WorkFinished { work_id, .. } => id(work_id)?,
@@ -891,9 +906,17 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
             from,
             text,
             hops,
+            reply_to,
+            cause,
         } => {
             id(message_id)?;
             id(&from.conversation_id)?;
+            if let Some(reply_to) = reply_to {
+                id(reply_to)?;
+            }
+            if let Some(cause) = cause {
+                ensure!(Trigger::decode(cause).is_ok(), "invalid bot message cause");
+            }
             ensure!(
                 from.conversation_id != event.scope_id && event.scope_id != BOTS_SCOPE,
                 "a bot messages another bot's conversation"
@@ -1318,6 +1341,7 @@ mod tests {
                 continues: None,
                 parent: None,
                 thread: None,
+                isolation: None,
             },
             blobs: vec![],
         };

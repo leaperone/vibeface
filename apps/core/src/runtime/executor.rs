@@ -143,7 +143,8 @@ impl Runtime {
 
     /// Has `executor` start a work registered just now. A start that fails rejects the work, so
     /// the Agent sees the failure and dispatches again under a new `call_ref`; a retry of this
-    /// one finds the work and starts nothing.
+    /// one finds the work and starts nothing. A work of its own whose directory another writer
+    /// uses is not rejected: it stays accepted, and `start_waiting_works` starts it later.
     pub(super) async fn start_work(
         self: &Arc<Self>,
         executor: &dyn Executor,
@@ -153,13 +154,19 @@ impl Runtime {
         args: &Value,
     ) -> Result<bool> {
         let error = match self.work_start_lease(network, work, thread).await {
-            Ok(_lease) => match executor
-                .start_or_resume(self, network, work, thread, args)
-                .await
-            {
-                Ok(may_send) => return Ok(may_send),
-                Err(error) => error,
-            },
+            Ok(_lease) => {
+                self.grant_work_access(network, work, thread).await;
+                match executor
+                    .start_or_resume(self, network, work, thread, args)
+                    .await
+                {
+                    Ok(may_send) => return Ok(may_send),
+                    Err(error) => {
+                        self.revoke_work_access(&work.work_id).await;
+                        error
+                    }
+                }
+            }
             Err(error) => {
                 let (work_id, original_thread) = (work.work_id.clone(), work.thread.clone());
                 let not_started = self.store.call("executor.not_started", move |store| Ok( !store.work_native_submission_reserved(&work_id)?
@@ -171,6 +178,15 @@ impl Runtime {
                 if !not_started {
                     return Err(error
                         .context("native submission is unconfirmed; query the original work ID"));
+                }
+                // A send into an existing session is for now; a work of its own waits its turn.
+                if work.thread.is_none()
+                    && error.downcast_ref::<ExecFailure>().is_some_and(|failure| {
+                        failure.detail == crate::store::scheduler::RESOURCE_CONFLICT
+                    })
+                {
+                    self.hold_work_start(network, work, args).await?;
+                    return Ok(false);
                 }
                 error
             }

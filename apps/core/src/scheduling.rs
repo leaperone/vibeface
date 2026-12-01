@@ -27,6 +27,8 @@ pub enum TriggerKind {
     Schedule,
     /// Another bot's message to this one.
     BotMessage,
+    /// A work this conversation dispatched asks its dispatcher something while it runs.
+    WorkQuestion,
 }
 
 /// The source of a trigger, independent of the local session that owns its writer.
@@ -42,11 +44,25 @@ pub enum AgentLane {
 impl TriggerKind {
     pub const fn lane(self) -> AgentLane {
         match self {
-            Self::Human | Self::Answer | Self::WorkResult => AgentLane::Main,
+            Self::Human | Self::Answer | Self::WorkResult | Self::WorkQuestion => AgentLane::Main,
             Self::AgentTask | Self::WorkspaceTask => AgentLane::Task,
             Self::Schedule => AgentLane::ScheduleRoutine,
             Self::BotMessage => AgentLane::BotMessage,
         }
+    }
+
+    /// Whether a turn of this kind takes one of the day's automatic turns; the user's own
+    /// message and answer never do.
+    pub const fn budgeted(self) -> bool {
+        matches!(
+            self,
+            Self::WorkResult
+                | Self::AgentTask
+                | Self::WorkspaceTask
+                | Self::Schedule
+                | Self::BotMessage
+                | Self::WorkQuestion
+        )
     }
 }
 
@@ -65,6 +81,10 @@ pub enum QueueHoldReason {
     MachineSlot,
     PendingCheck,
     BackendConfigPending,
+    /// Preparing the session's next turn failed; it is tried again after a backoff.
+    StartRetry,
+    /// The day's automatic turns are used up; the job waits for the next UTC day.
+    BudgetExhausted,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -142,16 +162,18 @@ pub(crate) enum TriggerTag {
     Assignment,
     BotMessage,
     Schedule,
+    WorkQuestion,
 }
 
 impl TriggerTag {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Message,
         Self::Work,
         Self::Task,
         Self::Assignment,
         Self::BotMessage,
         Self::Schedule,
+        Self::WorkQuestion,
     ];
 
     fn name(self) -> &'static str {
@@ -162,6 +184,7 @@ impl TriggerTag {
             Self::Assignment => "assignment",
             Self::BotMessage => "bot_message",
             Self::Schedule => "schedule",
+            Self::WorkQuestion => "work_question",
         }
     }
 
@@ -172,7 +195,7 @@ impl TriggerTag {
     pub(crate) fn allows_peer_delivery(self) -> bool {
         matches!(
             self,
-            Self::Message | Self::Work | Self::Assignment | Self::BotMessage
+            Self::Message | Self::Work | Self::Assignment | Self::BotMessage | Self::WorkQuestion
         )
     }
 }
@@ -184,7 +207,12 @@ pub(crate) enum Trigger<'a> {
     Task(&'a str),
     Assignment(&'a str),
     BotMessage(&'a str),
-    Schedule { id: &'a str, slot_ms: i64 },
+    Schedule {
+        id: &'a str,
+        slot_ms: i64,
+    },
+    /// The ID of a question a dispatched work asked; see `WorkQuestion::id`.
+    WorkQuestion(&'a str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -214,6 +242,7 @@ impl<'a> Trigger<'a> {
             TriggerTag::Task => Self::Task(id()?),
             TriggerTag::Assignment => Self::Assignment(id()?),
             TriggerTag::BotMessage => Self::BotMessage(id()?),
+            TriggerTag::WorkQuestion => Self::WorkQuestion(id()?),
             TriggerTag::Schedule => {
                 let (id, slot) = value.split_once(':').ok_or(TriggerError::InvalidSchedule)?;
                 vibeface_protocol::validate_id(id).map_err(|_| TriggerError::InvalidSchedule)?;
@@ -234,6 +263,7 @@ impl<'a> Trigger<'a> {
             Self::Assignment(id) => (TriggerTag::Assignment, id),
             Self::BotMessage(id) => (TriggerTag::BotMessage, id),
             Self::Schedule { id, .. } => (TriggerTag::Schedule, id),
+            Self::WorkQuestion(id) => (TriggerTag::WorkQuestion, id),
         }
     }
 
@@ -329,6 +359,11 @@ pub(crate) fn task_work_signal<'a>(
 /// A message another bot wrote to this conversation.
 pub fn bot_message_trigger(message_id: &str) -> String {
     Trigger::BotMessage(message_id).to_string()
+}
+
+/// A question a dispatched work asked the bot that dispatched it.
+pub fn work_question_trigger(question_id: &str) -> String {
+    Trigger::WorkQuestion(question_id).to_string()
 }
 
 /// The schedule IDs of the Node's health reminders; a bot's own schedules start `schedule-`.
@@ -578,6 +613,10 @@ pub struct SchedulerJob {
     pub pending_check: bool,
     #[serde(skip)]
     pub tool_calls: bool,
+    /// When this Node accepted the job, later than every job then queued. `sequence` counts
+    /// within one session only, so this is what orders sessions against each other.
+    #[serde(skip)]
+    pub accepted_at_ms: i64,
     #[serde(flatten)]
     pub state: JobState,
 }
@@ -615,15 +654,11 @@ impl SchedulerJob {
         }
     }
 
-    pub fn priority(&self) -> (bool, u64, &str, &str) {
-        (
-            !matches!(
-                self.kind,
-                TriggerKind::Human | TriggerKind::Answer | TriggerKind::WorkspaceTask
-            ),
-            self.sequence,
-            &self.conversation_id,
-            &self.trigger,
+    /// Whether the job yields to people's messages, answers and workspace tasks.
+    fn background(&self) -> bool {
+        !matches!(
+            self.kind,
+            TriggerKind::Human | TriggerKind::Answer | TriggerKind::WorkspaceTask
         )
     }
 
@@ -635,6 +670,37 @@ impl SchedulerJob {
             state: self.state.name().into(),
         }
     }
+}
+
+/// Sorts jobs into the order they may start: people's input before background triggers, then
+/// the session whose job has waited longest, then `sequence` within a session.
+pub fn order_queue(jobs: &mut [SchedulerJob]) {
+    let mut waiting = BTreeMap::new();
+    for job in jobs.iter() {
+        let accepted = waiting
+            .entry((job.background(), job.session_key()))
+            .or_insert(job.accepted_at_ms);
+        *accepted = job.accepted_at_ms.min(*accepted);
+    }
+    jobs.sort_by_cached_key(|job| {
+        let session = (job.background(), job.session_key());
+        let accepted = waiting[&session];
+        (
+            session.0,
+            accepted,
+            session.1,
+            job.sequence,
+            job.trigger.clone(),
+        )
+    });
+}
+
+/// How many times in a row a session's preparation may fail before its job ends failed.
+pub const START_ATTEMPTS: u32 = 6;
+
+/// The wait after the `failures`-th failed preparation in a row: 10 s doubling to 5 min.
+pub fn start_retry_delay_ms(failures: u32) -> i64 {
+    (10_000_i64 << failures.saturating_sub(1).min(5)).min(300_000)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -688,6 +754,9 @@ pub struct ClaimedJob {
     pub covers: Option<VersionVector>,
     /// The bot and works the resumed native session was last shown; empty with no `covers`.
     pub shown: Shown,
+    /// Set when the resumed native session sat parked while another one answered: only this
+    /// Node's replies within this basis are its own, the later ones it has not seen.
+    pub parked_at: Option<VersionVector>,
     pub session_generation: u64,
     pub handoff_revision: u64,
     pub handoff_source: VersionVector,
@@ -886,6 +955,9 @@ pub(crate) struct SchedulerSession {
     pub covers: VersionVector,
     /// Moves with `covers`: what the native session's turns were shown of the bot and works.
     pub shown: Shown,
+    /// The basis at which the native session was parked before it came back; see
+    /// `ClaimedJob::parked_at`. It stops mattering once `covers` includes it.
+    pub parked_at: Option<VersionVector>,
     pub owner_epoch: u64,
     pub stable_fingerprint: Option<String>,
     pub runtime_fingerprint: Option<String>,
@@ -908,6 +980,7 @@ impl SchedulerSession {
             native_token: None,
             covers: VersionVector::new(),
             shown: Shown::default(),
+            parked_at: None,
             owner_epoch: 0,
             stable_fingerprint: None,
             runtime_fingerprint: None,
@@ -962,6 +1035,7 @@ mod lane_tests {
             ("task:ID_1.foo", Trigger::Task("ID_1.foo")),
             ("assignment:ID_1.foo", Trigger::Assignment("ID_1.foo")),
             ("bot_message:ID_1.foo", Trigger::BotMessage("ID_1.foo")),
+            ("work_question:ID_1.foo", Trigger::WorkQuestion("ID_1.foo")),
             (
                 "schedule:ID_1.foo:0",
                 Trigger::Schedule {
@@ -1050,5 +1124,10 @@ mod lane_tests {
         assert_eq!(TriggerKind::AgentTask.lane(), AgentLane::Task);
         assert_eq!(TriggerKind::Schedule.lane(), AgentLane::ScheduleRoutine);
         assert_eq!(TriggerKind::BotMessage.lane(), AgentLane::BotMessage);
+        assert_eq!(TriggerKind::WorkQuestion.lane(), AgentLane::Main);
+        assert_eq!(
+            serde_json::to_value(TriggerKind::WorkQuestion).unwrap(),
+            "work_question"
+        );
     }
 }

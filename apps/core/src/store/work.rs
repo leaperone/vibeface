@@ -143,7 +143,7 @@ fn query_runs_sql(
     rows.into_iter().map(WorkRecord::try_from).collect()
 }
 
-fn load_run(connection: &Connection, work_id: &str) -> Result<Option<WorkRecord>> {
+pub(super) fn load_run(connection: &Connection, work_id: &str) -> Result<Option<WorkRecord>> {
     Ok(query_runs(connection, "work_id=?", [work_id])?.pop())
 }
 
@@ -185,6 +185,13 @@ fn save_run(connection: &Connection, record: &WorkRecord) -> Result<()> {
     Ok(())
 }
 
+/// Marks an accepted work that waits for another writer to leave its directory. It holds no
+/// reservation while it waits, so two waiting works never block each other; reserving its first
+/// native submission removes the mark.
+pub(super) fn wait_key(work_id: &str) -> String {
+    format!("work-resource-wait:{work_id}")
+}
+
 /// Applies one signal inside the caller's transaction; a finished result is admitted after the
 /// append, so it is inside the reporting turn's basis.
 pub(super) fn apply_signal_from(
@@ -199,6 +206,9 @@ pub(super) fn apply_signal_from(
     let mut record = load_run(connection, work_id)?.context("work not found")?;
     let event = transition(&mut record, signal);
     save_run(connection, &record)?;
+    if record.state.finished() {
+        connection.execute("DELETE FROM identity_meta WHERE key=?", [wait_key(work_id)])?;
+    }
     let mut receipt = None;
     if let Some(event) = event {
         let finished = match &event {
@@ -279,26 +289,31 @@ fn matching_admission_from(
         differ.join(", ")
     );
     Ok(Some(WorkAdmission {
-        spec: WorkSpec {
-            work_id: work.work_id,
-            conversation: work.conversation_id,
-            trigger: work.trigger,
-            target: work.target_node,
-            dispatcher: work.dispatcher,
-            call_ref: work.call_ref,
-            kind: work.kind,
-            model: work.model,
-            resolved: work.resolved,
-            cwd: work.cwd,
-            title: work.title,
-            prompt: work.prompt,
-            continues: work.continues,
-            parent: work.parent,
-            thread: work.thread,
-        },
+        spec: registered_spec(work),
         record,
         created: false,
     }))
+}
+
+/// The spec a work was registered with, as its `WorkDispatched` event keeps it.
+fn registered_spec(work: WorkProjection) -> WorkSpec {
+    WorkSpec {
+        work_id: work.work_id,
+        conversation: work.conversation_id,
+        trigger: work.trigger,
+        target: work.target_node,
+        dispatcher: work.dispatcher,
+        call_ref: work.call_ref,
+        kind: work.kind,
+        model: work.model,
+        resolved: work.resolved,
+        cwd: work.cwd,
+        title: work.title,
+        prompt: work.prompt,
+        continues: work.continues,
+        parent: work.parent,
+        thread: work.thread,
+    }
 }
 
 impl Store {
@@ -316,6 +331,19 @@ impl Store {
         network: &str,
         request: WorkRequest,
         proposed: ResolvedModel,
+        at: i64,
+    ) -> Result<WorkAdmission> {
+        self.accept_isolated_work(identity, network, request, proposed, None, at)
+    }
+
+    /// `isolation` describes the checkout `request.cwd` is in, when the Node made one for it.
+    pub fn accept_isolated_work(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        request: WorkRequest,
+        proposed: ResolvedModel,
+        isolation: Option<WorkIsolation>,
         at: i64,
     ) -> Result<WorkAdmission> {
         ensure!(
@@ -359,7 +387,14 @@ impl Store {
             !super::bots::bot_deleted_from(&tx, network, &spec.conversation)?,
             "the bot that dispatched this work was deleted"
         );
-        let (record, event) = accept(spec.clone(), at);
+        let (record, mut event) = accept(spec.clone(), at);
+        if let EventBody::WorkDispatched {
+            isolation: recorded,
+            ..
+        } = &mut event
+        {
+            *recorded = isolation;
+        }
         let work_id = record.work_id.clone();
         save_run(&tx, &record)?;
         log::append_from(
@@ -405,6 +440,96 @@ impl Store {
             apply_signal_from(&tx, &self.blob_dir, identity, network, work_id, signal, at)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Keeps an accepted work waiting for its directory, with the dispatch arguments its later
+    /// start takes. The wait is journaled and shown once; asking again changes nothing.
+    pub(crate) fn hold_work_start(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        work_id: &str,
+        args: &serde_json::Value,
+        at: i64,
+    ) -> Result<WorkRecord> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = load_run(&tx, work_id)?.context("work not found")?;
+        let reserved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identity_meta WHERE key IN (?1,?2))",
+            params![
+                wait_key(work_id),
+                format!("work-native-submission:{work_id}")
+            ],
+            |row| row.get(0),
+        )?;
+        if reserved {
+            return Ok(record);
+        }
+        ensure!(
+            matches!(record.state, WorkState::Accepted),
+            "only a work that has not started waits for its directory"
+        );
+        tx.execute(
+            "INSERT INTO identity_meta(key,value) VALUES(?,?)",
+            params![
+                wait_key(work_id),
+                serde_json::json!({"since_ms":at,"args":args}).to_string()
+            ],
+        )?;
+        let (record, _) = apply_signal_from(
+            &tx,
+            &self.blob_dir,
+            identity,
+            network,
+            work_id,
+            Signal::Waiting,
+            at,
+        )?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    pub(crate) fn work_waits(&self, work_id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identity_meta m JOIN work_runs r ON r.work_id=?1
+             WHERE m.key=?2 AND r.state='accepted')",
+            params![work_id, wait_key(work_id)],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The works waiting for their directory, longest first, each with the thread it continues
+    /// in and its start arguments.
+    pub(crate) fn waiting_works(
+        &self,
+        network: &str,
+    ) -> Result<Vec<(WorkSpec, Option<String>, serde_json::Value)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT r.work_id,m.value FROM work_runs r JOIN identity_meta m
+                ON m.key='work-resource-wait:'||r.work_id
+             WHERE r.state='accepted' ORDER BY m.rowid",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut waiting = Vec::with_capacity(rows.len());
+        for (work_id, held) in rows {
+            let Some(work) = reduce::work_from(&self.connection, network, &work_id)? else {
+                continue;
+            };
+            let thread = match &work.continues {
+                Some(original) => reduce::work_from(&self.connection, network, original)?
+                    .and_then(|original| original.thread_id),
+                None => None,
+            };
+            let mut held: serde_json::Value = serde_json::from_str(&held)?;
+            waiting.push((registered_spec(work), thread, held["args"].take()));
+        }
+        Ok(waiting)
     }
 
     /// The user's signed choice for a result its device cannot vouch for, written by whichever
@@ -707,7 +832,64 @@ fn save_dispatch_row(connection: &Connection, dispatch: &Dispatch) -> Result<()>
             failure.as_ref().map(super::enum_text),
         ],
     )?;
+    // Since when the dispatch waits for its device, kept only while it does.
+    let waiting = dispatch_waiting_key(&dispatch.spec.work_id);
+    if dispatch.state == DispatchState::Pending {
+        connection.execute(
+            "INSERT OR IGNORE INTO identity_meta(key,value) VALUES(?,?)",
+            params![waiting, crate::clock::now_ms().to_string()],
+        )?;
+    } else {
+        connection.execute("DELETE FROM identity_meta WHERE key=?", [waiting])?;
+    }
     Ok(())
+}
+
+/// How long a dispatch may wait for its device before its bot is told, once.
+pub(crate) const DISPATCH_WAIT_NOTICE_MS: i64 = 30 * 60 * 1000;
+/// How long a result stays unverified before its bot is told, once, that it waits for the user:
+/// time for a probe of the agent to settle it first.
+pub(crate) const UNVERIFIED_NOTICE_AFTER_MS: i64 = 5 * 60 * 1000;
+
+fn dispatch_waiting_key(work_id: &str) -> String {
+    format!("dispatch-waiting:{work_id}")
+}
+
+/// One bot's reminder in its own savepoint: a note that cannot be written now (the bot's
+/// schedules are full) is tried again later and leaves the other notes alone.
+#[expect(clippy::too_many_arguments, reason = "one signed reminder of one bot")]
+fn remind_from(
+    tx: &mut rusqlite::Transaction<'_>,
+    blob_dir: &Path,
+    identity: &LocalIdentity,
+    network: &str,
+    scope: &str,
+    key: &str,
+    note: &str,
+    at: i64,
+) -> Result<Option<ChangeRecord>> {
+    let savepoint = tx.savepoint()?;
+    match super::bot_settings::remind_bot_from(
+        &savepoint, blob_dir, identity, network, scope, key, note, at,
+    ) {
+        Ok(record) => {
+            savepoint.commit()?;
+            Ok(record)
+        }
+        Err(error) => {
+            tracing::debug!(%error, conversation_id = scope, key, "the bot could not be told yet");
+            Ok(None)
+        }
+    }
+}
+
+/// The device a note names: its name in the directory, or its ID.
+fn device_label(connection: &Connection, network: &str, device: &str) -> Result<String> {
+    Ok(super::membership_from(connection, network)?
+        .members
+        .iter()
+        .find(|member| member.device_id == device)
+        .map_or_else(|| device.to_owned(), |member| member.name.clone()))
 }
 
 pub(super) fn dispatch_from(connection: &Connection, work_id: &str) -> Result<Option<Dispatch>> {
@@ -776,6 +958,124 @@ impl Store {
 
     pub fn pending_dispatches(&self) -> Result<Vec<Dispatch>> {
         query_dispatches(&self.connection, "state='pending'", [])
+    }
+
+    /// Tells the bot of each dispatch that has waited `DISPATCH_WAIT_NOTICE_MS` for its device,
+    /// once, through a reminder this Node writes for it. The dispatch itself is left as it is:
+    /// still waiting, still delivered, never sent a second time. Returns the reminders written.
+    pub(crate) fn notify_waiting_dispatches(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ChangeRecord>> {
+        let local = identity.device_id()?;
+        let mut tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut written = Vec::new();
+        for dispatch in query_dispatches(&tx, "state='pending'", [])? {
+            let spec = &dispatch.spec;
+            let since: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM identity_meta WHERE key=?",
+                    [dispatch_waiting_key(&spec.work_id)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(since) = since.and_then(|since| since.parse::<i64>().ok()) else {
+                continue;
+            };
+            if spec.dispatcher != local || now_ms.saturating_sub(since) < DISPATCH_WAIT_NOTICE_MS {
+                continue;
+            }
+            let note = format!(
+                "派给设备「{device}」的工作「{title}」还没有被它接收\n工作 ID：{work_id}\n已等待：{minutes} 分钟\n\n这项工作还在等那台设备接收（dispatch_waiting），Node 会继续投递，不需要也不要重新派发。告诉本人它还没送到那台设备，由本人决定让那台设备上线，或改用别的办法。这条提示来自 Node，不是本人的消息。",
+                device = device_label(&tx, network, &spec.target)?,
+                title = spec.title.chars().take(80).collect::<String>(),
+                work_id = spec.work_id,
+                minutes = now_ms.saturating_sub(since) / 60_000,
+            );
+            if let Some(record) = remind_from(
+                &mut tx,
+                &self.blob_dir,
+                identity,
+                network,
+                &spec.conversation,
+                &format!("dispatch-waiting-{}", spec.work_id),
+                &note,
+                now_ms,
+            )? {
+                written.push(record);
+            }
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Tells the bot of each work whose result has stayed unverified for
+    /// `UNVERIFIED_NOTICE_AFTER_MS`, once, that the result now waits for the user. The work keeps
+    /// its path: the user's choice, or a later probe, still brings the result as a turn of its own.
+    pub(crate) fn notify_unverified_works(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        now_ms: i64,
+    ) -> Result<Vec<ChangeRecord>> {
+        let local = identity.device_id()?;
+        let mut tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let unverified: Vec<(String, String, Option<String>)> = tx
+            .prepare(
+                "SELECT w.work_id,w.dispatch_rank,w.finish_rank FROM works w JOIN conversations c
+                    ON c.network_id=w.network_id AND c.conversation_id=w.conversation_id
+                 WHERE w.network_id=?1 AND c.owner=?2 AND w.dispatch IS NOT NULL
+                    AND json_extract(w.finish,'$.outcome')='unverified' ORDER BY w.work_id",
+            )?
+            .query_map(params![network, local], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut written = Vec::new();
+        for (work_id, dispatch_rank, finish_rank) in unverified {
+            // The projection gives an unverified result no end time; its event still has one.
+            let (_, since) = super::work_times(&dispatch_rank, finish_rank.as_deref(), true);
+            let Some(work) = reduce::work_from(&tx, network, &work_id)? else {
+                continue;
+            };
+            if work.outcome != Some(WorkOutcome::Unverified)
+                || since.is_some_and(|at| now_ms.saturating_sub(at) < UNVERIFIED_NOTICE_AFTER_MS)
+            {
+                continue;
+            }
+            let note = format!(
+                "工作「{title}」的结果无法确认，在等本人确认\n工作 ID：{work_id}\n执行设备：{device}\n原因：{reason}\n\n这项工作是否做完现在不知道：Node 不会重跑它，也不会把它当作完成或失败。本人会在待处理里看到确认卡片，确认之后你会收到这项工作的结果。不要重新派发同一项工作；告诉本人这项工作需要他确认结果。这条提示来自 Node，不是本人的消息。",
+                title = work.title.chars().take(80).collect::<String>(),
+                device = device_label(&tx, network, &work.target_node)?,
+                reason = work
+                    .failure_reason
+                    .as_deref()
+                    .unwrap_or("执行设备没有给出原因")
+                    .chars()
+                    .take(300)
+                    .collect::<String>(),
+            );
+            if let Some(record) = remind_from(
+                &mut tx,
+                &self.blob_dir,
+                identity,
+                network,
+                &work.conversation_id,
+                &format!("work-unverified-{work_id}"),
+                &note,
+                now_ms,
+            )? {
+                written.push(record);
+            }
+        }
+        tx.commit()?;
+        Ok(written)
     }
 
     /// Whether the user closed this failed work or refused dispatch in 待处理.

@@ -469,6 +469,105 @@ fn the_node_reminds_the_primary_bot_once_per_key() -> Result<()> {
 }
 
 #[test]
+fn the_node_tells_the_dispatching_bot_of_a_silent_work_once_per_silent_period() -> Result<()> {
+    use super::super::bot_settings::SilentNotice;
+    use crate::work::{Signal, WorkState};
+    let net = net()?;
+    let (mut origin, _) = bot_with_message(&net)?;
+    let spec = work_spec(&net.a.device_id()?, "message:m1", "r1", Provider::Codex);
+    let work_id = spec.work_id.clone();
+    origin.accept_work_fixture(&net.a, &net.network, spec, 4)?;
+    let note = "Node 提示：你派发的一项工作很久没有新进展。\n工作";
+    let now = 10_000;
+    assert_eq!(
+        origin.notify_silent_work(&net.a, &net.network, &work_id, 0, note, now)?,
+        SilentNotice::Told,
+        "a work that does not run is not silent"
+    );
+    for signal in [
+        Signal::ThreadCreated("th".into()),
+        Signal::TurnStarted {
+            turn_id: "tu".into(),
+            epoch: 1,
+        },
+    ] {
+        origin.apply_work_signal(&net.a, &net.network, &work_id, signal, 5)?;
+    }
+    let SilentNotice::Written(first) =
+        origin.notify_silent_work(&net.a, &net.network, &work_id, 5, note, now)?
+    else {
+        panic!("the owner tells the dispatching bot")
+    };
+    assert!(first.cause.is_none());
+    assert_eq!(first.conversation_id, "c");
+    let BotChange::Schedule {
+        schedule_id,
+        after: Some(reminder),
+        ..
+    } = first.change
+    else {
+        panic!("reminder")
+    };
+    assert_eq!(reminder.prompt, note);
+    let trigger = schedule_trigger(&schedule_id, now + 60_000);
+    assert!(
+        !crate::scheduling::health_turn(&trigger),
+        "its turn may read and stop the work, unlike a read-only health turn"
+    );
+
+    // The same silence is told once, also to a run that lost the events it had in memory.
+    for last_event in [0, 5, now] {
+        assert_eq!(
+            origin.notify_silent_work(
+                &net.a,
+                &net.network,
+                &work_id,
+                last_event,
+                note,
+                now + 60_000
+            )?,
+            SilentNotice::Told
+        );
+    }
+    assert_eq!(
+        origin.admit_due_schedules(&net.a, &net.network, now + 60_000 + 5)?,
+        vec![("c".to_owned(), trigger)],
+        "the reminder wakes the bot in its own conversation, once"
+    );
+
+    // Progress after the notice starts a new silent period.
+    let later = now + 30 * 60_000;
+    let SilentNotice::Written(second) =
+        origin.notify_silent_work(&net.a, &net.network, &work_id, now + 1, note, later)?
+    else {
+        panic!("a later progress event re-arms the notice")
+    };
+    assert_ne!(second.change_id, first.change_id);
+    assert_eq!(
+        origin.notify_silent_work(&net.a, &net.network, &work_id, now + 1, note, later + 1)?,
+        SilentNotice::Told
+    );
+    assert_eq!(
+        origin.notify_silent_work(&net.b, &net.network, &work_id, later + 2, note, later + 3)?,
+        SilentNotice::NotOwner,
+        "only the conversation's scheduling Node writes it"
+    );
+    assert_eq!(
+        origin.notify_silent_work(&net.b, &net.network, &work_id, later + 2, note, later + 4)?,
+        SilentNotice::Told,
+        "a Node that may not write it does not try again every round"
+    );
+    assert!(
+        matches!(
+            origin.work_record(&work_id)?.context("the work")?.state,
+            WorkState::Running { .. }
+        ),
+        "telling the bot changes nothing about the work"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_bot_cannot_rewrite_a_health_reminder() -> Result<()> {
     let net = net()?;
     let (mut origin, _) = bot_with_message(&net)?;

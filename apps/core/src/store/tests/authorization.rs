@@ -138,6 +138,7 @@ fn owner_only_writes_follow_the_owner_their_author_knew() -> Result<()> {
                 continues: None,
                 parent: None,
                 thread: None,
+                isolation: None,
             },
             vec![],
             1,
@@ -572,6 +573,7 @@ fn shared_records_never_carry_a_known_credential() -> Result<()> {
         "s1",
         "Ops",
         &format!("Use {key} for the backups"),
+        None,
         5,
     )?;
     let trigger = message_trigger("m1");

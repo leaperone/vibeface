@@ -39,7 +39,7 @@ macro_rules! tools {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Tool { $($variant),+ }
         impl Tool {
-            pub const ALL: [Self; 40] = [$(Self::$variant),+];
+            pub const ALL: [Self; 42] = [$(Self::$variant),+];
             pub fn name(self) -> &'static str {
                 match self { $(Self::$variant => $name),+ }
             }
@@ -86,6 +86,9 @@ pub enum Effect {
     Wake,
     /// Changes a bot or creates one; only a turn the user's own message started gets these.
     Settings,
+    /// What a dispatched work may do about itself: leave a note, ask its dispatcher. No bot
+    /// turn is offered these, and a work's own access is offered nothing else.
+    Worker,
 }
 
 impl Effect {
@@ -95,7 +98,13 @@ impl Effect {
             Effect::Read | Effect::Work => true,
             Effect::Wake => kind != TriggerKind::AgentTask,
             Effect::Settings => kind == TriggerKind::Human,
+            Effect::Worker => false,
         }
+    }
+
+    /// Whether a dispatched work's own access is offered tools with this effect.
+    pub fn offered_to_work(self) -> bool {
+        self == Effect::Worker
     }
 }
 
@@ -134,8 +143,14 @@ impl Tool {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
     }
 
+    /// Listed without discovery: the entry points, the essential reads and the dispatch a bot
+    /// reaches for in most working turns.
     pub fn initially_exposed(self) -> bool {
-        self.discovery() || matches!(self, Tool::Context | Tool::ReadSkill | Tool::CallLookup)
+        self.discovery()
+            || matches!(
+                self,
+                Tool::Context | Tool::ReadSkill | Tool::CallLookup | Tool::DispatchWork
+            )
     }
 
     fn discovery(self) -> bool {
@@ -312,13 +327,14 @@ impl Tool {
                 &[],
             ),
             Tool::DispatchWork => (
-                "Start work in cwd on target_node (default: this device). cwd is an absolute path when supplied. When omitted, the target Node uses the Bot project's directory or its default Bot workspace, so a remote dispatch never inherits the sender's directory. On this device the Node registers the work, freezes the model from explicit model, the provider's execution default, or the provider default, then the agent runs one full-access turn. agent names a provider this device executes; left out, a work in thread or continues follows the provider that session or work used, else this bot's provider when it executes work here, else the first that does. On another device that device's bot gets the task and chooses its own model, so a remote task must omit model. Reuse call_ref to retry the same dispatch; it reads the work back and never starts a second turn. parent names the work this one belongs to; continues names an earlier work this one follows up on, going on from its session. thread sends the prompt into an existing session on this device instead. model is frozen at registration; effort and images are accepted only by providers that support them. Your Shell has full access to this device. Hand longer coding work to a coding agent through dispatch_work; it registers the work with the Node, runs one turn with full access on a provider this device executes work on (agent names which), the Node watches it, and its result comes back to you as a new turn. Your turn ends after you dispatch. Do not wait or poll for work to finish; tell the user what was started. dispatch_work runs on this device unless target_node names another of the user's devices; then that device's bot gets the task. continues names an earlier work to follow up on; it goes on from that work's session. dispatch_work with thread adds the prompt to an existing session on this device as a work, whose result comes back to you as a work_result turn: a Codex thread other than a sub-agent's, steering its running turn or starting one, or another agent's session one of this device's works ran in. A Codex thread is on this device's App Server or, when the App Server socket names the user's own Codex, on that one, where the session keeps its own approval, sandbox and model; a new thread always starts on this device's App Server. The session's actual directory must be verified inside the current allowed roots. Reusing call_ref in the same turn only reads back. For Codex, `vibeface codex send <thread> <text> --id <call_ref>` is its Shell form; where it says it runs only inside a bot turn, use dispatch_work. `vibeface codex call <method> [json]` calls Codex App Server methods that read or manage threads; json holds the App Server's own camelCase parameters, never the Node's snake_case names, as in `vibeface codex call thread/read '{\"threadId\":\"<thread>\",\"includeTurns\":true}'`. It refuses methods that start, steer or stop a turn (turn/start, turn/steer, turn/interrupt, thread/start, thread/fork, thread/compact/start, thread/shellCommand, thread/revert, thread/inject_items, review/start): start or steer through dispatch_work and stop through interrupt_work, so the Node tracks every turn. `vibeface codex watch <thread>` streams a Codex thread's events. Write what you send to a coding agent (a dispatch_work prompt, `vibeface codex send` text) as the task itself: the goal, where, limits and what done means. Do not relay the chat (no \"the user says ...\"); quote the user only when exact wording matters. When you need the result in a set shape, give the format and a short example. Reuse call_ref only to retry the same dispatch; a retry never starts a second turn. An unknown outcome is settled by the Node, never by dispatching again. A work whose state starts with dispatch_ was sent to another device that has not shown it as work yet: dispatch_waiting is still being delivered, dispatch_rejected was refused for reason, and dispatch_unverified may or may not have run (its device was removed). Do not send a waiting one again.",
+                "Hand file changes and longer coding work to a coding agent. The Node registers the work and freezes its model (model, else the provider's execution default, else the provider default), the agent runs one full-access turn, the Node watches it, and the result comes back to you as a work_result turn. A new work takes title and cwd, an absolute path on the device that runs it; thread instead sends prompt into an existing session on this device. agent names a provider this device executes; left out, a work in thread or continues follows the provider that session or work used, else this bot's provider when it executes work here, else the first that does. target_node names another of the user's devices: its bot gets the task and chooses its own model, so omit agent and model. parent names the work this one belongs to; continues names an earlier work to follow up on, going on from its session. isolation \"worktree\" runs a new work on its own branch and worktree, which you review and merge. A new work whose directory is in use waits (\"resource_conflict\") and starts when it frees. Reuse call_ref only to retry the same dispatch: it reads the work back and never starts a second turn. A work whose state starts with dispatch_ was sent to another device that has not shown it as work yet: dispatch_waiting is still being delivered (do not send it again), dispatch_rejected was refused for reason, and dispatch_unverified may or may not have run (its device was removed). A Codex thread is on this device's App Server or, when the App Server socket names the user's own Codex, on that one, where the session keeps its own approval, sandbox and model; a new thread always starts on this device's App Server. `vibeface codex send <thread> <text> --id <call_ref>` is the Shell form of a thread dispatch, its text written like prompt; where it says it runs only inside a bot turn, use dispatch_work. `vibeface codex call <method> [json]` reads or manages Codex threads; json holds the App Server's own camelCase parameters, never the Node's snake_case names, as in `vibeface codex call thread/read '{\"threadId\":\"<thread>\",\"includeTurns\":true}'`. It refuses methods that start, steer or stop a turn: those go through dispatch_work and interrupt_work, so the Node tracks every turn. `vibeface codex watch <thread>` streams a thread's events.",
                 json!({"title":{"type":"string","description":"A few words for the user, in their language, saying what this work does"},
-                "prompt":{"type":"string","minLength":1,"description":"The task as the coding agent should read it: goal, where, limits, what done means; a required result format with a short example. Not a relay of the chat"},
+                "prompt":{"type":"string","minLength":1,"description":"The task as the coding agent should read it: goal, where, limits, what done means; a required result format with a short example. Not a relay of the chat (no \"the user says ...\"); quote the user only when exact wording matters"},
                 "agent":{"type":"string","enum":executors()},
                 "cwd":string(),"call_ref":string(),"target_node":string(),
                 "parent":string(),"continues":string(),
                 "thread":{"type":"string","minLength":1,"description":"An existing session on this device for prompt; its verified cwd must be inside the current allowed roots. Codex accepts a thread other than a sub-agent's, steering its running turn or starting one; another agent requires a session one of this device's works ran in"},
+                "isolation":{"type":"string","enum":["worktree"],"description":"Run in a new git worktree and branch of cwd's repository instead of in cwd; not with thread or continues"},
                 "model":string(),
                 "effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh"],
                     "description":format!("Taken by agent {:?}", Provider::executing(|can| can.effort))},
@@ -399,9 +415,10 @@ impl Tool {
                 &["call_ref", "note"],
             ),
             Tool::MessageBot => (
-                "Post a message into another bot's conversation; it wakes that bot once with your message and name. bot is its conversation_id or name from bots. Write the request so it stands alone. Its reply stays in its own chat; it can message you back. Reuse call_ref only to retry the same message. Use message_bot to ask another bot in bots for something in its own area; it answers in its own chat and may message you back. bot.sent lists the messages you sent other bots, so an answer that comes back has its question beside it. When creating several bots for one user request, create and configure them first, then send at most one concise background message to each; do not broadcast confirmations or start cross-bot follow-ups in the same turn.",
+                "Post a message into another bot's conversation; it wakes that bot once with your message and name. bot is its conversation_id or name from bots. Write the request so it stands alone. Its reply stays in its own chat; it can message you back. Reuse call_ref only to retry the same message. Use message_bot to ask another bot in bots for something in its own area; it answers in its own chat and may message you back. To answer a message that bot sent you, pass its message_id as reply_to: the other bot then gets its own message beside your answer. bot.sent lists the messages you sent other bots; replied_by names the answer one got. When creating several bots for one user request, create and configure them first, then send at most one concise background message to each; do not broadcast confirmations or start cross-bot follow-ups in the same turn.",
                 json!({"call_ref":string(),"bot":string(),
-                "text":{"type":"string","minLength":1,"maxLength":MAX_BOT_MESSAGE_BYTES}}),
+                "text":{"type":"string","minLength":1,"maxLength":MAX_BOT_MESSAGE_BYTES},
+                "reply_to":string()}),
                 &["call_ref", "bot", "text"],
             ),
             Tool::ListBots => (
@@ -482,6 +499,16 @@ impl Tool {
                 json!({"node":string()}),
                 &[],
             ),
+            Tool::WorkNote => (
+                "Leave a short progress note on this work. The bot that dispatched it and the user see it as the work's current progress.",
+                json!({"text":{"type":"string","minLength":1,"maxLength":crate::model::MAX_WORK_NOTE_CHARS}}),
+                &["text"],
+            ),
+            Tool::AskDispatcher => (
+                "Ask the bot that dispatched this work a question. It returns at once: the answer arrives later as a new message in this session.",
+                json!({"question":{"type":"string","minLength":1,"maxLength":crate::model::MAX_WORK_QUESTION_BYTES}}),
+                &["question"],
+            ),
             Tool::TrackWork | Tool::BindWork | Tool::WaitWork => return None,
         })
     }
@@ -559,13 +586,35 @@ impl std::fmt::Display for ToolFailure {
 
 impl std::error::Error for ToolFailure {}
 
+/// The fields each `anyOf` branch requires, as the error names them; a branch that constrains
+/// something else is quoted as it stands.
+fn any_of_text(branches: &[Value]) -> String {
+    let branches: Vec<String> = branches
+        .iter()
+        .map(|branch| {
+            match branch["required"]
+                .as_array()
+                .map(|keys| keys.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+            {
+                Some(keys) if !keys.is_empty() => keys.join(" and "),
+                _ => branch.to_string(),
+            }
+        })
+        .collect();
+    match branches.as_slice() {
+        [only] => only.clone(),
+        _ => format!("one of: {}", branches.join("; ")),
+    }
+}
+
 fn validate_schema(value: &Value, schema: &Value, path: &str) -> Result<()> {
     if let Some(branches) = schema["anyOf"].as_array() {
         ensure!(
             branches
                 .iter()
                 .any(|branch| validate_schema(value, branch, path).is_ok()),
-            "{path} requires either thread or both title and cwd"
+            "{path} requires {}",
+            any_of_text(branches)
         );
     }
     let valid_type = match schema["type"].as_str() {
@@ -693,6 +742,66 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_message_may_name_the_message_it_answers() {
+        let args = json!({"call_ref":"r","bot":"Ops","text":"Done"});
+        assert!(Tool::invocation("message_bot", args.clone()).is_ok());
+        let mut reply = args.clone();
+        reply["reply_to"] = json!("bot-message-1");
+        assert!(Tool::invocation("message_bot", reply).is_ok());
+        for wrong in [json!(""), json!(7), json!(null)] {
+            let mut args = args.clone();
+            args["reply_to"] = wrong;
+            assert!(
+                Tool::invocation("message_bot", args.clone()).is_err(),
+                "{args}"
+            );
+        }
+        let (description, _, _) = Tool::MessageBot.schema().unwrap();
+        assert!(description.contains("pass its message_id as reply_to"));
+    }
+
+    #[test]
+    fn dispatch_work_is_listed_without_discovery() {
+        assert!(Tool::DispatchWork.initially_exposed());
+        let listed = configs_for(TriggerKind::WorkResult, Tool::initially_exposed);
+        assert_eq!(
+            listed["dispatch_work"].input_schema,
+            Tool::DispatchWork.input_schema().unwrap()
+        );
+        // The catalog parser and one-line listings take a description without line breaks.
+        let (description, _, _) = Tool::DispatchWork.schema().unwrap();
+        assert!(!description.contains('\n'));
+        assert!(description.len() < 2_400, "{}", description.len());
+        // Still reachable through discovery, where a turn's kind is checked.
+        assert!(Tool::DispatchWork.catalog_visible(Some(TriggerKind::Human), false));
+        assert!(!Tool::MessageBot.initially_exposed() && !Tool::WorkStatus.initially_exposed());
+    }
+
+    #[test]
+    fn an_any_of_error_names_the_fields_its_own_schema_requires() {
+        let refused = Tool::invocation("dispatch_work", json!({"prompt":"p","call_ref":"r"}))
+            .expect_err("neither branch");
+        assert_eq!(
+            refused.to_string(),
+            "arguments requires one of: thread; title and cwd"
+        );
+        let schema = json!({"type":"object","anyOf":[{"required":["node","session_id"]}]});
+        let refused =
+            validate_schema(&json!({"node":"n"}), &schema, "arguments").expect_err("one branch");
+        assert_eq!(
+            refused.to_string(),
+            "arguments requires node and session_id"
+        );
+        let schema = json!({"anyOf":[{"type":"string"},{"required":["id"]}]});
+        let refused = validate_schema(&json!({}), &schema, "value").expect_err("no branch");
+        assert_eq!(
+            refused.to_string(),
+            r#"value requires one of: {"type":"string"}; id"#
+        );
+        assert!(validate_schema(&json!("text"), &schema, "value").is_ok());
+    }
+
+    #[test]
     fn discovery_calls_validate_the_same_target_schema_once() -> Result<()> {
         let args = json!({"call_ref":"one-intent","name":"Docs"});
         assert_eq!(
@@ -762,6 +871,56 @@ mod tests {
         assert!(Tool::describe(json!({"tool":"dispatch_work"}), health, true).is_err());
         assert!(Tool::describe(json!({"tool":"read_logs"}), health, true).is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn a_dispatched_work_is_offered_only_its_two_tools_and_no_bot_turn_is_offered_them() {
+        let work_tools: Vec<_> = Tool::ALL
+            .into_iter()
+            .filter(|tool| tool.effect().offered_to_work())
+            .collect();
+        assert_eq!(work_tools, [Tool::WorkNote, Tool::AskDispatcher]);
+        for kind in [
+            TriggerKind::Human,
+            TriggerKind::Answer,
+            TriggerKind::WorkResult,
+            TriggerKind::AgentTask,
+            TriggerKind::WorkspaceTask,
+            TriggerKind::Schedule,
+            TriggerKind::BotMessage,
+            TriggerKind::WorkQuestion,
+        ] {
+            for tool in &work_tools {
+                assert!(!tool.effect().offered(kind), "{kind:?}");
+                assert!(!tool.catalog_visible(Some(kind), false), "{kind:?}");
+                assert!(!configs_for(kind, |_| true).contains_key(tool.name()));
+            }
+        }
+        assert!(!Tool::WorkNote.catalog_visible(None, false));
+        assert!(Tool::describe(json!({"tool":"ask_dispatcher"}), None, false).is_err());
+        // A question's turn dispatches the answer into the work's session, wakes like a result's
+        // turn and changes no settings.
+        assert!(Effect::Work.offered(TriggerKind::WorkQuestion));
+        assert!(Effect::Wake.offered(TriggerKind::WorkQuestion));
+        assert!(!Effect::Settings.offered(TriggerKind::WorkQuestion));
+        assert!(Tool::invocation("work_note", json!({"text":"reading"})).is_ok());
+        assert!(Tool::invocation("ask_dispatcher", json!({"question":"which branch?"})).is_ok());
+        for (name, args) in [
+            ("work_note", json!({})),
+            ("work_note", json!({"text":""})),
+            ("work_note", json!({"text":"x".repeat(501)})),
+            ("work_note", json!({"text":"a","work_id":"other"})),
+            (
+                "ask_dispatcher",
+                json!({"question":"q","conversation_id":"other"}),
+            ),
+            ("ask_dispatcher", json!({"question":"q".repeat(2001)})),
+        ] {
+            assert!(
+                Tool::invocation(name, args.clone()).is_err(),
+                "{name} {args}"
+            );
+        }
     }
 
     #[test]

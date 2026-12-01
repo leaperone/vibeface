@@ -1,18 +1,19 @@
 import { Card } from '@/components/arc/surface'
 import { Elapsed } from './elapsed'
 import { Link } from 'expo-router'
-import { AlarmClock, ArrowDown, ArrowRight, ArrowRightLeft, ArrowUp, BookOpen, Bot, ChevronRight, CircleCheck, CircleQuestionMark, CircleStop, CircleX, Cpu, Hand, Hourglass, Laptop, Link2, LoaderCircle, NotebookPen, Repeat, ScrollText, Smile, TriangleAlert, Undo2, Unplug, WifiOff, type LucideIcon } from 'lucide-react-native'
+import { AlarmClock, ArrowDown, ArrowRight, ArrowRightLeft, ArrowUp, BookOpen, Bot, ChevronRight, CircleCheck, CircleQuestionMark, CircleStop, CircleX, Cpu, Hand, Hourglass, Laptop, Link2, LoaderCircle, MessageCircleQuestionMark, NotebookPen, Repeat, ScrollText, Smile, TriangleAlert, Undo2, Unplug, WifiOff, type LucideIcon } from 'lucide-react-native'
 import { useMemo, useRef, useState, type ReactNode } from 'react'
 import { Pressable, View } from 'react-native'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { failureText, taskError, workFailure, type FailureKind } from '@vibeface/client/lib/errors.ts'
 import { replyUnsettled, runtimeLabel, sameTarget } from '@vibeface/client/chat/protocol.ts'
+import { requestRuns, runOutcome, taskOpen } from '@vibeface/client/chat/runs.ts'
 import { unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/node.ts'
 import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
 import { chatTaskState, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
-import { questionOpen } from '@vibeface/client/workspace/questions.ts'
+import { awaitsAnswer, foldAnswers, questionOpen, questionParts } from '@vibeface/client/workspace/questions.ts'
 import { avatarChangeWords } from '@vibeface/client/avatar/pick.ts'
 import type { AvatarEdit, BotChange, BotChangeRecord, InputControlAction, ManagerJob, Overwritten, PendingCheck, QueuedInput, ScheduleView, SkillSet, WorkRecord } from '@vibeface/client/workspace/types.ts'
 import { BotFace } from '@/components/bot-face'
@@ -27,6 +28,7 @@ import { useLive } from '@/data/live'
 import { touchRow } from '@/lib/layout'
 import { cn } from '@/lib/utils'
 import { InputStatus } from '@/features/workspace/workspace'
+import { QuestionCard } from './question-card'
 
 export type Row = { key: string; node: ReactNode }
 
@@ -95,7 +97,10 @@ export function useChatSummary(conversationId: string): Summary {
   }, [data, nodes, pendingMessages, workspaceState, conversationId])
 }
 
-/** The activity page: what needs the person, inputs on their way, then tasks, changes and runtimes, newest first. */
+/**
+ * The activity page: what needs the person, inputs on their way, then tasks, changes and runtimes. Every list is newest first.
+ * `tasks`: those no request of the person started; `runs`: each request with the tasks it started and the questions they asked.
+ */
 export function useChatActivity(conversationId: string, botId: string) {
   const shared = useLive()
   const { directory } = useDevice()
@@ -105,12 +110,23 @@ export function useChatActivity(conversationId: string, botId: string) {
   const jobs = data.scheduler?.jobs ?? []
   const need = needsPerson(shared, data, conversationId)
   const turns = new Map<string, string | undefined>()
-  const tasks = shownTasks(shared, data).map(({ work, state, stale, away }): Row => {
+  const shown = shownTasks(shared, data)
+  const byId = new Map(shown.map((task) => [task.work.work_id, task]))
+  const tasks = shown.map(({ work, state, stale, away }): Row => {
     const turn = JSON.stringify([work.thread_id, work.turn_id])
     const joined = work.turn_id ? turns.get(turn) : undefined
     if (work.turn_id && !turns.has(turn)) turns.set(turn, work.title)
     return { key: `task:${work.work_id}`, node: <TaskCard work={work} state={state} stale={stale} away={away} joined={joined} botId={botId} device={nodeName(work.target_node, lookup)} agent={taskAgent(work)} progress={taskProgress(work, shared.liveProgress)} /> }
   })
+  const rowOf = new Map(tasks.map((row) => [row.key, row]))
+  // Messages to other bots stay on the context page, so a run here holds tasks and questions only.
+  // As on the web, a run spins only while one of its tasks spins as its card shows it, never for an offline device or a stale state.
+  const grouped = requestRuns({ messages: data.messages, works: data.works, sent: [], questions: data.questions, jobs, underWay: (work) => {
+    const task = byId.get(work.work_id)
+    return Boolean(task && taskActive(task.state) && !task.stale && !task.away)
+  } })
+  const answers = foldAnswers(data.messages, data.questions).answers
+  const inRun = new Set(grouped.runs.flatMap((run) => run.works.map((work) => `task:${work.work_id}`)))
   const changes = placeChanges(data.messages, data.changes)
   const schedules = data.bot_settings.schedules
   const { ownerAway } = need
@@ -124,7 +140,18 @@ export function useChatActivity(conversationId: string, botId: string) {
       ...need.lost.map((pending): Row => ({ key: `delivery:${pending.message_id}`, node: <InputStatus pending={pending} /> })),
     ],
     sending: need.sending.map((pending): Row => ({ key: `delivery:${pending.message_id}`, node: <InputStatus pending={pending} /> })),
-    tasks: tasks.reverse(),
+    runs: grouped.runs.map((run) => {
+      const states = run.works.flatMap((work) => byId.get(work.work_id) ?? [])
+      const active = run.active && shared.connectionOnline
+      const waiting = (question: (typeof run.questions)[number]) => awaitsAnswer(question, shared.answered, answers)
+      const ended = !active && !run.questions.some(waiting) && states.every((task) => !task.stale && !taskOpen(task.state))
+      return { key: run.message_id, text: run.text, files: run.files, active, ended, result: ended && states.length ? runOutcome(states.map((task) => task.state)) : null, rows: [
+        ...run.works.flatMap((work) => rowOf.get(`task:${work.work_id}`) ?? []),
+        // A question still waiting is answered in the chat, so here it is one line leading there; a settled one shows its result.
+        ...run.questions.map((question): Row => ({ key: `question:${question.question_id}`, node: waiting(question) ? <AskingLine question={question} botId={botId} /> : <QuestionCard question={question} answer={answers.get(question.question_id)} inTask /> })),
+      ] }
+    }),
+    tasks: tasks.filter((row) => !inRun.has(row.key)).reverse(),
     changes: [...changes.first, ...[...changes.after.values()].flat()].map((records): Row => ({ key: `change:${records[0].change_id}`, node: <ChangeCard records={records} schedules={schedules} overwritten={data.overwritten} /> })).reverse(),
     runtime: jobs.flatMap((job): Row[] => job.runtime ? [{ key: `runtime:${job.trigger}`, node: <Text className="text-sm text-muted">{runtimeLabel(job.runtime)}</Text> }] : []).reverse(),
   }
@@ -231,6 +258,18 @@ function TaskCard({ work, state, stale, away, joined, botId, device, agent, prog
           : active && !stale && progress ? <Text numberOfLines={1} className="text-sm text-muted">{progress}</Text> : null}
       </View>
       <Icon as={ChevronRight} accessibilityLabel="详情" className="size-4 text-muted" />
+    </Pressable>
+  </Link>
+}
+
+/** A question still waiting, as one line leading to its card in the chat, where it is answered. */
+function AskingLine({ question, botId }: { question: Data['questions'][number]; botId: string }) {
+  const { ask } = questionParts(question.text)
+  return <Link href={{ pathname: '/b/[botId]', params: { botId, message: `question:${question.question_id}` } }} asChild>
+    <Pressable accessibilityRole="link" accessibilityLabel={`待回答：${ask}`} className={cn(touchRow, '-mx-2 flex-row items-center gap-2 rounded-control px-2 py-2 active:bg-surface-muted')}>
+      <Icon as={MessageCircleQuestionMark} className="size-4 text-warning" />
+      <Text numberOfLines={1} className="min-w-0 flex-1 text-sm font-medium text-foreground">{ask}</Text>
+      <Icon as={ChevronRight} className="size-4 text-muted" />
     </Pressable>
   </Link>
 }

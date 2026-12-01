@@ -48,6 +48,7 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 pub(crate) mod work;
+pub(crate) mod work_question;
 pub(crate) mod workspace;
 
 const INITIAL_SCHEMA: &str = include_str!("../migrations/1_initial.sql");
@@ -568,6 +569,24 @@ impl Store {
                 ..
             }) => event_about_from(connection, network_id, scope_id, "question_asked", question)?
                 .map(|event| event.event.body),
+            // A reply to a message this bot sent: that message is stored in the replying bot's
+            // conversation, and only one this bot wrote there is shown as its own.
+            Some(EventBody::BotMessaged {
+                from,
+                reply_to: Some(original),
+                ..
+            }) => message_from(connection, network_id, &from.conversation_id, original)?
+                .filter(|message| {
+                    message.role == Role::Bot
+                        && message
+                            .sender
+                            .as_ref()
+                            .is_some_and(|sender| sender.conversation_id == scope_id)
+                })
+                .map(|message| log::event_from(connection, network_id, &message.event_hash))
+                .transpose()?
+                .flatten()
+                .map(|event| event.body),
             _ => None,
         };
         let task_context =
@@ -604,6 +623,7 @@ impl Store {
             trigger,
             question,
             resumed_by: resumed.map(|(_, node)| node.to_owned()),
+            parked_at: None,
             pending_blobs: Default::default(),
         })
     }

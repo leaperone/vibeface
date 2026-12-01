@@ -847,8 +847,9 @@ impl Provider {
         }
     }
 
-    /// The discovery entry points and essential reads. The router checks each discovered
-    /// target against the current turn, including when a thread keeps this initial catalog.
+    /// The discovery entry points, essential reads and `dispatch_work`. The router checks each
+    /// discovered target against the current turn, including when a thread keeps this initial
+    /// catalog.
     pub fn tools_for(self, kind: TriggerKind) -> BTreeMap<String, CustomToolConfig> {
         let kind = match self.prompt_mode() {
             PromptMode::Thread => TriggerKind::Human,
@@ -2543,6 +2544,7 @@ requires_openai_auth = false
             "context",
             "read_skill",
             "call_lookup",
+            "dispatch_work",
         ]);
         for provider in Provider::ALL {
             assert_eq!(
@@ -2551,8 +2553,10 @@ requires_openai_auth = false
             );
             for kind in [
                 TriggerKind::Human,
+                TriggerKind::WorkResult,
                 TriggerKind::AgentTask,
                 TriggerKind::Schedule,
+                TriggerKind::BotMessage,
             ] {
                 let tools = provider.tools_for(kind);
                 assert_eq!(

@@ -42,6 +42,7 @@ fn on_app_server(record: &WorkRecord) -> bool {
 
 struct WorkDispatchSettings {
     identity: LocalIdentity,
+    data_dir: PathBuf,
     roots: Vec<PathBuf>,
     manager: Option<config::ManagerSettings>,
     providers: crate::providers::Providers,
@@ -122,6 +123,14 @@ impl Runtime {
         if !quiet && record.state.finished() && record.kind == WorkKind::Agent(Provider::Opencode) {
             self.opencode.release_work(work_id);
         }
+        if !quiet
+            && matches!(
+                record.state,
+                WorkState::Finished { .. } | WorkState::Unverified { .. }
+            )
+        {
+            self.revoke_work_access(work_id).await;
+        }
         if !quiet && !live(&record) {
             self.drop_stop(work_id).await?;
         }
@@ -147,6 +156,52 @@ impl Runtime {
             self.observe_live_threads().await;
         }
         Ok(record)
+    }
+
+    /// Leaves a work accepted until the writer using its directory ends. It reserved nothing,
+    /// so it holds nothing another work could wait for; `args` are what its start takes later.
+    pub(super) async fn hold_work_start(
+        self: &Arc<Self>,
+        network: &str,
+        work: &WorkSpec,
+        args: &Value,
+    ) -> Result<()> {
+        let identity = self.identity.clone();
+        let (call_network, work_id) = (network.to_owned(), work.work_id.clone());
+        let args = json!({"effort":args["effort"],"images":args["images"]});
+        self.store
+            .call("work.hold_start", move |store| {
+                store.hold_work_start(&identity, &call_network, &work_id, &args, now_ms())
+            })
+            .await?;
+        tracing::info!(
+            event = "work.waiting",
+            conversation_id = work.conversation,
+            work_id = work.work_id,
+            "work waits for its directory"
+        );
+        self.publish_changed(network, &work.conversation, Changed::Work(&work.work_id));
+        Ok(())
+    }
+
+    /// Ends a work the user stopped while it waited for its directory: nothing of it ran.
+    pub(super) async fn end_stopped_wait(
+        self: &Arc<Self>,
+        network: &str,
+        work_id: &str,
+    ) -> Result<bool> {
+        let call_work = work_id.to_owned();
+        let waits = self
+            .store
+            .call("work.waits", move |store| store.work_waits(&call_work))
+            .await?;
+        if waits {
+            let stopped =
+                ExecFailure::new(FailureKind::Rejected, "stopped while it waited to start");
+            self.signal_work(network, work_id, Signal::StartRejected(stopped))
+                .await?;
+        }
+        Ok(waits)
     }
 
     /// Threads of live work stay subscribed across App Server reconnects. Threads on the user's
@@ -183,7 +238,7 @@ impl Runtime {
             let path = CanonicalExecutionPath::resolve(Path::new(&spec.cwd)).map_err(|error| {
                 AdmissionRejected::new(format!("execution path is invalid: {error}"))
             })?;
-            path.authorize(&settings.roots).map_err(|error| match error {
+            path.authorize_work(&settings.data_dir, &settings.roots).map_err(|error| match error {
                 DirectoryAuthorizationError::OutsideRoots => AdmissionRejected::new(
                     "execution path is outside configured roots; ask the user to allow its folder with propose_provider_config roots",
                 )
@@ -271,6 +326,20 @@ impl Runtime {
                     AdmissionRejected::new("work must follow a message in this conversation")
                 );
             }
+            Ok(crate::scheduling::Trigger::WorkQuestion(question_id)) => {
+                ensure!(
+                    from_owner,
+                    AdmissionRejected::new(
+                        "only the conversation's scheduling device dispatches its work"
+                    )
+                );
+                ensure!(
+                    store
+                        .asked_work(network, &spec.conversation, question_id)?
+                        .is_some(),
+                    "the question this work answers has not reached this device"
+                );
+            }
             Ok(crate::scheduling::Trigger::Task(task)) => {
                 let task = store
                     .work_record(task)?
@@ -348,8 +417,92 @@ impl Runtime {
     pub(super) async fn accept_dispatch(
         self: &Arc<Self>,
         network: &str,
+        request: WorkRequest,
+        args: &Value,
+    ) -> Result<WorkAdmission> {
+        self.admit_dispatch(network, request, args, None).await
+    }
+
+    fn dispatch_settings(&self) -> WorkDispatchSettings {
+        WorkDispatchSettings {
+            identity: self.identity.clone(),
+            data_dir: self.data_dir.clone(),
+            roots: self.settings_snapshot().roots,
+            manager: self.manager(),
+            providers: self.providers().switches,
+        }
+    }
+
+    /// What a first admission checks before it registers anything.
+    fn check_dispatch(
+        store: &Store,
+        network: &str,
+        request: &WorkRequest,
+        args: &Value,
+        settings: &WorkDispatchSettings,
+    ) -> Result<ResolvedModel> {
+        let proposed = Self::resolve_work_model(store, network, request, settings)?;
+        let kind = match request.kind {
+            RequestedWorkKind::Agent(_) => {
+                proposed.provider.check_work(args)?;
+                WorkKind::Agent(proposed.provider)
+            }
+            RequestedWorkKind::Task => WorkKind::Task,
+        };
+        Self::authorize_dispatch(store, network, request, kind, settings)?;
+        Ok(proposed)
+    }
+
+    /// Registers a work that runs in a git worktree of its own instead of `request.cwd`. A
+    /// retry reads the registered work back. A first call makes the worktree only after every
+    /// admission check passed for the directory asked for, so a refused dispatch leaves nothing
+    /// in the repository.
+    pub(super) async fn accept_isolated_dispatch(
+        self: &Arc<Self>,
+        network: &str,
         mut request: WorkRequest,
         args: &Value,
+    ) -> Result<(WorkAdmission, WorkIsolation)> {
+        let source = self.allowed_path(&request.cwd)?;
+        let registered = {
+            let (network, work_id) = (network.to_owned(), request.work_id.clone());
+            self.store
+                .call("work.isolated", move |store| store.work(&network, &work_id))
+                .await?
+        };
+        if let Some(work) = registered {
+            let isolation = work
+                .isolation
+                .filter(|WorkIsolation::Worktree { source: made, .. }| Path::new(made) == source)
+                .context("work ID reused with a different request; changed: isolation or cwd. Retry with the same values or use a new call_ref")?;
+            request.cwd = work.cwd;
+            let admitted = self.admit_dispatch(network, request, args, None).await?;
+            return Ok((admitted, isolation));
+        }
+        {
+            let _settings = self.manager_controls.lock().await;
+            let settings = self.dispatch_settings();
+            let (network, request, args) = (network.to_owned(), request.clone(), args.clone());
+            self.store
+                .call("work.check_dispatch", move |store| {
+                    Self::check_dispatch(store, &network, &request, &args, &settings).map(drop)
+                })
+                .await?;
+        }
+        let (cwd, isolation) = self.isolate_work(&request.work_id, &source).await?;
+        request.cwd = cwd;
+        let admitted = self
+            .admit_dispatch(network, request, args, Some(isolation.clone()))
+            .await?;
+        Ok((admitted, isolation))
+    }
+
+    async fn admit_dispatch(
+        self: &Arc<Self>,
+        network: &str,
+        mut request: WorkRequest,
+        args: &Value,
+        isolation: Option<WorkIsolation>,
     ) -> Result<WorkAdmission> {
         request.model = request
             .model
@@ -367,12 +520,7 @@ impl Runtime {
             AdmissionRejected::new("work ID does not match its call")
         );
         let _settings = self.manager_controls.lock().await;
-        let settings = WorkDispatchSettings {
-            identity: self.identity.clone(),
-            roots: self.settings_snapshot().roots,
-            manager: self.manager(),
-            providers: self.providers().switches,
-        };
+        let settings = self.dispatch_settings();
         let network = network.to_owned();
         let call_network = network.clone();
         let args = args.clone();
@@ -417,20 +565,13 @@ impl Runtime {
                     );
                     let first = (|| {
                         let proposed =
-                            Self::resolve_work_model(store, network, &request, &settings)?;
-                        let kind = match request.kind {
-                            RequestedWorkKind::Agent(_) => {
-                                proposed.provider.check_work(&args)?;
-                                WorkKind::Agent(proposed.provider)
-                            }
-                            RequestedWorkKind::Task => WorkKind::Task,
-                        };
-                        Self::authorize_dispatch(store, network, &request, kind, &settings)?;
-                        store.accept_work(
+                            Self::check_dispatch(store, network, &request, &args, &settings)?;
+                        store.accept_isolated_work(
                             &settings.identity,
                             network,
                             request.clone(),
                             proposed,
+                            isolation,
                             now_ms(),
                         )
                     })();
@@ -772,6 +913,7 @@ impl Runtime {
                     matches!(&record.state, WorkState::Starting { thread: Some(known) } if *known == thread_id),
                     "this work is already bound to another thread or past starting"
                 );
+                self.bind_work_shell(work_id, &thread_id);
             }
             StartReport::Turn { turn_id } => {
                 tracing::info!(
@@ -873,14 +1015,20 @@ impl Runtime {
         work_id: &str,
         now: bool,
     ) -> Result<()> {
-        let record = {
+        let (record, waits) = {
             let call_work = work_id.to_owned();
             self.store
-                .call("work.record", move |store| store.work_record(&call_work))
+                .call("work.record", move |store| {
+                    Ok((
+                        store.work_record(&call_work)?,
+                        store.work_waits(&call_work)?,
+                    ))
+                })
                 .await
-        }?
-        .context("work not found")?;
-        if record.kind == WorkKind::Task {
+        }?;
+        let record = record.context("work not found")?;
+        // A work waiting for its directory has sent nothing and has no send window yet.
+        if record.kind == WorkKind::Task || waits {
             return Ok(());
         }
         let over = record.send_window_over(now_ms());
@@ -965,6 +1113,16 @@ impl Runtime {
                 .live_probe_at
                 .compare_exchange(last, at, Relaxed, Relaxed)
                 .is_ok();
+        // A start may wait on its provider; it must not hold up the probes and stops below.
+        if let Some(guard) = self.peer_delivery_locks.try_lock("waiting_works_tick") {
+            let (node, network) = (self.clone(), network.to_owned());
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Err(error) = node.start_waiting_works(&network).await {
+                    tracing::debug!(%error, "waiting works stay waiting");
+                }
+            });
+        }
         let records = self
             .store
             .call("work.reconcile_records", move |store| {
@@ -1242,6 +1400,15 @@ impl Runtime {
                     WorkState::Unverified {
                         handle: Some(_), ..
                     } => retrying = true,
+                    // The stop is held, so no start can pass it; a waiting work ends here.
+                    WorkState::Accepted
+                        if self
+                            .end_stopped_wait(network, work_id)
+                            .await
+                            .map_err(crate::tools::uncertain)? =>
+                    {
+                        cancelled = true
+                    }
                     _ => waiting_for_start = true,
                 }
                 self.publish_changed(network, &record.conversation, Changed::Work(work_id));
@@ -1410,6 +1577,7 @@ impl Runtime {
                 store.pending_dispatches()
             })
             .await?;
+        self.notify_stuck_works(network).await;
         for dispatch in dispatches {
             let lane = format!("dispatch_worker:{network}:{}", dispatch.spec.work_id);
             let Some(guard) = self.peer_delivery_locks.try_lock(&lane) else {
@@ -1446,6 +1614,39 @@ impl Runtime {
             });
         }
         Ok(())
+    }
+
+    /// What a bot cannot leave by waiting, it is told once: a dispatch its device has not taken,
+    /// and a result only the user can settle. Neither changes the dispatch or the work.
+    async fn notify_stuck_works(self: &Arc<Self>, network: &str) {
+        let (identity, call_network) = (self.identity.clone(), network.to_owned());
+        let written = self
+            .store
+            .call("work.notify_stuck_works", move |store| {
+                let now = now_ms();
+                let mut written = store.notify_waiting_dispatches(&identity, &call_network, now)?;
+                written.extend(store.notify_unverified_works(&identity, &call_network, now)?);
+                Ok(written)
+            })
+            .await;
+        match written {
+            Ok(written) => {
+                for record in written {
+                    tracing::info!(
+                        event = "work.bot_notified",
+                        conversation_id = record.conversation_id,
+                        change_id = record.change_id,
+                        "told the bot once about a work that waits on a device or on the user"
+                    );
+                    self.publish_changed(
+                        network,
+                        &record.conversation_id,
+                        Changed::Event(&record.event_hash),
+                    );
+                }
+            }
+            Err(error) => tracing::debug!(%error, "work notices wait"),
+        }
     }
 
     /// Delivers a stop until its device takes it, which then holds it itself, or the work ends.
@@ -1663,6 +1864,7 @@ mod directory_tests {
         let store = Store::open(":memory:")?;
         let settings = WorkDispatchSettings {
             identity: LocalIdentity::generate(),
+            data_dir: directory.join("data"),
             roots: vec![allowed],
             manager: None,
             providers: Default::default(),

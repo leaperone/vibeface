@@ -214,6 +214,7 @@ impl Runtime {
             }
         }
         let identity = self.identity.clone();
+        let data_dir = self.data_dir.clone();
         let changes = self
             .store
             .call("fence_revoked_permissions", move |store| {
@@ -252,7 +253,10 @@ impl Runtime {
                     let work = store
                         .work(&network, &record.work_id)?
                         .context("active work permission scope missing")?;
-                    let cwd = Path::new(&work.cwd).canonicalize();
+                    // A work's own worktree stands under the grant of the directory it was made from.
+                    let cwd = Path::new(&work.cwd).canonicalize().map(|cwd| {
+                        super::execution_directory::worktree_source(&data_dir, &cwd).unwrap_or(cwd)
+                    });
                     // An inaccessible cwd cannot prove that its directory grant was retained.
                     let removed_root = roots_narrowed
                         && cwd.as_ref().map_or(true, |cwd| {

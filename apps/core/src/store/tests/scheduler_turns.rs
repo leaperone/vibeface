@@ -201,6 +201,7 @@ fn confirming_a_stopped_main_turn_skips_a_work_of_unknown_scope() -> Result<()> 
         continues: None,
         parent: None,
         thread: None,
+        isolation: None,
         model: None,
         resolved: ResolvedModel {
             provider: Provider::Codex,

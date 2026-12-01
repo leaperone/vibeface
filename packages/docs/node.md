@@ -122,7 +122,7 @@ Bot 通过本机 `vibeface tool` 命令调用限定到当前网络和聊天的�
 |---|---|---|---|
 | Claude Code | `claude` | 先用私有登录；明确未登录时借用本机 CLI 访问令牌，或使用现有认证环境。**AI 服务** 提供带私有 `CLAUDE_CONFIG_DIR` 的 `claude auth login` | 每轮和每个任务一个 `claude -p` 进程，`bypassPermissions` |
 | pi | npm 包 `@earendil-works/pi-coding-agent` 的 `pi` | pi 里的 `/login`，或所用服务的密钥变量 | 每轮和每个任务一个 `pi --mode rpc --no-extensions` 进程 |
-| opencode | `opencode` | **AI 服务** 提供带私有 XDG 与 DB 路径的 `opencode --standalone auth login`，或现有认证环境 | 回环地址上的一个 `opencode serve`；Node 建的会话允许全部工具、拒绝提问，规则排在本人配置之后。子 Agent 的会话不带这些规则 |
+| opencode | `opencode` | **AI 服务** 提供带私有 XDG 与 DB 路径的 `opencode --standalone auth login`，或现有认证环境 | 回环地址上的一个 `opencode serve`；Node 建的会话允许全部工具、拒绝提问，规则排在本人配置之后。Bot 的常驻指令写入会话指令条目（`PUT /api/experimental/session/{id}/instructions/entries/vibeface`），新建会话或恢复会话需要重发指令时写入，压缩上下文不丢；opencode 没有该接口（404/405）时回合失败并提示升级。子 Agent 的会话不带这些规则 |
 
 #### opencode 自定义模型服务
 
@@ -561,7 +561,7 @@ Node 从整张表里抽取开放 relay 并行验证，先按历史通过次数�
 
 会话的调度设备由本人在建会话时签名指定，每次更换都写一条带本人签名、epoch 加一的负责人记录（`set_owner`）。调度设备离线而当前连接的设备能运行管理 Agent 时，聊天里出现“X 离线，对话在等它”，点**换到 Y**（Y 是当前设备的名称）即可换过来，排队的消息在新设备上继续回复。新调度设备只按共享记录和上下文检查点重建上下文，不重放已经执行的工作。旧调度设备看到更换后会停下正在进行的回复，并拒绝它之后的工具调用。每个定时时刻由当时的调度设备在共享记录里领取，本机已有有效领取记录的时刻不再排队；错过太久而跳过的时刻也会领取。每个定时任务只看最新到期的时刻：同一时刻只领一次；上一次运行还在排队时不领新时刻，错过的中间时刻并入最新到期的那个；晚于 10 分钟的时刻只记领取并跳过；会话队列满 256 项时也不领。上一次运行已经开始则不等待，所以 Parallel 的 Provider 在 `machine_slots` 允许时，同一定时任务的不同时刻可以重叠运行；Serial 的 Provider 仍串行。新设备不领取早于或等于换负责人记录时间的时刻，并等待 5 分钟接管宽限期，让旧设备同步领取记录。schedule 定义、启停和接管时间使用事件首次在本机落库的 `seen_at_ms`，不受写入方时钟偏差影响。旧设备断网超过宽限期且尚未得知负责人变更时，新旧设备仍可能执行同一时刻。详见 [Schedule](design/agent-capabilities.md#1-schedule)。
 
-发送后先看状态。`pending_delivery` 表示入口已保存消息，正在投递给原调度设备；只有目标持久入队后才是 `queued`。排队不表示模型已开始，`running` 才表示已跨过 SDK 启动边界。目标离线、能力不满足或回执丢失时，保留原目标与消息身份核对，不自动改派另一台设备。
+发送后先看状态。`pending_delivery` 表示入口已保存消息，正在投递给原调度设备；只有目标持久入队后才是 `queued`。排队不表示模型已开始，`running` 才表示已跨过 SDK 启动边界。目标离线、能力不满足或回执丢失时，保留原目标与消息身份核对，不自动改派另一台设备。请求没能发出去的投递最多保留 7 天，之后停止投递，本机把它记为已取消（“一直没能送到负责这个对话的设备，已停止投递”），需要时重新发送；目标可能已经收到的投递不受这个期限影响，继续按原身份核对。
 
 管理 Agent 忙时，追加消息进入持久队列。尚未开始的本人消息优先于工作结果等后续轮次，同一 Bot 的主聊天一次只运行一个管理轮。独立 Agent task 各有本机 session 和 Memory staging writer，定时 routine 每次使用独立临时 session，不复用主聊天的 token、Context 或原生历史。管理轮派发工作后即结束，不等待工作；工作结束时它的结果作为新的一轮入队，Agent 汇报并可继续派发。关闭网页不会停止 Node 上的工作，但执行设备关机、休眠或断网会影响推进。
 
@@ -574,9 +574,9 @@ Node 从整张表里抽取开放 relay 并行验证，先按历史通过次数�
 - **停止当前回复**只请求取消当前管理轮，并撤销该轮的 Node 工具权限。已输出的部分回复保留为一条标记“已停止”的回答。取消待确认时不能当作已经停止，也不停止已派发的工作。
 - **停止工作**作用于选中的工作，中断它的原生 turn，并一并停止它委派出的工作。任何入口都能停止其他设备上的工作。停止请求先存在本机再发送，直到工作结束都不会放弃：目标离线时入口以 3 秒起、最长 1 分钟的间隔持续投递，设备上线后照样收到并停下；执行设备在 `turn/interrupt` 失败或重启后先读回合再重发，回合已结束就不再中断。页面显示“停止中”，30 秒仍未确认显示“还在尝试停止”。执行器接受中断后 30 秒回合仍未结束时再读一次：仍在运行就再发，读不到则进入待核对。
 
-Codex、Claude Code、pi 和 OpenCode 的活动输入走各自原生补充路径。每条输入区分设备保存、执行设备接纳、服务接受、实际回合归属和结果未知，不能仅凭提交成功显示 Bot 已读。完整附件按同目标顺序交付。当前 Cursor ACP 适配器未提供原生 steer，活动补充仍有缺口。Codex 线程创建时把本轮工具令牌和本机工具地址写进 Shell 环境，续接同一线程沿用该令牌；每次使用仍核验当前 attempt 和权限围栏。Node 重启沿用上次的工具端口，端口变化时开新线程。Codex 以 App Server 回合结束确认停止。Claude Code、pi 和 OpenCode 以 Provider 终态或受管进程退出确认，Cursor 须 Provider 终态。无法确认时进入待确认并保留部分回复。停止回复与停止已派发工作分别操作。
+Codex、Claude Code、pi 和 OpenCode 的活动输入走各自原生补充路径。每条输入区分设备保存、执行设备接纳、服务接受、实际回合归属和结果未知，不能仅凭提交成功显示 Bot 已读。完整附件按同目标顺序交付。当前 Cursor ACP 适配器未提供原生 steer，活动补充仍有缺口。Codex 线程创建时把本轮工具令牌和本机工具地址写进 Shell 环境，续接同一线程沿用该令牌；每次使用仍核验当前 attempt 和权限围栏。Node 重启沿用上次的工具端口，端口变化时 Codex 开新线程；Claude Code、pi、OpenCode 和 Cursor 每轮重新拿到工具地址，原会话继续使用。Codex 以 App Server 回合结束确认停止。Claude Code、pi 和 OpenCode 以 Provider 终态或受管进程退出确认，Cursor 须 Provider 终态。停止得到确认时保留 native session，下一轮接着用；无法确认时进入待确认并保留部分回复，native session 作废，下一轮重建。停止回复与停止已派发工作分别操作。
 
-Agent 通过 Node 的 `dispatch_work` 工具派发工作，例如 `vibeface tool dispatch_work --json '{"title":"跑测试","prompt":"...","cwd":"...","call_ref":"REF","target_node":"<设备编号>"}'`。`title` 是给本人看的几个字，任务卡片以它为名，`prompt` 放在详细信息里。省略 `target_node` 时派发到本机，由 `agent` 指定的产品执行。即使启用了多个执行产品，也可省略 `agent`：新工作优先使用当前 Bot 的产品，未启用该产品执行时选第一个已启用的产品；带 `thread` 或 `continues` 时沿用原工作的产品。Codex 工作由 CLI 先向 Node 登记，再直接连本机 App Server 开线程、以完全访问（`approvalPolicy=never`、`danger-full-access`）发一个 turn，Node 记录并观察它。`target_node` 是另一台设备时，任务交给那台设备的协调 Agent，作为它的一轮执行，由它在本机派发，不能再向其他设备派发；远端任务由目标 Bot 选择并冻结模型。`continues` 填原工作编号时，在原工作的 thread 上继续；`thread` 填本机已有线程时，消息进入该线程，与 `continues` 互斥。目标 Node 核对派发方仍是成员且处于进行中的调度轮次，并要求 `cwd` 位于目标自己 `config.json` 的 `roots` 内，不满足时拒绝，页面显示“未接收”。同一轮用同一 `call_ref` 重试得到同一工作，不会启动第二个 turn；结果不明时用 `call_lookup` 查询。
+Agent 通过 Node 的 `dispatch_work` 工具派发工作，例如 `vibeface tool dispatch_work --json '{"title":"跑测试","prompt":"...","cwd":"...","call_ref":"REF","target_node":"<设备编号>"}'`。`title` 是给本人看的几个字，任务卡片以它为名，`prompt` 放在详细信息里。省略 `target_node` 时派发到本机，由 `agent` 指定的产品执行。即使启用了多个执行产品，也可省略 `agent`：新工作优先使用当前 Bot 的产品，未启用该产品执行时选第一个已启用的产品；带 `thread` 或 `continues` 时沿用原工作的产品。Codex 工作由 CLI 先向 Node 登记，再直接连本机 App Server 开线程、以完全访问（`approvalPolicy=never`、`danger-full-access`）发一个 turn，Node 记录并观察它。`target_node` 是另一台设备时，任务交给那台设备的协调 Agent，作为它的一轮执行，由它在本机派发，不能再向其他设备派发；远端任务由目标 Bot 选择并冻结模型。`continues` 填原工作编号时，在原工作的 thread 上继续；`thread` 填本机已有线程时，消息进入该线程，与 `continues` 互斥。目标 Node 核对派发方仍是成员且处于进行中的调度轮次，并要求 `cwd` 位于目标自己 `config.json` 的 `roots` 内，不满足时拒绝，页面显示“未接收”。同一轮用同一 `call_ref` 重试得到同一工作，不会启动第二个 turn；结果不明时用 `call_lookup` 查询。另一台设备 30 分钟还没接收任务时，Node 给派发的 Bot 写一条一次性提醒，由它告诉本人任务还没送到；派发仍显示“等设备接收”并继续投递，不重发，也不改变状态。工作结果无法确认满 5 分钟仍没有结清时，同样提醒一次，说明它在等本人确认；本人确认后 Bot 照常收到结果。
 
 协调 Agent 的 Shell 完全访问本机，可以改文件、跑 git 和 gh。它用 `vibeface codex call <method> [json]` 调用 App Server 的读取和线程管理方法，开始、引导或停止回合的方法（`turn/start`、`turn/steer`、`turn/interrupt`、`thread/start`、`thread/fork`、`thread/compact/start`、`thread/shellCommand`、`thread/revert`、`thread/inject_items`、`review/start`）一律拒绝，改用 `dispatch_work`、`codex send` 和 `interrupt_work`，让每个回合都是 Node 登记过的工作；`vibeface codex send <thread> <text> --id <id>` 给已有会话插话（回合进行中时 steer，否则开新回合）。向本人已有会话发送时，见 [Codex App Server 配置](node-protocol.md#codex-app-server-配置)。这条消息是本轮的一项工作，与 `dispatch_work` 相同：发送前向 Node 登记，`--id` 即 `call_ref`，Node 观察它所在的回合，结束后结果作为 `work_result` 轮回到 Bot；同一轮同一 `--id` 再次执行只回读、绝不重发，换了内容或会话则拒绝。Node 发送前读取并规范化线程的真实目录，核对它位于本机 `roots` 内。给出 `cwd` 时还须与真实目录一致。它只能在 Bot 的一轮里运行，因为它要用这一轮的工具令牌；Cursor 的 Shell 没有这个令牌，Cursor 回合用带 `thread` 的 `dispatch_work` 工具做同样的事。`vibeface codex watch <thread>` 查看事件，`vibeface log <level> <message> --conversation <id>` 把它遇到的问题写进 Node 日志（经本机监听器的 `/api/log`，边界与 `/api/hooks`、`/api/triage` 相同：回环来源、无 `Origin`、无转发头，并带数据目录 `local-access.json` 里的所有者 bearer，命令按该文件记录的 origin 发请求；同一 OS 账户的完整 Shell 本就能读这个文件，所以这不是进程沙箱隔离）。
 
@@ -588,7 +588,7 @@ App Server 重启或重连后，Node 只读复查未结束的工作，不重发�
 
 普通执行的终态结果自动送回原聊天，协调 Agent 以完整权限汇报，可以继续派发工作。
 
-普通进度和通知不调用管理模型。`daily_decision_limit` 只限制当前 Node、当前个人网络在 UTC 当天非本人触发的管理调用，本人主动聊天不消耗这个额度。协调 Agent 的分诊唤醒按同一上限另行计数。失败的调用也可能消耗已预留次数。各 Node 分别记账，不构成全网 token 或费用硬上限。额度耗尽时，原始结果和通知仍保留。
+普通进度和通知不调用管理模型。`daily_decision_limit` 只限制当前 Node、当前个人网络在 UTC 当天非本人触发的管理调用，本人主动聊天不消耗这个额度。协调 Agent 的分诊唤醒按同一上限另行计数。失败的调用也可能消耗已预留次数。各 Node 分别记账，不构成全网 token 或费用硬上限。额度耗尽时，原始结果和通知仍保留；要用这份额度的回合（工作结果汇报、Bot 间消息、定时任务和 Agent task）留在队列里，显示“等待每日自动回合额度恢复”（`budget_exhausted`），UTC 次日额度恢复后继续，不记为失败，也不挡住本人的消息。
 
 Codex 结束一轮不等于交付目标已经达成，由本人核对产物后确认。停止回复不会自动停止已经运行的进程，仍需核对后台工作的实际状态。
 
@@ -608,7 +608,7 @@ Codex 结束一轮不等于交付目标已经达成，由本人核对产物后�
 
 A 已派发 B 后掉线时，从 C 打开原业务会话，等待 DAG 补齐，再核对 B 的实际执行状态。缺失历史、App Server 不可达和结果未知分别显示，不能通过创建同名新任务代替恢复。
 
-本机 scheduler 按 Provider descriptor 检查实际 Bot/provider instance 的并发能力。Serial instance 的回合互斥，其他 Bot 可并行；Parallel instance 可同时运行主聊天和独立 task。`config.json` 的 `scheduling.machine_slots` 默认 4，限制本机所有 Bot 协调回合；`scheduling.task_limit` 默认 2，限制单个 Bot 的并行 Agent task。两者不限制独立编码工作的执行器。结果未知的回合继续占用 slot，先核对再释放。排队状态按真实 gate 显示当前回合、steer 核对、Provider 串行、task 上限、机器 slot 或待核对。本人消息优先，其余按 admission sequence、会话与 trigger 稳定排序；受阻 task 不挡住可运行的本人消息。业务 Task Assignment 在本机核验已声明资源目录冲突，同目录写任务需要等待。该约束不构成跨设备全局文件锁。多个 Agent 修改同一项目时，仍使用独立 worktree 或独立根目录隔离。
+本机 scheduler 按 Provider descriptor 检查实际 Bot/provider instance 的并发能力。Serial instance 的回合互斥，其他 Bot 可并行；Parallel instance 可同时运行主聊天和独立 task。`config.json` 的 `scheduling.machine_slots` 默认 4，限制本机所有 Bot 协调回合；`scheduling.task_limit` 默认 2，限制单个 Bot 的并行 Agent task。两者不限制独立编码工作的执行器。结果未知的回合继续占用它原来的那一个 slot，先核对再释放。排队状态按真实 gate 显示当前回合、steer 核对、Provider 串行、task 上限、机器 slot、待核对、启动重试或每日额度用完。本人消息、回答和业务 Task 优先于后台触发；同一类里，最早受理的任务仍在排队的会话先开始，会话内按 sequence；受阻 task 不挡住可运行的本人消息。全机共用一个顺序，因为机器 slot 和 task 上限由所有会话共享。领取前的准备失败不会让任务一直占住队首：等待无法恢复的情况（任务受理时的 AI 服务已不是本机 Bot、任务记录已不在、任务目录已失效或被收回）直接以未开始的失败结束，并写出失败回复；其他准备失败从 10 秒起翻倍退避，最长 5 分钟，退避期间该会话显示 `start_retry`，其他会话照常领取，连续 6 次失败后同样以失败结束。任务受理的 AI 服务换掉后，该任务会话里仍在排队的回答和后续触发一并以失败结束，不再因任务已结束而保留。业务 Task Assignment 在本机核验已声明资源目录冲突，同目录写任务需要等待。`dispatch_work` 派出的新工作也一样：目录正被另一项工作、Assignment 或其他 Bot 的回合使用时，它保持已接收并显示“等待正在使用的工作目录释放”，占用方结束后按等待先后自动启动，等待中可以随时停止；发进已有会话的工作（`thread`）不排队，仍被拒绝。该约束不构成跨设备全局文件锁。要让多项工作同时修改同一个 git 项目，给 `dispatch_work` 加 `isolation: "worktree"`：Node 在数据目录的 `works/<work_id>/` 下从项目当前 HEAD 新建分支 `vibeface/<work_id>` 和独立 worktree，工作在其中运行，不与其他工作抢目录。Node 不合并也不删除它，工作结果里带 worktree 路径和分支，由 Bot 审阅后合并或丢弃；未提交的改动不会进入新 worktree。非 git 项目仍用独立根目录隔离。
 
 浏览器在 IndexedDB 中逐条保存输入、附件和设备签名。入口确认保存后由入口继续投递，客户端回读原消息的逐阶段状态；历史确认接纳后才清理普通本地记录。拒绝和未知项保留原身份，查询结果未知不重发。只有明确未开始且 Node 允许重试的失败输入，才显示“重试原输入”，用新的签名 Release 继续原任务。取消的输入不能复活。详细回执与幂等边界见 [可靠调度回执](node-protocol.md#可靠调度回执)。
 

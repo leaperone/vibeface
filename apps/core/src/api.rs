@@ -1129,7 +1129,7 @@ async fn mcp(State(app): State<App>, headers: HeaderMap, Json(input): Json<Value
         "ping" => json!({}),
         "tools/list" => {
             let tools: Vec<Value> = crate::providers::Provider::Cursor.tools_for(crate::scheduling::TriggerKind::Human)
-                .into_iter().map(|(name,tool)| json!({"name":name,"description":tool.description,"inputSchema":tool.input_schema})).collect();
+                .into_iter().filter(|_| access.work_id().is_none()).map(|(name,tool)| json!({"name":name,"description":tool.description,"inputSchema":tool.input_schema})).collect();
             json!({"tools":tools})
         }
         "tools/call" => {
@@ -1649,6 +1649,13 @@ mod tests {
             node.agent_tokens.lock().await.insert("wrong-network".into(),wrong);
             let wrong:Value=client.post(&url).bearer_auth("wrong-network").json(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"context","arguments":{}}})).send().await?.json().await?;
             assert_eq!(wrong["result"]["isError"],true);
+            let listed:Value=call(json!({"jsonrpc":"2.0","id":6,"method":"tools/list"})).await?.json().await?;
+            let listed=listed["result"]["tools"].as_array().context("listed tools")?;
+            let names:Vec<&str>=listed.iter().filter_map(|tool|tool["name"].as_str()).collect();
+            assert_eq!(names,["call_lookup","context","dispatch_work","read_skill","tool_call","tool_describe","tool_search"]);
+            let dispatch=listed.iter().find(|tool|tool["name"]=="dispatch_work").context("dispatch_work")?;
+            assert_eq!(dispatch["inputSchema"],crate::tools::Tool::DispatchWork.input_schema().context("schema")?);
+            assert_eq!(dispatch["description"],crate::tools::Tool::DispatchWork.schema().context("schema")?.0);
             node.agent_tokens.lock().await.remove("mcp-current-attempt");
             assert_eq!(call(json!({"jsonrpc":"2.0","id":5,"method":"tools/list"})).await?.status(),StatusCode::UNAUTHORIZED);
             Ok::<_,anyhow::Error>(())

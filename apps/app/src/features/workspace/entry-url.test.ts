@@ -29,6 +29,7 @@ import type { JoinRequest, NodeSettingsResponse, ProviderReadiness, ProviderStat
 import * as workspaceTypes from "@vibeface/client/workspace/types.ts"
 import * as chatTimelineModule from "@vibeface/client/chat/timeline.ts"
 import * as chatPresenceModule from "@vibeface/client/chat/presence.ts"
+import * as chatRunsModule from "@vibeface/client/chat/runs.ts"
 import type { HistorySection, InputReceipt, InputOptions, InputTarget, ManagerJob, PendingMessage, WorkRecord, WorkspaceChannel, WorkspaceCommand, WorkspaceDomainState, WorkspaceFilter } from "@vibeface/client/workspace/types.ts"
 import { cardState, nodeName, taskGroup } from "@vibeface/client/workspace/labels.ts"
 import { botReadiness, inputText, parseArtifactPage, parseConversation, pendingChecks, parseNodes, parseCreateBot, parseBot, formatSize, attachmentName, signedOrder } from "@vibeface/client/workspace/model.ts"
@@ -218,7 +219,7 @@ test("bulk inbox actions re-arm focus after an intervening list update", () => {
 const context = {
   history_authority: "authority", history: completeHistory(),
   conversation: { conversation_id: "chat", title: "test", owner: "gateway", owner_epoch: 1 }, messages: [],
-  works: [], deliveries: [], checks: [], local_node: "gateway", changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, sent: [], sent_coverage: { scope: 'main', omitted_unknown: 0 }, questions: [], sessions: [],
+  works: [], deliveries: [], checks: [], local_node: "gateway", changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, sent: [], sent_coverage: { scope: 'main', omitted: 0 }, questions: [], sessions: [],
 }
 const historyActions = { historyLoading: new Set<HistorySection>(), loadHistory: async (_section: HistorySection) => {}, cancelHistory(_section: HistorySection) {} }
 test("attachment names are signed clean and files once each in content order", () => {
@@ -2193,6 +2194,7 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     if (specifier === '@vibeface/client/workspace/types.ts') return { ...workspaceTypes, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/chat/timeline.ts') return { ...chatTimelineModule, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/chat/presence.ts') return { ...chatPresenceModule, ...dependencies[specifier] as object }
+    if (specifier === '@vibeface/client/chat/runs.ts') return { ...chatRunsModule, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/workspace/elapsed.ts') return { useNow: () => Date.now(), ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/workspace/memory.ts') return preferenceMemory
     if (specifier === '@vibeface/client/workspace/feedback.ts') return resultFeedback
@@ -3946,6 +3948,61 @@ test('chat tasks stay out of the message list and remain available in the activi
     const drawer = active.find(({ type }) => typeof type === 'function' && type.name === 'TaskHistory')
     assert.equal((drawer?.props.tasks as unknown[]).length, 4, 'every task, including the orphan, is listed in the drawer')
   } finally { harness.app.close() }
+})
+
+test('the activity drawer reads one request as one run and keeps what has no known request in its flat sections', () => {
+  const messages = [
+    { message_id: 'one', event_hash: 'one', role: 'user', text: '核对项目\n再发一份报告', created_at_ms: 1 },
+    { message_id: 'reply', event_hash: 'reply', role: 'assistant', text: '已开始核对', created_at_ms: 2, in_reply_to: 'one' },
+    { message_id: 'two', event_hash: 'two', role: 'user', text: '继续', created_at_ms: 3 },
+  ]
+  const approval = { question_id: 'approval', conversation_id: 'chat', target: { kind: 'bot_main', bot_id: 'bot' }, attention: { kind: 'approval', device_id: 'worker' }, severity: 'attention', text: '允许继续吗？', choices: [{ label: '继续' }], author: 'worker', created_at_ms: 2, answer: null, closed: null, about: { node: 'worker', agent: 'codex', session_id: 'session', cwd: '/project', summary: '', request_id: 'request' } }
+  const complete = (work_id: string, trigger: string) => parityWork({ work_id, trigger, state: 'finished', outcome: 'completed', thread_id: `session-${work_id}` })
+  const shared = { ...parityShared(), fresh: new Set<string>(), interrupted: [], chatSlot: { conversationId: 'chat', missing: false } }
+  shared.data = parseConversation({ ...context, messages, questions: [approval], sent: [{ message_id: 'sent', to: 'other', text: '请帮忙核对', created_at_ms: 4 }],
+    works: [parityWork({ work_id: 'root' }), complete('next', 'work:root'), complete('later', 'message:two'), complete('routine', 'schedule:daily:100')] })
+  const app = componentHarness('../chat/conversation-screen.tsx', {
+    '@vibeface/client/workspace/context.tsx': { useWorkspace: () => shared }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
+    '@vibeface/client/workspace/labels.ts': taskLabels, '@/lib/glossary': { terms: { approval: { icon: 'ApprovalIcon' } } }, '@vibeface/client/workspace/questions.ts': workspaceQuestions,
+  }, {}, 'TaskHistory')
+  const harness = conversationHarness(() => shared)
+  try {
+    const screen = harness.render({ active: true })
+    const history = screen.find(({ type }) => typeof type === 'function' && type.name === 'TaskHistory')
+    assert.ok(history)
+    const runs = history.props.runs as { id: string; text: string; active: boolean; ended: boolean; tasks: { id: string }[]; asking: { question_id: string }[] }[]
+    assert.deepEqual(runs.map((run) => [run.id, run.active, run.ended, run.tasks.map((task) => task.id), run.asking.map((question) => question.question_id)]), [['two', false, true, ['later'], []], ['one', false, false, ['next', 'root'], ['approval']]],
+      'newest request first, its works newest first; a task waiting on its question does not spin, and the request stays open')
+    assert.equal(screen.filter(({ type, props }) => type === 'QuestionCard' && (props.question as { question_id: string }).question_id === 'approval').length, 1, 'the question waiting is answered in the chat only')
+    assert.equal(screen.filter(({ type }) => typeof type === 'function' && type.name === 'SentToBot').length, 1)
+    assert.equal(screen.some(({ type, props }) => typeof type === 'function' && type.name === 'ActivitySection' && props.title === '发给其他 Bot'), true, 'a message to another bot names no request, so it keeps its own section')
+    // The sheet's open state lives in the screen, so each look renders both.
+    const drawer = () => {
+      const current = harness.render({ active: true }).find(({ type }) => typeof type === 'function' && type.name === 'TaskHistory')
+      assert.ok(current)
+      return app.render('TaskHistory', current.props)
+    }
+    const requests = drawer().filter(({ type, props }) => type === 'Link' && props.to === '/b/$botId')
+    assert.deepEqual(requests.map(({ props }) => [(props.search as { message: string }).message, props.title]), [['two', '继续'], ['one', '核对项目\n再发一份报告'], ['question:approval', undefined]], 'a request leads to its message in the chat, a question waiting to its card there')
+    const taskLinks = () => drawer().filter(({ type, props }) => type === 'Link' && props.to === '/b/$botId/work/$workId').map(({ props }) => (props.params as { workId: string }).workId)
+    assert.deepEqual(taskLinks(), ['routine', 'next', 'root'], 'a task no request of the person started comes first; an ended request folds to its heading')
+    drawer().find(({ type, props }) => type === 'Button' && props['aria-expanded'] === false)?.props.onClick?.()
+    assert.deepEqual(taskLinks(), ['routine', 'later', 'next', 'root'], 'opened, it lists its tasks again')
+    const flat = drawer().filter(({ type }) => typeof type === 'function' && type.name === 'ActivitySection')
+    assert.deepEqual(flat.map(({ props }) => props.title), ['任务'])
+    assert.match(componentText(flat[0]), /核对项目/)
+    assert.equal(drawer().filter(({ type }) => type === 'LoaderCircle').length, 0, 'a task waiting on the person is no progress')
+    shared.answered = { approval: '继续' }
+    assert.equal(drawer().filter(({ type }) => type === 'LoaderCircle').length, 1, 'answered, only the request still under way says so')
+    shared.connectionOnline = false
+    assert.equal(drawer().filter(({ type }) => type === 'LoaderCircle').length, 0, 'offline, what is recorded as running is not shown as running')
+    shared.connectionOnline = true
+    shared.answered = {}
+    drawer().find(({ type }) => type === 'Button')?.props.onClick?.()
+    assert.equal(drawer().find(({ type }) => type === 'Drawer')?.props.open, true)
+    drawer().find(({ type, props }) => type === 'Link' && props.to === '/b/$botId')?.props.onClick?.()
+    assert.equal(drawer().find(({ type }) => type === 'Drawer')?.props.open, false, 'going to the message closes the sheet first')
+  } finally { app.close(); harness.app.close() }
 })
 
 test('chat task history keeps completed and unknown records while counting only current attention', () => {
@@ -5899,7 +5956,7 @@ test('native chat activity keeps runtime diagnostics and result checks out of th
     '@/data/live': { useLive: () => shared }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
     '@vibeface/client/chat/protocol.ts': { inputIntents, inputIntentLabel, promptIntent, canRetryJob, replyUnsettled, runtimeLabel }, '@vibeface/client/workspace/model.ts': workspaceModel,
     '@vibeface/client/workspace/bot-settings.ts': { placeChanges, scheduleTrigger }, '@vibeface/client/workspace/labels.ts': taskLabels,
-    '@vibeface/client/workspace/questions.ts': { questionOpen }, '@vibeface/client/lib/errors.ts': errors,
+    '@vibeface/client/workspace/questions.ts': { questionOpen, foldAnswers }, '@vibeface/client/lib/errors.ts': errors,
   }
   // The header badge and the activity page read the same work through separate hooks, each with its own hook slots.
   const summary = componentHarness('../../../../../apps/mobile/src/features/chat/work.tsx', workDependencies)
@@ -5945,6 +6002,38 @@ test('native chat activity keeps runtime diagnostics and result checks out of th
     assert.equal(cards.filter(({ type }) => typeof type === 'function' && type.name === 'ConfirmCard').length, 2, 'unknown work and running-process checks stay visible')
     assert.equal(attention, cards.length, 'the header badge counts every card the activity page asks the person about')
   } finally { summary.close(); activityPage.close(); details.close() }
+})
+
+test('native chat activity reads one request as one run and leaves the other tasks in the task list', () => {
+  const approval = { question_id: 'approval', conversation_id: 'chat', target: { kind: 'bot_main', bot_id: 'bot' }, attention: { kind: 'approval', device_id: 'worker' }, severity: 'attention', text: '允许继续吗？', choices: [{ label: '继续' }], author: 'worker', created_at_ms: 2, answer: null, closed: null, about: { node: 'worker', agent: 'codex', session_id: 'session', cwd: '/project', summary: '', request_id: 'request' } }
+  const complete = (work_id: string, trigger: string) => parityWork({ work_id, trigger, state: 'finished', outcome: 'completed', thread_id: `session-${work_id}` })
+  const shared = parityShared()
+  shared.data = parseConversation({ ...context, questions: [approval],
+    messages: [{ message_id: 'one', event_hash: 'one', role: 'user', text: '核对项目', created_at_ms: 1 }, { message_id: 'two', event_hash: 'two', role: 'user', text: '继续', created_at_ms: 3 }],
+    works: [parityWork({ work_id: 'root' }), complete('next', 'work:root'), complete('later', 'message:two'), complete('routine', 'schedule:daily:100')] })
+  const page = componentHarness('../../../../../apps/mobile/src/features/chat/work.tsx', {
+    '@/data/live': { useLive: () => shared }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
+    '@vibeface/client/chat/protocol.ts': { replyUnsettled, runtimeLabel }, '@vibeface/client/workspace/model.ts': workspaceModel,
+    '@vibeface/client/workspace/bot-settings.ts': { placeChanges, scheduleTrigger }, '@vibeface/client/workspace/labels.ts': taskLabels,
+    '@vibeface/client/workspace/questions.ts': { questionOpen, foldAnswers, awaitsAnswer, questionParts }, '@vibeface/client/lib/errors.ts': errors,
+  })
+  type Row = { key: string; node: HarnessElement }
+  const read = () => {
+    page.render('useChatActivity', 'chat')
+    const { runs, tasks } = page.output as { runs: { key: string; text: string; active: boolean; ended: boolean; result: string | null; rows: Row[] }[]; tasks: Row[] }
+    return { runs: runs.map((run) => [run.key, run.text, run.active, run.ended, run.result, run.rows.map((row) => row.key).join()]), tasks: tasks.map((row) => row.key) }
+  }
+  try {
+    assert.deepEqual(read(), { runs: [['two', '继续', false, true, 'completed', 'task:later'], ['one', '核对项目', false, false, null, 'task:next,task:root,question:approval']], tasks: ['task:routine'] },
+      'newest request first, its tasks newest first, then what they asked; a task waiting on its question does not spin, and its request stays open')
+    page.render('useChatActivity', 'chat')
+    const asking = (page.output as { runs: { rows: Row[] }[] }).runs[1].rows.at(-1)!.node
+    assert.equal(typeof asking.type === 'function' && asking.type.name, 'AskingLine', 'the question waiting is one line leading to the chat, not a second card to answer')
+    shared.data = { ...shared.data!, questions: [] }
+    assert.deepEqual(read().runs.map(([key, , active]) => [key, active]), [['two', false], ['one', true]], 'with no question, its running task spins')
+    shared.connectionOnline = false
+    assert.deepEqual(read().runs.map(([key, , active]) => [key, active]), [['two', false], ['one', false]], 'offline, what is recorded as running is not shown as running')
+  } finally { page.close() }
 })
 
 function nativeChatHarness(os: string, dependencies: Record<string, unknown>) {

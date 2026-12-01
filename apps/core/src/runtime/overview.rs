@@ -210,6 +210,7 @@ mod workspace_overview_tests {
             continues: None,
             parent: None,
             thread: None,
+            isolation: None,
             phase: None,
             summary: "summary".into(),
             thread_id: None,

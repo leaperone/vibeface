@@ -48,6 +48,8 @@ macro_rules! coordination_tools {
             WaitWork => ("wait_work", Read),
             HistorySearch => ("history_search", Read),
             HistoryRead => ("history_read", Read),
+            WorkNote => ("work_note", Worker),
+            AskDispatcher => ("ask_dispatcher", Worker),
         }
     };
 }

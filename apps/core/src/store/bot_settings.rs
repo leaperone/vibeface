@@ -37,6 +37,92 @@ pub enum PrimaryReminder {
     Existing(ChangeRecord),
 }
 
+/// What `notify_silent_work` did.
+#[derive(Debug, PartialEq)]
+pub enum SilentNotice {
+    Written(Box<ChangeRecord>),
+    /// The bot has this silent period's notice already, or the work no longer runs.
+    Told,
+    /// Another Node schedules the work's conversation, or its bot is gone; nothing was written.
+    NotOwner,
+}
+
+/// A one-time reminder the Node writes for a bot, a minute from `at`: `note` is its prompt and
+/// the note's first line its name.
+fn node_reminder(note: &str, at: i64) -> Result<Schedule> {
+    // The note may quote a title; a schedule name holds no control characters.
+    let reminder = Schedule {
+        name: note
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(MAX_SCHEDULE_NAME_CHARS)
+            .collect(),
+        prompt: note.into(),
+        first_run_at_ms: at + ONCE_MIN_LEAD_MS,
+        every_minutes: None,
+        enabled: true,
+        depth: 1,
+    };
+    reminder.validate()?;
+    Ok(reminder)
+}
+
+/// A one-time reminder the Node sets for the bot of `scope`, as the bot's own `remind` would, a
+/// minute from `at`: how the Node tells a bot what no event of its conversation will. `key`
+/// names it, so the same key writes it once and a restart never tells the bot twice. `None`
+/// when it is already written, or when another Node schedules the bot and so nothing is written.
+#[expect(clippy::too_many_arguments, reason = "one signed reminder of one bot")]
+pub(super) fn remind_bot_from(
+    connection: &Connection,
+    blob_dir: &std::path::Path,
+    identity: &crate::crypto::LocalIdentity,
+    network: &str,
+    scope: &str,
+    key: &str,
+    note: &str,
+    at: i64,
+) -> Result<Option<ChangeRecord>> {
+    vibeface_protocol::validate_id(key).map_err(anyhow::Error::msg)?;
+    let owner = super::conversation_from(connection, network, scope)?.and_then(|c| c.owner);
+    if owner.as_deref() != Some(identity.device_id()?.as_str())
+        || super::bots::bot_deleted_from(connection, network, scope)?
+    {
+        return Ok(None);
+    }
+    let digest = change_digest(scope, "node", key);
+    let change_id = format!("change-{digest}");
+    if change_from(connection, network, &change_id)?.is_some() {
+        return Ok(None);
+    }
+    let after = node_reminder(note, at)?;
+    room_for_schedule(connection, network, scope, None, at)?;
+    log::append_from(
+        connection,
+        blob_dir,
+        identity,
+        network,
+        scope,
+        EventBody::BotChanged {
+            change_id: change_id.clone(),
+            cause: None,
+            change: BotChange::Schedule {
+                schedule_id: format!("schedule-{digest}"),
+                before: None,
+                after: Some(after),
+            },
+        },
+        vec![],
+        at,
+    )?;
+    Ok(Some(
+        change_from(connection, network, &change_id)?.context("change was not projected")?,
+    ))
+}
+
 /// What a settings or reminder tool asked for, tagged by the tool's name; the writer adds the
 /// values it replaces.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -1416,23 +1502,7 @@ impl Store {
         if let Some(existing) = change_from(&tx, network, &change_id)? {
             return Ok(PrimaryReminder::Existing(existing));
         }
-        let name: String = note
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or_default()
-            .chars()
-            .take(MAX_SCHEDULE_NAME_CHARS)
-            .collect();
-        let after = Schedule {
-            name,
-            prompt: note.into(),
-            first_run_at_ms: at + ONCE_MIN_LEAD_MS,
-            every_minutes: None,
-            enabled: true,
-            depth: 1,
-        };
-        after.validate()?;
+        let after = node_reminder(note, at)?;
         room_for_schedule(&tx, network, &scope, None, at)?;
         log::append_from(
             &tx,
@@ -1455,6 +1525,69 @@ impl Store {
         let record = change_from(&tx, network, &change_id)?.context("change was not projected")?;
         tx.commit()?;
         Ok(PrimaryReminder::Written(record))
+    }
+
+    /// Tells the bot that dispatched the running work `work_id` that it shows no progress, as a
+    /// one-time reminder in the bot's own conversation, so its turn can read the work and stop
+    /// it. Each silent period is told once, and a restart does not tell it again: the notice is
+    /// kept with the time it was written, and only a progress event after that time
+    /// (`last_event_ms`) starts a new period. Only the Node that schedules the conversation
+    /// writes it.
+    pub fn notify_silent_work(
+        &mut self,
+        identity: &crate::crypto::LocalIdentity,
+        network: &str,
+        work_id: &str,
+        last_event_ms: i64,
+        note: &str,
+        at: i64,
+    ) -> Result<SilentNotice> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let noticed_key = format!("work-silent-notice:{work_id}");
+        let noticed: Option<String> = tx
+            .query_row(
+                "SELECT value FROM identity_meta WHERE key=?",
+                [&noticed_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(noticed) = noticed
+            && last_event_ms <= noticed.parse::<i64>()?
+        {
+            return Ok(SilentNotice::Told);
+        }
+        let scope: Option<String> = tx
+            .query_row(
+                "SELECT conversation_id FROM work_runs WHERE work_id=? AND state='running'",
+                [work_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(scope) = scope else {
+            return Ok(SilentNotice::Told);
+        };
+        let record = remind_bot_from(
+            &tx,
+            &self.blob_dir,
+            identity,
+            network,
+            &scope,
+            &format!("silent-{work_id}-{at}"),
+            note,
+            at,
+        )?;
+        // ponytail: a work run for another device's bot is not told; its owner has no record of
+        // the run. Marking the period keeps this Node from retrying it every round.
+        tx.execute(
+            "INSERT OR REPLACE INTO identity_meta(key,value) VALUES(?,?)",
+            params![noticed_key, at.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(record.map_or(SilentNotice::NotOwner, |record| {
+            SilentNotice::Written(Box::new(record))
+        }))
     }
 
     /// Whether turn `trigger` of `scope` may read this device's log and health: a turn of the
@@ -1728,9 +1861,10 @@ impl Store {
     }
 
     /// Posts `text` from the bot of `scope` into another bot's conversation and queues the
-    /// turn that wakes it, once. The same `call_ref` in the same turn returns the stored message
-    /// and writes nothing; other text under it is refused. Returns the message, its receipt and
-    /// whether it was written.
+    /// turn that wakes it, once. `reply_to` names the message that bot sent this one which `text`
+    /// answers. The same `call_ref` in the same turn returns the stored message and writes
+    /// nothing; another text or `reply_to` under it is refused. Returns the message, its receipt
+    /// and whether it was written.
     #[expect(
         clippy::too_many_arguments,
         reason = "the turn, its tool call and the message"
@@ -1744,6 +1878,7 @@ impl Store {
         call_ref: &str,
         to: &str,
         text: &str,
+        reply_to: Option<&str>,
         at: i64,
     ) -> Result<(Message, AdmissionReceipt, bool)> {
         vibeface_protocol::validate_id(call_ref).map_err(anyhow::Error::msg)?;
@@ -1758,7 +1893,7 @@ impl Store {
         let bot_trigger = bot_message_trigger(&message_id);
         if let Some(existing) = message_from(&tx, network, &target, &message_id)? {
             ensure!(
-                existing.text == text,
+                existing.text == text && existing.in_reply_to.as_deref() == reply_to,
                 "call_ref {call_ref} already sent another message; use a new call_ref for a new message"
             );
             let receipt = AdmissionReceipt {
@@ -1782,6 +1917,19 @@ impl Store {
             sent < BOT_MESSAGES_PER_HOUR,
             "this bot already sent {BOT_MESSAGES_PER_HOUR} messages to other bots in the last hour"
         );
+        if let Some(reply_to) = reply_to {
+            let answered = message_from(&tx, network, scope, reply_to)?.filter(|message| {
+                message.role == Role::Bot
+                    && message
+                        .sender
+                        .as_ref()
+                        .is_some_and(|sender| sender.conversation_id == target)
+            });
+            ensure!(
+                answered.is_some(),
+                "reply_to must be the message_id of a message that bot sent you; leave it out for a new request"
+            );
+        }
         let hops = next_depth(super::scheduler::chain_depth(&tx, network, scope, trigger)?)?;
         log::append_from(
             &tx,
@@ -1797,6 +1945,8 @@ impl Store {
                 },
                 text: text.into(),
                 hops,
+                reply_to: reply_to.map(Into::into),
+                cause: Some(trigger.into()),
             },
             vec![],
             at,

@@ -91,6 +91,20 @@ fn thread_arguments(args: &Value, cwd: &str) -> Value {
     args
 }
 
+/// A new work thread. When the Node granted the work its own scoped access, the thread's Shell
+/// gets that environment and the thread its guide; both stay with the thread, so a later work
+/// in it needs nothing sent again.
+fn work_thread_params(tracked: &Value) -> Value {
+    let mut params =
+        json!({"cwd":tracked["cwd"],"approvalPolicy":"never","sandbox":"danger-full-access"});
+    let access = &tracked["work_access"];
+    if access["env"].is_object() && access["guide"].is_string() {
+        params["config"] = json!({"shell_environment_policy.set":access["env"]});
+        params["developerInstructions"] = access["guide"].clone();
+    }
+    params
+}
+
 /// Local handlers know whether admission failed before registration. Remote CLI
 /// calls can lose a response after commit and must preserve that uncertainty.
 pub trait DispatchOutput: Borrow<Value> {
@@ -321,10 +335,7 @@ where
         Some(thread) => thread.to_owned(),
         None => {
             let started = session
-                .request(
-                    "thread/start",
-                    json!({"cwd":tracked["cwd"],"approvalPolicy":"never","sandbox":"danger-full-access"}),
-                )
+                .request("thread/start", work_thread_params(tracked))
                 .await;
             match started.map(|reply| reply["thread"]["id"].as_str().map(str::to_owned)) {
                 Ok(Some(thread)) => thread,
@@ -523,6 +534,24 @@ mod tests {
             thread_arguments(&args, "/original")["title"],
             " explicit title "
         );
+    }
+
+    #[test]
+    fn a_new_work_thread_carries_only_the_scoped_access_the_node_granted() {
+        assert_eq!(
+            work_thread_params(&json!({"cwd":"/w"})),
+            json!({"cwd":"/w","approvalPolicy":"never","sandbox":"danger-full-access"})
+        );
+        let env = json!({"VIBEFACE_NODE_URL":"http://127.0.0.1:9","VIBEFACE_TOOL_TOKEN":"t"});
+        let params = work_thread_params(
+            &json!({"cwd":"/w","work_access":{"env":env.clone(),"guide":"two commands"}}),
+        );
+        assert_eq!(params["config"]["shell_environment_policy.set"], env);
+        assert_eq!(params["developerInstructions"], "two commands");
+        assert_eq!(params["sandbox"], "danger-full-access");
+        // Half a grant is no grant: the guide never names commands the Shell cannot run.
+        let partial = work_thread_params(&json!({"cwd":"/w","work_access":{"guide":"g"}}));
+        assert!(partial.get("config").is_none() && partial.get("developerInstructions").is_none());
     }
 
     #[test]

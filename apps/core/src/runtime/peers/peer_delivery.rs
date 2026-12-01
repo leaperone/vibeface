@@ -1,5 +1,20 @@
 use super::*;
 
+/// A delivery that failed once its request had left this Node, or inside this Node's own
+/// admission: the command may be held where it was sent, so the outcome is unknown.
+#[derive(Debug)]
+struct MaybeReceived;
+
+impl std::fmt::Display for MaybeReceived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the delivery may have been received")
+    }
+}
+
+fn maybe_received(error: anyhow::Error) -> anyhow::Error {
+    error.context(MaybeReceived)
+}
+
 impl Runtime {
     pub(super) async fn outbox_loop(self: Arc<Self>) {
         loop {
@@ -48,7 +63,26 @@ impl Runtime {
                 return Ok(None);
             };
             let mut lanes: BTreeMap<String, Vec<_>> = BTreeMap::new();
+            let mut expired = Vec::new();
             for entry in store.scheduler_outbox()? {
+                if let Some(dead) = store.expire_undelivered(
+                    &network,
+                    &entry.conversation_id,
+                    &entry.trigger,
+                    now_ms(),
+                )? {
+                    tracing::warn!(
+                        event = "delivery.dead",
+                        conversation_id = dead.conversation_id,
+                        trigger = dead.trigger,
+                        queued_at_ms = dead.queued_at_ms,
+                        attempts = dead.attempts,
+                        last_error = dead.last_error.as_deref().unwrap_or_default(),
+                        "a delivery never reached its device and was given up"
+                    );
+                    expired.push(entry);
+                    continue;
+                }
                 let metadata = (|| -> Result<_> {
                     let target = store.peer_delivery_target(
                         &network,
@@ -69,11 +103,18 @@ impl Runtime {
                     }
                 }
             }
-            Ok(Some((network, lanes)))
+            Ok(Some((network, lanes, expired)))
                 }).await?;
-        let Some((network, lanes)) = snapshot else {
+        let Some((network, lanes, expired)) = snapshot else {
             return Ok(());
         };
+        for entry in expired {
+            self.publish_changed(
+                &network,
+                &entry.conversation_id,
+                Changed::Job(&entry.trigger),
+            );
+        }
         for (lane, mut entries) in lanes {
             let Some(guard) = self
                 .peer_delivery_locks
@@ -130,11 +171,15 @@ impl Runtime {
                         );
                         return Ok(None);
                     }
-                    Ok(Some(store.peer_delivery_command(
+                    let command = store.peer_delivery_command(
                         &network,
                         &entry.conversation_id,
                         &entry.trigger,
-                    )?))
+                    );
+                    if command.is_err() {
+                        store.mailbox_unsent(&network, &entry.conversation_id, &entry.trigger)?;
+                    }
+                    Ok(Some(command?))
                 })
                 .await?
         };
@@ -143,14 +188,17 @@ impl Runtime {
         };
         let command_id = command.envelope.command_id.clone();
         let local = self.identity.device_id()?;
+        // Only a request that never left this Node is known not to have arrived.
         let delivered = if command.target_node == local {
             self.accept_peer_envelope(network, &local, command.envelope)
                 .await
+                .map_err(maybe_received)
         } else {
-            self.peer_request(
+            self.peer_request_with_send_boundary(
                 network,
                 &command.target_node,
                 json!({"type":"deliver","command":command.envelope}),
+                maybe_received,
             )
             .await
         };
@@ -169,30 +217,33 @@ impl Runtime {
             _ => Ok(true),
         };
         let delivered = delivered.and_then(|reply| {
-            ensure!(
-                reply["admission"]["command_id"] == command_id,
-                "delivery answer belongs to another command"
-            );
-            let state = reply["admission"]["state"]
-                .as_str()
-                .context("delivery answer had no admission state")?;
-            ensure!(
-                matches!(
-                    state,
-                    "saved" | "waiting_dependencies" | "owner_accepted" | "rejected"
-                ),
-                "invalid owner admission state"
-            );
-            if state == "owner_accepted" {
-                let receipt = &reply["receipt"];
+            (|| {
                 ensure!(
-                    receipt["network_id"] == network
-                        && receipt["conversation_id"] == entry.conversation_id
-                        && receipt_matches?,
-                    "delivery answer had no matching owner receipt"
+                    reply["admission"]["command_id"] == command_id,
+                    "delivery answer belongs to another command"
                 );
-            }
-            Ok(reply)
+                let state = reply["admission"]["state"]
+                    .as_str()
+                    .context("delivery answer had no admission state")?;
+                ensure!(
+                    matches!(
+                        state,
+                        "saved" | "waiting_dependencies" | "owner_accepted" | "rejected"
+                    ),
+                    "invalid owner admission state"
+                );
+                if state == "owner_accepted" {
+                    let receipt = &reply["receipt"];
+                    ensure!(
+                        receipt["network_id"] == network
+                            && receipt["conversation_id"] == entry.conversation_id
+                            && receipt_matches?,
+                        "delivery answer had no matching owner receipt"
+                    );
+                }
+                Ok(reply)
+            })()
+            .map_err(maybe_received)
         });
         match delivered {
             Ok(delivered) if delivered["admission"]["state"] == "owner_accepted" => {
@@ -232,6 +283,17 @@ impl Runtime {
                     }?;
                     return Ok(true);
                 }
+                // Saved first: an entry back in Queued without the mark could expire as never
+                // delivered although the peer holds the command.
+                {
+                    let arg0 = (network).to_owned();
+                    let arg1 = (command_id).to_owned();
+                    self.store
+                        .call("peers.mark_peer_saved", move |store| {
+                            store.mark_peer_saved(&arg0, &arg1)
+                        })
+                        .await
+                }?;
                 {
                     let arg0 = (network).to_owned();
                     let arg1 = (entry.conversation_id).to_owned();
@@ -244,15 +306,6 @@ impl Runtime {
                         })
                         .await
                 }?;
-                {
-                    let arg0 = (network).to_owned();
-                    let arg1 = (command_id).to_owned();
-                    self.store
-                        .call("peers.mark_peer_saved", move |store| {
-                            store.mark_peer_saved(&arg0, &arg1)
-                        })
-                        .await
-                }?;
                 Ok(true)
             }
             Err(error) => {
@@ -260,8 +313,8 @@ impl Runtime {
                     let arg0 = (network).to_owned();
                     let arg1 = (entry.conversation_id).to_owned();
                     let arg2 = (entry.trigger).to_owned();
-                    let arg3 = net::Unanswered::is(&error);
-                    let arg4 = (error.to_string()).to_owned();
+                    let arg3 = error.downcast_ref::<MaybeReceived>().is_some();
+                    let arg4 = format!("{error:#}");
                     self.store
                         .call("peers.mailbox_failed", move |store| {
                             store.mailbox_failed(&arg0, &arg1, &arg2, arg3, &arg4, now_ms())

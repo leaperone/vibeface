@@ -91,6 +91,7 @@ sequenceDiagram
 ```
 
 - `track_work` 在发送前登记。Node 校验授权，写入 `WorkDispatched` 和本机日志。只有第一次登记返回 `may_send=true`；同一 `call_ref` 的重试拿到原工作的状态，CLI 不再发送。
+- 新开线程的第一次登记另带 `work_access { env, guide }`：这次工作自己的作用域（见 2.7）。CLI 把 `env` 放进 `thread/start` 的 `config.shell_environment_policy.set`，把 `guide` 作为 `developerInstructions`；它们不进 `WorkDispatched` 和工作提示词，重试和已有线程的登记不带。
 - `continues` 指向原工作时，`track_work` 返回原 thread，CLI 跳过 `thread/start`。
 - CLI 在 `send_by_ms`（登记后 60 秒）之后不再发送。线程在发 `turn/start` 之前绑定，绑定失败就不发送。
 - `turn/start` 带 `clientUserMessageId=work_id`。回合里的 `userMessage.clientId` 证明这次发送，对账靠它，不靠“最后一个回合”。
@@ -123,10 +124,25 @@ Node 对每个未结束工作的线程保持 `thread/resume` 订阅（重连后�
 | `dispatch_work` | CLI（Cursor 为 Node 回调） | 本机：登记、开线程、发回合、绑定；其他设备：交给那台设备的协调 Agent |
 | `track_work`、`bind_work` | Node | `dispatch_work` 内部使用的登记和绑定 |
 | `nodes`、`context`、`work_status`、`interrupt_work`、`call_lookup` | Node | 不变 |
+| `work_note`、`ask_dispatcher` | Node | 只提供给被派发的工作，见 2.7 |
 
 其余 App Server 操作（插话、读线程、模型列表、review、fork 等）都用 `vibeface codex`，Node 不再提供 `codex`、`steer_work` 这类包装工具。
 
 Codex Bot 在 App Server 上的协调回合用 `sandboxMode=danger-full-access`、`approvalPolicy=never`，每个 `turn/start` 都带 `sandboxPolicy`；只有健康提醒开启的回合用只读沙箱（`readOnly`，`networkAccess: true`）并关闭 `web_search`。没有 `vibeface_manager` 权限配置。
+
+### 2.7 工作自己的作用域
+
+被派发的工作只有两个 Node 工具，经同一个 CLI 调用：
+
+| 命令 | 作用 |
+|---|---|
+| `vibeface tool work_note --json '{"text":…}'` | 留一条进度说明，写成该工作的 `WorkProgress`，派发它的 Bot 和本人都能看到 |
+| `vibeface tool ask_dispatcher --json '{"question":…}'` | 向派发它的 Bot 提问；立即返回，回答以后作为新消息进入这个会话 |
+
+- 令牌沿用 Bot 轮次的令牌表和工具入口，但属于单独的权限范围：只授权这两个工具，绑定网络、会话和 `work_id`，工作结束即失效。不能派发、不能给 Bot 发消息、不能读上下文。限额见 [Node 协议参考](../node-protocol.md)。
+- `ask_dispatcher` 接纳一个 `work_question` 轮给派发它的 Bot（会话由另一台设备调度时走 outbox）。Bot 能回答时用 `dispatch_work { thread: <工作的会话>, call_ref }` 把回答送回去：Codex 线程里插入正在进行的回合或新开回合；其他产品的会话要等原工作的回合结束后才接收。需要本人决定时 Bot 在聊天里问本人，不替本人批准。
+- 说明文字各产品相同。Codex 的线程 Shell 环境在 `thread/start` 时固定，所以令牌和说明随线程下发一次，之后同一线程里的工作由 Node 把该线程的令牌改绑到当前工作；Claude Code、pi 每次工作一个进程，opencode 每次工作重设会话环境，说明附在工作提示词之后，续接的会话也能看到。
+- 不下发的情形：Cursor（Shell 环境属于多个工作共用的进程）、本人自己 Codex 上的线程、不是由工作新开的 Codex 线程、另一台设备的 `task`（它是那台设备 Bot 的轮次，有 Bot 自己的工具），以及由 `task` 轮次或工作区任务派发的工作（它们的结果回到各自的 session，提问还到不了那里）。Node 重启后内存里的令牌作废，重启前开始的工作不再能调用这两个工具。
 
 ## 3. 网页的会话控制
 
@@ -170,7 +186,7 @@ Core 封装后的存储与脱敏输出格式（普通事件 schema_version 1）�
 
 判断留在协调 Agent 里，Node 不写规则。Node 只做不花 token 的确定性工作：收事件、去重、排队、按 Agent 的决定路由和投递。
 
-- 新事件进入本机待处理队列。每 20 秒唤醒一次本机协调 Agent（有挂起的服务端请求时立即唤醒），把待处理事件（最多 20 条）交给它，新会话，带完整 Shell。这一轮结束后，它没处理的事件直接丢弃，没回答也没提问的请求按兜底回复。不属于任何 Bot 的交互会话先由运行它的设备归给主 Bot 再入队；不再关注的和 `codex exec`、子代理等后台会话的事件不入队。`test=true` 的事件只确认收到，不入队。
+- 新事件进入本机待处理队列。每 20 秒唤醒一次本机协调 Agent（有挂起的服务端请求时立即唤醒），把待处理事件（最多 20 条）交给它，新会话，带完整 Shell。每个事件附所属 Bot 的指令和最新几条笔记：会话里挂着请求的 Bot 给完整指令（一批合计 16384 字节以内，超出的和其他 Bot 一样只给前 1000 字节，`instructions_truncated` 标明），带 `request_id` 的事件另附该 Bot 派进这个会话的工作 `bot.work { work_id, title, prompt }`（`prompt` 最多 2000 字节），让它对照任务来决定。这一轮结束后，它没处理的事件直接丢弃，没回答也没提问的请求按兜底回复。不属于任何 Bot 的交互会话先由运行它的设备归给主 Bot 再入队；不再关注的和 `codex exec`、子代理等后台会话的事件不入队。`test=true` 的事件只确认收到，不入队。
 - Agent 用 Shell 命令回答：
   - `vibeface triage events [--since <毫秒>]`：列出待处理事件（JSON）。
   - `vibeface triage raise --event-id <ID> --severity info|attention|urgent --question <问题> [--choice <标签>]... [--request-id <ID>]`：需要本人看，在拥有该会话的 Bot 聊天里提问。`--choice` 可重复，最多 8 个，文字回答总是可用；`--request-id` 让提问挂住该请求。

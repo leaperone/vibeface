@@ -96,7 +96,9 @@ impl Runtime {
         }?;
         for job in &ended {
             self.publish_changed(network, &job.conversation_id, Changed::Job(&job.trigger));
-            self.publish_changed(network, &job.conversation_id, Changed::Work(&job.reply_to));
+            if job.kind == crate::scheduling::TriggerKind::AgentTask {
+                self.publish_changed(network, &job.conversation_id, Changed::Work(&job.reply_to));
+            }
         }
         if !ended.is_empty() {
             self.wake_scheduler()?;

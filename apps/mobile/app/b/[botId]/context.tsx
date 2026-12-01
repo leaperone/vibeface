@@ -139,7 +139,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
         return <MessageRecord key={`received:${message.message_id}`} icon={MessagesSquare} label={`收到 ${sender?.name ?? '另一个 Bot'} 的消息`} text={message.text} time={message.created_at_ms} bot={target} />
       })}
       {data.sent.map((message) => <MessageRecord key={`sent:${message.message_id}`} icon={Send} label={`发给 ${botNames.get(message.to)?.name ?? '另一个 Bot'}`} text={message.text} time={message.created_at_ms} bot={botNames.get(message.to)} sent />)}
-      {data.sent_coverage.omitted_unknown ? <Text className="px-4 py-2 text-sm text-muted">另有 {data.sent_coverage.omitted_unknown} 条协作消息的归属尚未确认，未计入当前主聊天。</Text> : null}
+      {data.sent_coverage.omitted ? <Text className="px-4 py-2 text-sm text-muted">另有 {data.sent_coverage.omitted} 条发往其他 Bot 的消息未列出：较早的，或不确定由当前主聊天发出。</Text> : null}
       {!incoming.length && !data.sent.length ? <SettingsRow icon={MessagesSquare} label="当前记录没有 Bot 协作消息" /> : null}
     </SettingsGroup>
     <Text className="text-sm text-muted">这里显示当前已加载的记录，不包含完整 AI 会话或提示词。回答、停止和结算仍在原有对话与任务详情中进行。</Text>
