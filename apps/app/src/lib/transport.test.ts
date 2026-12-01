@@ -24,6 +24,7 @@ async function harness({ local = false, lan = false, refuse = '', impostor = fal
   await initCrypto({ module_or_path: readFileSync(new URL('../../generated/vibeface_secure_bg.wasm', import.meta.url)) })
   const browser = await key(), target = await key(), serving = impostor ? await key() : target
   const urls: string[] = [], texts: string[] = []
+  const socketOptions: unknown[][] = []
   const requests: { id: string; method: string; params: Record<string, unknown> }[] = []
   const replies = new Map<string, (result: unknown, error?: string, code?: string) => void>()
   let open = 0
@@ -36,8 +37,8 @@ async function harness({ local = false, lan = false, refuse = '', impostor = fal
     dead = false
     held: (string | Uint8Array)[] | undefined
     readonly url: string
-    constructor(url: string) {
-      super(); this.url = url; urls.push(url); open++
+    constructor(url: string, ...options: unknown[]) {
+      super(); this.url = url; urls.push(url); socketOptions.push(options); open++
       queueMicrotask(async () => { this.readyState = 1; await this.respond(); this.dispatchEvent(new Event('open')) })
     }
     async respond() {
@@ -122,7 +123,7 @@ async function harness({ local = false, lan = false, refuse = '', impostor = fal
   const address = 'https://gateway.example', device_id = target.deviceId
   const entry: ConnectionEntry = lan ? { kind: 'lan', addrs: ['192.168.1.4:7001'], device_id } : { kind: local ? 'local' : 'gateway', address, device_id }
   return {
-    target: target.deviceId, urls, texts, dials, nativeCalls, requests, open: () => open,
+    target: target.deviceId, urls, socketOptions, texts, dials, nativeCalls, requests, open: () => open,
     reply: (id: string, result: unknown, error?: string, code?: string) => {
       const reply = replies.get(id)
       assert.ok(reply, `request ${id} reached the Node`)
@@ -137,11 +138,21 @@ test('the gateway receives a connect frame and the Noise session proves the targ
   const app = await harness()
   const channel = await app.connect()
   assert.deepEqual(app.urls, ['wss://gateway.example/api/client'])
+  assert.deepEqual(app.socketOptions, [[]])
   assert.deepEqual(app.texts.map(text => JSON.parse(text)), [{ type: 'connect', target: app.target }])
   assert.equal(channel.deviceId, app.target)
   assert.equal((await channel.request('info') as { device_id: string }).device_id, app.target)
   channel.close(); await settle()
   assert.equal(app.open(), 0)
+})
+
+test('React Native supplies its allowed gateway origin without offering a subprotocol', async (t) => {
+  const navigator = Object.create(globalThis.navigator, { product: { value: 'ReactNative' } })
+  t.mock.getter(globalThis, 'navigator', () => navigator)
+  const app = await harness()
+  const channel = await app.connect()
+  assert.deepEqual(app.socketOptions, [[[], { headers: { origin: 'https://app.vibeface.dev' } }]])
+  channel.close()
 })
 
 test('a Node that proves another device id is refused and its socket closed', async () => {
