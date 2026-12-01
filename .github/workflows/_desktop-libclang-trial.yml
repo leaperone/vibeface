@@ -1,0 +1,69 @@
+name: Trial / Desktop without libclang-dev
+on:
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/_desktop-libclang-trial.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  cold:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'perf/desktop-trim-libclang'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/ubuntu-apt
+        with: {apply: 'true'}
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: '1.98.1'
+          components: rustfmt, clippy
+      - name: Compare the signed apt plans and install the lean list
+        shell: bash
+        run: |
+          test "$GITHUB_ACTIONS" = true && test "$RUNNER_ENVIRONMENT" = github-hosted
+          pkg_list="$(sed -n 's/^          sudo apt-get install -y --no-install-recommends //p' .github/workflows/ci.yml)"
+          [[ "$pkg_list" =~ ^[a-z0-9-]+(\ [a-z0-9-]+)*$ ]]
+          read -ra deps <<< "$pkg_list"
+          out="$PWD/.artifacts/desktop-trim-libclang"
+          mkdir -p "$out"
+          without_dev_package() {
+            packages="$(dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null)"
+            if grep -Eq '^ii[[:space:]]+libclang(-[0-9]+)?-dev([:[:space:]]|$)' <<< "$packages"; then
+              echo 'Runner already contains a libclang development package'
+              return 1
+            fi
+          }
+          without_dev_package
+          sudo apt-get update -qq
+          sudo apt-get --print-uris --download-only -y --no-install-recommends install "${deps[@]}" libclang-dev | tee "$out/stock.txt" >/dev/null
+          sudo apt-get --print-uris --download-only -y --no-install-recommends install "${deps[@]}" | tee "$out/lean.txt" >/dev/null
+          python3 -B - "$out" <<'PY'
+          import json, shlex, sys
+          from pathlib import Path
+          def plan(name):
+              rows = (shlex.split(x) for x in (Path(sys.argv[1]) / name).read_text().splitlines() if x.startswith("'"))
+              return {name:int(size) for _,name,size,*_ in rows}
+          stock, lean = plan("stock.txt"), plan("lean.txt")
+          dropped = sorted(stock.keys() - lean.keys())
+          assert lean and all(stock[k] == v for k,v in lean.items())
+          assert any(name.startswith("libclang-18-dev_") for name in dropped)
+          assert not any("libclang" in name and "-dev_" in name for name in lean)
+          print("Desktop apt plans: " + json.dumps({"stock_bytes":sum(stock.values()),"lean_bytes":sum(lean.values()),"dropped":dropped}))
+          PY
+          sudo apt-get install -y --no-install-recommends "${deps[@]}"
+          without_dev_package
+      - name: Run the same desktop checks with an empty Rust target
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.artifacts/desktop-trim-libclang/target
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/.artifacts/desktop-trim-libclang/build
+          CARGO_TERM_COLOR: never
+        run: |
+          test ! -e "$CARGO_TARGET_DIR" && test ! -e "$CARGO_BUILD_BUILD_DIR"
+          cargo fmt --all -- --check
+          cargo test -p vibeface-desktop --features native-ui-tests --locked
+          cargo clippy -p vibeface-desktop --all-targets --features native-ui-tests --locked -- -D warnings
