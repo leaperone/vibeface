@@ -172,23 +172,28 @@ function Meta({ icon: Icon, label, title, compact = false, children }: { icon: L
 }
 
 /**
- * Ignores every given question. The first press asks, naming the approvals it would decline; the second does it. Moving
- * away from the button takes the question back.
+ * Ignores every given question. The first press asks and says what it costs; 确认 does it, 取消 or Escape takes it back.
+ * The question is asked about the cards shown then: when that set changes, it has to be asked again.
  */
 export function IgnoreQuestions({ questions }: { questions: readonly Question[] }) {
   const workspace = useWorkspace()
-  const [confirming, setConfirming] = useState(false)
+  const shown = questions.map((question) => question.question_id).join("\n")
+  const [asked, setAsked] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   if (!questions.length) return null
   const labels = bulkIgnoreLabels(questions)
-  const press = async () => {
-    if (!confirming) return setConfirming(true)
+  const confirming = asked === shown
+  const ask = () => { setAsked(shown); workspace.announce(`${labels.confirm}？${labels.consequence}`) }
+  const ignore = async () => {
     setBusy(true)
     await workspace.run(async () => { workspace.announce(bulkIgnoreSummary(await workspace.ignoreQuestions(questions))) }, "忽略待处理问题")
     setBusy(false)
-    setConfirming(false)
+    setAsked(null)
   }
-  return <Button type="button" variant={confirming ? "secondary" : "ghost"} disabled={!workspace.writable || busy} aria-busy={busy || undefined} onBlur={() => setConfirming(false)} onClick={() => void press()}>
-    <CircleSlash aria-hidden="true" />{confirming ? labels.confirm : labels.ask}
-  </Button>
+  if (!confirming) return <Button type="button" variant="ghost" disabled={!workspace.writable} onClick={ask}><CircleSlash aria-hidden="true" />{labels.ask}</Button>
+  return <div className="flex min-w-0 flex-wrap items-center justify-end gap-2" onKeyDown={(event) => { if (event.key === "Escape" && !busy) setAsked(null) }}>
+    <p className="min-w-0 text-sm text-secondary">{labels.consequence}</p>
+    <Button type="button" variant="ghost" disabled={busy} onClick={() => setAsked(null)}>取消</Button>
+    <Button type="button" variant="danger" autoFocus loading={busy} onClick={() => void ignore()}><CircleSlash aria-hidden="true" />{labels.confirm}</Button>
+  </div>
 }

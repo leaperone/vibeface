@@ -158,20 +158,21 @@ export function attentionLabel(question: Pick<Question, 'attention'>): string {
 }
 
 /**
- * The words around ignoring many questions at once. 忽略 on a request the Node still holds reaches that request: it
- * declines an approval and answers any other with those words, so the second press says how many there are first.
+ * The words around ignoring many questions at once: the button, its second press, and the consequence said beside it.
+ * 忽略 declines an approval the Node still holds, so the person is told how many approvals are among them first.
  */
 export function bulkIgnoreLabels(questions: readonly Question[]) {
-  const held = questions.filter((question) => question.about.request_id != null).length
+  const approvals = questions.filter((question) => question.attention?.kind === "approval").length
   return {
     ask: `全部忽略（${questions.length}）`,
-    confirm: held ? `确认忽略 ${questions.length} 个，其中 ${held} 个挂起的请求按忽略递交，审批即拒绝` : `确认忽略 ${questions.length} 个`,
+    confirm: `确认忽略 ${questions.length} 个`,
+    consequence: approvals ? `其中 ${approvals} 个审批会被拒绝，忽略后不能撤回。` : "忽略后不能撤回。",
   }
 }
 
 /** How a bulk ignore ended, in one line: what was ignored, what had already lost its request, what is left to retry. */
 export function bulkIgnoreSummary({ ignored, closed, failed }: { ignored: number; closed: number; failed: number }): string {
-  const parts = [ignored ? `已忽略 ${ignored} 个问题` : "", closed ? `${closed} 个已失效的已关闭` : "", failed ? `${failed} 个没有处理成，可以再试` : ""].filter(Boolean)
+  const parts = [ignored ? `已忽略 ${ignored} 个问题` : "", closed ? `${closed} 个已失效，已关闭` : "", failed ? `${failed} 个没成功，可以再试一次` : ""].filter(Boolean)
   return `${parts.join("，") || "没有需要忽略的问题"}。`
 }
 

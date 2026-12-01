@@ -8,7 +8,7 @@ import { answerText, approvalNote, attentionLabel, approvalTask, bulkIgnoreLabel
 import type { AnswerResult } from '@vibeface/client/workspace/types.ts'
 import { ArrowUp, CircleAlert, CircleCheck, CircleSlash, CircleX, FolderOpen, Hand, Info, ListChecks, LoaderCircle, MessageCircleQuestionMark, Laptop, RotateCw, TriangleAlert, X, type LucideIcon } from 'lucide-react-native'
 import { useRef, useState } from 'react'
-import { Pressable, View } from 'react-native'
+import { AccessibilityInfo, Platform, Pressable, View } from 'react-native'
 import { ErrorText } from '@/components/action'
 import { ActionCard, providerIcons, type Tone } from '@/components/kit'
 import { Button } from '@/components/arc/button'
@@ -152,31 +152,42 @@ function Meta({ icon, label, children }: { icon: LucideIcon; label: string; chil
 }
 
 /**
- * Ignores every given question. The first press asks, naming the approvals it would decline; the second does it, and the
- * line under it says how it ended.
+ * Ignores every given question. The first press asks and says what it costs; 确认 does it, 取消 takes it back, and the
+ * line under it says how it ended. The question is asked about the cards shown then: when that set changes, it has to
+ * be asked again.
  */
 export function IgnoreQuestions({ questions }: { questions: readonly Question[] }) {
   const live = useLive()
-  const [confirming, setConfirming] = useState(false)
+  const shown = questions.map((question) => question.question_id).join('\n')
+  const [asked, setAsked] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
   const [error, setError] = useState('')
   if (!live || !questions.length && !note) return null
   const labels = bulkIgnoreLabels(questions)
-  const press = async () => {
-    if (!confirming) { setNote(''); setError(''); return setConfirming(true) }
+  const confirming = asked === shown
+  const say = (text: string) => { if (Platform.OS === 'ios') AccessibilityInfo.announceForAccessibility(text) }
+  const ask = () => { setNote(''); setError(''); setAsked(shown); say(`${labels.confirm}？${labels.consequence}`) }
+  const ignore = async () => {
     setBusy(true)
-    try { setNote(bulkIgnoreSummary(await live.ignoreQuestions(questions))) }
+    try { const summary = bulkIgnoreSummary(await live.ignoreQuestions(questions)); setNote(summary); say(summary) }
     catch (cause) { setError(humanError(cause instanceof Error ? cause.message : '', undefined, '这次忽略')) }
     setBusy(false)
-    setConfirming(false)
+    setAsked(null)
   }
-  return <View className="items-end gap-1">
-    {questions.length ? <Button variant={confirming ? 'secondary' : 'ghost'} disabled={!live.writable || busy} accessibilityState={{ disabled: !live.writable || busy, busy }} onPress={() => void press()}>
-      <Icon as={busy ? LoaderCircle : CircleSlash} /><Text>{confirming ? labels.confirm : labels.ask}</Text>
-    </Button> : null}
-    {confirming && !busy ? <Button variant="ghost" onPress={() => setConfirming(false)}><Text>取消</Text></Button> : null}
-    {note ? <Text accessibilityLiveRegion="polite" className="text-sm text-secondary">{note}</Text> : null}
+  return <View className="items-end gap-2">
+    {!questions.length ? null : !confirming ? <Button variant="ghost" disabled={!live.writable} accessibilityState={{ disabled: !live.writable }} onPress={ask}>
+      <Icon as={CircleSlash} /><Text>{labels.ask}</Text>
+    </Button> : <>
+      <Text accessibilityLiveRegion="polite" className="text-right text-sm text-secondary">{labels.consequence}</Text>
+      <View className="flex-row flex-wrap justify-end gap-2">
+        <Button variant="ghost" disabled={busy} onPress={() => setAsked(null)}><Text>取消</Text></Button>
+        <Button variant="danger" disabled={busy} accessibilityState={{ disabled: busy, busy }} onPress={() => void ignore()}>
+          <Icon as={busy ? LoaderCircle : CircleSlash} /><Text>{labels.confirm}</Text>
+        </Button>
+      </View>
+    </>}
+    {note ? <Text accessibilityLiveRegion="polite" className="text-right text-sm text-secondary">{note}</Text> : null}
     <ErrorText error={error} />
   </View>
 }

@@ -234,10 +234,10 @@ test("work approval belongs to an unfinished work in the same Bot, target device
 
 test("ignoring many at once says first how many approvals it declines, then how it ended", () => {
   const [plain, approval] = parseQuestions({ questions: [row("q1", 1), row("a1", 2, { about: { ...about, request_id: "r" }, attention: { kind: "approval", device_id: null }, choices: [{ label: "允许本次", action: "allow_once" }, { label: "拒绝", action: "deny" }] })] })
-  assert.deepEqual(bulkIgnoreLabels([plain]), { ask: "全部忽略（1）", confirm: "确认忽略 1 个" })
-  assert.deepEqual(bulkIgnoreLabels([plain, approval]), { ask: "全部忽略（2）", confirm: "确认忽略 2 个，其中 1 个挂起的请求按忽略递交，审批即拒绝" })
+  assert.deepEqual(bulkIgnoreLabels([plain]), { ask: "全部忽略（1）", confirm: "确认忽略 1 个", consequence: "忽略后不能撤回。" })
+  assert.deepEqual(bulkIgnoreLabels([plain, approval]), { ask: "全部忽略（2）", confirm: "确认忽略 2 个", consequence: "其中 1 个审批会被拒绝，忽略后不能撤回。" })
   assert.equal(bulkIgnoreSummary({ ignored: 3, closed: 0, failed: 0 }), "已忽略 3 个问题。")
-  assert.equal(bulkIgnoreSummary({ ignored: 2, closed: 1, failed: 1 }), "已忽略 2 个问题，1 个已失效的已关闭，1 个没有处理成，可以再试。")
+  assert.equal(bulkIgnoreSummary({ ignored: 2, closed: 1, failed: 1 }), "已忽略 2 个问题，1 个已失效，已关闭，1 个没成功，可以再试一次。")
   assert.equal(bulkIgnoreSummary({ ignored: 0, closed: 0, failed: 0 }), "没有需要忽略的问题。")
   const notices = [
     { notification_id: "n1", kind: "question", focus: "question:q1" }, { notification_id: "n2", kind: "question", focus: "question:other" },
