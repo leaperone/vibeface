@@ -5360,8 +5360,9 @@ impl Store {
     /// Settles a session whose preparation failed before any claim, for the job the claim would
     /// have taken: `refusal` ends it now, since waiting cannot help; otherwise it waits out a
     /// backoff and ends after `START_ATTEMPTS` failures in a row. While `waiting` on a provider
-    /// launch change it retries at the first backoff without counting a failure. A job that is
-    /// not next in line stops nobody and is left alone.
+    /// launch change it retries at the first backoff without counting a failure, until
+    /// `LAUNCH_WAIT_MS` after acceptance. A job that is not next in line stops nobody and is
+    /// left alone.
     #[expect(
         clippy::too_many_arguments,
         reason = "the same gates as the claim, plus the failure to record"
@@ -5397,6 +5398,8 @@ impl Store {
             tx.commit()?;
             return Ok(None);
         };
+        let waiting =
+            waiting && at.saturating_sub(job.accepted_at_ms) < crate::scheduling::LAUNCH_WAIT_MS;
         let failures = tx.query_row(
             "SELECT start_failures FROM scheduler_jobs WHERE conversation_id=? AND trigger=?",
             params![job.conversation_id, job.trigger],

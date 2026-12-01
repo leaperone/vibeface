@@ -1678,7 +1678,9 @@ fn a_failed_preparation_backs_off_without_blocking_others_and_ends_after_its_att
 
 #[test]
 fn a_preparation_waiting_on_a_provider_launch_retries_without_counting_a_failure() -> Result<()> {
-    use crate::scheduling::{START_ATTEMPTS, SessionKey, SessionScope, start_retry_delay_ms};
+    use crate::scheduling::{
+        LAUNCH_WAIT_MS, START_ATTEMPTS, SessionKey, SessionScope, start_retry_delay_ms,
+    };
     use crate::store::scheduler::StartSettlement;
     let net = net()?;
     let (mut store, _) = bot_with_message(&net)?;
@@ -1688,8 +1690,12 @@ fn a_preparation_waiting_on_a_provider_launch_retries_without_counting_a_failure
         conversation_id: "c".into(),
         scope: SessionScope::Main,
     };
-    let now = crate::clock::now_ms();
-    for attempt in 0..=START_ATTEMPTS {
+    let accepted: i64 = store.connection.query_row(
+        "SELECT accepted_at_ms FROM scheduler_jobs WHERE trigger='message:held'",
+        [],
+        |row| row.get(0),
+    )?;
+    let wait = |store: &mut Store, at: i64| -> Result<(i64, u32)> {
         let Some(StartSettlement::Retrying {
             trigger,
             retry_at_ms,
@@ -1703,27 +1709,38 @@ fn a_preparation_waiting_on_a_provider_launch_retries_without_counting_a_failure
             None,
             true,
             "the provider launch change is pending",
-            now,
+            at,
         )?
         else {
-            bail!("attempt {attempt}: a pending launch never ends the job");
+            bail!("a job waiting on a launch change is retried");
         };
-        assert_eq!(
-            retry_at_ms,
-            now + start_retry_delay_ms(1),
-            "attempt {attempt}"
-        );
-        let failures: u32 = store.connection.query_row(
+        let failures = store.connection.query_row(
             "SELECT start_failures FROM scheduler_jobs WHERE trigger=?",
             [&trigger],
             |row| row.get(0),
         )?;
-        assert_eq!(failures, 0, "attempt {attempt}");
         store.connection.execute(
             "UPDATE scheduler_jobs SET retry_at_ms=1 WHERE trigger=?",
             [&trigger],
         )?;
+        Ok((retry_at_ms - at, failures))
+    };
+    for attempt in 0..=START_ATTEMPTS {
+        assert_eq!(
+            wait(&mut store, accepted + 1)?,
+            (start_retry_delay_ms(1), 0),
+            "attempt {attempt}"
+        );
     }
+    assert_eq!(
+        wait(&mut store, accepted + LAUNCH_WAIT_MS)?,
+        (start_retry_delay_ms(1), 1),
+        "past the wait limit a refused launch counts like any failed start"
+    );
+    assert_eq!(
+        wait(&mut store, accepted + LAUNCH_WAIT_MS)?,
+        (start_retry_delay_ms(2), 2)
+    );
     Ok(())
 }
 

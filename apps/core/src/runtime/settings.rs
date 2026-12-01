@@ -284,17 +284,31 @@ impl Runtime {
         provider: Provider,
         local: &providers::Local,
     ) -> bool {
-        matches!(provider, Provider::Codex | Provider::Opencode)
-            && self
-                .pending_provider_launches
-                .load(std::sync::atomic::Ordering::SeqCst)
-            || provider.on_app_server()
-                && self.codex.configuration_pending(
-                    &local.codex_target(
-                        self.manager()
-                            .is_some_and(|manager| manager.provider.on_app_server()),
-                    ),
-                )
+        match provider {
+            Provider::Codex => self.codex.configuration_pending(
+                &local.codex_target(
+                    self.manager()
+                        .is_some_and(|manager| manager.provider.on_app_server()),
+                ),
+            ),
+            Provider::Opencode => self
+                .opencode
+                .launch_differs(&local.bin(provider), &local.launch_env(provider)),
+            Provider::Cursor | Provider::Claude | Provider::Pi => false,
+        }
+    }
+
+    /// Marks a launch lease refused while a launch change waits for running turns and work,
+    /// so the job keeps waiting; once applied, a refused lease counts as a failed start.
+    fn launch_lease_error(&self, error: anyhow::Error) -> anyhow::Error {
+        if self
+            .pending_provider_launches
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            error.context(crate::scheduler::LaunchPending)
+        } else {
+            error
+        }
     }
 
     pub(crate) fn providers(&self) -> providers::Local {
@@ -360,10 +374,12 @@ impl Runtime {
             Provider::Codex => Sdk::Codex {
                 socket: self.codex.socket(),
                 launch: Some(std::sync::Arc::new(std::sync::Mutex::new(
-                    self.codex.lease(
-                        format!("manager:{}", uuid::Uuid::new_v4()),
-                        &local.codex_target(true),
-                    )?,
+                    self.codex
+                        .lease(
+                            format!("manager:{}", uuid::Uuid::new_v4()),
+                            &local.codex_target(true),
+                        )
+                        .map_err(|error| self.launch_lease_error(error))?,
                 ))),
             },
             Provider::Claude => Sdk::Claude {
@@ -377,10 +393,14 @@ impl Runtime {
             Provider::Opencode => Sdk::Opencode {
                 server: self.opencode.clone(),
                 bin: local.bin(Provider::Opencode),
-                launch: Some(std::sync::Arc::new(self.opencode.lease(
-                    &local.bin(Provider::Opencode),
-                    &local.launch_env(Provider::Opencode),
-                )?)),
+                launch: Some(std::sync::Arc::new(
+                    self.opencode
+                        .lease(
+                            &local.bin(Provider::Opencode),
+                            &local.launch_env(Provider::Opencode),
+                        )
+                        .map_err(|error| self.launch_lease_error(error))?,
+                )),
             },
         };
         Ok(ManagerConfig {
@@ -1724,6 +1744,17 @@ mod tests {
                 .configuration_pending(&node.providers().codex_target(false))
         );
         assert!(node.manager().is_none() && node.providers().switches.execution.is_empty());
+        node.pending_provider_launches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let local = node.providers();
+        for provider in [Provider::Codex, Provider::Opencode] {
+            assert!(
+                !node.provider_launch_pending(provider, &local),
+                "{provider:?} waits only on a change to its own launch, not on another provider's"
+            );
+        }
+        node.pending_provider_launches
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         {
             let _save = node.config_save.lock().await;
             node.write_providers(

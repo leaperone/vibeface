@@ -601,15 +601,7 @@ async fn prepare_turn_from(
             | crate::providers::StablePromptPlacement::SessionInstructions
             | crate::providers::StablePromptPlacement::UserTurnPrefix => stable.rendered.clone(),
         },
-        ..node
-            .manager_config(settings.clone(), &provider_local)
-            .map_err(|error| {
-                if node.provider_configuration_pending(provider, &provider_local) {
-                    error.context(LaunchPending)
-                } else {
-                    error
-                }
-            })?
+        ..node.manager_config(settings.clone(), &provider_local)?
     };
     node.prepare_manager_login(&mut config).await?;
     if let Some(instance) = &instance {
