@@ -368,9 +368,54 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  package-native:
+    name: Build Linux package inputs
+    needs: plan
+    if: needs.plan.outputs.package == 'true' && needs.plan.outputs.package_mode == 'web' && needs.plan.outputs.delivery == 'false'
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/setup-rust
+        with: {components: rustfmt}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: package-with-probe-x86_64-unknown-linux-gnu-${{ hashFiles('scripts/release-rustflags.py') }}-package
+          workspaces: |
+            . -> target
+            tests/fixtures/delivery-probe -> ../../../.artifacts/delivery-probe/target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and bind the Linux binaries to this source
+        env:
+          SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+        run: |
+          target=x86_64-unknown-linux-gnu
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" && "$(rustc -vV | sed -n 's/^host: //p')" == "$target" ]]
+          flags="$(python3 -B scripts/release-rustflags.py)"
+          CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --release -p vibeface -p vibeface-core --locked --target "$target"
+          native="$PWD/.artifacts/ci-native"
+          mkdir -p "$native"
+          cp "target/$target/release/vibeface" "target/$target/release/vibeface-core" "$native"
+          (cd "$native"; sha256sum vibeface vibeface-core > SHA256SUMS)
+          printf '%s\n%s\n' "$SOURCE_SHA" "$target" > "$native/SOURCE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: upload
+        with:
+          name: ci-native-${{ github.sha }}-${{ github.run_attempt }}
+          path: .artifacts/ci-native/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+
   package:
-    needs: [plan, crypto-web, web]
-    if: needs.plan.outputs.package == 'true'
+    needs: [plan, crypto-web, web, package-native]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.package == 'true' &&
+      needs.crypto-web.result == 'success' && needs.web.result == 'success' &&
+      (needs.plan.outputs.package_mode != 'web' || needs.plan.outputs.delivery != 'false' ||
+       (needs.package-native.result == 'success' && needs.package-native.outputs.artifact_id != ''))
     name: Native package and acceptance (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     defaults:
@@ -393,10 +438,18 @@ jobs:
         with:
           name: web-${{ github.sha }}
           path: apps/app/dist/client
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: needs.package-native.result == 'success'
+        with:
+          artifact-ids: ${{ needs.package-native.outputs.artifact_id }}
+          merge-multiple: true
+          path: .artifacts/ci-native
       - uses: ./.github/actions/setup-rust
+        if: needs.package-native.result != 'success'
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: needs.package-native.result != 'success'
         with:
           key: package-with-probe-${{ matrix.target }}-${{ hashFiles('scripts/release-rustflags.py') }}${{ runner.os == 'Windows' && '-static-crt' || '' }}
           workspaces: |
@@ -425,9 +478,15 @@ jobs:
         shell: pwsh
         run: ./scripts/install.ps1 -SelfTest
       - name: Build native release package
+        env:
+          PREPARED_NATIVE_ID: ${{ needs.package-native.outputs.artifact_id }}
         run: |
-          [[ "$(rustc -vV | sed -n 's/^host: //p')" == "$PACKAGE_TARGET" ]]
-          if [[ "$PACKAGE_TARGET" == *-windows-* ]]; then
+          if [[ -z "$PREPARED_NATIVE_ID" ]]; then
+            [[ "$(rustc -vV | sed -n 's/^host: //p')" == "$PACKAGE_TARGET" ]]
+          fi
+          if [[ -n "$PREPARED_NATIVE_ID" ]]; then
+            bash scripts/package-node.sh --target "$PACKAGE_TARGET" --native-dir "$PWD/.artifacts/ci-native"
+          elif [[ "$PACKAGE_TARGET" == *-windows-* ]]; then
             "$PY" scripts/package-node-windows.py
           else
             bash scripts/package-node.sh --target "$PACKAGE_TARGET"

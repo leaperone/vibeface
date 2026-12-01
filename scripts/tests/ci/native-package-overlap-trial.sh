@@ -22,25 +22,7 @@ case "$1" in
     bash scripts/package-node.sh --target "$target" --output "$work/package"
     ;;
   split)
-    native="$work/native"
-    for part in SOURCE SHA256SUMS vibeface vibeface-core; do
-      [[ -f "$native/$part" && ! -L "$native/$part" ]]
-    done
-    [[ "$(cat "$native/SOURCE")" == "$(printf '%s\n%s' "$GITHUB_SHA" "$target")" ]]
-    [[ "$(cd "$native"; sha256sum vibeface vibeface-core)" == "$(cat "$native/SHA256SUMS")" ]]
-    chmod +x "$native/vibeface" "$native/vibeface-core"
-    PYTHONPATH=scripts python3 -B - "$work" "$target" <<'PY'
-from pathlib import Path
-import sys
-import release_assembly as assembly
-import release_context
-
-work, target = Path(sys.argv[1]), sys.argv[2]
-name = f"vibeface-{release_context.read_version('cli')}-{target}"
-staging = work / "staging" / name
-assembly.stage_node_binaries(staging, target, work/"native/vibeface", work/"native/vibeface-core")
-assembly.archive_local_node(staging, target, assembly.prepare_node_web(), work/"package"/(name + ".tar.gz"))
-PY
+    bash scripts/package-node.sh --target "$target" --native-dir "$work/native" --output "$work/package"
     ;;
   *) exit 2 ;;
 esac

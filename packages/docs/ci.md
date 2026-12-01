@@ -182,6 +182,8 @@ Rust 测试额外记录 `compile`、`enumerate` 和 `execute` 三阶段。先以
 
 Linux 组包 cache 另外覆盖独立 probe workspace 的 `.artifacts/delivery-probe/target`，保留各自 Cargo.lock 的失效规则。Rust/App 缓存键包含实际使用的 `release-rustflags.py`。缓存命中只复用编译输入与依赖，不跳过类型、签名、真实进程或 UI 验收。
 
+普通 Linux x64 Web 组包不需要交付探针时，原生 CLI/Core 编译与浏览器加密和 Web 构建并行。组包等待三项成功，从同一运行按 artifact ID 取得原生输入并核对源码、目标和摘要，随后执行同样的校验和真实进程验收。需要交付探针或扩展 Node 验收时继续在组包 job 编译。
+
 CI 不使用真实 AI Provider 或模型密钥。各模式都使用受控 SDK 和 App Server 夹具，`--phase5` 不启动 App Server。模拟协议通过不能证明真实模型理解需求或正确选择工具。
 
 Core、App、CLI、Desktop、Mobile 与官网分别进入各自的 `<app>-v<version>` 发布路径，必须匹配声明版本，并通过同一共享来源门验证 main 源码或受信机械 Hourly 提交。各应用独立组包与发布，不向同一个公开 Release 追加附件，也不再使用全局 `v<version>` 或全局 `release.json`。`publish=false` 手动入口只验证并生成制品。应用完整发布后，对应工作流按 Tag 自动派发该应用的服务部署（Core/App/WWW），并等待部署终态；独立部署命令仍可显式选择已发布的 Stable、RC 或 Hourly Tag。详见 [构建与发布](releasing.md)。

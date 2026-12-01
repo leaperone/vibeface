@@ -2,7 +2,7 @@ name: Trial / Native packaging overlap
 on:
   pull_request:
     branches: [main]
-    paths: [.github/workflows/_native-package-overlap-trial.yml]
+    paths: [.github/workflows/_native-package-overlap-trial.yml, scripts/package-node.sh]
 permissions:
   contents: read
 jobs:
