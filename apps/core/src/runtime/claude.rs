@@ -2011,6 +2011,16 @@ impl Executor for Claude {
                     .await?;
             }
             let bin = node.providers().bin(Provider::Claude);
+            // Each work is its own process, so its own access is in that process's environment.
+            let access = node.work_launch(work_id);
+            let mut env = env;
+            let prompt = match &access {
+                Some(access) => {
+                    env.extend(access.env.clone());
+                    access.prompt(&work.prompt)
+                }
+                None => work.prompt.clone(),
+            };
             let launch = Launch {
                 bin: &bin,
                 cwd: &cwd,
@@ -2038,7 +2048,7 @@ impl Executor for Claude {
                     &process,
                     projects.clone(),
                 )?);
-                send(&process.stdin, &user_frame(&work.prompt, &message)).await
+                send(&process.stdin, &user_frame(&prompt, &message)).await
             }
             .await;
             if let Err(e) = sent {

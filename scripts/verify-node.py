@@ -1988,7 +1988,7 @@ def fixture_manager(run, initial, bot):
             if send.get("conflict_text") else None
         fixture_record(run, "manager-sends.jsonl", {"trigger": trigger, "label": label, "sent": sent,
                        "conflict": None if conflict is None else {"code": conflict.returncode, "error": conflict.stderr[-500:]}})
-    if tool_kind in ("schedule", "bot_message"):
+    if tool_kind in ("schedule", "bot_message", "work_question"):
         tool("update_profile", {"call_ref": tool_kind + "-rename", "name": "forbidden"}, expected=False,
              rejection="is not offered in")
     rename = re.match(r"^(rename yourself to|改名为|改名叫)\s*(.+)$", body.get("text", "")) if main_human else None
@@ -2581,6 +2581,14 @@ def work_checks(run, workspace, a, network, passed):
             and starts[0]["message"]["params"].get("sandboxPolicy") == {"type": "dangerFullAccess"}
             and starts[0]["message"]["params"].get("clientUserMessageId") == work_id,
             "the Agent's CLI starts the thread and turn itself with full access, keyed by the work ID")
+    work_env = (threads[0]["message"]["params"].get("config") or {}).get("shell_environment_policy.set") or {}
+    work_guide = threads[0]["message"]["params"].get("developerInstructions") or ""
+    require(set(work_env) == {"VIBEFACE_NODE_URL", "VIBEFACE_TOOL_TOKEN"} and work_env["VIBEFACE_TOOL_TOKEN"]
+            and " tool work_note --json " in work_guide and " tool ask_dispatcher --json " in work_guide
+            and "dispatch_work" not in work_guide and "message_bot" not in work_guide
+            and work_env["VIBEFACE_TOOL_TOKEN"] not in work_guide
+            and work_env["VIBEFACE_TOOL_TOKEN"] not in json.dumps(starts[0]["message"]["params"]),
+            "a new work thread starts with that work's own scoped access and its two-command guide, never in the prompt")
     require(threads[0]["connection"] == starts[0]["connection"], "the Shell CLI's own App Server connection sends the start")
     replies = [message for message in snapshot(name)["messages"] if message["role"] == "assistant"]
     require(len(replies) == 2 and all(message["in_reply_to"] == name for message in replies),

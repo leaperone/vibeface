@@ -19,6 +19,7 @@ mod schema;
 mod sessions;
 mod sync;
 mod work;
+mod work_question;
 mod workspace_execution;
 mod workspace_inputs;
 mod workspace_tasks;

@@ -48,6 +48,7 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 pub(crate) mod work;
+pub(crate) mod work_question;
 pub(crate) mod workspace;
 
 const INITIAL_SCHEMA: &str = include_str!("../migrations/1_initial.sql");

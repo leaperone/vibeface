@@ -5,5 +5,6 @@ mod provider_settings;
 mod sessions;
 mod task_execution;
 mod webhooks;
+mod work_access;
 mod work_dispatch;
 mod work_lifecycle;

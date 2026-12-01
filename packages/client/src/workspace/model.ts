@@ -492,7 +492,7 @@ function schedulerSnapshot(value: unknown): SchedulerSnapshot | null {
 }
 function scopeJob(value: unknown): ScopeJob {
   const data = record(value), kind = data.kind, lane = agentLane(data.lane)
-  if (kind !== 'human' && kind !== 'answer' && kind !== 'work_result' && kind !== 'agent_task' && kind !== 'workspace_task' && kind !== 'schedule' && kind !== 'bot_message') throw new Error('目标任务的触发类型无法识别。')
+  if (kind !== 'human' && kind !== 'answer' && kind !== 'work_result' && kind !== 'agent_task' && kind !== 'workspace_task' && kind !== 'schedule' && kind !== 'bot_message' && kind !== 'work_question') throw new Error('目标任务的触发类型无法识别。')
   if (!lane) throw new Error('目标任务缺少任务通道。')
   return { conversation_id: text(data.conversation_id), trigger: text(data.trigger), kind, scope: parseSessionScope(data.scope), state: jobState(data.state), sequence: number(data.sequence), lane, source_node: text(data.source_node), owner: data.owner === null ? null : text(data.owner), message_id: data.message_id === null ? null : text(data.message_id), reply_message_id: text(data.reply_message_id), ...(data.hold_reason == null ? {} : { hold_reason: queueHold(data.hold_reason) }) }
 }

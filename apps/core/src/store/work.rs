@@ -143,7 +143,7 @@ fn query_runs_sql(
     rows.into_iter().map(WorkRecord::try_from).collect()
 }
 
-fn load_run(connection: &Connection, work_id: &str) -> Result<Option<WorkRecord>> {
+pub(super) fn load_run(connection: &Connection, work_id: &str) -> Result<Option<WorkRecord>> {
     Ok(query_runs(connection, "work_id=?", [work_id])?.pop())
 }
 

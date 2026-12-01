@@ -236,6 +236,7 @@ pub(super) async fn instructed_bot(
                     thread_id: Some(thread.clone()),
                     turn_id: None,
                     subagent: None,
+                    question: None,
                 };
                 store.append_event(&identity, &network, scope, progress, vec![], now_ms())?;
             }

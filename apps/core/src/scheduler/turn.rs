@@ -913,6 +913,7 @@ impl TurnAttempt {
                     | TriggerKind::WorkspaceTask
                     | TriggerKind::Schedule
                     | TriggerKind::BotMessage
+                    | TriggerKind::WorkQuestion
             )
         {
             let (network, job, limit) = (

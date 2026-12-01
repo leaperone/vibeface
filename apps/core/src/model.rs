@@ -210,6 +210,27 @@ pub const MAX_CHAIN_DEPTH: u8 = 4;
 pub const MAX_MEMORY_CHARS: usize = 500;
 pub const MAX_MEMORIES: usize = 50;
 pub const MAX_BOT_MESSAGE_BYTES: usize = 4000;
+/// A question a dispatched work asks its dispatcher, and a progress note it leaves.
+pub const MAX_WORK_QUESTION_BYTES: usize = 2000;
+pub const MAX_WORK_NOTE_CHARS: usize = 500;
+
+/// A dispatched work's question to the bot that dispatched it. The ID is derived from the work
+/// and the text, so asking the same thing again names the same question.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkQuestion {
+    pub question_id: String,
+    pub text: String,
+}
+
+impl WorkQuestion {
+    pub fn id(work_id: &str, text: &str) -> String {
+        format!(
+            "wq-{}",
+            crate::crypto::digest(&serde_json::to_vec(&(work_id, text)).expect("strings"))
+        )
+    }
+}
 pub const BOT_MESSAGES_PER_HOUR: usize = 10;
 /// Bots one message of the user may have a bot create.
 pub const BOTS_PER_TURN: usize = 3;
@@ -959,6 +980,10 @@ pub enum EventBody {
         turn_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent: Option<SubagentProgress>,
+        /// What the work's own agent asked the bot that dispatched it; a `work_question` turn
+        /// finds this event by the question's ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<WorkQuestion>,
     },
     /// Written by the target, including `unverified`. The user settles an unknown result through
     /// any entry Node, signed; the causal owner may also record it as `unverified`.
@@ -1177,6 +1202,10 @@ impl EventBody {
             | Self::BotMessaged { message_id, .. } => Some(message_id),
             Self::WorkspaceCommanded { command_id, .. } => Some(command_id),
             Self::QuestionAsked { question_id, .. } => Some(question_id),
+            Self::WorkProgress {
+                question: Some(question),
+                ..
+            } => Some(&question.question_id),
             Self::MemoryControlled { memory_id, .. }
             | Self::BotChanged {
                 change: BotChange::Memory { memory_id, .. },

@@ -122,6 +122,14 @@ impl Runtime {
         if !quiet && record.state.finished() && record.kind == WorkKind::Agent(Provider::Opencode) {
             self.opencode.release_work(work_id);
         }
+        if !quiet
+            && matches!(
+                record.state,
+                WorkState::Finished { .. } | WorkState::Unverified { .. }
+            )
+        {
+            self.revoke_work_access(work_id).await;
+        }
         if !quiet && !live(&record) {
             self.drop_stop(work_id).await?;
         }
@@ -269,6 +277,20 @@ impl Runtime {
                 ensure!(
                     message.role == Role::Bot,
                     AdmissionRejected::new("work must follow a message in this conversation")
+                );
+            }
+            Ok(crate::scheduling::Trigger::WorkQuestion(question_id)) => {
+                ensure!(
+                    from_owner,
+                    AdmissionRejected::new(
+                        "only the conversation's scheduling device dispatches its work"
+                    )
+                );
+                ensure!(
+                    store
+                        .asked_work(network, &spec.conversation, question_id)?
+                        .is_some(),
+                    "the question this work answers has not reached this device"
                 );
             }
             Ok(crate::scheduling::Trigger::Task(task)) => {
@@ -772,6 +794,7 @@ impl Runtime {
                     matches!(&record.state, WorkState::Starting { thread: Some(known) } if *known == thread_id),
                     "this work is already bound to another thread or past starting"
                 );
+                self.bind_work_shell(work_id, &thread_id);
             }
             StartReport::Turn { turn_id } => {
                 tracing::info!(

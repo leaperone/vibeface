@@ -27,6 +27,7 @@ function triggerKind(trigger: string) {
   if (trigger.startsWith("bot_message:")) return { label: "Bot 协作消息", detail: "Bot 之间的消息" }
   if (trigger.startsWith("task:")) return { label: "执行工作", detail: "执行任务" }
   if (trigger.startsWith("work:")) return { label: "工作结果", detail: "结果记录" }
+  if (trigger.startsWith("work_question:")) return { label: "工作提问", detail: "工作向 Bot 提问" }
   if (trigger.startsWith("schedule:")) return { label: "定时任务", detail: "定时提醒" }
   if (trigger.startsWith("message:")) return { label: "用户消息", detail: "普通消息" }
   return { label: "队列项目", detail: "未知触发" }
