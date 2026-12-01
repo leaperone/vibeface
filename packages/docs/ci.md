@@ -176,7 +176,7 @@ quick-check 与 preflight 运行 `tests/release/test_cli.py`、`test_publisher.p
 
 两包都验证活动 Node、updater 锁、pending journal 和第二 updater 的无修改拒绝。完整的安装、状态、停止、启动、重启换 PID 和卸载生命周期由最终候选包验收；重启后核对其初始身份、配置、签名历史和附件字节，并确认已完成的受控调用未重放，卸载保留数据。schema 兼容时这些数据来自原公开基线，否则来自候选新目录，报告明确区分。公开基线不承担完整生命周期验收。收据分别记录两包的真实 version、source、摘要和来源关系；候选声明版本相同或较低时如实标注，不称为 SemVer 升级。不做跨格式迁移，也不据机械版本变化宣称业务升级或真实 Provider 验收。
 
-快、慢测试组默认使用 `opt-level=1`；CI 快测只将 Core 改为 `opt-level=0`，其他 crate 和整个慢组仍使用 `opt-level=1`。两组保留调试断言、整数溢出检查和 `line-tables-only` 回溯信息，共用 `test-opt1` 依赖缓存；Clippy 使用独立的 `check` 缓存。两组运行前校验每个慢测试名恰好匹配一个已有测试。慢组用 `--include-ignored` 运行列出的用例，其他 `ignored` 用例仍默认忽略。两组测试命令用 `/usr/bin/time -v` 记录 CPU 与 maxRSS；maxRSS 不能当作并发进程树的总峰值。
+快、慢测试组均使用 `opt-level=1`，保留调试断言和整数溢出检查，调试信息使用 `line-tables-only` 保留回溯文件和行号，共享独立的 `test-opt1` Rust 缓存；Clippy 使用单独的 `check` 缓存。两组运行前校验每个慢测试名恰好匹配一个已有测试。慢组用 `--include-ignored` 运行列出的用例，其他 `ignored` 用例仍默认忽略。两组测试命令用 `/usr/bin/time -v` 记录 CPU 与 maxRSS；maxRSS 不能当作并发进程树的总峰值。
 
 Rust 测试额外记录 `compile`、`enumerate` 和 `execute` 三阶段。先以同一包和测试配置运行 `cargo test --no-run`，再枚举并验证慢测试分组，最后执行原有快、慢测试命令。执行阶段仍包含 Cargo 校验和文档测试准备，不能当作精确的纯测试 CPU 时间。`--timings-file` 将阶段时长和退出码写为 JSON；CI 上传该文件并写入 job summary。编译失败或测试失败继续使 job 失败。
 
