@@ -1,0 +1,68 @@
+name: Cache / Windows Desktop release dependencies
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - '**/Cargo.toml'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - scripts/release-rustflags.py
+      - scripts/build-desktop.mjs
+      - .github/actions/setup-js/action.yml
+      - .github/actions/setup-rust/action.yml
+      - .github/actions/native-desktop/action.yml
+      - .github/actions/msvc-environment/action.yml
+      - .github/workflows/release-desktop.yml
+      - .github/workflows/prewarm-desktop-windows.yml
+permissions:
+  contents: read
+concurrency:
+  group: desktop-windows-release-dependencies
+  cancel-in-progress: false
+jobs:
+  dependencies:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run: {shell: bash}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/setup-js
+      - name: Select this platform's Python
+        run: printf 'PY=%s\n' "$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/native-desktop
+      - uses: ./.github/actions/msvc-environment
+      # Match release-desktop.yml's key and desktop job before building.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        id: lookup
+        with:
+          shared-key: gpui-native-x86_64-pc-windows-msvc-desktop
+          lookup-only: 'true'
+          save-if: 'false'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.lookup.outputs.cache-hit != 'true'
+        with:
+          shared-key: gpui-native-x86_64-pc-windows-msvc-desktop
+      - name: Build exact Desktop release dependencies on a miss
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          target=x86_64-pc-windows-msvc
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(rustc -vV | sed -n 's/^host: //p')" == "$target" ]]
+          CARGO_ENCODED_RUSTFLAGS="$("$PY" -B scripts/release-rustflags.py)"
+          CARGO_ENCODED_RUSTFLAGS+=$'\x1f-C\x1ftarget-feature=+crt-static'
+          export CARGO_ENCODED_RUSTFLAGS
+          cargo build --release --locked --target "$target" -p vibeface-desktop
+          binary="target/$target/release/vibeface-desktop.exe"
+          "$PY" -B - "$binary" <<'PY'
+          import struct, sys
+          with open(sys.argv[1], "rb") as file:
+              header = file.read(64)
+              assert header[:2] == b"MZ"
+              file.seek(struct.unpack_from("<I", header, 60)[0])
+              assert file.read(6) == b"PE\x00\x00\x64\x86"
+          print("Unsigned Desktop x64 executable verified")
+          PY
