@@ -174,3 +174,9 @@ export function bulkIgnoreSummary({ ignored, closed, failed }: { ignored: number
   const parts = [ignored ? `已忽略 ${ignored} 个问题` : "", closed ? `${closed} 个已失效的已关闭` : "", failed ? `${failed} 个没有处理成，可以再试` : ""].filter(Boolean)
   return `${parts.join("，") || "没有需要忽略的问题"}。`
 }
+
+/** The unread notices of these questions, so marking a list read also marks the cards in it seen. */
+export function questionNoticeIds(notifications: readonly { notification_id: string; kind: string; focus?: string }[], questions: readonly Question[]): string[] {
+  const asked = new Set(questions.map((question) => `question:${question.question_id}`))
+  return notifications.filter((item) => item.kind === "question" && item.focus !== undefined && asked.has(item.focus)).map((item) => item.notification_id)
+}

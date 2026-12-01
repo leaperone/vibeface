@@ -14,6 +14,7 @@ import { workFailure } from '@vibeface/client/lib/errors.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
 import type { InboxItem } from '@vibeface/client/workspace/inbox.ts'
 import { fixOnDevice,fixOnDeviceLabel,nodeName } from '@vibeface/client/workspace/labels.ts'
+import { questionNoticeIds } from '@vibeface/client/workspace/questions.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Bell,CheckCheck,ChevronRight,CircleX,EyeOff,Settings,X } from 'lucide-react'
 import { useLayoutEffect,useRef,useState } from 'react'
@@ -49,7 +50,8 @@ export function PendingSection() {
     await workspace.run(async () => {
       const ids = attention.map((item) => item.notification.notification_id)
       if (kind === "ignore") workspace.ignoreNotifications(ids)
-      else await workspace.markNotificationsRead(ids)
+      // Read covers the cards listed here too, so their bots stop showing unread; the cards stay until answered or ignored.
+      else await workspace.markNotificationsRead([...ids, ...questionNoticeIds(workspace.notifications, questions)])
       workspace.announce(kind === "ignore" ? "已忽略提醒，仅此设备隐藏。" : "提醒已标记为已读。")
     }, kind === "ignore" ? "忽略待处理提醒" : "标记提醒已读")
     setBusy(null)

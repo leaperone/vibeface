@@ -19,6 +19,7 @@ import { useWide } from '@/lib/layout'
 import { move } from '@/lib/motion'
 import { useRun } from '@/lib/use-run'
 import { IgnoreQuestions, QuestionCard } from '@/features/chat/question-card'
+import { questionNoticeIds } from '@vibeface/client/workspace/questions.ts'
 import { ConfirmCard } from '@/features/chat/work'
 import { JoinRequests } from '@/features/devices/join-requests'
 import { RecoveryPendingCard, RotateHintCard } from '@/features/recovery/recovery'
@@ -62,7 +63,7 @@ export function PendingSection() {
     {attention.length ? <Text role="heading" className="mt-3 px-1 text-sm font-medium text-muted">更新</Text> : null}
     {attention.length && shared ? <View className="flex-row flex-wrap justify-end gap-2">
       <Button variant="ghost" disabled={busy !== null} onPress={() => void run('ignore', async () => { shared.ignoreNotifications(attention.map((item) => item.notification.notification_id)) }, '已忽略提醒，仅此设备隐藏。')}><Icon as={EyeOff} /><Text>忽略提醒</Text></Button>
-      <Button variant="secondary" disabled={busy !== null} onPress={() => void run('read', async () => { await shared.markNotificationsRead(attention.map((item) => item.notification.notification_id)) }, '提醒已标记为已读。')}><Icon as={CheckCheck} /><Text>全部已读</Text></Button>
+      <Button variant="secondary" disabled={busy !== null} onPress={() => void run('read', async () => { await shared.markNotificationsRead([...attention.map((item) => item.notification.notification_id), ...questionNoticeIds(shared.notifications, questions)]) }, '提醒已标记为已读。')}><Icon as={CheckCheck} /><Text>全部已读</Text></Button>
     </View> : null}
     {error ? <ErrorText error={error} /> : status ? <Text role="status" className="text-sm text-muted">{status}</Text> : null}
     {items.map((item) => item.kind === 'rotate' ? <RotateHintCard key={item.key} />
