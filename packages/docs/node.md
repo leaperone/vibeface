@@ -608,7 +608,7 @@ Codex 结束一轮不等于交付目标已经达成，由本人核对产物后�
 
 A 已派发 B 后掉线时，从 C 打开原业务会话，等待 DAG 补齐，再核对 B 的实际执行状态。缺失历史、App Server 不可达和结果未知分别显示，不能通过创建同名新任务代替恢复。
 
-本机 scheduler 按 Provider descriptor 检查实际 Bot/provider instance 的并发能力。Serial instance 的回合互斥，其他 Bot 可并行；Parallel instance 可同时运行主聊天和独立 task。`config.json` 的 `scheduling.machine_slots` 默认 4，限制本机所有 Bot 协调回合；`scheduling.task_limit` 默认 2，限制单个 Bot 的并行 Agent task。两者不限制独立编码工作的执行器。结果未知的回合继续占用 slot，先核对再释放。排队状态按真实 gate 显示当前回合、steer 核对、Provider 串行、task 上限、机器 slot 或待核对。本人消息优先，其余按 admission sequence、会话与 trigger 稳定排序；受阻 task 不挡住可运行的本人消息。业务 Task Assignment 在本机核验已声明资源目录冲突，同目录写任务需要等待。该约束不构成跨设备全局文件锁。多个 Agent 修改同一项目时，仍使用独立 worktree 或独立根目录隔离。
+本机 scheduler 按 Provider descriptor 检查实际 Bot/provider instance 的并发能力。Serial instance 的回合互斥，其他 Bot 可并行；Parallel instance 可同时运行主聊天和独立 task。`config.json` 的 `scheduling.machine_slots` 默认 4，限制本机所有 Bot 协调回合；`scheduling.task_limit` 默认 2，限制单个 Bot 的并行 Agent task。两者不限制独立编码工作的执行器。结果未知的回合继续占用 slot，先核对再释放。排队状态按真实 gate 显示当前回合、steer 核对、Provider 串行、task 上限、机器 slot 或待核对。本人消息优先，其余按 admission sequence、会话与 trigger 稳定排序；受阻 task 不挡住可运行的本人消息。业务 Task Assignment 在本机核验已声明资源目录冲突，同目录写任务需要等待。`dispatch_work` 派出的新工作也一样：目录正被另一项工作、Assignment 或其他 Bot 的回合使用时，它保持已接收并显示“等待正在使用的工作目录释放”，占用方结束后按等待先后自动启动，等待中可以随时停止；发进已有会话的工作（`thread`）不排队，仍被拒绝。该约束不构成跨设备全局文件锁。要让多项工作同时修改同一个 git 项目，给 `dispatch_work` 加 `isolation: "worktree"`：Node 在数据目录的 `works/<work_id>/` 下从项目当前 HEAD 新建分支 `vibeface/<work_id>` 和独立 worktree，工作在其中运行，不与其他工作抢目录。Node 不合并也不删除它，工作结果里带 worktree 路径和分支，由 Bot 审阅后合并或丢弃；未提交的改动不会进入新 worktree。非 git 项目仍用独立根目录隔离。
 
 浏览器在 IndexedDB 中逐条保存输入、附件和设备签名。入口确认保存后由入口继续投递，客户端回读原消息的逐阶段状态；历史确认接纳后才清理普通本地记录。拒绝和未知项保留原身份，查询结果未知不重发。只有明确未开始且 Node 允许重试的失败输入，才显示“重试原输入”，用新的签名 Release 继续原任务。取消的输入不能复活。详细回执与幂等边界见 [可靠调度回执](node-protocol.md#可靠调度回执)。
 

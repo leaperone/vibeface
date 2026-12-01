@@ -206,6 +206,18 @@ test('an exact shared Work detail can include an ended Work while keeping covera
   assert.throws(() => parseWorkDetail({ ...detail, work: { ...detail.work, source_events: Array.from({ length: 65 }, (_, index) => `event-${index}`) } }))
 })
 
+test('a work keeps its own worktree and a wait for its directory', () => {
+  const isolation = { kind: 'worktree', source: '/repo', worktree: '/data/works/w', branch: 'vibeface/w' }
+  const detail = (extra: Record<string, unknown>) => parseWorkDetail({ work: { ...work('held', { state: 'accepted', phase: 'waiting', summary: '等待正在使用的工作目录释放', ...extra }), conversation_id: 'chat', target: null, source_events: [] }, subagents: [], coverage: { source: 'shared_history', complete: false } }).work
+  const held = detail({ isolation })
+  assert.deepEqual(held.isolation, isolation)
+  assert.equal(held.phase, 'waiting')
+  assert.equal(held.state, 'accepted')
+  assert.equal('isolation' in detail({}), false)
+  assert.throws(() => detail({ isolation: { ...isolation, kind: 'copy' } }))
+  assert.throws(() => detail({ isolation: { kind: 'worktree', source: '/repo' } }))
+})
+
 test('work subagent details retain only safe fields and validate attribution and reported usage', () => {
   const progress = { parent_tool_use_id: 'parent-a', status: 'completed', tools: [{ tool_use_id: 'tool-a', kind: 'command', status: 'failed' }], usage: { input_tokens: 20, output_tokens: 7, cache_creation_input_tokens: 0, cache_read_input_tokens: null } }
   const value = { work: { ...work('child-work'), conversation_id: 'chat', target: null, source_events: [] }, subagents: [{ attempt_id: 'attempt-a', progress }, { attempt_id: 'attempt-b', progress: { ...progress, usage: null } }], coverage: { source: 'shared_history', complete: false } }

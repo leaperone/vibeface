@@ -123,14 +123,16 @@ export type BotReadiness = "ready" | "starting" | "needs_setup" | "unverified"
 export type ConversationSummary = { conversation_id: string; title: string; owner: string | null; owner_epoch: number }
 /** Where a work stands in the signed DAG. */
 export type WorkState = "accepted" | "running" | "interrupting" | "finished" | "unverified"
-/** The phase recorded by a WorkProgress event. */
-export type WorkPhase = "started" | "running" | "interrupting" | "finishing"
+/** The phase recorded by a WorkProgress event. `waiting`: accepted, and held until another writer leaves its directory. */
+export type WorkPhase = "waiting" | "started" | "running" | "interrupting" | "finishing"
 /** A dispatch this device still carries: the target has not taken it, refused it, or was removed before saying. Not in the DAG yet. */
 export type DispatchState = "dispatch_waiting" | "dispatch_rejected" | "dispatch_unverified"
 /** A stop this device still carries: its device has not confirmed it, or the deadline passed. */
 export type StopState = "stop_waiting" | "stop_timed_out"
 export type WorkOutcome = "completed" | "failed" | "interrupted" | "rejected" | "unverified"
 export type ResolvedModel = { provider: ProviderId; model: string | null }
+/** A checkout its device made for one work: a git worktree at `worktree` on `branch`, from the repository holding `source`. The device never merges or removes it. */
+export type WorkIsolation = { kind: "worktree"; source: string; worktree: string; branch: string }
 type WorkFields = {
   work_id: string
   target?: InputTarget
@@ -163,6 +165,8 @@ type WorkRelations = {
   continues: string | null
   parent: string | null
   thread: string | null
+  /** Set when `cwd` is in a checkout made for this work alone. */
+  isolation?: WorkIsolation
   phase: WorkPhase | null
   /** When the target took it and, for a result the target reported, when it ended; both by the target's clock. */
   dispatched_at_ms: number | null

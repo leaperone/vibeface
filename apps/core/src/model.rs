@@ -87,6 +87,8 @@ impl TryFrom<String> for WorkKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkPhase {
+    /// Accepted, and held back until another writer leaves its directory.
+    Waiting,
     Started,
     Running,
     Interrupting,
@@ -948,6 +950,9 @@ pub enum EventBody {
         /// An existing App Server thread the prompt went into.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<String>,
+        /// Set when `cwd` is in a checkout the target made for this work alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation: Option<WorkIsolation>,
     },
     WorkProgress {
         work_id: String,
@@ -1376,6 +1381,20 @@ pub struct Notification {
     pub kind: String,
     pub text: String,
 }
+/// A checkout the target Node made so a work shares no directory with another writer. The Node
+/// never merges or removes it; the dispatching bot reviews `branch`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkIsolation {
+    /// A git worktree at `worktree` on the new branch `branch`, made from the HEAD of the
+    /// repository that holds `source`, the directory the work was dispatched for.
+    Worktree {
+        source: String,
+        worktree: String,
+        branch: String,
+    },
+}
+
 /// DAG projection of one `work_id`; the target Node's local state machine is the authority.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkProjection {
@@ -1395,6 +1414,8 @@ pub struct WorkProjection {
     pub parent: Option<String>,
     /// The existing thread a send went into; `thread_id` is the thread the work runs in.
     pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<WorkIsolation>,
     pub phase: Option<WorkPhase>,
     pub summary: String,
     pub thread_id: Option<String>,
@@ -1427,8 +1448,8 @@ impl WorkStatus {
             (Some(_), _) => Self::Finished,
             (None, _) if kind == WorkKind::Task => Self::Running,
             (None, Some(WorkPhase::Interrupting)) => Self::Interrupting,
+            (None, None | Some(WorkPhase::Waiting)) => Self::Accepted,
             (None, Some(_)) => Self::Running,
-            (None, None) => Self::Accepted,
         }
     }
 }

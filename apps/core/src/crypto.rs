@@ -1318,6 +1318,7 @@ mod tests {
                 continues: None,
                 parent: None,
                 thread: None,
+                isolation: None,
             },
             blobs: vec![],
         };

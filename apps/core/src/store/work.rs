@@ -185,6 +185,13 @@ fn save_run(connection: &Connection, record: &WorkRecord) -> Result<()> {
     Ok(())
 }
 
+/// Marks an accepted work that waits for another writer to leave its directory. It holds no
+/// reservation while it waits, so two waiting works never block each other; reserving its first
+/// native submission removes the mark.
+pub(super) fn wait_key(work_id: &str) -> String {
+    format!("work-resource-wait:{work_id}")
+}
+
 /// Applies one signal inside the caller's transaction; a finished result is admitted after the
 /// append, so it is inside the reporting turn's basis.
 pub(super) fn apply_signal_from(
@@ -199,6 +206,9 @@ pub(super) fn apply_signal_from(
     let mut record = load_run(connection, work_id)?.context("work not found")?;
     let event = transition(&mut record, signal);
     save_run(connection, &record)?;
+    if record.state.finished() {
+        connection.execute("DELETE FROM identity_meta WHERE key=?", [wait_key(work_id)])?;
+    }
     let mut receipt = None;
     if let Some(event) = event {
         let finished = match &event {
@@ -279,26 +289,31 @@ fn matching_admission_from(
         differ.join(", ")
     );
     Ok(Some(WorkAdmission {
-        spec: WorkSpec {
-            work_id: work.work_id,
-            conversation: work.conversation_id,
-            trigger: work.trigger,
-            target: work.target_node,
-            dispatcher: work.dispatcher,
-            call_ref: work.call_ref,
-            kind: work.kind,
-            model: work.model,
-            resolved: work.resolved,
-            cwd: work.cwd,
-            title: work.title,
-            prompt: work.prompt,
-            continues: work.continues,
-            parent: work.parent,
-            thread: work.thread,
-        },
+        spec: registered_spec(work),
         record,
         created: false,
     }))
+}
+
+/// The spec a work was registered with, as its `WorkDispatched` event keeps it.
+fn registered_spec(work: WorkProjection) -> WorkSpec {
+    WorkSpec {
+        work_id: work.work_id,
+        conversation: work.conversation_id,
+        trigger: work.trigger,
+        target: work.target_node,
+        dispatcher: work.dispatcher,
+        call_ref: work.call_ref,
+        kind: work.kind,
+        model: work.model,
+        resolved: work.resolved,
+        cwd: work.cwd,
+        title: work.title,
+        prompt: work.prompt,
+        continues: work.continues,
+        parent: work.parent,
+        thread: work.thread,
+    }
 }
 
 impl Store {
@@ -316,6 +331,19 @@ impl Store {
         network: &str,
         request: WorkRequest,
         proposed: ResolvedModel,
+        at: i64,
+    ) -> Result<WorkAdmission> {
+        self.accept_isolated_work(identity, network, request, proposed, None, at)
+    }
+
+    /// `isolation` describes the checkout `request.cwd` is in, when the Node made one for it.
+    pub fn accept_isolated_work(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        request: WorkRequest,
+        proposed: ResolvedModel,
+        isolation: Option<WorkIsolation>,
         at: i64,
     ) -> Result<WorkAdmission> {
         ensure!(
@@ -359,7 +387,14 @@ impl Store {
             !super::bots::bot_deleted_from(&tx, network, &spec.conversation)?,
             "the bot that dispatched this work was deleted"
         );
-        let (record, event) = accept(spec.clone(), at);
+        let (record, mut event) = accept(spec.clone(), at);
+        if let EventBody::WorkDispatched {
+            isolation: recorded,
+            ..
+        } = &mut event
+        {
+            *recorded = isolation;
+        }
         let work_id = record.work_id.clone();
         save_run(&tx, &record)?;
         log::append_from(
@@ -405,6 +440,96 @@ impl Store {
             apply_signal_from(&tx, &self.blob_dir, identity, network, work_id, signal, at)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// Keeps an accepted work waiting for its directory, with the dispatch arguments its later
+    /// start takes. The wait is journaled and shown once; asking again changes nothing.
+    pub(crate) fn hold_work_start(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        work_id: &str,
+        args: &serde_json::Value,
+        at: i64,
+    ) -> Result<WorkRecord> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = load_run(&tx, work_id)?.context("work not found")?;
+        let reserved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identity_meta WHERE key IN (?1,?2))",
+            params![
+                wait_key(work_id),
+                format!("work-native-submission:{work_id}")
+            ],
+            |row| row.get(0),
+        )?;
+        if reserved {
+            return Ok(record);
+        }
+        ensure!(
+            matches!(record.state, WorkState::Accepted),
+            "only a work that has not started waits for its directory"
+        );
+        tx.execute(
+            "INSERT INTO identity_meta(key,value) VALUES(?,?)",
+            params![
+                wait_key(work_id),
+                serde_json::json!({"since_ms":at,"args":args}).to_string()
+            ],
+        )?;
+        let (record, _) = apply_signal_from(
+            &tx,
+            &self.blob_dir,
+            identity,
+            network,
+            work_id,
+            Signal::Waiting,
+            at,
+        )?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    pub(crate) fn work_waits(&self, work_id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM identity_meta m JOIN work_runs r ON r.work_id=?1
+             WHERE m.key=?2 AND r.state='accepted')",
+            params![work_id, wait_key(work_id)],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The works waiting for their directory, longest first, each with the thread it continues
+    /// in and its start arguments.
+    pub(crate) fn waiting_works(
+        &self,
+        network: &str,
+    ) -> Result<Vec<(WorkSpec, Option<String>, serde_json::Value)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT r.work_id,m.value FROM work_runs r JOIN identity_meta m
+                ON m.key='work-resource-wait:'||r.work_id
+             WHERE r.state='accepted' ORDER BY m.rowid",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut waiting = Vec::with_capacity(rows.len());
+        for (work_id, held) in rows {
+            let Some(work) = reduce::work_from(&self.connection, network, &work_id)? else {
+                continue;
+            };
+            let thread = match &work.continues {
+                Some(original) => reduce::work_from(&self.connection, network, original)?
+                    .and_then(|original| original.thread_id),
+                None => None,
+            };
+            let mut held: serde_json::Value = serde_json::from_str(&held)?;
+            waiting.push((registered_spec(work), thread, held["args"].take()));
+        }
+        Ok(waiting)
     }
 
     /// The user's signed choice for a result its device cannot vouch for, written by whichever

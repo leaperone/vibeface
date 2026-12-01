@@ -138,6 +138,7 @@ fn owner_only_writes_follow_the_owner_their_author_knew() -> Result<()> {
                 continues: None,
                 parent: None,
                 thread: None,
+                isolation: None,
             },
             vec![],
             1,

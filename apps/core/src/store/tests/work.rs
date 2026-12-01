@@ -541,6 +541,7 @@ fn open_works_list_only_what_still_wants_the_user() -> Result<()> {
             continues: None,
             parent: None,
             thread: None,
+            isolation: None,
 
             model: None,
 

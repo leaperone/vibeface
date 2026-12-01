@@ -538,6 +538,7 @@ fn maximal_signed_work_events_measure_the_complete_history_response() -> Result<
             continues: None,
             parent: None,
             thread: None,
+            isolation: None,
         },
         EventBody::WorkProgress {
             work_id: "maximal-work".into(),

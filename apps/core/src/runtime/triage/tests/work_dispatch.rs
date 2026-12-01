@@ -1248,3 +1248,260 @@ async fn a_work_runs_on_the_provider_it_names() -> Result<()> {
     })
     .await
 }
+
+/// A Codex bot in a running turn on `node`, dispatching new works into `cwd`.
+async fn dispatching_into(
+    node: &Arc<Runtime>,
+    admin: &LocalIdentity,
+    dir: &Path,
+    message: &str,
+) -> Result<(crate::runtime::AgentAccess, String)> {
+    with_agent(node);
+    node.settings.lock().unwrap().roots = vec![dir.canonicalize()?];
+    let network = node.network_id().await?;
+    let (trigger, attempt) = start_reply(node, admin, message).await?;
+    let access = crate::runtime::AgentAccess::ReadOnly {
+        network_id: network,
+        conversation_id: "c".into(),
+    };
+    let access = node
+        .manager_access_fixture(message, access, &attempt, &trigger, Provider::Codex)
+        .await?;
+    connected(node).await;
+    Ok((access, attempt))
+}
+
+async fn until_state(
+    node: &Runtime,
+    work_id: &str,
+    reached: impl Fn(&crate::work::WorkState) -> bool,
+) -> Result<crate::work::WorkState> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = super::super::test_support::state(node, work_id).await?;
+            if reached(&state) {
+                return Ok(state);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+fn sent(seen: &std::sync::Mutex<Vec<Value>>, method: &str) -> Vec<Value> {
+    (seen.lock().unwrap().iter())
+        .filter(|request| request["method"] == method)
+        .cloned()
+        .collect()
+}
+
+/// A work whose directory another writer uses is accepted and waits: it shows as waiting, is
+/// not written off when its send window passes, ends at once when stopped, and starts once,
+/// longest waiting first, when the writer ends.
+#[tokio::test]
+async fn a_work_waits_for_its_directory_and_starts_when_its_writer_ends() -> Result<()> {
+    use crate::work::WorkState;
+    let (node, admin, dir) = node().await?;
+    let cwd = dir.canonicalize()?.display().to_string();
+    let (server, seen, _) = codex_fixture(&named_socket(&node), &[]).await?;
+    let result = async {
+        bot(&node, &admin, "c", "Bot", &[]).await?;
+        let network = node.network_id().await?;
+        let (access, _) = dispatching_into(&node, &admin, &dir, "m1").await?;
+        let dispatch = |call: &str| {
+            let args = json!({"prompt":"p","call_ref":call,"agent":"codex","cwd":cwd,"title":"t"});
+            node.tool(access.clone(), "dispatch_work", args)
+        };
+        let id = |work: &Value| work["work_id"].as_str().map(str::to_owned).context("work");
+        let first = dispatch("first").await?;
+        assert!(first["state"]["state"] == "running", "{first}");
+        let second = dispatch("second").await?;
+        let stopped = dispatch("stopped").await?;
+        let third = dispatch("third").await?;
+        for waiting in [&second, &stopped, &third] {
+            assert_eq!(waiting["state"]["state"], "accepted", "{waiting}");
+            assert_eq!(waiting["waiting"], "resource_conflict", "{waiting}");
+            assert_eq!(waiting["may_send"], false, "{waiting}");
+            assert_eq!(waiting["call_record"]["confirmation"], "pending", "{waiting}");
+        }
+        let (first, second, stopped, third) =
+            (id(&first)?, id(&second)?, id(&stopped)?, id(&third)?);
+        assert_eq!(dispatch("second").await?["waiting"], "resource_conflict");
+        let shown = node
+            .tool(access.clone(), "work_status", json!({"work_id":second}))
+            .await?;
+        assert_eq!(
+            (&shown["state"], &shown["phase"], &shown["summary"]),
+            (
+                &json!("accepted"),
+                &json!("waiting"),
+                &json!("等待正在使用的工作目录释放")
+            )
+        );
+        let waits = {
+            let (network, second) = (network.clone(), second.clone());
+            node.store
+                .call("triage.test.waiting_progress", move |store| {
+                    Ok(crate::store::context_after(&store.connection, &network, "c", None, &VersionVector::new())?
+                        .events
+                        .iter()
+                        .filter(|event| matches!(&event.event.body, EventBody::WorkProgress { work_id, phase: crate::model::WorkPhase::Waiting, .. } if *work_id == second))
+                        .count())
+                })
+                .await?
+        };
+        assert_eq!(waits, 1, "the wait is journaled once");
+
+        // No send window runs while a work waits.
+        node.store
+            .call("triage.test.expire_windows", |store| {
+                store
+                    .connection
+                    .execute("UPDATE work_runs SET send_by_ms=0", [])?;
+                Ok(())
+            })
+            .await?;
+        node.reconcile_works(&network).await?;
+        node.start_waiting_works(&network).await?;
+        for waiting in [&second, &stopped, &third] {
+            assert_eq!(
+                super::super::test_support::state(&node, waiting).await?,
+                WorkState::Accepted
+            );
+        }
+        assert_eq!(sent(&seen, "turn/start").len(), 1, "nothing was sent for them");
+
+        let interrupted = node
+            .tool(access.clone(), "interrupt_work", json!({"work_id":stopped}))
+            .await?;
+        assert_eq!(interrupted["call_record"]["execution"], "applied", "{interrupted}");
+        assert_eq!(
+            super::super::test_support::state(&node, &stopped).await?,
+            WorkState::Finished {
+                outcome: crate::model::WorkOutcome::Rejected
+            },
+            "a stop ends a waiting work at once"
+        );
+
+        let turn = |state: WorkState| state.handle().map(|handle| handle.turn_id.clone());
+        let ended = |turn_id: String| crate::work::Signal::TurnCompleted {
+            turn_id,
+            status: vibeface_bridge::turn::TurnStatus::Completed,
+            text: "done".into(),
+            error: None,
+        };
+        let first_turn = turn(super::super::test_support::state(&node, &first).await?)
+            .context("the first work's turn")?;
+        node.signal_work(&network, &first, ended(first_turn)).await?;
+        node.start_waiting_works(&network).await?;
+        let running =
+            until_state(&node, &second, |state| matches!(state, WorkState::Running { .. })).await?;
+        assert_eq!(
+            super::super::test_support::state(&node, &third).await?,
+            WorkState::Accepted,
+            "the later work keeps waiting behind the earlier one"
+        );
+        let starts = sent(&seen, "turn/start");
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[1]["params"]["clientUserMessageId"], json!(second));
+        assert_eq!(starts[1]["params"]["approvalPolicy"], "never");
+        let record = {
+            let second = second.clone();
+            node.store
+                .call("triage.test.work_record", move |store| {
+                    store.work_record(&second)
+                })
+                .await?
+                .context("the started work")?
+        };
+        assert!(record.send_by_ms > now_ms(), "its send window began at its start");
+        let shown = node
+            .tool(access.clone(), "work_status", json!({"work_id":second}))
+            .await?;
+        assert_eq!((&shown["state"], &shown["phase"]), (&json!("running"), &json!("started")));
+
+        node.signal_work(&network, &second, ended(turn(running).context("turn")?))
+            .await?;
+        node.start_waiting_works(&network).await?;
+        until_state(&node, &third, |state| matches!(state, WorkState::Running { .. })).await?;
+        assert_eq!(sent(&seen, "turn/start").len(), 3, "each waiting work starts once");
+        assert_eq!(sent(&seen, "thread/start").len(), 3);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    server.abort();
+    cleanup(node, dir).await?;
+    result
+}
+
+#[tokio::test]
+async fn a_waiting_work_survives_a_restart_and_starts_afterwards() -> Result<()> {
+    use crate::work::WorkState;
+    let (node, admin, dir) = node().await?;
+    let cwd = dir.canonicalize()?.display().to_string();
+    let (server, seen, _) = codex_fixture(&named_socket(&node), &[]).await?;
+    let before = async {
+        bot(&node, &admin, "c", "Bot", &[]).await?;
+        let (access, attempt) = dispatching_into(&node, &admin, &dir, "m1").await?;
+        let dispatch = |call: &str| {
+            let args = json!({"prompt":"p","call_ref":call,"agent":"codex","cwd":cwd,"title":"t"});
+            node.tool(access.clone(), "dispatch_work", args)
+        };
+        let first = dispatch("first").await?;
+        let second = dispatch("second").await?;
+        assert_eq!(second["waiting"], "resource_conflict", "{second}");
+        node.finish_manager_attempt(&attempt).await;
+        let id = |work: &Value| work["work_id"].as_str().map(str::to_owned).context("work");
+        Ok::<_, anyhow::Error>((id(&first)?, id(&second)?))
+    }
+    .await;
+    let network = node.network_id().await?;
+    node.shutdown().await;
+    drop(node);
+    let reopened = Arc::new(Runtime::reopen(&dir).await?);
+    let result = async {
+        let (first, second) = before?;
+        with_agent(&reopened);
+        reopened.settings.lock().unwrap().roots = vec![dir.canonicalize()?];
+        connected(&reopened).await;
+        reopened.reconcile_works(&network).await?;
+        reopened.start_waiting_works(&network).await?;
+        assert_eq!(
+            super::super::test_support::state(&reopened, &second).await?,
+            WorkState::Accepted,
+            "it still waits behind the running work"
+        );
+        let turn = until_state(&reopened, &first, |state| {
+            matches!(state, WorkState::Running { .. })
+        })
+        .await?
+        .handle()
+        .map(|handle| handle.turn_id.clone())
+        .context("the first work's turn")?;
+        reopened
+            .signal_work(
+                &network,
+                &first,
+                crate::work::Signal::TurnCompleted {
+                    turn_id: turn,
+                    status: vibeface_bridge::turn::TurnStatus::Completed,
+                    text: "done".into(),
+                    error: None,
+                },
+            )
+            .await?;
+        reopened.start_waiting_works(&network).await?;
+        until_state(&reopened, &second, |state| {
+            matches!(state, WorkState::Running { .. })
+        })
+        .await?;
+        let starts = sent(&seen, "turn/start");
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[1]["params"]["clientUserMessageId"], json!(second));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    server.abort();
+    cleanup(reopened, dir).await?;
+    result
+}
