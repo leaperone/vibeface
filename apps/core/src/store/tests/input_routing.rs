@@ -479,6 +479,7 @@ fn native_targets_require_one_exact_work_or_one_shared_task_target() -> Result<(
                 attachments: vec![],
                 report_results: Some(true),
                 attestation: None,
+                quotes: None,
             },
         )?;
         origin.append_event(&net.a, &net.network, "c", input, vec![], 5)?;
@@ -1155,6 +1156,7 @@ fn reply_targets_follow_winning_rows_and_ranked_steers_in_any_order() -> Result<
                     attachments: vec![],
                     report_results: Some(true),
                     attestation: None,
+                    quotes: None,
                 },
             )
         };

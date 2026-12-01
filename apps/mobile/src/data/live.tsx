@@ -193,7 +193,7 @@ function Live({ children }: { children: ReactNode }) {
       return detail ? { ...message, detail } : message
     })
     for (const reply of shared.interrupted) messages.push({ message_id: `interrupted:${reply.trigger}`, event_hash: `interrupted:${reply.trigger}`, role: 'assistant', text: reply.text, created_at_ms: Date.now(), state: 'interrupted' })
-    for (const item of pending) if (!data.messages.some((message) => message.message_id === item.message_id)) messages.push({ message_id: item.message_id, event_hash: item.message_id, role: 'user', text: item.text, created_at_ms: item.created_at_ms, state: 'sending' })
+    for (const item of pending) if (!data.messages.some((message) => message.message_id === item.message_id)) messages.push({ message_id: item.message_id, event_hash: item.message_id, role: 'user', text: item.text, created_at_ms: item.created_at_ms, state: 'sending', ...(item.quotes ? { quotes: item.quotes } : {}) })
     if (live) messages.push({ message_id: `live:${live.key}`, event_hash: `live:${live.key}`, role: 'assistant', text: live.text, created_at_ms: Date.now(), state: 'streaming', in_reply_to: liveTrigger })
     const stopJob = jobs.find((job) => data.scheduler?.capabilities?.cancel === true && inJobGroup('stoppable', job.state))
     conversations[conversationId] = {

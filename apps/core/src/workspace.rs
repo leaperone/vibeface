@@ -46,6 +46,7 @@ pub(crate) fn input_event_body(
         text,
         attachments,
         report_results,
+        quotes,
     } = input;
     crate::model::EventBody::InputPosted {
         message_id: message_id.clone(),
@@ -56,6 +57,7 @@ pub(crate) fn input_event_body(
         text: text.clone(),
         attachments: attachments.clone(),
         report_results: Some(*report_results),
+        quotes: quotes.clone(),
         attestation,
     }
 }
@@ -164,6 +166,7 @@ mod tests {
             text: "hi".into(),
             attachments: vec![],
             report_results: true,
+            quotes: None,
         };
         assert_eq!(parse_message_input(&envelope)?, expected);
         assert_eq!(envelope, original);
@@ -298,6 +301,7 @@ mod tests {
                 text: " ".into(),
                 attachments: vec![],
                 report_results: true,
+                quotes: None,
             };
             let body = input_event_body(&input, None);
             assert_eq!(

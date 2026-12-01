@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { awaitsDevice, botReach, botCanSend, canRetryJob, inputEventBody, inputTargetKey, inputTaskCommand, inputIntentLabel, inputIntents, runtimeLabel, canSend, composerHint, isQueuedReceipt, isSubmitKey, prepareSend, starterExamples, promptIntent, replyStatusLabel, retryText, reachDevice } from './protocol.ts'
+import { awaitsDevice, botReach, botCanSend, canRetryJob, inputEventBody, inputTargetKey, inputTaskCommand, inputIntentLabel, inputIntents, runtimeLabel, canSend, composerHint, isQueuedReceipt, isSubmitKey, prepareSend, starterExamples, promptIntent, quotePreview, replyStatusLabel, retryText, reachDevice } from './protocol.ts'
 import type { ManagerJob, TurnRuntime } from '../workspace/types.ts'
 import { parseInputReceipt, parseMessageRequest, parseNodes, parsePendingMessage, parseTurnRuntime, parseWorkspaceCommand, parseWorkspaceCommandNotSaved, parseWorkspaceHistory, parseWorkspaceState, record } from '../workspace/model.ts'
 import { enqueue, type OutboxItem, type OutboxRecord } from '../lib/outbox.ts'
+import { decodeOutbox } from '../workspace/outbox-codec.ts'
 
 const prepareMainSend = (input: Omit<Parameters<typeof prepareSend>[0], 'target' | 'sequence'>) => prepareSend({ ...input, target: { kind: 'bot_main', bot_id: 'bot' }, sequence: 1 })
 
@@ -240,6 +241,34 @@ test('new draft defaults become explicit signed booleans, and false survives dur
     assert.deepEqual(retried.body, prepared.body)
     assert.deepEqual((await store.all())[0], item)
   }
+})
+
+test('a quote is signed after report_results, survives the outbox and is absent when there is none', () => {
+  const plain = prepareMainSend({ conversationId: 'chat', text: '好的' })
+  assert.equal(plain.ok, true)
+  if (!plain.ok) return
+  assert.equal('quotes' in plain.body, false)
+  assert.equal('quotes' in inputEventBody(plain.body), false)
+  const prepared = prepareMainSend({ conversationId: 'chat', text: '就按这个改', quotes: 'earlier' })
+  assert.equal(prepared.ok, true)
+  if (!prepared.ok) return
+  assert.equal(prepared.pending.quotes, 'earlier')
+  assert.equal(prepared.body.quotes, 'earlier')
+  const signed = Object.keys(inputEventBody(prepared.body))
+  assert.deepEqual(signed.slice(-2), ['report_results', 'quotes'])
+  const key = `${'a'.repeat(64)}.${'b'.repeat(64)}:message:${prepared.pending.message_id}`
+  const stored = { key, method: 'message', scope_id: 'chat', created_at_ms: 1, delivery: 'saved', params: { ...prepared.body, attestation: { device_id: 'b'.repeat(64), signature: '0'.repeat(128) } } }
+  const restored = parsePendingMessage(decodeOutbox(structuredClone(stored), key))
+  assert.equal(restored.quotes, 'earlier')
+  assert.deepEqual(inputEventBody(parseMessageRequest(stored.params)), inputEventBody(prepared.body))
+})
+
+test('a quote previews the loaded original first, then the Node excerpt, then only that it quotes one', () => {
+  const original = { role: 'assistant', text: '原文' }
+  assert.equal(quotePreview({}, () => original), undefined)
+  assert.deepEqual(quotePreview({ quotes: 'a', quoted: { role: 'user', text: '摘录' } }, () => original), { role: 'assistant', sender: undefined, text: '原文', loaded: true })
+  assert.deepEqual(quotePreview({ quotes: 'a', quoted: { role: 'user', text: '摘录' } }, () => undefined), { role: 'user', text: '摘录', loaded: false })
+  assert.deepEqual(quotePreview({ quotes: 'a' }, () => undefined), { loaded: false })
 })
 
 test('untyped message, queued input and history boundaries require explicit report_results booleans', () => {

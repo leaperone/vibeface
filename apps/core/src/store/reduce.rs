@@ -143,11 +143,12 @@ pub(crate) fn apply(
             text: body,
             attachments,
             report_results,
+            quotes,
             ..
         } => {
             let changed = connection.execute(
-                "INSERT INTO messages(network_id,conversation_id,message_id,event_hash,rank,author,role,text,created_at_ms,report_results,attachments,target) VALUES(?,?,?,?,?,?,'user',?,?,?,?,?) ON CONFLICT(network_id,conversation_id,message_id) DO UPDATE SET event_hash=excluded.event_hash,rank=excluded.rank,author=excluded.author,role=excluded.role,text=excluded.text,created_at_ms=excluded.created_at_ms,in_reply_to=excluded.in_reply_to,status=excluded.status,failure=excluded.failure,report_results=excluded.report_results,answers=excluded.answers,attachments=excluded.attachments,sender=excluded.sender,target=excluded.target WHERE excluded.rank<rank",
-                params![network,scope,message_id,hash,rank,event.body.attestation().expect("validated input signature").device_id,body,event.created_at_ms,report_results,serde_json::to_string(attachments)?,serde_json::to_string(target)?],
+                "INSERT INTO messages(network_id,conversation_id,message_id,event_hash,rank,author,role,text,created_at_ms,report_results,attachments,target,quotes) VALUES(?,?,?,?,?,?,'user',?,?,?,?,?,?) ON CONFLICT(network_id,conversation_id,message_id) DO UPDATE SET event_hash=excluded.event_hash,rank=excluded.rank,author=excluded.author,role=excluded.role,text=excluded.text,created_at_ms=excluded.created_at_ms,in_reply_to=excluded.in_reply_to,status=excluded.status,failure=excluded.failure,report_results=excluded.report_results,answers=excluded.answers,attachments=excluded.attachments,sender=excluded.sender,target=excluded.target,quotes=excluded.quotes WHERE excluded.rank<rank",
+                params![network,scope,message_id,hash,rank,event.body.attestation().expect("validated input signature").device_id,body,event.created_at_ms,report_results,serde_json::to_string(attachments)?,serde_json::to_string(target)?,quotes],
             )?;
             if changed != 0 {
                 super::workspace::refresh_reply_targets(connection, network, scope, message_id)?;
@@ -167,7 +168,7 @@ pub(crate) fn apply(
             ..
         } => {
             let changed = connection.execute(
-                "INSERT INTO messages(network_id,conversation_id,message_id,event_hash,rank,author,role,text,created_at_ms,in_reply_to,status,failure,report_results,answers,attachments) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(network_id,conversation_id,message_id) DO UPDATE SET event_hash=excluded.event_hash,rank=excluded.rank,author=excluded.author,role=excluded.role,text=excluded.text,created_at_ms=excluded.created_at_ms,in_reply_to=excluded.in_reply_to,status=excluded.status,failure=excluded.failure,report_results=excluded.report_results,answers=excluded.answers,attachments=excluded.attachments,sender=excluded.sender,target=excluded.target WHERE excluded.rank<rank",
+                "INSERT INTO messages(network_id,conversation_id,message_id,event_hash,rank,author,role,text,created_at_ms,in_reply_to,status,failure,report_results,answers,attachments) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(network_id,conversation_id,message_id) DO UPDATE SET event_hash=excluded.event_hash,rank=excluded.rank,author=excluded.author,role=excluded.role,text=excluded.text,created_at_ms=excluded.created_at_ms,in_reply_to=excluded.in_reply_to,status=excluded.status,failure=excluded.failure,report_results=excluded.report_results,answers=excluded.answers,attachments=excluded.attachments,sender=excluded.sender,target=excluded.target,quotes=excluded.quotes WHERE excluded.rank<rank",
                 params![
                     network,
                     scope,

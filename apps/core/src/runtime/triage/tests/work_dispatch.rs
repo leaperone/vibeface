@@ -503,6 +503,7 @@ async fn sends_reach_the_users_own_codex_only_for_threads_found_there() -> Resul
         let input = SteerInput {
             text: "more".into(),
             files: Vec::new(),
+            quoted: None,
         };
         assert_eq!(
             node.codex.send_turn(&into, "steer-1", &input).await,

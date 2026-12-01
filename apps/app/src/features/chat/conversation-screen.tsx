@@ -40,6 +40,7 @@ import './chat.css'
 import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { HistoryControls } from './history-controls'
 import { ReplyPresenceLine } from './elements/reply-presence'
+import { QuoteBar } from './elements/quote'
 import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 
 const emptyList: never[] = []
@@ -71,6 +72,8 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const [drafts, setDrafts] = useState<Map<string, string>>(() => { const stored = draftStorage.readStorage(draftKey, {}); return stored && typeof stored === 'object' && !Array.isArray(stored) ? new Map(Object.entries(stored).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : new Map() })
   const [sendError, setSendError] = useState<unknown>(null)
   const [files, setFiles] = useState<File[]>([])
+  // The message the next send replies to; it belongs to this chat and clears once a send carrying it is saved.
+  const [quoting, setQuoting] = useState<ChatMessage | null>(null)
   const [selectedMainTarget, setSelectedTarget] = useState('main')
   const selectedTarget = routeRoutine ? `routine:${routeRoutine}` : selectedMainTarget
   const [activityOpen, setActivityOpen] = useState(false)
@@ -185,7 +188,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   }
   entries.push(...timeline.rest)
   for (const reply of workspace.interrupted) if (!reply.after || !data?.messages.some((message) => message.message_id === reply.after)) entries.push(pendingRow(interruptedRow(reply)))
-  for (const pending of pendingMessages) if (!data?.messages.some((message) => message.message_id === pending.message_id)) entries.push(pendingRow({ message_id: pending.message_id, event_hash: pending.message_id, role: 'user', text: pending.text, created_at_ms: pending.created_at_ms, state: 'sending' }))
+  for (const pending of pendingMessages) if (!data?.messages.some((message) => message.message_id === pending.message_id)) entries.push(pendingRow({ message_id: pending.message_id, event_hash: pending.message_id, role: 'user', text: pending.text, created_at_ms: pending.created_at_ms, state: 'sending', ...(pending.quotes ? { quotes: pending.quotes } : {}) }))
   for (const progress of live) entries.push(pendingRow({ message_id: progress.key, event_hash: progress.key, role: 'assistant', text: progress.text, created_at_ms: 0, state: 'streaming' }))
 
   const owner = data?.conversation?.owner
@@ -257,7 +260,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   // This screen stays mounted, hidden, on other routes, so leaving this chat or route closes the drawer and drops its focus return.
   useEffect(() => { setActivityOpen(false); activityFrom.current = null }, [conversationId, pathname])
   // Picked files belong to the bot they were picked for.
-  useEffect(() => { setSendError(null); setFiles([]); setSelectedTarget('main') }, [conversationId])
+  useEffect(() => { setSendError(null); setFiles([]); setQuoting(null); setSelectedTarget('main') }, [conversationId])
   useEffect(() => { if (routeRoutine) setSelectedTarget('main') }, [routeRoutine])
   const location = useHistoryLocation({ workspace, active, focus: routeRoutine ? null : routeMessage, found: entries.some((entry) => entry.key === routeMessage || 'message' in entry && entry.message.message_id === routeMessage) })
   // Nothing pushes a device's bot readiness, so while a device that could reply to an open bot is not ready, read it again every 10s, or every 2s while it starts.
@@ -291,6 +294,11 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   }
   const setText = (value: string) => setDrafts((current) => { const next = new Map(current).set(conversationId, value); draftStorage.writeStorage(draftKey, Object.fromEntries(next)); return next })
   const welcome = useFirstCooperation(webPlatform.storage, { networkId: ready?.principal.network_id ?? '', deviceId: ready?.principal.device_id ?? '', botId: bot?.bot_id ?? '' }, Boolean(active && !routeRoutine && data?.history.messages.complete && !entries.length))
+  const quote = (message: ChatMessage) => {
+    setQuoting(message)
+    // The menu hands focus back to the message as it closes; the composer takes it after.
+    setTimeout(() => document.getElementById('message-text')?.focus())
+  }
   const chooseFirst = (example: string) => { if (text.trim() || files.length) return; setText(example); welcome.dismiss(); document.getElementById('message-text')?.focus() }
 
   if (missing) return <section className="conversation-screen" aria-label="对话"><Chat key="missing" entries={[]} empty={<NoBot />} /></section>
@@ -309,13 +317,14 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
 
   if (data && historySections.some((section) => !data.history[section].complete)) entries.unshift({ key: 'history-controls', node: <HistoryControls key={`${workspace.generation}:${conversationId}`} workspace={workspace} /> })
   return (
-    <section className="conversation-screen" aria-label="对话">
+    <section className="conversation-screen" aria-label="对话" onKeyDown={(event) => { if (event.key === 'Escape' && quoting && !event.defaultPrevented && event.target instanceof HTMLElement && event.target.id === 'message-text') { event.preventDefault(); setQuoting(null) } }}>
       {history}
       {location.kind !== 'found' ? <div role="status" className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-2 px-4 py-2 text-sm text-secondary"><p>{location.text}</p>{location.kind === 'failed' ? <Button type="button" variant="secondary" size="sm" onClick={location.retry}>重新定位原记录</Button> : null}</div> : null}
       {routeRoutine && bot ? <RoutineRecord workspace={workspace} botId={bot.bot_id} trigger={routeRoutine} notificationId={routeNotification} /> : <Chat
         key={conversationId}
         entries={entries}
         remember
+        onQuote={inputTarget ? quote : undefined}
         focus={routeMessage ?? undefined}
         empty={bot ? <div className="mx-auto my-auto grid w-full min-w-0 max-w-md justify-items-center gap-4 px-4 py-12 text-center">
           <BotFace bot={bot} mood={botMood(bot, workspace)} size={96} />
@@ -347,7 +356,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
       />}
       {bot && inputTarget ? <PromptInput
         id="message-text"
-        above={!workspace.connectionOnline ? <ConnectionNotice /> : null}
+        above={!workspace.connectionOnline || quoting ? <>{!workspace.connectionOnline ? <ConnectionNotice /> : null}{quoting ? <QuoteBar message={quoting} botName={bot.name} onCancel={() => { setQuoting(null); document.getElementById('message-text')?.focus() }} /> : null}</> : null}
         value={text}
         hint={notice}
         reason={reason}
@@ -365,8 +374,8 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
           if (savingDrafts.current.has(submittedDraft)) return
           savingDrafts.current.add(submittedDraft)
           setSendError(null)
-          const submittedFiles = files
-          workspace.sendMessage(text, submittedFiles, undefined, { target: inputTarget, intent, conversation_id: conversationId, supersede: true, onSaved: (input) => { if (!workspace.isCurrent() || latest.current.conversationId !== conversationId || latest.current.view !== "chat" || draftRef.current !== submittedDraft) return; if (input.target.kind === "task" || input.target.kind === "channel_task") void navigate({ to: "/tasks/$taskId", params: { taskId: input.target.task_id } }) } }).then((sent) => { if (sent && workspace.isCurrent()) { if (latest.current.conversationId !== conversationId || draftRef.current === submittedDraft) clearSentDraft(conversationId, text); if (draftRef.current === submittedDraft) { setFiles((current) => current === submittedFiles ? [] : current) } } }).catch(setSendError).finally(() => { savingDrafts.current.delete(submittedDraft) })
+          const submittedFiles = files, submittedQuote = quoting?.message_id
+          workspace.sendMessage(text, submittedFiles, undefined, { target: inputTarget, intent, conversation_id: conversationId, supersede: true, quotes: submittedQuote, onSaved: (input) => { if (!workspace.isCurrent() || latest.current.conversationId !== conversationId || latest.current.view !== "chat" || draftRef.current !== submittedDraft) return; if (input.target.kind === "task" || input.target.kind === "channel_task") void navigate({ to: "/tasks/$taskId", params: { taskId: input.target.task_id } }) } }).then((sent) => { if (sent && workspace.isCurrent()) { if (latest.current.conversationId !== conversationId || draftRef.current === submittedDraft) clearSentDraft(conversationId, text); if (draftRef.current === submittedDraft) { setFiles((current) => current === submittedFiles ? [] : current) } if (submittedQuote) setQuoting((current) => current?.message_id === submittedQuote ? null : current) } }).catch(setSendError).finally(() => { savingDrafts.current.delete(submittedDraft) })
         }}
       >
         <InlineError error={sendError} className="basis-full" />

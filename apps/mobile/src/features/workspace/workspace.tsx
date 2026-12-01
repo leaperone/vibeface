@@ -7,7 +7,7 @@ import { AppState, Pressable, ScrollView, View } from 'react-native'
 import { KeyboardAwareScrollView, KeyboardStickyView, type KeyboardAwareScrollViewRef } from 'react-native-keyboard-controller'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { messageOf } from '@vibeface/client/lib/node.ts'
-import { inputTargetKey, promptIntent, sameTarget } from '@vibeface/client/chat/protocol.ts'
+import { inputTargetKey, promptIntent, quotePreview, sameTarget } from '@vibeface/client/chat/protocol.ts'
 import { networkKey, newId, storageOf } from '@vibeface/client/workspace/storage.ts'
 import type { ContextProjection, InputTarget, PendingMessage, ScopeContext, WorkspaceChannel, WorkspaceCommand, WorkspaceHistory, WorkspaceTask } from '@vibeface/client/workspace/types.ts'
 import { contextSourceLabels, contextSourceSummary, inputReceiptDescriptor, pendingInputLabel, workspaceTaskGroup, workspaceTaskStateDescriptor } from '@vibeface/client/workspace/presentation.ts'
@@ -26,6 +26,7 @@ import type { ChatMessage } from '@/data/types'
 import { Composer } from '@/features/chat/composer'
 import { MessageAttachments } from '@/features/chat/attachments'
 import { MessageActions } from '@/features/chat/message-actions'
+import { QuoteBar, QuotedLine } from '@/features/chat/quote'
 import { ResultFeedback } from '@/features/chat/result-feedback'
 import { SendPreparation, type SendPreparationState } from '@/features/chat/send-preparation'
 import { useChatDraft } from '@/features/chat/use-chat-draft'
@@ -365,6 +366,9 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   currentDraft.current = draftKey
   const phase = useSyncExternalStore(workspaceSendActivity.subscribe, () => workspaceSendActivity.phase(draftKey))
   const [preparation, setPreparation] = useState<{ scope: string; state: SendPreparationState } | null>(null)
+  // The message the next send replies to, kept with the draft it was chosen for.
+  const [quoteState, setQuoteState] = useState<{ scope: string; message: ChatMessage } | null>(null)
+  const quoting = quoteState?.scope === draftKey ? quoteState.message : null
   const preparationState = phase === 'saving' ? { kind: 'saving' } satisfies SendPreparationState : phase === 'preparing' ? preparation?.scope === draftKey ? preparation.state : { kind: 'preparing' } satisfies SendPreparationState : null
   const read = async (mode: 'refresh' | 'older' | 'reload' = 'refresh') => {
     const live = latest.current
@@ -443,10 +447,9 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   const posted = new Set(history?.events.flatMap((event) => event.body.type === 'input_posted' ? [event.body.message_id] : []) ?? [])
   const active = task && ['running', 'update_pending'].includes(task.state)
   const control = (action: 'continue' | 'defer' | 'cancel') => run(action, async () => { if (task) await shared.workspaceCommand({ kind: 'control_task', task_id: task.task_id, expected_revision: task.revision, action }); await read() })
-  const quote = (message: ChatMessage) => {
-    const content = [message.text, ...(message.attachments ?? []).map(file => `附件：${file.name}`)].filter(Boolean).join('\n')
-    draft.changeText(`${draft.text}${draft.text ? '\n\n' : ''}${content.split('\n').map(line => `> ${line}`).join('\n')}\n\n`)
-  }
+  const quote = (message: ChatMessage) => setQuoteState({ scope: draftKey, message })
+  // Only a message of the conversation this page sends to can be quoted; a quote previews it while it is loaded here.
+  const loadedMessages = new Map((history?.events ?? []).flatMap((event) => event.body.type === 'input_posted' || event.body.type === 'message_posted' ? [[event.body.message_id, { role: event.body.type === 'input_posted' ? 'user' : event.body.role, text: event.body.text }] as const] : []))
   const attachments = (files: NonNullable<ChatMessage['attachments']>, id: string) => <MessageAttachments files={files} scope={JSON.stringify([draftScope.networkId, draftScope.deviceId, id])} read={(file, offset) => shared.readArtifactBytes(file.hash, offset, id)} conversationId={id} />
   const send = async () => {
     const activity = workspaceSendActivity.acquire(draftKey)
@@ -473,10 +476,12 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
       })
       if (!current()) return
       activity.saving()
+      const quotes = quoting?.message_id
       const saved = await shared.sendMessage(prepared.snapshot.text, prepared.uploads, undefined, {
-        target, intent: promptIntent(prepared.snapshot.text), conversation_id: bot.conversation_id, supersede: true,
+        target, intent: promptIntent(prepared.snapshot.text), conversation_id: bot.conversation_id, supersede: true, quotes,
         ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
         onSaved: input => {
+          if (quotes) setQuoteState(current => current?.message.message_id === quotes ? null : current)
           // Clearing belongs to the captured durable draft even when saving selects a newly created task.
           savedDraft = draft.clear(prepared.snapshot).then(cleared => {
             if (!cleared || savedSelection !== selectionRevision.current || !current()) return cleared
@@ -510,7 +515,8 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
         let content = null
         if (body.type === 'input_posted' || body.type === 'message_posted') {
           const message: ChatMessage = { message_id: body.message_id, event_hash: event.event_hash, created_at_ms: event.created_at_ms, role: body.type === 'input_posted' ? 'user' : body.role, text: body.text, attachments: body.attachments }
-          content = <View className={cn('gap-2', body.type === 'input_posted' ? 'max-w-[90%] self-end rounded-panel bg-surface-muted px-4 py-3' : 'w-full')}><Text className="text-sm text-muted">{speaker}</Text>{body.text ? body.type === 'input_posted' ? <Text selectable>{body.text}</Text> : <Markdown text={body.text} /> : null}{body.attachments?.length ? attachments(body.attachments, event.scope_id) : null}<MessageActions message={message} onQuote={quote} />{body.type === 'input_posted' && body.target.kind === 'channel_task' ? <Button variant="ghost" className="self-start" onPress={() => { if (body.target.kind === 'channel_task') { selectionRevision.current++; setSelected(`task:${body.target.task_id}`); setRecipient(body.target.bot_id); setSavedInput(null); storage.writeStorage(selectionKey, { bot_id: body.target.bot_id, task_id: body.target.task_id }); const revision = selectionRevision.current; void shared.readWorkspaceState({ task_id: body.target.task_id }).catch(cause => { if (shared.isCurrent() && routeActive.current && revision === selectionRevision.current) setError(messageOf(cause)) }) } }}><Icon as={Reply} /><Text>回复这个任务</Text></Button> : null}</View>
+          const quoted = body.type === 'input_posted' ? quotePreview(body, id => loadedMessages.get(id)) : undefined
+          content = <View className={cn('gap-2', body.type === 'input_posted' ? 'max-w-[90%] self-end rounded-panel bg-surface-muted px-4 py-3' : 'w-full')}><Text className="text-sm text-muted">{speaker}</Text>{quoted ? <QuotedLine quote={quoted} botName={bot.name} /> : null}{body.text ? body.type === 'input_posted' ? <Text selectable>{body.text}</Text> : <Markdown text={body.text} /> : null}{body.attachments?.length ? attachments(body.attachments, event.scope_id) : null}<MessageActions message={message} onQuote={event.scope_id === bot.conversation_id ? quote : undefined} />{body.type === 'input_posted' && body.target.kind === 'channel_task' ? <Button variant="ghost" className="self-start" onPress={() => { if (body.target.kind === 'channel_task') { selectionRevision.current++; setSelected(`task:${body.target.task_id}`); setRecipient(body.target.bot_id); setSavedInput(null); storage.writeStorage(selectionKey, { bot_id: body.target.bot_id, task_id: body.target.task_id }); const revision = selectionRevision.current; void shared.readWorkspaceState({ task_id: body.target.task_id }).catch(cause => { if (shared.isCurrent() && routeActive.current && revision === selectionRevision.current) setError(messageOf(cause)) }) } }}><Icon as={Reply} /><Text>回复这个任务</Text></Button> : null}</View>
         } else if (body.type === 'work_finished') content = <Card className="gap-2"><Text className="text-sm font-medium">工作结果 · {body.outcome === 'completed' ? '已完成' : body.outcome === 'interrupted' ? '已停止' : '需要留意'}</Text><Markdown text={body.result_text || body.failure_reason || '没有结果文本'} />{body.result_text ? <ResultFeedback source={{ kind: 'work_result', scope_id: event.scope_id, work_id: body.work_id, event_hash: event.event_hash }} conversationId={event.scope_id} /> : null}</Card>
         else if (body.type === 'workspace_commanded') {
           const command = body.command
@@ -523,7 +529,7 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
           }
           if (command.kind === 'post_channel_message') {
             const message: ChatMessage = { message_id: command.message_id, event_hash: event.event_hash, created_at_ms: event.created_at_ms, role: actor.kind === 'human' ? 'user' : 'bot', text: command.text, attachments: command.attachments }
-            content = <Card className="gap-2"><Text className="text-sm text-muted">{speaker} · 频道记录</Text>{command.text ? <Markdown text={command.text} /> : null}{command.attachments.length ? attachments(command.attachments, event.scope_id) : null}<MessageActions message={message} onQuote={quote} /></Card>
+            content = <Card className="gap-2"><Text className="text-sm text-muted">{speaker} · 频道记录</Text>{command.text ? <Markdown text={command.text} /> : null}{command.attachments.length ? attachments(command.attachments, event.scope_id) : null}<MessageActions message={message} /></Card>
           }
           if (command.kind === 'create_task') { const item = tasks.find(task => task.task_id === command.task_id); if (item) content = <WorkspaceTaskRow task={item} /> }
           if (command.kind === 'revise_task') content = <Text className="text-sm text-muted">任务交代已更新为第 {command.expected_revision + 1} 版。</Text>
@@ -531,12 +537,12 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
         return content ? <View key={event.event_hash} className={highlighted ? 'gap-2 rounded-control border border-accent p-3' : undefined} onLayout={layout => { const row = layout.nativeEvent.layout; viewportRows.current.set(event.event_hash, { y: row.y, height: row.height }); reportViewport.current(); if (highlighted && located.current !== locatedMessage) { located.current = locatedMessage; const y = Math.max(0, row.y - 16); requestAnimationFrame(() => scroll.current?.scrollTo({ y, animated: false })) } }}>{highlighted ? <Text className="text-sm font-medium">搜索结果</Text> : null}{content}</View> : null
       })}
       {scopedQuestions.map(question => <View key={question.question_id} onLayout={question.question_id === focusQuestion ? ({ nativeEvent }) => { if (located.current !== locatedMessage) { located.current = locatedMessage; const y = Math.max(0, nativeEvent.layout.y - 16); requestAnimationFrame(() => scroll.current?.scrollTo({ y, animated: false })) } } : undefined}><QuestionCard question={question} inTask /></View>)}
-      {pending.map(item => <View key={item.message_id} className="gap-2">{!posted.has(item.message_id) ? <View className="max-w-[90%] self-end rounded-panel bg-surface-muted px-4 py-3">{item.text ? <Text selectable>{item.text}</Text> : null}{item.attachments?.length ? attachments(item.attachments, item.conversation_id) : null}<MessageActions message={{ message_id: item.message_id, event_hash: '', created_at_ms: item.created_at_ms, role: 'user', text: item.text, attachments: item.attachments }} onQuote={quote} /></View> : null}<InputStatus pending={item} /></View>)}
+      {pending.map(item => <View key={item.message_id} className="gap-2">{!posted.has(item.message_id) ? <View className="max-w-[90%] self-end rounded-panel bg-surface-muted px-4 py-3">{item.text ? <Text selectable>{item.text}</Text> : null}{item.attachments?.length ? attachments(item.attachments, item.conversation_id) : null}<MessageActions message={{ message_id: item.message_id, event_hash: '', created_at_ms: item.created_at_ms, role: 'user', text: item.text, attachments: item.attachments }} /></View> : null}<InputStatus pending={item} /></View>)}
       {history?.complete && !history.events.length ? <Text className="text-center text-sm text-muted">发送一条交代开始对话。</Text> : null}<Text accessibilityLiveRegion="polite" className="text-sm text-muted">{history ? `已加载 ${history.events.length} 条记录${history.complete ? '，这个节点上的历史已全部加载' : '，更早的记录尚未加载'}。` : reading ? '正在读取历史。' : '尚未读取历史。'}执行服务是否接收、输入归入哪个回合，请查看每条输入的状态。</Text>
       {cacheError ? <Text accessibilityLiveRegion="polite" className="text-sm text-warning">{cacheError}</Text> : null}
       {actionError ? <ErrorText error={actionError} /> : null}
     </KeyboardAwareScrollView>
-    <KeyboardStickyView offset={{ closed: 0, opened: insets.bottom }}><View className="bg-background" style={{ paddingBottom: insets.bottom }}><Composer value={draft.text} onChange={draft.changeText} files={draft.files} onFiles={draft.changeFiles} onPickFiles={draft.addFiles} attachmentScope={draftKey} blocked={shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读'} sending={Boolean(phase)} label={`发给 ${label}`} sendLabel={active ? '补充当前工作' : '发送'} target={channelId && selectedTaskId ? <Button variant="ghost" iconOnly className="rounded-pill" accessibilityLabel="结束回复这个任务" onPress={() => { selectionRevision.current++; setSelected(''); setRecipient(''); setSavedInput(null); storage.writeStorage(selectionKey, null) }}><Icon as={X} className="text-muted" /></Button> : undefined} onStop={shared.writable && task && !['completed', 'cancelled', 'deferred'].includes(task.state) ? () => { const scope = draftKey; void shared.stopInputTarget({ target, expected_revision: task.revision }).catch(cause => { if (shared.isCurrent() && routeActive.current && currentDraft.current === scope) setError(messageOf(cause)) }) } : undefined} onSend={() => void send()}>
+    <KeyboardStickyView offset={{ closed: 0, opened: insets.bottom }}><View className="bg-background" style={{ paddingBottom: insets.bottom }}><Composer above={quoting ? <QuoteBar message={quoting} botName={bot.name} onCancel={() => setQuoteState(null)} /> : undefined} focusOn={quoting?.message_id ?? null} value={draft.text} onChange={draft.changeText} files={draft.files} onFiles={draft.changeFiles} onPickFiles={draft.addFiles} attachmentScope={draftKey} blocked={shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读'} sending={Boolean(phase)} label={`发给 ${label}`} sendLabel={active ? '补充当前工作' : '发送'} target={channelId && selectedTaskId ? <Button variant="ghost" iconOnly className="rounded-pill" accessibilityLabel="结束回复这个任务" onPress={() => { selectionRevision.current++; setSelected(''); setRecipient(''); setSavedInput(null); storage.writeStorage(selectionKey, null) }}><Icon as={X} className="text-muted" /></Button> : undefined} onStop={shared.writable && task && !['completed', 'cancelled', 'deferred'].includes(task.state) ? () => { const scope = draftKey; void shared.stopInputTarget({ target, expected_revision: task.revision }).catch(cause => { if (shared.isCurrent() && routeActive.current && currentDraft.current === scope) setError(messageOf(cause)) }) } : undefined} onSend={() => void send()}>
       <SendPreparation state={preparationState} />{draft.error ? <ErrorText error={draft.error} /> : null}{draft.missingFiles.length ? <View className="gap-1"><Text className="text-sm text-warning">草稿附件已被清除：{draft.missingFiles.join('、')}。请重新选择附件。</Text><Button variant="ghost" onPress={() => void draft.changeFiles(draft.files).catch(cause => { if (currentDraft.current === draftKey) setError(messageOf(cause)) })}><Text>移除缺失附件记录</Text></Button></View> : null}{error ? <ErrorText error={error} /> : null}
     </Composer></View></KeyboardStickyView>
   </View>

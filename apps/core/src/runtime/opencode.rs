@@ -3206,6 +3206,7 @@ mod tests {
         std::fs::write(&path, &bytes)?;
         let input = SteerInput {
             text: "also this".into(),
+            quoted: None,
             files: vec![super::super::executor::PreparedAttachment {
                 attachment: Attachment {
                     hash: crate::crypto::digest(&bytes),
@@ -3266,6 +3267,7 @@ mod tests {
                     "m-3",
                     &SteerInput {
                         text: "late".into(),
+                        quoted: None,
                         files: vec![]
                     }
                 )
@@ -3471,6 +3473,7 @@ mod tests {
                             &format!("m-{index}"),
                             &SteerInput {
                                 text: format!("only-{index}"),
+                                quoted: None,
                                 files: vec![]
                             }
                         )

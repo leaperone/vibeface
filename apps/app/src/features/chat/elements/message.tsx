@@ -8,11 +8,12 @@ import { failureText,replyFailure } from '@vibeface/client/lib/errors.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Bot,CalendarClock,ChevronDown,ChevronUp,CirclePause,CircleQuestionMark,CircleX,Clock,LoaderCircle,Merge,RotateCcw } from 'lucide-react'
-import { useState } from 'react'
+import { useState,type ReactNode } from 'react'
 import type { ReplyPresence } from '@vibeface/client/chat/presence.ts'
 import { Artifact } from './artifact'
 import { ReplyPresenceLine } from './reply-presence'
 import { MemoryPreference } from './memory-preference'
+import { MessageMenu,QuotedLine,type QuotePreview } from './quote'
 
 
 function deliveryMark(message: ChatMessage) {
@@ -49,9 +50,12 @@ export function FoldedText({ text }: { text: string }) {
  * card under its name. `time` shows under the last message of each minute. `schedule` names
  * the schedule whose run produced this reply. `retry` is 重试 after this reply failed or was stopped.
  */
-/** `detail`: the device's own words for a failed reply, read for its cause. */
-export function Message({ message, conversationId, schedule, time: shown, retry, detail, remember = false, presence, took }: { message: ChatMessage; conversationId?: string; schedule?: string; time?: string; retry?: () => Promise<void>; detail?: string; remember?: boolean; presence?: ReplyPresence; took?: string }) {
+/** `detail`: the device's own words for a failed reply, read for its cause. `quote`: the message this one replies to. */
+export function Message({ message, conversationId, schedule, time: shown, retry, detail, remember = false, presence, took, quote, onQuote }: { message: ChatMessage; conversationId?: string; schedule?: string; time?: string; retry?: () => Promise<void>; detail?: string; remember?: boolean; presence?: ReplyPresence; took?: string; quote?: QuotePreview; onQuote?: (message: ChatMessage) => void }) {
   const { connectionOnline, selectedBot } = useWorkspace()
+  // A streamed or interrupted reply is not a message of the network yet, so it has nothing to quote or copy by ID.
+  const menu = (node: ReactNode) => message.state === 'streaming' || message.state === 'interrupted' ? node : <MessageMenu message={message} onQuote={onQuote}>{node}</MessageMenu>
+  const quoted = quote ? <QuotedLine quote={quote} botName={selectedBot?.name} className="mb-2" /> : null
   const user = message.role === 'user'
   const when = message.created_at_ms ? new Date(message.created_at_ms) : null
   const full = when?.toLocaleString('zh-CN')
@@ -61,25 +65,26 @@ export function Message({ message, conversationId, schedule, time: shown, retry,
   const again = retry ? <ActionButton variant="ghost" className="-ms-1" action={retry}><RotateCcw aria-hidden="true" />重试</ActionButton> : null
   const time = when ? <time dateTime={when.toISOString()} className={shown ? 'text-sm text-secondary' : 'sr-only'}>{shown ?? full}</time> : null
   const mark = user ? deliveryMark(message) : null
-  if (user) return <div className="flex min-w-0 flex-col items-end gap-1" data-message-id={messageKey(message)}>
-    {message.text ? <div title={full} className={styles.user} data-sending={message.state === 'sending' || message.state === 'queued' || message.state === 'merging' || undefined}><span className="sr-only">你：</span><FoldedText text={message.text} /></div> : null}
+  if (user) return menu(<div className="flex min-w-0 flex-col items-end gap-1" data-message-id={messageKey(message)}>
+    {message.text ? <div title={full} className={styles.user} data-sending={message.state === 'sending' || message.state === 'queued' || message.state === 'merging' || undefined}>{quoted}<span className="sr-only">你：</span><FoldedText text={message.text} /></div> : quote ? <QuotedLine quote={quote} botName={selectedBot?.name} className="px-1" /> : null}
     {message.attachments?.map((file) => <div key={`${conversationId ?? ''}:${file.hash}`} className="w-full min-w-0 max-w-[85%] sm:max-w-[75%]"><Artifact file={file} conversationId={conversationId} /></div>)}
     {/* Always mounted so a delivery state that appears later is announced. */}
     <span aria-live="polite" className="flex items-center gap-1 px-1">{mark}{time}</span>
     {remember && conversationId ? <MemoryPreference key={messageKey(message)} message={message} conversationId={conversationId} /> : null}
-  </div>
-  if (message.role === 'bot') return <div className="flex min-w-0 flex-col items-start gap-1" data-message-id={messageKey(message)}>
+  </div>)
+  if (message.role === 'bot') return menu(<div className="flex min-w-0 flex-col items-start gap-1" data-message-id={messageKey(message)}>
     <span className="flex min-w-0 max-w-full items-center gap-1.5 text-sm text-secondary">
       <Bot aria-hidden="true" className="size-4 shrink-0" />
       <span className="min-w-0 truncate">{message.sender?.name ?? '另一个 Bot'}</span>
     </span>
     <div title={full} className={styles.bot}>
+      {quoted}
       <span className="sr-only">{message.sender?.name ?? '另一个 Bot'}：</span>
       <Markdown text={message.text} streaming={message.state === 'streaming'} />
     </div>
     {time}
-  </div>
-  return <div className="flex min-w-0 flex-col items-start gap-1" data-message-id={messageKey(message)}>
+  </div>)
+  return menu(<div className="flex min-w-0 flex-col items-start gap-1" data-message-id={messageKey(message)}>
     {schedule ? <span className="flex min-w-0 max-w-full items-center gap-1.5 text-sm text-secondary">
       <CalendarClock aria-hidden="true" className="size-4 shrink-0" />
       {schedule === '定时任务' ? null : <span className="sr-only">定时任务：</span>}
@@ -87,6 +92,7 @@ export function Message({ message, conversationId, schedule, time: shown, retry,
     </span> : null}
     {/* Every streamed chunk redraws the reply inside the chat log, which would read it from the top each time; the finished reply lands as a new entry and is read once. */}
     <div title={full} aria-live={message.state === 'streaming' ? 'off' : undefined} className={styles.assistant}>
+      {quoted}
       <span className="sr-only">Bot：</span>
       <Markdown text={message.text} streaming={message.state === 'streaming'} />
     </div>
@@ -98,5 +104,5 @@ export function Message({ message, conversationId, schedule, time: shown, retry,
     </span>
       : ended ? <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-secondary"><span className="flex items-center gap-1"><CirclePause aria-hidden="true" className="size-4" />{ended}</span>{cause ? <span>{cause}</span> : null}{again}</span> : null}
     {took ? <span className="flex items-center gap-2 text-sm text-secondary">{time}<span>用时 {took}</span></span> : time}
-  </div>
+  </div>)
 }

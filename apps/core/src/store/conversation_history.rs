@@ -242,15 +242,15 @@ impl Store {
         let (authority, before) =
             self.history_cursor(network, conversation, HistorySection::Messages, cursor)?;
         let seek = if before.is_some() {
-            " AND (rank,message_id)<(?3,?4)"
+            " AND (m.rank,m.message_id)<(?3,?4)"
         } else {
             ""
         };
         let mut statement = self.connection.prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages
-             WHERE network_id=?1 AND conversation_id=?2
+            "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM}
+             WHERE m.network_id=?1 AND m.conversation_id=?2
              {seek}
-             ORDER BY rank DESC,message_id DESC LIMIT ?5"
+             ORDER BY m.rank DESC,m.message_id DESC LIMIT ?5"
         ))?;
         let mut rows = statement.query(params![
             network,

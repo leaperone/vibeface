@@ -1368,7 +1368,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         if (prior !== undefined && (typeof prior !== 'number' || !Number.isSafeInteger(prior) || prior < 0)) throw new Error('本地输入顺序损坏，已暂停发送。')
         if (prior === Number.MAX_SAFE_INTEGER) return corruptLedger()
         const sequence = (prior ?? 0) + 1
-        const prepared = prepareSend({ conversationId: id, text, target, sequence, intent, expected_revision: revision, reportResults: true, files: files.length + sent.length > 0 })
+        const prepared = prepareSend({ conversationId: id, text, target, sequence, intent, expected_revision: revision, reportResults: true, files: files.length + sent.length > 0, quotes: options?.quotes })
         if (!prepared.ok) throw new Error(prepared.error)
         writeStorage(sequenceKey, { ...sequences, [lane]: sequence }, true)
         return prepared

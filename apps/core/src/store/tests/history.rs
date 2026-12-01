@@ -300,6 +300,7 @@ fn an_attachment_page_reads_text_as_text_and_splits_on_characters() -> Result<()
                 attachments: vec![file.clone()],
                 report_results: Some(true),
                 attestation: None,
+                quotes: None,
             },
         )?;
         store.put_blob(&file.blob(), content)?;
@@ -501,6 +502,7 @@ fn workspace_history_pages_and_message_search_cover_committed_scoped_text() -> R
             text: format!("中文 Needle %_\"' 第{i}条"),
             attachments: vec![],
             report_results: true,
+            quotes: None,
         };
         workspace_signed_input_fixture(&net, &mut origin, &net.a, input.clone(), 5)?;
         input.message_id = format!("main-{i}");

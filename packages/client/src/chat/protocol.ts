@@ -96,6 +96,8 @@ export function prepareSend(input: {
   reportResults?: boolean
   /** It carries files, which are a message on their own. */
   files?: boolean
+  /** The message_id this one replies to. */
+  quotes?: string
 }): { ok: true; pending: PendingMessage; body: MessageRequest } | { ok: false; error: string } {
   if (!Number.isSafeInteger(input.sequence) || input.sequence < 1) return { ok: false, error: '输入顺序必须为正整数。' }
   let text: string
@@ -109,6 +111,7 @@ export function prepareSend(input: {
     report_results: input.reportResults ?? true,
     target: input.target, intent: input.intent ?? 'continue', sequence: input.sequence,
     ...(input.expected_revision === undefined ? {} : { expected_revision: input.expected_revision }),
+    ...(input.quotes ? { quotes: input.quotes } : {}),
     created_at_ms: Date.now(), delivery: 'saved',
   }
   return { ok: true, pending, body: {
@@ -116,7 +119,7 @@ export function prepareSend(input: {
     intent: pending.intent, sequence: pending.sequence,
     ...(pending.expected_revision === undefined ? {} : { expected_revision: pending.expected_revision }),
     text: pending.text, ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
-    report_results: pending.report_results,
+    report_results: pending.report_results, ...(pending.quotes ? { quotes: pending.quotes } : {}),
   } }
 }
 /** Whether two inputs wait in the same deferred lane: a task's lane is the same in its channel. */
@@ -138,7 +141,7 @@ export function inputEventBody(body: MessageRequest): WorkspaceInputBody {
   return { type: 'input_posted', message_id: body.message_id, target: body.target, intent: body.intent, sequence: body.sequence,
     ...(body.expected_revision === undefined ? {} : { expected_revision: body.expected_revision }), text: body.text,
     ...(body.attachments?.length ? { attachments: body.attachments } : {}),
-    report_results: body.report_results,
+    report_results: body.report_results, ...(body.quotes ? { quotes: body.quotes } : {}),
   }
 }
 /** The Node admitted this exact message; a retry of the same message_id returns the same receipt. */
@@ -170,6 +173,19 @@ export function replyStatusLabel(status: string | undefined): string {
   return ''
 }
 export function messageKey(message: TranscriptMessage): string { return message.event_hash }
+/** What a quoting message shows of the one it replies to: `role` and `text` when known, `loaded` while the original is on screen here. */
+export type QuotePreview = { role?: string; sender?: TranscriptMessage['sender']; text?: string; loaded: boolean }
+/** The original while it is loaded here, else the excerpt the Node sent along; neither leaves only the fact that it quotes one. */
+export function quotePreview(message: Pick<TranscriptMessage, 'quotes' | 'quoted'>, loaded: (messageId: string) => Pick<TranscriptMessage, 'role' | 'text' | 'sender'> | undefined): QuotePreview | undefined {
+  if (!message.quotes) return undefined
+  const original = loaded(message.quotes)
+  if (original) return { role: original.role, sender: original.sender, text: original.text, loaded: true }
+  return message.quoted ? { role: message.quoted.role, text: message.quoted.text, loaded: false } : { loaded: false }
+}
+/** A row the network holds under its own ID: not one still sending, streaming or left interrupted on this screen. */
+export const heldByNetwork = (message: { state?: string }) => message.state !== 'sending' && message.state !== 'streaming' && message.state !== 'interrupted'
+/** The quoted text on one line, as the preview shows it. */
+export const quoteLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 
 export function isSubmitKey(event: { key: string; shiftKey: boolean; isComposing: boolean; keyCode: number }): boolean {
   return event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229

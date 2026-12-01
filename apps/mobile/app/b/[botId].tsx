@@ -9,7 +9,7 @@ import { KeyboardChatScrollView, KeyboardStickyView, useReanimatedKeyboardAnimat
 import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'
 import { useSafeAreaFrame, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useCSSVariable } from 'uniwind'
-import { awaitsDevice, botReach, botCanSend, composerHint, inputTargetKey, inputIntentLabel, promptIntent, replyUnsettled, starterExamples, reachDevice } from '@vibeface/client/chat/protocol.ts'
+import { awaitsDevice, botReach, botCanSend, composerHint, inputTargetKey, inputIntentLabel, promptIntent, quotePreview, replyUnsettled, starterExamples, reachDevice, type QuotePreview } from '@vibeface/client/chat/protocol.ts'
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { heldMessages, mergedOutcomes, messageTimes, sameReplyText } from '@vibeface/client/chat/timeline.ts'
@@ -38,6 +38,7 @@ import type { ReadAttachment } from '@/features/chat/attachments'
 import { Composer } from '@/features/chat/composer'
 import { Message } from '@/features/chat/message'
 import { PresenceRow } from '@/features/chat/presence'
+import { QuoteBar } from '@/features/chat/quote'
 import { useChatDraftOwner, useDraftView, type ChatDraftOwner } from '@/features/chat/use-chat-draft'
 import { chatDrafts } from '@/platform/native-chat-drafts'
 import { readingPositions } from '@/platform/reading-position'
@@ -50,7 +51,7 @@ import { useWide } from '@/lib/layout'
 import { mobilePlatform } from '@/platform'
 
 /** One row of the chat: a message, or a question or status line between them. */
-type Entry = { key: string; message: ChatMessage; time?: string; took?: string; grouped: boolean } | (Row & { attached?: boolean })
+type Entry = { key: string; message: ChatMessage; time?: string; took?: string; grouped: boolean; quote?: QuotePreview } | (Row & { attached?: boolean })
 
 
 function awayFromLatest(event: NativeScrollEvent, inset: Pick<NativeScrollEvent['contentInset'], 'top' | 'bottom'>, ios: boolean) {
@@ -86,12 +87,14 @@ function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, bot: 
   const times = messageTimes(messages.filter((message) => !message.state && !chat.hidden.has(message.message_id)), Date.now())
   // Only the newest reply says how long it took: the trace of the wait that just ended.
   const answered = messages.at(-1)?.role === 'assistant' && !messages.at(-1)?.state ? messages.at(-1) : undefined
+  // A quote shows the original while it is drawn here, else the excerpt the Node sent along.
+  const drawn = new Map(messages.filter((message) => !chat.hidden.has(message.message_id) && message.state !== 'streaming' && message.state !== 'interrupted').map((message) => [message.message_id, message]))
   const took = answered?.in_reply_to ? replyDuration(messages.find((message) => message.message_id === answered.in_reply_to)?.created_at_ms, answered.created_at_ms) ?? undefined : undefined
   for (const message of messages) {
     rows.push(...(chat.before.get(message.message_id) ?? []).map(question))
     const previous = rows.at(-1)
     const grouped = previous !== undefined && 'message' in previous && !previous.time && previous.message.role === message.role
-    if (!chat.hidden.has(message.message_id)) rows.push({ key: keyOf(message), message: delivered(message), time: times.get(message.message_id), took: message === answered ? took : undefined, grouped })
+    if (!chat.hidden.has(message.message_id)) rows.push({ key: keyOf(message), message: delivered(message), time: times.get(message.message_id), took: message === answered ? took : undefined, grouped, quote: quotePreview(message, (id) => drawn.get(id)) })
     rows.push(...(failures.get(message.message_id) ?? []).map((row) => ({ ...row, attached: true })))
   }
   rows.push(...chat.rest.map(question))
@@ -175,10 +178,12 @@ export default function ChatScreen() {
   const draft = useChatDraftOwner(draftScope)
   const [sendError, setSendError] = useState('')
   const [sendingScope, setSendingScope] = useState<string | null>(null)
+  // The message the next send replies to; it belongs to this chat and clears once a send carrying it is saved.
+  const [quoting, setQuoting] = useState<ChatMessage | null>(null)
   const savingDrafts = useRef(new Set<string>())
   const currentScope = useRef(draftScopeKey)
   currentScope.current = draftScopeKey
-  useEffect(() => { setSelectedTarget('main') }, [id])
+  useEffect(() => { setSelectedTarget('main'); setQuoting(null) }, [id])
   useEffect(() => { if (routine) setSelectedTarget('main') }, [routine])
   const [routeFocused, setRouteFocused] = useState(false)
   const routeActive = useRef(false)
@@ -224,6 +229,8 @@ export default function ChatScreen() {
   const listed = useMemo(() => chat && bot ? entries(chat, extras.failures, bot, offline, jobs ?? []) : [], [chat, extras.failures, bot, offline, day, jobs])
   const history = live && live.conversationId === id ? live.data?.history : undefined
   const rows: Entry[] = history && live && (!history.messages.complete || !history.questions.complete) ? [...listed, { key: 'history-controls', node: <HistoryControls key={`${live.generation}:${id}`} workspace={live} sections={['messages', 'questions']} /> }] : listed
+  const latestRows = useRef<Entry[]>(rows)
+  latestRows.current = rows
   const [visible, setVisible] = useState<{ id: string; messages: VisibleChatMessage[] }>({ id: '', messages: [] })
   const knownMessages = useMemo(() => new Map(chat?.messages.map((message) => [message.message_id, message.event_hash]) ?? []), [chat?.messages])
   const reading = useRef({ id, positions, live, knownMessages })
@@ -283,9 +290,13 @@ export default function ChatScreen() {
   // Rows get callbacks that keep their identity and read the newest draft and workspace, so history rows skip re-rendering.
   const latestDraft = useRef(draft)
   latestDraft.current = draft
-  const quote = useCallback((message: ChatMessage) => {
-    const text = latestDraft.current.view().text
-    latestDraft.current.changeText(`${text ? `${text}\n\n` : ''}> ${message.text.replace(/\n/g, '\n> ')}\n\n`)
+  const quote = useCallback((message: ChatMessage) => setQuoting(message), [])
+  // A tap on a quote brings its original to the middle of the screen while it is loaded.
+  const jump = useCallback((messageId: string) => {
+    const index = latestRows.current.findIndex((row) => 'message' in row && row.message.message_id === messageId)
+    if (index < 0) return
+    restoration.current.done = true
+    list.current?.scrollToIndex({ index, viewPosition: 0.5, animated: true })
   }, [])
   const readAttachment = useCallback<ReadAttachment>((attachment, offset) => {
     const current = latestLive.current
@@ -305,8 +316,8 @@ export default function ChatScreen() {
   const busy = chat?.presence && besideStream(chat.presence.phase) ? chat.presence : undefined
   const activity = useMemo(() => busy, [busy?.phase, busy?.label, busy?.since, busy?.active])
   const renderItem = useCallback(({ item }: { item: Entry }) => !('message' in item) ? <>{item.node}</> : bot
-    ? <Message message={item.message} bot={bot} time={item.time} took={item.took} activity={item.message.state === 'streaming' ? activity : undefined} offline={offline} retry={item.message === newest ? retry : undefined} attachmentScope={attachmentScope} readAttachment={read} onQuote={quote} remember={!routine && canRememberMessage(item.message, device.ready?.principal.device_id, bot.bot_id)} conversationId={id} />
-    : null, [bot, offline, newest, retry, attachmentScope, read, quote, routine, id, device.ready?.principal.device_id, activity])
+    ? <Message message={item.message} bot={bot} time={item.time} took={item.took} activity={item.message.state === 'streaming' ? activity : undefined} offline={offline} retry={item.message === newest ? retry : undefined} attachmentScope={attachmentScope} readAttachment={read} onQuote={quote} quote={item.quote} onJump={jump} remember={!routine && canRememberMessage(item.message, device.ready?.principal.device_id, bot.bot_id)} conversationId={id} />
+    : null, [bot, offline, newest, retry, attachmentScope, read, quote, jump, routine, id, device.ready?.principal.device_id, activity])
   const welcome = useFirstCooperation(mobilePlatform.storage, { networkId: workspace.networkId ?? '', deviceId: workspace.deviceId ?? '', botId: bot?.bot_id ?? '' }, Boolean(routeFocused && !routine && chat?.origin.kind === 'network' && live?.data?.history.messages.complete && !rows.length))
 
   if (!bot || !id) return <EmptyState icon={Bot} title={botCopy.notFound} className="flex-1 justify-center" />
@@ -349,11 +360,13 @@ export default function ChatScreen() {
     setSendingScope(scope)
     setSendError('')
     toLatest()
+    const quotes = quoting?.message_id
     void (async () => {
       const snapshot = await draft.flush()
       const lease = chatDrafts.lease(snapshot)
       try {
-        await workspace.actions.send(id, snapshot.text.trim(), lease.files, { target: targetOption.target, intent: promptIntent(snapshot.text), conversation_id: id, supersede: true, onSaved: (input) => {
+        await workspace.actions.send(id, snapshot.text.trim(), lease.files, { target: targetOption.target, intent: promptIntent(snapshot.text), conversation_id: id, supersede: true, quotes, onSaved: (input) => {
+          if (quotes) setQuoting((current) => current?.message_id === quotes ? null : current)
           void draft.clear(snapshot).then((cleared) => {
             if (cleared && routeActive.current && currentScope.current === scope && live?.isCurrent() && latestLive.current?.conversationId === id && (input.target.kind === 'task' || input.target.kind === 'channel_task')) router.push(`/task/${input.target.task_id}`)
           }).catch((cause) => { if (currentScope.current === scope) setSendError(messageOf(cause)) })
@@ -461,6 +474,7 @@ export default function ChatScreen() {
         <DraftComposer draft={draft} attachmentScope={JSON.stringify([workspace.networkId, id, inputTargetKey(inputTarget)])}
           blocked={blocked} sending={sendingScope === draftScopeKey} onSend={send} onStop={live?.writable && (inputTarget.kind === 'bot_main' ? chat?.stoppable : targetBusy) ? () => void live.stopInputTarget({ target: targetOption.target }).catch((cause) => setSendError(messageOf(cause))) : undefined}
           targetBusy={targetBusy} placeholder={setupHint || undefined}
+          above={quoting ? <QuoteBar message={quoting} botName={bot.name} onCancel={() => setQuoting(null)} /> : undefined} focusOn={quoting?.message_id ?? null}
           target={setupHint && (reach === 'offline' || canSetUp) ? <Link href={setupHref} asChild><Button variant="ghost" size="sm"><Text>{reach === 'offline' ? '查看设备' : '去设置'}</Text></Button></Link> : undefined}
         >
         {live?.conversationError ? <View className="gap-1"><ErrorText error={live.conversationError} /><Button variant="ghost" size="sm" onPress={() => void live.refreshConversation().catch((cause) => setSendError(messageOf(cause)))}><Text>重新读取聊天</Text></Button></View> : null}

@@ -3,6 +3,11 @@
 .viewport { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .messages { display: flex; min-height: 100%; width: 100%; max-width: var(--page-width); flex-direction: column; gap: var(--space-6); margin-inline: auto; padding: var(--space-6) var(--space-4) calc(var(--space-6) + var(--toast-cover,0px)); }
 .entry { min-width: 0; flex: none; overflow-wrap: anywhere; }
+/* A message's context-menu target takes focus; Arc's target drops the outline, so it gets the row's own focus ring back. */
+.entry > [aria-haspopup="menu"]:focus-visible { border-radius: var(--radius-control); outline: 2px solid var(--foreground); outline-offset: 4px; }
+/* The message a quote jumped to tints once and fades back, without moving. */
+.entry[data-flash] { border-radius: var(--radius-control); animation: quote-flash 1.6s var(--ease-standard) both; }
+@keyframes quote-flash { from { background-color: color-mix(in oklab, var(--foreground) 8%, transparent); } to { background-color: transparent; } }
 .latest { position: absolute; inset-inline-end: var(--space-4); bottom: var(--space-3); }
 .composer { flex: none; min-width: 0; }
 .target { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); font-size: var(--text-sm); }

@@ -196,6 +196,7 @@ pub(super) fn input_from_event(hash: &str, event: Event) -> Result<Option<Worksp
             text,
             attachments,
             report_results,
+            quotes,
             ..
         } => Some(WorkspaceInput {
             input: InputRequest {
@@ -210,6 +211,7 @@ pub(super) fn input_from_event(hash: &str, event: Event) -> Result<Option<Worksp
                 attachments,
                 report_results: report_results
                     .context("stored input must specify report_results")?,
+                quotes,
             },
             conversation_id: event.scope_id,
             source_event: hash.into(),
@@ -430,6 +432,20 @@ impl Store {
             !input_evidence_from(&tx, network, &resolved.conversation_id, &input.message_id)?,
             "input has retained history or delivery evidence; reconcile it before retrying"
         );
+        if let Some(quotes) = &input.quotes {
+            ensure!(
+                quotes != &input.message_id
+                    && tx
+                        .query_row(
+                            "SELECT 1 FROM messages WHERE network_id=? AND conversation_id=? AND message_id=?",
+                            params![network, resolved.conversation_id, quotes],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some(),
+                "引用的消息不在这个对话里，或还没同步到这台设备。"
+            );
+        }
         ensure!(
             resolved.task_revision == input.route.expected_revision,
             "input task revision changed"

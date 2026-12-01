@@ -46,6 +46,7 @@ pub(super) async fn main_input_fact(
                         attachments: vec![],
                         report_results: Some(true),
                         attestation: None,
+                        quotes: None,
                     },
                 )?;
                 store.append_event(&identity, &network, scope, posted, vec![], now_ms())?;

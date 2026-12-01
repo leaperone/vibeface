@@ -18,6 +18,8 @@ import { Markdown } from './markdown'
 import { MessageAttachments, type ReadAttachment } from './attachments'
 import { useMessageActions, type MessageActionsProps } from './message-actions'
 import { MemoryPreference } from './memory-preference'
+import { QuotedLine } from './quote'
+import type { QuotePreview } from '@vibeface/client/chat/protocol.ts'
 
 const Rise = withUniwind(Animated.View)
 // As on the web: a new message rises 5px into place once.
@@ -42,7 +44,7 @@ function Delivery({ mark }: { mark: NonNullable<ReturnType<typeof deliveryMark>>
 
 /** A screen-reader-only button after the message, since VoiceOver exposes actions only on elements it can focus. */
 function MessageActionsButton({ choose }: { choose: (() => void) | null }) {
-  return choose ? <Pressable accessibilityRole="button" accessibilityLabel="消息操作" accessibilityHint="复制、分享或引用" onPress={choose} className="absolute size-px overflow-hidden" /> : null
+  return choose ? <Pressable accessibilityRole="button" accessibilityLabel="消息操作" accessibilityHint="复制、分享、引用或复制 ID" onPress={choose} className="absolute size-px overflow-hidden" /> : null
 }
 
 /**
@@ -52,7 +54,9 @@ function MessageActionsButton({ choose }: { choose: (() => void) | null }) {
  * running tool. `took`: how long the newest finished reply took. Memoised, and the chat passes callbacks that keep their identity:
  * while a reply streams, a row re-renders only when its own message object, time or retry changes.
  */
-export const Message = memo(function Message({ message, bot, time: shown, took, activity, offline, retry, attachmentScope, readAttachment, onCopy, onShare, onQuote, remember = false, conversationId }: { message: ChatMessage; bot: FaceBot; time?: string; took?: string; activity?: ReplyPresence; offline: boolean; retry?: () => Promise<unknown>; attachmentScope?: string; readAttachment?: ReadAttachment; remember?: boolean; conversationId?: string } & MessageActionsProps) {
+export const Message = memo(function Message({ message, bot, time: shown, took, activity, offline, retry, attachmentScope, readAttachment, onCopy, onShare, onQuote, remember = false, conversationId, quote, onJump }: { message: ChatMessage; bot: FaceBot & { name?: string }; time?: string; took?: string; activity?: ReplyPresence; offline: boolean; retry?: () => Promise<unknown>; attachmentScope?: string; readAttachment?: ReadAttachment; remember?: boolean; conversationId?: string
+  /** The message this one quotes; `onJump` scrolls to it by ID while it is loaded. */
+  quote?: QuotePreview; onJump?: (messageId: string) => void } & MessageActionsProps) {
   const user = message.role === 'user'
   const mark = user ? deliveryMark(message.state, message.merged) : null
   const stopped = replyStatusLabel(message.state === 'interrupted' ? 'interrupted' : message.status)
@@ -62,11 +66,13 @@ export const Message = memo(function Message({ message, bot, time: shown, took, 
   const [preferenceOpen, setPreferenceOpen] = useState(false)
   const activityLive = usePresenceAnnouncement(activity)
   const { choose, feedback } = useMessageActions({ message, onCopy, onShare, onQuote, onRemember: remember && user ? () => setPreferenceOpen(true) : undefined })
+  const quoted = quote ? <View className="mb-1.5"><QuotedLine quote={quote} botName={bot.name} onPress={onJump && message.quotes ? () => onJump(message.quotes!) : undefined} /></View> : null
   const time = shown ? <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{shown}</Text> : null
   const attachments = message.attachments?.length ? <MessageAttachments files={message.attachments} scope={attachmentScope} read={readAttachment} conversationId={conversationId} /> : null
   if (user) return <Rise entering={entering} className="max-w-[85%] items-end gap-1 self-end">
     <MessageActionsButton choose={message.text ? choose : null} />
     <MessageBubble>
+      {quoted}
       {message.text ? <Hold choose={choose}><Text className="text-foreground">{message.text}</Text></Hold> : null}
       {attachments}
     </MessageBubble>
@@ -81,6 +87,7 @@ export const Message = memo(function Message({ message, bot, time: shown, took, 
       <Text numberOfLines={1} className="shrink text-sm text-muted">{message.sender?.name ?? '另一个 Bot'}</Text>
     </View>
     <MessageBubble>
+      {quoted}
       <Hold choose={choose}><Markdown text={message.text} /></Hold>
       {attachments}
     </MessageBubble>
@@ -89,6 +96,7 @@ export const Message = memo(function Message({ message, bot, time: shown, took, 
   </Rise>
   return <Rise entering={entering} className="gap-1">
     <MessageActionsButton choose={message.text && message.state !== 'streaming' ? choose : null} />
+    {quoted}
     {/* Streaming chunks are progress and stay silent; the final answer is announced once. */}
     {message.text ? <Hold choose={message.state !== 'streaming' ? choose : null}><View accessibilityLiveRegion={message.state === 'streaming' ? 'none' : 'polite'}><Markdown text={message.text} streaming={message.state === 'streaming'} /></View></Hold> : null}
     {attachments}

@@ -46,6 +46,9 @@ pub struct ChatOptions {
     /// File to attach. Repeat this option for multiple files.
     #[arg(long = "attach")]
     pub attachments: Vec<PathBuf>,
+    /// Message ID of an earlier message in this conversation that this message replies to.
+    #[arg(long, value_name = "MESSAGE_ID", conflicts_with = "interactive")]
+    pub quote: Option<String>,
     /// Stable message ID for one-shot retries. Reuse the exact same content and target.
     #[arg(long, conflicts_with = "interactive")]
     pub message_id: Option<String>,
@@ -247,6 +250,9 @@ fn make_input(
     attachment_count: usize,
 ) -> Result<InputRequest> {
     validate_id(&id)?;
+    if let Some(quote) = &options.quote {
+        validate_id(quote)?;
+    }
     ensure!(text.len() <= MAX_TEXT, "message exceeds 65536 bytes");
     ensure!(
         !text.trim().is_empty() || attachment_count > 0,
@@ -263,6 +269,7 @@ fn make_input(
         text,
         attachments: Vec::new(),
         report_results: true,
+        quotes: options.quote.clone(),
     })
 }
 
@@ -596,6 +603,17 @@ fn show_message(profile: &Profile, message: &Value) -> Result<()> {
         safe_text(message["role"].as_str().unwrap_or("message")),
         safe_text(message["text"].as_str().unwrap_or(""))
     );
+    if let Some(quotes) = message["quotes"].as_str() {
+        eprintln!(
+            "  quotes {}: {}",
+            safe_text(quotes),
+            safe_text(
+                message["quoted"]["text"]
+                    .as_str()
+                    .unwrap_or("(not on this device)")
+            )
+        );
+    }
     for attachment in message["attachments"].as_array().into_iter().flatten() {
         eprintln!(
             "  attachment: {} ({})",

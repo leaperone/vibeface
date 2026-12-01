@@ -14,6 +14,8 @@ export type InputTarget =
 export type InputIntent = 'continue' | 'new_task' | 'defer'
 export type InputOptions = {
   target: InputTarget; intent?: InputIntent; expected_revision?: number; conversation_id?: string
+  /** The message_id of an earlier message in the same conversation this one replies to. */
+  quotes?: string
   /** Runs synchronously after signing, before enqueue; throwing prevents the enqueue attempt. */
   onPrepared?: (input: Pick<PendingMessage, 'message_id' | 'conversation_id' | 'target'>) => void
   onSaved?: (input: PendingMessage) => void
@@ -76,7 +78,7 @@ export type WorkspaceCommandResult = Omit<WorkspaceDomainState, 'coverage'> & { 
 export type WorkspaceCommandNotSaved = { accepted: false; code: 'workspace_command_not_saved'; stored: false; command_id: string; reason: string }
 export type WorkspaceInputBody = {
   type: 'input_posted'; message_id: string; target: InputTarget; intent: InputIntent; sequence: number; expected_revision?: number
-  text: string; attachments?: Attachment[]; report_results: boolean
+  text: string; attachments?: Attachment[]; report_results: boolean; quotes?: string
 }
 export type WorkspaceHistoryBody =
   | WorkspaceInputBody

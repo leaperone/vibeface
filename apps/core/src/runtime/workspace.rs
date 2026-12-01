@@ -219,7 +219,7 @@ mod tests {
                     target: InputTarget::BotMain { bot_id: bot.bot_id },
                     intent: InputIntent::Defer, sequence: 1, expected_revision: None,
                 },
-                text: "saved input".into(), attachments: vec![], report_results: true,
+                text: "saved input".into(), attachments: vec![], report_results: true, quotes: None,
             };
             let signed = admin.attest(&network, "c", crate::workspace::input_event_body(&request, None))?;
             let original = {

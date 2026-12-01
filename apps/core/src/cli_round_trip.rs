@@ -186,7 +186,7 @@ async fn the_cli_client_governs_a_node_that_checks_every_signature() -> Result<(
                 input:client::wire::InputRequest {
                     message_id:message_id.into(),
                     route:client::wire::InputRoute {target:client::wire::InputTarget::BotMain {bot_id:bot_id.clone()},intent:client::wire::InputIntent::Defer,sequence:0,expected_revision:None},
-                    text:"Native input saved without running a Provider".into(),attachments:vec![],report_results,
+                    text:"Native input saved without running a Provider".into(),attachments:vec![],report_results, quotes: None,
                 },
             }).await?;
             assert_eq!(accepted.state,client::OperationState::Accepted,"real Core must accept native signed input");
