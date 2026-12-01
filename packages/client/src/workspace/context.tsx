@@ -1378,9 +1378,12 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       if (renderedConnection.current !== connection || !alive.current) throw new Error('工作区已切换，输入仍留在编辑器。')
       // Only once the message is ready to save: it sets aside the cards still open on its target, declining a held approval, before the Bot reads it.
       if (options?.supersede && intent !== 'new_task') {
-        for (const question of questionsRef.current.filter((question) => question.conversation_id === id && question.target && sameTarget(question.target, target) && awaitsAnswer(question, answeredRef.current))) {
+        // A card the Node could not tie to a target shows in Bot Main, so a Main message sets it aside too.
+        for (const question of questionsRef.current.filter((question) => question.conversation_id === id && (question.target ? sameTarget(question.target, target) : target.kind === 'bot_main') && awaitsAnswer(question, answeredRef.current))) {
           await answerQuestion(question, ignoredAnswer).catch(() => undefined)
         }
+        ledgerGuard()
+        if (renderedConnection.current !== connection || !alive.current) throw new Error('工作区已切换，输入仍留在编辑器。')
       }
       options?.onPrepared?.({ message_id: body.message_id, conversation_id: id, target: body.target })
       const queued = await enqueue(outbox, { key: prefix + writeKeySuffix({ method: 'message', params: body }), method: 'message', scope_id: id, params: { ...body, attestation }, created_at_ms: prepared.pending.created_at_ms, uploads, delivery: 'saved', ...(prerequisite ? { prerequisite } : {}) })

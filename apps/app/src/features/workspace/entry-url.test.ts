@@ -1227,13 +1227,14 @@ test("workspace preserves bot and message requests while routing native decision
       const main = { ...questionRow, question_id: 'main-card', target: { kind: 'bot_main', bot_id: 'bot' } }
       const task = { ...questionRow, question_id: 'task-card', target: { kind: 'task', task_id: 'other-task' } }
       const away = { ...otherRow, question_id: 'away-card', target: { kind: 'bot_main', bot_id: 'other-bot' } }
-      questionRows = [main, task, away]; answerOutcome = 'answered'
+      const untargeted = { ...questionRow, question_id: 'untargeted-card' }
+      questionRows = [main, task, away, untargeted]; answerOutcome = 'answered'
       await render().refresh()
       const before = answers.length
       assert.equal(await render().sendMessage('结果反馈'), true)
       assert.equal(answers.length, before, 'a message not typed in the chat leaves the cards open')
       assert.equal(await render().sendMessage('换个方向', [], undefined, { target: { kind: 'bot_main', bot_id: 'bot' }, supersede: true }), true)
-      assert.deepEqual(answers.slice(before).map((item) => [item.question_id, item.text]), [['main-card', '忽略']], 'only the card on the same target is set aside')
+      assert.deepEqual(answers.slice(before).map((item) => [item.question_id, item.text]), [['main-card', '忽略'], ['untargeted-card', '忽略']], 'Main sets aside its own cards and those without a target, not another task or Bot')
       questionRows = saved; answerOutcome = outcome
       await drainOutbox(); await render().refresh()
     })
