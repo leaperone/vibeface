@@ -97,6 +97,8 @@ npm Trusted Publishing 的自动调用方保持 `release.yml`，手动入口为 
 
 macOS Core 和 CLI 各自签名、公证，Desktop 保留其已封存依赖的签名，不再重签依赖。仓库需要现有 `MACOS_CERTIFICATE_P12_BASE64`、`MACOS_CERTIFICATE_PASSWORD`、`APPLE_API_KEY_P8_BASE64`、`APPLE_API_KEY_ID` 和 `APPLE_API_ISSUER_ID`。Windows 使用现有 `WINDOWS_CERTIFICATE_PFX_BASE64` 和相关校验配置；不会购买证书或修改系统信任设置。
 
+Windows Core 的发布依赖由独立的 main 工作流预热。它先查相同的 Rust、MSVC 与发布编译缓存键，精确命中时不下载；缺失时才构建并保存依赖。发布不等待预热，仍可冷编译并运行原有的版本、导入库、签名和制品校验。
+
 iOS 设备归档与实际可分发的 App 区分记录。缺少分发证书与描述文件时，Hourly 的 unsigned archive 不可直接安装。App Store Connect IPA 的构建成功不代表 TestFlight 已接收，也不代表商店已审核；上传、处理与测试组分配按[移动端分发说明](ios.md)单独完成。
 
 ## 源码构建
