@@ -36,18 +36,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.source_sha }}', persist-credentials: false}
       - uses: ./.github/actions/setup-rust
-      - uses: ./.github/actions/msvc-environment
-        if: runner.os == 'Windows' && inputs.app == 'core'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ runner.os == 'Windows' && 'windows-static-crt' || '' }}
-          shared-key: ${{ runner.os == 'Windows' && inputs.app == 'core' && format('windows-core-release-{0}', hashFiles('scripts/release-rustflags.py')) || '' }}
           # Tag runs restore main's caches but never save: a tag's cache serves only that tag.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Select this platform's Python
         run: printf 'PY=%s\n' "$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
       - uses: ./.github/actions/msvc-environment
-        if: runner.os == 'Windows' && inputs.app != 'core'
+        if: runner.os == 'Windows'
       - name: Build selected native program
         env:
           APP: ${{ inputs.app }}
