@@ -1568,7 +1568,7 @@ impl Store {
         let Some(scope) = scope else {
             return Ok(SilentNotice::Told);
         };
-        let Some(record) = remind_bot_from(
+        let record = remind_bot_from(
             &tx,
             &self.blob_dir,
             identity,
@@ -1577,16 +1577,15 @@ impl Store {
             &format!("silent-{work_id}-{at}"),
             note,
             at,
-        )?
-        else {
-            return Ok(SilentNotice::NotOwner);
-        };
+        )?;
+        // ponytail: a work run for another device's bot is not told; its owner has no record of
+        // the run. Marking the period keeps this Node from retrying it every round.
         tx.execute(
             "INSERT OR REPLACE INTO identity_meta(key,value) VALUES(?,?)",
             params![noticed_key, at.to_string()],
         )?;
         tx.commit()?;
-        Ok(SilentNotice::Written(record))
+        Ok(record.map_or(SilentNotice::NotOwner, SilentNotice::Written))
     }
 
     /// Whether turn `trigger` of `scope` may read this device's log and health: a turn of the

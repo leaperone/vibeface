@@ -283,6 +283,17 @@ impl Runtime {
                     }?;
                     return Ok(true);
                 }
+                // Saved first: an entry back in Queued without the mark could expire as never
+                // delivered although the peer holds the command.
+                {
+                    let arg0 = (network).to_owned();
+                    let arg1 = (command_id).to_owned();
+                    self.store
+                        .call("peers.mark_peer_saved", move |store| {
+                            store.mark_peer_saved(&arg0, &arg1)
+                        })
+                        .await
+                }?;
                 {
                     let arg0 = (network).to_owned();
                     let arg1 = (entry.conversation_id).to_owned();
@@ -292,15 +303,6 @@ impl Runtime {
                     self.store
                         .call("peers.mailbox_failed", move |store| {
                             store.mailbox_failed(&arg0, &arg1, &arg2, arg3, &arg4, now_ms())
-                        })
-                        .await
-                }?;
-                {
-                    let arg0 = (network).to_owned();
-                    let arg1 = (command_id).to_owned();
-                    self.store
-                        .call("peers.mark_peer_saved", move |store| {
-                            store.mark_peer_saved(&arg0, &arg1)
                         })
                         .await
                 }?;

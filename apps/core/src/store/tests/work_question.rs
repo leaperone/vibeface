@@ -121,6 +121,20 @@ fn a_running_works_question_wakes_its_dispatcher_once_and_its_note_is_its_progre
         0,
         "the question is as deep as the work that asked"
     );
+    // A work the question's turn dispatches is one automatic wake deeper, and so is its own
+    // question: asking cannot dispatch past the chain cap.
+    let answer = work_spec(&net.a.device_id()?, &trigger, "call-2", Provider::Codex);
+    let answer_id = answer.work_id.clone();
+    store.ensure_dispatch_depth(&net.network, "c", &trigger)?;
+    store.accept_work_fixture(&net.a, &net.network, answer, 12)?;
+    start_work(&mut store, &net, &net.a, &answer_id, ("t2", 13), ("u2", 14))?;
+    let (next, _, _) =
+        store.ask_dispatcher(&net.a, &net.network, "c", &answer_id, "然后呢？", 15)?;
+    let next = work_question_trigger(&next);
+    assert_eq!(
+        scheduler::chain_depth(&store.connection, &net.network, "c", &next)?,
+        1
+    );
 
     // The turn reads the question with its work's title and session, and its role says how
     // to answer.

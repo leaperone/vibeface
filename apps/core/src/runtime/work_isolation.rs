@@ -39,6 +39,11 @@ impl Runtime {
         work_id: &str,
         source: &Path,
     ) -> Result<(String, WorkIsolation)> {
+        // A retry of the same dispatch waits for the first call's checkout instead of racing it.
+        let _making = self
+            .peer_delivery_locks
+            .lock(&format!("worktree:{work_id}"))
+            .await;
         let located = git(source, &["rev-parse", "--show-toplevel", "--show-prefix"])
             .await
             .map_err(|error| {
@@ -49,6 +54,17 @@ impl Runtime {
         let mut located = located.lines();
         let repository = PathBuf::from(located.next().context("git named no repository")?);
         let prefix = located.next().unwrap_or_default();
+        // The worktree checks out the whole repository, so all of it must be allowed.
+        self.allowed_path(
+            repository
+                .to_str()
+                .context("the repository path is not UTF-8")?,
+        )
+        .map_err(|error| {
+            AdmissionRejected::new(format!(
+                "isolation needs the whole git repository inside an allowed directory: {error:#}"
+            ))
+        })?;
         let source = source.to_str().context("cwd is not UTF-8")?;
         config::private_dir(&worktrees_dir(&self.data_dir))?;
         // Written before the worktree, so the directory is under its source's grant from the

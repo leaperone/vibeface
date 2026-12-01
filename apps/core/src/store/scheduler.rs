@@ -3809,7 +3809,7 @@ pub(crate) fn chain_depth(
             Ok(Trigger::Work(work_id) | Trigger::Task(work_id)) => {
                 (conversation, trigger) = cause_from(connection, network, work_id)?
                     .context("the work is not stored here")?;
-                if matches!(Trigger::decode(&trigger), Ok(Trigger::Work(_))) {
+                if automatic_wake(&trigger) {
                     dispatched = dispatched.saturating_add(1);
                 }
                 continue;
@@ -3825,7 +3825,7 @@ pub(crate) fn chain_depth(
                 .context("the work question is not stored here")?;
                 (conversation, trigger) = cause_from(connection, network, &work_id)?
                     .context("the work is not stored here")?;
-                if matches!(Trigger::decode(&trigger), Ok(Trigger::Work(_))) {
+                if automatic_wake(&trigger) {
                     dispatched = dispatched.saturating_add(1);
                 }
                 continue;
@@ -3837,15 +3837,24 @@ pub(crate) fn chain_depth(
     Ok(MAX_CHAIN_DEPTH)
 }
 
-/// Refuses a dispatch from a work's result turn once `MAX_CHAIN_DEPTH` automatic wakes led to
-/// it: the work would report back as one more. Any other turn's work stays at that turn's depth.
+/// A turn a work woke without the user: its result, or a question it asked.
+fn automatic_wake(trigger: &str) -> bool {
+    matches!(
+        Trigger::decode(trigger),
+        Ok(Trigger::Work(_) | Trigger::WorkQuestion(_))
+    )
+}
+
+/// Refuses a dispatch from a turn a work woke (its result or its question) once
+/// `MAX_CHAIN_DEPTH` automatic wakes led to it: the work would wake the bot once more. Any other
+/// turn's work stays at that turn's depth.
 pub(crate) fn ensure_dispatch_depth(
     connection: &Connection,
     network: &str,
     conversation: &str,
     trigger: &str,
 ) -> Result<()> {
-    if !matches!(Trigger::decode(trigger), Ok(Trigger::Work(_))) {
+    if !automatic_wake(trigger) {
         return Ok(());
     }
     ensure!(

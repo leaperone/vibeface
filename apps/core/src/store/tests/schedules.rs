@@ -537,11 +537,6 @@ fn the_node_tells_the_dispatching_bot_of_a_silent_work_once_per_silent_period() 
 
     // Progress after the notice starts a new silent period.
     let later = now + 30 * 60_000;
-    assert_eq!(
-        origin.notify_silent_work(&net.b, &net.network, &work_id, now + 1, note, later)?,
-        SilentNotice::NotOwner,
-        "only the conversation's scheduling Node writes it"
-    );
     let SilentNotice::Written(second) =
         origin.notify_silent_work(&net.a, &net.network, &work_id, now + 1, note, later)?
     else {
@@ -551,6 +546,16 @@ fn the_node_tells_the_dispatching_bot_of_a_silent_work_once_per_silent_period() 
     assert_eq!(
         origin.notify_silent_work(&net.a, &net.network, &work_id, now + 1, note, later + 1)?,
         SilentNotice::Told
+    );
+    assert_eq!(
+        origin.notify_silent_work(&net.b, &net.network, &work_id, later + 2, note, later + 3)?,
+        SilentNotice::NotOwner,
+        "only the conversation's scheduling Node writes it"
+    );
+    assert_eq!(
+        origin.notify_silent_work(&net.b, &net.network, &work_id, later + 2, note, later + 4)?,
+        SilentNotice::Told,
+        "a Node that may not write it does not try again every round"
     );
     assert!(
         matches!(
