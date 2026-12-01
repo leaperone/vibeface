@@ -1,7 +1,7 @@
 import { toast } from '@/components/arc/product-kit'
 import { useClipboard } from '@/lib/use-clipboard'
-import { heldByNetwork,quoteLine,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
-import type { ChatMessage, TranscriptMessage } from '@vibeface/client/chat/types.ts'
+import { heldByNetwork,quoteLine,quoteMissing,speakerName,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
+import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { ContextMenu, type ContextMenuItem } from '@vibeface/uiarc/context-menu/context-menu.tsx'
 import { Copy,Hash,TextQuote,X } from 'lucide-react'
@@ -9,11 +9,6 @@ import type { ReactNode } from 'react'
 
 /** What a quote shows of the message it replies to; `jump` scrolls to the original while it is on screen. */
 export type QuotePreview = SharedPreview & { jump?: () => void }
-
-export const quoteMissing = '原消息不在已加载的记录里'
-export function speakerName(role: string | undefined, sender: TranscriptMessage['sender'] | undefined, botName: string | undefined) {
-  return role === 'user' ? '你' : role === 'bot' ? sender?.name ?? '另一个 Bot' : botName ?? 'Bot'
-}
 
 /** The quoted message above a reply's text; it scrolls to the original while that is on screen. */
 export function QuotedLine({ quote, botName, className = '' }: { quote: QuotePreview; botName?: string; className?: string }) {

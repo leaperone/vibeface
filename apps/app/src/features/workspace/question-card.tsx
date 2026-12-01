@@ -10,7 +10,7 @@ import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
-import { answerText,approvalNote,approvalTask,attentionLabel,bulkIgnoreLabels,bulkIgnoreSummary,heldApproval,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
+import { answerText,approvalNote,approvalTask,attentionLabel,browserTakeoverHint,bulkIgnoreConfirmAfterMs,bulkIgnoreLabels,bulkIgnoreSummary,heldApproval,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
 import type { Question,Severity } from "@vibeface/client/workspace/types.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import buttonStyles from "@vibeface/uiarc/button/button.module.css"
@@ -95,7 +95,7 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
   >
     <p className="text-sm text-secondary">{attentionLabel(question)}{question.attention?.device_id ? ` · 处理设备 ${nodeName(question.attention.device_id, { nodes: workspace.nodes, directory })}` : ''}</p>
     {note ? <p className="text-sm text-secondary">{note}</p> : null}
-    {question.attention?.kind === 'browser_takeover' ? <p className="text-sm text-secondary">请在运行设备的浏览器中完成操作，确认结果后再回来回答。</p> : null}
+    {question.attention?.kind === 'browser_takeover' ? <p className="text-sm text-secondary">{browserTakeoverHint}</p> : null}
     <Lines text={detail} />
     {inTask ? null : <p className="flex min-w-0 items-center gap-3 text-sm text-secondary">
       {taskScope ? <Link to="/tasks/$taskId" params={{ taskId: taskScope }} className="inline-flex min-h-11 items-center gap-1 underline underline-offset-4"><ListChecks aria-hidden="true" className="size-4" />打开所属任务</Link> : null}
@@ -170,9 +170,6 @@ function Meta({ icon: Icon, label, title, compact = false, children }: { icon: L
   </span>
 }
 
-/** A second press this soon after the first is the same double click, not a decision. */
-const CONFIRM_ARMS_AFTER_MS = 400
-
 /**
  * Ignores every given question. The first press asks and says what it costs; 确认 does it, 取消 or Escape takes it back.
  * The question is asked about the cards shown then: when that set changes, it has to be asked again. While it runs the
@@ -187,7 +184,7 @@ export function IgnoreQuestions({ questions }: { questions: readonly Question[] 
   const labels = bulkIgnoreLabels(running ?? questions)
   const ask = () => { setAsked({ shown, at: Date.now() }); workspace.announce(`${labels.confirm}？${labels.consequence}`) }
   const ignore = async () => {
-    if (!asked || Date.now() - asked.at < CONFIRM_ARMS_AFTER_MS) return
+    if (!asked || Date.now() - asked.at < bulkIgnoreConfirmAfterMs) return
     setRunning(questions)
     await workspace.run(async () => { workspace.announce(bulkIgnoreSummary(await workspace.ignoreQuestions(questions))) }, "忽略待处理问题")
     setRunning(null)

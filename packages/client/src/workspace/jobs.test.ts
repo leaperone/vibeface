@@ -67,7 +67,7 @@ test('job state groups name real states, and chat screens use the shared chat he
   assert.equal(inJobGroup('replying', 'running'), true)
   assert.equal(inJobGroup('replying', 'queued'), false)
   const root = fileURLToPath(new URL('../../../../', import.meta.url))
-  const chatSources = ['apps/mobile/app/b/[botId].tsx', 'apps/mobile/src/data/live.tsx', 'apps/mobile/src/data/cached.ts', 'apps/mobile/src/features/chat', 'apps/app/src/features/chat', 'apps/app/src/components/arc/conversation-thread.tsx']
+  const chatSources = ['apps/mobile/app/b/[botId].tsx', 'apps/mobile/src/data/live.tsx', 'apps/mobile/src/data/cached.ts', 'apps/mobile/src/features/chat', 'apps/app/src/features/chat', 'apps/app/src/features/workspace/question-card.tsx', 'apps/app/src/components/arc/conversation-thread.tsx']
   const files = (path: string): string[] => statSync(join(root, path)).isDirectory() ? readdirSync(join(root, path)).flatMap((name) => files(join(path, name))) : /\.tsx?$/.test(path) && !path.endsWith('.test.ts') ? [path] : []
   const canonical = [
     { rule: 'job state lists come from jobGroups', pattern: /\[[^\]]*['"][a-z_]+['"][^\]]*\]\s*\.includes\(\s*job\.state\s*\)|\b(busyStates|streamingStates)\b/ },
@@ -78,6 +78,10 @@ test('job state groups name real states, and chat screens use the shared chat he
     { rule: 'presence connection comes from replyConnection', pattern: /!\w+\.connectionOnline \? ['"]offline['"] : [\s\S]{0,80}reachable === false \? ['"]unreachable['"]/ },
     { rule: 'pending sends on the way come from pendingOnTheWay', pattern: /awaitsDelivery\(/ },
     { rule: 'activity rows come from presenceOwnRow', pattern: /\.phase === ['"]sending['"] \|\| .*\.phase === ['"]delivered['"] \|\| .*\.phase === ['"]held['"]/ },
+    { rule: 'quote speakers come from speakerName', pattern: /role === ['"]user['"] \? ['"]你['"] : role === ['"]bot['"]/ },
+    { rule: 'missing quote copy comes from quoteMissing', pattern: /原消息不在已加载的记录里/ },
+    { rule: 'browser takeover copy comes from browserTakeoverHint', pattern: /请在运行设备的浏览器中完成操作/ },
+    { rule: 'bulk ignore confirm delay comes from bulkIgnoreConfirmAfterMs', pattern: /CONFIRM_ARMS_AFTER_MS/ },
   ]
   const offenders = chatSources.flatMap(files).flatMap((path) => {
     const source = readFileSync(join(root, path), 'utf8')

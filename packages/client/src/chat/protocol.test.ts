@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { awaitsDevice, botReach, botCanSend, canRetryJob, inputEventBody, inputTargetKey, inputTaskCommand, inputIntentLabel, inputIntents, runtimeLabel, canSend, composerHint, isQueuedReceipt, isSubmitKey, prepareSend, starterExamples, promptIntent, quotePreview, replyStatusLabel, retryText, reachDevice } from './protocol.ts'
+import { awaitsDevice, botReach, botCanSend, canRetryJob, inputEventBody, inputTargetKey, inputTaskCommand, inputIntentLabel, inputIntents, runtimeLabel, canSend, composerHint, isQueuedReceipt, isSubmitKey, prepareSend, starterExamples, promptIntent, quoteMissing, quotePreview, replyStatusLabel, retryText, reachDevice, speakerName } from './protocol.ts'
 import type { ManagerJob, TurnRuntime } from '../workspace/types.ts'
 import { parseInputReceipt, parseMessageRequest, parseNodes, parsePendingMessage, parseTurnRuntime, parseWorkspaceCommand, parseWorkspaceCommandNotSaved, parseWorkspaceHistory, parseWorkspaceState, record } from '../workspace/model.ts'
 import { enqueue, type OutboxItem, type OutboxRecord } from '../lib/outbox.ts'
@@ -269,6 +269,15 @@ test('a quote previews the loaded original first, then the Node excerpt, then on
   assert.deepEqual(quotePreview({ quotes: 'a', quoted: { role: 'user', text: '摘录' } }, () => original), { role: 'assistant', sender: undefined, text: '原文', loaded: true })
   assert.deepEqual(quotePreview({ quotes: 'a', quoted: { role: 'user', text: '摘录' } }, () => undefined), { role: 'user', text: '摘录', loaded: false })
   assert.deepEqual(quotePreview({ quotes: 'a' }, () => undefined), { loaded: false })
+})
+
+test('a quote names this person, another bot, or the conversation bot, and says when the original is not loaded', () => {
+  assert.equal(speakerName('user', undefined, 'Guide'), '你')
+  assert.equal(speakerName('bot', { conversation_id: 'other', name: 'Writer' }, 'Guide'), 'Writer')
+  assert.equal(speakerName('bot', undefined, 'Guide'), '另一个 Bot')
+  assert.equal(speakerName('assistant', undefined, 'Guide'), 'Guide')
+  assert.equal(speakerName('assistant', undefined, undefined), 'Bot')
+  assert.equal(quoteMissing, '原消息不在已加载的记录里')
 })
 
 test('untyped message, queued input and history boundaries require explicit report_results booleans', () => {

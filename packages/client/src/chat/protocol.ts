@@ -186,6 +186,12 @@ export function quotePreview(message: Pick<TranscriptMessage, 'quotes' | 'quoted
 export const heldByNetwork = (message: { state?: string }) => message.state !== 'sending' && message.state !== 'streaming' && message.state !== 'interrupted'
 /** The quoted text on one line, as the preview shows it. */
 export const quoteLine = (text: string) => text.replace(/\s+/g, ' ').trim()
+/** What a quote shows when the original is not among the loaded messages. */
+export const quoteMissing = '原消息不在已加载的记录里'
+/** Who a quote names: this person, another bot, or the conversation's bot. */
+export function speakerName(role: string | undefined, sender: TranscriptMessage['sender'] | undefined, botName: string | undefined) {
+  return role === 'user' ? '你' : role === 'bot' ? sender?.name ?? '另一个 Bot' : botName ?? 'Bot'
+}
 
 export function isSubmitKey(event: { key: string; shiftKey: boolean; isComposing: boolean; keyCode: number }): boolean {
   return event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229

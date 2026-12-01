@@ -2,7 +2,7 @@ import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseAnswer, parseConversation, parseOpenWorks, parsePrimary, parseQuestions, parseTriageSettings } from "./model.ts"
-import { answerBody, answerLabel, approvalNote, attentionLabel, awaitsAnswer, bulkIgnoreLabels, bulkIgnoreSummary, questionNoticeIds, declined, foldAnswers, heldApproval, openQuestions, placeByTime, projectName, questionInboxDismissible, questionInboxKey, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject, workApproval } from "./questions.ts"
+import { answerBody, answerLabel, approvalNote, attentionLabel, awaitsAnswer, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionNoticeIds, declined, foldAnswers, heldApproval, openQuestions, placeByTime, projectName, questionInboxDismissible, questionInboxKey, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject, workApproval } from "./questions.ts"
 
 const about = { node: "worker", agent: "codex", session_id: "s", cwd: "/path/to/web/", summary: "改登录" }
 const row = (question_id: string, created_at_ms: number, extra: Record<string, unknown> = {}) => ({
@@ -239,6 +239,8 @@ test("ignoring many at once says first how many approvals it declines, then how 
   assert.equal(bulkIgnoreSummary({ ignored: 3, closed: 0, failed: 0 }), "已忽略 3 个问题。")
   assert.equal(bulkIgnoreSummary({ ignored: 2, closed: 1, failed: 1 }), "已忽略 2 个问题，1 个已失效，已关闭，1 个没成功，可以再试一次。")
   assert.equal(bulkIgnoreSummary({ ignored: 0, closed: 0, failed: 0 }), "没有需要忽略的问题。")
+  assert.equal(browserTakeoverHint, "请在运行设备的浏览器中完成操作，确认结果后再回来回答。")
+  assert.equal(bulkIgnoreConfirmAfterMs, 400)
   const notices = [
     { notification_id: "n1", kind: "question", focus: "question:q1" }, { notification_id: "n2", kind: "question", focus: "question:other" },
     { notification_id: "n3", kind: "manager_response", focus: "question:q1" }, { notification_id: "n4", kind: "question" },
