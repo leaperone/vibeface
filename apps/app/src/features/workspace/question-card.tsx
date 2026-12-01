@@ -10,12 +10,12 @@ import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
-import { answerText,approvalNote,approvalTask,attentionLabel,bulkIgnoreLabels,bulkIgnoreSummary,heldApproval,ignoredAnswer,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
+import { answerText,approvalNote,approvalTask,attentionLabel,bulkIgnoreLabels,bulkIgnoreSummary,heldApproval,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
 import type { Question,Severity } from "@vibeface/client/workspace/types.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import buttonStyles from "@vibeface/uiarc/button/button.module.css"
 import { Textarea } from "@vibeface/uiarc/textarea/textarea.tsx"
-import { ChevronRight,CircleAlert,CircleCheck,CircleSlash,CircleX,FolderOpen,Info,Laptop,ListChecks,MessageCircleQuestionMark,RotateCw,SendHorizontal,TriangleAlert,X,type LucideIcon } from "lucide-react"
+import { ChevronRight,CircleAlert,CircleCheck,CircleSlash,CircleX,FolderOpen,Info,Laptop,ListChecks,MessageCircleQuestionMark,RotateCw,SendHorizontal,TriangleAlert,type LucideIcon } from "lucide-react"
 import { useRef,useState,type ReactNode } from "react"
 
 const looks: Record<Severity, { icon: LucideIcon; tone: Tone; label?: string }> = {
@@ -25,7 +25,7 @@ const looks: Record<Severity, { icon: LucideIcon; tone: Tone; label?: string }> 
 }
 
 /**
- * A question waiting on the person: a choice sends on tap, the last line takes a written answer, and 忽略 sets it aside.
+ * A question waiting on the person: a choice sends on tap, the last line takes a written answer, and a new message in the chat sets it aside.
  * `answer`: what the chat already holds for it. `inbox`: also names the bot and links to its chat. `inTask`: inside the task's own panel, which already names the task and device.
  */
 export function QuestionCard({ question, answer, inbox = false, inTask = false }: { question: Question; answer?: string; inbox?: boolean; inTask?: boolean }) {
@@ -135,7 +135,6 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
         <div className="min-w-0 flex-1"><Textarea label="你的回答" aria-label="你的回答" rows={1} placeholder={question.choices.length ? "或者自己写回答" : "写下你的回答"} className="max-h-60 min-h-11! resize-none! [field-sizing:content]" value={text} maxLength={4000} disabled={disabled} onChange={(event) => setText(event.target.value)} /></div>
         <Button type="button" size="md" className="shrink-0" aria-label="发送回答" disabled={disabled || !text.trim()} aria-busy={action.busy === "answer" || undefined} onClick={() => void send("answer", text)}><BusyIcon busy={action.busy === "answer"} icon={SendHorizontal} /></Button>
       </div>
-      <Button type="button" variant="ghost" className="justify-self-start" disabled={disabled} aria-busy={action.busy === "ignore" || undefined} onClick={() => void send("ignore", ignoredAnswer)}><BusyIcon busy={action.busy === "ignore"} icon={X} />忽略</Button>
     </div>}
     <InlineError error={action.error} />
   </ActionCard>

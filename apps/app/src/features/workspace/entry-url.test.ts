@@ -1221,6 +1221,21 @@ test("workspace preserves bot and message requests while routing native decision
       assert.equal(messages.length, writes, 'reading notifications does not answer or continue a task')
     })
 
+    await t.test('a new message sets aside the open cards on its own target before it is saved', async () => {
+      knownBots = [bot]
+      const saved = questionRows, outcome = answerOutcome
+      const main = { ...questionRow, question_id: 'main-card', target: { kind: 'bot_main', bot_id: 'bot' } }
+      const task = { ...questionRow, question_id: 'task-card', target: { kind: 'task', task_id: 'other-task' } }
+      const away = { ...otherRow, question_id: 'away-card', target: { kind: 'bot_main', bot_id: 'other-bot' } }
+      questionRows = [main, task, away]; answerOutcome = 'answered'
+      await render().refresh()
+      const before = answers.length
+      assert.equal(await render().sendMessage('换个方向'), true)
+      assert.deepEqual(answers.slice(before).map((item) => [item.question_id, item.text]), [['main-card', '忽略']], 'only the card on the same target is set aside')
+      questionRows = saved; answerOutcome = outcome
+      await drainOutbox(); await render().refresh()
+    })
+
     await t.test('three inputs save before the first RPC returns and reach their target in order without waiting for refresh', async () => {
       knownBots = [bot]
       await render().refresh()
@@ -5073,8 +5088,8 @@ test('bound permission choices show readable actions and return their original s
       assert.match(componentText(elements), /拒绝/)
       assert.doesNotMatch(componentText(elements), /decision|accept|decline/)
       assert.equal(elements.some(({ type }) => type === 'Textarea' || type === 'TextInput'), true, 'a held approval also offers a written answer')
-      assert.match(componentText(elements), /忽略/, 'a held approval also offers 忽略')
-      assert.match(componentText(elements), /只允许这一次；忽略或自己写回答都算拒绝。/)
+      assert.doesNotMatch(componentText(elements), /忽略/, 'a new message, not a button, sets a held approval aside')
+      assert.match(componentText(elements), /只允许这一次；自己写回答或直接发新消息都算拒绝。/)
       shared.writable = false; press(); assert.equal(sent.length, 0)
       shared.writable = true; press(); assert.deepEqual(sent, [raw])
       shared.pendingAnswers = [{ question_id: question.question_id, text: raw }]
@@ -5091,7 +5106,7 @@ test('bound permission choices show readable actions and return their original s
   }
 })
 
-test("question cards send a choice on tap, send written text from the last line, ignore on demand, and keep unknown retries and winning answers", async () => {
+test("question cards send a choice on tap, send written text from the last line, and keep unknown retries and winning answers", async () => {
   const sent: unknown[][] = [], notices: string[] = []
   let actionBusy: string | null = null, answerStatus = 'answered'
   const workspace = { generation: 1, writable: true, nodes: [], answered: {} as Record<string, string>, pendingAnswers: [] as { question_id: string; text: string }[], announce: (notice: string) => { notices.push(notice) },
@@ -5141,11 +5156,9 @@ test("question cards send a choice on tap, send written text from the last line,
     workspace.writable = false
     elements = render()
     assert.equal(elements.filter(({ type }) => type === 'Button' || type === 'button' || type === 'Textarea').every(({ props }) => props.disabled === true), true)
-    await tap('停下'); await tap('忽略')
+    await tap('停下')
     assert.equal(sent.length, count, 'the send handler also enforces read-only state')
     workspace.writable = true
-    await tap('忽略')
-    assert.deepEqual(plain(sent.at(-1)), [question, ignoredAnswer], 'ignoring sends the fixed answer')
     workspace.pendingAnswers = [{ question_id: 'q1', text: '继续\n原文' }]
     elements = render()
     assert.equal(elements.some(({ type }) => type === 'button' || type === 'Textarea'), false, 'a pending answer cannot be replaced')
@@ -5177,18 +5190,17 @@ test("question cards send a choice on tap, send written text from the last line,
     assert.match(componentText(elements), /已失效/)
     assert.equal(elements.some(({ type }) => type === 'Button' || type === 'button'), false)
     await tap('允许', { inbox: true })
-    await tap('忽略', { inbox: true })
-    assert.deepEqual(toasts.map(({ text }) => text), ['已回答', '已忽略'])
+    assert.deepEqual(toasts.map(({ text }) => text), ['已回答'])
     toasts[0].action?.onClick()
     assert.deepEqual(plain(visited), [{ to: '/b/$botId', params: { botId: 'bot' } }])
     answerStatus = 'already_answered'
     await tap('允许', { inbox: true })
     assert.deepEqual(notices, ['这个问题已经回答过了'], 'the existing race announcement is retained')
-    assert.equal(toasts.length, 2, 'a losing answer has no success toast')
+    assert.equal(toasts.length, 1, 'a losing answer has no success toast')
   } finally { app.close() }
 })
 
-test("a question without choices offers only the answer line and 忽略", () => {
+test("a question without choices offers only the answer line; a new chat message sets it aside", () => {
   const app = componentHarness('./question-card.tsx', {
     '@vibeface/client/workspace/context.tsx': { useWorkspace: () => ({ writable: true, nodes: [], answered: {}, pendingAnswers: [], bots: [], openWorks: [] }) },
     '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
@@ -5201,11 +5213,11 @@ test("a question without choices offers only the answer line and 忽略", () => 
     const elements = app.render('QuestionCard', { question: { question_id: 'free', text: '需要什么配置？', choices: [], severity: 'attention', about: { node: 'worker', session_id: 's', cwd: '' }, answer: null, closed: null } })
     assert.equal(elements.find(({ type }) => type === 'Textarea')?.props.rows, 1)
     assert.equal(elements.some(({ type }) => type === 'button'), false)
-    assert.ok(elements.some(({ type, props }) => type === 'Button' && componentText(props.children).includes('忽略')))
+    assert.equal(elements.some(({ type, props }) => type === 'Button' && componentText(props.children).includes('忽略')), false)
   } finally { app.close() }
 })
 
-test("mobile questions send a choice on tap, preserve literal text, ignore on demand and retry only the unknown answer", async () => {
+test("mobile questions send a choice on tap, preserve literal text and retry only the unknown answer", async () => {
   for (const value of ['允许', '1', '１', '先核对配置\n确认后再继续', ignoredAnswer]) {
     const sent: unknown[][] = []
     let hold = pendingResult()
@@ -5233,7 +5245,7 @@ test("mobile questions send a choice on tap, preserve literal text, ignore on de
       assert.equal(input?.props.multiline, true)
       assert.equal(input?.props.submitBehavior, 'newline')
       assert.equal(input?.props.onSubmitEditing, undefined)
-      const control = value === '允许' ? '允许' : value === ignoredAnswer ? '忽略' : '发送回答'
+      const control = value === '允许' ? '允许' : '发送回答'
       if (control === '发送回答') {
         assert.equal(render().find(({ props }) => props.accessibilityLabel === '发送回答')?.props.disabled, true, 'an empty answer cannot be sent')
         const write = input?.props.onChangeText

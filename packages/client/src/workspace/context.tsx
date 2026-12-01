@@ -11,7 +11,7 @@ import { notificationForOpening, type Platform } from "../lib/platform.ts"
 import type { Tabs } from "../identity/context.tsx"
 import { progressDisplay, type LiveProgress } from "../lib/progress.ts"
 import { keepsRead, readFinished } from "../lib/replay.ts"
-import { inputTargetKey, inputTaskCommand, isQueuedReceipt, prepareSend, replyUnsettled, retryText } from "../chat/protocol.ts"
+import { inputTargetKey, inputTaskCommand, isQueuedReceipt, prepareSend, replyUnsettled, retryText, sameTarget } from "../chat/protocol.ts"
 import { taskActive } from "./labels.ts"
 import { byRank, unreadReply } from "../chat/timeline.ts"
 import {
@@ -29,7 +29,7 @@ import { createConversationCache } from "./conversation-cache.ts"
 import { ConversationReadOwner, markVisibleMessagesRead, readConversationSnapshot } from "./conversation-read.ts"
 import type { ValidatedSnapshot } from "./conversation-snapshot.ts"
 import { notificationPreferences, notificationPreview, systemNotifications } from "./system-notifications.ts"
-import { answerId, ignoredAnswer, questionInboxDismissible, questionInboxKey } from "./questions.ts"
+import { answerId, awaitsAnswer, ignoredAnswer, questionInboxDismissible, questionInboxKey } from "./questions.ts"
 import { memoryController, memoryResultLabel, memorySaved } from "./memory.ts"
 import { networkKey, newId, storageOf } from "./storage.ts"
 import type {
@@ -1312,6 +1312,9 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     const selected = bots.find((bot) => bot.conversation_id === activeId.current)
     let target: InputTarget = options?.target ?? (selected ? { kind: 'bot_main', bot_id: selected.bot_id } : (() => { throw new Error('还没选 Bot。先选一个。') })())
     const id = targetConversation(target, options?.conversation_id)
+    // A new message sets aside the cards still open where it is sent, and declines a held approval, before the Bot reads it.
+    const superseded = questions.filter((question) => question.conversation_id === id && question.target && sameTarget(question.target, target) && awaitsAnswer(question, answered))
+    for (const question of superseded) await answerQuestion(question, ignoredAnswer).catch(() => undefined)
     let revision = options?.expected_revision
     let localTask: LocalTask | undefined
     const intent = options?.intent ?? 'continue'

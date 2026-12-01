@@ -4,9 +4,9 @@ import { Link } from 'expo-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { humanError } from '@vibeface/client/lib/errors.ts'
 import { providerNames } from '@vibeface/client/lib/node.ts'
-import { answerText, approvalNote, attentionLabel, approvalTask, bulkIgnoreLabels, bulkIgnoreSummary, ignoredAnswer, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
+import { answerText, approvalNote, attentionLabel, approvalTask, bulkIgnoreLabels, bulkIgnoreSummary, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
 import type { AnswerResult } from '@vibeface/client/workspace/types.ts'
-import { ArrowUp, CircleAlert, CircleCheck, CircleSlash, CircleX, FolderOpen, Hand, Info, ListChecks, LoaderCircle, MessageCircleQuestionMark, Laptop, RotateCw, TriangleAlert, X, type LucideIcon } from 'lucide-react-native'
+import { ArrowUp, CircleAlert, CircleCheck, CircleSlash, CircleX, FolderOpen, Hand, Info, ListChecks, LoaderCircle, MessageCircleQuestionMark, Laptop, RotateCw, TriangleAlert, type LucideIcon } from 'lucide-react-native'
 import { useRef, useState } from 'react'
 import { AccessibilityInfo, Platform, Pressable, View } from 'react-native'
 import { ErrorText } from '@/components/action'
@@ -28,7 +28,7 @@ const looks: Record<Question['severity'], { icon: LucideIcon; tone: Tone }> = {
 }
 
 /**
- * As on the web, a choice sends on tap, the last line takes a written answer, and 忽略 sets it aside.
+ * As on the web, a choice sends on tap, the last line takes a written answer, and a new message in the chat sets it aside.
  * Answered or closed, it shows the result. `answer`: the chat's message answering it, shown here instead of as a bubble.
  * `inTask`: inside the task's own page, which already names the task, device and folder.
  */
@@ -123,9 +123,6 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
           <Icon as={busy === 'answer' ? LoaderCircle : ArrowUp} />
         </Button>
       </View>
-      <Button variant="ghost" className="self-start" accessibilityLabel="忽略" disabled={disabled} accessibilityState={{ disabled, busy: busy === 'ignore' }} onPress={() => void send('ignore', ignoredAnswer)}>
-        <Icon as={busy === 'ignore' ? LoaderCircle : X} className="text-muted" /><Text className="text-muted">忽略</Text>
-      </Button>
     </View>}
     <ErrorText error={error} />
   </ActionCard>

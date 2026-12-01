@@ -45,7 +45,7 @@ export const heldApproval = (question: Pick<Question, "about" | "choices">) => q
 
 /** What a held approval's card says about its answers, the same on every screen; none when it cannot be allowed at all. */
 export const approvalNote = (question: Pick<Question, "about" | "choices">) => heldApproval(question) && question.choices.some((choice) => choice.action === "allow_once")
-  ? "只允许这一次；忽略或自己写回答都算拒绝。" : null
+  ? "只允许这一次；自己写回答或直接发新消息都算拒绝。" : null
 
 /** An answer as the person reads it: an approval's own action by its name, anything else as written. */
 export function answerText(question: Pick<Question, "choices">, answer: string) {
