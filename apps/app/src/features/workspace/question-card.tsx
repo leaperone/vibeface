@@ -10,7 +10,7 @@ import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
-import { answerText,approvalNote,approvalTask,attentionLabel,heldApproval,ignoredAnswer,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
+import { answerText,approvalNote,approvalTask,attentionLabel,bulkIgnoreLabels,bulkIgnoreSummary,heldApproval,ignoredAnswer,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
 import type { Question,Severity } from "@vibeface/client/workspace/types.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import buttonStyles from "@vibeface/uiarc/button/button.module.css"
@@ -72,7 +72,8 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
     return action.run(key, async () => {
       answering.current = true
       const result = await workspace.answer(question, value)
-      if (result.status === "already_answered" && result.text !== value.trim()) workspace.announce("这个问题已经回答过了")
+      if (result.status === "closed") workspace.announce("这个请求已经不在等待，卡片已关闭。")
+      else if (result.status === "already_answered" && result.text !== value.trim()) workspace.announce("这个问题已经回答过了")
       else if (inbox) settledToast(value)
     })
   }
@@ -168,4 +169,36 @@ function Meta({ icon: Icon, label, title, compact = false, children }: { icon: L
   return <span className={compact ? "inline-flex min-w-0 items-center gap-1 max-sm:hidden" : "inline-flex min-w-0 items-center gap-1"} title={title}>
     <Icon aria-hidden="true" className="size-4 shrink-0" /><span className="sr-only">{label} </span><span className="truncate">{children}</span>
   </span>
+}
+
+/** A second press this soon after the first is the same double click, not a decision. */
+const CONFIRM_ARMS_AFTER_MS = 400
+
+/**
+ * Ignores every given question. The first press asks and says what it costs; 确认 does it, 取消 or Escape takes it back.
+ * The question is asked about the cards shown then: when that set changes, it has to be asked again. While it runs the
+ * cards leave the list one by one, so the run keeps the set it started with and stays on screen until it ends.
+ */
+export function IgnoreQuestions({ questions }: { questions: readonly Question[] }) {
+  const workspace = useWorkspace()
+  const shown = questions.map((question) => question.question_id).join("\n")
+  const [asked, setAsked] = useState<{ shown: string; at: number } | null>(null)
+  const [running, setRunning] = useState<readonly Question[] | null>(null)
+  if (!questions.length && !running) return null
+  const labels = bulkIgnoreLabels(running ?? questions)
+  const ask = () => { setAsked({ shown, at: Date.now() }); workspace.announce(`${labels.confirm}？${labels.consequence}`) }
+  const ignore = async () => {
+    if (!asked || Date.now() - asked.at < CONFIRM_ARMS_AFTER_MS) return
+    setRunning(questions)
+    await workspace.run(async () => { workspace.announce(bulkIgnoreSummary(await workspace.ignoreQuestions(questions))) }, "忽略待处理问题")
+    setRunning(null)
+    setAsked(null)
+  }
+  if (!running && asked?.shown !== shown) return <Button type="button" variant="ghost" disabled={!workspace.writable} onClick={ask}><CircleSlash aria-hidden="true" />{labels.ask}</Button>
+  // Escape is this control's own cancel; an open panel behind it must not close with it.
+  return <div className="flex min-w-0 flex-wrap items-center justify-end gap-2" onKeyDown={(event) => { if (event.key === "Escape" && !running) { event.preventDefault(); setAsked(null) } }}>
+    <p className="min-w-0 text-sm text-secondary">{labels.consequence}</p>
+    <Button type="button" variant="ghost" disabled={running !== null} onClick={() => setAsked(null)}>取消</Button>
+    <Button type="button" variant="danger" autoFocus loading={running !== null} onClick={() => void ignore()}><CircleSlash aria-hidden="true" />{labels.confirm}</Button>
+  </div>
 }

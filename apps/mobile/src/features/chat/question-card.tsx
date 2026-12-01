@@ -4,11 +4,11 @@ import { Link } from 'expo-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { humanError } from '@vibeface/client/lib/errors.ts'
 import { providerNames } from '@vibeface/client/lib/node.ts'
-import { answerText, approvalNote, attentionLabel, approvalTask, ignoredAnswer, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
+import { answerText, approvalNote, attentionLabel, approvalTask, bulkIgnoreLabels, bulkIgnoreSummary, ignoredAnswer, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
 import type { AnswerResult } from '@vibeface/client/workspace/types.ts'
 import { ArrowUp, CircleAlert, CircleCheck, CircleSlash, CircleX, FolderOpen, Hand, Info, ListChecks, LoaderCircle, MessageCircleQuestionMark, Laptop, RotateCw, TriangleAlert, X, type LucideIcon } from 'lucide-react-native'
 import { useRef, useState } from 'react'
-import { Pressable, View } from 'react-native'
+import { AccessibilityInfo, Platform, Pressable, View } from 'react-native'
 import { ErrorText } from '@/components/action'
 import { ActionCard, providerIcons, type Tone } from '@/components/kit'
 import { Button } from '@/components/arc/button'
@@ -46,7 +46,7 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
   const inputTarget = question.target
   const taskScope = inputTarget?.kind === 'task' || inputTarget?.kind === 'channel_task' ? inputTarget.task_id : null
   const standing = question.answer?.text ?? answer
-  const settled = settledAnswer(standing, shared?.answered[id] ?? result?.text, question.answer?.author, ready?.principal.device_id)
+  const settled = settledAnswer(standing, shared?.answered[id] ?? (result?.status === 'closed' ? undefined : result?.text), question.answer?.author, ready?.principal.device_id)
   const displayAnswer = (value: string) => answerText(question, value)
   // A held approval takes the Node's own actions; 忽略 or the person's own words decline it and stay as the reason.
   const note = approvalNote(question)
@@ -62,7 +62,7 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
     const { label, mark } = settledLabel(question, settled.text)
     return <Settled icon={warned ? CircleAlert : mark === 'ignored' ? CircleSlash : mark === 'declined' ? CircleX : CircleCheck} className={warned ? 'text-warning' : mark === 'ignored' ? undefined : mark === 'declined' ? 'text-danger' : 'text-success'} ask={ask} detail={detail} about={about}>{elsewhere ? `已由另一端回答：${displayAnswer(settled.text)}` : label}</Settled>
   }
-  if (question.closed) return <Settled icon={CircleSlash} ask={ask} detail={detail} about={about}>已失效</Settled>
+  if (question.closed || result?.status === 'closed') return <Settled icon={CircleSlash} ask={ask} detail={detail} about={about}>已失效</Settled>
 
   const pending = shared?.pendingAnswers.find((item) => item.question_id === id)
   const disabled = !shared?.writable || busy !== null
@@ -148,5 +148,51 @@ function Meta({ icon, label, children }: { icon: LucideIcon; label: string; chil
   return <View accessible accessibilityLabel={`${label} ${children}`} className="min-w-0 flex-row items-center gap-1">
     <Icon as={icon} className="size-4 text-muted" />
     <Text numberOfLines={1} className="text-sm text-muted">{children}</Text>
+  </View>
+}
+
+/** A second press this soon after the first is the same double tap, not a decision. */
+const CONFIRM_ARMS_AFTER_MS = 400
+
+/**
+ * Ignores every given question. The first press asks and says what it costs; 确认 does it, 取消 takes it back, and the
+ * line under it says how it ended. The question is asked about the cards shown then: when that set changes, it has to
+ * be asked again. While it runs the cards leave the list one by one, so the run keeps the set it started with and
+ * stays on screen until it ends.
+ */
+export function IgnoreQuestions({ questions }: { questions: readonly Question[] }) {
+  const live = useLive()
+  const shown = questions.map((question) => question.question_id).join('\n')
+  const [asked, setAsked] = useState<{ shown: string; at: number } | null>(null)
+  const [running, setRunning] = useState<readonly Question[] | null>(null)
+  const [note, setNote] = useState('')
+  const [error, setError] = useState('')
+  if (!live || !questions.length && !running && !note) return null
+  const labels = bulkIgnoreLabels(running ?? questions)
+  const busy = running !== null
+  const say = (text: string) => { if (Platform.OS === 'ios') AccessibilityInfo.announceForAccessibility(text) }
+  const ask = () => { setNote(''); setError(''); setAsked({ shown, at: Date.now() }); say(`${labels.confirm}？${labels.consequence}`) }
+  const ignore = async () => {
+    if (!asked || Date.now() - asked.at < CONFIRM_ARMS_AFTER_MS) return
+    setRunning(questions)
+    try { const summary = bulkIgnoreSummary(await live.ignoreQuestions(questions)); setNote(summary); say(summary) }
+    catch (cause) { setError(humanError(cause instanceof Error ? cause.message : '', undefined, '这次忽略')) }
+    setRunning(null)
+    setAsked(null)
+  }
+  return <View className="items-end gap-2">
+    {!questions.length && !busy ? null : !busy && asked?.shown !== shown ? <Button variant="ghost" disabled={!live.writable} accessibilityState={{ disabled: !live.writable }} onPress={ask}>
+      <Icon as={CircleSlash} /><Text>{labels.ask}</Text>
+    </Button> : <>
+      <Text accessibilityLiveRegion="polite" className="text-right text-sm text-secondary">{labels.consequence}</Text>
+      <View className="flex-row flex-wrap justify-end gap-2">
+        <Button variant="ghost" disabled={busy} onPress={() => setAsked(null)}><Text>取消</Text></Button>
+        <Button variant="danger" disabled={busy} accessibilityState={{ disabled: busy, busy }} onPress={() => void ignore()}>
+          <Icon as={busy ? LoaderCircle : CircleSlash} /><Text>{labels.confirm}</Text>
+        </Button>
+      </View>
+    </>}
+    {note ? <Text accessibilityLiveRegion="polite" className="text-right text-sm text-secondary">{note}</Text> : null}
+    <ErrorText error={error} />
   </View>
 }

@@ -156,3 +156,28 @@ export function attentionLabel(question: Pick<Question, 'attention'>): string {
     case 'question': case undefined: return '需要你回答'
   }
 }
+
+/**
+ * The words around ignoring many questions at once: the button, its second press, and the consequence said beside it.
+ * 忽略 declines an approval the Node still holds, so the person is told how many approvals are among them first.
+ */
+export function bulkIgnoreLabels(questions: readonly Question[]) {
+  const approvals = questions.filter(heldApproval).length
+  return {
+    ask: `全部忽略（${questions.length}）`,
+    confirm: `确认忽略 ${questions.length} 个`,
+    consequence: approvals ? `其中 ${approvals} 个审批会被拒绝，忽略后不能撤回。` : "忽略后不能撤回。",
+  }
+}
+
+/** How a bulk ignore ended, in one line: what was ignored, what had already lost its request, what is left to retry. */
+export function bulkIgnoreSummary({ ignored, closed, failed }: { ignored: number; closed: number; failed: number }): string {
+  const parts = [ignored ? `已忽略 ${ignored} 个问题` : "", closed ? `${closed} 个已失效，已关闭` : "", failed ? `${failed} 个没成功，可以再试一次` : ""].filter(Boolean)
+  return `${parts.join("，") || "没有需要忽略的问题"}。`
+}
+
+/** The unread notices of these questions, so marking a list read also marks the cards in it seen. */
+export function questionNoticeIds(notifications: readonly { notification_id: string; kind: string; focus?: string }[], questions: readonly Question[]): string[] {
+  const asked = new Set(questions.map((question) => `question:${question.question_id}`))
+  return notifications.filter((item) => item.kind === "question" && item.focus !== undefined && asked.has(item.focus)).map((item) => item.notification_id)
+}

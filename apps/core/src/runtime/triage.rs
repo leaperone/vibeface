@@ -1293,18 +1293,26 @@ impl Runtime {
             if let (Some(question), None) = (&request.question_id, request.answer_by_ms) {
                 let network = self.network_id().await?;
                 let question = question.to_owned();
-                let answered = self
+                let (answered, closed) = self
                     .store
                     .call("triage.expire_question", move |store| {
                         Ok(store
                             .question(&network, &question)?
-                            .is_some_and(|question| !question["answer"].is_null()))
+                            .map(|question| {
+                                (!question["answer"].is_null(), !question["closed"].is_null())
+                            })
+                            .unwrap_or_default())
                     })
                     .await?;
-                if answered
-                    && let Some(held) = lock(&self.triage.requests).get_mut(&request.request_id)
-                {
-                    held.answer_by_ms = Some(now + AGENT_ANSWER_WITHIN.as_millis() as i64);
+                if answered {
+                    if let Some(held) = lock(&self.triage.requests).get_mut(&request.request_id) {
+                        held.answer_by_ms = Some(now + AGENT_ANSWER_WITHIN.as_millis() as i64);
+                    }
+                } else if closed {
+                    // A card closed while its request was being asked again can take no answer, so the
+                    // request would wait without a deadline: it gets its fallback instead.
+                    self.answer_request(&request.request_id, None, "fallback")
+                        .await?;
                 }
             } else if request.answer_by_ms.is_some_and(|by| by <= now) {
                 self.answer_request(&request.request_id, None, "fallback")
@@ -2750,12 +2758,25 @@ impl Runtime {
     /// The user's answer, signed by their device, to a question in any chat.
     pub(super) async fn answer_question(&self, access: &Access, input: &Value) -> Result<Value> {
         ensure!(access.is_user(), "only the user answers questions");
+        let question_id = super::id(input, "question_id")?;
+        // Only 忽略 may close a card whose request this Node does not hold: it declines either way. Any other answer keeps
+        // the retryable refusal, since a request dropped by a reconnect comes back and can still take it.
+        let attestation = super::attestation(input)?;
+        if super::field(input, "text")?.trim() == crate::store::triage::IGNORED_ANSWER {
+            let _work = self.maintenance.enter()?;
+            if self
+                .close_lost_question(access.network_id(), &question_id)
+                .await?
+            {
+                return Ok(json!({"status":"closed","question_id":question_id}));
+            }
+        }
         let answered = self
             .post_answer(
                 access.network_id(),
-                &super::id(input, "question_id")?,
+                &question_id,
                 super::field(input, "text")?,
-                Some(super::attestation(input)?),
+                Some(attestation),
                 AnswerAuthority::Signed,
             )
             .await?;
@@ -2763,6 +2784,58 @@ impl Runtime {
             json!({"status":answered.0,"question_id":answered.1.answers,"message":answered.1,
             "receipt":answered.2}),
         )
+    }
+
+    /// 忽略 on a card about a request this Node asked for and does not hold closes the card instead of failing, so a
+    /// request the person settled elsewhere stops waiting on them. True when the card is closed, now or already.
+    async fn close_lost_question(&self, network: &str, question: &str) -> Result<bool> {
+        let bound = |requests: &HashMap<String, HeldRequest>| {
+            requests
+                .values()
+                .find(|request| request.question_id.as_deref() == Some(question))
+                .map(|request| request.request_id.clone())
+        };
+        if bound(&lock(&self.triage.requests)).is_some() {
+            return Ok(false);
+        }
+        let node = self.identity.device_id()?;
+        let identity = self.identity.clone();
+        let actor_network = network.to_owned();
+        let question_id = question.to_owned();
+        let (lost, closed) = self
+            .store
+            .call("triage.close_lost_question", move |store| {
+                let Some(body) = store.question(&actor_network, &question_id)? else {
+                    return Ok((false, None));
+                };
+                // A retry of a write whose answer was lost finds the card closed and reads the same result back.
+                let lost = body["about"]["request_id"].is_string()
+                    && body["about"]["node"] == node
+                    && body["answer"].is_null();
+                if !lost || !body["closed"].is_null() {
+                    return Ok((lost && !body["closed"].is_null(), None));
+                }
+                let closed =
+                    store.close_lost_question(&identity, &actor_network, &question_id, now_ms())?;
+                Ok((closed.is_some(), closed))
+            })
+            .await?;
+        if let Some((scope, event)) = closed {
+            tracing::info!(
+                event = "question.closed",
+                conversation_id = scope,
+                question_id = question,
+                "an ignored question about a lost request was closed"
+            );
+            self.publish_changed(network, &scope, Changed::Event(&event.hash));
+            // A request asked again between the check and the write is now bound to a card nothing can answer; it takes
+            // its fallback instead of waiting without a deadline.
+            let rebound = bound(&lock(&self.triage.requests));
+            if let Some(request_id) = rebound {
+                let _ = self.answer_request(&request_id, None, "fallback").await;
+            }
+        }
+        Ok(lost)
     }
 
     /// Persists the answer before returning. A held request queues private control work,
@@ -2784,6 +2857,8 @@ impl Runtime {
             !text.trim().is_empty() && text.len() <= 4000,
             "an answer is 1-4000 bytes"
         );
+        // Stored as it is compared: 忽略 with stray whitespace from any entrance is still 忽略 to every reader.
+        let text = text.trim();
         let node = self.identity.device_id()?;
         let question_body = {
             let network = network.to_owned();

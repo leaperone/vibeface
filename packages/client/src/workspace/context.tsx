@@ -29,7 +29,7 @@ import { createConversationCache } from "./conversation-cache.ts"
 import { ConversationReadOwner, markVisibleMessagesRead, readConversationSnapshot } from "./conversation-read.ts"
 import type { ValidatedSnapshot } from "./conversation-snapshot.ts"
 import { notificationPreferences, notificationPreview, systemNotifications } from "./system-notifications.ts"
-import { answerId, questionInboxDismissible, questionInboxKey } from "./questions.ts"
+import { answerId, ignoredAnswer, questionInboxDismissible, questionInboxKey } from "./questions.ts"
 import { memoryController, memoryResultLabel, memorySaved } from "./memory.ts"
 import { networkKey, newId, storageOf } from "./storage.ts"
 import type {
@@ -978,17 +978,23 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const markMessagesRead = async (messageIds: readonly string[]) => {
     const id = activeId.current
     const visible = () => current() && joined && viewRef.current === 'chat' && platform.foreground() && activeId.current === id && conversationReads.current.confirmed()
+    const acknowledge = async (notification: NotificationRecord) => {
+      const key = `ack:${notification.notification_id}`
+      if (inFlight.current.has(key) || !notificationsRef.current.some((item) => item.notification_id === notification.notification_id)) return
+      inFlight.current.add(key)
+      try { await acknowledgeNotification(notification) }
+      finally { inFlight.current.delete(key) }
+    }
     await markVisibleMessagesRead({
       owner: conversationReads.current, messageIds, messages: dataRef.current?.messages ?? [],
       notifications: notificationsRef.current.filter((item) => notificationForMain(item, id)), conversationId: id, current: visible,
-      acknowledge: async (notification) => {
-        const key = `ack:${notification.notification_id}`
-        if (inFlight.current.has(key) || !notificationsRef.current.some((item) => item.notification_id === notification.notification_id)) return
-        inFlight.current.add(key)
-        try { await acknowledgeNotification(notification) }
-        finally { inFlight.current.delete(key) }
-      },
+      acknowledge,
     })
+    // A question card has no message to scroll past: having the chat open on screen is having seen it.
+    for (const notification of notificationsRef.current.filter((item) => notificationForMain(item, id) && item.kind === "question")) {
+      if (!visible() || !conversationReads.current.confirmed()) return
+      await acknowledge(notification)
+    }
   }
   const showWorkspace = (next: WorkspaceDomainState | WorkspaceCommandResult, scoped = false) => {
     if (!current()) return
@@ -1551,6 +1557,33 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const synced = sameRead() && writeState.state !== "aligning"
   const chatSlot = { conversationId: conversationId || null }
 
+  /**
+   * The person's answer to a question: a message whose ID comes from the question, so any retry is the same write.
+   * An unknown outcome stays in the outbox; trying again sends the stored request without signing anew.
+   */
+  const answerQuestion = (question: Question, input: string) => withMutation(`answer:${question.question_id}`, async (): Promise<AnswerResult> => {
+      const text = inputText(input, "回答", 65536)
+      const key = prefix + writeKeySuffix({ method: "answer", params: { question_id: question.question_id, text } })
+      let item = (await outbox.all()).find((entry) => entry.key === key)
+      if (item?.rejected !== undefined) { await outbox.delete(key); item = undefined }
+      if (item && (item.method !== "answer" || item.params.text !== text)) throw new Error("上一个回答还没确认送达，先再试一次。")
+      item ??= await enqueue(outbox, {
+        key, method: "answer", scope_id: question.conversation_id, created_at_ms: Date.now(),
+        params: { question_id: question.question_id, text, attestation: await attest(question.conversation_id, writeBody({ method: "answer", params: { question_id: question.question_id, text } }, clientId)) },
+      })
+      await outboxChanged()
+      let result: AnswerResult
+      try { result = parseAnswer(await rpc("answer", item.params), question.question_id) }
+      catch (caught) {
+        if (responded(caught)) { await outbox.delete(key); await outboxChanged() }
+        throw caught
+      }
+      await outbox.delete(key)
+      await outboxChanged()
+      if (result.status !== "closed") setAnswered((previous) => ({ ...previous, [question.question_id]: result.text }))
+      scheduleRefresh()
+      return result
+    })
   return {
     info: connection.info, generation: connectionGeneration, isCurrent: current, connectionOnline: current(), connectionText: current() ? "已建立端到端加密连接" : "连接已断开，输入可保存在本机；结果未知的输入只查询，不自动重发。",
     error, noticeText, view, setView: (next: WorkspaceView) => {
@@ -1742,33 +1775,19 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       if (viewRef.current === "tasks") scheduleRefresh()
     }),
     interruptWork: (workId: string) => withMutation(`work-control:${workId}`, () => interruptRegisteredWork(activeId.current, workId)),
+    answer: answerQuestion,
     /**
-     * The person's answer to a question: a message whose ID comes from the question, so any retry is the same write.
-     * An unknown outcome stays in the outbox; trying again sends the stored request without signing anew.
+     * 忽略 for every given question, one signed answer after another so each keeps its own outcome and retry. A card whose
+     * request is gone closes instead; one that fails stays open and is counted, and the rest still go through.
      */
-    answer: (question: Question, input: string) => withMutation(`answer:${question.question_id}`, async (): Promise<AnswerResult> => {
-      const text = inputText(input, "回答", 65536)
-      const key = prefix + writeKeySuffix({ method: "answer", params: { question_id: question.question_id, text } })
-      let item = (await outbox.all()).find((entry) => entry.key === key)
-      if (item?.rejected !== undefined) { await outbox.delete(key); item = undefined }
-      if (item && (item.method !== "answer" || item.params.text !== text)) throw new Error("上一个回答还没确认送达，先再试一次。")
-      item ??= await enqueue(outbox, {
-        key, method: "answer", scope_id: question.conversation_id, created_at_ms: Date.now(),
-        params: { question_id: question.question_id, text, attestation: await attest(question.conversation_id, writeBody({ method: "answer", params: { question_id: question.question_id, text } }, clientId)) },
-      })
-      await outboxChanged()
-      let result: AnswerResult
-      try { result = parseAnswer(await rpc("answer", item.params), question.question_id) }
-      catch (caught) {
-        if (responded(caught)) { await outbox.delete(key); await outboxChanged() }
-        throw caught
+    ignoreQuestions: async (list: readonly Question[]) => {
+      const outcome = { ignored: 0, closed: 0, failed: 0 }
+      for (const question of list) {
+        try { outcome[(await answerQuestion(question, ignoredAnswer)).status === "closed" ? "closed" : "ignored"] += 1 }
+        catch { outcome.failed += 1 }
       }
-      await outbox.delete(key)
-      await outboxChanged()
-      setAnswered((previous) => ({ ...previous, [question.question_id]: result.text }))
-      scheduleRefresh()
-      return result
-    }),
+      return outcome
+    },
     /** A work waiting for the person, from any conversation: their signed choice settles it. */
     resolveCheck: (check: Extract<PendingCheck, { kind: "work" }>, choice: "completed" | "interrupted", note: string) => withMutation(`pending-check:${check.check_id}`, async () => {
       const id = check.conversation_id

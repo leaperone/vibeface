@@ -501,3 +501,86 @@ fn the_pending_list_holds_exactly_the_unanswered_questions() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn ignoring_an_ordinary_question_settles_it_without_a_bot_turn() -> Result<()> {
+    let net = net()?;
+    let (mut a, mut b) = (store(&net)?, store(&net)?);
+    question_conversation(&mut a, &net)?;
+    for (id, session) in [("q-1", "t1"), ("q-2", "t2"), ("q-3", "t3")] {
+        a.ask(
+            &net.a,
+            &net.network,
+            "c",
+            question(&a, &net, "c", id, session)?,
+            2,
+        )?;
+    }
+    sync(&a, &mut b, &net)?;
+    let signed = Some(answer_signature(&net, "c", "q-1", "忽略")?);
+    let ignored = a.accept_answer(&net.a, &net.network, "q-1", "忽略", signed, 3)?;
+    assert!(
+        ignored.receipt.is_none() && a.scheduler_jobs("c")?.is_empty(),
+        "no turn runs just to hear that nothing is wanted"
+    );
+    assert!(
+        a.unanswered_messages(&net.network, &net.a.device_id()?, "c")?
+            .is_empty(),
+        "and it is not a message left without a reply"
+    );
+    let signed = Some(answer_signature(&net, "c", "q-2", "忽略")?);
+    let elsewhere = b.accept_answer(&net.b, &net.network, "q-2", "忽略", signed, 4)?;
+    assert!(
+        elsewhere.receipt.is_none() && b.scheduler_outbox()?.is_empty(),
+        "nor is one queued for the owner from another device"
+    );
+    let signed = Some(answer_signature(&net, "c", "q-3", "继续")?);
+    let answered = a.accept_answer(&net.a, &net.network, "q-3", "继续", signed, 5)?;
+    assert!(answered.receipt.is_some(), "a real answer still does");
+    sync(&b, &mut a, &net)?;
+    assert!(
+        unanswered(&a, &net)?.is_empty(),
+        "an ignored question is settled on every device"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_answered_card_about_a_lost_request_closes_alone() -> Result<()> {
+    let net = net()?;
+    let mut a = store(&net)?;
+    question_conversation(&mut a, &net)?;
+    for (id, request) in [("q-1", "r-1"), ("q-2", "r-2")] {
+        a.ask(
+            &net.a,
+            &net.network,
+            "c",
+            approval(&a, &net, id, request)?,
+            2,
+        )?;
+    }
+    a.ask(
+        &net.a,
+        &net.network,
+        "c",
+        question(&a, &net, "c", "q-3", "t3")?,
+        2,
+    )?;
+    assert!(
+        a.close_lost_question(&net.a, &net.network, "q-1", 3)?
+            .is_some()
+    );
+    assert!(
+        a.close_lost_question(&net.a, &net.network, "q-1", 4)?
+            .is_none(),
+        "a closed card is closed once"
+    );
+    assert!(
+        a.close_lost_question(&net.a, &net.network, "q-3", 5)?
+            .is_none(),
+        "an ordinary question has no request to lose"
+    );
+    assert_eq!(closed(&a, &net, "q-1")?, "request_lost");
+    assert_eq!(unanswered(&a, &net)?, vec!["q-2", "q-3"]);
+    Ok(())
+}

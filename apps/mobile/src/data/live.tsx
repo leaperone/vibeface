@@ -165,7 +165,7 @@ function Live({ children }: { children: ReactNode }) {
   // It only redraws: each render reads the time itself, so a reading taken while the clock was off never decides a phase.
   const awaited = data?.messages.at(-1)
   useNow(5000, Boolean(data && conversationId && presenceTicks({
-    conversationId, newestSent: awaited?.role === 'user' ? awaited : null, jobs: data.scheduler?.jobs ?? [], progress: shared.liveProgress, now: Date.now(),
+    conversationId, newestSent: awaited?.role === 'user' && !awaited.answers ? awaited : null, jobs: data.scheduler?.jobs ?? [], progress: shared.liveProgress, now: Date.now(),
   })))
   const shown = useMemo(() => {
     if (!data || shared.dataOrigin !== 'network') return null
@@ -208,7 +208,7 @@ function Live({ children }: { children: ReactNode }) {
       // As on the web: a question waiting on the person is the status, and a reply already shown ends the wait.
       presence: handedOver || data.questions.some((question) => awaitsAnswer(question, answered, folded.answers)) ? null : replyPresence({
         conversationId, pending: pendingOnTheWay(pending, data.messages),
-        newestSent: newest?.role === 'user' ? newest : null, jobs, progress: shared.liveProgress, now: Date.now(),
+        newestSent: newest?.role === 'user' && !newest.answers ? newest : null, jobs, progress: shared.liveProgress, now: Date.now(),
         sentAt: (id) => data.messages.find((message) => message.message_id === id)?.created_at_ms,
         connection: replyConnection(shared.connectionOnline, data.scheduler?.remote?.reachable),
       }),

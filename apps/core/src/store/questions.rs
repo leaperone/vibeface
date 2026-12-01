@@ -333,6 +333,48 @@ impl Store {
         Ok(written)
     }
 
+    /// Closes one open question this device asked about a request it no longer holds, so a card nothing can act on
+    /// stops waiting on the person. Writes nothing when it is not this device's, not request-bound or already settled.
+    pub fn close_lost_question(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        question: &str,
+        created_at_ms: i64,
+    ) -> Result<Option<(ScopeId, SignedEvent)>> {
+        let node = identity.device_id()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scope: Option<String> = tx
+            .query_row(
+                "SELECT q.conversation_id FROM questions q
+                 WHERE q.network_id=?1 AND q.question_id=?2 AND q.author=?3 AND q.node=?3 AND q.request_id IS NOT NULL AND q.closed IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.network_id=q.network_id AND m.conversation_id=q.conversation_id AND m.answers=q.question_id)",
+                params![network, question, node],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(scope) = scope else {
+            return Ok(None);
+        };
+        let event = log::append_from(
+            &tx,
+            &self.blob_dir,
+            identity,
+            network,
+            &scope,
+            EventBody::QuestionClosed {
+                question_id: question.into(),
+                reason: CloseReason::RequestLost,
+            },
+            vec![],
+            created_at_ms,
+        )?;
+        tx.commit()?;
+        Ok(Some((scope, event)))
+    }
+
     /// Gives a session this device runs and no bot owns to `conversation`. Writes nothing
     /// once a bot owns the session or muted it, so a repeated event or a restart does not
     /// attribute it again; once that bot is deleted, the next call gives it away again.
@@ -598,7 +640,11 @@ impl Store {
                 .and_then(|conversation| conversation.owner)
                 .context("conversation has no scheduling Node")?
         };
-        let receipt = if owner != local {
+        // 忽略 on an ordinary question settles it: the Bot reads the answer with the next turn's history, and no turn
+        // runs just to be told nothing is wanted. A held request still needs its decline delivered.
+        let receipt = if !held && text.trim() == super::triage::IGNORED_ANSWER {
+            None
+        } else if owner != local {
             Some(queue_delivery_from(&tx, network, &scope, &trigger)?)
         } else if held {
             None

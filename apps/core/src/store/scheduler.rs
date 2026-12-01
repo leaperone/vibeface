@@ -3164,7 +3164,8 @@ impl Store {
     }
 }
 
-/// `(message_id, answers)` of each unanswered user message; see `Store::unanswered_messages`.
+/// `(message_id, answers)` of each unanswered user message; see `Store::unanswered_messages`. 忽略 on an ordinary
+/// question asks for nothing, so it is not a message left without a reply.
 fn unanswered_from(
     connection: &Connection,
     network: &str,
@@ -3181,6 +3182,8 @@ fn unanswered_from(
         "SELECT m.message_id,m.answers FROM messages m
         WHERE m.network_id=?1 AND m.conversation_id=?2 AND m.role='user' AND m.steered_into IS NULL
         AND (m.target IS NULL OR json_extract(m.target,'$.kind')='bot_main')
+        AND NOT (m.answers IS NOT NULL AND trim(m.text)='忽略' AND EXISTS(SELECT 1 FROM questions q
+            WHERE q.network_id=?1 AND q.question_id=m.answers AND q.request_id IS NULL))
         AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.network_id=?1 AND r.conversation_id=?2
             AND r.in_reply_to=m.message_id AND r.status='completed')
         AND NOT EXISTS(SELECT 1 FROM scheduler_jobs j WHERE j.conversation_id=?2

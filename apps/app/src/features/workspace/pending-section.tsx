@@ -4,7 +4,7 @@ import { JoinCard } from '@/features/devices/join'
 import { RecoveryPendingCard,RotateHintCard } from '@/features/identity/recovery-controls'
 import { useInbox } from '@/features/workspace/inbox'
 import { ActionButton } from '@/features/workspace/present'
-import { QuestionCard } from '@/features/workspace/question-card'
+import { IgnoreQuestions,QuestionCard } from '@/features/workspace/question-card'
 import { ConfirmCard } from '@/features/workspace/task-activity'
 import { InputTargetLink,WorkspaceInputStatus } from '@/features/workspace/workspace-chat'
 import { WriteCard } from '@/features/workspace/write-card'
@@ -14,9 +14,9 @@ import { workFailure } from '@vibeface/client/lib/errors.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
 import type { InboxItem } from '@vibeface/client/workspace/inbox.ts'
 import { fixOnDevice,fixOnDeviceLabel,nodeName } from '@vibeface/client/workspace/labels.ts'
-import { questionInboxDismissible } from '@vibeface/client/workspace/questions.ts'
+import { questionNoticeIds } from '@vibeface/client/workspace/questions.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
-import { Bell,CheckCheck,ChevronRight,CircleX,EyeOff,ListChecks,Settings,X } from 'lucide-react'
+import { Bell,CheckCheck,ChevronRight,CircleX,EyeOff,Settings,X } from 'lucide-react'
 import { useLayoutEffect,useRef,useState } from 'react'
 
 /** 待处理 atop the task page: every card the person acts on in place. Waiting task conversations stay in the task list below; nothing waiting, nothing shown. */
@@ -26,9 +26,9 @@ export function PendingSection() {
   const pendingAnswers = workspace.pendingAnswers ?? []
   const inputs = items.flatMap((item) => item.kind === 'undelivered' ? [item.message] : [])
   const listItems = items.filter((item) => item.kind !== 'undelivered')
-  const questions = items.filter((item): item is Extract<typeof items[number], { kind: 'question' }> => item.kind === 'question' && !item.done && !pendingAnswers.some((pending) => pending.question_id === item.question.question_id) && questionInboxDismissible(item.question))
+  const questions = items.filter((item): item is Extract<typeof items[number], { kind: 'question' }> => item.kind === 'question' && !item.done && !pendingAnswers.some((pending) => pending.question_id === item.question.question_id)).map((item) => item.question)
   const attention = items.filter((item): item is Extract<typeof items[number], { kind: 'attention' }> => item.kind === 'attention')
-  const [busy, setBusy] = useState<"ignore" | "read" | "questions" | null>(null)
+  const [busy, setBusy] = useState<"ignore" | "read" | null>(null)
   const bulkFocusKey = "__inbox-bulk__"
   // A handled card leaves with the button just pressed; the card now in its place, or the page title once the section empties, takes the focus.
   const list = useRef<HTMLUListElement>(null)
@@ -50,24 +50,14 @@ export function PendingSection() {
     await workspace.run(async () => {
       const ids = attention.map((item) => item.notification.notification_id)
       if (kind === "ignore") workspace.ignoreNotifications(ids)
-      else await workspace.markNotificationsRead(ids)
+      // Read covers the cards listed here too, so their bots stop showing unread; the cards stay until answered or ignored.
+      else await workspace.markNotificationsRead([...ids, ...questionNoticeIds(workspace.notifications, questions)])
       workspace.announce(kind === "ignore" ? "已忽略提醒，仅此设备隐藏。" : "提醒已标记为已读。")
     }, kind === "ignore" ? "忽略待处理提醒" : "标记提醒已读")
     setBusy(null)
   }
-  const clearQuestions = async () => {
-    const snapshot = questions.map((item) => item.question)
-    if (!snapshot.length) return
-    held.current = { key: bulkFocusKey, index: 0 }
-    setBusy("questions")
-    await workspace.run(async () => {
-      for (const question of snapshot) await workspace.dismissQuestion(question)
-      workspace.announce(`已从待处理中移除 ${snapshot.length} 个问题。`)
-    }, "清除待处理问题")
-    setBusy(null)
-  }
   return <section className="grid gap-4" aria-labelledby="pending-heading">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2"><h2 id="pending-heading" className="text-xl font-medium">需要你处理</h2><CountBadge count={items.length} label={`${items.length} 项待处理`} /></div>{questions.length ? <Button type="button" variant="ghost" disabled={!workspace.writable || busy !== null} aria-busy={busy === "questions" || undefined} onFocus={() => { held.current = { key: bulkFocusKey, index: 0 } }} onClick={() => void clearQuestions()}><ListChecks aria-hidden="true" />移出待处理（{questions.length}）</Button> : null}</div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2"><h2 id="pending-heading" className="text-xl font-medium">需要你处理</h2><CountBadge count={items.length} label={`${items.length} 项待处理`} /></div><span onFocus={() => { held.current = { key: bulkFocusKey, index: 0 } }}><IgnoreQuestions questions={questions} /></span></div>
     {inputs.length ? <section className="grid gap-3"><h3 className="text-sm font-medium text-secondary">待确认</h3>{inputs.map((input) => <div key={input.message_id} data-pending-input="" tabIndex={-1} onFocus={() => { held.current = { key: `undelivered:${input.message_id}`, index: 0 } }} className="grid gap-2 outline-none"><p className="line-clamp-2 text-sm">{input.text}</p><InputTargetLink target={input.target} conversationId={input.conversation_id} /><WorkspaceInputStatus pending={input} /></div>)}</section> : null}
     {attention.length ? <h3 className="mt-3 text-sm font-medium text-secondary">更新</h3> : null}
     {attention.length ? <div className="flex flex-wrap justify-end gap-2">
