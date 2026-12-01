@@ -51,6 +51,7 @@ pub fn is_cursor_sdk_bridge(executable: &Path) -> bool {
 #[derive(Clone, Copy)]
 enum CursorCommand {
     Acp,
+    Turn,
     Status,
 }
 
@@ -509,6 +510,9 @@ impl CursorAgent {
         }
         match mode {
             CursorCommand::Acp => {
+                command.arg("acp");
+            }
+            CursorCommand::Turn => {
                 command.args([
                     "--yolo",
                     "--approve-mcps",
@@ -858,7 +862,7 @@ impl CursorAgent {
                     &turn.local_store_root,
                     &turn.env,
                     &turn.model,
-                    CursorCommand::Acp,
+                    CursorCommand::Turn,
                 )
                 .await?;
             let setup = async {

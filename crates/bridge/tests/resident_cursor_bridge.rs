@@ -80,7 +80,15 @@ async fn official_subscription_probe_observes_authentication_and_models_without_
     let root = root()?;
     let agent = agent(&root)?;
     let observation = agent
-        .provider_observation(&fixture(), &root, &root.join("probe"), &BTreeMap::new())
+        .provider_observation(
+            &fixture(),
+            &root,
+            &root.join("probe"),
+            &BTreeMap::from([(
+                "FAKE_BRIDGE_LOG".into(),
+                root.join("processes.jsonl").display().to_string(),
+            )]),
+        )
         .await?;
     assert_eq!(
         observation.authentication,
@@ -103,6 +111,8 @@ async fn official_subscription_probe_observes_authentication_and_models_without_
     );
     assert_eq!(rejected.catalog, CursorCatalog::Unavailable);
     assert!(!root.join("prompts.jsonl").exists());
+    let starts = lines(&root.join("processes.jsonl"));
+    assert!(!starts.is_empty() && starts.iter().all(|start| start["bypass"] == false));
     agent.stop().await;
     std::fs::remove_dir_all(root)?;
     Ok(())
@@ -327,7 +337,11 @@ async fn scoped_permissions_and_blocking_extensions_always_receive_safe_response
         2
     );
     let replies = lines(&root.join("replies.jsonl"));
-    for (id, selected) in [("permission", "allow"), ("mcp-permission", "allow")] {
+    for (id, selected) in [
+        ("permission", "allow"),
+        ("mcp-permission", "allow"),
+        ("foreign-permission", "reject"),
+    ] {
         assert!(
             replies
                 .iter()

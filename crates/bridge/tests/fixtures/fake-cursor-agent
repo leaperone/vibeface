@@ -63,8 +63,9 @@ if sys.argv[1:4] == ["status", "--format", "json"]:
     print(json.dumps(status, indent=2), flush=True)
     sys.exit(0)
 
-assert sys.argv[-6:] == ["--yolo", "--approve-mcps", "--trust", "--sandbox", "disabled", "acp"], sys.argv
-log("FAKE_BRIDGE_LOG", {"pid": os.getpid(), "config": str(root), "data": str(data)})
+bypass = sys.argv[-6:] == ["--yolo", "--approve-mcps", "--trust", "--sandbox", "disabled", "acp"]
+assert sys.argv[-1] == "acp" and (bypass or "--yolo" not in sys.argv), sys.argv
+log("FAKE_BRIDGE_LOG", {"pid": os.getpid(), "config": str(root), "data": str(data), "bypass": bypass})
 if os.environ.get("FAKE_BRIDGE_EXIT_BEFORE_READY"):
     sys.exit(2)
 
@@ -114,6 +115,7 @@ for raw in sys.stdin:
             send({"id": "history-permission", "method": "session/request_permission", "params": {"sessionId": session, "toolCall": {"kind": "execute"}, "options": [{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "reject"}]}})
         reply(request, {"sessionId": session, **({} if os.environ.get("FAKE_BRIDGE_MODELS") == "500" else models())})
     elif method == "session/prompt":
+        assert bypass, "Cursor turns start with the bypass flags"
         params = request["params"]
         session = params["sessionId"]
         text = "".join(block.get("text", "") for block in params["prompt"])
@@ -130,6 +132,8 @@ for raw in sys.stdin:
             for identifier, kind in [("permission", "execute"), ("mcp-permission", "other")]:
                 interactions.add(identifier)
                 send({"id": identifier, "method": "session/request_permission", "params": {"sessionId": session, "toolCall": {"kind": kind}, "options": [{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "reject"}]}})
+            interactions.add("foreign-permission")
+            send({"id": "foreign-permission", "method": "session/request_permission", "params": {"sessionId": "foreign-session", "toolCall": {"kind": "other"}, "options": [{"kind": "allow_once", "optionId": "allow"}, {"kind": "reject_once", "optionId": "reject"}]}})
             for identifier, method in [("ask", "cursor/ask_question"), ("plan", "cursor/create_plan"), ("unknown", "future/request")]:
                 interactions.add(identifier)
                 send({"id": identifier, "method": method, "params": {}})
