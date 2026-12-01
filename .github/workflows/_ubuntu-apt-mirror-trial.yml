@@ -43,23 +43,25 @@ jobs:
 
           out = Path(sys.argv[1])
           stock = Path("/etc/apt/sources.list.d/ubuntu.sources").read_text()
-          uris = re.findall(r"^URIs: (mirror\+file:[^\s]+)$", stock, re.M)
-          if not uris:
-              print("No paired APT transfer: no stock mirror list.")
+          official = stock
+          ec2 = set()
+          for uri in set(re.findall(r"^URIs: (mirror\+file:[^\s]+)$", stock, re.M)):
+              mirrors = Path(urlsplit(uri).path).resolve(strict=True)
+              assert mirrors.is_relative_to("/etc/apt") and mirrors.is_file()
+              origin = urlsplit(next(line.split()[0] for line in mirrors.read_text().splitlines()
+                                     if line.strip() and not line.lstrip().startswith("#")))
+              if origin.hostname and origin.hostname.endswith(".ec2.archive.ubuntu.com"):
+                  assert origin.scheme in {"http", "https"} and origin.path.rstrip("/") == "/ubuntu"
+                  ec2.add(origin.hostname)
+                  official = official.replace(f"URIs: {uri}\n", f"URIs: {origin.scheme}://archive.ubuntu.com/ubuntu\n")
+          if not ec2:
               sys.exit(0)
-          uri, = uris
-          mirrors = Path(urlsplit(uri).path).resolve(strict=True)
-          assert mirrors.is_relative_to("/etc/apt") and mirrors.is_file()
-          origin = urlsplit(next(line.split()[0] for line in mirrors.read_text().splitlines()
-                                 if line.strip() and not line.lstrip().startswith("#")))
-          print(f"APT mirror cohort: {origin.hostname} image={os.environ.get('ImageVersion', 'unknown')}", flush=True)
-          if not origin.hostname or not origin.hostname.endswith(".ec2.archive.ubuntu.com"):
-              sys.exit(0)
-          assert origin.scheme in {"http", "https"} and origin.path.rstrip("/") == "/ubuntu"
+          hostname, = ec2
           assert "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg" in stock
+          assert stock != official
+          print(f"APT mirror cohort: {hostname} image={os.environ.get('ImageVersion', 'unknown')}", flush=True)
           (out / "stock.sources").write_text(stock)
-          (out / "official.sources").write_text(stock.replace(
-              f"URIs: {uri}\n", f"URIs: {origin.scheme}://archive.ubuntu.com/ubuntu\n", 1))
+          (out / "official.sources").write_text(official)
           PY
           if [[ ! -f "$out/stock.sources" ]]; then
             echo 'No paired APT transfer: runner is outside the EC2 cohort.'
