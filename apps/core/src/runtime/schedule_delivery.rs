@@ -1111,6 +1111,7 @@ impl Runtime {
             let input = executor::SteerInput {
                 text: candidate.text,
                 files,
+                quoted: candidate.quoted,
             };
             let _lease = if candidate.into.attempt_id.starts_with("work:") {
                 self.work_input_lease(network, &candidate.conversation_id, &candidate.into)

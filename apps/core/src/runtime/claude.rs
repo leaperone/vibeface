@@ -2524,6 +2524,7 @@ pub(super) mod tests {
             std::fs::write(&path, &content)?;
             let input = SteerInput {
                 text: "keep this constraint".into(),
+                quoted: None,
                 files: vec![super::super::executor::PreparedAttachment {
                     attachment: Attachment {
                         hash: crate::crypto::digest(&content),
@@ -4077,6 +4078,7 @@ time.sleep(0.05)
         };
         let input = SteerInput {
             text: "the work's late constraint".into(),
+            quoted: None,
             files: vec![],
         };
         let (entered, waiting) = tokio::sync::oneshot::channel();

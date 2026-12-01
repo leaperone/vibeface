@@ -6,6 +6,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import type { ChatMessage } from '@/data/types'
 import { useClipboardAction } from '@/lib/use-clipboard'
+import { heldByNetwork } from '@vibeface/client/chat/protocol.ts'
 
 export type MessageActionsProps = {
   onCopy?: (message: ChatMessage) => void | Promise<unknown>
@@ -29,9 +30,8 @@ export function useMessageActions({ message, onCopy, onShare, onQuote, onRemembe
     const options = [
       { text: '复制整条消息', action: () => run(async () => { if (onCopy) await onCopy(message); else await copy.copy(text) }) },
       { text: '分享消息', action: () => run(async () => { if (onShare) await onShare(message); else await Share.share({ message: text }) }) },
-      // A message still being sent is not in the network yet, so nothing can quote it.
-      ...(onQuote && message.state !== 'sending' ? [{ text: '引用消息', action: () => run(() => onQuote(message)) }] : []),
-      { text: '复制消息 ID', action: () => run(() => copy.copy(message.message_id)) },
+      ...(onQuote && heldByNetwork(message) ? [{ text: '引用消息', action: () => run(() => onQuote(message)) }] : []),
+      ...(heldByNetwork(message) ? [{ text: '复制消息 ID', action: () => run(() => copy.copy(message.message_id)) }] : []),
       ...(onRemember ? [{ text: '记为这个 Bot 的偏好', action: () => run(() => onRemember(message)) }] : []),
     ]
     if (Platform.OS === 'ios') ActionSheetIOS.showActionSheetWithOptions({ options: [...options.map(item => item.text), '取消'], cancelButtonIndex: options.length }, index => { if (current()) void options[index]?.action() })

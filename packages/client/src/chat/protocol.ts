@@ -182,6 +182,8 @@ export function quotePreview(message: Pick<TranscriptMessage, 'quotes' | 'quoted
   if (original) return { role: original.role, sender: original.sender, text: original.text, loaded: true }
   return message.quoted ? { role: message.quoted.role, text: message.quoted.text, loaded: false } : { loaded: false }
 }
+/** A row the network holds under its own ID: not one still sending, streaming or left interrupted on this screen. */
+export const heldByNetwork = (message: { state?: string }) => message.state !== 'sending' && message.state !== 'streaming' && message.state !== 'interrupted'
 /** The quoted text on one line, as the preview shows it. */
 export const quoteLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 

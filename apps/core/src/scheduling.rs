@@ -743,6 +743,8 @@ pub struct SteerCandidate {
     pub message_id: String,
     pub text: String,
     pub attachments: Vec<crate::model::Attachment>,
+    /// The message this one quotes, as a turn's history shows it.
+    pub quoted: Option<serde_json::Value>,
     pub source_event: crate::model::HashedEvent,
     pub into: SteerTarget,
 }

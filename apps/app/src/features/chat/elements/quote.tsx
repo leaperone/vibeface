@@ -1,6 +1,6 @@
 import { toast } from '@/components/arc/product-kit'
 import { useClipboard } from '@/lib/use-clipboard'
-import { quoteLine,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
+import { heldByNetwork,quoteLine,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
 import type { ChatMessage, TranscriptMessage } from '@vibeface/client/chat/types.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { ContextMenu, type ContextMenuItem } from '@vibeface/uiarc/context-menu/context-menu.tsx'
@@ -46,11 +46,12 @@ export function QuoteBar({ message, botName, onCancel }: { message: ChatMessage;
 export function MessageMenu({ message, onQuote, children }: { message: ChatMessage; onQuote?: (message: ChatMessage) => void; children: ReactNode }) {
   const clipboard = useClipboard(message.message_id, { onCopied: () => toast('已复制', { tone: 'success' }), onFailed: () => toast('复制失败，请重试。', { tone: 'warning' }) })
   const items: ContextMenuItem[] = [
-    ...(onQuote ? [{ id: 'quote', label: '引用', icon: <TextQuote size={15} />, disabled: message.state === 'sending', onSelect: () => onQuote(message) }] : []),
+    ...(onQuote ? [{ id: 'quote', label: '引用', icon: <TextQuote size={15} />, disabled: !heldByNetwork(message), onSelect: () => onQuote(message) }] : []),
     { id: 'copy-text', label: '复制文字', icon: <Copy size={15} />, disabled: !message.text, onSelect: () => void clipboard.copy(message.text, 'text') },
     { id: 'copy-id', label: '复制消息 ID', icon: <Hash size={15} />, onSelect: () => void clipboard.copy(message.message_id, 'id') },
   ]
-  return <ContextMenu items={items} label="消息操作">
+  // The target is the message itself to a screen reader, so its name is the message, not the menu.
+  return <ContextMenu items={items} label={quoteLine(message.text).slice(0, 80) || '消息'}>
     <div
       onClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => { if (window.getSelection()?.toString() || (event.target instanceof Element && event.target.closest('a'))) event.stopPropagation() }}

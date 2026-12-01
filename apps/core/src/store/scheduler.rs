@@ -2150,6 +2150,22 @@ pub(super) fn event_in_session_scope_from(
     Ok(&event_scope == scope)
 }
 
+/// The quoted message as a steered input carries it, so the active turn sees what a later history would.
+fn steer_quoted(
+    connection: &Connection,
+    network: &str,
+    conversation: &str,
+    message: &Message,
+) -> Result<Option<serde_json::Value>> {
+    let Some(quotes) = &message.quotes else {
+        return Ok(None);
+    };
+    Ok(Some(
+        super::quoted_for_turn(connection, network, conversation, quotes)?
+            .unwrap_or_else(|| serde_json::json!({"unavailable":true})),
+    ))
+}
+
 fn steerable_message(
     connection: &Connection,
     network: &str,
@@ -2194,6 +2210,7 @@ fn steerable_message(
     if let Some(effective) = effective {
         message.text = effective.input.text;
         message.attachments = effective.input.attachments;
+        message.quotes = effective.input.quotes;
         source_hash = effective.control_event;
     }
     let event =
@@ -6250,6 +6267,12 @@ impl Store {
                     if let Some((message, source_event)) =
                         steerable_message(&self.connection, network, &job)?
                     {
+                        let quoted = steer_quoted(
+                            &self.connection,
+                            network,
+                            &job.conversation_id,
+                            &message,
+                        )?;
                         candidates.push(SteerCandidate {
                             conversation_id: job.conversation_id,
                             scope: job.scope,
@@ -6257,6 +6280,7 @@ impl Store {
                             message_id: job.reply_to,
                             text: message.text,
                             attachments: message.attachments,
+                            quoted,
                             source_event,
                             into: target.clone(),
                         });
@@ -6323,6 +6347,8 @@ impl Store {
             if let Some((message, source_event)) =
                 steerable_message(&self.connection, network, &job)?
             {
+                let quoted =
+                    steer_quoted(&self.connection, network, &job.conversation_id, &message)?;
                 candidates.push(SteerCandidate {
                     conversation_id: job.conversation_id,
                     scope: job.scope,
@@ -6330,6 +6356,7 @@ impl Store {
                     message_id: job.reply_to,
                     text: message.text,
                     attachments: message.attachments,
+                    quoted,
                     source_event,
                     into,
                 });
