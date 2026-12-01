@@ -1230,7 +1230,9 @@ test("workspace preserves bot and message requests while routing native decision
       questionRows = [main, task, away]; answerOutcome = 'answered'
       await render().refresh()
       const before = answers.length
-      assert.equal(await render().sendMessage('换个方向'), true)
+      assert.equal(await render().sendMessage('结果反馈'), true)
+      assert.equal(answers.length, before, 'a message not typed in the chat leaves the cards open')
+      assert.equal(await render().sendMessage('换个方向', [], undefined, { target: { kind: 'bot_main', bot_id: 'bot' }, supersede: true }), true)
       assert.deepEqual(answers.slice(before).map((item) => [item.question_id, item.text]), [['main-card', '忽略']], 'only the card on the same target is set aside')
       questionRows = saved; answerOutcome = outcome
       await drainOutbox(); await render().refresh()

@@ -206,7 +206,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
       const { text: submitted, files: selectedFiles } = submittedDraft
       const owner = selection.current!
       setSendError('')
-      const save = () => shared.sendMessage(submitted, selectedFiles.map((file) => ({ name: file.name, arrayBuffer: file.arrayBuffer })), undefined, { target: { kind: 'work', work_id: workId }, intent: inputIntent, conversation_id: work.conversation_id, onSaved: (saved) => { if (!routeActive.current || !shared.isCurrent() || draftRef.current !== submittedDraft) return; if (saved.target.kind === 'task' || saved.target.kind === 'channel_task') router.push(`/task/${saved.target.task_id}`) } })
+      const save = () => shared.sendMessage(submitted, selectedFiles.map((file) => ({ name: file.name, arrayBuffer: file.arrayBuffer })), undefined, { target: { kind: 'work', work_id: workId }, intent: inputIntent, conversation_id: work.conversation_id, supersede: true, onSaved: (saved) => { if (!routeActive.current || !shared.isCurrent() || draftRef.current !== submittedDraft) return; if (saved.target.kind === 'task' || saved.target.kind === 'channel_task') router.push(`/task/${saved.target.task_id}`) } })
       void (selectedFiles.length ? owner.use(save) : save()).then((saved) => { if (saved && selection.current === owner && draftRef.current === submittedDraft) { setText((current) => current === submitted ? '' : current); if (filesRef.current === selectedFiles) changeFiles([]) } }).catch((cause) => setSendError(messageOf(cause))).finally(() => { savingDrafts.current.delete(submittedDraft) })
     }}>{sendError || cleanupError ? <ErrorText error={sendError || cleanupError} /> : null}</Composer>
   </KeyboardAwareScrollView>

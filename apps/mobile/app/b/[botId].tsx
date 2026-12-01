@@ -353,7 +353,7 @@ export default function ChatScreen() {
       const snapshot = await draft.flush()
       const lease = chatDrafts.lease(snapshot)
       try {
-        await workspace.actions.send(id, snapshot.text.trim(), lease.files, { target: targetOption.target, intent: promptIntent(snapshot.text), conversation_id: id, onSaved: (input) => {
+        await workspace.actions.send(id, snapshot.text.trim(), lease.files, { target: targetOption.target, intent: promptIntent(snapshot.text), conversation_id: id, supersede: true, onSaved: (input) => {
           void draft.clear(snapshot).then((cleared) => {
             if (cleared && routeActive.current && currentScope.current === scope && live?.isCurrent() && latestLive.current?.conversationId === id && (input.target.kind === 'task' || input.target.kind === 'channel_task')) router.push(`/task/${input.target.task_id}`)
           }).catch((cause) => { if (currentScope.current === scope) setSendError(messageOf(cause)) })

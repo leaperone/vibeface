@@ -167,6 +167,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const workspaceSource = useRef<{ connection: ReadyConnection; generation: number } | null>(null)
   /** Answers this browser saw land, by question, until the network's own reads show them. */
   const [answered, setAnswered] = useState<Readonly<Record<string, string>>>({})
+  const questionsRef = useRef(questions), answeredRef = useRef(answered)
+  questionsRef.current = questions; answeredRef.current = answered
   const [pendingAnswers, setPendingAnswers] = useState<PendingAnswer[]>([])
   const answersRef = useRef<PendingAnswer[]>([])
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([])
@@ -1312,9 +1314,6 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     const selected = bots.find((bot) => bot.conversation_id === activeId.current)
     let target: InputTarget = options?.target ?? (selected ? { kind: 'bot_main', bot_id: selected.bot_id } : (() => { throw new Error('还没选 Bot。先选一个。') })())
     const id = targetConversation(target, options?.conversation_id)
-    // A new message sets aside the cards still open where it is sent, and declines a held approval, before the Bot reads it.
-    const superseded = questions.filter((question) => question.conversation_id === id && question.target && sameTarget(question.target, target) && awaitsAnswer(question, answered))
-    for (const question of superseded) await answerQuestion(question, ignoredAnswer).catch(() => undefined)
     let revision = options?.expected_revision
     let localTask: LocalTask | undefined
     const intent = options?.intent ?? 'continue'
@@ -1377,6 +1376,12 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       const body = { ...prepared.body, ...(attachments.length ? { attachments } : {}) }
       const attestation = await attest(id, writeBody({ method: "message", params: body }, clientId))
       if (renderedConnection.current !== connection || !alive.current) throw new Error('工作区已切换，输入仍留在编辑器。')
+      // Only once the message is ready to save: it sets aside the cards still open on its target, declining a held approval, before the Bot reads it.
+      if (options?.supersede && intent !== 'new_task') {
+        for (const question of questionsRef.current.filter((question) => question.conversation_id === id && question.target && sameTarget(question.target, target) && awaitsAnswer(question, answeredRef.current))) {
+          await answerQuestion(question, ignoredAnswer).catch(() => undefined)
+        }
+      }
       options?.onPrepared?.({ message_id: body.message_id, conversation_id: id, target: body.target })
       const queued = await enqueue(outbox, { key: prefix + writeKeySuffix({ method: 'message', params: body }), method: 'message', scope_id: id, params: { ...body, attestation }, created_at_ms: prepared.pending.created_at_ms, uploads, delivery: 'saved', ...(prerequisite ? { prerequisite } : {}) })
       if (localTask) localTask.saved = true
