@@ -300,10 +300,16 @@ impl Runtime {
 
     /// Marks a launch lease refused while a launch change waits for running turns and work,
     /// so the job keeps waiting; once applied, a refused lease counts as a failed start.
-    fn launch_lease_error(&self, error: anyhow::Error) -> anyhow::Error {
+    fn launch_lease_error(
+        &self,
+        provider: Provider,
+        local: &providers::Local,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
         if self
             .pending_provider_launches
             .load(std::sync::atomic::Ordering::SeqCst)
+            && self.provider_launch_pending(provider, local)
         {
             error.context(crate::scheduler::LaunchPending)
         } else {
@@ -379,7 +385,7 @@ impl Runtime {
                             format!("manager:{}", uuid::Uuid::new_v4()),
                             &local.codex_target(true),
                         )
-                        .map_err(|error| self.launch_lease_error(error))?,
+                        .map_err(|error| self.launch_lease_error(Provider::Codex, local, error))?,
                 ))),
             },
             Provider::Claude => Sdk::Claude {
@@ -399,7 +405,9 @@ impl Runtime {
                             &local.bin(Provider::Opencode),
                             &local.launch_env(Provider::Opencode),
                         )
-                        .map_err(|error| self.launch_lease_error(error))?,
+                        .map_err(|error| {
+                            self.launch_lease_error(Provider::Opencode, local, error)
+                        })?,
                 )),
             },
         };
@@ -440,6 +448,7 @@ impl Runtime {
             && self
                 .pending_provider_launches
                 .load(std::sync::atomic::Ordering::SeqCst)
+            && self.provider_launch_pending(provider, &self.providers())
         {
             // A deferred `opencode serve` change is applied before its next turn takes a lease.
             self.apply_provider_launches().await?;
