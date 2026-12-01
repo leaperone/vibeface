@@ -3,27 +3,21 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: package-node.sh [--target RUST_TARGET] [--output DIRECTORY] [--native-dir DIRECTORY]
+Usage: package-node.sh [--target RUST_TARGET] [--output DIRECTORY]
 
 Builds and packages the CLI, Core binary, web client, docs, and user service installer.
 The default output is .artifacts/packages. Provider runtimes and credentials are not bundled.
---native-dir consumes verified Linux x64 CI binaries from the current source.
 USAGE
 }
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 output="$repo/.artifacts/packages"
 target=''
-native=''
 while (($#)); do
   case "$1" in
-    --target|--output|--native-dir)
+    --target|--output)
       (($# >= 2)) || { usage >&2; exit 2; }
-      case "$1" in
-        --target) target="$2" ;;
-        --output) output="$2" ;;
-        --native-dir) native="$2" ;;
-      esac
+      if [[ "$1" == '--target' ]]; then target="$2"; else output="$2"; fi
       shift 2
       ;;
     --help|-h) usage; exit 0 ;;
@@ -57,22 +51,8 @@ else
   cli_binary="$target_dir/release/vibeface"
   core_binary="$target_dir/release/vibeface-core"
 fi
-if [[ -n "$native" ]]; then
-  [[ "$(uname -s)" == Linux && "$target" == x86_64-unknown-linux-gnu ]]
-  for entry in SOURCE SHA256SUMS vibeface vibeface-core; do
-    [[ -f "$native/$entry" && ! -L "$native/$entry" ]] ||
-      { printf 'Missing regular native input: %s\n' "$entry" >&2; exit 1; }
-  done
-  [[ "$(<"$native/SOURCE")" == "$(printf '%s\n%s' "$(git rev-parse HEAD)" "$target")" &&
-     "$(<"$native/SHA256SUMS")" == "$(cd "$native"; sha256sum vibeface vibeface-core)" ]] ||
-    { printf 'Native inputs do not match this source, target or checksum.\n' >&2; exit 1; }
-  cli_binary="$native/vibeface"
-  core_binary="$native/vibeface-core"
-  chmod +x "$cli_binary" "$core_binary"
-else
-  release_rustflags="$(python3 "$repo/scripts/release-rustflags.py")"
-  CARGO_ENCODED_RUSTFLAGS="$release_rustflags" cargo "${build_args[@]}"
-fi
+release_rustflags="$(python3 "$repo/scripts/release-rustflags.py")"
+CARGO_ENCODED_RUSTFLAGS="$release_rustflags" cargo "${build_args[@]}"
 [[ -x "$cli_binary" && -x "$core_binary" ]] || { printf 'Release binaries are missing: %s and %s\n' "$cli_binary" "$core_binary" >&2; exit 1; }
 version="$(PYTHONPATH="$repo/scripts" python3 -B - <<'PY2'
 import release_context

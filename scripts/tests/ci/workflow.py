@@ -178,7 +178,7 @@ def workflow_and_installer():
     assert "    needs: [plan, crypto-web, web, package-native]\n" in package
     assert "needs.package-native.result == 'success' && needs.package-native.outputs.artifact_id != ''" in package
     assert "artifact-ids: ${{ needs.package-native.outputs.artifact_id }}" in package
-    assert 'bash scripts/package-node.sh --target "$PACKAGE_TARGET" --native-dir ' in package
+    assert 'python3 -B scripts/ci-package-linux.py ' in package
     native = re.search(r"(?ms)^  package-native:\n(.*?)(?=^  \w|\Z)", workflow)[1]
     assert "    needs: plan\n" in native
     assert "needs.plan.outputs.package_mode == 'web' && needs.plan.outputs.delivery == 'false'" in native

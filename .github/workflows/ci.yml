@@ -485,7 +485,8 @@ jobs:
             [[ "$(rustc -vV | sed -n 's/^host: //p')" == "$PACKAGE_TARGET" ]]
           fi
           if [[ -n "$PREPARED_NATIVE_ID" ]]; then
-            bash scripts/package-node.sh --target "$PACKAGE_TARGET" --native-dir "$PWD/.artifacts/ci-native"
+            [[ "$PACKAGE_TARGET" == x86_64-unknown-linux-gnu ]]
+            python3 -B scripts/ci-package-linux.py "$PWD/.artifacts/ci-native" "$PWD/.artifacts/packages"
           elif [[ "$PACKAGE_TARGET" == *-windows-* ]]; then
             "$PY" scripts/package-node-windows.py
           else
