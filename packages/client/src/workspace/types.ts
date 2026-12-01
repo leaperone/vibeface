@@ -410,7 +410,7 @@ export type ConversationPayload = {
   sent_coverage: SentCoverage
 }
 export type SentCoverage = { scope: 'main'; omitted_unknown: number }
-export type SentBotMessage = { message_id: string; to: string; text: string; created_at_ms: number }
+export type SentBotMessage = { message_id: string; to: string; text: string; created_at_ms: number; replied_by?: string }
 /** "chat" while a conversation route is on screen; reading it acknowledges ordinary notifications. */
 export type WorkspaceView = "chat" | "tasks" | "other"
 /** One version of an event, as a Node keeps it when two copies of a device wrote the same place. */

@@ -399,9 +399,10 @@ impl Tool {
                 &["call_ref", "note"],
             ),
             Tool::MessageBot => (
-                "Post a message into another bot's conversation; it wakes that bot once with your message and name. bot is its conversation_id or name from bots. Write the request so it stands alone. Its reply stays in its own chat; it can message you back. Reuse call_ref only to retry the same message. Use message_bot to ask another bot in bots for something in its own area; it answers in its own chat and may message you back. bot.sent lists the messages you sent other bots, so an answer that comes back has its question beside it. When creating several bots for one user request, create and configure them first, then send at most one concise background message to each; do not broadcast confirmations or start cross-bot follow-ups in the same turn.",
+                "Post a message into another bot's conversation; it wakes that bot once with your message and name. bot is its conversation_id or name from bots. Write the request so it stands alone. Its reply stays in its own chat; it can message you back. Reuse call_ref only to retry the same message. Use message_bot to ask another bot in bots for something in its own area; it answers in its own chat and may message you back. To answer a message that bot sent you, pass its message_id as reply_to: the other bot then gets its own message beside your answer. bot.sent lists the messages you sent other bots; replied_by names the answer one got. When creating several bots for one user request, create and configure them first, then send at most one concise background message to each; do not broadcast confirmations or start cross-bot follow-ups in the same turn.",
                 json!({"call_ref":string(),"bot":string(),
-                "text":{"type":"string","minLength":1,"maxLength":MAX_BOT_MESSAGE_BYTES}}),
+                "text":{"type":"string","minLength":1,"maxLength":MAX_BOT_MESSAGE_BYTES},
+                "reply_to":string()}),
                 &["call_ref", "bot", "text"],
             ),
             Tool::ListBots => (
@@ -690,6 +691,25 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_bot_message_may_name_the_message_it_answers() {
+        let args = json!({"call_ref":"r","bot":"Ops","text":"Done"});
+        assert!(Tool::invocation("message_bot", args.clone()).is_ok());
+        let mut reply = args.clone();
+        reply["reply_to"] = json!("bot-message-1");
+        assert!(Tool::invocation("message_bot", reply).is_ok());
+        for wrong in [json!(""), json!(7), json!(null)] {
+            let mut args = args.clone();
+            args["reply_to"] = wrong;
+            assert!(
+                Tool::invocation("message_bot", args.clone()).is_err(),
+                "{args}"
+            );
+        }
+        let (description, _, _) = Tool::MessageBot.schema().unwrap();
+        assert!(description.contains("pass its message_id as reply_to"));
     }
 
     #[test]

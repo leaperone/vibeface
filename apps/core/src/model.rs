@@ -1089,12 +1089,15 @@ pub enum EventBody {
         reply: String,
     },
     /// In the receiving bot's conversation, written by the sender's scheduling Node.
-    /// `message_id` derives from the sending turn and the tool's `call_ref`.
+    /// `message_id` derives from the sending turn and the tool's `call_ref`. `reply_to` is the
+    /// message of this conversation's bot, stored in the sender's conversation, that it answers.
     BotMessaged {
         message_id: String,
         from: Sender,
         text: String,
         hops: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
     },
     /// Deterministic excerpts recorded by the owner at Store settlement; covered events stay stored.
     ContextCheckpoint {

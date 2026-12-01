@@ -946,6 +946,7 @@ fn the_bot_prompt_lists_the_newest_messages_it_sent_other_bots() -> Result<()> {
             &format!("ask-{i}"),
             "Docs",
             &format!("Question {i}: {}", "please check the docs. ".repeat(40)),
+            None,
             10 + i * 3_600_001,
         )?;
     }

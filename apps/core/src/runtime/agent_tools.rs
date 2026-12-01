@@ -655,6 +655,7 @@ impl Runtime {
                     let arg4 = (field(&args, "call_ref")?).to_owned();
                     let arg5 = (field(&args, "bot")?).to_owned();
                     let arg6 = (field(&args, "text")?).to_owned();
+                    let reply_to = args["reply_to"].as_str().map(str::to_owned);
                     self.store
                         .tool_transaction("agent_tools.message_bot", move |store| {
                             store.message_bot(
@@ -665,6 +666,7 @@ impl Runtime {
                                 &arg4,
                                 &arg5,
                                 &arg6,
+                                reply_to.as_deref(),
                                 now_ms(),
                             )
                         })
