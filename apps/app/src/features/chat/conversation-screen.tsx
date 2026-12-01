@@ -174,7 +174,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const toAnswer = routeRoutine ? [] : questions.filter((question) => awaitsAnswer(question, workspace.answered, folded.answers))
   const asked = toAnswer[0]
   // The row under the newest message says what is recorded about it, from the send itself onward; a streaming reply carries only what its text does not show.
-  const awaited = !routeRoutine && newest?.role === 'user' ? newest : null
+  const awaited = !routeRoutine && newest?.role === 'user' && !newest.answers ? newest : null
   const onTheWay = routeRoutine ? [] : pendingOnTheWay(pendingMessages, data?.messages ?? [])
   // Only what the clock alone can change keeps it running, so a long queue hold does not redraw the chat every few seconds.
   // It only redraws: each render reads the time itself, so a reading taken while the clock was off never decides a phase.

@@ -523,6 +523,11 @@ fn ignoring_an_ordinary_question_settles_it_without_a_bot_turn() -> Result<()> {
         ignored.receipt.is_none() && a.scheduler_jobs("c")?.is_empty(),
         "no turn runs just to hear that nothing is wanted"
     );
+    assert!(
+        a.unanswered_messages(&net.network, &net.a.device_id()?, "c")?
+            .is_empty(),
+        "and it is not a message left without a reply"
+    );
     let signed = Some(answer_signature(&net, "c", "q-2", "忽略")?);
     let elsewhere = b.accept_answer(&net.b, &net.network, "q-2", "忽略", signed, 4)?;
     assert!(
@@ -577,17 +582,5 @@ fn an_answered_card_about_a_lost_request_closes_alone() -> Result<()> {
     );
     assert_eq!(closed(&a, &net, "q-1")?, "request_lost");
     assert_eq!(unanswered(&a, &net)?, vec!["q-2", "q-3"]);
-    a.ask(
-        &net.a,
-        &net.network,
-        "c",
-        approval(&a, &net, "q-4", "r-1")?,
-        6,
-    )?;
-    assert_eq!(
-        unanswered(&a, &net)?,
-        vec!["q-2", "q-3", "q-4"],
-        "the same request asked again gets a new card, not the closed one"
-    );
     Ok(())
 }

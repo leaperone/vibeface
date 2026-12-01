@@ -46,7 +46,7 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
   const inputTarget = question.target
   const taskScope = inputTarget?.kind === 'task' || inputTarget?.kind === 'channel_task' ? inputTarget.task_id : null
   const standing = question.answer?.text ?? answer
-  const settled = settledAnswer(standing, shared?.answered[id] ?? result?.text, question.answer?.author, ready?.principal.device_id)
+  const settled = settledAnswer(standing, shared?.answered[id] ?? (result?.status === 'closed' ? undefined : result?.text), question.answer?.author, ready?.principal.device_id)
   const displayAnswer = (value: string) => answerText(question, value)
   // A held approval takes the Node's own actions; 忽略 or the person's own words decline it and stay as the reason.
   const note = approvalNote(question)
@@ -62,7 +62,7 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
     const { label, mark } = settledLabel(question, settled.text)
     return <Settled icon={warned ? CircleAlert : mark === 'ignored' ? CircleSlash : mark === 'declined' ? CircleX : CircleCheck} className={warned ? 'text-warning' : mark === 'ignored' ? undefined : mark === 'declined' ? 'text-danger' : 'text-success'} ask={ask} detail={detail} about={about}>{elsewhere ? `已由另一端回答：${displayAnswer(settled.text)}` : label}</Settled>
   }
-  if (question.closed) return <Settled icon={CircleSlash} ask={ask} detail={detail} about={about}>已失效</Settled>
+  if (question.closed || result?.status === 'closed') return <Settled icon={CircleSlash} ask={ask} detail={detail} about={about}>已失效</Settled>
 
   const pending = shared?.pendingAnswers.find((item) => item.question_id === id)
   const disabled = !shared?.writable || busy !== null

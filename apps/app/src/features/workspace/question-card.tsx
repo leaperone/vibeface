@@ -72,7 +72,8 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
     return action.run(key, async () => {
       answering.current = true
       const result = await workspace.answer(question, value)
-      if (result.status === "already_answered" && result.text !== value.trim()) workspace.announce("这个问题已经回答过了")
+      if (result.status === "closed") workspace.announce("这个请求已经不在等待，卡片已关闭。")
+      else if (result.status === "already_answered" && result.text !== value.trim()) workspace.announce("这个问题已经回答过了")
       else if (inbox) settledToast(value)
     })
   }

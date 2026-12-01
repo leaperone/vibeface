@@ -260,7 +260,7 @@ impl Store {
             standing = questions_from(
                 &tx,
                 network,
-                "AND q.node=?2 AND q.session_id=?3 AND q.request_id IS ?4 AND m.message_id IS NULL AND q.closed IS NULL",
+                "AND q.node=?2 AND q.session_id=?3 AND q.request_id IS ?4 AND m.message_id IS NULL",
                 params![network, about.node, about.session_id, about.request_id],
             )?
             .pop();
@@ -642,7 +642,7 @@ impl Store {
         };
         // 忽略 on an ordinary question settles it: the Bot reads the answer with the next turn's history, and no turn
         // runs just to be told nothing is wanted. A held request still needs its decline delivered.
-        let receipt = if !held && text == super::triage::IGNORED_ANSWER {
+        let receipt = if !held && text.trim() == super::triage::IGNORED_ANSWER {
             None
         } else if owner != local {
             Some(queue_delivery_from(&tx, network, &scope, &trigger)?)

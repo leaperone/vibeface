@@ -29,7 +29,7 @@ import { createConversationCache } from "./conversation-cache.ts"
 import { ConversationReadOwner, markVisibleMessagesRead, readConversationSnapshot } from "./conversation-read.ts"
 import type { ValidatedSnapshot } from "./conversation-snapshot.ts"
 import { notificationPreferences, notificationPreview, systemNotifications } from "./system-notifications.ts"
-import { answerId, ignoredAnswer, questionInboxKey } from "./questions.ts"
+import { answerId, ignoredAnswer, questionInboxDismissible, questionInboxKey } from "./questions.ts"
 import { memoryController, memoryResultLabel, memorySaved } from "./memory.ts"
 import { networkKey, newId, storageOf } from "./storage.ts"
 import type {
@@ -1758,6 +1758,20 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       requireCurrent()
       openWorksRef.current = openWorksRef.current.filter((item) => item.work_id !== workId)
       setOpenWorks(openWorksRef.current)
+      if (viewRef.current === "tasks") scheduleRefresh()
+    }),
+    /** Hides one ordinary open question from 待处理 on every device without answering or closing it. */
+    dismissQuestion: (question: Question) => withMutation(`dismiss-question:${questionInboxKey(question.conversation_id, question.question_id)}`, async () => {
+      if (!questionInboxDismissible(question)) throw new Error("挂起的审批不能从待处理中清除。")
+      const params = { conversation_id: question.conversation_id, question_id: question.question_id }
+      await signedWrite(question.conversation_id, { method: "dismiss_question", params: {
+        ...params,
+        attestation: await attest(question.conversation_id, writeBody({ method: "dismiss_question", params }, clientId)),
+      } })
+      requireCurrent()
+      const next = new Set([...dismissedQuestionsRef.current, questionInboxKey(question.conversation_id, question.question_id)])
+      dismissedQuestionsRef.current = next
+      setDismissedQuestions(next)
       if (viewRef.current === "tasks") scheduleRefresh()
     }),
     interruptWork: (workId: string) => withMutation(`work-control:${workId}`, () => interruptRegisteredWork(activeId.current, workId)),

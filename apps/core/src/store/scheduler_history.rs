@@ -331,6 +331,8 @@ impl Store {
              WHERE m.network_id=?1 AND m.conversation_id=?2 AND m.message_id=?3
              AND m.role='user' AND m.steered_into IS NULL
              AND (m.target IS NULL OR json_extract(m.target,'$.kind')='bot_main')
+             AND NOT (m.answers IS NOT NULL AND trim(m.text)='忽略' AND EXISTS(SELECT 1 FROM questions q
+                 WHERE q.network_id=?1 AND q.question_id=m.answers AND q.request_id IS NULL))
              AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.network_id=?1 AND r.conversation_id=?2
                  AND r.in_reply_to=m.message_id AND r.status='completed')
              AND NOT EXISTS(SELECT 1 FROM scheduler_jobs j WHERE j.conversation_id=?2 AND j.trigger='message:'||m.message_id)

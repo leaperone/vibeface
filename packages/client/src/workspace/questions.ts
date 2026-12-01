@@ -158,14 +158,14 @@ export function attentionLabel(question: Pick<Question, 'attention'>): string {
 }
 
 /**
- * The words around ignoring many questions at once. Ignoring an approval the Node still holds declines it, so the
- * second press says how many of those there are before anything is written.
+ * The words around ignoring many questions at once. Ignoring a request the Node still holds, an approval or any other,
+ * declines it, so the second press says how many of those there are before anything is written.
  */
 export function bulkIgnoreLabels(questions: readonly Question[]) {
-  const approvals = questions.filter((question) => question.attention?.kind === "approval").length
+  const held = questions.filter((question) => question.about.request_id != null).length
   return {
     ask: `全部忽略（${questions.length}）`,
-    confirm: approvals ? `确认忽略 ${questions.length} 个，其中 ${approvals} 个审批会被拒绝` : `确认忽略 ${questions.length} 个`,
+    confirm: held ? `确认忽略 ${questions.length} 个，其中 ${held} 个挂起的请求会被拒绝` : `确认忽略 ${questions.length} 个`,
   }
 }
 

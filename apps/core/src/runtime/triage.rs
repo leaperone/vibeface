@@ -2751,9 +2751,12 @@ impl Runtime {
     pub(super) async fn answer_question(&self, access: &Access, input: &Value) -> Result<Value> {
         ensure!(access.is_user(), "only the user answers questions");
         let question_id = super::id(input, "question_id")?;
-        if self
-            .close_lost_question(access.network_id(), &question_id)
-            .await?
+        // Only 忽略 may close a card whose request this Node does not hold: it declines either way. Any other answer keeps
+        // the retryable refusal, since a request dropped by a reconnect comes back and can still take it.
+        if super::field(input, "text")?.trim() == crate::store::triage::IGNORED_ANSWER
+            && self
+                .close_lost_question(access.network_id(), &question_id)
+                .await?
         {
             return Ok(json!({"status":"closed","question_id":question_id}));
         }
@@ -2772,35 +2775,56 @@ impl Runtime {
         )
     }
 
-    /// A card about a request this Node asked for and no longer holds can never be acted on, so the person's
-    /// answer to it, 忽略 included, closes it instead of failing. False when the question is anything else.
+    /// 忽略 on a card about a request this Node asked for and does not hold closes the card instead of failing, so a
+    /// request the person settled elsewhere stops waiting on them. True when the card is closed, now or already.
     async fn close_lost_question(&self, network: &str, question: &str) -> Result<bool> {
-        if lock(&self.triage.requests)
-            .values()
-            .any(|request| request.question_id.as_deref() == Some(question))
-        {
+        let bound = |requests: &HashMap<String, HeldRequest>| {
+            requests
+                .values()
+                .find(|request| request.question_id.as_deref() == Some(question))
+                .map(|request| request.request_id.clone())
+        };
+        if bound(&lock(&self.triage.requests)).is_some() {
             return Ok(false);
         }
+        let node = self.identity.device_id()?;
         let identity = self.identity.clone();
         let actor_network = network.to_owned();
         let question_id = question.to_owned();
-        let closed = self
+        let (lost, closed) = self
             .store
             .call("triage.close_lost_question", move |store| {
-                store.close_lost_question(&identity, &actor_network, &question_id, now_ms())
+                let Some(body) = store.question(&actor_network, &question_id)? else {
+                    return Ok((false, None));
+                };
+                // A retry of a write whose answer was lost finds the card closed and reads the same result back.
+                let lost = body["about"]["request_id"].is_string()
+                    && body["about"]["node"] == node
+                    && body["answer"].is_null();
+                if !lost || !body["closed"].is_null() {
+                    return Ok((lost && !body["closed"].is_null(), None));
+                }
+                let closed =
+                    store.close_lost_question(&identity, &actor_network, &question_id, now_ms())?;
+                Ok((closed.is_some(), closed))
             })
             .await?;
-        let Some((scope, event)) = closed else {
-            return Ok(false);
-        };
-        tracing::info!(
-            event = "question.closed",
-            conversation_id = scope,
-            question_id = question,
-            "an answered question about a lost request was closed"
-        );
-        self.publish_changed(network, &scope, Changed::Event(&event.hash));
-        Ok(true)
+        if let Some((scope, event)) = closed {
+            tracing::info!(
+                event = "question.closed",
+                conversation_id = scope,
+                question_id = question,
+                "an ignored question about a lost request was closed"
+            );
+            self.publish_changed(network, &scope, Changed::Event(&event.hash));
+            // A request asked again between the check and the write is now bound to a card nothing can answer; it takes
+            // its fallback instead of waiting without a deadline.
+            let rebound = bound(&lock(&self.triage.requests));
+            if let Some(request_id) = rebound {
+                let _ = self.answer_request(&request_id, None, "fallback").await;
+            }
+        }
+        Ok(lost)
     }
 
     /// Persists the answer before returning. A held request queues private control work,
