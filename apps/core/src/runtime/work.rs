@@ -1410,6 +1410,7 @@ impl Runtime {
                 store.pending_dispatches()
             })
             .await?;
+        self.notify_stuck_works(network).await;
         for dispatch in dispatches {
             let lane = format!("dispatch_worker:{network}:{}", dispatch.spec.work_id);
             let Some(guard) = self.peer_delivery_locks.try_lock(&lane) else {
@@ -1446,6 +1447,39 @@ impl Runtime {
             });
         }
         Ok(())
+    }
+
+    /// What a bot cannot leave by waiting, it is told once: a dispatch its device has not taken,
+    /// and a result only the user can settle. Neither changes the dispatch or the work.
+    async fn notify_stuck_works(self: &Arc<Self>, network: &str) {
+        let (identity, call_network) = (self.identity.clone(), network.to_owned());
+        let written = self
+            .store
+            .call("work.notify_stuck_works", move |store| {
+                let now = now_ms();
+                let mut written = store.notify_waiting_dispatches(&identity, &call_network, now)?;
+                written.extend(store.notify_unverified_works(&identity, &call_network, now)?);
+                Ok(written)
+            })
+            .await;
+        match written {
+            Ok(written) => {
+                for record in written {
+                    tracing::info!(
+                        event = "work.bot_notified",
+                        conversation_id = record.conversation_id,
+                        change_id = record.change_id,
+                        "told the bot once about a work that waits on a device or on the user"
+                    );
+                    self.publish_changed(
+                        network,
+                        &record.conversation_id,
+                        Changed::Event(&record.event_hash),
+                    );
+                }
+            }
+            Err(error) => tracing::debug!(%error, "work notices wait"),
+        }
     }
 
     /// Delivers a stop until its device takes it, which then holds it itself, or the work ends.

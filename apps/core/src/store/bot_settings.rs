@@ -37,6 +37,76 @@ pub enum PrimaryReminder {
     Existing(ChangeRecord),
 }
 
+/// A one-time reminder the Node sets for the bot of `scope`, as the bot's own `remind` would, a
+/// minute from `at`: how the Node tells a bot what no event of its conversation will. `key`
+/// names it, so the same key writes it once and a restart never tells the bot twice. `None`
+/// when it is already written, or when another Node schedules the bot and so nothing is written.
+#[expect(clippy::too_many_arguments, reason = "one signed reminder of one bot")]
+pub(super) fn remind_bot_from(
+    connection: &Connection,
+    blob_dir: &std::path::Path,
+    identity: &crate::crypto::LocalIdentity,
+    network: &str,
+    scope: &str,
+    key: &str,
+    note: &str,
+    at: i64,
+) -> Result<Option<ChangeRecord>> {
+    vibeface_protocol::validate_id(key).map_err(anyhow::Error::msg)?;
+    let owner = super::conversation_from(connection, network, scope)?.and_then(|c| c.owner);
+    if owner.as_deref() != Some(identity.device_id()?.as_str())
+        || super::bots::bot_deleted_from(connection, network, scope)?
+    {
+        return Ok(None);
+    }
+    let digest = change_digest(scope, "node", key);
+    let change_id = format!("change-{digest}");
+    if change_from(connection, network, &change_id)?.is_some() {
+        return Ok(None);
+    }
+    // The note may quote a title; a schedule name holds no control characters.
+    let name: String = note
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_SCHEDULE_NAME_CHARS)
+        .collect();
+    let after = Schedule {
+        name,
+        prompt: note.into(),
+        first_run_at_ms: at + ONCE_MIN_LEAD_MS,
+        every_minutes: None,
+        enabled: true,
+        depth: 1,
+    };
+    after.validate()?;
+    room_for_schedule(connection, network, scope, None, at)?;
+    log::append_from(
+        connection,
+        blob_dir,
+        identity,
+        network,
+        scope,
+        EventBody::BotChanged {
+            change_id: change_id.clone(),
+            cause: None,
+            change: BotChange::Schedule {
+                schedule_id: format!("schedule-{digest}"),
+                before: None,
+                after: Some(after),
+            },
+        },
+        vec![],
+        at,
+    )?;
+    Ok(Some(
+        change_from(connection, network, &change_id)?.context("change was not projected")?,
+    ))
+}
+
 /// What a settings or reminder tool asked for, tagged by the tool's name; the writer adds the
 /// values it replaces.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]

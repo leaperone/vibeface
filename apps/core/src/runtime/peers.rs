@@ -1738,6 +1738,14 @@ impl Runtime {
                 .await
         }?
         .len();
+        let dead_deliveries = {
+            let arg0 = (network).to_owned();
+            self.store
+                .read("peers.dead_deliveries", move |store| {
+                    store.dead_deliveries(&arg0)
+                })
+                .await
+        }?;
         let until_ms = until_ms.unwrap_or_else(now_ms);
         let since_ms = since_ms.unwrap_or(until_ms - 86_400_000);
         let filter = crate::logging::Filter {
@@ -1775,6 +1783,7 @@ impl Runtime {
                 "manager_enabled":settings.manager.is_some(),"execution":self.providers().switches.execution,
                 "session_scanning":self.triage.config().scan_codex_sessions},
             "write_state":*self.write_state.borrow(), "conflicts":conflicts,
+            "dead_deliveries":dead_deliveries,
             "triage":self.triage_status().await?,
             "peers":peers,
             "network":network,

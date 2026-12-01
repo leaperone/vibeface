@@ -342,6 +342,78 @@ fn held_tasks_leave_room_for_humans_and_machine_slots_are_real() -> Result<()> {
     Ok(())
 }
 
+/// A main turn left unknown by a restart, and a task queued in another scope of the same bot.
+fn unknown_turn_and_queued_task(net: &Net) -> Result<(Store, SchedulerJob, String)> {
+    use crate::scheduling::SessionScope;
+    let (mut store, _) = bot_with_message(net)?;
+    say(&mut store, net, "unknown-human", true)?;
+    let main = isolated_claim(
+        &mut store,
+        net,
+        SessionScope::Main,
+        Provider::Codex,
+        crate::config::SchedulingLimits::default(),
+    )?
+    .context("main")?;
+    let attempt = main.job.state.attempt().context("attempt")?.id.clone();
+    store.mark_started("c", &main.job.trigger, &attempt)?;
+    store.recover_scheduler_jobs(&net.a, &net.network, "new-boot")?;
+    assert_eq!(store.pending_checks()?.len(), 1);
+    isolated_task(&mut store, net, "beside-unknown")?;
+    let task = store
+        .scheduler_job("c", "task:beside-unknown")?
+        .context("task")?;
+    Ok((store, task, attempt))
+}
+
+#[test]
+fn an_unknown_turn_takes_one_machine_slot_not_two() -> Result<()> {
+    let net = net()?;
+    let (store, task, _) = unknown_turn_and_queued_task(&net)?;
+    assert_eq!(
+        store.scheduler_job_hold(
+            &net.network,
+            &net.a.device_id()?,
+            &task,
+            Provider::Codex,
+            &crate::config::SchedulingLimits {
+                machine_slots: 2,
+                task_limit: 2,
+            },
+        )?,
+        None,
+        "its session and its check are the same turn"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unconfirmed_process_keeps_its_machine_slot_until_it_is_confirmed_stopped() -> Result<()> {
+    use crate::scheduling::QueueHoldReason;
+    let net = net()?;
+    let (mut store, task, attempt) = unknown_turn_and_queued_task(&net)?;
+    let one_slot = crate::config::SchedulingLimits {
+        machine_slots: 1,
+        task_limit: 1,
+    };
+    let local = net.a.device_id()?;
+    assert_eq!(
+        store.scheduler_job_hold(&net.network, &local, &task, Provider::Codex, &one_slot)?,
+        Some(QueueHoldReason::MachineSlot)
+    );
+    let check = store
+        .pending_checks()?
+        .into_iter()
+        .find(|check| check.attempt_id == attempt)
+        .context("pending check")?;
+    store.confirm_manager_stopped(&net.a, &net.network, &check, 20)?;
+    assert_eq!(
+        store.scheduler_job_hold(&net.network, &local, &task, Provider::Codex, &one_slot)?,
+        None
+    );
+    Ok(())
+}
+
 fn record_execution_evidence_fixture(
     store: &mut Store,
     net: &Net,
@@ -597,6 +669,147 @@ fn scheduler_budget_reservations_share_an_atomic_daily_limit() -> Result<()> {
     assert_eq!(used, 3);
     drop(original);
     std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+/// A task turn the day's budget (limit 0) turned away at `at_ms`, and whether it was requeued.
+fn turned_away_by_budget(net: &Net, at_ms: i64) -> Result<(Store, SchedulerJob, bool)> {
+    let boot = crate::scheduler::boot_id();
+    let (mut store, _) = bot_with_message(net)?;
+    isolated_task(&mut store, net, "budgeted")?;
+    let job = store
+        .claim_next_fixture(&net.a, &net.network, "c", boot, "budget")?
+        .context("claim")?
+        .job;
+    assert_eq!(job.kind, crate::scheduling::TriggerKind::AgentTask);
+    let refused = store
+        .reserve_scheduler_budget(&net.network, &job, 1, 0, at_ms)
+        .err()
+        .context("the budget has no room")?;
+    assert!(
+        refused
+            .downcast_ref::<crate::store::scheduler::BudgetExhausted>()
+            .is_some()
+    );
+    let attempt = job.state.attempt().context("attempt")?.id.clone();
+    // As a live agent task is: marked running at registration, with nothing started yet.
+    store.mark_started("c", &job.trigger, &attempt)?;
+    let held = store.hold_for_scheduler_budget(
+        &net.network,
+        "c",
+        &job.trigger,
+        &attempt,
+        boot,
+        0,
+        at_ms,
+    )?;
+    Ok((store, job, held))
+}
+
+#[test]
+fn an_exhausted_budget_holds_automatic_turns_queued_and_lets_the_users_message_run() -> Result<()> {
+    use crate::scheduling::{QueueHoldReason, SessionScope};
+    let net = net()?;
+    let (mut store, job, held) = turned_away_by_budget(&net, crate::clock::now_ms())?;
+    assert!(held);
+    let queued = store.scheduler_job("c", &job.trigger)?.context("job")?;
+    assert_eq!(queued.state, JobState::Queued, "held, not failed");
+    assert!(
+        store
+            .works(&net.network, "c")?
+            .iter()
+            .all(|work| work.outcome.is_none()),
+        "a held turn does not end its work as failed"
+    );
+    let limits = crate::config::SchedulingLimits::default();
+    let local = net.a.device_id()?;
+    assert_eq!(
+        store.scheduler_job_hold(&net.network, &local, &queued, Provider::Codex, &limits)?,
+        Some(QueueHoldReason::BudgetExhausted)
+    );
+    assert!(
+        isolated_claim(
+            &mut store,
+            &net,
+            queued.session_scope(),
+            Provider::Codex,
+            limits
+        )?
+        .is_none(),
+        "it is not claimed again while the budget is used up"
+    );
+    say(&mut store, &net, "human-beside-budget", true)?;
+    let human = isolated_claim(
+        &mut store,
+        &net,
+        SessionScope::Main,
+        Provider::Codex,
+        limits,
+    )?
+    .context("the held task does not stand in front of the user's message")?;
+    assert_eq!(human.job.trigger, "message:human-beside-budget");
+    // Room again (a refund, or a higher limit after a restart) ends the hold the same day.
+    store.connection.execute(
+        "DELETE FROM identity_meta WHERE key LIKE 'scheduler-budget-hold:%'",
+        [],
+    )?;
+    assert_eq!(
+        store.scheduler_job_hold(&net.network, &local, &queued, Provider::Codex, &limits)?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn a_budget_hold_ends_with_its_utc_day_and_only_takes_an_unstarted_turn() -> Result<()> {
+    let net = net()?;
+    // Turned away on 1970-01-01; today is another day, so the same queued job runs again.
+    let (mut store, job, held) = turned_away_by_budget(&net, 0)?;
+    assert!(held);
+    let queued = store.scheduler_job("c", &job.trigger)?.context("job")?;
+    let limits = crate::config::SchedulingLimits::default();
+    assert_eq!(
+        store.scheduler_job_hold(
+            &net.network,
+            &net.a.device_id()?,
+            &queued,
+            Provider::Codex,
+            &limits
+        )?,
+        None
+    );
+    let again = store
+        .claim_next_fixture(
+            &net.a,
+            &net.network,
+            "c",
+            crate::scheduler::boot_id(),
+            "budget",
+        )?
+        .context("claimed again on the next day")?
+        .job;
+    let attempt = again.state.attempt().context("attempt")?.id.clone();
+    record_execution_evidence_fixture(&mut store, &net, &again, "started")?;
+    assert!(
+        !store.hold_for_scheduler_budget(
+            &net.network,
+            "c",
+            &again.trigger,
+            &attempt,
+            crate::scheduler::boot_id(),
+            0,
+            crate::clock::now_ms(),
+        )?,
+        "a started turn is never put back to run twice"
+    );
+    assert_eq!(
+        store
+            .scheduler_job("c", &again.trigger)?
+            .context("job")?
+            .state,
+        again.state,
+        "it stays with its attempt"
+    );
     Ok(())
 }
 

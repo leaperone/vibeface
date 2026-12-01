@@ -22,6 +22,55 @@ pub(crate) struct SchedulerBudgetReservation {
     units: u64,
 }
 
+/// The day's automatic turns ran out before this turn could take one; its job is queued again.
+#[derive(Debug)]
+pub(crate) struct BudgetExhausted;
+
+impl std::fmt::Display for BudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("daily model budget exhausted")
+    }
+}
+
+impl std::error::Error for BudgetExhausted {}
+
+/// The UTC day a reservation found used up, at the limit it was held to. Jobs that need the
+/// budget stay queued while it stands: until the day ends, a refund makes room, or this process
+/// (which may come back with another limit) is gone.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BudgetHold {
+    day: String,
+    limit: u64,
+    boot: String,
+}
+
+fn budget_hold_key(network: &str) -> String {
+    format!("scheduler-budget-hold:{network}")
+}
+
+fn budget_exhausted_from(connection: &Connection, network: &str) -> Result<bool> {
+    let hold: Option<String> = connection
+        .query_row(
+            "SELECT value FROM identity_meta WHERE key=?",
+            [budget_hold_key(network)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(hold) = hold else {
+        return Ok(false);
+    };
+    let hold: BudgetHold = serde_json::from_str(&hold)?;
+    if hold.boot != crate::scheduler::boot_id() {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT ?2=date(?3/1000,'unixepoch') AND COALESCE(
+            (SELECT used FROM budget_days WHERE network_id=?1 AND day=?2),0)>=?4",
+        params![network, hold.day, crate::clock::now_ms(), hold.limit],
+        |row| row.get(0),
+    )?)
+}
+
 struct DbJobRow {
     conversation_id: String,
     trigger: String,
@@ -791,6 +840,9 @@ fn job_hold_with(
     if !matches!(job.state, JobState::Queued) {
         return Ok(None);
     }
+    if job.kind.budgeted() && budget_exhausted_from(connection, network)? {
+        return Ok(Some(QueueHoldReason::BudgetExhausted));
+    }
     let key = job.session_key();
     // Preparation is per session, so every job of a session waits out its retry together.
     let retrying: bool = connection.query_row(
@@ -975,10 +1027,14 @@ fn job_hold_with(
             return Ok(Some(QueueHoldReason::TaskLimit));
         }
     }
+    // A turn awaiting reconciliation keeps its session active, so its check is that same slot;
+    // only a check without such a session adds one.
     let machine_slots = i64::try_from(limits.machine_slots).unwrap_or(i64::MAX);
     let machine_full: bool = connection.query_row(
         "SELECT (SELECT count(*) FROM (SELECT 1 FROM scheduler_sessions WHERE active IS NOT NULL LIMIT ?1))
-            + (SELECT count(*) FROM (SELECT 1 FROM pending_checks LIMIT ?1)) >= ?1",
+            + (SELECT count(*) FROM (SELECT 1 FROM pending_checks c WHERE NOT EXISTS(
+                SELECT 1 FROM scheduler_sessions s
+                WHERE s.conversation_id=c.conversation_id AND s.active=c.trigger) LIMIT ?1)) >= ?1",
         [machine_slots], |row| row.get(0),
     )?;
     if machine_full {
@@ -2347,6 +2403,47 @@ fn admit_ended_from(
     save_job(connection, &job)?;
     save_session(connection, &session)?;
     Ok(job.receipt(network))
+}
+
+/// A delivery that never reached the conversation's owner ends its trigger on this Node,
+/// cancelled with `evidence`, so the sender reads it as ended instead of still on its way. A
+/// trigger with no turn of its own to show (an assignment) is reported by the mailbox alone.
+pub(crate) fn record_undelivered_from(
+    connection: &Connection,
+    network: &str,
+    conversation: &str,
+    trigger: &str,
+    evidence: &str,
+) -> Result<()> {
+    let (kind, reply_to) = match Trigger::decode(trigger) {
+        Ok(Trigger::Message(message_id)) => {
+            let answer = message_from(connection, network, conversation, message_id)?
+                .is_some_and(|message| message.answers.is_some());
+            let kind = if answer {
+                TriggerKind::Answer
+            } else {
+                TriggerKind::Human
+            };
+            (kind, message_id.to_owned())
+        }
+        Ok(Trigger::BotMessage(message_id)) => (TriggerKind::BotMessage, message_id.to_owned()),
+        Ok(Trigger::Work(work_id)) => (
+            TriggerKind::WorkResult,
+            report_origin_from(connection, network, conversation, trigger)?
+                .map_or_else(|| work_id.to_owned(), |origin| origin.reply_to),
+        ),
+        _ => return Ok(()),
+    };
+    admit_ended_from(
+        connection,
+        network,
+        conversation,
+        trigger,
+        kind,
+        &reply_to,
+        Some(evidence),
+    )?;
+    Ok(())
 }
 
 fn staged_memory_result(staged: &StagedMemory) -> Value {
@@ -4798,7 +4895,9 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let next = used.checked_add(units).context("budget overflow")?;
-        ensure!(next <= limit, "daily model budget exhausted");
+        if next > limit {
+            return Err(BudgetExhausted.into());
+        }
         tx.execute(
             "INSERT INTO budget_days(network_id,day,used) VALUES(?,?,?) ON CONFLICT(network_id,day) DO UPDATE SET used=excluded.used",
             params![network, day, next],
@@ -4812,6 +4911,60 @@ impl Store {
             day,
             units,
         })
+    }
+
+    /// Puts a turn the day's budget turned away back in the queue, where it and every other
+    /// turn that needs the budget wait until there is room again. Called only after the
+    /// attempt's tool token was revoked; `false` when the attempt already left evidence.
+    #[expect(clippy::too_many_arguments, reason = "the attempt and its budget day")]
+    pub(crate) fn hold_for_scheduler_budget(
+        &mut self,
+        network: &str,
+        conversation: &str,
+        trigger: &str,
+        attempt_id: &str,
+        boot: &str,
+        limit: u64,
+        at_ms: i64,
+    ) -> Result<bool> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut job = load_job(&tx, conversation, trigger)?.context("scheduler job missing")?;
+        if job
+            .state
+            .attempt()
+            .is_none_or(|attempt| attempt.id != attempt_id || attempt.boot != boot)
+        {
+            return Ok(false);
+        }
+        // An agent task is marked running at registration, before it asks for the budget.
+        if let JobState::Running { attempt } = &job.state {
+            job.state = JobState::Claimed {
+                attempt: attempt.clone(),
+            };
+        }
+        let mut session = load_job_session(&tx, &job)?;
+        if !requeue_unstarted_claim_from(&tx, &mut session, &mut job)? {
+            return Ok(false);
+        }
+        save_session(&tx, &session)?;
+        let day: String =
+            tx.query_row("SELECT date(?/1000,'unixepoch')", [at_ms], |row| row.get(0))?;
+        tx.execute(
+            "INSERT INTO identity_meta(key,value) VALUES(?,?)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                budget_hold_key(network),
+                serde_json::to_string(&BudgetHold {
+                    day,
+                    limit,
+                    boot: boot.into(),
+                })?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn refund_scheduler_budget(
@@ -6384,7 +6537,16 @@ mod hold_query_tests {
                 return Ok(Some(QueueHoldReason::TaskLimit));
             }
         }
-        if active.len() + checks.len() >= limits.machine_slots {
+        let unslotted = checks
+            .iter()
+            .filter(|check| {
+                !active.iter().any(|session| {
+                    session.conversation_id == check.conversation_id
+                        && session.active.as_deref() == Some(check.trigger.as_str())
+                })
+            })
+            .count();
+        if active.len() + unslotted >= limits.machine_slots {
             return Ok(Some(QueueHoldReason::MachineSlot));
         }
         Ok(None)

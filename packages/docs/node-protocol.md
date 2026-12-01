@@ -337,7 +337,7 @@ Memory 的 metadata 为 `{epoch, revision, control_revision, source_event_hash, 
 }
 ```
 
-会话负责人由 `ConversationOwner` 决定。入口不是负责人时，消息写入入口自己的日志并留在本机 outbox，回执 `state=pending_delivery`。入口通过持久 PeerEnvelope 短准入投递，远端先保存命令并返回 `saved`，缺失的事件由后台同步补齐，只有 `owner_accepted` 才结清入口 outbox。同一逻辑目标按 sequence 顺序投递，不同目标独立推进，同一远端设备的其他 scope 不等待慢请求。未知且没有保存证据的命令阻止同目标后项越过。首次发送前在 Store 内绑定目标 Node，可能已发送后只查询原身份，不自动转投另一 Node。客户端保存入口回执后继续回读逐条输入状态，历史确认接纳后才清理普通本地 outbox 项，拒绝或未知项继续保留。
+会话负责人由 `ConversationOwner` 决定。入口不是负责人时，消息写入入口自己的日志并留在本机 outbox，回执 `state=pending_delivery`。入口通过持久 PeerEnvelope 短准入投递，远端先保存命令并返回 `saved`，缺失的事件由后台同步补齐，只有 `owner_accepted` 才结清入口 outbox。同一逻辑目标按 sequence 顺序投递，不同目标独立推进，同一远端设备的其他 scope 不等待慢请求。未知且没有保存证据的命令阻止同目标后项越过。首次发送前在 Store 内绑定目标 Node，可能已发送后只查询原身份，不自动转投另一 Node。客户端保存入口回执后继续回读逐条输入状态，历史确认接纳后才清理普通本地 outbox 项，拒绝或未知项继续保留。请求发出前就失败（目标离线或已被移除）的投递仍是未送达；满 7 天仍未送达且目标没有保存证据时，入口把它记为 dead：再保留 7 天备查，不再投递，不占 200 条在途上限，本机把该 trigger 记为已取消，诊断包的 `dead_deliveries` 列出它。请求发出后失败或回执不明的投递为 unknown，之后的失败不会把它改回未送达，也不受这个期限影响，只按原命令身份核对。
 
 远端只将明确的权限、原始意图、owner epoch 或取消等业务拒绝记为 `rejected`。存储、IO、队列及其他结果未明的错误保留原命令的 `saved` 或 `waiting_dependencies`，按同一 command ID 重试；已存在的 owner receipt、Work 或停止事实优先用于对账，回执保存失败也不会重新执行工作。
 
@@ -387,7 +387,7 @@ Provider 初始只收到 `tool_search`、`tool_describe`、`tool_call`、`contex
 
 `scheduler.jobs`、`scheduler.scope_jobs`、`bot_settings.memory_staged_count` 和 `bot_settings.memory_conflicts` 属于入口本机。远端负责人的观察分别位于 `scheduler.remote.jobs`、`scheduler.remote.scope_jobs`、`scheduler.remote.memory_staged_count` 和 `scheduler.remote.memory_conflicts`，不能写进入口的本机列表。两类 Memory 冲突只公开身份、epoch/revision 和原因，不含候选文本。负责人不可达时保留空的远端观察及未完成覆盖状态，不用本机状态冒充负责人状态。
 
-队列的 `lane` 按触发来源区分 `main/task/schedule_routine/bot_message`；main 和 bot_message 共用主会话，task 按 work_id、routine 按 trigger 隔离 session 和 worker。`hold_reason` 来自实际 claim gate，可为 `active_turn`、`steering_settlement`、`provider_serial`、`task_limit`、`machine_slot`、`pending_check`、`backend_config_pending`、`attachment_preparation`、`earlier_input`、`resource_conflict` 或 `start_retry`。`start_retry` 表示该会话领取前的准备失败，正在退避，到时自动重试，期间不挡住其他会话。pending check 只阻止与该未知结果共享执行边界的回合；不会自动重放写操作。`context.session_status` 为可选的 `{resumable,pending_generation}`，无可验证配置观察时省略，配置从下一回合生效。
+队列的 `lane` 按触发来源区分 `main/task/schedule_routine/bot_message`；main 和 bot_message 共用主会话，task 按 work_id、routine 按 trigger 隔离 session 和 worker。`hold_reason` 来自实际 claim gate，可为 `active_turn`、`steering_settlement`、`provider_serial`、`task_limit`、`machine_slot`、`pending_check`、`backend_config_pending`、`attachment_preparation`、`earlier_input`、`resource_conflict`、`start_retry` 或 `budget_exhausted`（每日非本人触发回合的额度用完，UTC 次日恢复）。`start_retry` 表示该会话领取前的准备失败，正在退避，到时自动重试，期间不挡住其他会话。pending check 只阻止与该未知结果共享执行边界的回合；不会自动重放写操作。`context.session_status` 为可选的 `{resumable,pending_generation}`，无可验证配置观察时省略，配置从下一回合生效。
 
 ## 工作
 
@@ -403,7 +403,7 @@ Node 接纳工作时核对派发方是成员 Node 且处于进行中的调度轮
 
 Codex 默认 bypass。Node 订阅的线程上的服务端请求和不属于线程的请求由 Node 挂起并交给协调 Agent：Agent 用 `vibeface requests` 查看、`vibeface respond <request_id> '<result-json>'` 回答，需要本人时用 `vibeface triage raise --request-id … --question … --choice <标签>` 在负责该会话的 Bot 聊天里提问，提问挂住请求直到有回答。本人答案先持久化，再经私有 `HeldAnswerControl` 绑定原问题、请求、session、turn、transport generation 和响应 schema，回到原执行设备递交。基础审批按原请求动作递交，文字题由捕获配置的新协调会话整理。普通 Bot 在提问后不能代答。不属于任何 Bot 的会话先归给主 Bot 再按归属处理；没有 Bot、不属于线程或后台线程（`codex exec`、子代理）上的请求立即兜底。没有协调 Agent 或 120 秒内无人处理时按方法拒绝并记录（见 `packages/docs/codex-app-server.md`）。其他客户端的请求留给原客户端。hook 也能挂起请求：事件带 `hold`（`permission`、`question` 或 `continue`）时 Node 同样挂起它并唤醒协调 Agent，`/api/hooks` 的响应给出 `request_id`，hook 随后经本机 `POST /api/hooks/wait {request_id}` 等待回答；hook 的请求不因提问延长，30 秒内没有回答时返回 `{"decision":null}`，交回会话自己处理，不当作拒绝。Node 不自动重试写请求。请求 ID 由方法、线程、回合、`itemId` 或 `callId` 及 `approvalId` 的哈希确定，缺少这些字段时随机生成。重连后同一请求再次到达时沿用原有提问或 Agent 事件，只改用新连接的 JSON-RPC ID，不会再提问一次。连接后 App Server 读完 Node 订阅的线程，本设备提过问、仍未回答但请求未再到达的提问由本设备写 `question_closed` 关闭；之后同一请求再到达时按方法兜底。
 
-工作状态为 `accepted`、`starting`、`running`、`interrupting`、`finished` 和 `unverified`。每次转换在同一事务更新本机日志并追加对应事件。`WorkFinished.outcome` 为 `completed`、`failed`、`interrupted`、`rejected`（从未启动）或 `unverified`；只有 `unverified` 可以被本人签名的 `WorkFinished` 取代。`unverified` 由目标自己写，或由会话当时的负责人为已被移除的目标写入；入库时按因果上的负责人校验非目标作者，目标自己的结果和本人签名的结清都优先于它。工作结束时若原消息的 `report_results` 不为 `false`，负责人把 `work:<work_id>` 入队，下一轮向本人汇报。
+工作状态为 `accepted`、`starting`、`running`、`interrupting`、`finished` 和 `unverified`。每次转换在同一事务更新本机日志并追加对应事件。`WorkFinished.outcome` 为 `completed`、`failed`、`interrupted`、`rejected`（从未启动）或 `unverified`；只有 `unverified` 可以被本人签名的 `WorkFinished` 取代。`unverified` 由目标自己写，或由会话当时的负责人为已被移除的目标写入；入库时按因果上的负责人校验非目标作者，目标自己的结果和本人签名的结清都优先于它。工作结束时若原消息的 `report_results` 不为 `false`，负责人把 `work:<work_id>` 入队，下一轮向本人汇报。`unverified` 不入队；保持 5 分钟仍未结清时，负责人给派工 Bot 写一条一次性提醒（与 Bot 自己的 `remind` 相同的 `BotChanged` schedule，`depth` 为 1），说明这项工作在等本人确认，工作状态和之后的 `work:<work_id>` 汇报不变。派给另一台设备的任务在 `dispatch_waiting` 停留 30 分钟时，派发方同样只提醒一次，不重发，也不改变派发状态。
 
 Bot 使用的 App Server 每次重连时连接 epoch 加一。Node 对未结束的工作调用 `thread/read` 只读复查，读不到原 turn 时进入 `unverified`。Node 每分钟复查运行中的工作和可复查的 `unverified` 工作，补上漏掉的结束事件。复查不重发工作。
 
@@ -640,4 +640,4 @@ P 的 `ready_windows` 表示已耐久收到 Hold 请求，不表示已经揭钥�
 
 协调 Agent 总是完全权限，没有自主度设置和只读汇报轮。
 
-`daily_decision_limit` 只限制每个 Node、每个个人网络的 UTC 每日结果汇报轮和其他非本人触发的轮次；协调 Agent 的分诊唤醒按同一上限另行计数。本人显式回答原请求的私有回答控制不受预算暂停影响，仍计入分诊次数。额度用完时保留未审阅事件，尚未得到本人答案的挂起请求仍按原期限兜底；额度恢复后只重新审阅事件，不重放原工具或已执行的工作。分诊调用先预留额度，只有当前进程确认模型未启动时才退还原日额度；启动后失败、结果未知或 Node 重启时不退款，也不自动重跑该批事件。预算不是 token 或账单上限。
+`daily_decision_limit` 只限制每个 Node、每个个人网络的 UTC 每日结果汇报轮和其他非本人触发的轮次；协调 Agent 的分诊唤醒按同一上限另行计数。本人显式回答原请求的私有回答控制不受预算暂停影响，仍计入分诊次数。额度用完时保留未审阅事件，尚未得到本人答案的挂起请求仍按原期限兜底；额度恢复后只重新审阅事件，不重放原工具或已执行的工作。分诊调用先预留额度，只有当前进程确认模型未启动时才退还原日额度；启动后失败、结果未知或 Node 重启时不退款，也不自动重跑该批事件。Bot 的自动轮次额度用完时，结果汇报轮和其他非本人触发的轮次保持排队（`hold_reason` 为 `budget_exhausted`），不记失败；UTC 次日、额度被退还或 Node 重启后重新判断。预算不是 token 或账单上限。
