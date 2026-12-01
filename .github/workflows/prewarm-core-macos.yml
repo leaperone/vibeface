@@ -4,6 +4,8 @@ on:
     branches: [main]
     paths:
       - Cargo.lock
+      - Cargo.toml
+      - '**/Cargo.toml'
       - '.cargo/**'
       - 'rust-toolchain*'
       - scripts/release-rustflags.py
