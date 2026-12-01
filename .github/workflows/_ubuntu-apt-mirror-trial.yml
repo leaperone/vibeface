@@ -94,10 +94,27 @@ jobs:
           print("Ubuntu apt mirror pair: "+json.dumps(result))
           assert all(r["ok"] for r in rows), "both origins must return the signed bytes"
           PY
+      - name: Measure the unchanged Desktop package plan through APT
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          out="$PWD/.artifacts/ubuntu-apt-mirror-trial"
+          archives="$out/apt-downloads"
+          mkdir -p "$archives"
+          pkg_list="$(sed -n 's/^          sudo apt-get install -y --no-install-recommends //p' .github/workflows/ci.yml)"
+          [[ "$pkg_list" =~ ^[a-z0-9-]+(\ [a-z0-9-]+)*$ ]]
+          read -ra deps <<< "$pkg_list"
+          # Print transport tuning only; omit proxy URLs and all other apt configuration.
+          apt-config dump | awk '/^Acquire::(Queue-Mode|http(s)?::(Dl-Limit|Pipeline-Depth))[ ]/ { print }' | tee "$out/apt-transport.txt"
+          timeout 720 sudo apt-get --download-only -y --no-install-recommends -o "Dir::Cache::archives=$archives" install "${deps[@]}" | tee "$out/apt-fetch-log.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
           name: ubuntu-apt-mirror-pair-${{ matrix.pair }}
-          path: .artifacts/ubuntu-apt-mirror-trial/result.json
+          path: |
+            .artifacts/ubuntu-apt-mirror-trial/result.json
+            .artifacts/ubuntu-apt-mirror-trial/apt-transport.txt
+            .artifacts/ubuntu-apt-mirror-trial/apt-fetch-log.txt
           if-no-files-found: warn
           retention-days: 7
