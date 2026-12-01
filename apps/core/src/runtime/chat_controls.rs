@@ -509,7 +509,7 @@ impl Runtime {
             "changes":&changes.items,
             "overwritten":&overwritten.items,
             "sent":sent,
-            "sent_coverage":{"scope":"main","omitted_unknown":omitted_sent},
+            "sent_coverage":{"scope":"main","omitted":omitted_sent},
             "questions":&questions.items,
             "sessions":&sessions.items,
             "bot_settings":{"skills":skill_values,"schedules":schedule_values,"memory":&memory.items,

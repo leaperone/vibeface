@@ -36,7 +36,7 @@ const shown = parseConversation({
   conversation: { conversation_id: "chat", title: "", owner: "gateway", owner_epoch: 1 },
   messages: [message("m1", 1), message("m3", 3)], works: [work("w1"), work("w2")],
   deliveries: [{ state: "dispatch_waiting", work_id: "w9", target_node: "worker", cwd: "/w" }, { state: "stop_waiting", work_id: "w1", target_node: "worker" }],
-  scheduler: { jobs: [{ scope: mainScope, trigger: "a", state: "queued" }], scope_jobs: [], unanswered: ["m1"] }, checks: [], local_node: "gateway", changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, sent: [], sent_coverage: { scope: 'main', omitted_unknown: 0 },
+  scheduler: { jobs: [{ scope: mainScope, trigger: "a", state: "queued" }], scope_jobs: [], unanswered: ["m1"] }, checks: [], local_node: "gateway", changes: [], overwritten: [], bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, sent: [], sent_coverage: { scope: 'main', omitted: 0 },
   questions: [], sessions: [],
 }, "chat")
 const records = (extra: Record<string, unknown> = {}) => {
@@ -180,18 +180,18 @@ test('global open works and confirmation cards retain their exact ChannelTask so
 
 test('scope_jobs preserves registered Routine metadata without exposing private ManagerJob fields', () => {
   const routine = { conversation_id: 'chat', trigger: 'schedule:routine:1', kind: 'schedule', scope: { kind: 'routine', trigger: 'schedule:routine:1' }, state: 'running', sequence: 2, lane: 'schedule_routine', source_node: 'owner', owner: 'owner', message_id: null, reply_message_id: 'routine-reply', context: { private: 'private-context' }, failure: { detail: 'private-failure' }, partial_text: 'private-stream' }
-  const snapshot = parseConversation({ ...shown, deliveries: [], scheduler: { jobs: shown.scheduler?.jobs ?? [], scope_jobs: [routine], unanswered: [] }, sent: [{ message_id: 's1', to: 'other', text: 'Check', created_at_ms: 1, trigger: 'message:m1' }, { message_id: 's2', to: 'other', text: 'Again', created_at_ms: 2 }], sent_coverage: { scope: 'main', omitted_unknown: 2 } }, 'chat')
+  const snapshot = parseConversation({ ...shown, deliveries: [], scheduler: { jobs: shown.scheduler?.jobs ?? [], scope_jobs: [routine], unanswered: [] }, sent: [{ message_id: 's1', to: 'other', text: 'Check', created_at_ms: 1, trigger: 'message:m1' }, { message_id: 's2', to: 'other', text: 'Again', created_at_ms: 2 }], sent_coverage: { scope: 'main', omitted: 2 } }, 'chat')
   assert.deepEqual(snapshot.sent.map((item) => item.trigger), ['message:m1', undefined])
   assert.equal(snapshot.scopeJobs[0].scope.kind, 'routine')
   assert.equal(snapshot.scopeJobs[0].message_id, null)
   assert.deepEqual(snapshot.scheduler?.jobs.map((job) => job.trigger), ['a'])
   assert(!JSON.stringify(snapshot.scopeJobs).includes('private-'))
-  const changed = parseConversation({ ...snapshot, scheduler: { ...snapshot.scheduler, scope_jobs: [{ ...routine, state: 'queued', sequence: 3 }] }, sent_coverage: { scope: 'main', omitted_unknown: 3 } })
+  const changed = parseConversation({ ...snapshot, scheduler: { ...snapshot.scheduler, scope_jobs: [{ ...routine, state: 'queued', sequence: 3 }] }, sent_coverage: { scope: 'main', omitted: 3 } })
   const updated = mergeConversationSnapshot(snapshot, changed, snapshot)
   assert.equal(updated.scopeJobs.length, 1)
   assert.equal(updated.scopeJobs[0].sequence, 3)
   assert.equal(updated.scheduler?.scope_jobs[0].state, 'queued')
-  assert.equal(updated.sent_coverage.omitted_unknown, 3)
+  assert.equal(updated.sent_coverage.omitted, 3)
   assert.throws(() => parseConversation({ ...snapshot, scheduler: { ...snapshot.scheduler, scope_jobs: [{ ...routine, conversation_id: 'another-chat' }] } }))
 })
 

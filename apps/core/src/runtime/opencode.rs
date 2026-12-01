@@ -756,8 +756,12 @@ impl Opencode {
             )
             .await?;
         ensure!(
+            !matches!(status, 404 | 405),
+            "opencode has no session instruction entries ({status}); it needs an update"
+        );
+        ensure!(
             status == 204,
-            "opencode refused the instructions ({status}): {body}; an opencode without session instruction entries needs an update"
+            "opencode refused the instructions ({status}): {body}"
         );
         Ok(())
     }

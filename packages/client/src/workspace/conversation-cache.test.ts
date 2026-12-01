@@ -20,7 +20,7 @@ function raw(conversationId = 'A', extra: Record<string, unknown> = {}) {
     messages: [message(conversationId)], works: [], deliveries: [], checks: [], local_node: 'entry', changes: [], overwritten: [],
     scheduler: { jobs: [], scope_jobs: [], unanswered: [] },
     bot_settings: { skills: [], schedules: [], memory: [], memory_conflicts: [], memory_sync_conflicts: { items: [], has_more: false } },
-    sent: [], sent_coverage: { scope: 'main', omitted_unknown: 0 }, questions: [], sessions: [], ...extra,
+    sent: [], sent_coverage: { scope: 'main', omitted: 0 }, questions: [], sessions: [], ...extra,
   }
 }
 const snapshot = (id = 'A', extra: Record<string, unknown> = {}) => parseConversation(raw(id, extra), id)

@@ -7,7 +7,7 @@ import { parseConversation } from '../workspace/model.ts'
 const snapshot = (extra: Record<string, unknown> = {}) => parseConversation({
   conversation: { conversation_id: 'chat', owner: 'node', owner_epoch: 1, title: '' }, history_authority: 'authority', history: completeHistory(),
   messages: [], works: [], deliveries: [], checks: [], local_node: 'node', changes: [], overwritten: [],
-  scheduler: { jobs: [], scope_jobs: [], unanswered: [] }, questions: [], sessions: [], sent: [], sent_coverage: { scope: 'main', omitted_unknown: 0 },
+  scheduler: { jobs: [], scope_jobs: [], unanswered: [] }, questions: [], sessions: [], sent: [], sent_coverage: { scope: 'main', omitted: 0 },
   bot_settings: { skills: [], schedules: [], memory: [], memory_sync_conflicts: { items: [], has_more: false } }, ...extra,
 }, 'chat')
 

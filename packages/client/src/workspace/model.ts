@@ -499,7 +499,7 @@ function scopeJob(value: unknown): ScopeJob {
 function sentCoverage(value: unknown): SentCoverage {
   const data = record(value)
   if (data.scope !== 'main') throw new Error('Bot 发出消息的来源范围无法确认。')
-  return { scope: data.scope, omitted_unknown: number(data.omitted_unknown) }
+  return { scope: data.scope, omitted: number(data.omitted) }
 }
 function jobState(value: unknown) {
   const state = text(value)

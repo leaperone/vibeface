@@ -12,7 +12,7 @@ const snapshot = (extra: Record<string, unknown> = {}) => parseConversation({
   messages: [message('newest', 10)], works: [], deliveries: [], checks: [], local_node: 'entry', changes: [], overwritten: [],
   scheduler: { jobs: [], scope_jobs: [], unanswered: [] },
   bot_settings: { skills: [], schedules: [], memory: [], memory_conflicts: [], memory_sync_conflicts: { items: [], has_more: false } },
-  sent: [], sent_coverage: { scope: 'main', omitted_unknown: 0 }, questions: [], sessions: [], ...extra,
+  sent: [], sent_coverage: { scope: 'main', omitted: 0 }, questions: [], sessions: [], ...extra,
 }, 'chat')
 const rawPage = (section: HistorySection, items: unknown[], next_cursor: string | null = null) => ({ conversation_id: 'chat', history_authority: 'authority', section, items, next_cursor, complete: next_cursor === null })
 const page = (section: HistorySection, items: unknown[], cursor: string | null = null) => parseHistoryPage(rawPage(section, items, cursor), 'chat', section)

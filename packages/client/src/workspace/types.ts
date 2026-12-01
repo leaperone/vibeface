@@ -413,7 +413,7 @@ export type ConversationPayload = {
   sent: SentBotMessage[]
   sent_coverage: SentCoverage
 }
-export type SentCoverage = { scope: 'main'; omitted_unknown: number }
+export type SentCoverage = { scope: 'main'; omitted: number }
 /** `trigger`: the turn of this chat's main session that sent it. */
 export type SentBotMessage = { message_id: string; to: string; text: string; created_at_ms: number; replied_by?: string; trigger?: string }
 /** "chat" while a conversation route is on screen; reading it acknowledges ordinary notifications. */
