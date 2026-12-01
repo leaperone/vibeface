@@ -74,7 +74,7 @@ def workflow_contract_self_test():
         return keys
 
     inventory = {
-        "ci.yml": ["plan", *JOBS, "ci-gate"],
+        "ci.yml": ["plan", *JOBS, "package-native", "ci-gate"],
     }
     for filename, jobs in inventory.items():
         selected = workflows[filename]
@@ -175,7 +175,13 @@ def workflow_and_installer():
         assert "    needs: plan\n" in block
         assert "actions/download-artifact@" not in block
     package = re.search(r"(?ms)^  package:\n(.*?)(?=^  \w|\Z)", workflow)[1]
-    assert "    needs: [plan, crypto-web, web]\n" in package
+    assert "    needs: [plan, crypto-web, web, package-native]\n" in package
+    assert "needs.package-native.result == 'success' && needs.package-native.outputs.artifact_id != ''" in package
+    assert "artifact-ids: ${{ needs.package-native.outputs.artifact_id }}" in package
+    assert 'python3 -B scripts/ci-package-linux.py ' in package
+    native = re.search(r"(?ms)^  package-native:\n(.*?)(?=^  \w|\Z)", workflow)[1]
+    assert "    needs: plan\n" in native
+    assert "needs.plan.outputs.package_mode == 'web' && needs.plan.outputs.delivery == 'false'" in native
     assert "name: crypto-web-${{ github.sha }}" in package and "name: web-${{ github.sha }}" in package
     workflow_contract_self_test()
     quick = re.search(r"(?ms)^  quick-check:\n(.*?)(?=^  \w|\Z)", workflow)[1]
