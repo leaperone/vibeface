@@ -33,7 +33,7 @@ export default function Settings() {
   const { theme, hasAdaptiveThemes } = useUniwind()
   const current = hasAdaptiveThemes ? 'system' : theme
   const [confirming, setConfirming] = useState<'leave' | 'reset' | null>(null)
-  const { busy, error, run } = useRun()
+  const { busy, error, run, clear } = useRun()
   const scroll = useRef<ScrollViewInstance>(null)
   const reveal = useRef(false)
   const devicesAt = useRef(0)
@@ -43,7 +43,7 @@ export default function Settings() {
   const nodeScreen = useNodeScreen(workspace.members.some(member => member.kind === 'node'))
   const orderedMembers = [...workspace.members].sort((a, b) => Number(b.entry) - Number(a.entry) || Number(b.kind === 'node') - Number(a.kind === 'node'))
   useEffect(() => { if (device.ready) device.refreshDirectory().catch(() => {}) }, [device.ready])
-  const open = (which: 'leave' | 'reset') => { void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning); reveal.current = true; setConfirming(which) }
+  const open = (which: 'leave' | 'reset') => { clear(); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning); reveal.current = true; setConfirming(which) }
   const reset = () => factoryReset(device)
   // The confirmation opens at the foot of the page, below the fold on a phone.
   return <ScrollView ref={scroll} onContentSizeChange={() => { if (reveal.current) { reveal.current = false; scroll.current?.scrollToEnd() } }} contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
@@ -55,12 +55,12 @@ export default function Settings() {
       {manager ? <SettingsRow href="/add-device" icon={Plus} label="添加设备" />
         : device.ready ? <SettingsRow disabled icon={Crown} label={addOnManager(workspace.members.filter((member) => member.admin).map((member) => member.name))} /> : null}
     </SettingsGroup></View> : null}
+    {manager ? <SecurityStatus toDevices={() => scroll.current?.scrollTo({ y: Math.max(0, devicesAt.current - 16), animated: true })} /> : null}
     {/* As on the web: a computer's bots live in its detail above, and a session that waits for you reaches you here. */}
     {device.ready ? <SettingsGroup title={waitingCopy.title}>
       <NotificationSettings />
       {manager ? <SettingsRow href="/external-chat" icon={MessageSquareShare} label={waitingCopy.forward} /> : null}
     </SettingsGroup> : null}
-    {manager ? <SecurityStatus toDevices={() => scroll.current?.scrollTo({ y: Math.max(0, devicesAt.current - 16), animated: true })} /> : null}
     <SettingsGroup title="外观">
       <SettingsRow icon={Palette} label="主题">
         {/* A theme change repaints the whole app, which stalls any slide under it; like iOS's own appearance picker, it applies at once.
@@ -75,7 +75,7 @@ export default function Settings() {
       <SettingsRow href="/lab" icon={FlaskConical} label="实验室" />
     </SettingsGroup>
     <View className="gap-3">
-      <SettingsGroup>
+      <SettingsGroup title="断开与重置">
         <SettingsRow icon={LogOut} tone="danger" label={`断开${self}`} description={exitCopy.leave} onPress={() => open('leave')} />
         <SettingsRow icon={RotateCcw} tone="danger" label="恢复出厂设置" description={exitCopy.reset} onPress={() => open('reset')} />
       </SettingsGroup>
@@ -85,7 +85,7 @@ export default function Settings() {
         <Button variant="ghost" className="-ms-3 self-start" onPress={() => setConfirming(null)}><Text>知道了</Text></Button>
       </View> : confirming === 'leave' && sole ? <View className="gap-3 px-1">
         <View className="flex-row items-start gap-2"><Icon as={Crown} className="mt-1 text-warning" /><Text className="min-w-0 flex-1">{onlyManagerText(self)}</Text></View>
-        <View className="flex-row gap-2">
+        <View className="flex-row flex-wrap gap-2">
           <Button variant="ghost" className="-ms-3" onPress={() => setConfirming(null)}><Text>知道了</Text></Button>
           {/* With no other device to promote, the next manager has to join first. */}
           {otherClient ? null : <Link href="/add-device" asChild><Button><Icon as={Plus} /><Text>添加设备</Text></Button></Link>}
@@ -93,7 +93,7 @@ export default function Settings() {
       </View> : confirming === 'leave' ? <View className="gap-3 px-1">
         <Text>断开后，要用加入链接才能回来。</Text>
         <ErrorText error={error} />
-        <View className="flex-row justify-end gap-2">
+        <View className="flex-row flex-wrap justify-end gap-2">
           <Button variant="ghost" onPress={() => setConfirming(null)}><Text>取消</Text></Button>
           <Button variant="danger" disabled={busy !== null} onPress={() => void run('leave', workspace.actions.leave)}><Icon as={LogOut} /><Text>断开</Text></Button>
         </View>
@@ -101,7 +101,7 @@ export default function Settings() {
         {sole ? <View className="flex-row items-start gap-2"><Icon as={Crown} className="mt-1 text-warning" /><Text className="min-w-0 flex-1">{eraseSoleManagerText(self)}</Text></View> : null}
         <Text>{`清除${self}上的 Vibeface 应用内数据，回到欢迎页。已导出的文件、照片和文件原件仍由你保管。`}</Text>
         <ErrorText error={error} />
-        <View className="flex-row justify-end gap-2">
+        <View className="flex-row flex-wrap justify-end gap-2">
           <Button variant="ghost" onPress={() => setConfirming(null)}><Text>取消</Text></Button>
           <Button variant="danger" disabled={busy !== null} onPress={() => void run('reset', reset)}><Icon as={RotateCcw} /><Text>清除</Text></Button>
         </View>

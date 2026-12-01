@@ -390,7 +390,7 @@ test('native workspace routes preserve Task input and directed Channel results',
   await expect(backButton).toHaveAccessibleName(/^(任务|Back)$/);
   await backButton.click();
   await screen.getByRole('button', '消息', { exact: true }).click();
-  await screen.getByRole('link', '管理频道', { exact: true }).click();
+  await screen.getByRole('link', '查看频道', { exact: true }).click();
   await screen.getByRole('link', '新频道', { exact: true }).click();
   await textbox('频道目标').fill('手机定向交给本人 Reviewer', { timeout: 30000 });
   await textbox('频道名称').fill('原生协作频道');
@@ -398,11 +398,11 @@ test('native workspace routes preserve Task input and directed Channel results',
   await expect(keyboard).toHaveCount(0);
   await screen.getByRole('checkbox', 'Native Builder', { exact: true, visible: true }).check();
   await screen.getByRole('checkbox', 'Native Reviewer', { exact: true, visible: true }).check();
-  const reviewerCoordinator = screen.getByRole('button', 'Native Reviewer', { exact: true, visible: true });
+  const reviewerCoordinator = screen.getByRole('radio', 'Native Reviewer', { exact: true, visible: true });
   await screen.scrollUntilVisible(reviewerCoordinator, { direction: 'down' });
   await expect(reviewerCoordinator).toHaveCount(1);
   await reviewerCoordinator.click();
-  await expect(reviewerCoordinator).toBeSelected();
+  await expect(reviewerCoordinator).toBeChecked();
   const createChannel = screen.getByRole('button', '创建频道', { exact: true, visible: true });
   await screen.scrollUntilVisible(createChannel, { direction: 'down' });
   await createChannel.click();

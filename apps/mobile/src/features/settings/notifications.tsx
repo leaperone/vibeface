@@ -1,5 +1,5 @@
 import * as Notifications from 'expo-notifications'
-import { BellRing, Bot, CircleDot, Settings, Volume2 } from 'lucide-react-native'
+import { BellRing, Bot, CircleDot, ExternalLink, Settings, Volume2 } from 'lucide-react-native'
 import { useEffect, useMemo, useState } from 'react'
 import { Linking, View } from 'react-native'
 import { notificationPreferences, watchNotificationPreferences, type NotificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
@@ -55,7 +55,7 @@ export function NotificationSettings({ botId }: { botId?: string } = {}) {
     {workspace.bots.filter(bot => !botId || bot.bot_id === botId).map((bot) => <SettingsRow icon={Bot} key={bot.bot_id} label={botId ? '接收这个 Bot 的提醒' : bot.name} description={contactCopy.scope}>
       <Switch accessibilityLabel={`接收 ${bot.name} 的提醒`} value={!settings.mutedConversations.includes(bot.conversation_id)} disabled={disabled} onValueChange={(enabled) => void run(`mute:${bot.bot_id}`, () => { const current = preferences.read(); return save({ ...current, mutedConversations: enabled ? current.mutedConversations.filter((id) => id !== bot.conversation_id) : [...current.mutedConversations, bot.conversation_id] }) })} />
     </SettingsRow>)}
-    {botId ? !settings.enabled ? <Text className="px-4 pb-3 text-sm text-muted">后台系统通知尚未开启；解除静音不会申请系统权限。</Text> : remote.kind === 'unconfigured' ? <Text className="px-4 pb-3 text-sm text-muted">此安装包尚未启用后台提醒，应用内横幅仍按此设置。</Text> : remote.kind === 'error' ? <View className="gap-2 px-4 pb-3"><ErrorText error={remote.message} /><Button variant="secondary" size="sm" disabled={disabled} onPress={() => void run('push-retry', () => save(settings))}><Text>重新同步提醒</Text></Button></View> : null : <SettingsRow icon={Settings} label="系统通知设置" onPress={() => void run('system-settings', () => Linking.openSettings())}><Icon as={Settings} className="text-muted" /></SettingsRow>}
+    {botId ? !settings.enabled ? <Text className="px-4 pb-3 text-sm text-muted">后台系统通知尚未开启；解除静音不会申请系统权限。</Text> : remote.kind === 'unconfigured' ? <Text className="px-4 pb-3 text-sm text-muted">此安装包尚未启用后台提醒，应用内横幅仍按此设置。</Text> : remote.kind === 'error' ? <View className="gap-2 px-4 pb-3"><ErrorText error={remote.message} /><Button variant="secondary" size="sm" disabled={disabled} onPress={() => void run('push-retry', () => save(settings))}><Text>重新同步提醒</Text></Button></View> : null : <SettingsRow icon={Settings} label="系统通知设置" onPress={() => void run('system-settings', () => Linking.openSettings())}><Icon as={ExternalLink} className="text-muted" /></SettingsRow>}
     {error ? <View className="px-4 pb-3"><ErrorText error={error} /></View> : null}
   </>
 }

@@ -46,14 +46,14 @@ export default function Lab() {
         <Switch accessibilityLabel={experimentsCopy.label} value={experiments} onValueChange={setExperiments} />
       </SettingsRow>
     </SettingsGroup>
-    {shared ? <SettingsGroup title="问题排查">
-      <SettingsRow href="/report" icon={MessageSquareWarning} label="报告问题" />
-      <SettingsRow icon={Upload} label="发送日志到节点">
+    <SettingsGroup title="问题排查">
+      {shared ? <SettingsRow href="/report" icon={MessageSquareWarning} label="报告问题" /> : null}
+      {shared ? <SettingsRow icon={Upload} label="发送日志到节点">
         <Button variant="secondary" size="sm" accessibilityLabel={sending ? '日志发送中' : '发送日志到节点'} disabled={sending} onPress={sendNow}>
           <Icon as={sending ? LoaderCircle : Upload} /><Text>{sending ? '发送中' : '发送'}</Text>
         </Button>
         {sent ? <Text role="status" className={sent.left ? 'basis-full ps-11 text-sm text-muted' : 'basis-full ps-11 text-sm text-success'}>{sentText(sent)}</Text> : null}
-      </SettingsRow>
+      </SettingsRow> : null}
       {canInspect ? <><SettingsRow href="/logs" icon={ScrollText} label="日志" />
       <SettingsRow icon={Download} label="诊断包" description="不含登录信息和加入链接">
         <Button variant="secondary" size="sm" disabled={busy !== null} onPress={exportDiagnostics}>
@@ -62,6 +62,7 @@ export default function Lab() {
         {status ? <Text role="status" className="basis-full ps-11 text-sm text-success">{status}</Text> : null}
         {error ? <View className="basis-full ps-11"><ErrorText error={error} /></View> : null}
       </SettingsRow></> : null}
-    </SettingsGroup> : null}
+      {shared ? null : <Text className="text-sm text-muted">连接到节点后可查看此设备可用的排查选项。</Text>}
+    </SettingsGroup>
   </ScrollView>
 }

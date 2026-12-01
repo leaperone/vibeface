@@ -2196,7 +2196,7 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     if (path.includes('/mobile/') && specifier === '@/components/arc/input') return { Input: 'TextInput' }
     if (path.includes('/mobile/') && specifier === '@/components/arc/textarea') return { Textarea: 'TextInput' }
     if (path.includes('/mobile/') && specifier === '@/components/arc/chat') return { ComposerInput: 'TextInput', ComposerPanel: 'ComposerPanel', MessageBubble: 'View' }
-    if (path.includes('/mobile/') && specifier === '@/components/arc/selection') return { SelectionItem: 'Pressable' }
+    if (path.includes('/mobile/') && specifier === '@/components/arc/selection') return { SelectionItem: 'Pressable', RadioMark: 'RadioMark' }
     if (path.includes('/mobile/') && specifier === '@/lib/use-clipboard') return loadComponentModule(fileURLToPath(new URL('../../../../../apps/mobile/src/lib/use-clipboard.ts', import.meta.url)))
     if (specifier === '@/lib/use-clipboard') return loadComponentModule(fileURLToPath(new URL('../../lib/use-clipboard.ts', import.meta.url)))
     if (specifier === '@vibeface/client/workspace/model.ts') {
@@ -2439,8 +2439,8 @@ test('Mobile channel drafts load once, retain their revision and reset with thei
   }
   const field = (label: string, id?: string) => render(id).find(({ type, props }) => type === 'TextInput' && props.accessibilityLabel === label)?.props
   const change = (label: string, value: string, id?: string) => { const action = field(label, id)?.onChangeText; assert.equal(typeof action, 'function'); if (typeof action === 'function') action(value) }
-  const press = (label: string, id?: string) => { const action = render(id).find(({ type, props }) => type === 'Button' && componentText(props.children) === label)?.props.onPress; assert.equal(typeof action, 'function'); if (typeof action === 'function') action() }
-  const selected = (id: string) => render(id).filter(({ props }) => props.accessibilityState && workspaceModel.record(props.accessibilityState).selected === true).map(({ props }) => componentText(props.children))
+  const press = (label: string, id?: string) => { const action = render(id).find(({ type, props }) => (type === 'Button' || props.accessibilityRole === 'radio') && componentText(props.children) === label)?.props.onPress; assert.equal(typeof action, 'function'); if (typeof action === 'function') action() }
+  const selected = (id: string) => render(id).filter(({ props }) => props.accessibilityRole === 'radio' && workspaceModel.record(props.accessibilityState).checked === true).map(({ props }) => componentText(props.children))
   try {
     assert.equal(render('one').length, 0)
     assert.equal(screen.render('ChannelSettingsScreen', { channelId: 'one' }).find(({ type }) => type === 'EmptyState')?.props.title, '正在读取频道设置')
@@ -2449,7 +2449,7 @@ test('Mobile channel drafts load once, retain their revision and reset with thei
     assert.equal(field('频道名称', 'one')?.value, '频道 one')
     assert.equal(field('频道目标', 'one')?.value, '目标 one')
     assert.deepEqual(selected('one'), ['Bot B', '工作机'])
-    assert.deepEqual(render('one').filter(({ type, props }) => type === 'Pressable' && workspaceModel.record(props.accessibilityState).checked === true).map(({ props }) => props.accessibilityLabel), ['Bot B'])
+    assert.deepEqual(render('one').filter(({ type, props }) => type === 'Pressable' && props.accessibilityRole === 'checkbox' && workspaceModel.record(props.accessibilityState).checked === true).map(({ props }) => props.accessibilityLabel), ['Bot B'])
     change('频道名称', '本地标题', 'one'); change('频道目标', '本地目标', 'one')
     const member = render('one').find(({ type, props }) => type === 'Pressable' && props.accessibilityLabel === 'Bot A')?.props.onPress
     assert.equal(typeof member, 'function'); if (typeof member === 'function') member()
@@ -2505,8 +2505,15 @@ test('Mobile channel drafts load once, retain their revision and reset with thei
 
     assert.equal(field('频道名称')?.value, '')
     change('频道名称', '新频道')
+    const beforeCreate = commands.length
+    press('创建频道')
+    await settleComponent()
+    assert.equal(commands.length, beforeCreate, 'a missing purpose never starts an immutable submission')
+    assert.equal(render().find(({ type }) => type === 'ErrorText')?.props.error, '请填写频道目标。')
+    assert.equal(field('频道目标')?.editable, true)
+    change('频道目标', '测试频道设置回读')
     save = pendingResult(); press('创建频道')
-    assert.deepEqual(JSON.parse(JSON.stringify(commands.at(-1))), { kind: 'create_channel', channel_id: 'new-1', title: '新频道', purpose: '', members: ['a', 'b'], coordinator_bot: 'a', coordinator_node: 'entry' })
+    assert.deepEqual(JSON.parse(JSON.stringify(commands.at(-1))), { kind: 'create_channel', channel_id: 'new-1', title: '新频道', purpose: '测试频道设置回读', members: ['a', 'b'], coordinator_bot: 'a', coordinator_node: 'entry' })
     form?.close(); form = undefined
     save.resolve(undefined); await settleComponent()
     assert.deepEqual(navigations, ['/channel/one'], 'an unmounted form never navigates after save')
@@ -2515,7 +2522,7 @@ test('Mobile channel drafts load once, retain their revision and reset with thei
 
 test('Mobile channel scoped reads settle missing records, retry failures and ignore stale owners', async () => {
   const ready = { principal: { network_id: 'network', device_id: 'phone' }, entry: { device_id: 'entry' } }
-  let current = true
+  let current = true, connected = false
   const requests: { filter: WorkspaceFilter; result: ReturnType<typeof pendingResult> }[] = []
   const shared = {
     generation: 1, workspaceState: { channels: [] }, isCurrent: () => current,
@@ -2523,7 +2530,7 @@ test('Mobile channel scoped reads settle missing records, retry failures and ign
   }
   const app = componentHarness('../../../../../apps/mobile/src/features/workspace/workspace.tsx', {
     '@/data/live': { useLive: () => ({ ...shared }) },
-    '@vibeface/client/identity/context.tsx': { useDevice: () => ({ ready }) },
+    '@vibeface/client/identity/context.tsx': { useDevice: () => ({ ready: connected ? ready : undefined }) },
     '@vibeface/client/lib/node.ts': { messageOf }, 'expo-router': { Stack: { Screen: 'Screen' } },
   })
   const render = (channelId?: string) => app.render('ChannelSettingsScreen', { channelId })
@@ -2536,6 +2543,9 @@ test('Mobile channel scoped reads settle missing records, retry failures and ign
   }
   const response = (id: string) => ({ channels: [{ channel_id: id, title: `频道 ${id}`, purpose: '明确的目标', members: ['bot'], coordinator_bot: 'bot', coordinator_node: 'worker', revision: 7, owner_epoch: 3 }] })
   try {
+    assert.equal(notice('missing'), '连接到节点后可读取频道设置')
+    assert.equal(requests.length, 0, 'offline settings do not show loading or start a read')
+    connected = true
     assert.equal(notice('missing'), '正在读取频道设置')
     assert.deepEqual(JSON.parse(JSON.stringify(requests[0].filter)), { channel_id: 'missing' })
     requests[0].result.resolve({ channels: [] }); await settleComponent()
