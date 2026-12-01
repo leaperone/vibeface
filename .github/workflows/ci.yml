@@ -274,7 +274,7 @@ jobs:
       - name: Run affected Rust tests except the exact heavy scenarios
         env:
           CI_PLAN: ${{ needs.plan.outputs.plan }}
-        run: /usr/bin/time -v python3 scripts/ci.py test --tier fast --plan-env CI_PLAN --timings-file .artifacts/ci-timings/rust-fast.json
+        run: /usr/bin/time -v python3 scripts/ci.py test --tier fast --core-opt0 --plan-env CI_PLAN --timings-file .artifacts/ci-timings/rust-fast.json
       - name: Keep Rust fast timing evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

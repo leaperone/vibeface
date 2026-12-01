@@ -74,6 +74,12 @@ def focused_self_test():
         assert report["status"] == "success" and all(row["exit_code"] == 0 and row["seconds"] >= 0 for row in report["phases"])
         assert calls.call_args_list[0].args[0] == ["cargo", "test", "--locked", "--no-run", "-p", "vibeface-core"]
         assert "--skip" in calls.call_args_list[-1].args[0] and "--no-fail-fast" in calls.call_args_list[-1].args[0]
+        default_commands = [call.args[0][1:] for call in calls.call_args_list]
+        with patch("subprocess.run", side_effect=cargo) as calls:
+            run_test(["vibeface-core"], "fast", output, core_opt0=True)
+        prefix = ["cargo", "--config", "profile.test.package.vibeface-core.opt-level=0"]
+        assert [call.args[0] for call in calls.call_args_list] == [prefix + command for command in default_commands]
+        assert json.loads(output.read_text())["core_test_opt_level"] == 0
         with patch("subprocess.run", side_effect=cargo) as calls:
             run_test(["vibeface-core"], "slow", output)
         assert calls.call_args.args[0] == ["cargo", "test", "--locked", "-p", "vibeface-core", "--lib", "--", "--exact", "--include-ignored", "runtime::peers::tests::a_round_left_behind_pulls_again_without_waiting_for_hello"]
