@@ -17,7 +17,7 @@ import release_format
 MAX_ARCHIVE = 384 * 1024 * 1024
 
 
-MAX_UNPACKED = 512 * 1024 * 1024
+MAX_UNPACKED = 1024 * 1024 * 1024
 
 
 RUNTIME_REQUIREMENTS = """# Runtime requirements

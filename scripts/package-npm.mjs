@@ -23,8 +23,10 @@ const requiredFiles = target => {
 const run = (program, args, options = {}) => execFileSync(program, args, {
   encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, ...options,
 });
+// The npm package holds every platform's programs, which together approach 600 MB unpacked.
+const MAX_UNPACKED = 1024 * 1024 * 1024;
 function verifyTarMetadata(compressed) {
-  const bytes = gunzipSync(compressed, { maxOutputLength: 512 * 1024 * 1024 });
+  const bytes = gunzipSync(compressed, { maxOutputLength: MAX_UNPACKED });
   const text = (header, start, length) => header.subarray(start, start + length).toString('utf8').replace(/\0.*$/s, '').trim();
   for (let offset = 0; offset + 512 <= bytes.length;) {
     const header = bytes.subarray(offset, offset + 512);
@@ -50,7 +52,7 @@ function verifyTarMetadata(compressed) {
 
 function unpack(archive, destination, root) {
   assert(fs.statSync(archive).size <= 384 * 1024 * 1024, 'compressed package is too large');
-  gunzipSync(fs.readFileSync(archive), { maxOutputLength: 512 * 1024 * 1024 });
+  gunzipSync(fs.readFileSync(archive), { maxOutputLength: MAX_UNPACKED });
   const entries = run('tar', ['-tzf', archive]).trimEnd().split('\n').map(entry => entry.replace(/\/$/, ''));
   assert(entries.length > 0 && entries.length <= 4096, 'invalid archive entry count');
   assert.equal(new Set(entries).size, entries.length, 'duplicate archive paths');
