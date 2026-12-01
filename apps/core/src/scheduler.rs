@@ -1326,43 +1326,16 @@ pub(crate) fn checkpoint(context: &Context, works: &[WorkProjection]) -> Option<
                 lines.push(format!("用户：{}", prefix(text, 280)));
                 requests.push(prefix(text, 300).to_owned());
             }
-            EventBody::MessagePosted {
-                role,
-                text,
-                answers,
-                ..
-            } => {
+            EventBody::MessagePosted { role, text, .. } => {
                 let speaker = if *role == Role::User { "用户" } else { "Bot" };
                 lines.push(format!("{speaker}：{}", prefix(text, 280)));
-                if let Some(question_id) = answers {
-                    let asked = events.iter().find_map(|event| match &event.event.body {
-                        EventBody::QuestionAsked {
-                            question_id: id,
-                            text,
-                            ..
-                        } if id == question_id => Some(prefix(text, 200)),
-                        _ => None,
-                    });
-                    decisions.push(format!(
-                        "用户回答问题 {question_id}（{}）：{}",
-                        asked.unwrap_or("问题在更早的记录里"),
-                        prefix(text, 300)
-                    ));
-                }
             }
             EventBody::BotMessaged { from, text, .. } => {
                 lines.push(format!("{}：{}", from.name, prefix(text, 280)));
             }
-            EventBody::WorkFinished {
-                work_id,
-                outcome,
-                attestation: Some(_),
-                ..
-            } => {
-                decisions.push(format!("用户确认工作 {work_id}：{outcome:?}"));
-            }
             _ => {}
         }
+        decisions.extend(decision(&event.event.body, events));
     }
     let summary = suffix(&lines.join("\n"), SUMMARY_LIMIT).to_owned();
     let tail = |mut list: Vec<String>, limit: usize| {
@@ -1383,6 +1356,109 @@ pub(crate) fn checkpoint(context: &Context, works: &[WorkProjection]) -> Option<
             .collect(),
         decisions: tail(decisions, DECISION_LIMIT),
     })
+}
+
+/// What the user decided in `body`: an answer to a question among `events`, or a work result
+/// they confirmed.
+fn decision(body: &EventBody, events: &[HashedEvent]) -> Option<String> {
+    match body {
+        EventBody::MessagePosted {
+            text,
+            answers: Some(question_id),
+            ..
+        } => {
+            let asked = events.iter().find_map(|event| match &event.event.body {
+                EventBody::QuestionAsked {
+                    question_id: id,
+                    text,
+                    ..
+                } if id == question_id => Some(prefix(text, 200)),
+                _ => None,
+            });
+            Some(format!(
+                "用户回答问题 {question_id}（{}）：{}",
+                asked.unwrap_or("问题在更早的记录里"),
+                prefix(text, 300)
+            ))
+        }
+        EventBody::WorkFinished {
+            work_id,
+            outcome,
+            attestation: Some(_),
+            ..
+        } => Some(format!("用户确认工作 {work_id}：{outcome:?}")),
+        _ => None,
+    }
+}
+
+/// Bytes each list of a handoff takes at most, so both fit the prompt's handoff section whole.
+const HANDOFF_LIST_BUDGET: usize = 1_500;
+
+/// The newest of `items` whose JSON fits `budget` bytes, in their order, and how many it leaves out.
+fn newest_within<T: serde::Serialize>(mut items: Vec<T>, budget: usize) -> Result<(Vec<T>, usize)> {
+    let (mut used, mut kept) = (2, 0);
+    for item in items.iter().rev() {
+        used += serde_json::to_string(item)?.len() + 1;
+        if used > budget {
+            break;
+        }
+        kept += 1;
+    }
+    let omitted = items.len() - kept;
+    items.drain(..omitted);
+    Ok((items, omitted))
+}
+
+/// What a session that follows another provider's is handed, as data: the user's decisions
+/// `history` holds, the checkpoint's first, and the works still open. A conversation's first
+/// session follows none and gets nothing.
+pub(crate) fn context_handoff(
+    invalidation: &crate::scheduling::SessionInvalidation,
+    history: &TurnHistory,
+    works: &[WorkProjection],
+) -> Result<Option<agent_context::ContextHandoff>> {
+    let Some(source_provider) = invalidation.source_provider else {
+        return Ok(None);
+    };
+    let mut decisions = match &history.checkpoint {
+        Some(EventBody::ContextCheckpoint { decisions, .. }) => decisions.clone(),
+        _ => vec![],
+    };
+    let events = &history.recent.events;
+    decisions.extend(
+        events
+            .iter()
+            .filter(|event| !covered(&event.event, &history.since))
+            .filter_map(|event| decision(&event.event.body, events)),
+    );
+    let (decisions, decisions_omitted) = newest_within(decisions, HANDOFF_LIST_BUDGET)?;
+    let open_work = works
+        .iter()
+        .filter(|work| work.outcome.is_none())
+        .map(|work| agent_context::HandoffWork {
+            work_id: work.work_id.clone(),
+            title: prefix(&work.title, 120).to_owned(),
+            state: work.state,
+        })
+        .collect();
+    let (open_work, open_work_omitted) = newest_within(open_work, HANDOFF_LIST_BUDGET)?;
+    Ok(Some(agent_context::ContextHandoff {
+        schema_version: agent_context::SCHEMA_VERSION,
+        source_provider,
+        target_provider: invalidation.target_provider,
+        basis: invalidation.source_basis.clone(),
+        source_fingerprint: invalidation
+            .old_stable_fingerprint
+            .clone()
+            .unwrap_or_default(),
+        generation: invalidation.generation,
+        handoff_revision: invalidation.handoff_revision.clone(),
+        decisions,
+        decisions_omitted,
+        open_work,
+        open_work_omitted,
+        reason: invalidation.reason.clone(),
+    }))
 }
 
 /// A dispatch the DAG does not name yet, as the bot sees it beside the works.

@@ -1,9 +1,12 @@
 use super::super::test_support::{
-    Net, bot_conversation, listed, net, owner, prompt_data, say, store,
+    Net, answer_signature, bot_conversation, listed, net, owner, prompt_data, question, say, store,
+    work_spec,
 };
 use super::super::*;
 use crate::providers::Provider;
-use crate::scheduling::{ClaimedJob, JobOutcome, SessionConfig, SessionKey, SessionScope, Shown};
+use crate::scheduling::{
+    ClaimedJob, JobOutcome, SessionConfig, SessionInvalidation, SessionKey, SessionScope, Shown,
+};
 use serde_json::json;
 
 fn config(provider: Provider, revision: &str) -> SessionConfig {
@@ -478,5 +481,103 @@ fn a_confirmed_stop_keeps_the_native_session_and_an_unconfirmed_end_drops_it() -
             "the thread took m2; the stopped reply is news to it"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_handoff_carries_the_users_decisions_and_the_open_works() -> Result<()> {
+    use crate::scheduling::message_trigger;
+    let net = net()?;
+    let mut store = store(&net)?;
+    bot_conversation(&mut store, &net)?;
+    let (codex, opencode) = (
+        config(Provider::Codex, "a"),
+        config(Provider::Opencode, "b"),
+    );
+    turn(&mut store, &net, &codex, "m1", "thread-a")?;
+    store.ask(
+        &net.a,
+        &net.network,
+        "c",
+        question(&store, &net, "c", "q-1", "t1")?,
+        6,
+    )?;
+    let signed = Some(answer_signature(&net, "c", "q-1", "用方案 B")?);
+    store.accept_answer(&net.a, &net.network, "q-1", "用方案 B", signed, 7)?;
+    let local = net.a.device_id()?;
+    let work = |call: &str, title: String| crate::work::WorkSpec {
+        title,
+        ..work_spec(&local, &message_trigger("m1"), call, Provider::Codex)
+    };
+    let open = work("open", "修复登录页".into());
+    store.accept_work_fixture(&net.a, &net.network, open.clone(), 8)?;
+
+    // The answer is the next turn; another provider takes it.
+    let away = store
+        .claim_next_in_session(
+            &net.a,
+            &net.network,
+            &SessionKey {
+                conversation_id: "c".into(),
+                scope: SessionScope::Main,
+            },
+            "boot",
+            &opencode,
+            &crate::config::SchedulingLimits::default(),
+        )?
+        .context("answer turn")?;
+    let invalidation = away.invalidation.as_ref().context("invalidation")?;
+    let history = store.turn_history(&net.network, "c", &away.job, None)?;
+    let works = store.works(&net.network, "c")?;
+    let handoff =
+        crate::scheduler::context_handoff(invalidation, &history, &works)?.context("handoff")?;
+    assert_eq!(
+        (handoff.source_provider, handoff.target_provider),
+        (Provider::Codex, Provider::Opencode)
+    );
+    assert_eq!(handoff.reason, "provider_changed");
+    assert_eq!(handoff.decisions.len(), 1, "{:?}", handoff.decisions);
+    assert!(handoff.decisions[0].contains("q-1") && handoff.decisions[0].contains("用方案 B"));
+    assert_eq!(
+        handoff.open_work,
+        [crate::agent_context::HandoffWork {
+            work_id: open.work_id.clone(),
+            title: "修复登录页".into(),
+            state: crate::model::WorkStatus::Accepted,
+        }]
+    );
+    assert_eq!(
+        (handoff.decisions_omitted, handoff.open_work_omitted),
+        (0, 0)
+    );
+
+    // More open works than the handoff carries: the newest stay and the rest are counted.
+    for index in 0..40 {
+        let spec = work(
+            &format!("more-{index}"),
+            format!("{index:02} {}", "长".repeat(30)),
+        );
+        store.accept_work_fixture(&net.a, &net.network, spec, 10 + index)?;
+    }
+    let works = store.works(&net.network, "c")?;
+    let handoff =
+        crate::scheduler::context_handoff(invalidation, &history, &works)?.context("handoff")?;
+    assert!(handoff.open_work_omitted > 0);
+    assert_eq!(handoff.open_work.len() + handoff.open_work_omitted, 41);
+    assert!(
+        handoff
+            .open_work
+            .last()
+            .is_some_and(|work| work.title.starts_with("39 "))
+    );
+    assert!(
+        serde_json::to_string(&handoff)?.len() <= 4_000,
+        "the handoff fits its prompt section whole"
+    );
+    let first = SessionInvalidation {
+        source_provider: None,
+        ..invalidation.clone()
+    };
+    assert!(crate::scheduler::context_handoff(&first, &history, &works)?.is_none());
     Ok(())
 }

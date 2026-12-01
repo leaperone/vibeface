@@ -557,21 +557,12 @@ impl TurnAttempt {
         let ((prompt, shown_now), fresh) = {
             let uses_handoff =
                 node.compact_or_handoff(provider)? == crate::providers::CompactionMode::Handoff;
-            let handoff = claimed.invalidation.as_ref().filter(|value| uses_handoff && value.source_provider.is_some()).map(|invalidation| {
-        agent_context::ContextHandoff {
-            schema_version: agent_context::SCHEMA_VERSION,
-            source_provider: invalidation.source_provider.expect("existing session provider"),
-            target_provider: invalidation.target_provider,
-            basis: invalidation.source_basis.clone(),
-            source_fingerprint: invalidation.old_stable_fingerprint.clone().unwrap_or_default(),
-            generation: invalidation.generation,
-            handoff_revision: invalidation.handoff_revision.clone(),
-            recent_context: "The new provider session rebuilds from the recorded DAG basis. Use context to read older events.".into(),
-            open_work: works.iter().filter(|work| work.outcome.is_none()).map(|work| work.work_id.clone()).collect(),
-            decisions: vec![],
-            reason: invalidation.reason.clone(),
-        }
-    });
+            let handoff_for = |history: &TurnHistory| match &claimed.invalidation {
+                Some(invalidation) if uses_handoff => {
+                    context_handoff(invalidation, history, &works)
+                }
+                _ => Ok(None),
+            };
             let unseen = Shown {
                 session_generation: claimed.shown.session_generation,
                 ..Shown::default()
@@ -600,6 +591,7 @@ impl TurnAttempt {
                 "compiled stable instructions exceed the provider input limit"
             );
             let render = |history: &TurnHistory, seen: Option<&Shown>| -> Result<_> {
+                let handoff = handoff_for(history)?;
                 let (dynamic, mut shown) = compile_dynamic_with_limit(
                     history,
                     job,

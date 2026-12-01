@@ -371,10 +371,21 @@ pub struct ContextHandoff {
     pub source_fingerprint: String,
     pub generation: u64,
     pub handoff_revision: String,
-    pub recent_context: String,
-    pub open_work: Vec<String>,
+    /// The user's newest answers and confirmations the session has not seen, oldest first.
     pub decisions: Vec<String>,
+    pub decisions_omitted: usize,
+    /// The works still open, oldest first.
+    pub open_work: Vec<HandoffWork>,
+    pub open_work_omitted: usize,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffWork {
+    pub work_id: String,
+    pub title: String,
+    pub state: crate::model::WorkStatus,
 }
 
 /// Compile the standing part of a Bot turn. The rendered form is intentionally plain text so
