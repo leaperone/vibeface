@@ -157,6 +157,9 @@ export function attentionLabel(question: Pick<Question, 'attention'>): string {
   }
 }
 
+/** Finish the takeover on the running device, then come back to the card. */
+export const browserTakeoverHint = '请在运行设备的浏览器中完成操作，确认结果后再回来回答。'
+
 /**
  * The words around ignoring many questions at once: the button, its second press, and the consequence said beside it.
  * 忽略 declines an approval the Node still holds, so the person is told how many approvals are among them first.
@@ -169,6 +172,9 @@ export function bulkIgnoreLabels(questions: readonly Question[]) {
     consequence: approvals ? `其中 ${approvals} 个审批会被拒绝，忽略后不能撤回。` : "忽略后不能撤回。",
   }
 }
+
+/** A second press this soon after the first is the same click or tap, not a decision. */
+export const bulkIgnoreConfirmAfterMs = 400
 
 /** How a bulk ignore ended, in one line: what was ignored, what had already lost its request, what is left to retry. */
 export function bulkIgnoreSummary({ ignored, closed, failed }: { ignored: number; closed: number; failed: number }): string {

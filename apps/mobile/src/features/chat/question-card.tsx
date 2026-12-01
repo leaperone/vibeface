@@ -4,7 +4,7 @@ import { Link } from 'expo-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { humanError } from '@vibeface/client/lib/errors.ts'
 import { providerNames } from '@vibeface/client/lib/node.ts'
-import { answerText, approvalNote, attentionLabel, approvalTask, bulkIgnoreLabels, bulkIgnoreSummary, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
+import { answerText, approvalNote, attentionLabel, approvalTask, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
 import type { AnswerResult } from '@vibeface/client/workspace/types.ts'
 import { ArrowUp, CircleAlert, CircleCheck, CircleSlash, CircleX, FolderOpen, Hand, Info, ListChecks, LoaderCircle, MessageCircleQuestionMark, Laptop, RotateCw, TriangleAlert, type LucideIcon } from 'lucide-react-native'
 import { useRef, useState } from 'react'
@@ -88,7 +88,7 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
   return <ActionCard kind="approval" icon={approval ? Hand : icon} tone={tone} title={ask}>
     <Text className="text-sm text-muted">{attentionLabel(question)}{question.attention?.device_id ? ` · 处理设备 ${workspace.members.find((item) => item.device_id === question.attention?.device_id)?.name ?? '运行设备'}` : ''}</Text>
     {note ? <Text className="text-sm text-muted">{note}</Text> : null}
-    {question.attention?.kind === 'browser_takeover' ? <Text className="text-sm text-muted">请在运行设备的浏览器中完成操作，确认结果后再回来回答。</Text> : null}
+    {question.attention?.kind === 'browser_takeover' ? <Text className="text-sm text-muted">{browserTakeoverHint}</Text> : null}
     {detail ? <Text className="text-base">{detail}</Text> : null}
     {inTask ? null : <View className="flex-row flex-wrap items-center gap-x-3 gap-y-1">
       {taskScope ? <Link href={`/task/${taskScope}`} asChild><Pressable accessibilityRole="link" className={cn(touchRow, 'flex-row items-center gap-1 active:opacity-60')}><Icon as={ListChecks} className="size-4 text-muted" /><Text className="text-sm underline">打开所属任务</Text></Pressable></Link> : null}
@@ -148,9 +148,6 @@ function Meta({ icon, label, children }: { icon: LucideIcon; label: string; chil
   </View>
 }
 
-/** A second press this soon after the first is the same double tap, not a decision. */
-const CONFIRM_ARMS_AFTER_MS = 400
-
 /**
  * Ignores every given question. The first press asks and says what it costs; 确认 does it, 取消 takes it back, and the
  * line under it says how it ended. The question is asked about the cards shown then: when that set changes, it has to
@@ -170,7 +167,7 @@ export function IgnoreQuestions({ questions }: { questions: readonly Question[] 
   const say = (text: string) => { if (Platform.OS === 'ios') AccessibilityInfo.announceForAccessibility(text) }
   const ask = () => { setNote(''); setError(''); setAsked({ shown, at: Date.now() }); say(`${labels.confirm}？${labels.consequence}`) }
   const ignore = async () => {
-    if (!asked || Date.now() - asked.at < CONFIRM_ARMS_AFTER_MS) return
+    if (!asked || Date.now() - asked.at < bulkIgnoreConfirmAfterMs) return
     setRunning(questions)
     try { const summary = bulkIgnoreSummary(await live.ignoreQuestions(questions)); setNote(summary); say(summary) }
     catch (cause) { setError(humanError(cause instanceof Error ? cause.message : '', undefined, '这次忽略')) }

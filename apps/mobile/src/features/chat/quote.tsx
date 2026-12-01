@@ -1,15 +1,10 @@
-import { quoteLine, type QuotePreview } from '@vibeface/client/chat/protocol.ts'
+import { quoteLine, quoteMissing, speakerName, type QuotePreview } from '@vibeface/client/chat/protocol.ts'
 import { TextQuote, X } from 'lucide-react-native'
 import { Pressable, View } from 'react-native'
 import { Button } from '@/components/arc/button'
 import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import type { ChatMessage } from '@/data/types'
-
-export const quoteMissing = '原消息不在已加载的记录里'
-export function speakerName(role: string | undefined, sender: ChatMessage['sender'] | undefined, botName: string | undefined) {
-  return role === 'user' ? '你' : role === 'bot' ? sender?.name ?? '另一个 Bot' : botName ?? 'Bot'
-}
 
 /** As on the web: the quoted message above a reply's text; a tap scrolls to the original while it is loaded. */
 export function QuotedLine({ quote, botName, onPress }: { quote: QuotePreview; botName?: string; onPress?: () => void }) {
