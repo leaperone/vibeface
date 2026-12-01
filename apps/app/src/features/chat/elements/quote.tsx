@@ -48,7 +48,7 @@ export function MessageMenu({ message, onQuote, children }: { message: ChatMessa
   const items: ContextMenuItem[] = [
     ...(onQuote ? [{ id: 'quote', label: '引用', icon: <TextQuote size={15} />, disabled: !heldByNetwork(message), onSelect: () => onQuote(message) }] : []),
     { id: 'copy-text', label: '复制文字', icon: <Copy size={15} />, disabled: !message.text, onSelect: () => void clipboard.copy(message.text, 'text') },
-    { id: 'copy-id', label: '复制消息 ID', icon: <Hash size={15} />, onSelect: () => void clipboard.copy(message.message_id, 'id') },
+    { id: 'copy-id', label: '复制消息 ID', icon: <Hash size={15} />, disabled: !heldByNetwork(message), onSelect: () => void clipboard.copy(message.message_id, 'id') },
   ]
   // The target is the message itself to a screen reader, so its name is the message, not the menu.
   return <ContextMenu items={items} label={quoteLine(message.text).slice(0, 80) || '消息'}>
