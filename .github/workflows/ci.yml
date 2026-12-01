@@ -599,6 +599,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: node-package-${{ matrix.target }}-${{ github.sha }}
+          compression-level: 0
           path: |
             .artifacts/packages/*.tar.gz
             .artifacts/packages/*.tar.gz.sha256
@@ -662,6 +663,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm-package-${{ github.sha }}
+          compression-level: 0
           path: .artifacts/npm/leaperone-vibeface-*.tgz*
           if-no-files-found: error
           retention-days: 14
@@ -794,19 +796,24 @@ jobs:
           from datetime import datetime
           from html import escape
 
-          def elapsed(row):
-              start, end = row.get("started_at"), row.get("completed_at")
-              return (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds() if start and end else None
+          def elapsed(start, end):
+              if not start or not end:
+                  return None
+              seconds = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+              return seconds if seconds >= 0 else None
 
           print("\n### CI job and step timing")
           for page in json.load(open(sys.argv[1])):
               for job in page["jobs"]:
-                  seconds = elapsed(job)
-                  duration = f"{seconds:.0f}s" if seconds is not None else "pending"
                   result = job["conclusion"] or job["status"]
-                  print(f"\n<details><summary>{escape(job['name'])} · {result} · {duration}</summary>\n")
+                  seconds = elapsed(job.get("started_at"), job.get("completed_at"))
+                  duration = f" · {seconds:.0f}s" if seconds is not None and result != "skipped" else ""
+                  queue = elapsed(job.get("created_at"), job.get("started_at"))
+                  if queue is not None and result != "skipped":
+                      duration += f" · {queue:.0f}s queued"
+                  print(f"\n<details><summary>{escape(job['name'])} · {result}{duration}</summary>\n")
                   for step in job.get("steps", []):
-                      seconds = elapsed(step)
+                      seconds = elapsed(step.get("started_at"), step.get("completed_at"))
                       if seconds is not None:
                           print(f"- {escape(step['name'])}: {seconds:.0f}s ({step['conclusion']})")
                   print("\n</details>")
