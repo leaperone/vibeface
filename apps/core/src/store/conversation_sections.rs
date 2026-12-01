@@ -311,6 +311,7 @@ mod tests {
                     attachments: vec![],
                     report_results: Some(true),
                     attestation: None,
+                    quotes: None,
                 },
             )?;
             f.store

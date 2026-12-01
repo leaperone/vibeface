@@ -1001,7 +1001,7 @@ fn workspace_assignment_waits_for_native_work_and_the_last_real_summary() -> Res
                 },
                 text: "perform the task".into(),
                 attachments: vec![],
-                report_results: reports,
+                report_results: reports, quotes: None,
             },
             4,
         )?;
@@ -1536,6 +1536,7 @@ fn an_owner_freezes_a_partial_dag_followup_to_its_first_assignment() -> Result<(
             text: "continue this task".into(),
             attachments: vec![],
             report_results: true,
+            quotes: None,
         },
         7,
     )?;

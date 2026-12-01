@@ -13,6 +13,7 @@
     "card",
     "chat-thread",
     "checkbox",
+    "context-menu",
     "dialog",
     "drawer",
     "empty-state",
@@ -139,6 +140,14 @@
     "checkbox/checkbox.tsx": {
       "path": "src/components/arc/checkbox/checkbox.tsx",
       "sha256": "4759251a0b2a83320cb4078e840f61481a23be0b38b9aa7c077c2e85e6dde00d"
+    },
+    "context-menu/context-menu.module.css": {
+      "path": "src/components/arc/context-menu/context-menu.module.css",
+      "sha256": "bde4e0d0430b1f6ae812515d9a2964fcb39944f61fc3c7a9a58852cd38fa4238"
+    },
+    "context-menu/context-menu.tsx": {
+      "path": "src/components/arc/context-menu/context-menu.tsx",
+      "sha256": "84301492fadf8cfb3dfa1682381932c4b986404b2adc2ef4e868de1582eb367e"
     },
     "copy-button/copy-button.module.css": {
       "path": "src/components/arc/copy-button/copy-button.module.css",

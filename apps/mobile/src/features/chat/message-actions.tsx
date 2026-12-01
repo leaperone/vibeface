@@ -14,7 +14,7 @@ export type MessageActionsProps = {
   onRemember?: (message: ChatMessage) => void | Promise<unknown>
 }
 
-/** The copy, share and quote sheet for one message; `choose` opens it, null while there is nothing to act on. */
+/** The copy, share, quote and copy-ID sheet for one message; `choose` opens it, null while there is nothing to act on. */
 export function useMessageActions({ message, onCopy, onShare, onQuote, onRemember }: MessageActionsProps & { message: ChatMessage }) {
   const version = useRef(0), mounted = useRef(true)
   useEffect(() => { mounted.current = true; version.current++; return () => { mounted.current = false; version.current++ } }, [message])
@@ -29,7 +29,9 @@ export function useMessageActions({ message, onCopy, onShare, onQuote, onRemembe
     const options = [
       { text: '复制整条消息', action: () => run(async () => { if (onCopy) await onCopy(message); else await copy.copy(text) }) },
       { text: '分享消息', action: () => run(async () => { if (onShare) await onShare(message); else await Share.share({ message: text }) }) },
-      ...(onQuote ? [{ text: '引用消息', action: () => run(() => onQuote(message)) }] : []),
+      // A message still being sent is not in the network yet, so nothing can quote it.
+      ...(onQuote && message.state !== 'sending' ? [{ text: '引用消息', action: () => run(() => onQuote(message)) }] : []),
+      { text: '复制消息 ID', action: () => run(() => copy.copy(message.message_id)) },
       ...(onRemember ? [{ text: '记为这个 Bot 的偏好', action: () => run(() => onRemember(message)) }] : []),
     ]
     if (Platform.OS === 'ios') ActionSheetIOS.showActionSheetWithOptions({ options: [...options.map(item => item.text), '取消'], cancelButtonIndex: options.length }, index => { if (current()) void options[index]?.action() })
@@ -45,7 +47,7 @@ export function useMessageActions({ message, onCopy, onShare, onQuote, onRemembe
 
 export function MessageActions(props: MessageActionsProps & { message: ChatMessage }) {
   const { choose, feedback } = useMessageActions(props)
-  return <View className="flex-row items-center gap-1"><Button variant="ghost" iconOnly size="sm" accessibilityLabel="消息操作：复制、分享或引用" disabled={!choose} onPress={choose ?? undefined}><Icon as={MoreHorizontal} /></Button>
+  return <View className="flex-row items-center gap-1"><Button variant="ghost" iconOnly size="sm" accessibilityLabel="消息操作：复制、分享、引用或复制 ID" disabled={!choose} onPress={choose ?? undefined}><Icon as={MoreHorizontal} /></Button>
     {feedback}
   </View>
 }

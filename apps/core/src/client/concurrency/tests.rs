@@ -239,6 +239,7 @@ with socket.create_connection(('127.0.0.1', int(os.environ['CLIENT_FIXTURE_PORT'
             text: "Fixture input".into(),
             attachments: vec![],
             report_results: true,
+            quotes: None,
         };
         let signed_input = self.admin.attest(
             network,

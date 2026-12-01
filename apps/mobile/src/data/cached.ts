@@ -21,7 +21,7 @@ export function cachedConversation(record: CachedConversation, pending: readonly
   const folded = foldAnswers(payload.messages, payload.questions)
   const messages: Conversation['messages'] = [...timeline.messages]
   for (const item of own) if (!messages.some((message) => message.message_id === item.message_id)) {
-    messages.push({ message_id: item.message_id, event_hash: item.message_id, role: 'user', text: item.text, attachments: item.attachments, created_at_ms: item.created_at_ms, state: 'sending' })
+    messages.push({ message_id: item.message_id, event_hash: item.message_id, role: 'user', text: item.text, attachments: item.attachments, created_at_ms: item.created_at_ms, state: 'sending', ...(item.quotes ? { quotes: item.quotes } : {}) })
   }
   const conversation: Conversation = {
     messages, before: timeline.before, rest: timeline.rest, answers: folded.answers, hidden: folded.hidden,

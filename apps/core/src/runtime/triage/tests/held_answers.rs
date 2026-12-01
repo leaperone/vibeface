@@ -918,6 +918,7 @@ async fn a_live_workspace_task_gets_its_one_approval_without_a_slot_or_another_t
             text: "do the task".into(),
             attachments: vec![],
             report_results: true,
+            quotes: None,
         };
         let signed_input = admin.attest(
             &network,

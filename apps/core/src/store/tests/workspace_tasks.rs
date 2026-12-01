@@ -184,6 +184,7 @@ fn workspace_signed_commands_inputs_and_task_history_are_scoped_and_idempotent()
             attachments: vec![],
             report_results: Some(true),
             attestation: None,
+            quotes: None,
         },
     )?;
     let forged = net.b.sign_event(Event {

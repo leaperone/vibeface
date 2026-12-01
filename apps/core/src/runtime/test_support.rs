@@ -78,6 +78,7 @@ pub(crate) fn signed_main_input(
             attachments,
             report_results: Some(true),
             attestation: None,
+            quotes: None,
         },
     )
 }

@@ -25,7 +25,12 @@ export type TranscriptMessage = {
   /** On a `bot` message: the other bot that wrote it. */
   sender?: { conversation_id: string; name: string }
   target?: InputTarget
+  /** The message_id of an earlier message in this conversation that this one replies to. */
+  quotes?: string
+  /** The start of the quoted message, at most 200 characters; absent when this device does not hold it. */
+  quoted?: QuotedMessage
 }
+export type QuotedMessage = { role: string; text: string }
 /**
  * A transcript message as a chat draws it, or one shown before the network holds it: `sending`, `streaming` or `interrupted`,
  * or a message waiting behind the running reply (`queued`), being taken into it (`merging`), or `merged` with `merged` as the outcome.
@@ -41,6 +46,7 @@ export type PendingMessage = {
   sequence: number
   expected_revision?: number
   attachments?: Attachment[]
+  quotes?: string
   created_at_ms: number
   delivery: 'saved' | 'uploading' | 'submitting' | 'accepted' | 'unknown'
   receipt?: InputReceipt
@@ -48,4 +54,4 @@ export type PendingMessage = {
   rejected?: string
   rejection_code?: OutboxRecord<'message'>['rejection_code']
 } & Pick<OutboxRecord<'message'>, 'entry_device_id' | 'release_expected_event' | 'release_command_id'>
-export type MessageRequest = Pick<PendingMessage, "conversation_id" | "message_id" | "text" | "report_results" | "target" | "intent" | "sequence" | "expected_revision" | "attachments">
+export type MessageRequest = Pick<PendingMessage, "conversation_id" | "message_id" | "text" | "report_results" | "target" | "intent" | "sequence" | "expected_revision" | "attachments" | "quotes">

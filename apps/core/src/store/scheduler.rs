@@ -7187,6 +7187,7 @@ mod hold_query_tests {
                     attachments: vec![],
                     report_results: report,
                     attestation: None,
+                    quotes: None,
                 },
             )?;
             f.store

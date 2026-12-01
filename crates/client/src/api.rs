@@ -2929,6 +2929,7 @@ mod tests {
             text: "controlled input".into(),
             attachments: vec![],
             report_results: true,
+            quotes: None,
         };
         for cycle in 0..2 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -4437,6 +4438,7 @@ mod offline_tests {
                 text: format!("input {id}"),
                 attachments: vec![],
                 report_results: true,
+                quotes: None,
             },
         }
     }

@@ -1,4 +1,4 @@
-use super::super::test_support::{bot_conversation, net, owner, say, store};
+use super::super::test_support::{Net, bot_conversation, net, owner, say, store};
 use super::super::*;
 use crate::providers::Provider;
 use crate::scheduling::{JobOutcome, JobState, SchedulerJob, SteerOutcome, message_trigger};
@@ -48,6 +48,7 @@ fn three_inputs_keep_the_active_attempt_and_preserve_the_attachment_in_order() -
             attachments: vec![file.clone()],
             report_results: Some(true),
             attestation: None,
+            quotes: None,
         },
     )?;
     store.post_input_fixture(&net.a, &net.network, signed, 3)?;
@@ -418,5 +419,78 @@ fn a_users_message_does_not_steer_into_a_health_turn() -> Result<()> {
             .is_empty(),
         "the user's message waits for its own full turn"
     );
+    Ok(())
+}
+
+fn quoting(net: &Net, id: &str, quotes: &str) -> Result<EventBody> {
+    net.a.fixture_admin().attest(
+        &net.network,
+        "c",
+        EventBody::InputPosted {
+            message_id: id.into(),
+            target: crate::workspace::InputTarget::BotMain {
+                bot_id: "bot".into(),
+            },
+            intent: crate::workspace::InputIntent::Continue,
+            sequence: 1,
+            expected_revision: None,
+            text: id.into(),
+            attachments: vec![],
+            report_results: Some(true),
+            quotes: Some(quotes.into()),
+            attestation: None,
+        },
+    )
+}
+
+#[test]
+fn a_quote_must_name_a_stored_message_of_the_same_conversation() -> Result<()> {
+    let net = net()?;
+    let mut store = store(&net)?;
+    bot_conversation(&mut store, &net)?;
+    say(&mut store, &net, "m1", true)?;
+    store.connection.execute(
+        "INSERT INTO messages(network_id,conversation_id,message_id,event_hash,rank,author,role,text,created_at_ms,attachments) VALUES(?,'other','elsewhere','h','r','a','user','x',0,'[]')",
+        [&net.network],
+    )?;
+    for quotes in ["missing", "elsewhere", "self"] {
+        let error = store
+            .post_input_fixture(&net.a, &net.network, quoting(&net, "self", quotes)?, 3)
+            .expect_err("the quote is not in this conversation");
+        assert!(
+            error
+                .to_string()
+                .contains("引用的消息不在这个对话里，或还没同步到这台设备。")
+        );
+    }
+    assert!(store.message(&net.network, "c", "self")?.is_none());
+
+    store.connection.execute(
+        "UPDATE messages SET text=? WHERE network_id=? AND message_id='m1'",
+        params!["长".repeat(400), net.network],
+    )?;
+    let (message, _) =
+        store.post_input_fixture(&net.a, &net.network, quoting(&net, "m2", "m1")?, 3)?;
+    assert_eq!(message.quotes.as_deref(), Some("m1"));
+    let shown = store
+        .messages(&net.network, "c")?
+        .into_iter()
+        .find(|message| message.message_id == "m2")
+        .context("m2")?;
+    let quoted = shown.quoted.context("quoted excerpt")?;
+    assert_eq!(quoted.role, Role::User);
+    assert_eq!(quoted.text, "长".repeat(200));
+    // Retrying the same signed input returns the stored one.
+    store.post_input_fixture(&net.a, &net.network, quoting(&net, "m2", "m1")?, 4)?;
+
+    let job = store
+        .scheduler_job("c", &message_trigger("m2"))?
+        .context("m2 job")?;
+    let history = store.turn_history(&net.network, "c", &job, None)?;
+    let row = &history.quoted["m1"];
+    assert_eq!(row["role"], "user");
+    assert_eq!(row["author"], net.a.device_id()?);
+    assert!(row["seq"].as_u64().is_some());
+    assert_eq!(row["text"].as_str().map(str::len), Some(999));
     Ok(())
 }

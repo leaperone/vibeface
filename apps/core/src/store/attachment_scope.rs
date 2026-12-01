@@ -311,6 +311,7 @@ mod tests {
             text: "Saved input".into(),
             attachments: vec![],
             report_results: true,
+            quotes: None,
         };
         let signed = f.admin.attest(
             &f.network,

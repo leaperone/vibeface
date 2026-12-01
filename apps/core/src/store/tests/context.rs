@@ -785,6 +785,7 @@ fn the_prompt_shows_a_pending_attachment_as_pending_download() -> Result<()> {
             attachments: vec![file.clone()],
             report_results: Some(true),
             attestation: None,
+            quotes: None,
         },
     )?;
     store.put_blob(&file.blob(), &content)?;

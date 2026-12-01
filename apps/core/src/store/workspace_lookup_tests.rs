@@ -192,6 +192,7 @@ fn ordinary_graph_saves_write_only_changed_lookup_rows_and_rollback_together() -
             attachments: vec![],
             report_results: Some(true),
             attestation: None,
+            quotes: None,
         },
         blobs: vec![],
     };

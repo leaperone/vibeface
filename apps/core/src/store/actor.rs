@@ -1034,6 +1034,7 @@ mod performance {
                     attachments: vec![],
                     report_results: Some(false),
                     attestation: None,
+                    quotes: None,
                 },
             )?,
             vec![],

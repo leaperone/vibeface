@@ -13,6 +13,8 @@ Bot 的名称、职责、项目偏好和聊天是共享记录。创建 Bot 不�
 
 执行 Agent 有自己的原生工作会话。即使协调和执行都选择 Codex，也不能把共享 Bot 聊天当作一份可以搬到任意电脑的 Codex 私有会话。共享的是业务历史，本机程序和 SDK 缓存各自保留。
 
+本人消息可以引用同一聊天里的另一条消息。协调 Agent 看到的这条消息带 `quotes`，内含被引用消息的 `author`、`seq`、`role` 和前 1000 字节正文；需要更多内容时按 `author` 和 `seq` 用 `context` 读取。本机还没有被引用的消息时，`quotes` 为 `{"unavailable":true}`。
+
 当前接入 Codex、Claude Code、pi、opencode 与 Cursor。它们的图片、补充输入和续接会话能力有差异，接入列表不代表全部产品与模型组合都已实测。操作步骤见 [配置管理 Agent](node.md#配置管理-agent)。
 
 ## 复用本机 Codex 与 Claude Code

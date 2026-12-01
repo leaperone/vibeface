@@ -312,6 +312,10 @@ table "messages" {
     null = true
     type = text
   }
+  column "quotes" {
+    null = true
+    type = text
+  }
   primary_key {
     columns = [column.network_id, column.conversation_id, column.message_id]
   }

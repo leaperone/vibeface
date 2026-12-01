@@ -27,6 +27,10 @@ type Props<Selected extends Attachment> = {
   onStop?: () => void
   /** Status and actions shown below the input. */
   children?: ReactNode
+  /** Shown right above the box, such as the message the next send quotes. */
+  above?: ReactNode
+  /** The field takes focus whenever this changes to a new value, such as the message just quoted. */
+  focusOn?: string | null
   /** A small control beside the send button, inside the box. */
   target?: ReactNode
   sendLabel?: string
@@ -35,7 +39,7 @@ type Props<Selected extends Attachment> = {
   placeholder?: string
 }
 
-export function Composer<Selected extends Attachment>({ value, onChange, files, onFiles, onPickFiles, attachmentScope, blocked, sending, onSend, onStop, children, target, sendLabel = '发送', label = '给 Bot 发消息', placeholder = '发消息' }: Props<Selected>) {
+export function Composer<Selected extends Attachment>({ value, onChange, files, onFiles, onPickFiles, attachmentScope, blocked, sending, onSend, onStop, children, above, focusOn, target, sendLabel = '发送', label = '给 Bot 发消息', placeholder = '发消息' }: Props<Selected>) {
   const device = useDevice()
   const connectionGeneration = device.connectionGeneration()
   const ios = Platform.OS === 'ios'
@@ -56,6 +60,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
     const hidden = Keyboard.addListener('keyboardDidHide', () => editor.current?.blur())
     return () => hidden.remove()
   }, [])
+  useEffect(() => { if (focusOn) editor.current?.focus() }, [focusOn])
   const explain = Boolean(blocked) && Boolean(value || files.length || focused)
   const drafting = value.trim().length > 0 || files.length > 0
   const canSend = !blocked && !sending && drafting
@@ -149,6 +154,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
     </View>)}
   </ScrollView> : undefined
   return <View className="gap-2 px-4 pb-3">
+    {above ? <View className="w-full max-w-3xl self-center">{above}</View> : null}
     <View className="w-full max-w-3xl self-center"><ComposerPanel attachments={attachments} editor={input} compact={!focused && !value}
       leading={<View className="flex-row items-center gap-1">{attach}{target}</View>} trailing={controls} /></View>
     {explain || children ? <View className="w-full max-w-3xl gap-2 self-center px-2">

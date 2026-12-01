@@ -503,9 +503,11 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
             text,
             attachments,
             report_results,
+            quotes,
             ..
         } => {
             id(message_id)?;
+            quotes.as_deref().map(id).transpose()?;
             crate::workspace::validation::validate_target(target)?;
             ensure!(
                 *sequence > 0 && *sequence <= i64::MAX as u64,
@@ -1154,6 +1156,7 @@ mod tests {
                     attachments,
                     report_results: Some(true),
                     attestation: None,
+                    quotes: None,
                 },
             )?;
             identity.sign_event(Event {
@@ -1224,6 +1227,7 @@ mod tests {
             attachments: vec![],
             report_results: Some(true),
             attestation: None,
+            quotes: None,
         };
         let signed_user = client.attest(&network, "conversation", input())?;
         let mut event = Event {

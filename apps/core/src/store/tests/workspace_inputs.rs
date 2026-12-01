@@ -932,6 +932,7 @@ fn resource_waiting_inputs_keep_their_ids_and_share_the_first_assignment() -> Re
             text: "full inbox".into(),
             attachments: vec![],
             report_results: true,
+            quotes: None,
         },
         8,
     )?;
@@ -984,6 +985,7 @@ fn resource_waiting_inputs_keep_their_ids_and_share_the_first_assignment() -> Re
                 text: message_id.into(),
                 attachments: vec![],
                 report_results: true,
+                quotes: None,
             },
             9 + index as i64,
         )?;
@@ -1235,6 +1237,7 @@ fn resource_waiting_inputs_keep_their_ids_and_share_the_first_assignment() -> Re
             text: "replacement".into(),
             attachments: vec![],
             report_results: true,
+            quotes: None,
         },
         24,
     )?;

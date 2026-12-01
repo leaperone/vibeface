@@ -153,10 +153,14 @@ export function parseNotificationContent(value: unknown, expected: { notificatio
 
 function message(value: unknown): TranscriptMessage {
   const data = record(value)
-  return { message_id: text(data.message_id), role: text(data.role), text: text(data.text), event_hash: text(data.event_hash), author: optionalText(data.author), created_at_ms: number(data.created_at_ms), in_reply_to: optionalText(data.in_reply_to), status: data.status == null ? undefined : replyStatus(data.status), ...failure(data.failure), attachments: attachments(data.attachments), answers: optionalText(data.answers), rank: optionalText(data.rank), sender: data.sender == null ? undefined : sender(data.sender), ...(data.target == null ? {} : { target: parseInputTarget(data.target) }) }
+  return { message_id: text(data.message_id), role: text(data.role), text: text(data.text), event_hash: text(data.event_hash), author: optionalText(data.author), created_at_ms: number(data.created_at_ms), in_reply_to: optionalText(data.in_reply_to), status: data.status == null ? undefined : replyStatus(data.status), ...failure(data.failure), attachments: attachments(data.attachments), answers: optionalText(data.answers), rank: optionalText(data.rank), sender: data.sender == null ? undefined : sender(data.sender), ...(data.target == null ? {} : { target: parseInputTarget(data.target) }), ...(data.quotes == null ? {} : { quotes: text(data.quotes) }), ...(data.quoted == null ? {} : { quoted: quoted(data.quoted) }) }
 }
 export const mainMessage = (message: Pick<TranscriptMessage, 'target'>) => message.target === undefined || message.target.kind === 'bot_main'
 const mainQuestion = (question: Pick<Question, 'target'>) => question.target?.kind === 'bot_main'
+function quoted(value: unknown) {
+  const data = record(value)
+  return { role: text(data.role), text: text(data.text) }
+}
 function sender(value: unknown) {
   const data = record(value)
   return { conversation_id: text(data.conversation_id), name: text(data.name) }
@@ -199,7 +203,7 @@ function parseInputIntent(value: unknown): InputIntent {
 function workspaceInputFields(value: unknown): Omit<WorkspaceInputBody, 'type'> {
   const data = record(value), sequence = number(data.sequence)
   if (!sequence) throw new Error('输入顺序必须为正整数。')
-  return { message_id: text(data.message_id), target: parseInputTarget(data.target), intent: parseInputIntent(data.intent), sequence, expected_revision: optionalNumber(data.expected_revision), text: text(data.text), attachments: attachments(data.attachments), report_results: reportResults(data.report_results) }
+  return { message_id: text(data.message_id), target: parseInputTarget(data.target), intent: parseInputIntent(data.intent), sequence, expected_revision: optionalNumber(data.expected_revision), text: text(data.text), attachments: attachments(data.attachments), report_results: reportResults(data.report_results), quotes: optionalText(data.quotes) }
 }
 function queuedInput(value: unknown): QueuedInput {
   const data = record(value)

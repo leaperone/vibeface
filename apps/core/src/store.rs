@@ -614,6 +614,18 @@ impl Store {
             } else {
                 None
             };
+        let mut quoted = std::collections::BTreeMap::new();
+        for event in recent.events.iter().chain(&trigger) {
+            if let EventBody::InputPosted {
+                quotes: Some(quotes),
+                ..
+            } = &event.event.body
+                && !quoted.contains_key(quotes)
+                && let Some(row) = quoted_for_turn(connection, network_id, scope_id, quotes)?
+            {
+                quoted.insert(quotes.clone(), row);
+            }
+        }
         Ok(crate::scheduler::TurnHistory {
             task_context,
             effective_input: self.queued_workspace_input(network_id, &job.reply_to)?,
@@ -625,6 +637,7 @@ impl Store {
             resumed_by: resumed.map(|(_, node)| node.to_owned()),
             parked_at: None,
             pending_blobs: Default::default(),
+            quoted,
         })
     }
 
@@ -895,7 +908,7 @@ impl Store {
     }
     pub fn messages(&self, network_id: &str, scope_id: &str) -> Result<Vec<Message>> {
         let mut statement = self.connection.prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE network_id=? AND conversation_id=? ORDER BY rank"
+            "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} WHERE m.network_id=? AND m.conversation_id=? ORDER BY m.rank"
         ))?;
         statement
             .query_map(params![network_id, scope_id], message_row)?
@@ -1230,7 +1243,9 @@ pub(crate) fn conversation_from(
         .optional()?)
 }
 
-const MESSAGE_COLUMNS: &str = "message_id,role,text,event_hash,author,created_at_ms,in_reply_to,status,report_results,attachments,answers,rank,sender,failure,target";
+const MESSAGE_COLUMNS: &str = "m.message_id,m.role,m.text,m.event_hash,m.author,m.created_at_ms,m.in_reply_to,m.status,m.report_results,m.attachments,m.answers,m.rank,m.sender,m.failure,m.target,m.quotes,q.role,substr(q.text,1,200)";
+/// Messages as `m`, each joined to the message it quotes as `q` when this device has it.
+const MESSAGES_FROM: &str = "messages m LEFT JOIN messages q ON q.network_id=m.network_id AND q.conversation_id=m.conversation_id AND q.message_id=m.quotes";
 
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Message>> {
     let role: String = r.get(1)?;
@@ -1248,6 +1263,9 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Message>> {
     let sender: Option<String> = r.get(12)?;
     let failure: Option<String> = r.get(13)?;
     let target: Option<String> = r.get(14)?;
+    let quotes: Option<String> = r.get(15)?;
+    let quoted_role: Option<String> = r.get(16)?;
+    let quoted_text: Option<String> = r.get(17)?;
     Ok((|| {
         Ok(Message {
             message_id,
@@ -1269,8 +1287,41 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Message>> {
             sender: optional_json(sender)?,
             attachments: serde_json::from_str(&attachments)?,
             rank,
+            quotes,
+            quoted: match (quoted_role, quoted_text) {
+                (Some(role), Some(text)) => Some(QuotedMessage {
+                    role: serde_json::from_value(Value::String(role))?,
+                    text,
+                }),
+                _ => None,
+            },
         })
     })())
+}
+
+/// A quoted message as a turn's prompt shows it: where it sits in the log and its start.
+fn quoted_for_turn(
+    connection: &Connection,
+    network: &str,
+    scope: &str,
+    message_id: &str,
+) -> Result<Option<Value>> {
+    Ok(connection
+        .query_row(
+            "SELECT e.author,e.seq,q.role,q.text FROM messages q
+             JOIN events e ON e.network_id=q.network_id AND e.hash=q.event_hash
+             WHERE q.network_id=? AND q.conversation_id=? AND q.message_id=?",
+            params![network, scope, message_id],
+            |r| {
+                let author: String = r.get(0)?;
+                let seq: i64 = r.get(1)?;
+                let role: String = r.get(2)?;
+                let text: String = r.get(3)?;
+                Ok(serde_json::json!({"author":author,"seq":seq,"role":role,
+                    "text":crate::scheduler::prefix(&text,1_000)}))
+            },
+        )
+        .optional()?)
 }
 
 pub(crate) fn message_from(
@@ -1281,7 +1332,7 @@ pub(crate) fn message_from(
 ) -> Result<Option<Message>> {
     connection
         .query_row(
-            &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE network_id=? AND conversation_id=? AND message_id=?"),
+            &format!("SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} WHERE m.network_id=? AND m.conversation_id=? AND m.message_id=?"),
             params![network, scope, message_id],
             message_row,
         )

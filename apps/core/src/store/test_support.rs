@@ -55,6 +55,7 @@ impl Store {
             text,
             attachments,
             report_results,
+            quotes,
             attestation: Some(attestation),
         } = body
         else {
@@ -72,6 +73,7 @@ impl Store {
             attachments,
             report_results: report_results
                 .context("signed input fixture requires report_results")?,
+            quotes,
         };
         let stored = self.post_workspace_input(identity, network, input, attestation, at)?;
         let receipt =
@@ -387,6 +389,7 @@ pub(super) fn signed_user(
             attachments: vec![],
             report_results: Some(report_results),
             attestation: None,
+            quotes: None,
         },
     )
 }
@@ -1044,6 +1047,7 @@ pub(super) fn workspace_input_fixture(
         text: format!("input {id}"),
         attachments: vec![],
         report_results: true,
+        quotes: None,
     };
     workspace_signed_input_fixture(net, origin, &net.a, input, at)
 }

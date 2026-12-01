@@ -149,6 +149,7 @@ impl Backend {
                     text: draft.text.clone(),
                     attachments: draft.attachments.clone(),
                     report_results: true,
+                    quotes: None,
                 },
                 prerequisite,
                 prerequisite_id: None,

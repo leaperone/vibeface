@@ -1504,6 +1504,7 @@ fn queued_conversation(store: &mut Store, net: &Net, conversation: &str, id: &st
             attachments: vec![],
             report_results: Some(true),
             attestation: None,
+            quotes: None,
         },
     )?;
     store.post_input_fixture(&net.a, &net.network, input, 3)?;

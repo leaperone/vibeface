@@ -481,6 +481,7 @@ mod tests {
                 attachments: vec![],
                 report_results: Some(true),
                 attestation: None,
+                quotes: None,
             },
         )?;
         store.append_event(identity, network, "c", body, vec![], at)?;

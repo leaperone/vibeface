@@ -72,6 +72,7 @@ fn body(f: &Fixture, id: &str, text: &str, intent: InputIntent) -> Result<EventB
             attachments: vec![],
             report_results: Some(true),
             attestation: None,
+            quotes: None,
         },
     )
 }

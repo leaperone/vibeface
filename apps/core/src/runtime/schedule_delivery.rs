@@ -1908,7 +1908,7 @@ mod tests {
             let signed = admin.attest(&network, "task-bot", EventBody::InputPosted {
                 message_id:"a-task-input".into(), target:InputTarget::Task { task_id:"task".into() },
                 intent:InputIntent::Continue, sequence:1, expected_revision:Some(1), text:"task input".into(),
-                attachments:vec![], report_results:Some(true), attestation:None,
+                attachments:vec![], report_results:Some(true), attestation:None, quotes: None,
             })?;
             let input = json!({"conversation_id":"task-bot","message_id":"a-task-input",
                 "target":{"kind":"task","task_id":"task"},"intent":"continue","sequence":1,
@@ -2388,7 +2388,7 @@ mod tests {
                     let request = InputRequest {
                         message_id:id.into(), route:InputRoute { target:InputTarget::Task { task_id:"task".into() },
                             intent:InputIntent::Continue, sequence, expected_revision:Some(1) },
-                        text:id.into(), attachments:vec![], report_results:true,
+                        text:id.into(), attachments:vec![], report_results:true, quotes: None,
                     };
                     let signed = admin.attest(&network, "c", crate::workspace::input_event_body(&request, None))?;
                     store.post_workspace_input(&identity, &network, request,

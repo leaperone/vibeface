@@ -483,6 +483,7 @@ mod tests {
             attachments: vec![],
             report_results: Some(true),
             attestation: None,
+            quotes: None,
         })?;
         history.command(
             "edit-input",
@@ -631,6 +632,7 @@ mod tests {
                 attachments: vec![],
                 report_results: Some(true),
                 attestation: None,
+                quotes: None,
             })?;
             if id == "input" {
                 input_hash = hash;

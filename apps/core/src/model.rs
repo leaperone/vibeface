@@ -936,6 +936,8 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report_results: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        quotes: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         attestation: Option<Attestation>,
     },
     WorkspaceCommanded {
@@ -1402,6 +1404,18 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     /// Its place in the conversation's shared order; clients merge pushed messages by it.
     pub rank: String,
+    /// The earlier message of this conversation this one replies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quotes: Option<String>,
+    /// An excerpt of the quoted message; absent when this device does not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<QuotedMessage>,
+}
+/// The start of a quoted message, shown above the reply.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuotedMessage {
+    pub role: Role,
+    pub text: String,
 }
 /// Derived from the event that raised it; its ID is that event's hash.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
