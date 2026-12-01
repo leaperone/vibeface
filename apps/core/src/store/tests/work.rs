@@ -1179,3 +1179,226 @@ fn codex_shared_reservations_require_a_verified_turn_and_the_same_work_scope() -
     }
     Ok(())
 }
+
+#[test]
+fn a_dispatch_its_device_has_not_taken_tells_its_bot_once_and_keeps_waiting() -> Result<()> {
+    use crate::store::work::DISPATCH_WAIT_NOTICE_MS;
+    use crate::work::{Dispatch, DispatchState};
+    let net = net()?;
+    let mut store = store(&net)?;
+    bot_conversation(&mut store, &net)?;
+    store.post_input_fixture(
+        &net.a,
+        &net.network,
+        signed_user(&net, "m1", "go", true)?,
+        2,
+    )?;
+    let trigger = message_trigger("m1");
+    let dispatch = Dispatch {
+        spec: WorkRequest {
+            work_id: WorkSpec::id("c", &trigger, "away"),
+            conversation: "c".into(),
+            trigger: trigger.clone(),
+            target: net.b.device_id()?,
+            dispatcher: net.a.device_id()?,
+            call_ref: "away".into(),
+            kind: RequestedWorkKind::Task,
+            cwd: "/w".into(),
+            title: "build the report".into(),
+            prompt: "p".into(),
+            continues: None,
+            parent: None,
+            thread: None,
+            model: None,
+        },
+        state: DispatchState::Pending,
+    };
+    let work_id = dispatch.spec.work_id.clone();
+    let before = crate::clock::now_ms();
+    store.save_dispatch(&dispatch)?;
+    assert!(
+        store
+            .notify_waiting_dispatches(&net.a, &net.network, before + DISPATCH_WAIT_NOTICE_MS - 1)?
+            .is_empty(),
+        "not before it has waited the whole time"
+    );
+    let due = crate::clock::now_ms() + DISPATCH_WAIT_NOTICE_MS;
+    let told = store.notify_waiting_dispatches(&net.a, &net.network, due)?;
+    assert_eq!(told.len(), 1);
+    let reminders = store.schedules(&net.network, "c")?;
+    assert_eq!(reminders.len(), 1);
+    let reminder = &reminders[0].schedule;
+    assert!(reminder.prompt.contains(&work_id), "{}", reminder.prompt);
+    assert!(reminder.prompt.contains("build the report"));
+    assert_eq!(
+        (reminder.every_minutes, reminder.depth, reminder.enabled),
+        (None, 1, true)
+    );
+    // A retried save, a later look and another device's turn at it add nothing.
+    store.save_dispatch(&dispatch)?;
+    for (node, at) in [(&net.a, due + 1), (&net.a, due * 2), (&net.b, due * 2)] {
+        assert!(
+            store
+                .notify_waiting_dispatches(node, &net.network, at)?
+                .is_empty()
+        );
+    }
+    assert_eq!(store.schedules(&net.network, "c")?.len(), 1);
+    // The dispatch is exactly as it was: still waiting, still delivered, its result unreported.
+    assert_eq!(
+        store.dispatch(&work_id)?.context("dispatch")?,
+        dispatch,
+        "the notice changes nothing about the dispatch"
+    );
+    assert_eq!(store.pending_dispatches()?.len(), 1);
+    assert!(
+        store.scheduler_job("c", &work_trigger(&work_id))?.is_none(),
+        "the work's own result turn is still free for its real outcome"
+    );
+    let (answered, receipt) = store.answer_dispatch(
+        &net.network,
+        &net.a.device_id()?,
+        &work_id,
+        DispatchState::Rejected {
+            reason: "no bot".into(),
+            failure: None,
+        },
+        true,
+    )?;
+    assert_eq!(answered.state.name(), "dispatch_rejected");
+    assert!(receipt.is_some(), "the real answer still wakes the bot");
+    let left: i64 = store.connection.query_row(
+        "SELECT count(*) FROM identity_meta WHERE key LIKE 'dispatch-waiting:%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(left, 0, "an answered dispatch keeps no waiting clock");
+    Ok(())
+}
+
+#[test]
+fn an_unverified_result_tells_its_bot_once_and_still_reports_when_the_user_settles() -> Result<()> {
+    use crate::store::work::UNVERIFIED_NOTICE_AFTER_MS;
+    let net = net()?;
+    let mut store = store(&net)?;
+    bot_conversation(&mut store, &net)?;
+    store.post_input_fixture(
+        &net.a,
+        &net.network,
+        signed_user(&net, "m1", "go", true)?,
+        2,
+    )?;
+    let spec = WorkSpec {
+        title: "migrate the table".into(),
+        ..work_spec(
+            &net.a.device_id()?,
+            &message_trigger("m1"),
+            "unknown",
+            Provider::Codex,
+        )
+    };
+    store.accept_work_fixture(&net.a, &net.network, spec.clone(), 3)?;
+    let unverified_at = 1_000;
+    let (_, receipt) = store.apply_work_signal(
+        &net.a,
+        &net.network,
+        &spec.work_id,
+        Signal::SubmissionUnverified("执行器没有应答".into()),
+        unverified_at,
+    )?;
+    assert!(receipt.is_none(), "an unverified result waits for the user");
+    assert!(
+        store
+            .notify_unverified_works(
+                &net.a,
+                &net.network,
+                unverified_at + UNVERIFIED_NOTICE_AFTER_MS - 1
+            )?
+            .is_empty(),
+        "a probe may still settle it"
+    );
+    let due = unverified_at + UNVERIFIED_NOTICE_AFTER_MS;
+    assert_eq!(
+        store
+            .notify_unverified_works(&net.a, &net.network, due)?
+            .len(),
+        1
+    );
+    let reminders = store.schedules(&net.network, "c")?;
+    assert_eq!(reminders.len(), 1);
+    let note = &reminders[0].schedule.prompt;
+    assert!(
+        note.contains(&spec.work_id) && note.contains("migrate the table"),
+        "{note}"
+    );
+    assert!(note.contains("执行器没有应答"), "{note}");
+    for (node, at) in [(&net.a, due + 1), (&net.a, due * 2), (&net.b, due * 2)] {
+        assert!(
+            store
+                .notify_unverified_works(node, &net.network, at)?
+                .is_empty()
+        );
+    }
+    assert_eq!(store.schedules(&net.network, "c")?.len(), 1);
+    // The work keeps its designed path: unknown until the user settles it, then one result turn.
+    let outcome = |store: &Store| -> Result<Option<WorkOutcome>> {
+        Ok(store
+            .works(&net.network, "c")?
+            .into_iter()
+            .find(|work| work.work_id == spec.work_id)
+            .context("work")?
+            .outcome)
+    };
+    assert_eq!(outcome(&store)?, Some(WorkOutcome::Unverified));
+    assert!(
+        store
+            .scheduler_job("c", &work_trigger(&spec.work_id))?
+            .is_none()
+    );
+    let EventBody::WorkFinished {
+        attestation: Some(signed),
+        ..
+    } = net.a.fixture_admin().attest(
+        &net.network,
+        "c",
+        EventBody::WorkFinished {
+            work_id: spec.work_id.clone(),
+            outcome: WorkOutcome::Completed,
+            result_text: "checked".into(),
+            failure_reason: None,
+            attestation: None,
+            failure: None,
+        },
+    )?
+    else {
+        unreachable!()
+    };
+    store
+        .settle_work(
+            &net.a,
+            &net.network,
+            "c",
+            &spec.work_id,
+            WorkOutcome::Completed,
+            "checked",
+            signed,
+            false,
+            due + 10,
+        )?
+        .context("the settled result reports back")?;
+    assert_eq!(outcome(&store)?, Some(WorkOutcome::Completed));
+    assert_eq!(
+        store
+            .scheduler_job("c", &work_trigger(&spec.work_id))?
+            .context("result turn")?
+            .kind,
+        TriggerKind::WorkResult
+    );
+    assert!(
+        store
+            .notify_unverified_works(&net.a, &net.network, due * 3)?
+            .is_empty(),
+        "a settled result tells nothing more"
+    );
+    Ok(())
+}
