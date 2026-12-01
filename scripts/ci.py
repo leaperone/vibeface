@@ -431,28 +431,32 @@ def timed_cargo(command, phase, phases, **kwargs):
         phases.append({"phase": phase, "seconds": round(time.perf_counter() - started, 6), "exit_code": code})
 
 
-def run_test(packages, tier, timings_file=None):
+def run_test(packages, tier, timings_file=None, *, core_opt0=False):
     selected = package_args(packages)
     test_package = "vibeface-core" if "vibeface-core" in packages else None
     if tier == "slow" and not test_package:
         raise ValueError("Slow tier requires the Core crate")
+    core_opt0 = core_opt0 and tier == "fast" and test_package is not None
+    cargo = ["cargo", "--config", "profile.test.package.vibeface-core.opt-level=0"] if core_opt0 else ["cargo"]
     compile_args = selected if tier == "fast" else ["-p", test_package, "--lib"]
     if tier == "slow":
-        command = ["cargo", "test", "--locked", "-p", test_package, "--lib", "--", "--exact", "--include-ignored", *SLOW_TESTS]
+        command = [*cargo, "test", "--locked", "-p", test_package, "--lib", "--", "--exact", "--include-ignored", *SLOW_TESTS]
     else:
         skips = [argument for name in SLOW_TESTS for argument in ("--skip", name)]
-        command = ["cargo", "test", "--locked", "--no-fail-fast", *selected, "--", *skips]
+        command = [*cargo, "test", "--locked", "--no-fail-fast", *selected, "--", *skips]
     phases = []
     try:
-        timed_cargo(["cargo", "test", "--locked", "--no-run", *compile_args], "compile", phases)
+        timed_cargo([*cargo, "test", "--locked", "--no-run", *compile_args], "compile", phases)
         if test_package:
-            listing = timed_cargo(["cargo", "test", "--locked", *compile_args, "--", "--list"], "enumerate", phases, capture_output=True, text=True).stdout
+            listing = timed_cargo([*cargo, "test", "--locked", *compile_args, "--", "--list"], "enumerate", phases, capture_output=True, text=True).stdout
             names = [line[:-6] for line in listing.splitlines() if line.endswith(": test")]
             fast = validate_slow_tests(names)
             print(f"Partition: {len(fast)} fast test names, {len(SLOW_TESTS)} exact slow tests", flush=True)
         timed_cargo(command, "execute", phases)
     finally:
         report = {"tier": tier, "packages": packages, "status": "failure" if sys.exc_info()[0] else "success", "phases": phases}
+        if core_opt0:
+            report["core_test_opt_level"] = 0
         print("Rust test timing: " + json.dumps(report), flush=True)
         if timings_file:
             failed = sys.exc_info()[0] is not None
@@ -510,6 +514,7 @@ def main():
         selection.add_argument("--plan-env")
         if name == "test":
             command.add_argument("--tier", choices=("fast", "slow"), required=True)
+            command.add_argument("--core-opt0", action="store_true", help="compile only Core without optimization during fast tests")
             command.add_argument("--timings-file", type=Path, help="write compile, enumeration and execution durations")
         else:
             command.add_argument("--msrv", help="also check the declared minimum Rust version")
@@ -528,7 +533,9 @@ def main():
     elif args.command in {"test", "check"}:
         packages = args.packages if args.packages else json.loads(os.environ[args.plan_env])["rust_packages"]
         if args.command == "test":
-            run_test(packages, args.tier, args.timings_file)
+            if args.core_opt0 and args.tier != "fast":
+                parser.error("--core-opt0 requires --tier fast")
+            run_test(packages, args.tier, args.timings_file, core_opt0=args.core_opt0)
         else:
             plan = json.loads(os.environ[args.plan_env]) if args.plan_env else None
             if plan and plan["check_msrv"] and not args.msrv:
