@@ -342,6 +342,78 @@ fn held_tasks_leave_room_for_humans_and_machine_slots_are_real() -> Result<()> {
     Ok(())
 }
 
+/// A main turn left unknown by a restart, and a task queued in another scope of the same bot.
+fn unknown_turn_and_queued_task(net: &Net) -> Result<(Store, SchedulerJob, String)> {
+    use crate::scheduling::SessionScope;
+    let (mut store, _) = bot_with_message(net)?;
+    say(&mut store, net, "unknown-human", true)?;
+    let main = isolated_claim(
+        &mut store,
+        net,
+        SessionScope::Main,
+        Provider::Codex,
+        crate::config::SchedulingLimits::default(),
+    )?
+    .context("main")?;
+    let attempt = main.job.state.attempt().context("attempt")?.id.clone();
+    store.mark_started("c", &main.job.trigger, &attempt)?;
+    store.recover_scheduler_jobs(&net.a, &net.network, "new-boot")?;
+    assert_eq!(store.pending_checks()?.len(), 1);
+    isolated_task(&mut store, net, "beside-unknown")?;
+    let task = store
+        .scheduler_job("c", "task:beside-unknown")?
+        .context("task")?;
+    Ok((store, task, attempt))
+}
+
+#[test]
+fn an_unknown_turn_takes_one_machine_slot_not_two() -> Result<()> {
+    let net = net()?;
+    let (store, task, _) = unknown_turn_and_queued_task(&net)?;
+    assert_eq!(
+        store.scheduler_job_hold(
+            &net.network,
+            &net.a.device_id()?,
+            &task,
+            Provider::Codex,
+            &crate::config::SchedulingLimits {
+                machine_slots: 2,
+                task_limit: 2,
+            },
+        )?,
+        None,
+        "its session and its check are the same turn"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unconfirmed_process_keeps_its_machine_slot_until_it_is_confirmed_stopped() -> Result<()> {
+    use crate::scheduling::QueueHoldReason;
+    let net = net()?;
+    let (mut store, task, attempt) = unknown_turn_and_queued_task(&net)?;
+    let one_slot = crate::config::SchedulingLimits {
+        machine_slots: 1,
+        task_limit: 1,
+    };
+    let local = net.a.device_id()?;
+    assert_eq!(
+        store.scheduler_job_hold(&net.network, &local, &task, Provider::Codex, &one_slot)?,
+        Some(QueueHoldReason::MachineSlot)
+    );
+    let check = store
+        .pending_checks()?
+        .into_iter()
+        .find(|check| check.attempt_id == attempt)
+        .context("pending check")?;
+    store.confirm_manager_stopped(&net.a, &net.network, &check, 20)?;
+    assert_eq!(
+        store.scheduler_job_hold(&net.network, &local, &task, Provider::Codex, &one_slot)?,
+        None
+    );
+    Ok(())
+}
+
 fn record_execution_evidence_fixture(
     store: &mut Store,
     net: &Net,

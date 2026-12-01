@@ -994,10 +994,14 @@ fn job_hold_with(
             return Ok(Some(QueueHoldReason::TaskLimit));
         }
     }
+    // A turn awaiting reconciliation keeps its session active, so its check is that same slot;
+    // only a check without such a session adds one.
     let machine_slots = i64::try_from(limits.machine_slots).unwrap_or(i64::MAX);
     let machine_full: bool = connection.query_row(
         "SELECT (SELECT count(*) FROM (SELECT 1 FROM scheduler_sessions WHERE active IS NOT NULL LIMIT ?1))
-            + (SELECT count(*) FROM (SELECT 1 FROM pending_checks LIMIT ?1)) >= ?1",
+            + (SELECT count(*) FROM (SELECT 1 FROM pending_checks c WHERE NOT EXISTS(
+                SELECT 1 FROM scheduler_sessions s
+                WHERE s.conversation_id=c.conversation_id AND s.active=c.trigger) LIMIT ?1)) >= ?1",
         [machine_slots], |row| row.get(0),
     )?;
     if machine_full {
@@ -6292,7 +6296,16 @@ mod hold_query_tests {
                 return Ok(Some(QueueHoldReason::TaskLimit));
             }
         }
-        if active.len() + checks.len() >= limits.machine_slots {
+        let unslotted = checks
+            .iter()
+            .filter(|check| {
+                !active.iter().any(|session| {
+                    session.conversation_id == check.conversation_id
+                        && session.active.as_deref() == Some(check.trigger.as_str())
+                })
+            })
+            .count();
+        if active.len() + unslotted >= limits.machine_slots {
             return Ok(Some(QueueHoldReason::MachineSlot));
         }
         Ok(None)
