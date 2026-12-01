@@ -1069,7 +1069,7 @@ impl Opencode {
             })?,
             None => None,
         };
-        let (session, prompt) = match (resumed, previous) {
+        let (session, prompt, instructions) = match (resumed, previous) {
             (Some(found), Some(id)) => {
                 let busy = self
                     .busy(&conn, id)
@@ -1098,12 +1098,20 @@ impl Opencode {
                         )
                     })?;
                 }
-                (id.to_owned(), context.prompt_for_session(true))
+                (
+                    id.to_owned(),
+                    context.prompt_for_session(true),
+                    context.turn_prefix(true),
+                )
             }
             _ => {
                 let id = (self.create(&conn, workspace, model.as_ref()).await)
                     .map_err(|f| failed(previous, f))?;
-                (id, context.prompt_for_session(false))
+                (
+                    id,
+                    context.prompt_for_session(false),
+                    context.turn_prefix(false),
+                )
             }
         };
         let native = Some(session.as_str());
@@ -1151,7 +1159,6 @@ impl Opencode {
         };
         // Progress is best effort: the turn goes on without the stream after a while.
         let _ = tokio::time::timeout(Duration::from_secs(5), ready).await;
-        let instructions = context.instructions();
         let first = json!({"id":message,"text":if instructions.is_empty() {
             prompt.to_owned()
         } else {
@@ -2964,6 +2971,71 @@ mod tests {
             prompts[0]["body"]["text"],
             format!("Answer briefly.\n\n{full}")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_takes_the_stable_instructions_once_and_a_new_one_takes_them_again()
+    -> Result<()> {
+        let place = Place::new().await?;
+        let server = place.opencode()?;
+        let turns = Turns::default();
+        let (_, never) = watch::channel(false);
+        let config = bot(&place, &server, "attempt-1", &turns);
+        let (first, _, _) = turn(&place, &config, "hello", None, never.clone()).await;
+        let session = first?.session_id.context("session")?;
+        assert_eq!(
+            place.prompts()[0]["body"]["text"],
+            "Answer briefly.\n\nhello"
+        );
+
+        // The session has seen a turn: the scheduler sends a delta and keeps a whole prompt by.
+        let seen = |client: &str| {
+            let mut config = bot(&place, &server, client, &turns);
+            config.turn_binding.as_mut().unwrap().fresh_prompt = Some("whole context".into());
+            config
+        };
+        let mut config = seen("attempt-2");
+        config
+            .tool_env
+            .insert("VIBEFACE_NODE_URL".into(), "http://127.0.0.1:10".into());
+        let (next, _, _) = turn(&place, &config, "more", Some(&session), never.clone()).await;
+        assert_eq!(next?.session_id.as_deref(), Some(session.as_str()));
+        let sent = &place.prompts()[1];
+        assert_eq!(sent["session"], session.as_str());
+        assert_eq!(
+            sent["body"]["text"], "more",
+            "the session keeps its instructions"
+        );
+        assert_eq!(
+            sent["env"]["VIBEFACE_NODE_URL"], "http://127.0.0.1:10",
+            "each turn sets the tool address again"
+        );
+
+        // No turn was confirmed in the session: it may never have taken the first message.
+        let config = bot(&place, &server, "attempt-3", &turns);
+        let (unseen, _, _) = turn(&place, &config, "again", Some(&session), never.clone()).await;
+        unseen?;
+        assert_eq!(
+            place.prompts()[2]["body"]["text"],
+            "Answer briefly.\n\nagain"
+        );
+
+        // opencode no longer has the session: its replacement starts with them.
+        let (rebuilt, _, _) = turn(
+            &place,
+            &seen("attempt-4"),
+            "delta",
+            Some("ses_missing"),
+            never,
+        )
+        .await;
+        let replacement = rebuilt?.session_id.context("replacement")?;
+        server.stop().await;
+        assert_ne!(replacement, session);
+        let sent = &place.prompts()[3];
+        assert_eq!(sent["session"], replacement.as_str());
+        assert_eq!(sent["body"]["text"], "Answer briefly.\n\nwhole context");
         Ok(())
     }
 

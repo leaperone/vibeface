@@ -613,6 +613,10 @@ fn session_identity(
     tool_url: &str,
     server: &str,
 ) -> Result<SessionConfig> {
+    // Only a Codex thread keeps the Shell environment it was created with. Every other provider
+    // is given the tool address again with each turn: in the process started for it, in the
+    // opencode session environment, or in Cursor's MCP server list.
+    let tool_url = config.sdk.provider().on_app_server().then_some(tool_url);
     let runtime_fingerprint = digest(&serde_json::to_vec(&(
         config.runtime_fingerprint(local)?,
         tool_url,
@@ -1389,43 +1393,16 @@ pub(crate) fn checkpoint(context: &Context, works: &[WorkProjection]) -> Option<
                 lines.push(format!("用户：{}", prefix(text, 280)));
                 requests.push(prefix(text, 300).to_owned());
             }
-            EventBody::MessagePosted {
-                role,
-                text,
-                answers,
-                ..
-            } => {
+            EventBody::MessagePosted { role, text, .. } => {
                 let speaker = if *role == Role::User { "用户" } else { "Bot" };
                 lines.push(format!("{speaker}：{}", prefix(text, 280)));
-                if let Some(question_id) = answers {
-                    let asked = events.iter().find_map(|event| match &event.event.body {
-                        EventBody::QuestionAsked {
-                            question_id: id,
-                            text,
-                            ..
-                        } if id == question_id => Some(prefix(text, 200)),
-                        _ => None,
-                    });
-                    decisions.push(format!(
-                        "用户回答问题 {question_id}（{}）：{}",
-                        asked.unwrap_or("问题在更早的记录里"),
-                        prefix(text, 300)
-                    ));
-                }
             }
             EventBody::BotMessaged { from, text, .. } => {
                 lines.push(format!("{}：{}", from.name, prefix(text, 280)));
             }
-            EventBody::WorkFinished {
-                work_id,
-                outcome,
-                attestation: Some(_),
-                ..
-            } => {
-                decisions.push(format!("用户确认工作 {work_id}：{outcome:?}"));
-            }
             _ => {}
         }
+        decisions.extend(decision(&event.event.body, events));
     }
     let summary = suffix(&lines.join("\n"), SUMMARY_LIMIT).to_owned();
     let tail = |mut list: Vec<String>, limit: usize| {
@@ -1446,6 +1423,109 @@ pub(crate) fn checkpoint(context: &Context, works: &[WorkProjection]) -> Option<
             .collect(),
         decisions: tail(decisions, DECISION_LIMIT),
     })
+}
+
+/// What the user decided in `body`: an answer to a question among `events`, or a work result
+/// they confirmed.
+fn decision(body: &EventBody, events: &[HashedEvent]) -> Option<String> {
+    match body {
+        EventBody::MessagePosted {
+            text,
+            answers: Some(question_id),
+            ..
+        } => {
+            let asked = events.iter().find_map(|event| match &event.event.body {
+                EventBody::QuestionAsked {
+                    question_id: id,
+                    text,
+                    ..
+                } if id == question_id => Some(prefix(text, 200)),
+                _ => None,
+            });
+            Some(format!(
+                "用户回答问题 {question_id}（{}）：{}",
+                asked.unwrap_or("问题在更早的记录里"),
+                prefix(text, 300)
+            ))
+        }
+        EventBody::WorkFinished {
+            work_id,
+            outcome,
+            attestation: Some(_),
+            ..
+        } => Some(format!("用户确认工作 {work_id}：{outcome:?}")),
+        _ => None,
+    }
+}
+
+/// Bytes each list of a handoff takes at most, so both fit the prompt's handoff section whole.
+const HANDOFF_LIST_BUDGET: usize = 1_500;
+
+/// The newest of `items` whose JSON fits `budget` bytes, in their order, and how many it leaves out.
+fn newest_within<T: serde::Serialize>(mut items: Vec<T>, budget: usize) -> Result<(Vec<T>, usize)> {
+    let (mut used, mut kept) = (2, 0);
+    for item in items.iter().rev() {
+        used += serde_json::to_string(item)?.len() + 1;
+        if used > budget {
+            break;
+        }
+        kept += 1;
+    }
+    let omitted = items.len() - kept;
+    items.drain(..omitted);
+    Ok((items, omitted))
+}
+
+/// What a session that follows another provider's is handed, as data: the user's decisions
+/// `history` holds, the checkpoint's first, and the works still open. A conversation's first
+/// session follows none and gets nothing.
+pub(crate) fn context_handoff(
+    invalidation: &crate::scheduling::SessionInvalidation,
+    history: &TurnHistory,
+    works: &[WorkProjection],
+) -> Result<Option<agent_context::ContextHandoff>> {
+    let Some(source_provider) = invalidation.source_provider else {
+        return Ok(None);
+    };
+    let mut decisions = match &history.checkpoint {
+        Some(EventBody::ContextCheckpoint { decisions, .. }) => decisions.clone(),
+        _ => vec![],
+    };
+    let events = &history.recent.events;
+    decisions.extend(
+        events
+            .iter()
+            .filter(|event| !covered(&event.event, &history.since))
+            .filter_map(|event| decision(&event.event.body, events)),
+    );
+    let (decisions, decisions_omitted) = newest_within(decisions, HANDOFF_LIST_BUDGET)?;
+    let open_work = works
+        .iter()
+        .filter(|work| work.outcome.is_none())
+        .map(|work| agent_context::HandoffWork {
+            work_id: work.work_id.clone(),
+            title: prefix(&work.title, 120).to_owned(),
+            state: work.state,
+        })
+        .collect();
+    let (open_work, open_work_omitted) = newest_within(open_work, HANDOFF_LIST_BUDGET)?;
+    Ok(Some(agent_context::ContextHandoff {
+        schema_version: agent_context::SCHEMA_VERSION,
+        source_provider,
+        target_provider: invalidation.target_provider,
+        basis: invalidation.source_basis.clone(),
+        source_fingerprint: invalidation
+            .old_stable_fingerprint
+            .clone()
+            .unwrap_or_default(),
+        generation: invalidation.generation,
+        handoff_revision: invalidation.handoff_revision.clone(),
+        decisions,
+        decisions_omitted,
+        open_work,
+        open_work_omitted,
+        reason: invalidation.reason.clone(),
+    }))
 }
 
 /// A dispatch the DAG does not name yet, as the bot sees it beside the works.
@@ -1479,6 +1559,9 @@ pub(crate) struct TurnHistory {
     pub question: Option<EventBody>,
     /// The Node whose native session resumes: it already holds the replies it wrote.
     pub resumed_by: Option<String>,
+    /// Set when that session sat parked: the Node's replies after this basis came from another
+    /// provider's session, so the resumed one reads them.
+    pub parked_at: Option<VersionVector>,
     /// Attachments the prompt shows that are not on this device.
     pub pending_blobs: BTreeSet<String>,
 }
@@ -1495,6 +1578,10 @@ impl TurnHistory {
     /// A reply the resumed session completed itself; a stopped or failed one may never have run there.
     fn seen_by_session(&self, event: &Event) -> bool {
         self.resumed_by.as_deref() == Some(event.author.as_str())
+            && self
+                .parked_at
+                .as_ref()
+                .is_none_or(|parked_at| covered(event, parked_at))
             && matches!(
                 event.body,
                 EventBody::MessagePosted {
@@ -2103,6 +2190,7 @@ mod tests {
                 checkpoint: None,
                 question: None,
                 resumed_by: None,
+                parked_at: None,
                 pending_blobs: BTreeSet::from([digest(&30_u64.to_be_bytes())]),
             },
             job,
@@ -2549,6 +2637,15 @@ mod tests {
         guide: &str,
         cursor_root: Option<&str>,
     ) -> Result<SessionConfig> {
+        identity_at(settings, guide, cursor_root, "http://127.0.0.1:1")
+    }
+
+    fn identity_at(
+        settings: &crate::config::ManagerSettings,
+        guide: &str,
+        cursor_root: Option<&str>,
+        tool_url: &str,
+    ) -> Result<SessionConfig> {
         use crate::providers::Provider;
         let stable = agent_context::compile_stable(StableInput {
             provider: settings.provider,
@@ -2599,9 +2696,41 @@ mod tests {
                 env: Default::default(),
             },
             &stable,
-            "http://127.0.0.1:1",
+            tool_url,
             "fixture",
         )
+    }
+
+    #[test]
+    fn only_a_codex_thread_is_bound_to_the_tool_address_it_was_created_with() -> Result<()> {
+        use crate::providers::Provider;
+        let settings = |provider| crate::config::ManagerSettings {
+            provider,
+            workspace: "/w".into(),
+            model: "m".into(),
+            reasoning_effort: None,
+            backup: BackupPolicy::default(),
+        };
+        let at = |provider: Provider, tool_url: &str| {
+            identity_at(
+                &settings(provider),
+                "guide",
+                Some("/fixture/store"),
+                tool_url,
+            )
+        };
+        let (before, after) = ("http://127.0.0.1:4801", "http://127.0.0.1:4802");
+        assert_ne!(
+            at(Provider::Codex, before)?.runtime_fingerprint,
+            at(Provider::Codex, after)?.runtime_fingerprint,
+            "a thread's Shell keeps the address of the port the Node lost"
+        );
+        assert_eq!(
+            at(Provider::Cursor, before)?.runtime_fingerprint,
+            at(Provider::Cursor, after)?.runtime_fingerprint,
+            "each turn's process is given the current address"
+        );
+        Ok(())
     }
 
     #[test]

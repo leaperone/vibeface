@@ -462,7 +462,8 @@ impl TurnAttempt {
         let thread = provider.prompt_mode() == crate::providers::PromptMode::Thread;
         let local = node.identity.device_id()?;
         // A resumed thread the backend no longer has is replaced by a new one, which needs it all.
-        let wants_fresh = thread && claimed.previous_native_id.is_some();
+        // With no cursor the turn's own prompt is already whole.
+        let wants_fresh = thread && claimed.covers.is_some();
         let (mut history, mut fresh_history) = {
             let network = network.clone();
             let conversation = conversation.clone();
@@ -503,6 +504,7 @@ impl TurnAttempt {
             )
             .await;
         history.pending_blobs = pending.clone();
+        history.parked_at = claimed.parked_at.clone();
         if let Some(fresh) = &mut fresh_history {
             fresh.pending_blobs = pending;
         }
@@ -557,21 +559,12 @@ impl TurnAttempt {
         let ((prompt, shown_now), fresh) = {
             let uses_handoff =
                 node.compact_or_handoff(provider)? == crate::providers::CompactionMode::Handoff;
-            let handoff = claimed.invalidation.as_ref().filter(|value| uses_handoff && value.source_provider.is_some()).map(|invalidation| {
-        agent_context::ContextHandoff {
-            schema_version: agent_context::SCHEMA_VERSION,
-            source_provider: invalidation.source_provider.expect("existing session provider"),
-            target_provider: invalidation.target_provider,
-            basis: invalidation.source_basis.clone(),
-            source_fingerprint: invalidation.old_stable_fingerprint.clone().unwrap_or_default(),
-            generation: invalidation.generation,
-            handoff_revision: invalidation.handoff_revision.clone(),
-            recent_context: "The new provider session rebuilds from the recorded DAG basis. Use context to read older events.".into(),
-            open_work: works.iter().filter(|work| work.outcome.is_none()).map(|work| work.work_id.clone()).collect(),
-            decisions: vec![],
-            reason: invalidation.reason.clone(),
-        }
-    });
+            let handoff_for = |history: &TurnHistory| match &claimed.invalidation {
+                Some(invalidation) if uses_handoff => {
+                    context_handoff(invalidation, history, &works)
+                }
+                _ => Ok(None),
+            };
             let unseen = Shown {
                 session_generation: claimed.shown.session_generation,
                 ..Shown::default()
@@ -600,6 +593,7 @@ impl TurnAttempt {
                 "compiled stable instructions exceed the provider input limit"
             );
             let render = |history: &TurnHistory, seen: Option<&Shown>| -> Result<_> {
+                let handoff = handoff_for(history)?;
                 let (dynamic, mut shown) = compile_dynamic_with_limit(
                     history,
                     job,
@@ -1058,8 +1052,14 @@ impl TurnAttempt {
                 stable: next.stable,
                 config: next.config,
                 server: next.server,
+                // A native session that sat parked for the backup keeps the token it was built with.
+                token: self
+                    .claimed
+                    .previous_token
+                    .clone()
+                    .filter(|_| !next.session_config.provider.instance_per_bot())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 session_config: next.session_config,
-                token: uuid::Uuid::new_v4().to_string(),
             },
             activation: self.phase.activation(),
         };

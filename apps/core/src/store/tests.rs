@@ -9,6 +9,7 @@ mod history;
 mod input_routing;
 mod inputs;
 mod memory;
+mod native_sessions;
 #[path = "performance_tests.rs"]
 mod performance_tests;
 mod questions;

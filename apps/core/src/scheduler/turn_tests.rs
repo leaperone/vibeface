@@ -11,6 +11,7 @@ use std::time::Duration;
 
 struct Fixture {
     node: Arc<Runtime>,
+    admin: LocalIdentity,
     directory: PathBuf,
     network: String,
     scope: SessionScope,
@@ -76,11 +77,132 @@ impl Fixture {
         let (scope, trigger) = Self::admit(&node, &admin, &network, &directory, task).await?;
         Ok(Self {
             node,
+            admin,
             directory,
             network,
             scope,
             trigger,
         })
+    }
+
+    /// Posts a message in the bot's main chat; its text is its ID.
+    async fn say(&self, id: &'static str) -> Result<()> {
+        let (identity, admin, network) = (
+            self.node.identity.clone(),
+            self.admin.clone(),
+            self.network.clone(),
+        );
+        self.node
+            .store
+            .call("turn_test.say", move |store| {
+                let sequence = store.messages(&network, "c")?.len() as u64 + 1;
+                store.post_input_fixture(
+                    &identity,
+                    &network,
+                    signed_main_input(&admin, &network, "c", id, id, vec![], sequence)?,
+                    crate::clock::now_ms(),
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn run_main(&self) -> Result<Value> {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            super::super::run(
+                self.node.clone(),
+                self.network.clone(),
+                "c".into(),
+                SessionScope::Main,
+            ),
+        )
+        .await??
+        .context("main turn")
+    }
+
+    /// Another provider answers the main chat's next message in a native session of its own.
+    async fn answer_elsewhere(&self, reply: &'static str) -> Result<()> {
+        let (identity, network) = (self.node.identity.clone(), self.network.clone());
+        let limits = self.node.config.scheduling;
+        self.node
+            .store
+            .call("turn_test.answer_elsewhere", move |store| {
+                let claimed = store
+                    .claim_next_in_session(
+                        &identity,
+                        &network,
+                        &SessionKey {
+                            conversation_id: "c".into(),
+                            scope: SessionScope::Main,
+                        },
+                        boot_id(),
+                        &SessionConfig {
+                            stable_fingerprint: "other-stable".into(),
+                            runtime_fingerprint: "other-runtime".into(),
+                            provider: Provider::Opencode,
+                        },
+                        &limits,
+                    )?
+                    .context("turn for the other provider")?;
+                let trigger = claimed.job.trigger.clone();
+                let attempt = claimed.job.state.attempt().context("attempt")?.id.clone();
+                store.mark_started("c", &trigger, &attempt)?;
+                store.save_scheduler_native_id(
+                    "c",
+                    &trigger,
+                    &attempt,
+                    "ses-other",
+                    "other-token",
+                    false,
+                )?;
+                let shown = Shown {
+                    session_generation: claimed.session_generation,
+                    ..Shown::default()
+                };
+                store.record_manager_turn(&attempt, "other", "ses-other", Some("turn"), &shown)?;
+                store.finish_job(
+                    &identity,
+                    &network,
+                    "c",
+                    &trigger,
+                    &attempt,
+                    JobOutcome::Completed,
+                    reply,
+                    crate::clock::now_ms(),
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn main_native(&self) -> Result<Option<String>> {
+        self.node
+            .store
+            .call("turn_test.main_native", move |store| {
+                Ok(store.connection.query_row(
+                    "SELECT native_id FROM scheduler_sessions WHERE conversation_id='c' AND scope='main'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+    }
+
+    /// What the fixture pi logged, oldest first.
+    fn pi_records(&self) -> Result<Vec<Value>> {
+        let mut paths: Vec<_> = std::fs::read_dir(self.directory.join("pi-log-records"))?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<Result<_>>()?;
+        paths.retain(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        });
+        paths.sort();
+        paths
+            .into_iter()
+            .map(|path| Ok(serde_json::from_slice(&std::fs::read(path)?)?))
+            .collect()
     }
 
     async fn admit(
@@ -515,4 +637,74 @@ async fn a_readiness_backup_commits_its_result_with_the_original_admission() -> 
     }
     .await;
     fixture.close(result).await
+}
+
+#[tokio::test]
+async fn a_provider_that_comes_back_resumes_its_session_or_rebuilds_a_lost_one() -> Result<()> {
+    for lost in [false, true] {
+        let fixture = Fixture::new(false, "reply").await?;
+        let result = async {
+            fixture.say("m1").await?;
+            fixture.run_main().await?;
+            let first = fixture.main_native().await?.context("pi session")?;
+            fixture.say("m2").await?;
+            fixture
+                .answer_elsewhere("reply from the other provider")
+                .await?;
+            assert_eq!(fixture.main_native().await?.as_deref(), Some("ses-other"));
+            if lost {
+                let launch = fixture
+                    .pi_records()?
+                    .into_iter()
+                    .find(|record| record["argv"].is_array())
+                    .context("pi launch")?;
+                let sessions = launch["session_dir"]
+                    .as_str()
+                    .context("session directory")?;
+                for entry in std::fs::read_dir(sessions)? {
+                    std::fs::remove_file(entry?.path())?;
+                }
+            }
+            fixture.say("m3").await?;
+            let invocation = fixture.run_main().await?;
+            assert_eq!(invocation["state"], "completed", "{invocation}");
+
+            let prompts: Vec<String> = fixture
+                .pi_records()?
+                .iter()
+                .filter_map(|record| record["prompt"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(prompts.len(), 2, "one prompt per pi turn");
+            let start = prompts[1].rfind("\n\n{").context("prompt data")?;
+            let data: Value = serde_json::from_str(&prompts[1][start + 2..])?;
+            let texts: Vec<&str> = data["conversation"]["messages"]
+                .as_array()
+                .context("messages")?
+                .iter()
+                .filter_map(|row| row["text"].as_str())
+                .collect();
+            assert_eq!(data["trigger"]["event"]["body"]["text"], "m3");
+            assert_eq!(data["handoff"]["source_provider"], "opencode");
+            let native = fixture.main_native().await?.context("pi session")?;
+            if lost {
+                assert_ne!(native, first, "pi no longer has the parked session");
+                assert_eq!(data["conversation"]["resumed_session"], false);
+                for text in ["m1", "Hello", "m2", "reply from the other provider"] {
+                    assert!(texts.contains(&text), "{text} missing from {texts:?}");
+                }
+            } else {
+                assert_eq!(native, first, "the parked pi session came back");
+                assert_eq!(data["conversation"]["resumed_session"], true);
+                assert_eq!(
+                    texts,
+                    ["m2", "reply from the other provider"],
+                    "only what the session missed while it was parked"
+                );
+            }
+            Ok(())
+        }
+        .await;
+        fixture.close(result).await?;
+    }
+    Ok(())
 }
