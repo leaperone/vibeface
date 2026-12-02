@@ -7,7 +7,7 @@ import release_archive
 import release_format
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, suppress
 import gzip
 import json
 import os
@@ -376,6 +376,45 @@ def activate(service, output):
             'image': receipt['image'], 'prepared_image': identity}
 
 
+def rehearsal_schema_mismatch(image, data, candidate_config, host, project):
+    name = project + '-schema-precheck'
+    try:
+        with tempfile.TemporaryDirectory(dir=host, prefix='schema-precheck-') as directory:
+            snapshot = Path(directory)
+            for file in ('identity.json', 'bootstrap.json', 'data-epoch.json', 'tls-cert.pem', 'tls-key.pem'):
+                shutil.copy2(data / file, snapshot / file)
+            shutil.copy2(candidate_config, snapshot / 'config.json')
+            deadline = time.monotonic() + 5
+
+            def check_deadline(*_):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('fixture snapshot timed out')
+
+            src = (data / 'node.sqlite3').as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(src, uri=True, timeout=3)) as source, \
+                    closing(sqlite3.connect(snapshot / 'node.sqlite3', timeout=3)) as target:
+                source.backup(target, pages=32, progress=check_deadline, sleep=0.1)
+            try:
+                result = subprocess.run(
+                    ['docker', 'run', '--rm', '-i', '--network', 'none', '--read-only', '--name', name,
+                     '--log-driver', 'none', '--pull', 'never', '--tmpfs', '/tmp:rw,nosuid,noexec,mode=1777', '-v', f'{snapshot}:/data',
+                     '--entrypoint', '/opt/vibeface/vibeface-core', image, '--control'],
+                    input=json.dumps({'command': 'access', 'data_dir': '/data', 'json': True}),
+                    capture_output=True, text=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=10)
+                return False
+            if result.returncode:
+                return False
+            reply = json.loads(result.stdout)
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    return (isinstance(reply, dict) and reply.get('ok') is False
+            and isinstance(reply.get('error'), str) and reply['error'].startswith('data_schema_mismatch: '))
+
+
 def rehearse(output, *, origin_path=None):
     """Rehearse a verified origin for apply, or the prior publication for validation."""
     release_format.require(os.geteuid() == 0 and sys.platform == 'linux',
@@ -470,6 +509,8 @@ def rehearse(output, *, origin_path=None):
             # Reproduce a host whose running old Core now sees the candidate's complete config format.
             candidate = host / 'candidate-state'
             initialize(info['images']['core'], candidate)
+            if rehearsal_schema_mismatch(info['images']['core'], data, candidate / 'config.json', host, project):
+                raise ValueError('rehearsal candidate_upgrade refused: data_schema_mismatch')
             replacement = data / '.config.rehearsal.json'
             shutil.copy2(candidate / 'config.json', replacement)
             os.chown(replacement, 1001, 1001)
@@ -608,7 +649,8 @@ def self_test():
     for mode, failure in (('dry-upgrade', None), ('dry-fresh', None), ('deployed-upgrade', None),
                           ('deployed-fresh', None), ('already-current', None),
                           ('deployed-upgrade', 'activation'), ('deployed-upgrade', 'data'),
-                          ('deployed-upgrade', 'wrong-source')):
+                          ('deployed-upgrade', 'wrong-source'), ('deployed-upgrade', 'schema'),
+                          ('deployed-upgrade', 'probe-unknown'), ('deployed-upgrade', 'probe-timeout')):
         has_previous = mode.endswith('upgrade')
         locked = not mode.startswith('dry-')
         with tempfile.TemporaryDirectory() as temporary:
@@ -627,7 +669,7 @@ def self_test():
                           {'mode': 'upgrade', 'tag': choice['tag'],
                            'source_sha': 'e' * 40 if failure == 'wrong-source' else choice['source_sha']})
                 origin_path.write_text(json.dumps(origin))
-            initialized, activated, cleaned = [], [], []
+            initialized, activated, cleaned, probes, probe_cleanup = [], [], [], [], []
             images = {current['images']['core']: 'sha256:' + 'c' * 64,
                       old['images']['core']: 'sha256:' + 'd' * 64}
             containers = {}
@@ -669,6 +711,29 @@ def self_test():
             def activation(args, **kwargs):
                 if args[:3] == ['docker', 'image', 'rm']:
                     return subprocess.CompletedProcess(args, 0)
+                if args[:2] == ['docker', 'run']:
+                    assert args[args.index('--network') + 1] == 'none' and '--read-only' in args
+                    assert args[args.index('--log-driver') + 1] == 'none'
+                    assert args[args.index('--pull') + 1] == 'never'
+                    assert json.loads(kwargs['input']) == {'command': 'access', 'data_dir': '/data', 'json': True}
+                    snapshot = Path(args[args.index('-v') + 1].removesuffix(':/data'))
+                    assert snapshot.parent == host and snapshot != host / 'state'
+                    assert json.loads((snapshot / 'config.json').read_text())['format'] == current['images']['core']
+                    assert args[-2] == current['images']['core'] and activated == [images[old['images']['core']]]
+                    with closing(sqlite3.connect(snapshot / 'node.sqlite3')) as copied:
+                        assert copied.execute('SELECT value FROM identity_meta').fetchone() == ('preserved',)
+                    probes.append((args[args.index('--name') + 1], snapshot))
+                    if failure == 'probe-timeout':
+                        raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+                    reply = {'ok': False, 'error': 'data_schema_mismatch: fixture'} if failure == 'schema' else (
+                        {'ok': False, 'error': 'detail contains data_schema_mismatch: fixture'} if failure == 'probe-unknown'
+                        else {'ok': True})
+                    return subprocess.CompletedProcess(args, 0, json.dumps(reply), '')
+                if args[:3] == ['docker', 'rm', '-f']:
+                    name, snapshot = probes[-1]
+                    assert args[-1] == name and snapshot.is_dir()
+                    probe_cleanup.append(name)
+                    return subprocess.CompletedProcess(args, 0)
                 assert args[2] == str(ROOT / 'scripts/deploy-activate.py')
                 settings = json.loads(kwargs['input'])
                 validate_config(settings)
@@ -688,8 +753,11 @@ def self_test():
                 activated.append(identity)
                 return subprocess.CompletedProcess(args, 0, json.dumps({'status': status, 'image': identity,
                     'source_sha': expected['source_sha'], 'version': expected['version']}), '')
+            temp = tempfile.mkdtemp
+            def tempdir(*args, **kwargs):
+                return str(host) if kwargs.get('prefix') == 'rehearsal-' else temp(*args, **kwargs)
             with patch.object(os, 'geteuid', return_value=0), patch.object(sys, 'platform', 'linux'), \
-                    patch.object(os, 'chown'), patch.object(tempfile, 'mkdtemp', return_value=str(host)) as directory, \
+                    patch.object(os, 'chown'), patch.object(tempfile, 'mkdtemp', side_effect=tempdir) as directory, \
                     patch.object(deploy, 'previous', return_value={'tag': old['tag']} if has_previous else None) as lookup, \
                     patch(__name__ + '.build', return_value=old) as previous_build, \
                     patch(__name__ + '.checked', side_effect=command), \
@@ -700,11 +768,15 @@ def self_test():
                 except ValueError as error:
                     expected_error = {'activation': 'rehearsal candidate_upgrade failed: fixture cross-version activation refused',
                                       'data': 'rehearsal changed the existing Node identity or data',
-                                      'wrong-source': 'deployed Node source differs from the predecessor release'}
+                                      'wrong-source': 'deployed Node source differs from the predecessor release',
+                                      'schema': 'rehearsal candidate_upgrade refused: data_schema_mismatch'}
                     assert failure and str(error) == expected_error[failure]
                     assert not (output / 'rehearsal-target.json').exists()
+                    if failure == 'schema':
+                        assert activated == [images[old['images']['core']]]
+                        assert json.loads((host / 'state/config.json').read_text())['format'] == old['images']['core']
                 else:
-                    assert failure is None, 'failed upgrade or lost data was accepted'
+                    assert failure in (None, 'probe-unknown', 'probe-timeout'), 'failed upgrade or lost data was accepted'
                     assert result['mode'] == ('already_current' if mode == 'already-current'
                                               else 'upgrade' if has_previous else 'first_release')
                     assert result['previous_tag'] == (old['tag'] if has_previous else
@@ -724,7 +796,9 @@ def self_test():
                     directory.assert_not_called()
                     assert not initialized and not activated and not cleaned
                     continue
-                directory.assert_called_once_with(dir=output, prefix='rehearsal-')
+                directory.assert_any_call(dir=output, prefix='rehearsal-')
+                assert len(probes) == int(has_previous) and all(not path.exists() for _, path in probes)
+                assert len(probe_cleanup) == int(failure == 'probe-timeout')
                 if has_previous:
                     previous_build.assert_called_once_with('node', old['tag'], output / 'previous',
                                                            export_archive=False)
