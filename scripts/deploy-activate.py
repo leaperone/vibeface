@@ -576,26 +576,94 @@ def nginx_matches(config, manifest):
                 'active nginx configuration differs; reconcile before retrying')
 
 
-def activate(config, image, tag, source, version):
-    require(os.geteuid() == 0 and sys.platform == 'linux', 'activation requires root on the target Linux host')
+def deployment_dir(config, *, create=False):
     directory = checked_path(Path(config['deploy_dir']), missing=True)
-    directory.mkdir(mode=0o700, exist_ok=True)
-    require(directory.stat().st_uid == 0 and stat.S_IMODE(directory.stat().st_mode) == 0o700,
-            'deployment directory must be private and root owned')
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.exists():
+        require(directory.is_dir() and directory.stat().st_uid == 0
+                and stat.S_IMODE(directory.stat().st_mode) == 0o700,
+                'deployment directory must be private and root owned')
+    return directory
+
+
+@contextmanager
+def deployment_lock():
+    require(os.geteuid() == 0 and sys.platform == 'linux', 'activation requires root on the target Linux host')
     descriptor = os.open('/run/lock/vibeface-deploy.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(os.fstat(descriptor).st_uid == 0, 'deployment lock owner differs')
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def check_interrupted(config, journal_path):
+    if checked_path(journal_path, missing=True).exists():
+        pending = read_json(journal_path)
+        require(isinstance(pending, dict) and type(pending.get('schema')) is int and pending['schema'] == 1,
+                'unsupported activation journal')
+        if pending['phase'] not in ('confirmed', 'rolled_back'):
+            require(all(pending['config'][key] == config[key] for key in ('role', 'project', 'deploy_dir')),
+                    'interrupted activation belongs to a different service')
+            rollback(pending, journal_path)
+            raise ValueError('interrupted activation was rolled back; rerun after checking the previous service')
+        return pending
+    return None
+
+
+def deployed_current(directory, journal):
+    path = checked_path(directory / 'current.json', missing=True)
+    if path.exists():
+        current = read_json(path)
+        require(isinstance(current, dict) and current, 'invalid current deployment receipt')
+        return current
+    require(journal is None or (journal['phase'] == 'rolled_back' and journal['previous'] is None),
+            'current deployment receipt is missing despite managed deployment history')
+    return None
+
+
+def node_origin(config, current):
+    require(config['role'] == 'node', 'only Node has a rehearsal predecessor')
+    if current is None:
+        return {'mode': 'first_install'}
+    require(type(current.get('schema')) is int and current['schema'] == 1
+            and all(current[key] == config[key] for key in ('role', 'project', 'device_id')),
+            'current Node receipt belongs to a different service')
+    tag, version, source = (current[key] for key in ('tag', 'version', 'source_sha'))
+    require(re.fullmatch(VERSION, version) and tag == 'core-v' + version
+            and re.fullmatch(r'[0-9a-f]{40}', source), 'invalid current Node release identity')
+    return {'mode': 'upgrade', 'tag': tag, 'source_sha': source}
+
+
+def read_node_origin(config):
+    require(config['role'] == 'node', 'only Node has a rehearsal predecessor')
+    with deployment_lock():
+        directory = deployment_dir(config)
+        current = None
+        if directory.exists():
+            journal = check_interrupted(config, directory / 'activation.json')
+            current = deployed_current(directory, journal)
+        origin = node_origin(config, current)
+        if current:
+            running(current)
+        else:
+            require(not units_using(config['data_dir']), 'an unmanaged systemd service uses the Node data directory')
+        return origin
+
+
+def activate(config, image, tag, source, version, *, rehearsed_from=None):
+    with deployment_lock():
+        directory = deployment_dir(config, create=True)
         image_preflight(config, image, tag, source, version)
         current_path, journal_path = directory / 'current.json', directory / 'activation.json'
-        current = read_json(current_path) if current_path.exists() else None
+        pending = check_interrupted(config, journal_path)
+        current = deployed_current(directory, pending)
+        if rehearsed_from is not None:
+            require(node_origin(config, current) == rehearsed_from,
+                    'current Node release differs from the rehearsed predecessor')
         fingerprint = hashlib.sha256(json.dumps([config, image, tag, source, version], sort_keys=True).encode()).hexdigest()
-        if journal_path.exists():
-            pending = read_json(journal_path)
-            require(pending.get('schema') == 1, 'unsupported activation journal')
-            if pending['phase'] not in ('confirmed', 'rolled_back'):
-                rollback(pending, journal_path)
-                raise ValueError('interrupted activation was rolled back; rerun after checking the previous service')
         if current and current['fingerprint'] == fingerprint:
             healthy(current)
             nginx_matches(config, current)
@@ -669,8 +737,6 @@ def activate(config, image, tag, source, version):
             raise
         prune(directory, release, current, image)
         return {'status': 'activated', 'image': image, 'source_sha': source, 'version': version}
-    finally:
-        os.close(descriptor)
 
 
 def prune(directory, release, previous, image):
@@ -973,6 +1039,48 @@ server {
         assert sorted(path.name for path in directory.iterdir()) == ['release-new']
         assert [path.name for path in new.iterdir()] == ['compose.yaml'], 'confirmed release keeps no backups'
         remove.assert_called_once_with('image', 'rm', 'sha256:old', check=False)
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        config = {'role': 'node', 'project': 'official-node', 'device_id': 'b' * 64,
+                  'deploy_dir': str(directory), 'data_dir': '/srv/node/data'}
+        old = {'schema': 1, 'role': 'node', 'project': config['project'], 'device_id': config['device_id'],
+               'tag': 'core-v0.0.1-hourly.2026120115', 'version': '0.0.1-hourly.2026120115', 'source_sha': 'a' * 40}
+        expected = {'mode': 'upgrade', 'tag': old['tag'], 'source_sha': old['source_sha']}
+        from contextlib import nullcontext
+        with patch(__name__ + '.deployment_lock', side_effect=nullcontext), \
+                patch(__name__ + '.deployment_dir', return_value=directory), \
+                patch(__name__ + '.units_using', return_value=[]), \
+                patch(__name__ + '.running') as probe, patch(__name__ + '.image_preflight'), \
+                patch(__name__ + '.rollback') as recover, patch(__name__ + '.stop') as stop_container:
+            assert read_node_origin(config) == {'mode': 'first_install'}
+            write_json(directory / 'current.json', old)
+            assert read_node_origin(config) == expected
+            probe.assert_called_once_with(old)
+            for origin in ({'mode': 'first_install'}, dict(expected, source_sha='c' * 40)):
+                with TestCase().assertRaisesRegex(ValueError, 'differs from the rehearsed predecessor'):
+                    activate(config, 'sha256:' + 'd' * 64, 'core-v0.0.1', 'c' * 40, '0.0.1', rehearsed_from=origin)
+            journal = directory / 'activation.json'
+            current_path = directory / 'current.json'
+            for recorded in ({'phase': 'confirmed', 'previous': None}, {'phase': 'rolled_back', 'previous': old}):
+                write_json(journal, {'schema': 1, 'config': config, **recorded})
+                for damaged in (None, 'null', '{}'):
+                    current_path.unlink(missing_ok=True)
+                    if damaged is not None:
+                        current_path.write_text(damaged)
+                    for operation in (lambda: read_node_origin(config),
+                                      lambda: activate(config, 'sha256:' + 'd' * 64, 'core-v0.0.1',
+                                                       'c' * 40, '0.0.1', rehearsed_from={'mode': 'first_install'})):
+                        with TestCase().assertRaisesRegex(ValueError, 'invalid current deployment receipt|managed deployment history'):
+                            operation()
+            current_path.unlink(missing_ok=True)
+            write_json(journal, {'schema': 1, 'config': config, 'phase': 'rolled_back', 'previous': None})
+            assert read_node_origin(config) == {'mode': 'first_install'}
+            assert not list(directory.glob('release-*'))
+            write_json(journal, {'schema': 1, 'config': config, 'phase': 'starting'})
+            with TestCase().assertRaisesRegex(ValueError, 'interrupted activation was rolled back'):
+                read_node_origin(config)
+            recover.assert_called_once()
+            stop_container.assert_not_called()
     print('deployment activation self-test passed')
 
 
@@ -986,15 +1094,25 @@ def main():
     parser.add_argument('--tag')
     parser.add_argument('--source-sha')
     parser.add_argument('--version')
+    parser.add_argument('--node-origin', action='store_true')
+    parser.add_argument('--rehearsed-from', type=json.loads)
     args = parser.parse_args()
     if args.self_test:
         self_test(); return
-    require(all((args.config, args.image, args.tag, args.source_sha, args.version)), 'all activation pins are required')
-    require(re.fullmatch(IMAGE, args.image) and re.fullmatch(r'[0-9a-f]{40}', args.source_sha)
-            and re.fullmatch(VERSION, args.version), 'invalid activation pins')
+    require(args.config, 'deployment configuration is required')
     raw = sys.stdin.buffer.read(65537) if args.config == '-' else checked_path(Path(args.config)).read_bytes()
     require(len(raw) <= 65536, 'deployment configuration is too large')
     config = validate_config(json.loads(raw))
+    if args.node_origin:
+        require(not any((args.image, args.tag, args.source_sha, args.version, args.archive,
+                         args.archive_sha256, args.rehearsed_from)), 'unexpected options for Node origin')
+        print(json.dumps(read_node_origin(config)))
+        return
+    require(all((args.image, args.tag, args.source_sha, args.version)), 'all activation pins are required')
+    require(re.fullmatch(IMAGE, args.image) and re.fullmatch(r'[0-9a-f]{40}', args.source_sha)
+            and re.fullmatch(VERSION, args.version), 'invalid activation pins')
+    if args.rehearsed_from is not None:
+        require(config['role'] == 'node' and isinstance(args.rehearsed_from, dict), 'invalid rehearsed predecessor')
     expected_tag = {'node': 'core-v', 'app': 'app-v', 'www': 'www-v'}[config['role']] + args.version
     require(args.tag == expected_tag, 'tag and version differ')
     require(bool(args.archive) == bool(args.archive_sha256), 'archive and its digest must be supplied together')
@@ -1002,7 +1120,8 @@ def main():
     if args.archive:
         # A containerd-store host names the pinned image by its manifest digest; activate it under that local ID.
         image = import_image(args.archive, args.archive_sha256, args.image)
-    print(json.dumps(activate(config, image, args.tag, args.source_sha, args.version)))
+    origin = {} if args.rehearsed_from is None else {'rehearsed_from': args.rehearsed_from}
+    print(json.dumps(activate(config, image, args.tag, args.source_sha, args.version, **origin)))
 
 
 if __name__ == '__main__':
