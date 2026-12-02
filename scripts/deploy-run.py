@@ -7,7 +7,7 @@ import release_archive
 import release_format
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, suppress
 import gzip
 import json
 import os
@@ -376,6 +376,44 @@ def activate(service, output):
             'image': receipt['image'], 'prepared_image': identity}
 
 
+def rehearsal_schema_mismatch(image, data, candidate_config, host, project):
+    name = project + '-schema-precheck'
+    try:
+        with tempfile.TemporaryDirectory(dir=host, prefix='schema-precheck-') as directory:
+            snapshot = Path(directory)
+            for file in ('identity.json', 'bootstrap.json', 'data-epoch.json', 'tls-cert.pem', 'tls-key.pem'):
+                shutil.copy2(data / file, snapshot / file)
+            shutil.copy2(candidate_config, snapshot / 'config.json')
+            deadline = time.monotonic() + 5
+
+            def check_deadline(*_):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('fixture snapshot timed out')
+
+            src = (data / 'node.sqlite3').as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(src, uri=True, timeout=3)) as source, \
+                    closing(sqlite3.connect(snapshot / 'node.sqlite3', timeout=3)) as target:
+                source.backup(target, pages=32, progress=check_deadline, sleep=0.1)
+            result = subprocess.run(
+                ['docker', 'run', '--rm', '-i', '--network', 'none', '--read-only', '--name', name,
+                 '--tmpfs', '/tmp:rw,nosuid,noexec,mode=1777', '-v', f'{snapshot}:/data',
+                 '--entrypoint', '/opt/vibeface/vibeface-core', image, '--control'],
+                input=json.dumps({'command': 'access', 'data_dir': '/data', 'json': True}),
+                capture_output=True, text=True, timeout=10)
+            if result.returncode:
+                return False
+            reply = json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        with suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        return False
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    return (isinstance(reply, dict) and reply.get('ok') is False
+            and isinstance(reply.get('error'), str) and reply['error'].startswith('data_schema_mismatch: '))
+
+
 def rehearse(output, *, origin_path=None):
     """Rehearse a verified origin for apply, or the prior publication for validation."""
     release_format.require(os.geteuid() == 0 and sys.platform == 'linux',
@@ -470,6 +508,8 @@ def rehearse(output, *, origin_path=None):
             # Reproduce a host whose running old Core now sees the candidate's complete config format.
             candidate = host / 'candidate-state'
             initialize(info['images']['core'], candidate)
+            if rehearsal_schema_mismatch(info['images']['core'], data, candidate / 'config.json', host, project):
+                raise ValueError('rehearsal candidate_upgrade refused: data_schema_mismatch')
             replacement = data / '.config.rehearsal.json'
             shutil.copy2(candidate / 'config.json', replacement)
             os.chown(replacement, 1001, 1001)
