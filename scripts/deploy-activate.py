@@ -221,8 +221,9 @@ def container_info(manifest):
 
 def healthy(manifest):
     container, info = container_info(manifest)
-    require(info['Image'] == manifest['image'] and info['State']['Status'] == 'running'
-            and info['State'].get('Health', {}).get('Status') == 'healthy', 'container is not healthy at the pinned image')
+    require(info['Image'] == manifest['image'], 'container image differs')
+    require(info['State']['Status'] == 'running', 'container is not running')
+    require(info['State'].get('Health', {}).get('Status') == 'healthy', 'container health check has not passed')
     result = json.loads(docker('exec', container, 'python3', '/opt/vibeface/runtime.py', 'health'))
     require(result['status'] == 'running' and result['version'] == manifest['version'], 'running version differs')
     if manifest['role'] in CORE_ROLES:
@@ -241,12 +242,26 @@ def running(manifest):
 
 
 def wait_healthy(manifest):
+    checks = {
+        'deployment has no unique container': 'container_missing',
+        'unexpected Compose container set': 'container_inventory',
+        'container ownership or deployment configuration differs': 'container_ownership',
+        'container image differs': 'container_image',
+        'container is not running': 'container_state',
+        'container health check has not passed': 'container_health',
+        'running version differs': 'running_version',
+        'running identity differs': 'running_identity',
+        'static source differs': 'static_source',
+    }
+    reason = 'status_unavailable'
     for _ in range(45):
         try:
             return healthy(manifest)
-        except (ValueError, KeyError, json.JSONDecodeError):
+        except (ValueError, KeyError) as error:
+            # Error details can contain command output; publish only the diagnostic category.
+            reason = checks.get(str(error), 'status_unavailable')
             time.sleep(2)
-    raise ValueError('new container did not become healthy')
+    raise ValueError(f'new container did not become healthy (last check: {reason})')
 
 
 def stopped(manifest):
@@ -657,6 +672,13 @@ def self_test():
     import io
     import tempfile
     from unittest.mock import patch
+
+    for failure, category in ((ValueError('running identity differs'), 'running_identity'),
+                              (ValueError('untrusted diagnostic detail'), 'status_unavailable')):
+        with patch(__name__ + '.healthy', side_effect=failure) as probe, patch.object(time, 'sleep') as pause:
+            with TestCase().assertRaisesRegex(ValueError, rf'^new container did not become healthy \(last check: {category}\)$'):
+                wait_healthy({})
+            assert probe.call_count == pause.call_count == 45
 
     def saved_archive(path, images=1, tamper=False):
         """Write the OCI layout `docker save` exports; return its config ID, manifest ID and archive digest."""
