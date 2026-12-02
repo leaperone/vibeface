@@ -59,13 +59,13 @@ def export_image(archive, identity, *, smoke=None):
             if smoke is None:
                 return write_archive()
             with ThreadPoolExecutor(max_workers=1) as pool:
-                saved = pool.submit(write_archive)
                 try:
+                    saved = pool.submit(write_archive)
                     smoke()
+                    saved.result()
                 except BaseException:
                     process.kill()
                     raise
-                saved.result()
         finally:
             if process.poll() is None:
                 process.kill()
@@ -617,6 +617,23 @@ def self_test():
                 saving.kill()
                 saving.wait()
 
+    with tempfile.TemporaryDirectory() as directory:
+        saving = popen([sys.executable, '-c', 'import time; time.sleep(5)'], stdout=subprocess.PIPE)
+
+        def join_pool(*_):
+            assert saving.wait(timeout=2) != 0
+
+        try:
+            with patch.object(subprocess, 'Popen', return_value=saving), patch(__name__ + '.ThreadPoolExecutor') as executor:
+                pool = executor.return_value
+                pool.__enter__.return_value.submit.return_value.result.side_effect = KeyboardInterrupt
+                pool.__exit__.side_effect = join_pool
+                with TestCase().assertRaises(KeyboardInterrupt):
+                    export_image(Path(directory) / 'pending.tar.gz', 'fixture', smoke=lambda: None)
+        finally:
+            if saving.poll() is None:
+                saving.kill()
+                saving.wait()
     print('deployment transport, activation receipts and rehearsal self-test passed')
 
 
