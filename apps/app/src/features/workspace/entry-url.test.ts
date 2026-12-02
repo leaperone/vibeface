@@ -11,6 +11,7 @@ import { selectionOwner } from '@vibeface/client/lib/selection.ts'
 import type { GenerationAction } from '@vibeface/client/lib/use-generation-action.ts'
 import { parseChanged } from '@vibeface/client/lib/progress.ts'
 import { connectionPath } from '@vibeface/client/lib/entrances.ts'
+import { warmReconnect } from '@vibeface/client/lib/link.ts'
 import * as workspaceHistory from '@vibeface/client/workspace/history.ts'
 import { completeHistory } from '@vibeface/client/workspace/history-fixture.ts'
 import assert from "node:assert/strict"
@@ -2204,6 +2205,7 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     }
     if (specifier === '@vibeface/client/workspace/history.ts') return workspaceHistory
     if (specifier === '@vibeface/client/lib/entrances.ts') return { connectionPath, ...dependencies[specifier] as object }
+    if (specifier === '@vibeface/client/lib/link.ts') return { warmReconnect, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/workspace/types.ts') return { ...workspaceTypes, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/chat/timeline.ts') return { ...chatTimelineModule, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/chat/presence.ts') return { ...chatPresenceModule, ...dependencies[specifier] as object }

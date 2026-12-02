@@ -15,6 +15,7 @@ import { moodLabel } from "@vibeface/client/avatar/mood.ts"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { entryAddress,entryKey } from "@vibeface/client/lib/node.ts"
 import { connectionPath } from "@vibeface/client/lib/entrances.ts"
+import { warmReconnect } from "@vibeface/client/lib/link.ts"
 import { unreachableText } from "@vibeface/client/lib/transport.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { backTo,tabs } from "@vibeface/client/workspace/home.ts"
@@ -35,8 +36,6 @@ const subscribeWidth = (listener: () => void) => {
   media.addEventListener("change", listener)
   return () => media.removeEventListener("change", listener)
 }
-const warmReconnect = ({ ready, phase, link }: ReturnType<typeof useDevice>) => Boolean(ready && phase === 'reconnecting' && (link.kind === 'connecting' || link.kind === 'offline') && link.attempt <= 1)
-
 /** A lost live channel keeps its screen; only a failed retry needs the offline recovery controls. */
 export function ConnectionNotice() {
   const device = useDevice()
