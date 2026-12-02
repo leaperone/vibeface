@@ -2,6 +2,8 @@
 """Run the independent source self-tests shared by CI and preflight."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 from pathlib import Path
 import shlex
 import subprocess
@@ -9,6 +11,11 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parent.parent
+# These two suites create separate offline release fixtures.
+PARALLEL_RELEASE_CHECKS = (
+    ("scripts/tests/release/test_cli.py",),
+    ("scripts/tests/release/test_publisher.py",),
+)
 CHECKS = (
     ("scripts/verification_harness.py", "--self-test"),
     ("scripts/ci_registry.py", "--self-test"),
@@ -21,8 +28,7 @@ CHECKS = (
     ("scripts/hourly.py", "--self-test"),
     ("scripts/release.py", "self-test"),
     ("scripts/tests/release/test_component_identity.py",),
-    ("scripts/tests/release/test_cli.py",),
-    ("scripts/tests/release/test_publisher.py",),
+    *PARALLEL_RELEASE_CHECKS,
     ("scripts/tests/release/test_source.py",),
     ("scripts/release-dispatch.py", "--self-test"),
     ("scripts/check-release-workflow.py", "--self-test"),
@@ -40,24 +46,46 @@ CHECKS = (
 )
 
 
+def run_check(check, *, capture=False):
+    command = list(check) if check[0] == "node" else [sys.executable, "-B", *check]
+    output = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT} if capture else {}
+    return subprocess.run(command, cwd=ROOT, **output)
+
+
+def report(check, run):
+    print(f"Source self-test: {check[0]}", flush=True)
+    try:
+        result = run()
+    except OSError as error:
+        print(f"Source self-test failed: {check[0]}: {error}", file=sys.stderr)
+        return 1
+    if result.stdout is not None:
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.buffer.flush()
+    if result.returncode:
+        print(f"Source self-test failed: {check[0]} (exit {result.returncode})", file=sys.stderr)
+    return result.returncode
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="list the checks without running them")
-    args = parser.parse_args()
-    for check in CHECKS:
-        if args.list:
+    if parser.parse_args().list:
+        for check in CHECKS:
             print(shlex.join(check))
-            continue
-        print(f"Source self-test: {check[0]}", flush=True)
-        try:
-            command = list(check) if check[0] == "node" else [sys.executable, "-B", *check]
-            subprocess.run(command, cwd=ROOT, check=True)
-        except subprocess.CalledProcessError as error:
-            print(f"Source self-test failed: {check[0]} (exit {error.returncode})", file=sys.stderr)
-            return error.returncode
-        except OSError as error:
-            print(f"Source self-test failed: {check[0]}: {error}", file=sys.stderr)
-            return 1
+        return 0
+
+    for parallel, checks in groupby(CHECKS, PARALLEL_RELEASE_CHECKS.__contains__):
+        if parallel:
+            with ThreadPoolExecutor(max_workers=len(PARALLEL_RELEASE_CHECKS)) as pool:
+                runs = [(check, pool.submit(run_check, check, capture=True)) for check in checks]
+                for check, run in runs:
+                    if status := report(check, run.result):
+                        return status
+        else:
+            for check in checks:
+                if status := report(check, lambda: run_check(check)):
+                    return status
     return 0
 
 
