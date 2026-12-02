@@ -22,7 +22,7 @@ python3 scripts/deploy.py release --service node --tag 'core-v<version>'
 
 将目标与 Tag 前缀一起改为 `app` 或 `www` 可部署对应服务。CLI 的 `release` 派发 `apply=true`；UI 手动运行默认 `apply=false`，会验证、构建容器并演练，不触碰主机。只有 main 能执行生产激活。每个入口固定目标，共用 `deploy-services.yml` 的全局激活锁，后续请求不会取消已在进行的激活。
 
-Node 使用 Core 的 x86_64 Linux 归档。部署前先在 runner 练习上一份完整 Core 到候选版的升级，确认原身份和数据保留，再请求线上 Node 的维护租约、备份与激活。失败遵守原有 journal/回滚流程，不以程序回退代替业务数据恢复。
+Node 使用 Core 的 x86_64 Linux 归档。部署前先在 runner 练习从线上正在运行的 Core（只验证不部署时用上一份完整 Core）到候选版的升级，确认原身份和数据保留，再请求线上 Node 的维护租约、备份与激活。失败遵守原有 journal/回滚流程，不以程序回退代替业务数据恢复。
 
 同一 `DATA_EPOCH` 下的 schema 只能做加法：新增表、索引，或可为空、带常量默认值的列。CI 的 `scripts/schema_additive.py check` 会打印对应 DDL，运维须在部署前用这些语句离线修复已有 Node；演练在旧版初始化的夹具上执行同一修复后再升级，并在日志记录 `Node rehearsal additive_schema_repair`。删除或修改列、约束、索引等非加法变更不能修复，必须提升 `DATA_EPOCH`。
 
