@@ -39,7 +39,7 @@ def image_id(image):
     return value
 
 
-def build(service, tag, output):
+def build(service, tag, output, *, export_archive=True):
     output = Path(output).resolve()
     info = deploy.prepare(service, tag, output)
     images = {}
@@ -77,6 +77,8 @@ def build(service, tag, output):
         else:
             checked(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--entrypoint', 'nginx', identity, '-t'])
             static_smoke(identity, context / 'component', component, info['source_sha'])
+        if not export_archive:
+            continue
         archive = output / f'{component}.image.tar.gz'
         with gzip.open(archive, 'wb', compresslevel=6) as compressed:
             process = subprocess.Popen(['docker', 'save', identity], stdout=subprocess.PIPE)
@@ -293,7 +295,8 @@ def rehearse(output):
     info = json.loads((output / 'deployment.json').read_text())
     previous = deploy.previous(info['tag'])
     if previous:
-        previous = build('node', previous['tag'], output / 'previous')
+        # The rehearsal starts this predecessor directly from the local Docker store.
+        previous = build('node', previous['tag'], output / 'previous', export_archive=False)
     seed = previous or info
     host = Path(tempfile.mkdtemp(dir=output, prefix='rehearsal-'))
     data, tls = host / 'state', host / 'tls'
@@ -553,7 +556,8 @@ def self_test():
                     assert result['identity_and_data_preserved'] is True
                 directory.assert_called_once_with(dir=output, prefix='rehearsal-')
                 if has_previous:
-                    previous_build.assert_called_once_with('node', old['tag'], output / 'previous')
+                    previous_build.assert_called_once_with('node', old['tag'], output / 'previous',
+                                                           export_archive=False)
                     assert initialized == [old['images']['core'], current['images']['core']]
                 else:
                     previous_build.assert_not_called()
