@@ -60,6 +60,15 @@ def environment():
                 SCCACHE_SERVER_UDS=str(LAB / "server.sock"), SCCACHE_CONF=str(LAB / "sccache.conf"))
 
 
+def compile_tree(source):
+    # These guides are staged by offline-docs.py after compilation. Keep all other docs,
+    # including the bridge's embedded codex-app-server.md.
+    return command("git", "ls-tree", "-r", source, "--", "Cargo.lock", "Cargo.toml", ".cargo",
+                   "apps/core", "apps/cli", "crates", "tests/fixtures/delivery-probe", "packages/docs",
+                   "scripts/release-rustflags.py", "rust-toolchain.toml", ".github/actions/setup-rust",
+                   ":(exclude,literal)packages/docs/ci.md", ":(exclude,literal)packages/docs/service-deployments.md")
+
+
 def identity():
     source = command("git", "rev-parse", "HEAD")
     rust = command("rustc", "-vV")
@@ -67,9 +76,7 @@ def identity():
     if (source != os.environ["SOURCE_SHA"] or f"host: {TARGET}" not in rust.splitlines()
             or not re.fullmatch(r"[\d.]+", image)):
         raise ValueError("unexpected package input identity")
-    git_tree = command("git", "ls-tree", "-r", source, "--", "Cargo.lock", "Cargo.toml", ".cargo",
-                       "apps/core", "apps/cli", "crates", "tests/fixtures/delivery-probe", "packages/docs",
-                       "scripts/release-rustflags.py", "rust-toolchain.toml", ".github/actions/setup-rust")
+    git_tree = compile_tree(source)
     jobs = (ROOT/".github/workflows/ci.yml").read_text().split("\n  package-native:\n", 1)[1]
     native = jobs.split("\n  package:\n", 1)[0]
     key = hashlib.sha256(json.dumps((image, rust, git_tree, native, digest(Path(__file__)),
