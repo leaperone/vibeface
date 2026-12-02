@@ -1,6 +1,6 @@
 import { PopoverPanel } from '@/components/arc/popover'
 import { useRouter } from 'expo-router'
-import { ArrowRightLeft, RefreshCw, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
+import { ArrowRightLeft, LoaderCircle, RefreshCw, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
 import { useEffect, useRef, useState } from 'react'
 import { useReducedMotion } from 'react-native-reanimated'
 import { Modal, Pressable, useWindowDimensions, View, type HostInstance } from 'react-native'
@@ -17,8 +17,8 @@ import { cn } from '@/lib/utils'
 
 const looks: Record<Connection['state'], { label: string; icon: LucideIcon; tone: Tone }> = {
   connecting: { label: '连接中', icon: ArrowRightLeft, tone: 'info' },
-  reconnecting: { label: '恢复连接中', icon: RefreshCw, tone: 'neutral' },
-  syncing: { label: '同步中', icon: RefreshCw, tone: 'info' },
+  reconnecting: { label: '恢复连接中', icon: LoaderCircle, tone: 'neutral' },
+  syncing: { label: '同步中', icon: LoaderCircle, tone: 'info' },
   offline: { label: '离线', icon: WifiOff, tone: 'neutral' },
   online: { label: '在线', icon: ShieldCheck, tone: 'success' },
 }

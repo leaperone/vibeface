@@ -308,7 +308,7 @@ function Live({ children }: { children: ReactNode }) {
   }, [shared.synced, networkId, unreadVersion])
 
   const value: Workspace = {
-    networkId, deviceId: me ?? null, session, connection: { ...connection, entry: connection.entry || seen?.entry || '' }, bots, primary, unread, questions, members, conversations, actions,
+    networkId, deviceId: me ?? null, session, connection: { ...connection, state: connection.state === 'online' && (shared.writeNotice || shared.writeState.state === 'aligning') ? 'syncing' : connection.state, entry: connection.entry || seen?.entry || '' }, bots, primary, unread, questions, members, conversations, actions,
   }
   return <SharedContext.Provider value={shared}><WorkspaceProvider value={value}>{children}</WorkspaceProvider></SharedContext.Provider>
 }

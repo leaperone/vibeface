@@ -1,6 +1,6 @@
 import {
   AppWindow, Ban, Bot, CircleAlert, CirclePause, CircleQuestionMark, Crown, FolderOpen, Globe, Hand,
-  Key, Laptop, ListChecks, Lock, MessageSquareShare, MonitorSmartphone, RefreshCw, ScanEye, Settings, ShieldCheck,
+  Key, Laptop, ListChecks, LoaderCircle, Lock, MessageSquareShare, MonitorSmartphone, ScanEye, Settings, ShieldCheck,
   Sparkles, Star,
 } from "lucide-react"
 
@@ -26,7 +26,7 @@ export const terms = {
   folders: { label: "可用文件夹", icon: FolderOpen },
   readOnly: { label: "只读", icon: Lock },
   paused: { label: "已暂停", icon: CirclePause },
-  syncing: { label: "同步中", icon: RefreshCw },
+  syncing: { label: "同步中", icon: LoaderCircle },
   undelivered: { label: "未送达", icon: CircleAlert },
   settings: { label: "设置", icon: Settings },
 } as const
