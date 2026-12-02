@@ -71,7 +71,6 @@ jobs:
 
   quick-check:
     name: Workflow and source checks
-    needs: plan
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -83,18 +82,6 @@ jobs:
           components: rustfmt
       - uses: ./.github/actions/setup-js
         with: {node-version: '22'}
-      - uses: ariga/setup-atlas@d1698c9cc991e6d65a02ce8bb9cd69fba6223cff # v0
-        if: needs.plan.outputs.rust == 'true'
-        with:
-          version: v1.3.0
-      - name: Validate migration files without opening a database
-        if: needs.plan.outputs.rust == 'true'
-        run: atlas migrate validate --dir file://apps/core/migrations
-      - name: Require a DATA_EPOCH bump for non-additive schema changes
-        if: needs.plan.outputs.rust == 'true'
-        env:
-          SCHEMA_BASE: ${{ fromJSON(needs.plan.outputs.plan).coverage_base || 'HEAD^' }}
-        run: python3 -B scripts/schema_additive.py check --base "$SCHEMA_BASE"
       - name: Check workflow, selectors and shell scripts
         run: |
           actionlint_dir=.artifacts/actionlint
@@ -267,7 +254,17 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - uses: ariga/setup-atlas@d1698c9cc991e6d65a02ce8bb9cd69fba6223cff # v0
+        with:
+          version: v1.3.0
+      - name: Validate migration files without opening a database
+        run: atlas migrate validate --dir file://apps/core/migrations
+      - name: Require a DATA_EPOCH bump for non-additive schema changes
+        env:
+          SCHEMA_BASE: ${{ fromJSON(needs.plan.outputs.plan).coverage_base || 'HEAD^' }}
+        run: python3 -B scripts/schema_additive.py check --base "$SCHEMA_BASE"
       - uses: ./.github/actions/setup-rust
         with:
           components: clippy

@@ -197,6 +197,12 @@ def workflow_and_installer():
     quick = re.search(r"(?ms)^  quick-check:\n(.*?)(?=^  \w|\Z)", workflow)[1]
     assert "fetch-depth: 0" in quick, "Release CLI baseline tests require repository history"
     assert quick.count("python3 scripts/check-source.py") == 1
+    rust_check = workflow.split("\n  rust-check:\n", 1)[1].split("\n  rust-fast:\n", 1)[0]
+    assert "needs:" not in quick and "needs.plan" not in quick
+    assert "fetch-depth: 0" in rust_check and "needs.plan.outputs.rust == 'true'" in rust_check
+    for command in ("atlas migrate validate", "schema_additive.py check"):
+        assert command in rust_check and command not in quick
+    assert "coverage_base || 'HEAD^'" in rust_check
     assert all(name in quick for name in ("scripts/verify-delivery-protected.py", "scripts/verify-delivery-restart-observer.py"))
     config = (root / "crates/control/src/lib.rs").read_text()
     protocol, epoch = (re.search(rf"^pub const {name}: u32 = (\d+);$", config, re.M)[1] for name in ("UPDATE_PROTOCOL", "DATA_EPOCH"))
