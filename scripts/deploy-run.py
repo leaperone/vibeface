@@ -328,7 +328,8 @@ def rehearse(output):
             connection.close()
         return ([release_archive.digest(data / name) for name in ('identity.json', 'bootstrap.json', 'data-epoch.json')], bootstrap)
 
-    def activate_fixture(released, expected):
+    def activate_fixture(released, expected, phase):
+        start = time.monotonic()
         identity = released['images']['core']
         if identity not in fixtures:
             container = subprocess.check_output(['docker', 'create', identity], text=True).strip()
@@ -342,13 +343,14 @@ def rehearse(output):
                                  '--image', fixture, '--tag', released['tag'], '--source-sha', released['source_sha'],
                                  '--version', released['version']],
                                 input=json.dumps(config), capture_output=True, text=True)
-        release_format.require(result.returncode == 0, 'rehearsal ' + (result.stderr.strip() or 'activation failed'))
+        release_format.require(result.returncode == 0, f'rehearsal {phase} failed: ' + (result.stderr.strip() or 'activation failed'))
         receipt = json.loads(result.stdout)
         release_format.require(receipt['status'] == expected and receipt['image'] == fixture
                         and receipt['source_sha'] == released['source_sha'] and receipt['version'] == released['version'],
                         'rehearsal receipt differs')
         release_format.require(state() == preserved, 'rehearsal changed the existing Node identity or data')
         receipts.append(receipt['status'])
+        print(f'Node rehearsal {phase} passed in {time.monotonic() - start:.3f}s', file=sys.stderr, flush=True)
 
     try:
         # Initialize with the old binary; only its fixture anchor differs from published bytes.
@@ -366,7 +368,7 @@ def rehearse(output):
         config = {'project': project, 'role': 'node', 'deploy_dir': str(host / 'deploy'),
                   'listen': '0.0.0.0:4792', 'data_dir': str(data), 'tls_dir': str(tls), 'device_id': device,
                   'uid': 1001, 'gid': 1001, 'public_url': public_url}
-        activate_fixture(seed, 'activated')
+        activate_fixture(seed, 'activated', 'predecessor_boot' if previous else 'candidate_first_boot')
         if previous:
             # Reproduce a host whose running old Core now sees the candidate's complete config format.
             candidate = host / 'candidate-state'
@@ -375,8 +377,8 @@ def rehearse(output):
             shutil.copy2(candidate / 'config.json', replacement)
             os.chown(replacement, 1001, 1001)
             os.replace(replacement, data / 'config.json')
-            activate_fixture(info, 'activated')
-        activate_fixture(info, 'already_active')
+            activate_fixture(info, 'activated', 'candidate_upgrade')
+        activate_fixture(info, 'already_active', 'idempotent_verify')
     finally:
         checked(['docker', 'compose', '--project-name', project, '-f', str(ROOT / 'deploy/compose.yaml'), 'down'],
                 env=dict(os.environ, VIBEFACE_IMAGE=seed['images']['core']),
@@ -546,7 +548,9 @@ def self_test():
                 try:
                     result = rehearse(output)
                 except ValueError as error:
-                    assert failure and ('cross-version activation refused' in str(error) or 'identity or data' in str(error))
+                    expected_error = {'activation': 'rehearsal candidate_upgrade failed: fixture cross-version activation refused',
+                                      'data': 'rehearsal changed the existing Node identity or data'}
+                    assert failure and str(error) == expected_error[failure]
                 else:
                     assert failure is None, 'failed upgrade or lost data was accepted'
                     assert result['mode'] == ('upgrade' if has_previous else 'first_release')
