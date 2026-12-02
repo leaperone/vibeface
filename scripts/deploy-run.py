@@ -341,7 +341,7 @@ def production_schema_preflight(origin, info, config, ssh, user):
         raise ValueError(
             f'Node schema preflight refused ({schema_additive.describe(summary)}): the live Node database lacks '
             'the candidate schema and nothing on the host was changed. Apply this DDL in one transaction to '
-            'node.sqlite3 in the Node data directory, then redeploy:\n' + '\n'.join(statements))
+            'node.sqlite3 in the Node data directory as the Node account (never root), then redeploy:\n' + '\n'.join(statements))
     print('Node schema preflight up_to_date', file=sys.stderr, flush=True)
 
 

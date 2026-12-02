@@ -181,6 +181,12 @@ def repair(old_sql, new_sql, derived=(frozenset(), frozenset())):
                 summary['tables'].append(table)
             source = {'columns': target['columns'], 'indexes': {},
                       'constraints': target['constraints']}
+        elif table in derived_tables:
+            # Core only rebuilds a missing projection, so a changed one is dropped instead of altered.
+            if (source['columns'], source['constraints']) != (target['columns'], target['constraints']):
+                statements.append('DROP TABLE `' + table.replace('`', '``') + '`;')
+                summary['tables'].append(table)
+                continue
         elif source['constraints'] != target['constraints']:
             problems.append(f'{table}: CHECK or foreign key constraints changed')
         for column, shape in source['columns'].items():
@@ -203,7 +209,12 @@ def repair(old_sql, new_sql, derived=(frozenset(), frozenset())):
         problems += [f'{table}.{index}: index dropped' for index in source['indexes'] if index not in target['indexes']]
         for index, shape in target['indexes'].items():
             if index in source['indexes']:
-                if source['indexes'][index]['shape'] != shape['shape']:
+                if source['indexes'][index]['shape'] == shape['shape']:
+                    continue
+                if index in derived_indexes:
+                    statements.append('DROP INDEX `' + index.replace('`', '``') + '`;')
+                    summary['indexes'].append(f'{table}.{index}')
+                else:
                     problems.append(f'{table}.{index}: index definition changed')
             elif shape['sql'] is None:
                 if table in old:
@@ -334,6 +345,11 @@ def self_test():
     test.assertEqual(repair(base + lookup, indexed, derived_lookup)[0], ['CREATE INDEX `lookup_at` ON `lookup` (`at`);'])
     test.assertEqual(repair(base, indexed, derived_lookup)[0], [])
     test.assertEqual(repair(base + lookup, indexed, (frozenset({'lookup'}), frozenset({'lookup_at'})))[0], [])
+    # A changed projection is dropped so Core rebuilds it with fresh rows, never altered in place.
+    widened = lookup.replace('NULL, PRIMARY', 'NULL, `seen` text NULL, PRIMARY')
+    test.assertEqual(repair(base + lookup, base + widened, derived_lookup)[0], ['DROP TABLE `lookup`;'])
+    moved = (frozenset({'lookup'}), frozenset({'lookup_at'}))
+    test.assertEqual(repair(indexed, indexed.replace('(`at`)', '(`at`, `id`)'), moved)[0], ['DROP INDEX `lookup_at`;'])
     with closing(load(nullable)) as db:
         test.assertEqual(repair(from_master(master_sql(db)), nullable)[0], [])
     with closing(load(base)) as db:
