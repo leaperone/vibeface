@@ -2073,12 +2073,24 @@ mod tests {
             serde_json::Map::from_iter([("stack".to_owned(), json!("y".repeat(5_000)))]);
     }
 
+    fn pagination_fixture_records() -> i64 {
+        match std::env::var("VIBEFACE_TRIAL_PAGINATION_RECORDS").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("100") => 100,
+            Ok("24") => 24,
+            _ => panic!("invalid pagination benchmark input"),
+        }
+    }
+
     #[test]
     fn read_logs_pages_large_records_by_bytes() -> Result<()> {
-        let dir = log_dir("health-log-pages", 100, |index| index, large)?;
+        let count = pagination_fixture_records();
+        let dir = log_dir("health-log-pages", count, |index| index, large)?;
         let (seen, pages) = read_every_page(&dir)?;
-        assert!(pages > 1, "a page of 100 large records is split");
-        assert_eq!(seen, (0..100).collect::<Vec<_>>());
+        assert!(
+            pages >= 3,
+            "the fixture must cross multiple page boundaries"
+        );
+        assert_eq!(seen, (0..count).collect::<Vec<_>>());
         let first = read_logs(&dir, &json!({"limit":200}))?;
         assert!(first["records"][0]["fields"]["truncated"] == true);
         std::fs::remove_dir_all(dir)?;
@@ -2087,26 +2099,36 @@ mod tests {
 
     #[test]
     fn read_logs_pages_records_of_one_millisecond() -> Result<()> {
-        let dir = log_dir("health-log-same-ms", 100, |_| 5, large)?;
+        let count = pagination_fixture_records();
+        let dir = log_dir("health-log-same-ms", count, |_| 5, large)?;
         let (seen, pages) = read_every_page(&dir)?;
-        assert!(pages > 1);
-        assert_eq!(seen, (0..100).collect::<Vec<_>>());
+        assert!(pages >= 3);
+        assert_eq!(seen, (0..count).collect::<Vec<_>>());
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[test]
     fn read_logs_follows_times_when_the_clock_went_back() -> Result<()> {
-        // Written 0..50 at 100.. and then 50..100 at 0.. after the clock went back.
+        let count = pagination_fixture_records();
+        let split = count / 2;
+        // The second half is written after the clock moves backward.
         let dir = log_dir(
             "health-log-clock",
-            100,
-            |index| if index < 50 { 100 + index } else { index - 50 },
+            count,
+            |index| {
+                if index < split {
+                    100 + index
+                } else {
+                    index - split
+                }
+            },
             large,
         )?;
-        let (seen, _) = read_every_page(&dir)?;
-        let mut expected: Vec<i64> = (50..100).collect();
-        expected.extend(0..50);
+        let (seen, pages) = read_every_page(&dir)?;
+        assert!(pages >= 3);
+        let mut expected: Vec<i64> = (split..count).collect();
+        expected.extend(0..split);
         assert_eq!(seen, expected);
         std::fs::remove_dir_all(dir)?;
         Ok(())
