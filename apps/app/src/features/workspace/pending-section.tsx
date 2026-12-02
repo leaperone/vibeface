@@ -19,7 +19,7 @@ import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Bell,CheckCheck,ChevronRight,CircleX,EyeOff,Settings,X } from 'lucide-react'
 import { useLayoutEffect,useRef,useState } from 'react'
 
-/** 待处理 atop the task page: every card the person acts on in place. Waiting task conversations stay in the task list below; nothing waiting, nothing shown. */
+/** 待处理 atop the home list: every card the person acts on in place; nothing waiting, nothing shown. */
 export function PendingSection() {
   const items = useInbox()
   const workspace = useWorkspace()
@@ -108,7 +108,7 @@ function FailedCard({ item }: { item: Extract<InboxItem, { kind: 'failed' }> }) 
   const device = nodeName(work.target_node, { nodes: workspace.nodes, directory })
   const reason = workFailure(work)
   return <ActionCard icon={CircleX} tone="danger" meta={device}
-    title={<Link to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work.work_id }} search={{ from: 'tasks' }} className="-my-2 flex min-h-11 items-center rounded-control underline-offset-4 hover:underline">{item.title}</Link>}
+    title={<Link to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work.work_id }} search={{ from: 'home' }} className="-my-2 flex min-h-11 items-center rounded-control underline-offset-4 hover:underline">{item.title}</Link>}
     trailing={<ActionButton variant="ghost" label="关掉" disabled={!workspace.writable} action={() => workspace.dismissWork(work.conversation_id, work.work_id)}><X aria-hidden="true" /></ActionButton>}
     actions={fixOnDevice(work) ? <RoutedAction variant="secondary" to="/devices/$deviceId" params={{ deviceId: work.target_node }}><Settings aria-hidden="true" />{fixOnDeviceLabel(device)}</RoutedAction> : undefined}>
     {reason ? <p className="line-clamp-3 text-secondary">{reason}</p> : null}

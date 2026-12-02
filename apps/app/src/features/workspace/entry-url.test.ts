@@ -31,7 +31,7 @@ import * as chatTimelineModule from "@vibeface/client/chat/timeline.ts"
 import * as chatPresenceModule from "@vibeface/client/chat/presence.ts"
 import * as chatRunsModule from "@vibeface/client/chat/runs.ts"
 import type { HistorySection, InputReceipt, InputOptions, InputTarget, ManagerJob, PendingMessage, WorkRecord, WorkspaceChannel, WorkspaceCommand, WorkspaceDomainState, WorkspaceFilter } from "@vibeface/client/workspace/types.ts"
-import { cardState, nodeName, taskGroup } from "@vibeface/client/workspace/labels.ts"
+import { nodeName } from "@vibeface/client/workspace/labels.ts"
 import { botReadiness, inputText, parseArtifactPage, parseConversation, pendingChecks, parseNodes, parseCreateBot, parseBot, formatSize, attachmentName, signedOrder } from "@vibeface/client/workspace/model.ts"
 import { botCopy, folderLabels, folderSetup, placeChanges, projectChoices, projectKey, scheduleName, scheduleTrigger } from "@vibeface/client/workspace/bot-settings.ts"
 import { awaitsAnswer, foldAnswers, ignoredAnswer, projectName, questionOpen, sharedProject, questionParts } from "@vibeface/client/workspace/questions.ts"
@@ -265,13 +265,6 @@ test("works, reply status and pending checks keep their exact shape", () => {
   assert.equal(parsed.works[0].state, "running")
   assert.deepEqual(parsed.works[0].resolved, { provider: "codex", model: null })
   assert.throws(() => parseConversation({ ...context, works: [{ ...work, resolved: undefined }] }), "accepted work requires its frozen selection")
-  const offline = parseNodes({ nodes: [{ device_id: "worker", name: "工作电脑", local: false, online: false, revoked: false }] })
-  assert.equal(cardState(parsed.works[0], offline, { state: "running", outcome: null }), "awaiting_confirmation", "the last overview state cannot make an offline task look active")
-  assert.equal(taskGroup(cardState(parsed.works[0], offline, { state: "running", outcome: null }), false), "attention")
-  assert.equal(cardState(parsed.works[0], [{ ...offline[0], online: true }], { state: "running", outcome: null }), "running")
-  assert.equal(cardState({ ...parsed.works[0], state: "unverified", outcome: "unverified" }, [], { state: "unverified", outcome: "unverified" }), "awaiting_confirmation")
-  assert.equal(cardState({ ...parsed.works[0], outcome: "failed" }, offline, { state: "finished", outcome: "failed" }), "failed")
-  assert.equal(cardState({ ...parsed.works[0], state: "dispatch_waiting" }, offline, { state: "dispatch_waiting", outcome: null }), "dispatch_waiting")
   assert.throws(() => parseConversation({ ...context, works: [{ ...work, state: "waiting_approval" }] }), "approval states are gone")
   assert.equal(parseConversation({ ...context, works: [{ ...work, title: undefined }] }).works[0].title, "", "a dispatch row without a title still parses")
   assert.equal(parsed.messages[0].status, "stopped")
@@ -455,7 +448,6 @@ test("workspace preserves bot and message requests while routing native decision
       if (method === "notifications") return { notifications: unreadNotifications }
       if (method === "questions") return { questions: questionRows }
       if (method === "open_works") return { works: [] }
-      if (method === "workspace_overview") return {}
       if (method === "workspace_state") return { channels: [], tasks: [], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } }
       if (method === "input_receipt") {
         inputReceiptQueries.push(JSON.parse(JSON.stringify(body)))
@@ -975,7 +967,7 @@ test("workspace preserves bot and message requests while routing native decision
     transcript = []
     stored.set("vibeface.ignored-inbox.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", JSON.stringify([""]))
     unreadNotifications = [{ notification_id: "local-note", kind: "manager_attention", text: "看看进展", conversation_id: "chat", target: { kind: "bot_main", bot_id: "bot" } }]
-    render().setView("tasks")
+    render().setView("other")
     await render().refresh()
     render().ignoreNotifications(["local-note"])
     assert.deepEqual(JSON.parse(stored.get("vibeface.ignored-inbox.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? "null"), ["", "local-note"], "ignoring merges the latest local storage from another tab")
@@ -1675,7 +1667,7 @@ test("workspace preserves bot and message requests while routing native decision
         mobile()
         assert.equal(shared.conversationId, 'chat')
         chat.blur()
-        focus('tasks')
+        focus('settings')
         unreadNotifications = [
           { notification_id: 'native-a', kind: 'result', text: 'A 的通知', conversation_id: 'chat', target: { kind: 'bot_main', bot_id: botA.bot_id } },
           { notification_id: 'native-b', kind: 'result', text: 'B 的通知', conversation_id: 'chat-b', target: { kind: 'bot_main', bot_id: botB.bot_id } },
@@ -1684,7 +1676,7 @@ test("workspace preserves bot and message requests while routing native decision
         mobile()
         focus('b/[botId]/work/[workId]')
         await render().refresh()
-        focus('tasks')
+        focus('settings')
         const ackBefore = acknowledgements.length
         focus('b/[botId]')
         await render().refresh()
@@ -1835,7 +1827,7 @@ test("workspace preserves bot and message requests while routing native decision
         assert.equal(render().notifications.some((item) => item.notification_id === 'native-b'), true)
 
         chat.blur()
-        focus('tasks')
+        focus('settings')
         knownBots = [botB]
         await render().refresh()
         const waiting = mobile().actions.open('chat')
@@ -1865,11 +1857,11 @@ test("workspace preserves bot and message requests while routing native decision
         const reading = conversationHold
         const backgrounded = mobile().actions.open('chat')
         backgrounded()
-        focus('tasks')
+        focus('settings')
         reading.resolve({ ...context, scheduler: null, messages: conversationMessages.chat })
         await settleComponent()
         mobile()
-        assert.equal(shared.view, 'tasks', 'a completed read from a blurred chat cannot reactivate the chat view')
+        assert.equal(shared.view, 'other', 'a completed read from a blurred chat cannot reactivate the chat view')
         assert.deepEqual(acknowledgements.slice(ackBefore), ['native-a'])
         conversationHold = null
 
@@ -2196,7 +2188,6 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     if (specifier === '@/lib/qr-code') return loadQr(fileURLToPath(new URL('../../lib/qr-code.ts', import.meta.url)))
     if (specifier === 'qrcode-generator') return dependencies[specifier] ?? qrcode
     if (specifier === '@/components/arc/routed-action') return { RoutedAction: 'Link', ActionLink: 'a' }
-    if (specifier === '@/components/arc/task-run-summary') return { TaskRunSummary: function TaskRunSummary() {} }
     if (path.includes('/mobile/') && specifier === '@/components/arc/input') return { Input: 'TextInput' }
     if (path.includes('/mobile/') && specifier === '@/components/arc/textarea') return { Textarea: 'TextInput' }
     if (path.includes('/mobile/') && specifier === '@/components/arc/chat') return { ComposerInput: 'TextInput', ComposerPanel: 'ComposerPanel', MessageBubble: 'View' }
@@ -2207,8 +2198,8 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
       const override = dependencies[specifier]
       return { ...workspaceModel, ...(typeof override === 'object' && override !== null ? override : {}) }
     }
-    if (specifier === '@vibeface/client/workspace/overview-policy.ts' || specifier === '@vibeface/client/workspace/presentation.ts') {
-      const filename = fileURLToPath(new URL(`../../../../../packages/client/src/workspace/${specifier.endsWith('overview-policy.ts') ? 'overview-policy' : 'presentation'}.ts`, import.meta.url))
+    if (specifier === '@vibeface/client/workspace/presentation.ts') {
+      const filename = fileURLToPath(new URL('../../../../../packages/client/src/workspace/presentation.ts', import.meta.url))
       return loadComponentModule(filename)
     }
     if (specifier === '@vibeface/client/workspace/history.ts') return workspaceHistory
@@ -3300,7 +3291,7 @@ const paritySnapshot = (value: unknown) => value === null ? null : parseConversa
 const parityShared = () => ({
   ...historyActions, generation: 1, isCurrent: () => true, synced: true, connectionOnline: true, conversationId: 'chat', data: paritySnapshot(context),
   bots: [parityBot], selectedBot: parityBot, nodes: [parityNode], openWorks: [{ ...parityWork(), conversation_id: 'chat' }],
-  overview: workspaceModel.parseWorkspaceOverview({}), questions: [] as ReturnType<typeof parseConversation>['questions'], answered: {} as Record<string, string>, liveProgress: [], writable: true,
+  questions: [] as ReturnType<typeof parseConversation>['questions'], answered: {} as Record<string, string>, liveProgress: [], writable: true,
   writeState: { state: 'writable' as const, conflicts: [] }, notifications: [], ignoredNotifications: new Set<string>(), pendingMessages: [], canSaveMessages: true, workspaceState: null as WorkspaceDomainState | null,
   setView(_view: string) {}, selectBot: async (_bot: typeof parityBot) => {}, interruptWork: async (_work: string) => {}, sendMessage: async () => true,
   async readWork(input: { conversation_id: string; work_id: string }) {
@@ -3453,45 +3444,6 @@ test('both pending input controls retry only a matching safe refusal and keep al
       await press('不再发送'); assert.deepEqual(closed, ['original', 'original', 'original'])
       pending = { ...accepted, delivery: 'saved', receipt: undefined, rejected: undefined, rejection_code: undefined }
       assert.ok(button('不再发送'), 'a later saved input can be discarded before an unknown earlier input is retried')
-    } finally { app.close() }
-  }
-})
-
-test('new task creation uses the displayed default Bot after the catalog loads and the Bot filter changes', async () => {
-  for (const mode of ['cold', 'filter']) {
-    const other = { ...parityBot, bot_id: 'other', conversation_id: 'other-chat', name: '另一个 Bot' }
-    const commands: unknown[] = []
-    const shared = { ...parityShared(), bots: [] as ReturnType<typeof parseBot>[], selectedBot: undefined,
-      workspaceCommand: async (command: unknown) => { commands.push(command); return { tasks: [{ task_id: 'created-task', revision: 1 }] } },
-      sendMessage: async () => true,
-    }
-    let botId: string | undefined
-    if (mode === 'filter') { shared.bots = [parityBot, other]; botId = parityBot.bot_id }
-    const app = componentHarness('./workspace-tasks.tsx', {
-      '@vibeface/client/workspace/context.tsx': { useWorkspace: () => shared }, '@vibeface/client/workspace/storage.ts': { newId: () => 'created-task' },
-      '@/components/arc/product-kit': new Proxy({ useAction: () => ({ busy: null, error: null, run: async (_key: string, action: () => Promise<void>) => action() }) }, { get: (value, name) => (value as Record<string | symbol, unknown>)[name] ?? String(name) }),
-    }, {}, 'CreateWorkspaceTask')
-    const render = () => app.render('CreateWorkspaceTask', { open: true, onOpenChange() {}, botId })
-    const owner = () => String(render().find(({ type }) => type === 'Select')?.props.value).slice(4)
-    try {
-      if (mode === 'cold') {
-        assert.equal(owner(), '')
-        const empty = render().find(({ type }) => type === 'Select')
-        assert.equal(empty?.props.value, '', 'required selection stays empty until a Bot is available')
-        assert.equal(empty?.props.required, true)
-        assert.deepEqual(JSON.parse(JSON.stringify(empty?.props.options)), [])
-        shared.bots = [parityBot]
-      }
-      else { assert.equal(owner(), parityBot.bot_id); botId = other.bot_id; render() }
-      const expected = mode === 'cold' ? parityBot.bot_id : other.bot_id
-      assert.equal(owner(), expected, 'the visible default is also the command owner without changing the select')
-      const fields = render()
-      fields.find(({ type }) => type === 'Input')?.props.onChange?.({ currentTarget: { value: '检查界面' } })
-      fields.find(({ type }) => type === 'Textarea')?.props.onChange?.({ currentTarget: { value: '检查当前界面的操作' } })
-      const submit = render().find(({ type }) => type === 'form')?.props.onSubmit
-      assert.ok(submit); submit({ preventDefault() {} }); await settleComponent()
-      assert.equal(commands.length, 1)
-      assert.equal((commands[0] as { owner_bot: string }).owner_bot, expected)
     } finally { app.close() }
   }
 })
@@ -4062,7 +4014,6 @@ test('chat task history keeps completed and unknown records while counting only 
     assert.equal(badge(), true, 'the unverifiable work needs the person')
 
     assert.equal(render().filter(({ type, props }) => type === 'Link' && props.to === '/b/$botId/work/$workId').length, 4, 'history includes completed, missing-origin and uncertain execution records')
-    assert.equal(render().filter(({ type, props }) => type === 'Link' && props.to === '/tasks').length, 1, 'task conversations have a separate navigation entry')
     assert.match(componentText(render()), /已完成/)
     assert.match(componentText(render()), /待确认/)
     assert.equal(app.render('TaskIcon', { state: 'unknown', stale: false }).some(({ type }) => type === 'CircleQuestionMark'), true)
@@ -4107,7 +4058,7 @@ test('the retained conversation only mounts task history on its exact chat route
   const active = () => app.render('WorkspaceShell', { children: null, conversation: 'ConversationScreen' }).find(({ type }) => type === 'ConversationScreen')?.props.active
   try {
     assert.equal(active(), true)
-    for (const route of ['/b/bot/work/work', '/devices', '/tasks', '/b/missing']) { pathname = route; assert.equal(active(), false, route) }
+    for (const route of ['/b/bot/work/work', '/devices', '/tasks/t1', '/b/missing']) { pathname = route; assert.equal(active(), false, route) }
     pathname = '/b/bot'
     assert.equal(active(), true)
   } finally { app.close() }
@@ -4136,437 +4087,6 @@ test('closing task detail restores a connected opener or the persistent workspac
     }
     assert.deepEqual(focused, ['detail', 'history-link', 'detail', 'main', 'detail', 'main'])
   } finally { app.close() }
-})
-
-const taskOverviewUi = {
-  '@vibeface/client/lib/errors.ts': errors,
-  '@/lib/utils': { cn: (...values: unknown[]) => values.filter(Boolean).join(' ') },
-  '@/components/kit': { providerIcons: { codex: 'CodexIcon' } },
-}
-function taskOverviewHarness(
-  platform: string, shared: ReturnType<typeof parityShared>, dependencies: Record<string, unknown>,
-  inbox: () => unknown[] = () => [],
-) {
-  const app = componentHarness(platform === 'web' ? './tasks-overview.tsx' : '../../../../../apps/mobile/src/features/home/tasks.tsx', {
-    '@vibeface/client/workspace/context.tsx': { useWorkspace: () => shared }, '@/data/live': { useLive: () => shared, useInbox: inbox },
-    '@/data/context': { useWorkspace: () => ({ bots: shared.bots }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
-    '@vibeface/client/workspace/labels.ts': taskLabels, '@vibeface/client/workspace/model.ts': workspaceModel, '@vibeface/client/workspace/questions.ts': workspaceQuestions,
-    './inbox': { useInbox: inbox }, './workspace-shell': { useCreateBot: () => () => {} },
-    ...dependencies,
-  })
-  return {
-    app,
-    render: () => {
-      const elements = app.render(platform === 'web' ? 'TasksOverview' : 'TasksScreen')
-      // The native rows come from the list's renderItem, which no renderer calls here.
-      for (const { props } of elements.filter(({ type }) => type === 'FlatList')) (props.data as unknown[]).forEach((item, index) => (props.renderItem as (info: unknown) => unknown)({ item, index }))
-      return elements
-    },
-    cardName: platform === 'web' ? 'TaskOverviewCard' : 'TaskRow',
-    mastheadName: platform === 'web' ? 'TaskRunSummary' : 'MobileMasthead',
-  }
-}
-
-test('task overview waits for its first task read and simplifies only globally empty loaded records', async () => {
-  let reads = 0, creates = 0
-  const shared = { ...parityShared(), openWorks: [], data: null, synced: false, readWorkspaceState: async () => { reads++; return { channels: [], tasks: [], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } } } }
-  let inbox: unknown[] = [{ kind: 'setup', key: 'setup', title: '设置运行 Bot 的设备' }]
-  shared.overview = workspaceModel.parseWorkspaceOverview({ consistency: 'partial', coverage: { source: 'workspace_overview', truncated: true, omitted_tasks: 1 } })
-  const { app, render } = taskOverviewHarness('web', shared, { ...taskOverviewUi, './workspace-shell': { useCreateBot: () => () => { creates++ } } }, () => inbox)
-  const named = (name: string) => render().find(({ type }) => typeof type === 'function' && type.name === name)
-  const content = () => render().find(({ type, props }) => type === 'div' && Array.isArray(props.children) && props.children.some((child: { type?: unknown }) => child?.type === 'WorkspaceTasks'))!
-  const pending = () => render().find(({ type, props }) => type === 'div' && (props.children as { type?: unknown })?.type === 'PendingSection')!
-  try {
-    assert.equal(content().props.className, 'hidden', 'an initial skeleton replaces the still-mounted task content')
-    assert.equal(render().some(({ type }) => type === 'WorkspaceTasks'), true, 'the hidden task component still owns the first read and its draft')
-    assert.equal(render().some(({ type }) => type === 'PendingSection'), true)
-    assert.equal(pending().props.className, 'hidden', 'ordinary setup feedback appears with the completed first read, without pushing the loading region down')
-    assert.equal(named('WorkspaceEmpty'), undefined)
-    assert.match(componentText(render()), /正在读取当前连接的任务/)
-    assert.match(componentText(render()), /当前连接尚未完成首读/)
-    shared.synced = true
-    assert.equal(content().props.className, 'hidden', 'overview sync alone does not prove the task conversations are empty')
-    const failure = new Error('任务首读失败')
-    ;(render().find(({ type }) => type === 'WorkspaceTasks')!.props.onReadError as (cause: unknown) => void)(failure)
-    const error = render().find(({ type }) => type === 'InlineError')!.props
-    assert.equal(error.error, failure, 'first-read failure is actionable outside the hidden task body')
-    assert.equal(pending().props.className, 'contents', 'a failed first read immediately releases known reminders and recovery actions')
-    assert.match(componentText(render()), /任务还没读到/)
-    ;(error.action as unknown as { onClick: () => void }).onClick()
-    await settleComponent()
-    assert.equal(reads, 1)
-    shared.workspaceState = { channels: [], tasks: [], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } }
-    assert.equal(content().props.className, 'contents')
-    assert.equal(pending().props.className, 'contents')
-    assert.equal(named('TaskRunSummary'), undefined, 'a setup reminder does not require three all-zero task metrics')
-    assert.equal(named('TaskFilters'), undefined)
-    assert.equal(named('WorkspaceEmpty'), undefined, 'WorkspaceTasks owns the single empty message and new-task entry')
-    assert.equal(render().filter(({ type }) => type === 'WorkspaceTasks').length, 1)
-    assert.equal(render().some(({ type }) => type === 'PendingSection'), true, 'the setup reminder stays mounted')
-    assert.match(componentText(render()), /部分记录，不代表全部任务/)
-    assert.match(componentText(render()), /总览已截断/)
-    assert.match(componentText(render()), /本次总览未返回 1 项任务/)
-    shared.connectionOnline = false
-    assert.match(componentText(render()), /连接已断开，显示最近记录/)
-    inbox = [{ kind: 'undelivered', message: { message_id: 'unknown', delivery: 'unknown' } }]
-    assert.ok(named('TaskRunSummary'), 'an unknown input keeps the full task surface and PendingSection')
-    assert.ok(named('TaskFilters'))
-    inbox = []
-    shared.bots = []
-    const newBot = render().find(({ type, props }) => type === 'Button' && elementText(props.children) === '新 Bot')
-    assert.ok(newBot)
-    newBot.props.onClick!()
-    assert.equal(creates, 1, 'the first Bot remains creatable when no Bot can receive a task')
-  } finally { app.close() }
-})
-
-test('task overview recovers workspace first-read failure even after the task projection read succeeded', async () => {
-  let refreshes = 0, taskReads = 0
-  const state: WorkspaceDomainState = { channels: [], tasks: [], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } }
-  const failure = { text: '读取最新内容：nodes 首读失败' }
-  const shared = {
-    ...parityShared(), openWorks: [] as ReturnType<typeof parityShared>['openWorks'], data: null, synced: false, nodesRead: false, workspaceState: state,
-    error: failure as typeof failure | null,
-    refresh: async (): Promise<void> => { refreshes++; shared.synced = true },
-    readWorkspaceState: async () => { taskReads++; return state },
-  }
-  const inbox = () => [{ kind: 'setup', key: 'setup', title: '设置运行 Bot 的设备' }]
-  const { app, render } = taskOverviewHarness('web', shared, taskOverviewUi, inbox)
-  const content = () => render().find(({ type, props }) => type === 'div' && Array.isArray(props.children) && props.children.some((child: { type?: unknown }) => child?.type === 'WorkspaceTasks'))!
-  const pending = () => render().find(({ type, props }) => type === 'div' && (props.children as { type?: unknown })?.type === 'PendingSection')!
-  try {
-    const error = render().find(({ type }) => type === 'InlineError')!.props
-    assert.equal(error.error, failure.text)
-    assert.equal(render().some(({ props }) => props['aria-busy'] === true), false, 'a failed prerequisite is not an indefinitely busy first read')
-    assert.equal(render().some(({ type }) => type === 'Skeleton'), false)
-    assert.equal(pending().props.className, 'contents', 'known reminders remain available when the workspace first read failed')
-    assert.equal(content().props.className, 'hidden', 'an empty task projection cannot establish global readiness by itself')
-    ;(error.action as unknown as { onClick: () => void }).onClick()
-    await settleComponent()
-    assert.equal(refreshes, 1, 'retry rereads the nodes, bots, overview and conversation prerequisites')
-    assert.equal(taskReads, 0, 'retry does not merely reread the already successful task projection')
-    assert.equal(shared.error, failure, 'the real workspace retains its global toast object after a successful refresh')
-    assert.equal(content().props.className, 'contents')
-    assert.equal(render().some(({ type }) => type === 'InlineError'), false, 'successful sync suppresses the stale prerequisite failure')
-    shared.synced = false
-    shared.openWorks = [{ ...parityWork({ state: 'unverified', outcome: 'unverified' }), conversation_id: 'chat' }]
-    assert.equal(content().props.className, 'contents', 'known unknown work remains visible while the first read needs recovery')
-    assert.equal(pending().props.className, 'contents')
-    assert.equal(render().some(({ type }) => typeof type === 'function' && type.name === 'TaskOverviewCard'), true)
-    assert.equal(render().find(({ type }) => type === 'InlineError')?.props.error, failure.text, 'prerequisite recovery remains persistent beside the known work')
-  } finally { app.close() }
-})
-
-test('task overview ignores a failed refresh completion from a replaced generation', async () => {
-  const held = pendingResult()
-  const state: WorkspaceDomainState = { channels: [], tasks: [], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } }
-  const shared = { ...parityShared(), openWorks: [], data: null, synced: false, workspaceState: state,
-    error: { text: '旧连接首读失败' } as { text: string } | null, refresh: () => held.promise,
-  }
-  const { app, render } = taskOverviewHarness('web', shared, taskOverviewUi)
-  try {
-    const error = render().find(({ type }) => type === 'InlineError')!.props
-    ;(error.action as unknown as { onClick: () => void }).onClick()
-    shared.generation++
-    shared.error = null
-    render()
-    held.reject(new Error('旧连接重读失败'))
-    await settleComponent()
-    assert.equal(render().find(({ type }) => type === 'InlineError')?.props.error, null)
-    assert.equal(render().some(({ type }) => type === 'Skeleton'), true, 'the new connection keeps its own first-read state')
-  } finally { app.close() }
-})
-
-test('task overview keeps filters for completed business history and empty filter results', () => {
-  const state = workspaceModel.parseWorkspaceState({ channels: [], tasks: [{ task_id: 'completed-task', root_task_id: 'completed-task', owner_bot: parityBot.bot_id, title: '已完成的业务任务', state: 'completed', revision: 1, request: '检查项目', expected_result: '交付结果', source_events: [], dependencies: [], reply_only: false, action: 'continue', request_event: 'request', event_hash: 'event', created_at_ms: 1, updated_at_ms: 2 }], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
-  const other = { ...parityBot, bot_id: 'other', conversation_id: 'other-chat', name: '另一个 Bot' }
-  const shared = { ...parityShared(), openWorks: [] as ReturnType<typeof parityShared>['openWorks'], data: null, bots: [parityBot, other], workspaceState: state, nodesRead: false, error: null as { text: string } | null }
-  let inbox: unknown[] = []
-  const { app, render } = taskOverviewHarness('web', shared, taskOverviewUi, () => inbox)
-  const named = (name: string) => render().find(({ type }) => typeof type === 'function' && type.name === name)
-  const content = () => render().find(({ type, props }) => type === 'div' && Array.isArray(props.children) && props.children.some((child: { type?: unknown }) => child?.type === 'WorkspaceTasks'))!
-  const pending = () => render().find(({ type, props }) => type === 'div' && (props.children as { type?: unknown })?.type === 'PendingSection')!
-  try {
-    shared.synced = false
-    assert.equal(content().props.className, 'hidden', 'saved nonempty tasks do not bypass first-read staging and paint count placeholders')
-    inbox = [{ kind: 'setup', key: 'setup', title: '设置运行 Bot 的设备' }]
-    assert.equal(pending().props.className, 'hidden', 'a late setup reminder stays in the same first-read reveal as the saved task body')
-    shared.nodesRead = true
-    assert.equal(content().props.className, 'contents', 'the completed task snapshot remains readable while unrelated conversation reads or write alignment keep synced false')
-    assert.equal(pending().props.className, 'contents')
-    shared.nodesRead = false
-    shared.error = { text: '首读失败' }
-    assert.equal(content().props.className, 'contents', 'a failed first read releases known history instead of hiding it indefinitely')
-    assert.equal(pending().props.className, 'contents')
-    shared.error = null
-    shared.connectionOnline = false
-    assert.equal(content().props.className, 'contents', 'offline readers keep their known records')
-    shared.connectionOnline = true
-    shared.synced = true
-    assert.equal(content().props.className, 'contents')
-    assert.ok(named('TaskRunSummary'), 'completed task history prevents the global-empty shortcut')
-    assert.ok(named('TaskFilters'))
-    assert.equal(named('WorkspaceEmpty'), undefined, 'completed business tasks count as real content under all tasks')
-    const filters = named('TaskFilters')!.props
-    ;(filters.onFilter as (value: string) => void)('attention')
-    ;(filters.onBotFilter as (value: string) => void)(other.bot_id)
-    assert.ok(named('TaskRunSummary'))
-    assert.ok(named('TaskFilters'), 'a no-match state retains controls for recovery')
-    assert.equal(named('WorkspaceEmpty')?.props.title, '没有符合筛选的任务')
-    assert.equal(render().find(({ type }) => type === 'WorkspaceTasks')?.props.botFilter, other.bot_id)
-    assert.equal(render().find(({ type }) => type === 'WorkspaceTasks')?.props.filter, 'attention')
-    assert.equal(render().find(({ type }) => type === 'WorkspaceTasks')?.props.showEmpty, false, 'the parent owns the only no-match empty message')
-    const noMatch = named('WorkspaceEmpty')!
-    assert.equal(typeof noMatch.type, 'function')
-    const emptyState = (noMatch.type as (props: unknown) => { props: { action: { props: { children: string; onClick: () => void } } } })(noMatch.props)
-    assert.equal(emptyState.props.action.props.children, '清除筛选')
-    emptyState.props.action.props.onClick()
-    assert.equal(named('TaskFilters')?.props.filter, 'all')
-    assert.equal(named('TaskFilters')?.props.botFilter, 'all')
-    assert.equal(named('WorkspaceEmpty'), undefined, 'clearing filters restores the retained completed task')
-    ;(filters.onFilter as (value: string) => void)('attention')
-    ;(filters.onBotFilter as (value: string) => void)(other.bot_id)
-    shared.workspaceState = { ...state, tasks: [] }
-    shared.openWorks = [{ ...parityWork({ state: 'finished', outcome: 'completed' }), conversation_id: 'chat' }]
-    assert.ok(named('TaskFilters'), 'history retained outside the current Bot and state filters still prevents global emptiness')
-    assert.equal(named('WorkspaceEmpty')?.props.title, '没有符合筛选的任务')
-    shared.openWorks = []
-    shared.overview = workspaceModel.parseWorkspaceOverview({
-      bots: [parityBot, other],
-      tasks: [{ item_id: 'remote-work', kind: 'work', work_id: 'remote-work', conversation_id: parityBot.conversation_id, bot: parityBot, target_node: parityNode.device_id, state: 'running', title: '远端任务' }],
-    })
-    assert.ok(named('TaskFilters'), 'a remote-only task belonging to another Bot still prevents global emptiness')
-    assert.equal(named('WorkspaceEmpty')?.props.title, '没有符合筛选的任务')
-  } finally { app.close() }
-})
-
-test('task conversations distinguish first use from filter no-match and can defer empty feedback to the overview', () => {
-  const state: WorkspaceDomainState = { channels: [], tasks: [], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } }
-  const workspace = { ...parityShared(), workspaceState: state, readWorkspaceState: async () => state }
-  const app = componentHarness('./workspace-tasks.tsx', { '@vibeface/client/workspace/context.tsx': { useWorkspace: () => workspace } })
-  try {
-    assert.match(componentText(app.render('WorkspaceTasks')), /还没有任务对话/)
-    const filtered = app.render('WorkspaceTasks', { filter: 'working' })
-    assert.match(componentText(filtered), /没有符合筛选的任务对话/)
-    assert.doesNotMatch(componentText(filtered), /还没有任务对话/)
-    const delegatedEmpty = app.render('WorkspaceTasks', { filter: 'working', showEmpty: false })
-    assert.doesNotMatch(componentText(delegatedEmpty), /没有符合筛选|还没有任务对话/)
-    assert.match(componentText(delegatedEmpty), /新任务/, 'the task creator stays mounted and usable while its result message is composed by the parent')
-    assert.equal(delegatedEmpty.some(({ type }) => typeof type === 'function' && type.name === 'CreateWorkspaceTask'), true)
-  } finally { app.close() }
-})
-
-test('background task activity uses readable purpose, status and device names with raw IDs only in optional details', () => {
-  const trigger = 'message:' + 'f'.repeat(80), source = 'd'.repeat(80)
-  const activity = { kind: 'turn', job: { state: 'queued', trigger, source_node: source } }
-  const app = componentHarness('./tasks-overview.tsx', { '@vibeface/client/workspace/labels.ts': taskLabels }, {}, 'TurnActivity')
-  const lookup = { nodes: [{ ...parityNode, device_id: source, name: '工作电脑' }], directory: null }
-  const render = () => app.render('TurnActivity', { activity, lookup })
-  const primary = () => {
-    const body = render().find(({ type }) => type === 'RecordBody')!.props.children as { type: unknown; props: unknown }[]
-    return elementText(body.filter((child) => child?.type !== 'Details'))
-  }
-  try {
-    assert.match(primary(), /处理消息.*排队中.*工作电脑/)
-    assert.doesNotMatch(primary(), /queued|message:|ffff|dddd|等待名额|机器繁忙/)
-    const elements = render()
-    const details = elements.find(({ type }) => type === 'Details')!
-    assert.equal(details.props.label, '技术详情')
-    assert.equal(details.props.open, undefined)
-    assert.match(elementText(details.props.children), new RegExp(trigger))
-    assert.match(elementText(details.props.children), new RegExp(source))
-    assert.match(String(details.props.className), /overflow-wrap:anywhere/)
-    assert.match(String(elements.find(({ type }) => type === 'RecordBody')?.props.className), /min-w-0.*overflow-wrap:anywhere/)
-    lookup.nodes = []
-    assert.match(primary(), /来源设备 · 未知设备/)
-    assert.doesNotMatch(primary(), new RegExp(source))
-    for (const [prefix, purpose] of [['task:', '推进任务'], ['schedule:', '定时工作'], ['unknown:', '后台工作']]) {
-      activity.job.trigger = prefix + 'f'.repeat(80)
-      activity.job.state = 'unknown'
-      assert.match(primary(), new RegExp(purpose + '.*状态未知'))
-    }
-  } finally { app.close() }
-})
-
-test('both task overviews preserve known records, show their coverage and only navigate cross-Bot program checks', () => {
-  for (const platform of ['web', 'native']) {
-    const shared = parityShared()
-    shared.openWorks = Array.from({ length: 257 }, (_, index) => ({ ...parityWork({ work_id: `work-${index}`, prompt: `完整请求 ${index}` }), conversation_id: 'chat' }))
-    shared.overview = workspaceModel.parseWorkspaceOverview({
-      bots: [parityBot, { bot_id: 'other', conversation_id: 'other-chat', name: '另一个 Bot' }],
-      tasks: shared.openWorks.slice(0, 256), truncated: true, consistency: 'partial', checks: [{ check_id: 'other-process', conversation_id: 'other-chat', trigger: 'message:remote' }],
-      coverage: { source: 'workspace_overview', truncated: true, omitted_tasks: 1, omitted_questions: 2, remote_owners: [{ owner: 'remote', reason: 'remote_scheduler_not_queried' }] },
-    })
-    const { app, render, cardName, mastheadName } = taskOverviewHarness(platform, shared, taskOverviewUi)
-    try {
-      let elements = render()
-      const cards = elements.filter(({ type }) => typeof type === 'function' && type.name === cardName)
-      assert.equal(cards.length, 257, `${platform} keeps the row outside the bounded overview`)
-      assert.equal((cards[256].props.work as WorkRecord).prompt, '完整请求 256')
-      assert.match(componentText(elements), /总览已截断/)
-      assert.match(componentText(elements), /本次总览未返回 1 项任务/)
-      assert.match(componentText(elements), /本次总览未返回 2 项问题/)
-      assert.match(componentText(elements), /尚未读取其他设备的后台工作/)
-      assert.doesNotMatch(componentText(elements), /未返回 0 项/)
-      assert.equal(elements.some(({ type }) => type === 'ConfirmCard'), false, 'another Bot program check cannot settle against the active conversation')
-      assert.equal(nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard']).some(({ type, props }) => type === 'Link' && (platform === 'web' ? (props.params as { botId?: string })?.botId === 'other' : props.href === '/b/other')), true)
-      shared.nodes = [{ ...parityNode, online: false }]
-      elements = render()
-      assert.equal(elements.find(({ type }) => typeof type === 'function' && type.name === mastheadName)?.props.attention, 258)
-      const offlineCard = elements.find(({ type }) => typeof type === 'function' && type.name === cardName)
-      assert.ok(offlineCard && typeof offlineCard.type === 'function')
-      assert.match(componentText(offlineCard.type(offlineCard.props)), /待确认/)
-      shared.nodes = [parityNode]
-      shared.connectionOnline = false
-      elements = render()
-      const staleCard = elements.find(({ type }) => typeof type === 'function' && type.name === cardName)
-      assert.ok(staleCard && typeof staleCard.type === 'function')
-      assert.match(componentText(staleCard.type(staleCard.props)), /状态未知/)
-      shared.synced = false
-      shared.openWorks = []
-      shared.overview = workspaceModel.parseWorkspaceOverview({})
-      elements = render()
-      assert.equal(elements.find(({ type }) => typeof type === 'function' && type.name === mastheadName)?.props.working, null)
-      assert.doesNotMatch(componentText(elements), /没有未完成的任务/)
-      shared.synced = true
-      shared.connectionOnline = true
-      elements = render()
-      assert.equal(elements.find(({ type }) => typeof type === 'function' && type.name === mastheadName)?.props.working, 0)
-      const empty = elements.find(({ type }) => typeof type === 'function' && type.name === (platform === 'web' ? 'WorkspaceEmpty' : 'MobileEmpty'))
-      if (platform === 'web') assert.equal(empty, undefined, 'Web waits for WorkspaceTasks first read before claiming no tasks')
-      else { assert.ok(empty && typeof empty.type === 'function'); assert.match(componentText(empty.type(empty.props)), /当前记录没有未完成的任务/) }
-      assert.equal(elements.some(({ type }) => type === 'PendingSection'), true, `${platform} keeps 待处理 atop the task page`)
-      shared.openWorks = ['assigned', 'orphan'].map((work_id) => ({ ...parityWork({ work_id }), conversation_id: parityBot.conversation_id }))
-      const assignment = { started_revision: 1, bot_id: parityBot.bot_id, execution_node: parityNode.device_id, bot_owner_epoch: 1, basis: {}, resource_roots: [], automatic: false, state: 'accepted', event_hash: 'assignment-event', created_at_ms: 1 }
-      shared.workspaceState = workspaceModel.parseWorkspaceState({
-        channels: [], inputs: [], coverage: { limit: 128, truncated: false },
-        tasks: [{ task_id: 'task', root_task_id: 'task', owner_bot: parityBot.bot_id, title: '业务任务', request: '核对项目', expected_result: '结论', source_events: [], dependencies: [], reply_only: false, revision: 1, action: 'continue', request_event: 'request', event_hash: 'event', created_at_ms: 1, updated_at_ms: 2, state: 'running' }],
-        assignments: [
-          { ...assignment, assignment_id: 'assigned', work_id: 'assigned', task_id: 'task' },
-          { ...assignment, assignment_id: 'orphan', work_id: 'orphan', task_id: 'not-loaded' },
-        ],
-      })
-      elements = render()
-      assert.deepEqual(elements.filter(({ type }) => typeof type === 'function' && type.name === cardName).map(({ props }) => (props.work as WorkRecord).work_id), ['orphan'])
-      assert.equal(elements.find(({ type }) => typeof type === 'function' && type.name === mastheadName)?.props.working, 2, `${platform} counts the business task and independent work once each`)
-    } finally { app.close() }
-  }
-})
-
-test('both task overviews recover bounded Bot identities only from the current complete catalog', () => {
-  for (const platform of ['web', 'native']) {
-    const bots = Array.from({ length: 257 }, (_, index) => ({ ...parityBot, bot_id: `bot-${index + 1}`, conversation_id: `chat-${index + 1}`, name: `项目 Bot ${index + 1}` }))
-    const shared = { ...parityShared(), conversationId: 'chat-1', bots, openWorks: [], overview: workspaceModel.parseWorkspaceOverview({ bots: bots.slice(0, 256), checks: [{ check_id: 'only-check', conversation_id: 'chat-257', trigger: 'message:one' }], truncated: true }) }
-    const { app, render } = taskOverviewHarness(platform, shared, {
-      '@/components/kit': { providerIcons: {} },
-    })
-    const opens = (elements: ReturnType<typeof render>, botId = 'bot-257') => nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard']).some(({ type, props }) => type === 'Link' && (platform === 'web' ? (props.params as { botId?: string })?.botId === botId : props.href === `/b/${botId}`))
-    try {
-      let elements = render()
-      assert.match(componentText(nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard'])), /项目 Bot 257/)
-      assert.equal(opens(elements), true, `${platform} keeps the only navigation for the Bot outside overview.bots`)
-      assert.doesNotMatch(componentText(nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard'])), /已删除的 Bot/)
-      shared.bots = bots.slice(0, 256)
-      elements = render()
-      assert.match(componentText(nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard'])), /未找到所属 Bot/)
-      assert.equal(opens(elements), false)
-      assert.match(componentText(nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard'])), /程序状态待确认/, 'a missing identity does not remove the check')
-      shared.bots = [{ ...bots[256], conversation_id: 'different-chat' }]
-      assert.equal(opens(render()), false, 'a Bot from a different conversation cannot supply navigation')
-      shared.bots = bots
-      shared.synced = false
-      shared.generation++
-      elements = render()
-      assert.match(componentText(nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard'])), /Bot 身份未加载/)
-      assert.doesNotMatch(componentText(nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard'])), /项目 Bot 257|已删除的 Bot/)
-      assert.equal(opens(elements), false, 'a retained catalog before this connection first read cannot supply an old network identity')
-      shared.bots = [{ ...bots[256], bot_id: 'new-network-bot', name: '新网络 Bot' }]
-      shared.synced = true
-      elements = render()
-      assert.match(componentText(nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard'])), /新网络 Bot/)
-      assert.equal(opens(elements, 'new-network-bot'), true)
-      assert.equal(opens(elements), false)
-    } finally { app.close() }
-  }
-})
-
-test('both task overviews retain failure outcomes and causes across unordered snapshots', () => {
-  for (const platform of ['web', 'native']) {
-    const shared = parityShared()
-    const { app, render, cardName, mastheadName } = taskOverviewHarness(platform, shared, taskOverviewUi)
-    try {
-      for (const observedFailure of [true, false]) {
-        const running = { ...parityWork({ summary: '', result_text: '完整输出', failure_reason: '旧快照记录的说明' }), conversation_id: 'chat' }
-        const failed = { ...parityWork({ ...running, state: 'finished', outcome: 'failed', failure_reason: '这次执行失败，已保留改动' }), conversation_id: running.conversation_id }
-        shared.openWorks = [observedFailure ? running : failed]
-        shared.overview = workspaceModel.parseWorkspaceOverview({ bots: [parityBot], tasks: [{ ...(observedFailure ? failed : running), kind: 'work' }] })
-        const elements = render()
-        const card = elements.find(({ type }) => typeof type === 'function' && type.name === cardName)
-        assert.ok(card && typeof card.type === 'function')
-        const text = componentText(card.type(card.props))
-        assert.match(text, /失败/, `${platform} uses the outcome rather than treating finished as success`)
-        assert.match(text, /这次执行失败，已保留改动/)
-        assert.doesNotMatch(text, /旧快照记录的说明/)
-        assert.doesNotMatch(text, /已完成/)
-        assert.equal(elements.find(({ type }) => typeof type === 'function' && type.name === mastheadName)?.props.attention, 1)
-        assert.equal((card.props.work as WorkRecord).result_text, '完整输出')
-      }
-      for (const [known, observed] of [['completed', 'unverified'], ['unverified', 'completed'], ['completed', 'failed'], ['failed', 'completed']] as const) {
-        shared.openWorks = [{ ...parityWork({ state: known === 'unverified' ? 'unverified' : 'finished', outcome: known, summary: '' }), conversation_id: 'chat' }]
-        shared.overview = workspaceModel.parseWorkspaceOverview({ bots: [parityBot], tasks: [{ ...parityWork({ state: observed === 'unverified' ? 'unverified' : 'finished', outcome: observed }), conversation_id: 'chat', kind: 'work' }] })
-        const elements = render()
-        const card = elements.find(({ type }) => typeof type === 'function' && type.name === cardName)
-        assert.ok(card && typeof card.type === 'function')
-        const text = componentText(card.type(card.props))
-        assert.match(text, /待确认|状态未知/)
-        assert.doesNotMatch(text, /已完成/)
-        assert.equal(elements.find(({ type }) => typeof type === 'function' && type.name === mastheadName)?.props.attention, 1)
-      }
-    } finally { app.close() }
-  }
-})
-
-test('both task overviews reconcile raw confirmations and only fold task process checks on the same device', () => {
-  for (const platform of ['web', 'native']) {
-    const shared = parityShared()
-    shared.conversationId = 'other-chat'
-    const entry = { ...parityNode, device_id: 'entry', local: true }
-    const inbox = () => inboxItems({ device: { ready: null, joins: [], pendingRecovery: null, rotateHint: false }, workspace: shared })
-    const { app, render, cardName, mastheadName } = taskOverviewHarness(platform, shared, taskOverviewUi, inbox)
-    const count = (elements: ReturnType<typeof render>) => elements.find(({ type }) => typeof type === 'function' && type.name === mastheadName)?.props.attention
-    try {
-      for (const unreachable of ['offline', 'disconnected']) {
-        shared.nodes = [entry, { ...parityNode, online: unreachable !== 'offline', capabilities: { ...parityNode.capabilities, codex_connected: unreachable !== 'disconnected' } }]
-        shared.openWorks = [{ ...parityWork({ summary: '' }), conversation_id: 'chat' }]
-        shared.overview = workspaceModel.parseWorkspaceOverview({ bots: [parityBot], tasks: [{ ...shared.openWorks[0], kind: 'work', state: 'finished', outcome: 'failed', failure_reason: '总览记录的失败原因' }] })
-        const elements = render()
-        assert.equal(elements.some(({ type }) => type === 'ConfirmCard'), false, `${platform} cannot offer settlement for an already failed work`)
-        const card = elements.find(({ type }) => typeof type === 'function' && type.name === cardName)
-        assert.ok(card && typeof card.type === 'function')
-        assert.match(componentText(card.type(card.props)), /失败.*总览记录的失败原因/)
-        assert.equal(count(elements), 1)
-      }
-      const unknown = { ...parityWork({ kind: 'task', state: 'unverified', outcome: 'unverified', target_node: 'entry' }), conversation_id: 'chat' }
-      const checks = [{ check_id: 'process-work', conversation_id: 'chat', trigger: 'task:work' }]
-      for (const variant of ['same', 'outside-bound', 'missing', 'other-conversation', 'other-device', 'running']) {
-        const known = variant === 'other-conversation' ? { ...unknown, conversation_id: 'different-chat' } : variant === 'other-device' ? { ...unknown, target_node: 'worker' } : variant === 'running' ? { ...parityWork({ ...unknown, state: 'running', outcome: null }), conversation_id: unknown.conversation_id } : unknown
-        shared.nodes = [entry, parityNode]
-        shared.openWorks = variant === 'missing' ? [] : [known]
-        shared.overview = workspaceModel.parseWorkspaceOverview({ bots: [parityBot], tasks: variant === 'outside-bound' || variant === 'missing' ? [] : [{ ...known, kind: 'task' }], checks })
-        const elements = render()
-        assert.equal(count(elements), ['same', 'outside-bound', 'missing'].includes(variant) ? 1 : variant === 'running' ? 1 : 2, `${platform} ${variant} preserves exactly the represented checks`)
-        if (variant === 'same' || variant === 'outside-bound') {
-          assert.equal(elements.some(({ type }) => type === 'ConfirmCard'), false, `${platform} confirms the real unknown work in 待处理, not again in the list`)
-          assert.doesNotMatch(componentText(elements), /程序状态待确认|任务状态待确认/)
-        }
-        if (variant === 'missing') {
-          assert.match(componentText(nestedElements(elements, ['AttentionActivity', 'OverviewCheckCard'])), /任务状态待确认/)
-          assert.equal(elements.some(({ type }) => type === 'ConfirmCard'), false, 'a bounded-out work keeps navigation rather than a settlement against the active Bot')
-          assert.equal(elements.some(({ type, props }) => type === 'Link' && (platform === 'web' ? (props.params as { botId?: string })?.botId === 'bot' : props.href === '/b/bot')), true)
-        }
-      }
-    } finally { app.close() }
-  }
 })
 
 test('both work details read terminal shared records outside Main and discard late route responses', async () => {
@@ -4952,123 +4472,9 @@ test('native Stack focus restores non-chat views while the chat route owns its a
     screens.type(screens.props)
     const navigation = elements.find(({ type }) => type === stack)?.props.screenListeners
     assert.ok(typeof navigation === 'function')
-    for (const name of ['b/[botId]/context', 'b/[botId]', 'b/[botId]/work/[workId]', 'tasks']) navigation({ route: { name } }).focus()
-    assert.deepEqual(views, ['other', 'other', 'tasks'])
+    for (const name of ['b/[botId]/context', 'b/[botId]', 'b/[botId]/work/[workId]', 'settings']) navigation({ route: { name } }).focus()
+    assert.deepEqual(views, ['other', 'other', 'other'])
     assert.equal(elements.some(({ props }) => props.name === 'b/[botId]/context'), true)
-  } finally { app.close() }
-})
-
-test("task filters leave live confirmations and questions to 待处理 and keep the empty state within the selected Bot", () => {
-  const bots = [{ bot_id: "a", conversation_id: "chat-a", name: "Bot A" }, { bot_id: "b", conversation_id: "chat-b", name: "Bot B" }]
-  const work = (conversation_id: string) => ({ kind: "work", work_id: conversation_id, check_id: conversation_id, conversation_id, target_node: "offline", title: conversation_id, detail: "", reason: "offline" })
-  let inbox = [
-    { key: "device", kind: "confirm", check: { kind: "device", works: [work("chat-a"), work("chat-b")] } },
-    { key: "question-b", kind: "question", done: false, question: { conversation_id: "chat-b", bot: bots[1], about: {} } },
-    { key: "process", kind: "confirm", check: { kind: "process", check_id: "process", detail: "still running" } },
-  ]
-  const workspace = { bots, selectedBot: bots[1], openWorks: [], nodes: [], questions: [], liveProgress: [], connectionOnline: true, synced: true, answered: {} }
-  const app = componentHarness("./tasks-overview.tsx", {
-    "@vibeface/client/workspace/context.tsx": { useWorkspace: () => workspace },
-    "@vibeface/client/identity/context.tsx": { useDevice: () => ({ directory: null }) },
-    "@vibeface/client/workspace/labels.ts": taskLabels,
-    "@vibeface/client/workspace/model.ts": workspaceModel,
-    "@vibeface/client/workspace/questions.ts": workspaceQuestions,
-    "@/lib/utils": { cn: (...values: unknown[]) => values.filter(Boolean).join(" ") },
-    "./inbox": { useInbox: () => inbox },
-    "./workspace-shell": { useCreateBot: () => () => {} },
-  })
-  const named = (elements: ReturnType<typeof app.render>, name: string) => elements.find(({ type }) => typeof type === "function" && type.name === name)
-  try {
-    let elements = app.render("TasksOverview")
-    assert.equal(elements.some(({ type }) => type === "PendingSection"), true)
-    assert.equal(named(elements, "TaskRunSummary")?.props.attention, 2, "live checks and questions act in 待处理 and still count")
-    const selectBot = named(elements, "TaskFilters")?.props.onBotFilter
-    assert.ok(typeof selectBot === "function")
-    selectBot("a")
-    elements = app.render("TasksOverview")
-    assert.equal(named(elements, "TaskRunSummary")?.props.attention, 1)
-    assert.equal(nestedElements(elements, ["AttentionActivity"]).some(({ type }) => type === "ConfirmCard" || type === "QuestionCard"), false)
-    assert.equal(named(elements, "WorkspaceEmpty"), undefined, "the task list does not claim emptiness under waiting items")
-    inbox = []
-    elements = app.render("TasksOverview")
-    assert.equal(named(elements, "WorkspaceEmpty"), undefined, "without task-conversation first read, removing the last pending item returns to loading")
-  } finally { app.close() }
-})
-
-test("Bot filtering keeps the remaining Work and leaves its device confirmation to 待处理", () => {
-  const bots = [{ bot_id: "a", conversation_id: "chat-a", name: "Bot A" }, { bot_id: "b", conversation_id: "chat-b", name: "Bot B" }]
-  const openWork = (conversation_id: string) => ({ work_id: `work-${conversation_id}`, conversation_id, trigger: "message:one", target_node: "offline", cwd: "/project", title: conversation_id, prompt: "检查", state: "running", summary: "", outcome: null, result_text: "", failure_reason: null, kind: "codex", thread_id: `thread-${conversation_id}` })
-  const works = [openWork("chat-a"), openWork("chat-b")]
-  const inbox = [{ key: "device", kind: "confirm", check: { kind: "device", check_id: "device", detail: "", target_node: "offline", reason: "offline", works: works.map((work) => ({ kind: "work", check_id: `work:${work.work_id}`, detail: "", work_id: work.work_id, conversation_id: work.conversation_id, target_node: work.target_node, title: work.title, reason: "offline" })) } }]
-  const workspace = { bots, selectedBot: bots[1], openWorks: works, nodes: [{ device_id: "offline", name: "离线设备", local: false, online: false, revoked: false }], questions: [], liveProgress: [], connectionOnline: true, synced: true, answered: {}, workspaceState: workspaceModel.parseWorkspaceState({
-    channels: [], inputs: [], coverage: { limit: 128, truncated: false },
-    tasks: [{ task_id: "task-a", root_task_id: "task-a", owner_bot: "a", title: "Bot A task", request: "request", expected_result: "result", source_events: [], dependencies: [], reply_only: false, revision: 1, action: "continue", request_event: "request", event_hash: "task-a-event", created_at_ms: 1, updated_at_ms: 1, state: "running" }],
-    assignments: [{ assignment_id: "assignment-a", task_id: "task-a", started_revision: 1, bot_id: "a", execution_node: "offline", bot_owner_epoch: 1, work_id: "work-chat-b", basis: {}, resource_roots: [], automatic: false, state: "accepted", event_hash: "assignment-a-event", created_at_ms: 1 }],
-  }) }
-  const app = componentHarness("./tasks-overview.tsx", {
-    "@vibeface/client/workspace/context.tsx": { useWorkspace: () => workspace },
-    "@vibeface/client/identity/context.tsx": { useDevice: () => ({ directory: null }) },
-    "@vibeface/client/workspace/labels.ts": taskLabels,
-    "@vibeface/client/workspace/model.ts": workspaceModel,
-    "@vibeface/client/workspace/questions.ts": workspaceQuestions,
-    "@/lib/utils": { cn: (...values: unknown[]) => values.filter(Boolean).join(" ") },
-    "./inbox": { useInbox: () => inbox },
-    "./workspace-shell": { useCreateBot: () => () => {} },
-  })
-  try {
-    let elements = app.render("TasksOverview")
-    const selectBot = elements.find(({ type }) => typeof type === "function" && type.name === "TaskFilters")?.props.onBotFilter
-    assert.ok(typeof selectBot === "function")
-    selectBot("b")
-    elements = app.render("TasksOverview")
-    assert.deepEqual(elements.filter(({ type }) => typeof type === "function" && type.name === "TaskOverviewCard").map(({ props }) => (props.work as { conversation_id: string }).conversation_id), [], "an assignment owned by another Bot still suppresses its selected execution row")
-    assert.equal(elements.some(({ type }) => type === "ConfirmCard"), false)
-  } finally { app.close() }
-})
-
-test("mobile task screen holds 待处理 and claims no emptiness while something waits", () => {
-  let inbox: unknown[] = [{ kind: "question", done: false }, { kind: "confirm", check: { kind: "process" } }, { kind: "question", done: true }]
-  const app = componentHarness("../../../../../apps/mobile/src/features/home/tasks.tsx", {
-    "@/data/live": { useLive: () => null, useInbox: () => inbox },
-    "@/data/context": { useWorkspace: () => ({ bots: [] }) },
-    "@vibeface/client/identity/context.tsx": { useDevice: () => ({ directory: null }) },
-    "@vibeface/client/workspace/labels.ts": taskLabels,
-  })
-  try {
-    let elements = app.render("TasksScreen")
-    const attention = () => elements.find(({ type }) => typeof type === "function" && type.name === "MobileMasthead")?.props.attention
-    const empty = () => elements.some(({ type }) => typeof type === "function" && type.name === "MobileEmpty")
-    assert.equal(attention(), null, "counts remain unknown without the live connection first read")
-    assert.match(componentText(elements), /尚未读取任务记录/)
-    assert.equal(elements.some(({ type }) => type === "PendingSection"), true)
-    assert.equal(empty(), false)
-    inbox = []
-    elements = app.render("TasksScreen")
-    assert.equal(attention(), null)
-    assert.equal(empty(), true)
-    assert.equal(elements.find(({ type }) => typeof type === "function" && type.name === "MobileEmpty")?.props.read, false)
-  } finally { app.close() }
-})
-
-test("mobile task overview shows an unbound question summary and Bot entry", () => {
-  const shared = parityShared()
-  shared.openWorks = []
-  shared.overview = workspaceModel.parseWorkspaceOverview({ bots: [parityBot], questions: [{
-    question_id: "overview-question", conversation_id: "chat", bot: parityBot, text: "需要确认交付方式", severity: "attention", choices: [],
-    request_id: null, work_id: null, about: { node: "worker", agent: "codex", session_id: "session", cwd: "/project", summary: "" }, created_at_ms: 1,
-  }] })
-  const app = componentHarness("../../../../../apps/mobile/src/features/home/tasks.tsx", {
-    "@/data/live": { useLive: () => shared, useInbox: () => [] },
-    "@/data/context": { useWorkspace: () => ({ bots: shared.bots }) },
-    "@vibeface/client/identity/context.tsx": { useDevice: () => ({ directory: null }) },
-    "@vibeface/client/workspace/labels.ts": taskLabels,
-    "@vibeface/client/workspace/model.ts": workspaceModel,
-    "@/lib/utils": { cn: (...values: unknown[]) => values.filter(Boolean).join(" ") },
-  })
-  try {
-    const elements = app.render("TasksScreen")
-    assert.equal(elements.some(({ type }) => typeof type === "function" && type.name === "MobileQuestionAttention"), true)
-    assert.equal(nestedElements(elements, ["MobileQuestionAttention"]).some(({ type, props }) => type === "Link" && props.href === "/b/bot"), true)
   } finally { app.close() }
 })
 
@@ -5324,38 +4730,6 @@ test("remounted question cards identify the answer author and reserve warning st
       } finally { app.close() }
     }
   }
-})
-
-test("task overview keeps pending decisions with their task and every real task visible", () => {
-  const work = {
-    dispatcher: 'gateway', call_ref: 'dispatch',
-    continues: null, parent: null,
-    thread: null, phase: null, dispatched_at_ms: 0, finished_at_ms: null,
-    resolved: { provider: 'codex', model: null }, trigger: 'message:one', target_node: 'offline', cwd: '/project', title: '检查项目', prompt: '', state: 'running', summary: '', outcome: null, result_text: '', failure_reason: null }
-  const approvalRows = [{ target: { kind: 'work', work_id: 'held' }, question_id: 'approval', conversation_id: 'chat', bot: null, severity: 'attention', text: '继续吗？', choices: [{ label: '继续' }], about: { node: 'offline', agent: 'codex', session_id: 'session', cwd: '/project', summary: '', request_id: 'request' }, author: 'offline', created_at_ms: 1, answer: null, closed: null }]
-  const approvalQuestions = workspaceModel.parseQuestions({ questions: approvalRows })
-  const data = parseConversation({ ...context, works: [{ ...work, work_id: 'held', thread_id: 'session' }, { ...work, work_id: 'running', target_node: 'online' }], questions: approvalRows })
-  const works = data.works.map((item) => ({ ...item, conversation_id: 'chat' }))
-  const nodes = parseNodes({ nodes: [{ device_id: 'offline', name: '离线电脑', online: false, local: false, revoked: false }, { device_id: 'online', name: '在线电脑', online: true, local: false, revoked: false }] })
-  const overview = workspaceModel.overviewFromWorkspace({ openWorks: works, bots: [], questions: [], nodes })
-  const workspace = { nodes, openWorks: works, bots: [], questions: approvalQuestions, overview, selectedBot: null, data, conversationId: 'chat', synced: true, connectionOnline: true, answered: {}, liveProgress: [] }
-  const checks = workspaceModel.workChecks(works, nodes)
-  const app = componentHarness('./tasks-overview.tsx', {
-    '@vibeface/client/workspace/context.tsx': { useWorkspace: () => workspace },
-    '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
-    '@vibeface/client/workspace/model.ts': workspaceModel,
-    '@vibeface/client/workspace/labels.ts': taskLabels,
-    './inbox': { useInbox: () => [{ kind: 'question', done: false, question: approvalQuestions[0] }, ...checks.map((check) => ({ kind: 'confirm', check }))] },
-    './workspace-shell': { useCreateBot: () => () => {} },
-    '@tanstack/react-router': { Link: 'Link' },
-  })
-  try {
-    const elements = app.render('TasksOverview')
-    assert.deepEqual(elements.filter(({ props }) => props.work).map(({ props }) => (props.work as { work_id: string }).work_id), ['held', 'running'], 'a task waiting for confirmation remains visible before active tasks')
-    assert.equal(elements.find(({ type }) => typeof type === 'function' && type.name === 'TaskRunSummary')?.props.attention, 1, 'the same task, question and confirmation are counted once')
-    assert.equal(elements.some(({ type }) => type === 'QuestionCard' || type === 'ConfirmCard'), false, 'the question and confirmation act only in 待处理')
-    assert.equal(elements.some(({ props }) => typeof props.children === 'string' && props.children === '2 项任务'), true)
-  } finally { app.close() }
 })
 
 test("any entrance stops an unfinished task once, after a confirming second tap, even on another device", async () => {

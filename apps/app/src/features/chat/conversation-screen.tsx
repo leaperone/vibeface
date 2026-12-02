@@ -8,6 +8,7 @@ import { ActionButton } from '@/features/workspace/present'
 import { IgnoreQuestions,QuestionCard } from '@/features/workspace/question-card'
 import { ConfirmCard } from '@/features/workspace/task-activity'
 import { InputQueue,WorkspaceInputStatus } from '@/features/workspace/workspace-chat'
+import { WorkspaceTaskPill } from '@/features/workspace/workspace-tasks'
 import { ChatSkeleton,ConnectionNotice,useCreateBot } from '@/features/workspace/workspace-shell'
 import { terms } from '@/lib/glossary'
 import { webPlatform } from '@/lib/platform'
@@ -421,6 +422,7 @@ function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set())
   const inRun = new Set(runs.flatMap((run) => run.tasks.map((task) => task.id)))
   const loose = tasks.filter((task) => !inRun.has(task.id)).reverse()
+  const conversations = (workspace.workspaceState?.tasks ?? []).filter((task) => task.owner_bot === botId)
   const row = (task: TaskRow) => {
     const { stale, away } = task
     return <li key={task.id}><Link to="/b/$botId/work/$workId" params={{ botId, workId: task.id }} onClick={leave} className="-mx-2 flex min-h-11 min-w-0 items-start gap-2 rounded-control px-2 py-3 hover:bg-surface-muted/60 active:bg-surface-muted">
@@ -466,8 +468,11 @@ function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen
               </section>
             })}
           </>}
+          {conversations.length ? <ActivitySection title="任务对话"><ul className="divide-y">{conversations.map((task) => <li key={task.task_id}><Link to="/tasks/$taskId" params={{ taskId: task.task_id }} onClick={leave} className="-mx-2 flex min-h-11 min-w-0 items-center gap-2 rounded-control px-2 py-3 hover:bg-surface-muted/60 active:bg-surface-muted">
+            <span className="min-w-0 flex-1 break-words font-medium">{task.title}</span><WorkspaceTaskPill task={task} />
+            <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" />
+          </Link></li>)}</ul></ActivitySection> : null}
           {after}
-          <RoutedAction variant="secondary" className="justify-self-start" to="/tasks" onClick={leave}>查看任务对话</RoutedAction>
         </div>
       </DrawerContent>
     </Drawer>

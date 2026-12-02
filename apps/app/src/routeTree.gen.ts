@@ -14,7 +14,6 @@ import { Route as ConnectRouteImport } from './routes/connect'
 import { Route as JoinRouteImport } from './routes/join'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
-import { Route as AppTasksRouteImport } from './routes/_app/tasks'
 import { Route as AppBBotIdRouteImport } from './routes/_app/b.$botId'
 import { Route as AppChannelsIndexRouteImport } from './routes/_app/channels.index'
 import { Route as AppChannelsChannelIdRouteImport } from './routes/_app/channels.$channelId'
@@ -48,11 +47,6 @@ const AppIndexRoute = AppIndexRouteImport.update({
 const AppSettingsRoute = AppSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppTasksRoute = AppTasksRouteImport.update({
-  id: '/tasks',
-  path: '/tasks',
   getParentRoute: () => AppRoute,
 } as any)
 const AppBBotIdRoute = AppBBotIdRouteImport.update({
@@ -111,7 +105,6 @@ export interface FileRoutesByFullPath {
   '/connect': typeof ConnectRoute
   '/join': typeof JoinRoute
   '/settings': typeof AppSettingsRoute
-  '/tasks': typeof AppTasksRoute
   '/b/$botId': typeof AppBBotIdRouteWithChildren
   '/channels/$channelId': typeof AppChannelsChannelIdRoute
   '/devices/$deviceId': typeof AppDevicesDeviceIdRoute
@@ -127,7 +120,6 @@ export interface FileRoutesByTo {
   '/connect': typeof ConnectRoute
   '/join': typeof JoinRoute
   '/settings': typeof AppSettingsRoute
-  '/tasks': typeof AppTasksRoute
   '/': typeof AppIndexRoute
   '/b/$botId': typeof AppBBotIdRouteWithChildren
   '/channels/$channelId': typeof AppChannelsChannelIdRoute
@@ -146,7 +138,6 @@ export interface FileRoutesById {
   '/connect': typeof ConnectRoute
   '/join': typeof JoinRoute
   '/_app/settings': typeof AppSettingsRoute
-  '/_app/tasks': typeof AppTasksRoute
   '/_app/': typeof AppIndexRoute
   '/_app/b/$botId': typeof AppBBotIdRouteWithChildren
   '/_app/channels/$channelId': typeof AppChannelsChannelIdRoute
@@ -166,7 +157,6 @@ export interface FileRouteTypes {
     | '/connect'
     | '/join'
     | '/settings'
-    | '/tasks'
     | '/b/$botId'
     | '/channels/$channelId'
     | '/devices/$deviceId'
@@ -182,7 +172,6 @@ export interface FileRouteTypes {
     | '/connect'
     | '/join'
     | '/settings'
-    | '/tasks'
     | '/'
     | '/b/$botId'
     | '/channels/$channelId'
@@ -200,7 +189,6 @@ export interface FileRouteTypes {
     | '/connect'
     | '/join'
     | '/_app/settings'
-    | '/_app/tasks'
     | '/_app/'
     | '/_app/b/$botId'
     | '/_app/channels/$channelId'
@@ -255,13 +243,6 @@ declare module '@tanstack/react-router' {
       path: '/settings'
       fullPath: '/settings'
       preLoaderRoute: typeof AppSettingsRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/tasks': {
-      id: '/_app/tasks'
-      path: '/tasks'
-      fullPath: '/tasks'
-      preLoaderRoute: typeof AppTasksRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/b/$botId': {
@@ -351,7 +332,6 @@ const AppBBotIdRouteWithChildren = AppBBotIdRoute._addFileChildren(
 
 interface AppRouteChildren {
   AppSettingsRoute: typeof AppSettingsRoute
-  AppTasksRoute: typeof AppTasksRoute
   AppIndexRoute: typeof AppIndexRoute
   AppBBotIdRoute: typeof AppBBotIdRouteWithChildren
   AppChannelsChannelIdRoute: typeof AppChannelsChannelIdRoute
@@ -366,7 +346,6 @@ interface AppRouteChildren {
 
 const AppRouteChildren: AppRouteChildren = {
   AppSettingsRoute: AppSettingsRoute,
-  AppTasksRoute: AppTasksRoute,
   AppIndexRoute: AppIndexRoute,
   AppBBotIdRoute: AppBBotIdRouteWithChildren,
   AppChannelsChannelIdRoute: AppChannelsChannelIdRoute,

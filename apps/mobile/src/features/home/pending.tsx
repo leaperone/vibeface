@@ -32,9 +32,9 @@ type Row = Extract<InboxItem, { kind: 'write' | 'undelivered' | 'attention' | 's
 const rowIcons: Record<Row['kind'], LucideIcon> = { write: Copy, undelivered: CircleAlert, attention: MessageSquareWarning, setup: Sparkles }
 
 /**
- * 待处理 atop the task screen, as the web lists it: a recovery to stop first, cards to act on here, rows leading to where the
+ * 待处理 atop the home list, as the web lists it: a recovery to stop first, cards to act on here, rows leading to where the
  * rest is settled, join requests, then questions nobody answered, grouped by bot; each group names its bot once and leads to
- * its chat. Waiting task conversations stay in the task list below; nothing waiting, nothing shown.
+ * its chat; nothing waiting, nothing shown.
  */
 export function PendingSection() {
   const items = useInbox()

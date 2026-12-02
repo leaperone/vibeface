@@ -3,7 +3,7 @@ import test from 'node:test'
 import { availability, canSetProviderEnvironment, parseNodeSettings, probeIssueText, summaryReadiness, type JoinRequest, type ProviderStatus } from '../lib/node.ts'
 import { inboxItems, waitingItems, type InboxSource } from './inbox.ts'
 import { questionInboxKey } from './questions.ts'
-import { cardState, chatTaskState, deviceForm, deviceOnline, entryLabel, externalSessionLabels, externalSessionStatus, fixOnDevice, formName, parseSummarySteps, promptSummary, schedulerStatus, staleTaskLabel, taskGroup, taskLabel, taskStale } from './labels.ts'
+import { chatTaskState, deviceForm, deviceOnline, entryLabel, externalSessionLabels, externalSessionStatus, fixOnDevice, formName, parseSummarySteps, promptSummary, schedulerStatus, shownState, staleTaskLabel, taskLabel, taskStale } from './labels.ts'
 import { isMainNotification, type BotRecord, type NodeInfo, type NotificationRecord, type PendingMessage, type Question, type ResolvedModel, type WorkCard, type WorkRecord } from './types.ts'
 import { parseNotifications } from './model.ts'
 
@@ -286,11 +286,10 @@ test('losing the entry makes active tasks stale without claiming every target is
     continues: null, parent: null,
     thread: null, phase: null, dispatched_at_ms: 0, finished_at_ms: null,
     work_id: 'w', trigger: '', target_node: 'mac', cwd: '', title: '', prompt: '', state: 'running', summary: '', outcome: null, result_text: '', failure_reason: null, resolved: { provider: 'codex', model: null } }
-  const state = cardState(work, [unready], { state: 'running', outcome: null })
+  const state = shownState(work, [unready])
   assert.equal(state, 'running', 'the last target report is still online')
   assert.equal(taskStale(state, false), true)
   assert.equal(staleTaskLabel, '状态未知')
-  assert.equal(taskGroup(taskStale(state, false) ? 'unknown' : state, false), 'attention')
   assert.equal(taskStale('completed', false), false)
   assert.equal(externalSessionLabels[externalSessionStatus({ node: 'mac' }, [{ ...unready, revoked: true }])], '设备已撤权')
   assert.equal(externalSessionStatus({ node: 'mac' }, [{ ...unready, online: false }]), 'offline')

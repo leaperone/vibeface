@@ -8,7 +8,7 @@ The interface uses Inter for body text and controls, Geist for display headings,
 
 Theme selection writes `data-theme="light"` or `data-theme="dark"` on `html`; the neutral accent is the default. Colors use background, surface, surface-raised, surface-muted, foreground, text-secondary, text-muted, border and status tokens. Accent identifies selected state or progress. Status color accompanies a label or an accessible icon. Arc foundation supplies keyboard focus treatment.
 
-The desktop shell has an Arc sidebar rail with real channels, Bots, task attention and connection state. Narrow screens use an Arc drawer and preserve the existing messages, tasks and settings tabs. One workspace page container supplies the gutters. Conversation and task inspectors retain independent scrolling and readable long names.
+The desktop shell has an Arc sidebar rail with real channels, Bots, the pending count on messages and connection state. Narrow screens use an Arc drawer and messages and settings tabs. One workspace page container supplies the gutters. Conversation and task inspectors retain independent scrolling and readable long names.
 
 Conversation presentation derives from ai-chat, chat-thread and ai-composer. The composer keeps attachment selection and validation, Enter submission, Shift+Enter, stop, retained drafts and disabled explanations. A thread follows new content while at its end, preserves the visible history anchor while reading, and provides unread and latest-message navigation. Delivery uncertainty remains explicit.
 

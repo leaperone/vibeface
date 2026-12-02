@@ -40,10 +40,6 @@
       "ai-composer",
       "chat-thread"
     ],
-    "task-run-summary.tsx": [
-      "agent-run",
-      "badge"
-    ],
     "task-compositions.module.css": [
       "agent-run",
       "sidebar",

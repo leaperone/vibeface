@@ -1,5 +1,5 @@
 import type { PendingMessage } from "../chat/types.ts"
-import type { ContextProjection, InputReceipt, WorkspaceActivity, WorkspaceActivityGroup, WorkspaceActivityView, WorkspaceDomainState, WorkspaceTask, WorkspaceTaskAction } from "./types.ts"
+import type { ContextProjection, InputReceipt, WorkspaceTask, WorkspaceTaskAction } from "./types.ts"
 
 type ContextSourceKind = ContextProjection["sources"][number]["kind"]
 
@@ -25,15 +25,11 @@ export function contextSourceSummary(sources: ContextProjection["sources"]) {
   })
 }
 
-/** The three task sections shared by the Web and Mobile workspace views. */
-type WorkspaceTaskGroup = "attention" | "working" | "waiting"
-
 /** Pure semantic state for a workspace task. Renderers choose tone, icon and layout. */
 type WorkspaceTaskStateDescriptor = {
   label: string
   attention: boolean
   active: boolean
-  group: WorkspaceTaskGroup | null
   allowedActions: readonly WorkspaceTaskAction[]
 }
 
@@ -48,33 +44,17 @@ const actionSets = {
  * map before it can be presented by either client.
  */
 export const workspaceTaskStateDescriptor = {
-  not_started: { label: "未开始", attention: false, active: false, group: "waiting", allowedActions: actionSets.continue },
-  running: { label: "执行中", attention: false, active: true, group: "working", allowedActions: actionSets.running },
-  waiting_dependencies: { label: "等待依赖", attention: false, active: false, group: "waiting", allowedActions: actionSets.continue },
-  waiting_user: { label: "等待你决定", attention: true, active: false, group: "attention", allowedActions: actionSets.continue },
-  update_pending: { label: "更新待承接", attention: true, active: false, group: "attention", allowedActions: actionSets.continue },
-  stop_pending: { label: "停止待确认", attention: true, active: true, group: "attention", allowedActions: actionSets.none },
-  needs_reconciliation: { label: "结果待确认", attention: true, active: false, group: "attention", allowedActions: actionSets.none },
-  completed: { label: "已完成", attention: false, active: false, group: null, allowedActions: actionSets.none },
-  cancelled: { label: "已取消", attention: false, active: false, group: null, allowedActions: actionSets.none },
-  deferred: { label: "稍后处理", attention: false, active: false, group: "waiting", allowedActions: actionSets.continue },
+  not_started: { label: "未开始", attention: false, active: false, allowedActions: actionSets.continue },
+  running: { label: "执行中", attention: false, active: true, allowedActions: actionSets.running },
+  waiting_dependencies: { label: "等待依赖", attention: false, active: false, allowedActions: actionSets.continue },
+  waiting_user: { label: "等待你决定", attention: true, active: false, allowedActions: actionSets.continue },
+  update_pending: { label: "更新待承接", attention: true, active: false, allowedActions: actionSets.continue },
+  stop_pending: { label: "停止待确认", attention: true, active: true, allowedActions: actionSets.none },
+  needs_reconciliation: { label: "结果待确认", attention: true, active: false, allowedActions: actionSets.none },
+  completed: { label: "已完成", attention: false, active: false, allowedActions: actionSets.none },
+  cancelled: { label: "已取消", attention: false, active: false, allowedActions: actionSets.none },
+  deferred: { label: "稍后处理", attention: false, active: false, allowedActions: actionSets.continue },
 } satisfies Record<WorkspaceTask["state"], WorkspaceTaskStateDescriptor>
-
-/** Return the section for a task state; settled states are not in a live section. */
-export function workspaceTaskGroup(taskOrState: Pick<WorkspaceTask, "state"> | WorkspaceTask["state"]): WorkspaceTaskGroup | null {
-  const state = typeof taskOrState === "string" ? taskOrState : taskOrState.state
-  return workspaceTaskStateDescriptor[state].group
-}
-
-/** Count the same task set that a caller passed to its rows. */
-export function workspaceTaskCounts(tasks: readonly Pick<WorkspaceTask, "state">[]): Record<WorkspaceTaskGroup, number> {
-  const counts: Record<WorkspaceTaskGroup, number> = { attention: 0, working: 0, waiting: 0 }
-  for (const task of tasks) {
-    const group = workspaceTaskGroup(task)
-    if (group) counts[group] += 1
-  }
-  return counts
-}
 
 type InputStatusDescriptor = {
   label: string
@@ -106,38 +86,4 @@ export function pendingInputLabel(pending: Pick<PendingMessage, "delivery" | "re
   if (rejected) return `已拒绝 · ${rejected}`
   if (delivery === "unknown" && receipt?.stage === "refused" && receipt.retry_safe) return "重试请求待确认"
   return receipt ? inputReceiptDescriptor[receipt.stage].label : inputDeliveryDescriptor[delivery].label
-}
-
-type TaskOverviewSelection = {
-  businessTasks: readonly WorkspaceTask[]
-  taskCounts: Record<WorkspaceTaskGroup, number>
-  groups: Record<WorkspaceActivityGroup, WorkspaceActivity[]>
-  visibleActivities: readonly WorkspaceActivity[]
-  heldGroups: Record<WorkspaceActivityGroup, number>
-}
-
-/** Shared business-task and activity selection; platform adapters supply Bot attribution. */
-export function selectTasksOverview(input: {
-  workspace: WorkspaceDomainState | null | undefined
-  activities: WorkspaceActivityView
-  botId: string
-  failedWorkIds: ReadonlySet<string>
-  includeActivity: (activity: WorkspaceActivity) => boolean
-}): TaskOverviewSelection {
-  const businessTasks = (input.workspace?.tasks ?? []).filter((task) => input.botId === "all" || task.owner_bot === input.botId)
-  const taskCounts = workspaceTaskCounts(businessTasks)
-  const knownTaskIds = new Set((input.workspace?.tasks ?? []).map((task) => task.task_id))
-  const assignedWorkIds = new Set((input.workspace?.assignments ?? []).flatMap((assignment) => assignment.work_id && knownTaskIds.has(assignment.task_id) ? [assignment.work_id] : []))
-  const groups: Record<WorkspaceActivityGroup, WorkspaceActivity[]> = { attention: [], working: [], waiting: [] }
-  const heldGroups: Record<WorkspaceActivityGroup, number> = { attention: 0, working: 0, waiting: 0 }
-  const visibleActivities: WorkspaceActivity[] = []
-  for (const activity of input.activities.activities) {
-    if (activity.kind === "work" && activity.work && assignedWorkIds.has(activity.work.work_id)) continue
-    if (!input.includeActivity(activity)) continue
-    const held = (activity.kind === "work" && activity.work && input.failedWorkIds.has(activity.work.work_id))
-      || (activity.kind === "attention" && !("kind" in activity.attention && (activity.attention.kind === "question" || activity.attention.kind === "check")))
-    if (held) heldGroups[activity.group] += 1
-    else { visibleActivities.push(activity); groups[activity.group].push(activity) }
-  }
-  return { businessTasks, taskCounts, groups, visibleActivities, heldGroups }
 }

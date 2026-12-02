@@ -1,7 +1,7 @@
 import { type MembershipView, type ProviderId } from "../lib/node.ts"
 import type { LiveProgress } from "../lib/progress.ts"
 import { confirmReason } from "./model.ts"
-import type { AgentLane, ContextProjection, MemoryEntry, NodeInfo, OverviewCoverage, OverviewTask, QueueHoldReason, ResolvedModel, SessionHandoff, SubagentTool, SubagentUsage, WorkCard, WorkIsolation, WorkRecord } from "./types.ts"
+import type { AgentLane, ContextProjection, MemoryEntry, NodeInfo, QueueHoldReason, ResolvedModel, SessionHandoff, SubagentTool, SubagentUsage, WorkCard, WorkIsolation, WorkRecord } from "./types.ts"
 import { isJobState, type JobState } from "./types.ts"
 
 export const subagentToolLabels = { command: '执行命令', file_change: '修改文件', web_search: '检索网页', tool: '调用工具' } satisfies Record<SubagentTool['kind'], string>
@@ -246,25 +246,6 @@ export function promptSummary(prompt: string, title: string): { summary: string;
 }
 export const fixOnDeviceLabel = (device: string) => `去设置「${device}」`
 
-/** Where a task card sits on the tasks page, in both apps. */
-export type TaskGroup = "attention" | "working" | "waiting"
-export const taskGroups: readonly { group: TaskGroup; title: string }[] = [{ group: "attention", title: "需要留意" }, { group: "working", title: "进行中" }, { group: "waiting", title: "等待中" }]
-/** DAG results survive an older running read; unknown or conflicting results have no ordering proof. */
-export function cardState(work: WorkCard, nodes: NodeInfo[], projected?: Pick<OverviewTask, "state" | "outcome">): string {
-  if (work.state === "unverified" || work.outcome === "unverified" || work.state === "dispatch_unverified") return shownState(work, nodes)
-  if (projected && (projected.outcome === "unverified" || ["unknown", "unverified", "dispatch_unverified"].includes(projected.state))) return projected.outcome === "unverified" ? "unverified" : projected.state
-  if ((work.state === "finished" && !work.outcome) || (projected?.state === "finished" && !projected.outcome)) return "unknown"
-  if (work.outcome && projected?.outcome && work.outcome !== projected.outcome) return "unknown"
-  const outcome = work.outcome ?? projected?.outcome
-  if (outcome) return outcome
-  return confirmReason(work, nodes) ? "awaiting_confirmation" : work.stop ?? projected?.state ?? work.state
-}
-
-export const needsLook = (state: string) => ["failed", "rejected", "dispatch_rejected", "dispatch_unverified"].includes(state)
-/** A task that failed, was never taken or awaits the person's confirmation needs them; one out of their hands or held on them waits; the rest work. */
-export const taskGroup = (state: string, heldOnPerson: boolean): TaskGroup =>
-  needsLook(state) || ["awaiting_confirmation", "unverified", "unknown"].includes(state) ? "attention" : heldOnPerson || !taskActive(state) ? "waiting" : "working"
-
 export type SummaryStep = { state: "done" | "current" | "pending"; text: string }
 
 /** Only a summary made entirely of marked lines is a step list. It is the latest summary, not execution history. */
@@ -293,14 +274,3 @@ export function externalSessionStatus(session: Pick<SessionHandoff, "node">, nod
   return node?.revoked ? "revoked" : !node ? "unknown" : !node.online ? "offline" : "reachable"
 }
 export const externalSessionLabels = { revoked: "设备已撤权", unknown: "设备可达性未知", offline: "设备不可达", reachable: "设备可达" }
-
-export function overviewScope(coverage: OverviewCoverage): string[] {
-  const notes = [coverage.source === "workspace_overview" ? "当前已同步到接入设备的记录" : "当前已加载的本地记录"]
-  if (!coverage.complete || coverage.consistency === "partial") notes.push("部分记录，不代表全部任务")
-  if (coverage.truncated) notes.push("总览已截断，保留其他已知任务")
-  const omitted = [["任务", coverage.omitted_tasks], ["问题", coverage.omitted_questions], ["检查", coverage.omitted_checks], ["派发", coverage.omitted_dispatches], ["发送记录", coverage.omitted_deliveries], ["后台工作", coverage.omitted_jobs]] as const
-  for (const [label, count] of omitted) if (count !== null && count > 0) notes.push(`本次总览未返回 ${count} 项${label}`)
-  if (coverage.remote_owners.some((owner) => owner.reason === "remote_scheduler_not_queried" || owner.status === "remote_scheduler_not_queried")) notes.push("尚未读取其他设备的后台工作")
-  if (coverage.unreachable_nodes.length) notes.push("部分设备不可达，状态可能滞后")
-  return notes
-}

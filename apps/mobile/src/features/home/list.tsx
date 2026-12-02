@@ -1,11 +1,13 @@
 import { NavigationRail } from '@/components/arc/navigation'
 import { Link, usePathname, type Href } from 'expo-router'
-import { BellRing, Bot, ChevronRight, Inbox, ListChecks, MessageSquare, MessagesSquare, Plus, RotateCw, Settings, ShieldAlert, Star, WifiOff, X } from 'lucide-react-native'
+import { BellRing, Bot, ChevronRight, Inbox, MessageSquare, MessagesSquare, Plus, RotateCw, Settings, ShieldAlert, Star, WifiOff, X } from 'lucide-react-native'
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Alert, FlatList, Pressable, View, type FlatListProps, type ListViewToken } from 'react-native'
 import Animated, { LayoutAnimationConfig } from 'react-native-reanimated'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { withUniwind } from 'uniwind'
+import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
+import { PendingSection } from './pending'
 import { ConnectionMenu, OfflineBar } from '@/components/connection-pill'
 import { botMood, BotFace } from '@/components/bot-face'
 import { Badge, EmptyState, Skeleton } from '@/components/kit'
@@ -34,8 +36,8 @@ const Cell: FlatListProps<BotRecord>['CellRendererComponent'] = ({ cellKey, inde
 const Separator = () => <View className="ms-[76px] h-px bg-border-subtle" />
 
 /**
- * The home list: a 待处理 card while something waits, then every bot by its newest message. As a sidebar it draws its
- * own title, new-bot and settings buttons in place of the native header, and keeps the open screen's row lit.
+ * The home list: 待处理 while something waits, then every bot by its newest message. As a sidebar it draws its own title,
+ * new-bot and settings buttons in place of the native header, a row leading to 待处理, and keeps the open screen's row lit.
  */
 export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?: number }) {
   const workspace = useWorkspace()
@@ -59,7 +61,8 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
   const [shown, setShown] = useState<ReadonlySet<string>>(() => new Set())
   const onViewable = useCallback(({ viewableItems }: { viewableItems: ListViewToken[] }) => setShown(new Set(viewableItems.map((item) => item.key))), [])
   // Entering animations skip the first render, so only a 待处理 card that appears later fades in.
-  return <LayoutAnimationConfig skipEntering><FlatList data={bots} keyExtractor={(bot) => bot.bot_id} contentInsetAdjustmentBehavior="automatic" contentContainerClassName={cn('px-3', sidebar ? 'grow' : 'w-full max-w-3xl self-center pb-8')}
+  return <LayoutAnimationConfig skipEntering><FlatList data={bots} keyExtractor={(bot) => bot.bot_id} contentInsetAdjustmentBehavior="automatic" keyboardShouldPersistTaps="handled"
+    renderScrollComponent={sidebar ? undefined : (props) => <KeyboardAwareScrollView {...props} bottomOffset={24} />} contentContainerClassName={cn('px-3', sidebar ? 'grow' : 'w-full max-w-3xl self-center pb-8')}
     contentContainerStyle={sidebar ? { paddingTop: insets.top, paddingBottom: insets.bottom + 32 } : { minHeight }}
     CellRendererComponent={Cell} ItemSeparatorComponent={Separator} onViewableItemsChanged={onViewable}
     renderItem={({ item: bot }) => <BotRow bot={bot} mood={botMood(bot, workspace, shared)} primary={workspace.primary === bot.conversation_id} unread={workspace.unread[bot.conversation_id] ?? 0}
@@ -71,19 +74,18 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
         <ConnectionMenu connection={workspace.connection} /><NewBotButton />
       </View>
       <NavigationRail items={[
-        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/' },
-        { href: '/tasks', label: '任务', icon: ListChecks, selected: active('/tasks'), notice: <Badge count={waiting} /> },
+        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: <Badge count={waiting} /> },
         { href: '/settings', label: '设置', icon: Settings, selected: active('/settings') },
       ]} />
-    </> : null}
+    </> : <View className="mb-2 mt-1"><PendingSection /></View>}
     {empty === 'unreachable' && !bots.length ? null : <OfflineBar className="mx-1 mb-2 mt-1" />}
     {shared?.error ? <View className="mx-1 mb-2 gap-1">
       <ErrorText error={shared.error.text} />
       {shared.error.retry ? <Button variant="ghost" size="sm" className="self-start" onPress={shared.error.retry}><Icon as={RotateCw} /><Text>重试</Text></Button> : null}
     </View> : null}
-    {waiting ? <Item key="pending" layout={move} entering={fadeIn} exiting={fadeOut} className="mb-2 mt-1">
-      <Link href="/tasks" replace={replace} asChild>
-        <Pressable accessibilityRole="link" accessibilityLabel={device.pendingRecovery ? recoveryCopy.pending : `${waiting} 件事等你决定`} accessibilityState={{ selected: active('/tasks') }} className={cn('min-h-16 flex-row items-center gap-3 rounded-panel border px-3 py-2.5 active:bg-surface-muted', device.pendingRecovery ? 'border-danger-border bg-danger-subtle' : 'border-warning-border bg-warning-subtle', active('/tasks') && (device.pendingRecovery ? 'border-danger' : 'border-warning'))}>
+    {sidebar && waiting ? <Item key="pending" layout={move} entering={fadeIn} exiting={fadeOut} className="mb-2 mt-1">
+      <Link href="/" replace={replace} asChild>
+        <Pressable accessibilityRole="link" accessibilityLabel={device.pendingRecovery ? recoveryCopy.pending : `${waiting} 件事等你决定`} accessibilityState={{ selected: pathname === '/' }} className={cn('min-h-16 flex-row items-center gap-3 rounded-panel border px-3 py-2.5 active:bg-surface-muted', device.pendingRecovery ? 'border-danger-border bg-danger-subtle' : 'border-warning-border bg-warning-subtle', pathname === '/' && (device.pendingRecovery ? 'border-danger' : 'border-warning'))}>
           <Icon as={device.pendingRecovery ? ShieldAlert : Inbox} className={cn('size-5', device.pendingRecovery ? 'text-danger' : 'text-warning')} />
           <Text numberOfLines={2} className="min-w-0 flex-1 font-medium">{device.pendingRecovery ? recoveryCopy.pending : `${waiting} 件事等你决定`}</Text>
           <Icon as={ChevronRight} className="text-muted" />

@@ -1,14 +1,12 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { contextSourceSummary, inputDeliveryDescriptor, inputReceiptDescriptor, pendingInputLabel, selectTasksOverview, workspaceTaskCounts, workspaceTaskGroup, workspaceTaskStateDescriptor } from "./presentation.ts"
+import { contextSourceSummary, inputDeliveryDescriptor, inputReceiptDescriptor, pendingInputLabel, workspaceTaskStateDescriptor } from "./presentation.ts"
 import type { PendingMessage } from "../chat/types.ts"
-import type { InputReceipt, OpenWorkCard, WorkspaceActivity, WorkspaceTask } from "./types.ts"
+import type { InputReceipt, WorkspaceTask } from "./types.ts"
 
-test("workspace task descriptors cover every state and preserve row/count grouping", () => {
+test("workspace task descriptors cover every state", () => {
   const states = Object.keys(workspaceTaskStateDescriptor) as WorkspaceTask["state"][]
   assert.equal(states.length, 10)
-  assert.deepEqual(states.map((state) => workspaceTaskGroup(state)), ["waiting", "working", "waiting", "attention", "attention", "attention", "attention", null, null, "waiting"])
-  assert.deepEqual(workspaceTaskCounts(states.map((state) => ({ state }))), { attention: 4, working: 1, waiting: 3 })
   assert.equal(workspaceTaskStateDescriptor.needs_reconciliation.attention, true)
   assert.equal(workspaceTaskStateDescriptor.running.active, true)
   assert.deepEqual(workspaceTaskStateDescriptor.completed.allowedActions, [])
@@ -24,9 +22,6 @@ test("input delivery and receipt descriptors are exhaustive, including unknown o
   assert.equal(receipts.length, Object.keys(inputReceiptDescriptor).length)
 })
 
-test("an unknown state fails closed instead of being silently grouped", () => {
-  assert.throws(() => Reflect.apply(workspaceTaskGroup, undefined, ["future_state"]), TypeError)
-})
 
 test("the input label keeps an unknown delivery distinct from a final refusal", () => {
   const receipt: InputReceipt = {
@@ -46,22 +41,4 @@ test("context source counts follow the shared label order and omit empty kinds",
     { kind: "trigger", label: "本轮交代", count: 1 },
     { kind: "attachment", label: "附件", count: 2 },
   ])
-})
-
-test("task selection keeps source order across activity groups", () => {
-  const facts = { questions: [], checks: [], overviewQuestions: [], overviewChecks: [], jobs: [] }
-  const work = {
-    work_id: "work", conversation_id: "chat", target_node: "node", cwd: "/project", title: "Work",
-    state: "running", summary: "", outcome: null, failure_reason: null,
-    dispatcher: "dispatcher", call_ref: "call", continues: null, parent: null, thread: null, phase: null,
-  } satisfies OpenWorkCard
-  const turn = { id: "turn", kind: "turn", conversation_id: "chat", work_id: null, group: "waiting", state: "queued", job: { trigger: "schedule:one", state: "queued", scope: { kind: "main" } }, facts } satisfies WorkspaceActivity
-  const workActivity = { id: "work", kind: "work", conversation_id: "chat", work_id: "work", group: "working", state: "running", work, facts } satisfies WorkspaceActivity
-  const activities: WorkspaceActivity[] = [turn, workActivity]
-  const groups = { attention: [], working: [workActivity], waiting: [turn] }
-  const selected = selectTasksOverview({
-    workspace: { channels: [], tasks: [], assignments: [], inputs: [], coverage: { limit: 20, truncated: false } },
-    activities: { activities, groups }, botId: "all", failedWorkIds: new Set(), includeActivity: () => true,
-  })
-  assert.deepEqual(selected.visibleActivities.map(({ id }) => id), ["turn", "work"])
 })

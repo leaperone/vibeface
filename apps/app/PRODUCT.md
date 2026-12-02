@@ -6,7 +6,7 @@ Vibeface gives one person a workspace for directing Bot work, reviewing outcomes
 
 The Web app supports Bot conversations, task conversations, channels, decisions, device joining, recovery, AI configuration, notifications, diagnostics and file-transfer experiments. Shared product state and operations come from `@vibeface/client`. The UI must preserve their identities, revisions and delivery outcomes.
 
-The three narrow-screen tabs are messages, tasks and settings. A wide-screen sidebar lists real channels and Bots, with task attention and connection status. Route and back-navigation behavior remains part of the product contract.
+The two narrow-screen tabs are messages and settings; pending decisions sit atop the messages home. A wide-screen sidebar lists real channels and Bots, with the pending count on messages and connection status. Each Bot lists its task conversations in its activity drawer. Route and back-navigation behavior remains part of the product contract.
 
 Conversation sends retain their draft until the recorded outcome allows it to clear. Attachment download verifies the referenced size and SHA-256. A lost write response is an unknown result; the person must reconcile it before retrying. Reconnecting or refreshing history must not replay a side effect. Task stop, approval, retry and continuation actions use the existing operations and their original identifiers.
 

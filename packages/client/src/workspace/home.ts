@@ -77,7 +77,7 @@ export function listTime(at: number, now: number): string {
 }
 
 /** The phone's bottom tabs; each is a root with no way back. */
-export const tabs = ["/", "/tasks", "/settings"]
+export const tabs = ["/", "/settings"]
 
 /** On a phone every page below a tab goes back one level; null on a tab. */
 export function backTo(pathname: string, bot?: string): string | null {
@@ -88,7 +88,6 @@ export function backTo(pathname: string, bot?: string): string | null {
   if (work) return work[1]
   if (/^\/devices\/[^/]+/.test(pathname)) return "/devices"
   if (pathname.startsWith("/devices")) return "/settings"
-  if (pathname.startsWith("/tasks/")) return "/tasks"
   if (pathname.startsWith("/settings/lab/")) return "/settings/lab"
   if (pathname.startsWith("/settings/")) return "/settings"
   return "/"

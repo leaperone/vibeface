@@ -1,4 +1,5 @@
 import { ConversationList } from '@/features/workspace/conversation-list'
+import { useInbox } from '@/features/workspace/inbox'
 import { useIsMobile } from '@/lib/hooks/use-mobile'
 import { createFileRoute,Navigate } from '@tanstack/react-router'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
@@ -9,9 +10,12 @@ export const Route = createFileRoute('/_app/')({
   component: Home,
 })
 
+/** A wide screen opens a chat, unless something waits on the person: then 待处理 stays in view above the list. */
 function Home() {
   const workspace = useWorkspace()
   const { conversation, work, routine, message, notification } = Route.useSearch()
-  const bot = homeBot({ narrow: useIsMobile(), conversation, bots: workspace.bots, current: workspace.conversationId })
+  const narrow = useIsMobile()
+  const pending = useInbox().length > 0
+  const bot = homeBot({ narrow: narrow || pending, conversation, bots: workspace.bots, current: workspace.conversationId })
   return bot ? work ? <Navigate to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work }} search={message ? { message } : {}} replace /> : <Navigate to="/b/$botId" params={{ botId: bot.bot_id }} search={{ ...(routine ? { routine } : {}), ...(message ? { message } : {}), ...(notification ? { notification } : {}) }} replace /> : <ConversationList />
 }

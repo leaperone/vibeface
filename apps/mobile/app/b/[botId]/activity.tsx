@@ -11,6 +11,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useLive } from '@/data/live'
 import { useChatActivity, type Row } from '@/features/chat/work'
+import { WorkspaceTaskRow } from '@/features/workspace/workspace'
 import { touchRow } from '@/lib/layout'
 import { cn } from '@/lib/utils'
 
@@ -56,6 +57,7 @@ export default function BotActivity() {
   const sections = [
     section('要处理', activity.todo), section('发送中', activity.sending), section('任务', activity.tasks),
     ...activity.runs.map((run) => ({ key: `run:${run.key}`, title: run.text, data: run.rows, run })),
+    section('任务对话', (shared.workspaceState?.tasks ?? []).filter((task) => task.owner_bot === botId).map((task) => ({ key: task.task_id, node: <WorkspaceTaskRow task={task} /> }))),
     section('最近改动', activity.changes), section('运行信息', activity.runtime),
   ].filter(({ data }) => data.length)
   if (!sections.length) return <>{title}<EmptyState icon={ListChecks} title="暂无动态" className="flex-1 justify-center" /></>
