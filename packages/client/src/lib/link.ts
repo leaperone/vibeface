@@ -21,6 +21,12 @@ export type LinkEvent =
 
 const backoff = (attempt: number) => Math.min(10_000, 500 * 2 ** Math.max(0, attempt - 1))
 
+/** A live screen's first reconnect still has cached records; a later failed retry is a real offline. */
+export function warmReconnect(device: { ready: unknown; phase: string; link: Link }): boolean {
+  const { ready, phase, link } = device
+  return Boolean(ready) && phase === 'reconnecting' && (link.kind === 'connecting' || link.kind === 'offline') && link.attempt <= 1
+}
+
 /** Events that make no sense in the current state leave it unchanged. */
 export function nextLink(link: Link, event: LinkEvent): Link {
   if (event.type === 'revoked') return { kind: 'revoked' }
