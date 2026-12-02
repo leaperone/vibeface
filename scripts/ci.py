@@ -431,7 +431,7 @@ def timed_cargo(command, phase, phases, **kwargs):
         phases.append({"phase": phase, "seconds": round(time.perf_counter() - started, 6), "exit_code": code})
 
 
-def run_test(packages, tier, timings_file=None, *, core_opt0=False):
+def run_test(packages, tier, timings_file=None, *, core_opt0=False, cargo_timings=False):
     selected = package_args(packages)
     test_package = "vibeface-core" if "vibeface-core" in packages else None
     if tier == "slow" and not test_package:
@@ -446,7 +446,8 @@ def run_test(packages, tier, timings_file=None, *, core_opt0=False):
         command = [*cargo, "test", "--locked", "--no-fail-fast", *selected, "--", *skips]
     phases = []
     try:
-        timed_cargo([*cargo, "test", "--locked", "--no-run", *compile_args], "compile", phases)
+        timing_args = ["--timings"] if cargo_timings else []
+        timed_cargo([*cargo, "test", "--locked", "--no-run", *timing_args, *compile_args], "compile", phases)
         if test_package:
             listing = timed_cargo([*cargo, "test", "--locked", *compile_args, "--", "--list"], "enumerate", phases, capture_output=True, text=True).stdout
             names = [line[:-6] for line in listing.splitlines() if line.endswith(": test")]
@@ -515,6 +516,7 @@ def main():
         if name == "test":
             command.add_argument("--tier", choices=("fast", "slow"), required=True)
             command.add_argument("--core-opt0", action="store_true", help="compile only Core without optimization during fast tests")
+            command.add_argument("--cargo-timings", action="store_true", help="record Cargo compilation units")
             command.add_argument("--timings-file", type=Path, help="write compile, enumeration and execution durations")
         else:
             command.add_argument("--msrv", help="also check the declared minimum Rust version")
@@ -535,7 +537,7 @@ def main():
         if args.command == "test":
             if args.core_opt0 and args.tier != "fast":
                 parser.error("--core-opt0 requires --tier fast")
-            run_test(packages, args.tier, args.timings_file, core_opt0=args.core_opt0)
+            run_test(packages, args.tier, args.timings_file, core_opt0=args.core_opt0, cargo_timings=args.cargo_timings)
         else:
             plan = json.loads(os.environ[args.plan_env]) if args.plan_env else None
             if plan and plan["check_msrv"] and not args.msrv:
