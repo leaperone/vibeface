@@ -11,9 +11,10 @@ import { byRecent,listTime,mainConversationAttention } from "@vibeface/client/wo
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { Bot,MessagesSquare,Plus,WifiOff } from "lucide-react"
 import type { ReactNode } from "react"
+import { PendingSection } from "./pending-section"
 import { ConnectionCapsule,MoodTag,useCreateBot } from "./workspace-shell"
 
-/** The phone's home: channels, then every bot by its newest message; 任务 and 待处理 are tabs. */
+/** The home: 待处理 while something waits, channels, then every bot by its newest message. */
 export function ConversationList() {
   const workspace = useWorkspace()
   const create = useCreateBot()
@@ -36,6 +37,7 @@ export function ConversationList() {
   else if (!workspace.synced) list = <div className="grid gap-2" aria-hidden="true">{[0, 1, 2].map((item) => <Skeleton key={item} className="h-16 rounded-panel" />)}</div>
   else list = <EmptyState icon={Bot} title="还没有 Bot" description="给你的 Bot 起个名字，接着交代你想完成的事。" action={workspace.writable ? <Button type="button" onClick={create}><Plus aria-hidden="true" />新 Bot</Button> : undefined} />
   return <div className="mx-auto grid w-full max-w-(--page-width) gap-6">
+    <PendingSection />
     <div className={listStyles.listHeader}>
       <h2 className="text-sm font-medium text-secondary">频道</h2>
       <RoutedAction variant="ghost" size="sm" to="/channels">管理频道</RoutedAction>

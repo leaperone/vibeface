@@ -4,7 +4,6 @@ mod binding;
 use super::{
     graph::Graph,
     input::{resolve_with_graph, target_task, workspace_input_from},
-    overview,
     query::{bot_scope, graph_at, owner_at, read_graph},
     resources::{ResourceQuery, resource_conflicts_from},
 };
@@ -22,10 +21,7 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result, ensure};
-use binding::{
-    InputAssignmentBinding, assignment_for_input_from, assignment_for_input_with_history,
-    input_assignment_binding_from,
-};
+use binding::{InputAssignmentBinding, assignment_for_input_from, input_assignment_binding_from};
 pub(crate) use binding::{
     bind_waiting_workspace_inputs_from, freeze_workspace_input_assignment_from,
 };
@@ -1214,14 +1210,9 @@ pub(crate) fn workspace_assignment_for_job_from(
     local: &str,
     job: &crate::scheduling::SchedulerJob,
 ) -> Result<Option<Assignment>> {
-    workspace_assignment_for_job_with_graph(
-        connection,
-        network,
-        local,
-        job,
-        || read_graph(connection, network).map(std::borrow::Cow::Owned),
-        false,
-    )
+    workspace_assignment_for_job_with_graph(connection, network, local, job, || {
+        read_graph(connection, network).map(std::borrow::Cow::Owned)
+    })
 }
 
 pub(super) fn workspace_assignment_for_job_with_graph<'a>(
@@ -1230,7 +1221,6 @@ pub(super) fn workspace_assignment_for_job_with_graph<'a>(
     local: &str,
     job: &crate::scheduling::SchedulerJob,
     graph: impl FnOnce() -> Result<std::borrow::Cow<'a, Graph>>,
-    bounded_history: bool,
 ) -> Result<Option<Assignment>> {
     let SessionScope::WorkspaceTask { task_id } = job.session_scope() else {
         return Ok(None);
@@ -1280,14 +1270,7 @@ pub(super) fn workspace_assignment_for_job_with_graph<'a>(
         origin.trigger = trigger;
         origin.reply_to = reply_to;
         origin.kind = kind;
-        return workspace_assignment_for_job_with_graph(
-            connection,
-            network,
-            local,
-            &origin,
-            graph,
-            bounded_history,
-        );
+        return workspace_assignment_for_job_with_graph(connection, network, local, &origin, graph);
     }
     let graph = graph()?;
     if let Ok(crate::scheduling::Trigger::Assignment(id)) =
@@ -1344,11 +1327,7 @@ pub(super) fn workspace_assignment_for_job_with_graph<'a>(
             return Ok(None);
         }
         let known = log::CausalClock::before(connection, network, &asked.event)?;
-        let at_question = if bounded_history {
-            overview::graph_at_task(connection, network, &known, &task_id)?
-        } else {
-            graph_at(connection, network, Some(&known))?
-        };
+        let at_question = graph_at(connection, network, Some(&known))?;
         let Some(task) = at_question.tasks.get(&task_id) else {
             return Ok(None);
         };
@@ -1407,8 +1386,7 @@ pub(super) fn workspace_assignment_for_job_with_graph<'a>(
     if job.basis.get(&source.author).copied().unwrap_or(0) < source.seq {
         return Ok(None);
     }
-    let assignment =
-        assignment_for_input_with_history(connection, network, &input, &graph, bounded_history)?;
+    let assignment = assignment_for_input_from(connection, network, &input, &graph)?;
     Ok(assignment.filter(|assignment| {
         assignment.execution_node == local
             && bot_scope(connection, network, &assignment.bot_id)

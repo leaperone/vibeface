@@ -282,13 +282,13 @@ export function RecoveryPendingCard() {
   </ActionCard>
 }
 
-/** Above the chat while a recovery waits, as on the web: a managing phone sees it without opening 任务, and one tap leads to 待处理 there. */
+/** Above the chat while a recovery waits, as on the web: a managing phone sees it without going home, and one tap leads to 待处理 there. */
 export function RecoveryAlert({ top }: { top: number }) {
   const device = useDevice()
   const pending = device.pendingRecovery
   if (!pending) return null
   return <View pointerEvents="box-none" className="absolute inset-x-0 w-full max-w-3xl self-center px-4" style={{ top: top + 8 }}>
-    <Link href="/tasks" asChild>
+    <Link href="/" asChild>
       <Pressable accessibilityRole="link" className="min-h-11 flex-row items-center gap-2.5 rounded-panel border border-danger-border bg-surface py-1.5 ps-1.5 pe-3  active:bg-surface-muted">
         <Icon as={ShieldAlert} className="size-5 text-danger" />
         <Text numberOfLines={1} className="min-w-0 flex-1 font-medium">{recoveryCopy.pending}</Text>

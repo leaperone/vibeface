@@ -24,7 +24,7 @@
   "radii": "Arc control, panel, surface and pill tokens",
   "navigation": {
     "desktop": "sidebar rail",
-    "narrow": "drawer and existing messages/tasks/settings tabs"
+    "narrow": "drawer and messages/settings tabs"
   },
   "states": [
     "loading",

@@ -40,7 +40,6 @@ mod input_receipts;
 mod manager_control;
 mod observation;
 pub mod opencode;
-mod overview;
 mod peers;
 mod permission_fences;
 pub mod pi;
@@ -1121,50 +1120,6 @@ impl Runtime {
         self.publish_notice(network, payload);
     }
 
-    /// A bounded, human-only projection of the facts this Node has locally.
-    async fn workspace_overview(&self, access: &Access, input: &Value) -> Result<Value> {
-        ensure!(
-            access.is_user(),
-            "workspace overview is unavailable to Agent tokens"
-        );
-        ensure!(
-            input.get("cursor").is_none_or(Value::is_null),
-            "workspace overview cursor is not supported"
-        );
-        let limit = overview::workspace_limit(input)?;
-        let include_finished = overview::workspace_bool(input, "include_finished", false)?;
-        let include_sessions = overview::workspace_bool(input, "include_sessions", true)?;
-        let requested_scope = input.get("conversation_id").and_then(Value::as_str);
-        if let Some(allowed_scope) = access.conversation_id() {
-            ensure!(
-                requested_scope.is_none_or(|scope| scope == allowed_scope),
-                "outside this tool's conversation"
-            );
-        }
-        let scope_filter = access.conversation_id().or(requested_scope);
-        let network = access.network_id();
-        let local = self.identity.device_id()?;
-
-        let query_network = network.to_owned();
-        let query_scope = scope_filter.map(str::to_owned);
-        let projection = self.scheduler_projection()?;
-        let snapshot = self
-            .read_display(access, input, "workspace_overview", move |store| {
-                store.overview_snapshot(
-                    crate::store::overview::OverviewQuery {
-                        network: &query_network,
-                        scope: query_scope.as_deref(),
-                        local: &local,
-                        limit,
-                        include_finished,
-                        include_sessions,
-                    },
-                    overview::job_projector(&projection, &query_network),
-                )
-            })
-            .await?;
-        Ok(overview::summary(snapshot))
-    }
     /// Display authorization and rows share one committed read transaction. The transport
     /// rechecks the current principal before releasing this result to the client.
     async fn read_display<T: Send + 'static>(
@@ -1507,9 +1462,6 @@ impl Runtime {
                 Ok(json!({"works":works}))
             }
             Ok(BusinessCommand::WorkDetail(_)) => self.work_detail(&access, input).await,
-            Ok(BusinessCommand::WorkspaceOverview(_)) => {
-                self.workspace_overview(&access, input).await
-            }
             Ok(BusinessCommand::WorkspaceCommand(_)) => {
                 self.workspace_command(&access, input).await
             }

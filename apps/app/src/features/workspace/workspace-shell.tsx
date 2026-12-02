@@ -18,13 +18,12 @@ import { connectionPath } from "@vibeface/client/lib/entrances.ts"
 import { unreachableText } from "@vibeface/client/lib/transport.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { backTo,tabs } from "@vibeface/client/workspace/home.ts"
-import { waitingItems } from "@vibeface/client/workspace/inbox.ts"
+import { waitingItems, waitingLabel } from "@vibeface/client/workspace/inbox.ts"
 import { addressName,entryLabel,hostOf,isLoopback,nodeName } from "@vibeface/client/workspace/labels.ts"
-import { workspaceTaskCounts } from "@vibeface/client/workspace/presentation.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { Drawer,DrawerContent } from "@vibeface/uiarc/drawer/drawer.tsx"
 import { Popover,PopoverContent,PopoverTrigger } from "@vibeface/uiarc/popover/popover.tsx"
-import { ArrowRightLeft,ChevronLeft,CircleAlert,CircleHelp,Hand,LoaderCircle,MessageSquare,MessagesSquare,PanelLeft,Plus,RefreshCw,RotateCw,ShieldAlert,Wifi,WifiOff,type LucideIcon } from "lucide-react"
+import { ArrowRightLeft,ChevronLeft,CircleAlert,CircleHelp,Hand,Inbox,LoaderCircle,MessageSquare,MessagesSquare,PanelLeft,Plus,RefreshCw,RotateCw,ShieldAlert,Wifi,WifiOff,type LucideIcon } from "lucide-react"
 import { createContext,useContext,useEffect,useRef,useState,useSyncExternalStore,type ComponentType,type ReactNode } from "react"
 import { BotForm } from "./bot-form"
 import { BotPanelButton } from "./bot-panel"
@@ -68,15 +67,15 @@ export function MoodTag({ mood }: { mood: Mood }) {
 }
 
 const JOINS_SEEN = "vibeface.joins-seen"
-const titles: Record<string, string> = { "/": "消息", "/tasks": terms.task.label, "/channels": "频道", "/devices": terms.myDevices.label, "/settings": terms.settings.label, "/settings/logs": "日志", "/settings/lab": "实验室", "/settings/lab/transfers": "文件传输实验" }
+const titles: Record<string, string> = { "/": "消息","/channels": "频道", "/devices": terms.myDevices.label, "/settings": terms.settings.label, "/settings/logs": "日志", "/settings/lab": "实验室", "/settings/lab/transfers": "文件传输实验" }
 
 export function WorkspaceShell({ children, landing = false, conversation: Conversation }: {
   children: ReactNode; landing?: boolean; conversation: ComponentType<{ missing: boolean; active: boolean }>
 }) {
   const workspace = useWorkspace()
   // A question answered here stays on screen, collapsed, until the next read; it no longer counts.
-  const waiting = waitingItems(useInbox()).length + workspaceTaskCounts(workspace.workspaceState?.tasks ?? []).attention
-  // A recovery about to take over outranks every other waiting item, so 任务 shows a red shield instead of a count.
+  const waiting = waitingItems(useInbox()).length
+  // A recovery about to take over outranks every other waiting item, so 消息 shows a red shield instead of a count.
   const device = useDevice()
   const recovering = Boolean(device.pendingRecovery)
   // A browser joins on this computer's lasting page, never the temporary origin this session opened on, or it would hold a second identity.
@@ -89,7 +88,9 @@ export function WorkspaceShell({ children, landing = false, conversation: Conver
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const chatRoute = pathname.startsWith("/b/")
   const scopedChat = pathname.startsWith('/channels/') || /^\/tasks\/[^/]+/.test(pathname)
-  const back = backTo(pathname, useRouterState({ select: (state) => (state.location.search as { bot?: string }).bot }))
+  const routeTask = /^\/tasks\/([^/]+)/.exec(pathname)?.[1]
+  const taskBot = routeTask ? workspace.workspaceState?.tasks.find((task) => task.task_id === decodeURIComponent(routeTask))?.owner_bot : undefined
+  const back = backTo(pathname, useRouterState({ select: (state) => (state.location.search as { bot?: string }).bot }) ?? taskBot)
   const [creatingBot, setCreatingBot] = useState(false)
   const creatorTrigger = useRef<HTMLElement | null>(null)
   const routeBot = /^\/b\/([^/]+)/.exec(pathname)?.[1]
@@ -104,9 +105,9 @@ export function WorkspaceShell({ children, landing = false, conversation: Conver
   const navigate = useNavigate()
   const joins = useOpenJoins()
   const [actionsSlot, setActionsSlot] = useState<HTMLElement | null>(null)
-  // On a phone the tabs carry 任务 and 设置, so a tab's header keeps only its own actions; a chat's header opens the bot's settings.
+  // On a phone the tabs carry what waits and 设置, so a tab's header keeps only its own actions; a chat's header opens the bot's settings.
   const phoneTab = isMobile && tabs.includes(pathname)
-  const tasksInHeader = !phoneTab && !botTitle && pathname !== "/tasks"
+  const pendingInHeader = (waiting > 0 || recovering) && !phoneTab && !botTitle && pathname !== "/"
   const devicesAttention = joins.length > 0 || workspace.nodes.some((node) => !node.revoked && !node.online)
   const latest = useRef(workspace)
   latest.current = workspace
@@ -122,7 +123,7 @@ export function WorkspaceShell({ children, landing = false, conversation: Conver
     const fresh = joins.filter((join) => !seen.includes(join.join_id))
     if (!fresh.length) return
     try { sessionStorage.setItem(JOINS_SEEN, JSON.stringify([...seen, ...fresh.map((join) => join.join_id)].slice(-50))) } catch {}
-    if (pathname === "/devices" || pathname === "/tasks") return
+    if (pathname === "/devices" || pathname === "/") return
     for (const join of fresh) toast(`${join.name || "新设备"} 想加入`, { icon: terms.myDevices.icon, action: { label: "查看", onClick: () => { void navigate({ to: "/devices" }) } } })
   }, [joinIds, pathname])
   useEffect(() => { if (workspace.noticeText) toast(workspace.noticeText) }, [workspace.noticeText])
@@ -136,7 +137,7 @@ export function WorkspaceShell({ children, landing = false, conversation: Conver
   const navigation = <nav aria-label="导航" className={layout.navigation}>
     <div className={layout.brand}><Link to="/"><Wordmark /></Link></div>
     <div className={layout.navBody}>
-      <ul className={layout.list}><NavItem to="/" icon={MessageSquare} label="消息" active={pathname === "/"} /><NavItem to="/tasks" icon={terms.task.icon} label={terms.task.label} active={pathname === "/tasks"} badge={waiting || undefined} alert={recovering} /></ul>
+      <ul className={layout.list}><NavItem to="/" icon={MessageSquare} label="消息" active={pathname === "/"} badge={waiting || undefined} alert={recovering} /></ul>
       <section className={layout.section}><div className={layout.sectionHeader}><h2>频道</h2><Button type="button" variant="ghost" aria-label="管理频道" title="管理频道" onClick={() => void navigate({ to: "/channels" })}><Plus aria-hidden="true" /></Button></div>
         <ul className={layout.list}>{(workspace.workspaceState?.channels ?? []).map(channel => <li key={channel.channel_id}><Link to="/channels/$channelId" params={{ channelId: channel.channel_id }} className={layout.item} aria-current={pathname === `/channels/${channel.channel_id}` ? "page" : undefined}><MessagesSquare aria-hidden="true" /><span title={channel.title}>{channel.title}</span></Link></li>)}{!workspace.workspaceState?.channels.length ? <NavItem to="/channels" icon={MessagesSquare} label="查看频道" active={pathname === "/channels"} /> : null}</ul>
       </section>
@@ -164,10 +165,10 @@ export function WorkspaceShell({ children, landing = false, conversation: Conver
         {back ? <Button type="button" variant="ghost" aria-label="返回" title="返回" onClick={() => void navigate({ to: back })}><ChevronLeft aria-hidden="true" /></Button> : null}
         <h1 ref={landing ? claimFocus : undefined} tabIndex={-1} title={botTitle ? undefined : title}>{botTitle ? <BotPanelButton /> : title}</h1>
         <div ref={setActionsSlot} className={layout.headerActions} />
-        {isMobile && pathname === "/" ? <Button type="button" variant="ghost" aria-label="新 Bot" title="新 Bot" disabled={!workspace.writable && !workspace.pendingBot} onClick={openCreator}><Plus aria-hidden="true" /></Button> : tasksInHeader ? <Button type="button" variant="ghost" aria-label={recovering ? `${terms.task.label}，有人在找回` : waiting ? `${terms.task.label} ${waiting}` : terms.task.label} title={terms.task.label} onClick={() => void navigate({ to: "/tasks" })}><terms.task.icon aria-hidden="true" />{recovering ? <ShieldAlert aria-hidden="true" className="size-4 text-danger" /> : waiting ? <CountBadge count={waiting} /> : null}</Button> : null}
+        {isMobile && pathname === "/" ? <Button type="button" variant="ghost" aria-label="新 Bot" title="新 Bot" disabled={!workspace.writable && !workspace.pendingBot} onClick={openCreator}><Plus aria-hidden="true" /></Button> : pendingInHeader ? <Button type="button" variant="ghost" aria-label={recovering ? "待处理，有人在找回" : waitingLabel(waiting)} title="待处理" onClick={() => void navigate({ to: "/" })}><Inbox aria-hidden="true" />{recovering ? <ShieldAlert aria-hidden="true" className="size-4 text-danger" /> : waiting ? <CountBadge count={waiting} /> : null}</Button> : null}
       </header>
       {workspace.joined ? null : <LocalSession onJoin={() => { if (home && home !== window.location.origin) window.location.assign(`${home}/join`); else void navigate({ to: "/join" }) }} />}
-      {pathname === "/tasks" ? null : <RecoveryAlert />}
+      {pathname === "/" ? null : <RecoveryAlert />}
       {workspace.data && workspace.incomplete ? <p role="status" className="flex shrink-0 items-center gap-2 px-4 py-2 text-sm text-secondary"><LoaderCircle aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />同步中</p> : null}
       <div className={cn(layout.chat,!chatRoute && layout.chatHidden)} inert={!chatRoute} aria-hidden={!chatRoute || undefined}><div className="conversation-view"><Conversation missing={missingBot} active={/^\/b\/[^/]+\/?$/.test(pathname) && !missingBot} /></div>{chatRoute ? children : null}</div>
       {chatRoute ? null : <div className={scopedChat ? 'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden' : layout.page}>{children}</div>}
@@ -179,16 +180,15 @@ export function WorkspaceShell({ children, landing = false, conversation: Conver
 
 const tabItems = [
   { to: "/", icon: MessageSquare, label: "消息" },
-  { to: "/tasks", icon: terms.task.icon, label: terms.task.label },
   { to: "/settings", icon: terms.settings.icon, label: terms.settings.label },
 ] as const
 
-/** The phone's bottom tabs; the count on 任务 and the mark on 设置 stand in for what a wide screen shows in the sidebar. */
+/** The phone's bottom tabs; the count on 消息 and the mark on 设置 stand in for what a wide screen shows in the sidebar. */
 function TabBar({ pathname,waiting,recovering,attention }: { pathname: string; waiting: number; recovering: boolean; attention: boolean }) {
-  return <nav aria-label="标签栏" data-toast-anchor="" className={layout.tabs}>{tabItems.map(({ to,icon: Icon,label }) => <Link key={to} to={to} replace aria-current={pathname === to ? "page" : undefined} className={layout.tab}><Icon aria-hidden="true" className="size-5 shrink-0" /><span>{label}</span>{to === "/tasks" ? recovering ? <ShieldAlert aria-label="有人在找回" className="size-4 text-danger" /> : waiting ? <CountBadge count={waiting} /> : null : to === "/settings" && attention ? <CircleAlert aria-label="需要留意" className="size-4 text-warning" /> : null}</Link>)}</nav>
+  return <nav aria-label="标签栏" data-toast-anchor="" className={layout.tabs}>{tabItems.map(({ to,icon: Icon,label }) => <Link key={to} to={to} replace aria-current={pathname === to ? "page" : undefined} className={layout.tab}><Icon aria-hidden="true" className="size-5 shrink-0" /><span>{label}</span>{to === "/" ? recovering ? <ShieldAlert aria-label="有人在找回" className="size-4 text-danger" /> : waiting ? <CountBadge count={waiting} label={waitingLabel(waiting)} /> : null : to === "/settings" && attention ? <CircleAlert aria-label="需要留意" className="size-4 text-warning" /> : null}</Link>)}</nav>
 }
 function NavItem({ to,icon: Icon,label,active,badge,dot,alert }: { to: string; icon: LucideIcon; label: string; active: boolean; badge?: number; dot?: boolean; alert?: boolean }) {
-  return <li><Link to={to} aria-current={active ? "page" : undefined} className={layout.item}><Icon aria-hidden="true" /><span>{label}</span>{alert ? <span className="inline-flex items-center gap-1 text-danger"><ShieldAlert aria-hidden="true" className="size-4" />找回</span> : badge ? <CountBadge count={badge} /> : null}{dot ? <CircleAlert role="img" aria-label="需要留意" className="size-4 text-warning" /> : null}</Link></li>
+  return <li><Link to={to} aria-current={active ? "page" : undefined} className={layout.item}><Icon aria-hidden="true" /><span>{label}</span>{alert ? <span className="inline-flex items-center gap-1 text-danger"><ShieldAlert aria-hidden="true" className="size-4" />找回</span> : badge ? <CountBadge count={badge} label={waitingLabel(badge)} /> : null}{dot ? <CircleAlert role="img" aria-label="需要留意" className="size-4 text-warning" /> : null}</Link></li>
 }
 
 /** `side`: where the details open; the phone home list puts it below, so the Bot list above stays in view. */

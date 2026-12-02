@@ -1,5 +1,5 @@
 import { Link, type Href } from 'expo-router'
-import { Bot, CheckCheck, ChevronRight, CircleAlert, CircleX, Copy, EyeOff, LoaderCircle, Settings, X, Lock, MessageSquareWarning, Sparkles, type LucideIcon } from 'lucide-react-native'
+import { Bot, CheckCheck, ChevronRight, CircleAlert, CircleX, Copy, EyeOff, ListChecks, LoaderCircle, Settings, X, Lock, MessageSquareWarning, Sparkles, type LucideIcon } from 'lucide-react-native'
 import { useRef } from 'react'
 import { Pressable, View } from 'react-native'
 import Animated from 'react-native-reanimated'
@@ -28,13 +28,13 @@ import { InputLocation, InputStatus } from '@/features/workspace/workspace'
 // An answered card leaves at once and what was below glides up into its space, so nothing passes over anything.
 const Group = withUniwind(Animated.View)
 
-type Row = Extract<InboxItem, { kind: 'write' | 'undelivered' | 'attention' | 'setup' }>
-const rowIcons: Record<Row['kind'], LucideIcon> = { write: Copy, undelivered: CircleAlert, attention: MessageSquareWarning, setup: Sparkles }
+type Row = Extract<InboxItem, { kind: 'write' | 'undelivered' | 'attention' | 'setup' | 'task' }>
+const rowIcons: Record<Row['kind'], LucideIcon> = { write: Copy, undelivered: CircleAlert, attention: MessageSquareWarning, setup: Sparkles, task: ListChecks }
 
 /**
- * 待处理 atop the task screen, as the web lists it: a recovery to stop first, cards to act on here, rows leading to where the
+ * 待处理 atop the home list, as the web lists it: a recovery to stop first, cards to act on here, rows leading to where the
  * rest is settled, join requests, then questions nobody answered, grouped by bot; each group names its bot once and leads to
- * its chat. Waiting task conversations stay in the task list below; nothing waiting, nothing shown.
+ * its chat; nothing waiting, nothing shown.
  */
 export function PendingSection() {
   const items = useInbox()
@@ -70,7 +70,7 @@ export function PendingSection() {
       : item.kind === 'confirm' ? <ConfirmCard key={item.key} check={item.check} />
       : item.kind === 'undelivered' ? null
       : item.kind === 'failed' ? <FailedCard key={item.key} item={item} replace={wide} />
-      : item.kind === 'write' || item.kind === 'attention' || item.kind === 'setup' ? <ItemRow key={item.key} item={item} href={rowHref(item, shared?.selectedBot?.bot_id, device.ready?.entry.device_id)} replace={wide} />
+      : item.kind === 'write' || item.kind === 'attention' || item.kind === 'setup' || item.kind === 'task' ? <ItemRow key={item.key} item={item} href={rowHref(item, shared?.selectedBot?.bot_id, device.ready?.entry.device_id)} replace={wide} />
       : null)}
     {items.some((item) => item.kind === 'join') ? <JoinRequests /> : null}
     {open.length ? open.map((questions) => <Group key={questions[0].bot?.bot_id ?? ''} layout={move} className="gap-2">
@@ -94,6 +94,7 @@ function rowHref(item: Row, chat: string | undefined, entry: string | undefined)
     if (target?.kind === 'routine') return `/b/${item.bot.bot_id}?routine=${encodeURIComponent(target.trigger)}`
     return target?.kind === "bot_main" ? `/b/${item.bot.bot_id}` : null
   }
+  if (item.kind === 'task') return `/task/${item.task.task_id}`
   if (item.kind === 'undelivered') return chat ? `/b/${chat}` : null
   if (item.kind === 'setup') return !item.device || item.device === entry ? '/ai' : `/device/${item.device}`
   return null

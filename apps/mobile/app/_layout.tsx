@@ -5,7 +5,7 @@ import '../global.css'
 
 import { useLinkingURL } from 'expo-linking'
 import { Stack, usePathname, useRouter } from 'expo-router'
-import { ListChecks, MessageSquare, Settings, X } from 'lucide-react-native'
+import { MessageSquare, Settings, X } from 'lucide-react-native'
 import * as SystemUI from 'expo-system-ui'
 import { StatusBar } from 'expo-status-bar'
 import { Activity, useEffect } from 'react'
@@ -23,6 +23,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useWorkspace } from '@/data/context'
 import { LiveWorkspace, useLive, useWaiting } from '@/data/live'
+import { waitingLabel } from '@vibeface/client/workspace/inbox.ts'
 import { NotificationBanner } from '@/features/home/notification-banner'
 import { IncomingShareEntry } from '@/features/share/incoming'
 import { HomeList } from '@/features/home/list'
@@ -32,7 +33,7 @@ import { useWide } from '@/lib/layout'
 // The join address last answered here, so a remount or a return to the app does not ask again.
 let answered: string | null = null
 
-const tabs = [['/', '消息', MessageSquare], ['/tasks', '任务', ListChecks], ['/settings', '设置', Settings]] as const
+const tabs = [['/', '消息', MessageSquare], ['/settings', '设置', Settings]] as const
 // A tab bar press swaps its screen in at once; only a push from inside a screen slides.
 const viaTab = ({ route }: { route: { params?: object } }) => route.params && 'tab' in route.params ? { animation: 'none' as const } : {}
 
@@ -85,7 +86,7 @@ function Screens() {
       {/* Kept mounted when narrow, hidden with its effects stopped and its updates deferred, so a rotation only flips its display. */}
       {ready ? <View className="w-80 border-e border-border bg-surface-muted" style={{ display: wide ? 'flex' : 'none' }}><Activity mode={wide ? 'visible' : 'hidden'}><HomeList sidebar /></Activity></View> : null}
       <View className="flex-1">
-        <Stack screenListeners={({ route }) => ({ focus: () => { if (route.name !== 'b/[botId]') shared?.setView(route.name === 'tasks' ? 'tasks' : 'other') } })} screenOptions={{
+        <Stack screenListeners={({ route }) => ({ focus: () => { if (route.name !== 'b/[botId]') shared?.setView('other') } })} screenOptions={{
           headerShadowVisible: false,
           // iOS draws its glass bar with a soft scroll edge; Android's bar is a plain surface in the page colour.
           ...Platform.OS === 'android' ? { headerStyle: { backgroundColor: background } } : {},
@@ -108,8 +109,6 @@ function Screens() {
             <Stack.Screen name="b/[botId]/activity" options={{ title: '动态' }} />
             <Stack.Screen name="search" options={{ title: '搜索消息' }} />
             <Stack.Screen name="b/[botId]/work/[workId]" options={{ title: '任务' }} />
-            <Stack.Screen name="tasks" options={(props) => ({ title: '任务', ...root, ...viaTab(props) })} />
-            <Stack.Screen name="new-task" options={{ title: '新任务' }} />
             <Stack.Screen name="task/[taskId]" options={{ title: '任务对话' }} />
             <Stack.Screen name="task/[taskId]/context" options={{ title: '任务上下文和历史' }} />
             <Stack.Screen name="channels" options={{ title: '频道' }} />
@@ -133,8 +132,8 @@ function Screens() {
         </Stack>
         {tabbed ? <NavigationTabs bottom={insets.bottom} left={insets.left} right={insets.right} items={tabs.map(([href, label, icon]) => ({
           href: { pathname: href, params: { tab: '1' } }, label, icon, selected: pathname === href,
-          accessibilityLabel: href === '/tasks' && waiting ? `${label}，${waiting} 件事等你决定` : label,
-          notice: href === '/tasks' ? <Badge count={waiting} /> : undefined,
+          accessibilityLabel: href === '/' && waiting ? `${label}，${waitingLabel(waiting)}` : label,
+          notice: href === '/' ? <Badge count={waiting} /> : undefined,
         }))} /> : null}
         {/* Keep background notifications clear of navigation and the composer. */}
         {ready && shared && workspace.networkId ? <NotificationBanner key={JSON.stringify([workspace.networkId, workspace.deviceId, shared.generation])} networkId={workspace.networkId} /> : null}

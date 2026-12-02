@@ -17,7 +17,6 @@
       "src/routes/_app/settings_.lab.tsx",
       "src/routes/_app/settings_.lab_.transfers.tsx",
       "src/routes/_app/settings_.logs.tsx",
-      "src/routes/_app/tasks.tsx",
       "src/routes/_app/tasks_.$taskId.tsx",
       "src/routes/connect.tsx",
       "src/routes/join.tsx"
@@ -42,14 +41,12 @@
       "app/logs.tsx",
       "app/new-bot.tsx",
       "app/new-channel.tsx",
-      "app/new-task.tsx",
       "app/recovery.tsx",
       "app/search.tsx",
       "app/settings.tsx",
       "app/switch-network.tsx",
       "app/task/[taskId].tsx",
       "app/task/[taskId]/context.tsx",
-      "app/tasks.tsx",
       "app/transfers.tsx"
     ]
   },

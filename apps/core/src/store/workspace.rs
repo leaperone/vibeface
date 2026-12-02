@@ -5,7 +5,6 @@ mod command;
 mod graph;
 mod history_pages;
 mod input;
-pub(crate) mod overview;
 mod query;
 mod resources;
 

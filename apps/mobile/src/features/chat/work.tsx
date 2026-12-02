@@ -13,6 +13,7 @@ import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/
 import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
 import { chatTaskState, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
+import { taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer, foldAnswers, questionOpen, questionParts } from '@vibeface/client/workspace/questions.ts'
 import { avatarChangeWords } from '@vibeface/client/avatar/pick.ts'
 import type { AvatarEdit, BotChange, BotChangeRecord, InputControlAction, ManagerJob, Overwritten, PendingCheck, QueuedInput, ScheduleView, SkillSet, WorkRecord } from '@vibeface/client/workspace/types.ts'
@@ -85,16 +86,19 @@ export function useChatSummary(conversationId: string): Summary {
   const shared = useLive()
   const data = shared && shared.conversationId === conversationId ? shared.data : null
   const nodes = shared?.nodes, pendingMessages = shared?.pendingMessages, workspaceState = shared?.workspaceState
+  const botId = shared?.bots.find((bot) => bot.conversation_id === conversationId)?.bot_id
   return useMemo(() => {
     if (!data || !nodes || !pendingMessages) return quiet
     const jobs = data.scheduler?.jobs ?? []
     const failures = new Map([...unrepliedFailures(jobs, data.messages)].map(([at, failed]) => [at, failed.map((job): Row => ({ key: `job:${job.trigger}`, node: <JobLine job={job} /> }))]))
     const need = needsPerson({ nodes, pendingMessages, workspaceState: workspaceState ?? null }, data, conversationId)
+    // A task conversation waiting on the person also waits in 待处理, so it marks 动态 as well.
+    const tasks = (workspaceState?.tasks ?? []).filter((task) => task.owner_bot === botId && taskNeedsPerson(task)).length
     return {
       failures,
-      attention: (need.ownerAway ? 1 : 0) + need.reconciling.length + need.checks.length + need.lost.length + need.deferred.length,
+      attention: (need.ownerAway ? 1 : 0) + need.reconciling.length + need.checks.length + need.lost.length + need.deferred.length + tasks,
     }
-  }, [data, nodes, pendingMessages, workspaceState, conversationId])
+  }, [data, nodes, pendingMessages, workspaceState, conversationId, botId])
 }
 
 /**

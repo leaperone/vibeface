@@ -99,7 +99,7 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
     <Lines text={detail} />
     {inTask ? null : <p className="flex min-w-0 items-center gap-3 text-sm text-secondary">
       {taskScope ? <Link to="/tasks/$taskId" params={{ taskId: taskScope }} className="inline-flex min-h-11 items-center gap-1 underline underline-offset-4"><ListChecks aria-hidden="true" className="size-4" />打开所属任务</Link> : null}
-      {task ? <Link to="/b/$botId/work/$workId" params={{ botId: task.bot_id, workId: task.work_id }} search={inbox ? { from: "tasks" } : {}} className="inline-flex min-w-12 items-center gap-1 rounded-control underline-offset-4 hover:text-foreground hover:underline max-md:min-h-11">
+      {task ? <Link to="/b/$botId/work/$workId" params={{ botId: task.bot_id, workId: task.work_id }} search={inbox ? { from: "home" } : {}} className="inline-flex min-w-12 items-center gap-1 rounded-control underline-offset-4 hover:text-foreground hover:underline max-md:min-h-11">
         <ListChecks aria-hidden="true" className="size-4 shrink-0" /><span className="sr-only">任务 </span><span className="truncate">{task.title}</span>
       </Link> : null}
       {question.about.agent ? <Meta icon={providerIcons[question.about.agent]} label="来自" compact={Boolean(task)}>{providerNames[question.about.agent]}</Meta> : null}

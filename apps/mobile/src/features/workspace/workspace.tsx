@@ -10,7 +10,7 @@ import { messageOf } from '@vibeface/client/lib/node.ts'
 import { inputTargetKey, promptIntent, quotePreview, sameTarget } from '@vibeface/client/chat/protocol.ts'
 import { networkKey, newId, storageOf } from '@vibeface/client/workspace/storage.ts'
 import type { ContextProjection, InputTarget, PendingMessage, ScopeContext, WorkspaceChannel, WorkspaceCommand, WorkspaceHistory, WorkspaceTask } from '@vibeface/client/workspace/types.ts'
-import { contextSourceLabels, contextSourceSummary, inputReceiptDescriptor, pendingInputLabel, workspaceTaskGroup, workspaceTaskStateDescriptor } from '@vibeface/client/workspace/presentation.ts'
+import { contextSourceLabels, contextSourceSummary, inputReceiptDescriptor, pendingInputLabel, workspaceTaskStateDescriptor } from '@vibeface/client/workspace/presentation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { Details, EmptyState } from '@/components/kit'
 import { Button } from '@/components/arc/button'
@@ -55,7 +55,7 @@ export function ScopeSources({ context }: { context: ContextProjection }) {
   </Card>
 }
 
-function WorkspaceTaskRow({ task }: { task: WorkspaceTask }) {
+export function WorkspaceTaskRow({ task }: { task: WorkspaceTask }) {
   const shared = useLive()
   return <Link href={`/task/${task.task_id}`} asChild><Pressable accessibilityRole="link" accessibilityLabel={`${task.title}，${workspaceTaskStateDescriptor[task.state].label}`} className="min-h-16 gap-2 rounded-panel border border-border bg-surface p-4 active:bg-surface-muted">
     <View className="flex-row items-start gap-2"><Text className="min-w-0 flex-1 font-medium">{task.title}</Text><Text className={cn('text-sm', task.state === 'running' ? 'text-info' : ['needs_reconciliation', 'waiting_user'].includes(task.state) ? 'text-warning' : 'text-muted')}>{workspaceTaskStateDescriptor[task.state].label}</Text><Icon as={ChevronRight} className="size-4 text-muted" /></View>
@@ -67,44 +67,6 @@ function WorkspaceTaskRow({ task }: { task: WorkspaceTask }) {
 function CachedWorkspaceRow({ record }: { record: NonNullable<ReturnType<typeof localWorkspaceHistory.read>> }) {
   const workspace = useWorkspace()
   return <Link href={record.target.kind === 'task' ? `/task/${record.target.id}` : `/channel/${record.target.id}`} asChild><Pressable accessibilityRole="link" accessibilityLabel={`${record.title}，本地只读记录`} className="min-h-16 gap-2 rounded-panel border border-border bg-surface p-4 active:bg-surface-muted"><View className="flex-row items-center gap-2"><Text className="min-w-0 flex-1 font-medium">{record.title}</Text><Icon as={ChevronRight} className="size-4 text-muted" /></View><Text className="text-sm text-muted">本地记录 · 只读 · {record.botIds.map(id => workspace.bots.find(bot => bot.bot_id === id)?.name ?? 'Bot').join('、')}</Text></Pressable></Link>
-}
-
-export function WorkspaceTasks({ botFilter = 'all', filter = 'all' }: { botFilter?: string; filter?: 'all' | 'attention' | 'working' | 'waiting' }) {
-  const shared = useLive()
-  const workspace = useWorkspace()
-  const savedTasks = shared ? [] : localWorkspaceHistory.all({ networkId: workspace.networkId ?? '', deviceId: workspace.deviceId ?? '' }).filter(record => record.target.kind === 'task' && (botFilter === 'all' || record.botIds.includes(botFilter)))
-  const latest = useRef(shared)
-  latest.current = shared
-  useEffect(() => { void latest.current?.readWorkspaceState().catch(() => {}) }, [shared?.generation])
-  const tasks = (shared?.workspaceState?.tasks ?? []).filter((task) => (botFilter === 'all' || task.owner_bot === botFilter) && (filter === 'all' || workspaceTaskGroup(task) === filter))
-  return <View className="gap-3"><View className="flex-row items-center justify-between gap-3"><Text role="heading" className="text-lg font-medium">任务对话</Text><Link href="/new-task" asChild><Button variant="secondary" disabled={!shared?.writable || !shared.bots.length}><Icon as={Plus} /><Text>新任务</Text></Button></Link></View><Text className="text-sm text-muted">每个任务保留独立对话，后续补充留在同一个任务。</Text>{tasks.map((task) => <WorkspaceTaskRow key={task.task_id} task={task} />)}{filter === 'all' ? savedTasks.map(record => <CachedWorkspaceRow key={record.target.id} record={record} />) : null}{!shared && filter !== 'all' ? <Text className="text-sm text-muted">离线时无法确认任务状态。切换到全部可查看本地保存的任务记录。</Text> : !tasks.length && !savedTasks.length ? <Text className="py-3 text-sm text-muted">{!shared ? '尚无本地任务副本。连上后打开任务，已读取的历史会保留在本机。' : shared.workspaceState ? '还没有任务对话。选择 Bot 新建任务。' : '正在读取任务对话。'}</Text> : null}</View>
-}
-
-export function CreateTaskScreen() {
-  const router = useRouter()
-  const shared = useLive()
-  const { busy, error, run } = useRun()
-  const [botId, setBotId] = useState(shared?.selectedBot?.bot_id ?? shared?.bots[0]?.bot_id ?? '')
-  const [title, setTitle] = useState('')
-  const [request, setRequest] = useState('')
-  const taskId = useRef(newId())
-  const submission = useRef<Extract<WorkspaceCommand, { kind: 'create_task' }> | null>(null)
-  return <KeyboardAwareScrollView mode="layout" keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12"><Stack.Screen options={{ title: '新任务' }} />
-    <Text className="text-sm text-muted">选择 Bot，任务后续的补充留在同一个对话里。</Text><Text className="text-sm font-medium">交给哪个 Bot</Text><View className="flex-row flex-wrap gap-2">{shared?.bots.map((bot) => <Button key={bot.bot_id} variant={botId === bot.bot_id ? 'primary' : 'secondary'} disabled={Boolean(submission.current)} onPress={() => setBotId(bot.bot_id)} accessibilityState={{ selected: botId === bot.bot_id }}><Text>{bot.name}</Text></Button>)}</View>
-    <View className="gap-2"><Text nativeID="task-title-label" className="text-sm font-medium">任务名称</Text><Input editable={!submission.current} accessibilityLabel="任务名称" accessibilityLabelledBy="task-title-label" value={title} onChangeText={setTitle} maxLength={512} placeholder="例如：检查官网导航" /></View>
-    <View className="gap-2"><Text nativeID="task-request-label" className="text-sm font-medium">交代内容</Text><Input editable={!submission.current} accessibilityLabel="交代内容" accessibilityLabelledBy="task-request-label" multiline className="min-h-36 py-3" textAlignVertical="top" value={request} onChangeText={setRequest} maxLength={100000} placeholder="描述要完成的事情和需要保留的约束" /></View>
-    {error ? <ErrorText error={error} /> : null}<Button disabled={Boolean(busy) || !shared?.writable} onPress={() => void run('create-task', async () => {
-      const bot = shared?.bots.find((item) => item.bot_id === (submission.current?.owner_bot ?? botId))
-      if (!shared || !bot || !title.trim() || !request.trim()) throw new Error('请选择 Bot，并填写任务名称和交代内容。')
-      const command: Extract<WorkspaceCommand, { kind: 'create_task' }> = submission.current ?? { kind: 'create_task', task_id: taskId.current, owner_bot: bot.bot_id, title: title.trim(), request: request.trim(), expected_result: title.trim(), source_events: [], dependencies: [], reply_only: false }
-      submission.current = command
-      const result = await shared.workspaceCommand(command)
-      const task = result.tasks.find((item) => item.task_id === taskId.current)
-      if (!task) throw new Error('任务已提交，尚未读到任务记录。请重新查询。')
-      if (!await shared.sendMessage(command.request, [], undefined, { target: { kind: 'task', task_id: task.task_id }, expected_revision: task.revision, conversation_id: bot.conversation_id })) throw new Error('任务已创建，首次交代尚未保存。请重试保存。')
-      router.replace(`/task/${task.task_id}`)
-    })}><Text>{busy ? '正在保存任务' : '创建并发送'}</Text></Button>
-  </KeyboardAwareScrollView>
 }
 
 export function ChannelsScreen() {

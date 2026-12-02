@@ -7,7 +7,7 @@ Authority: [WheatXie/uiarc-pro-reverse](https://github.com/WheatXie/uiarc-pro-re
 | Actions and navigation actions | button | Direct Arc variants and sizes; real anchors use the same CSS Module and retain href behavior |
 | Submitted fields | input, textarea, select, checkbox | Real names, values, required state, handlers and validation; select keys round trip through a private prefix, including empty values |
 | Immediate settings | switch, segmented-control | Real settings callbacks; no simulated saving |
-| Desktop navigation and mobile drawer | sidebar, drawer | Real routes, Bots, channels, unread and waiting counts, connection, new Bot, messages/tasks/settings tabs |
+| Desktop navigation and mobile drawer | sidebar, drawer | Real routes, Bots, channels, unread and waiting counts, connection, new Bot, messages/settings tabs |
 | Messages and scroll history | ai-chat, chat-thread | Real transcript, streaming, delivery states, history anchors, unread and latest navigation |
 | Composer | ai-composer, textarea, button, badge | Retained draft, attachment limits, Enter/Shift+Enter, stop and send callbacks |
 | Work and task detail | agent-run, drawer, badge | Real state, revision, stop/continue, stale records, unknown outcome reconciliation and independent scrolling |

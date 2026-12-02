@@ -17,7 +17,7 @@ import { byRank, unreadReply } from "../chat/timeline.ts"
 import {
   inputText, parseNotificationContent, parseConversation, parseNodeReport, parseNotifications,
   parseBot, parseBots, parseCreateBot, parsePrimary, parsePendingBot, record,
-  parseArtifactPage, parseBinaryPage, parseWriteStatus, parseQuestions, parseQuestionInbox, parseAnswer, parseOpenWorks, parseRecords, parseWorkspaceOverview, attachmentName, signedOrder, attachmentLimit,
+  parseArtifactPage, parseBinaryPage, parseWriteStatus, parseQuestions, parseQuestionInbox, parseAnswer, parseOpenWorks, parseRecords, attachmentName, signedOrder, attachmentLimit,
   parseInputReceipt, parseInputNotSaved, parsePendingMessage, parseScopeContext, parseWorkDetail, parseWorkspaceCommand, parseWorkspaceCommandResult, parseWorkspaceCommandNotSaved, parseWorkspaceHistory, parseWorkspaceState,
 } from "./model.ts"
 import type { Attachment } from "../chat/types.ts"
@@ -34,7 +34,7 @@ import { memoryController, memoryResultLabel, memorySaved } from "./memory.ts"
 import { networkKey, newId, storageOf } from "./storage.ts"
 import type {
   HistorySection, AnswerResult, ConversationPayload, MemoryBase, MemoryControlResult, NodeInfo, NodeReportSnapshot, NotificationRecord, PendingAnswer, Question,
-  PendingMessage, WorkspaceView, BotRecord, CreateBotRequest, PendingBot, BotProject, PendingCheck, WriteState, WriteStatus, OpenWork, ScheduleAction, WorkspaceOverview,
+  PendingMessage, WorkspaceView, BotRecord, CreateBotRequest, PendingBot, BotProject, PendingCheck, WriteState, WriteStatus, OpenWork, ScheduleAction,
   InputControlAction, InputOptions, InputReceipt, InputNotSaved, InputTarget, WorkDetailWork, WorkspaceCommand, WorkspaceCommandResult, WorkspaceCommandNotSaved, WorkspaceDomainState, WorkspaceFilter,
 } from "./types.ts"
 import { isMainNotification, isReplyEnded, isSessionNotification, isTerminalJobState } from "./types.ts"
@@ -160,7 +160,6 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const [openWorks, setOpenWorks] = useState<OpenWork[]>([])
   const openWorksRef = useRef<OpenWork[]>([])
   const knownWorks = useRef(new Map<string, WorkDetailWork>())
-  const [overview, setOverview] = useState<WorkspaceOverview | null>(null)
   const [workspaceState, setWorkspaceState] = useState<WorkspaceDomainState | null>(null)
   const workspaceStateRef = useRef<WorkspaceDomainState | null>(null)
   const workspaceReadSequence = useRef(0)
@@ -251,7 +250,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     nodeRequest.current = { connection, generation: connectionGeneration, checkingConnections: checkConnections, read }
     return read
   }, [connection, connectionGeneration, current])
-  const readMethods = new Set(['message_search', 'conversation_history', 'conversation', 'bots', 'nodes', 'notifications', 'questions', 'open_works', 'write_status', 'workspace_state', 'workspace_history', 'work_detail', 'scope_context', 'read_artifact', 'logs', 'history', 'workspace_overview'])
+  const readMethods = new Set(['message_search', 'conversation_history', 'conversation', 'bots', 'nodes', 'notifications', 'questions', 'open_works', 'write_status', 'workspace_state', 'workspace_history', 'work_detail', 'scope_context', 'read_artifact', 'logs', 'history'])
   async function rpc(method: string, params?: Record<string, unknown>, sideEffectGuard?: () => void) {
     requireCurrent()
     if (!readMethods.has(method)) {
@@ -622,9 +621,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       const conversationRead = conversationCache && readingId ? readConversation(readingId) : null
       // The metadata read may take longer; retain the read error until this refresh awaits it.
       conversationRead?.catch(() => {})
-      const [, rawNotifications, rawBots, rawWrite, rawQuestions, rawWorks, rawOverview] = await Promise.all([
+      const [, rawNotifications, rawBots, rawWrite, rawQuestions, rawWorks] = await Promise.all([
         refreshNodes(), rpc("notifications"), rpc("bots"), connection.request("write_state"), rpc("questions"), rpc("open_works"),
-        viewRef.current === "tasks" ? rpc("workspace_overview") : null,
       ])
       requireCurrent()
       const parsedNotifications = parseNotifications(rawNotifications)
@@ -632,7 +630,6 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       const nextBots = parseBots(rawBots), questionInbox = parseQuestionInbox(rawQuestions), nextQuestions = questionInbox.questions
       const nextDismissedQuestions = new Set([...dismissedQuestionsRef.current, ...questionInbox.dismissedQuestions])
       openWorksRef.current = parseOpenWorks(rawWorks)
-      if (rawOverview !== null) setOverview(parseWorkspaceOverview(rawOverview))
       botsRef.current = nextBots
       dismissedQuestionsRef.current = nextDismissedQuestions
       setNotifications(nextNotifications); setBots(nextBots); setPrimary(parsePrimary(rawBots)); setWriteState(parseWriteStatus(rawWrite)); setQuestions(nextQuestions); setDismissedQuestions(nextDismissedQuestions); setOpenWorks(openWorksRef.current)
@@ -693,7 +690,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       } else { dataRef.current = null; setData(null); setDataOrigin('none') }
       scheduleRefresh(); return
     }
-    if (refreshingRef.current || viewRef.current === "tasks") scheduleRefresh()
+    if (refreshingRef.current) scheduleRefresh()
     const shown = dataRef.current
     if (id === activeId.current && sameRead() && shown?.conversation?.conversation_id === id) {
       conversationReads.current.confirm(records.messages)
@@ -708,7 +705,6 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   }
   /** A change the Node pushed without its records: the bot list, and the conversation if it is open. */
   const reloadScope = async (id: string) => {
-    if (viewRef.current === "tasks") scheduleRefresh()
     const rawBots = await rpc("bots")
     requireCurrent()
     const next = parseBots(rawBots)
@@ -1599,9 +1595,9 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     info: connection.info, generation: connectionGeneration, isCurrent: current, connectionOnline: current(), connectionText: current() ? "已建立端到端加密连接" : "连接已断开，输入可保存在本机；结果未知的输入只查询，不自动重发。",
     error, noticeText, view, setView: (next: WorkspaceView) => {
       viewRef.current = next; setView(next); clearMessages()
-      if (next === "chat" || next === "tasks") scheduleRefresh()
+      if (next === "chat") scheduleRefresh()
       else { onScreen.current = null; setFresh(new Set<string>()) }
-    }, nodes, nodesRead: nodeReport !== null, nodeReport, refreshNodes, conversationId, data: visibleData, dataOrigin: visibleOrigin, conversationLoading, conversationError, refreshConversation, markMessagesRead, fresh, notifications, ignoredNotifications, questions, dismissedQuestions, openWorks, overview, answered, pendingAnswers, bots, primary, selectedBot, pendingBot,
+    }, nodes, nodesRead: nodeReport !== null, nodeReport, refreshNodes, conversationId, data: visibleData, dataOrigin: visibleOrigin, conversationLoading, conversationError, refreshConversation, markMessagesRead, fresh, notifications, ignoredNotifications, questions, dismissedQuestions, openWorks, answered, pendingAnswers, bots, primary, selectedBot, pendingBot,
     historyLoading, loadHistory, cancelHistory, refreshing, incomplete, chatSlot, pendingMessages, messageBusy, canSaveMessages, liveProgress, interrupted,
     readNotificationRecord: async (expected: { notification_id: string; conversation_id: string; target: InputTarget }) => {
       requireCurrent()
@@ -1769,7 +1765,6 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       requireCurrent()
       openWorksRef.current = openWorksRef.current.filter((item) => item.work_id !== workId)
       setOpenWorks(openWorksRef.current)
-      if (viewRef.current === "tasks") scheduleRefresh()
     }),
     /** Hides one ordinary open question from 待处理 on every device without answering or closing it. */
     dismissQuestion: (question: Question) => withMutation(`dismiss-question:${questionInboxKey(question.conversation_id, question.question_id)}`, async () => {
@@ -1783,7 +1778,6 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       const next = new Set([...dismissedQuestionsRef.current, questionInboxKey(question.conversation_id, question.question_id)])
       dismissedQuestionsRef.current = next
       setDismissedQuestions(next)
-      if (viewRef.current === "tasks") scheduleRefresh()
     }),
     interruptWork: (workId: string) => withMutation(`work-control:${workId}`, () => interruptRegisteredWork(activeId.current, workId)),
     answer: answerQuestion,

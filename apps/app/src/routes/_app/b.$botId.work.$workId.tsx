@@ -2,7 +2,7 @@ import { TaskDetail } from '@/features/workspace/task-detail'
 import { createFileRoute } from '@tanstack/react-router'
 
 export const Route = createFileRoute('/_app/b/$botId/work/$workId')({
-  validateSearch: (search: Record<string, unknown>): { from?: 'tasks'; message?: string } => ({ ...(search.from === 'tasks' ? { from: 'tasks' } : {}), ...(typeof search.message === 'string' ? { message: search.message } : {}) }),
+  validateSearch: (search: Record<string, unknown>): { from?: 'home'; message?: string } => ({ ...(search.from === 'home' ? { from: 'home' } : {}), ...(typeof search.message === 'string' ? { message: search.message } : {}) }),
   component: WorkRoute,
 })
 

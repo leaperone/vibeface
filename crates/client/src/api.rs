@@ -35,8 +35,6 @@ pub enum ReadRequest {
     },
     #[serde(deserialize_with = "empty_operation")]
     Workspace,
-    #[serde(deserialize_with = "empty_operation")]
-    WorkspaceOverview,
     WorkspaceHistory {
         channel_id: Option<String>,
         task_id: Option<String>,
@@ -2744,7 +2742,6 @@ impl ReadRequest {
                 json!({"conversation_id":conversation_id}),
             ),
             Self::Workspace => (true, "workspace_state", json!({})),
-            Self::WorkspaceOverview => (true, "workspace_overview", json!({})),
             Self::WorkspaceHistory {
                 channel_id,
                 task_id,

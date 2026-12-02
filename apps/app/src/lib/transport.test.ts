@@ -264,7 +264,7 @@ test('workspace reads share the Node read budget and retain correlation when res
   const channel = await app.connect()
   const calls = [
     ['directory', {}], ['write_state', {}],
-    ...['nodes', 'notifications', 'bots', 'questions', 'open_works', 'workspace_overview', 'workspace_state', 'work_detail', 'conversation_history', 'memory_state', 'message_search'].map(method => ['rpc', { method }] as const),
+    ...['nodes', 'notifications', 'bots', 'questions', 'open_works', 'workspace_history', 'workspace_state', 'work_detail', 'conversation_history', 'memory_state', 'message_search'].map(method => ['rpc', { method }] as const),
   ] as const
   const results = calls.map(([method, params]) => channel.request(method, params))
   const completed = Promise.allSettled(results)

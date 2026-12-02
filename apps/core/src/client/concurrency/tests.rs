@@ -394,14 +394,13 @@ async fn ping_and_heartbeat(client: &mut FrameClient) -> Result<()> {
 }
 
 #[tokio::test]
-async fn encrypted_workspace_overview_and_history_read_committed_rows_while_writer_is_held()
--> Result<()> {
+async fn encrypted_workspace_and_history_read_committed_rows_while_writer_is_held() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.accepted_work().await?;
     let (mut client, serving) = fixture.connect(&fixture.admin, None).await?;
     let writer = HeldWriter::new(&fixture.node).await?;
     let result = async {
-        for method in ["conversations", "open_works", "workspace_overview", "workspace_state", "workspace_history", "notifications"] {
+        for method in ["conversations", "open_works", "workspace_state", "workspace_history", "notifications"] {
             send(&mut client, method, "rpc", json!({"method":method})).await?;
         }
         send(&mut client, "conversation_history", "rpc", json!({
@@ -411,19 +410,15 @@ async fn encrypted_workspace_overview_and_history_read_committed_rows_while_writ
             "method":"workspace_history", "conversation_id":"missing",
         })).await?;
         let mut replies = BTreeMap::new();
-        while replies.len() < 8 {
+        while replies.len() < 7 {
             let reply = receive(&mut client).await?;
             let id = reply["id"].as_str().context("display response ID")?.to_owned();
             assert!(replies.insert(id, reply).is_none(), "duplicate display reply");
         }
-        for method in ["conversations", "open_works", "workspace_overview", "workspace_state", "workspace_history", "notifications"] {
+        for method in ["conversations", "open_works", "workspace_state", "workspace_history", "notifications"] {
             assert!(replies[method]["error"].is_null(), "{}", replies[method]);
         }
         assert_eq!(replies["conversations"]["result"]["conversations"][0]["title"], "Fixture work");
-        let overview = &replies["workspace_overview"]["result"];
-        assert_eq!(overview["network_epoch"], fixture.state.project()?.epoch);
-        assert_eq!(overview["coverage"]["source"], "workspace_overview");
-        assert_eq!(overview["consistency"], "local_snapshot");
         assert_eq!(replies["workspace_state"]["result"]["tasks"], json!([]));
         assert_eq!(replies["workspace_history"]["result"]["events"], json!([]));
         assert_eq!(replies["workspace_history"]["result"]["coverage"]["scope"], "workspace");

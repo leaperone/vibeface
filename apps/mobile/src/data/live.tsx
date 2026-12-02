@@ -13,7 +13,6 @@ import { mainConversationAttention } from '@vibeface/client/workspace/home.ts'
 import { inboxItems, waitingItems, type InboxItem } from '@vibeface/client/workspace/inbox.ts'
 import { addressName, deviceOnline, entryLabel } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness, parsePendingMessage } from '@vibeface/client/workspace/model.ts'
-import { workspaceTaskCounts } from '@vibeface/client/workspace/presentation.ts'
 import { pendingOnTheWay, presenceTicks, replyConnection, replyPresence } from '@vibeface/client/chat/presence.ts'
 import type { PendingMessage } from '@vibeface/client/chat/types.ts'
 import { useNow } from '@vibeface/client/workspace/elapsed.ts'
@@ -51,10 +50,9 @@ export function useInbox(): InboxItem[] {
   return shared ? inboxItems({ device, workspace: shared }).filter((item) => item.kind !== 'session') : []
 }
 
-/** How many things wait on the person, as the home card and the 待处理 tab count them. */
+/** How many things wait on the person, as 待处理 and the 消息 tab count them. */
 export function useWaiting(): number {
-  const shared = useLive()
-  return waitingItems(useInbox()).length + workspaceTaskCounts(shared?.workspaceState?.tasks ?? []).attention
+  return waitingItems(useInbox()).length
 }
 
 /** The real network behind the screens: the shared device and workspace providers, reshaped for `useWorkspace`. */

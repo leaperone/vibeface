@@ -4,7 +4,7 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
-import { botReadiness, confirmReason, overviewFromWorkspace, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
+import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { mergeConversation, mergeWorkspaceState } from "./records.ts"
 import { mergeConversationSnapshot } from "./history.ts"
@@ -237,7 +237,6 @@ test('native approval choices retain their bound action and answers remain reada
   const choices = [{ label: '允许本次', action: 'allow_once' }, { label: '拒绝', action: 'deny' }]
   const [approval] = parseQuestions({ questions: [{ ...question('native-approval', 'chat'), choices }] })
   assert.deepEqual(approval.choices, choices)
-  assert.deepEqual(overviewFromWorkspace({ openWorks: [], bots: [], questions: [approval], nodes: [] }).questions[0].choices, choices)
   const answer = answerBody(approval.question_id, approval.choices[0].label)
   assert.equal(answer.text, '允许本次')
   assert.equal('action' in answer, false)

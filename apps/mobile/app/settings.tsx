@@ -132,7 +132,7 @@ function SecurityStatus({ toDevices }: { toDevices(): void }) {
         <Icon as={ChevronUp} className="text-muted" />
       </View>
     </SettingsRow>
-    {pending ? <SettingsRow href="/tasks" icon={ShieldAlert} tone="danger" label={securityCopy.recovery}>
+    {pending ? <SettingsRow href="/" icon={ShieldAlert} tone="danger" label={securityCopy.recovery}>
       <Text className="text-sm text-danger" style={tabular}>{securityCopy.recoveryIn(pending.effective_at_ms - nodeClockOffset)}</Text>
     </SettingsRow> : <SettingsRow icon={ShieldCheck} label={securityCopy.recovery}><Text className="text-sm text-muted">{securityCopy.noRecovery}</Text></SettingsRow>}</> : null}
     <CurrentRecoveryFile />

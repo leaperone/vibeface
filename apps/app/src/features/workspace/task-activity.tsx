@@ -66,9 +66,9 @@ export function ConfirmCard({ check, inbox = false }: { check: PendingCheck; inb
   const chatBot = inbox ? undefined : workspace.selectedBot
   const taskLink = (work: WorkCheck, title: ReactNode, className = "") => {
     const bot = botOf(work) ?? chatBot
-    return bot ? <Link to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work.work_id }} search={inbox ? { from: "tasks" } : {}} className={`rounded-control underline-offset-4 hover:underline ${className}`}>{title}</Link> : title
+    return bot ? <Link to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work.work_id }} search={inbox ? { from: "home" } : {}} className={`rounded-control underline-offset-4 hover:underline ${className}`}>{title}</Link> : title
   }
-  const viewTask = (work: WorkCheck) => { const bot = botOf(work) ?? chatBot; return bot ? <RoutedAction variant="secondary" to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work.work_id }} search={inbox ? { from: "tasks" } : {}}>查看任务</RoutedAction> : null }
+  const viewTask = (work: WorkCheck) => { const bot = botOf(work) ?? chatBot; return bot ? <RoutedAction variant="secondary" to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work.work_id }} search={inbox ? { from: "home" } : {}}>查看任务</RoutedAction> : null }
   const settleActions = (work: WorkCheck, text = "") => <Details label="我已自行核对">
     <div className="flex flex-wrap justify-end gap-2">
       <ActionButton variant="ghost" disabled={disabled} action={settle(work, "interrupted", text)}>没做完</ActionButton>
