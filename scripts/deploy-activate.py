@@ -214,14 +214,14 @@ def container_info(manifest):
     labels = info['Config']['Labels']
     require(labels.get('com.docker.compose.project') == manifest['project']
             and labels.get('com.docker.compose.service') == 'service'
-            and labels.get('dev.vibeface.deployment') == manifest['fingerprint']
-            and info['Image'] == manifest['image'], 'container ownership or deployment configuration differs')
+            and labels.get('dev.vibeface.deployment') == manifest['fingerprint'],
+            'container ownership or deployment configuration differs')
+    require(info['Image'] == manifest['image'], 'container image differs')
     return ids[0], info
 
 
 def healthy(manifest):
     container, info = container_info(manifest)
-    require(info['Image'] == manifest['image'], 'container image differs')
     require(info['State']['Status'] == 'running', 'container is not running')
     require(info['State'].get('Health', {}).get('Status') == 'healthy', 'container health check has not passed')
     result = json.loads(docker('exec', container, 'python3', '/opt/vibeface/runtime.py', 'health'))
@@ -673,12 +673,18 @@ def self_test():
     import tempfile
     from unittest.mock import patch
 
-    for failure, category in ((ValueError('running identity differs'), 'running_identity'),
-                              (ValueError('untrusted diagnostic detail'), 'status_unavailable')):
-        with patch(__name__ + '.healthy', side_effect=failure) as probe, patch.object(time, 'sleep') as pause:
-            with TestCase().assertRaisesRegex(ValueError, rf'^new container did not become healthy \(last check: {category}\)$'):
-                wait_healthy({})
+    manifest = {'project': 'fixture', 'fingerprint': 'pin', 'image': 'expected'}
+    inspected = [{'Config': {'Labels': {'com.docker.compose.project': 'fixture',
+                                        'com.docker.compose.service': 'service',
+                                        'dev.vibeface.deployment': 'pin'}}, 'Image': 'other'}]
+    with patch(__name__ + '.containers', return_value=['a' * 64]), patch.object(time, 'sleep') as pause:
+        with patch(__name__ + '.docker', return_value=json.dumps(inspected)) as probe:
+            with TestCase().assertRaisesRegex(ValueError, r'^new container did not become healthy \(last check: container_image\)$'):
+                wait_healthy(manifest)
             assert probe.call_count == pause.call_count == 45
+        with patch(__name__ + '.docker', side_effect=ValueError('untrusted diagnostic detail')):
+            with TestCase().assertRaisesRegex(ValueError, r'^new container did not become healthy \(last check: status_unavailable\)$'):
+                wait_healthy(manifest)
 
     def saved_archive(path, images=1, tamper=False):
         """Write the OCI layout `docker save` exports; return its config ID, manifest ID and archive digest."""
