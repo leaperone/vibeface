@@ -1,6 +1,6 @@
 import { PopoverPanel } from '@/components/arc/popover'
 import { useRouter } from 'expo-router'
-import { ArrowRightLeft, RefreshCw, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
+import { ArrowRightLeft, LoaderCircle, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
 import { useEffect, useRef, useState } from 'react'
 import { useReducedMotion } from 'react-native-reanimated'
 import { Modal, Pressable, useWindowDimensions, View, type HostInstance } from 'react-native'
@@ -17,8 +17,8 @@ import { cn } from '@/lib/utils'
 
 const looks: Record<Connection['state'], { label: string; icon: LucideIcon; tone: Tone }> = {
   connecting: { label: '连接中', icon: ArrowRightLeft, tone: 'info' },
-  reconnecting: { label: '恢复连接中', icon: RefreshCw, tone: 'neutral' },
-  syncing: { label: '同步中', icon: RefreshCw, tone: 'info' },
+  reconnecting: { label: '恢复连接中', icon: LoaderCircle, tone: 'neutral' },
+  syncing: { label: '同步中', icon: LoaderCircle, tone: 'info' },
   offline: { label: '离线', icon: WifiOff, tone: 'neutral' },
   online: { label: '在线', icon: ShieldCheck, tone: 'success' },
 }
@@ -96,7 +96,7 @@ export function OfflineBar({ chat, className }: { chat?: boolean; className?: st
   const device = useDevice()
   const { connection } = useWorkspace()
   if (connection.state === 'reconnecting') return <View role="status" accessibilityLiveRegion="polite" className={cn('min-h-11 flex-row items-center gap-2 px-3', className)}>
-    <Icon as={RefreshCw} className="size-4 text-muted" />
+    <Icon as={LoaderCircle} className="size-4 text-muted" />
     <Text className="min-w-0 flex-1 text-sm text-muted">{device.queued ? `恢复连接中，排队第 ${device.queued} 位` : '正在恢复连接，显示最近记录'}</Text>
   </View>
   if (!unreachable(device.link)) return null

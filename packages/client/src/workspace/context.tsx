@@ -79,6 +79,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const joined = connection.principal.source === "membership"
   const prefix = `${networkId}.${clientId}:`
   const [ledgerFailed, setLedgerFailed] = useState(false)
+  // A failed full read waits for a retry, so it is not shown as reading.
+  const [readFailed, setReadFailed] = useState(false)
   const ledgerFailure = useRef(false)
   const initialReads = useRef<{ local: boolean; workspace: boolean } | null>(null)
   const ledgerLease = useRef(platform.outbox.lease?.()).current
@@ -616,6 +618,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     refreshingConnection.current = connection
     refreshingGeneration.current = connectionGeneration
     setRefreshing(true)
+    setReadFailed(false)
     try {
       const readingId = activeId.current
       const conversationRead = conversationCache && readingId ? readConversation(readingId) : null
@@ -664,7 +667,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       resolveRefresh()
     } catch (caught) {
       // What the page shows stays; writes wait for the next full read.
-      if (current()) readConnection.current = null
+      if (current()) { readConnection.current = null; setReadFailed(true) }
       rejectRefresh(caught)
       throw caught
     } finally {
@@ -1610,6 +1613,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     joined, synced,
     writable: !ledgerFailed && joined && booted && current() && sameRead() && writeState.state === "writable",
     writeNotice: ledgerFailed ? outboxCorruptNotice : !sameRead() ? "正在补读这个节点的记录，已暂停写入。" : "",
+    readPending: !ledgerFailed && !readFailed && (readConnection.current !== connection || readGeneration.current !== connectionGeneration),
     writeState, readOnlyNotice: writeState.state === "writable" ? "" : writeNotices[writeState.state],
     diagnostics: (sinceMs: number) => { requireCurrent(); return connection.request("diagnostics", { since_ms: sinceMs }) },
     logs: async (filter: LogFilter) => { requireCurrent(); return parseLogs(await connection.request("logs", filter)) },

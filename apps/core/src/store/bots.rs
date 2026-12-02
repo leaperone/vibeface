@@ -229,6 +229,19 @@ pub(crate) fn bot_for_conversation_from(
     Ok(bots_where(connection, network, "AND b.conversation_id=?2", scope)?.pop())
 }
 
+/// The unary `+` keeps `rank` out of index choice: ordering by it alone made SQLite walk every
+/// message of the conversation per sent message instead of seeking `messages_replies_status`.
+pub(super) const SENT_BOT_ROWS: &str =
+    "SELECT m.message_id,m.conversation_id,m.text,m.created_at_ms,
+    (SELECT r.message_id FROM messages r WHERE r.network_id=?1 AND r.conversation_id=?2
+        AND r.in_reply_to=m.message_id AND r.role='bot'
+        AND json_extract(r.sender,'$.conversation_id')=m.conversation_id
+        ORDER BY +r.rank LIMIT 1),
+    m.event_hash
+ FROM messages m
+ WHERE m.network_id=?1 AND m.role='bot' AND json_extract(m.sender,'$.conversation_id')=?2
+ ORDER BY m.created_at_ms,m.rank";
+
 impl Store {
     /// A Bot is a new conversation plus its definition; retries with the same definition return it.
     pub fn create_bot(
@@ -456,17 +469,7 @@ impl Store {
         network: &str,
         conversation: &str,
     ) -> Result<Vec<(SentBotMessage, String)>> {
-        let mut statement = self.connection.prepare(
-            "SELECT m.message_id,m.conversation_id,m.text,m.created_at_ms,
-                (SELECT r.message_id FROM messages r WHERE r.network_id=?1 AND r.conversation_id=?2
-                    AND r.in_reply_to=m.message_id AND r.role='bot'
-                    AND json_extract(r.sender,'$.conversation_id')=m.conversation_id
-                    ORDER BY r.rank LIMIT 1),
-                m.event_hash
-             FROM messages m
-             WHERE m.network_id=?1 AND m.role='bot' AND json_extract(m.sender,'$.conversation_id')=?2
-             ORDER BY m.created_at_ms,m.rank",
-        )?;
+        let mut statement = self.connection.prepare(SENT_BOT_ROWS)?;
         let rows = statement.query_map(params![network, conversation], |r| {
             Ok((
                 SentBotMessage {

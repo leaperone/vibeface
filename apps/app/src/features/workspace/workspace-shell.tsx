@@ -201,22 +201,24 @@ export function ConnectionCapsule({ side = "top" }: { side?: "top" | "bottom" })
   // Devices of another network this browser opened before; the current network fails over by itself.
   const others = device.entries.filter((item) => item.kind !== "local" && !device.directory?.members.some((member) => member.device_id === item.device_id))
   const state: { label: string; icon: LucideIcon; tone: string; encrypted?: boolean } = warmReconnect(device)
-    ? { label: "恢复连接中", icon: RefreshCw, tone: "text-secondary" }
+    ? { label: "恢复连接中", icon: LoaderCircle, tone: "text-secondary" }
     : link.kind === "connecting" || name === null
     ? { label: entrances.length > 1 && name !== null ? "切换中" : "连接中", icon: ArrowRightLeft, tone: "text-info" }
     : !workspace.connectionOnline || link.kind === "offline"
       ? { label: "离线", icon: WifiOff, tone: "text-secondary" }
       : workspace.writeState.state === "forked"
       ? { label: terms.paused.label, icon: terms.paused.icon, tone: "text-warning" }
+      : workspace.writeNotice && !workspace.readPending
+      ? { label: terms.paused.label, icon: terms.paused.icon, tone: "text-warning" }
       : workspace.readOnlyNotice && workspace.writeState.state !== "aligning"
       ? { label: terms.readOnly.label, icon: terms.readOnly.icon, tone: "text-warning" }
-      : link.kind === "online" && link.catchingUp || workspace.writeNotice || workspace.writeState.state === "aligning" || workspace.data && workspace.incomplete
+      : link.kind === "online" && link.catchingUp || workspace.readPending || workspace.writeState.state === "aligning" || workspace.data && workspace.incomplete
         ? { label: terms.syncing.label, icon: terms.syncing.icon, tone: "text-info" }
         : { label: device.ready && connectionPath(device.ready.entry, entrances ?? []) === "relay" ? "经转发" : "在线", icon: Wifi, tone: "text-success", encrypted: true }
   return <Popover>
     <PopoverTrigger asChild>
       <Button variant="ghost" type="button" className="flex w-full items-center gap-2 text-left" aria-label={name === null ? state.label : `${name} · ${state.encrypted ? `${terms.encrypted.label} · ` : ""}${state.label}`}>
-        <state.icon aria-hidden="true" className={cn("size-4 shrink-0", state.tone)} />
+        <state.icon aria-hidden="true" className={cn("size-4 shrink-0", state.tone, state.icon === LoaderCircle && "animate-spin motion-reduce:animate-none")} />
         <span className={cn("min-w-0 flex-1 truncate", name === null && state.tone)}>{name ?? state.label}</span>
         {name === null ? null : <span className={cn("shrink-0", state.tone)}>{state.label}</span>}
       </Button>
