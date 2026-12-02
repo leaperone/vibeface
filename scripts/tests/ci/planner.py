@@ -60,6 +60,15 @@ def focused_self_test():
     package = re.search(r"(?ms)^  package:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow)[1]
     assert "key: package-with-probe-${{ matrix.target }}-${{ hashFiles('scripts/release-rustflags.py') }}" in package
     assert "tests/fixtures/delivery-probe -> ../../../.artifacts/delivery-probe/target" in package
+    # Node-mode package may succeed after the Web-only native inputs job is skipped.
+    for job, prerequisite in (("npm-package", "package"), ("npm-smoke", "npm-package")):
+        npm = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow)[1]
+        assert f"needs: [plan, {prerequisite}]" in npm
+        condition = " ".join(npm.split("if: >-\n", 1)[1].split("runs-on:", 1)[0].split())
+        assert condition == (
+            f"!cancelled() && needs.plan.result == 'success' && needs.{prerequisite}.result == 'success' && "
+            "needs.plan.outputs.npm == 'true'"
+        ), job
     fixture = root / "tests/fixtures/delivery-probe"
     assert (fixture / "../../../.artifacts/delivery-probe/target").resolve() == root / ".artifacts/delivery-probe/target"
     listing = "other::test: test\n" + "\n".join(name + ": test" for name in SLOW_TESTS)

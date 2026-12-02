@@ -818,7 +818,9 @@ jobs:
   npm-package:
     name: npm package
     needs: [plan, package]
-    if: needs.plan.outputs.npm == 'true'
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.package.result == 'success' &&
+      needs.plan.outputs.npm == 'true'
     runs-on: ubuntu-24.04
     outputs:
       baseline_artifact: ${{ steps.baseline.outputs.artifact-id }}
@@ -859,7 +861,9 @@ jobs:
   npm-smoke:
     name: npm installation and service acceptance
     needs: [plan, npm-package]
-    if: needs.plan.outputs.npm == 'true'
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.npm-package.result == 'success' &&
+      needs.plan.outputs.npm == 'true'
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
