@@ -4,7 +4,7 @@ import { availability, canSetProviderEnvironment, parseNodeSettings, probeIssueT
 import { inboxItems, waitingItems, type InboxSource } from './inbox.ts'
 import { questionInboxKey } from './questions.ts'
 import { chatTaskState, deviceForm, deviceOnline, entryLabel, externalSessionLabels, externalSessionStatus, fixOnDevice, formName, parseSummarySteps, promptSummary, schedulerStatus, shownState, staleTaskLabel, taskLabel, taskStale } from './labels.ts'
-import { isMainNotification, type BotRecord, type NodeInfo, type NotificationRecord, type PendingMessage, type Question, type ResolvedModel, type WorkCard, type WorkRecord } from './types.ts'
+import { isMainNotification, type BotRecord, type NodeInfo, type NotificationRecord, type PendingMessage, type Question, type ResolvedModel, type WorkCard, type WorkRecord, type WorkspaceTask } from './types.ts'
 import { parseNotifications } from './model.ts'
 
 const question = (id: string, closed = false): Question => ({
@@ -22,8 +22,18 @@ const source = (manage: boolean, answered: Record<string, string> = {}): InboxSo
   device: { ready: { principal: { network_id: 'n', device_id: 'me', epoch: 1, source: 'membership', can_manage: manage }, entry: { device_id: 'mac' } }, joins: [join('pending'), join('joined')], pendingRecovery: null, rotateHint: false },
   workspace: {
     writeState: { state: 'writable', conflicts: [] }, questions: [question('open'), question('closed', true)], answered, openWorks: [], nodes: [unready], data: null,
-    pendingMessages: [], notifications: [], ignoredNotifications: new Set(), bots: [],
+    pendingMessages: [], notifications: [], ignoredNotifications: new Set(), bots: [], workspaceState: null,
   },
+})
+
+test('task conversations waiting on the person wait in 待处理 under their bot; the rest do not', () => {
+  const state = source(false)
+  state.workspace.bots = [botRecord]
+  const states = ['running', 'waiting_user', 'update_pending', 'stop_pending', 'needs_reconciliation', 'completed', 'deferred'] as const
+  state.workspace.workspaceState = { tasks: states.map((state) => ({ task_id: state, owner_bot: 'b', title: state, state, updated_at_ms: 0 }) as unknown as WorkspaceTask) }
+  const tasks = inboxItems(state).filter((item) => item.kind === 'task')
+  assert.deepEqual(tasks.map((item) => [item.key, item.meta]), [['task:waiting_user', '助手'], ['task:update_pending', '助手'], ['task:stop_pending', '助手'], ['task:needs_reconciliation', '助手']])
+  assert.equal(waitingItems(inboxItems(state)).length - waitingItems(inboxItems({ ...state, workspace: { ...state.workspace, workspaceState: null } })).length, 4)
 })
 
 test('unknown inputs keep separate Inbox IDs and their original Task and Channel targets', () => {

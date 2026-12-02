@@ -18,7 +18,7 @@ import { connectionPath } from "@vibeface/client/lib/entrances.ts"
 import { unreachableText } from "@vibeface/client/lib/transport.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { backTo,tabs } from "@vibeface/client/workspace/home.ts"
-import { waitingItems } from "@vibeface/client/workspace/inbox.ts"
+import { waitingItems, waitingLabel } from "@vibeface/client/workspace/inbox.ts"
 import { addressName,entryLabel,hostOf,isLoopback,nodeName } from "@vibeface/client/workspace/labels.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { Drawer,DrawerContent } from "@vibeface/uiarc/drawer/drawer.tsx"
@@ -88,7 +88,9 @@ export function WorkspaceShell({ children, landing = false, conversation: Conver
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const chatRoute = pathname.startsWith("/b/")
   const scopedChat = pathname.startsWith('/channels/') || /^\/tasks\/[^/]+/.test(pathname)
-  const back = backTo(pathname, useRouterState({ select: (state) => (state.location.search as { bot?: string }).bot }))
+  const routeTask = /^\/tasks\/([^/]+)/.exec(pathname)?.[1]
+  const taskBot = routeTask ? workspace.workspaceState?.tasks.find((task) => task.task_id === decodeURIComponent(routeTask))?.owner_bot : undefined
+  const back = backTo(pathname, useRouterState({ select: (state) => (state.location.search as { bot?: string }).bot }) ?? taskBot)
   const [creatingBot, setCreatingBot] = useState(false)
   const creatorTrigger = useRef<HTMLElement | null>(null)
   const routeBot = /^\/b\/([^/]+)/.exec(pathname)?.[1]
@@ -163,7 +165,7 @@ export function WorkspaceShell({ children, landing = false, conversation: Conver
         {back ? <Button type="button" variant="ghost" aria-label="返回" title="返回" onClick={() => void navigate({ to: back })}><ChevronLeft aria-hidden="true" /></Button> : null}
         <h1 ref={landing ? claimFocus : undefined} tabIndex={-1} title={botTitle ? undefined : title}>{botTitle ? <BotPanelButton /> : title}</h1>
         <div ref={setActionsSlot} className={layout.headerActions} />
-        {isMobile && pathname === "/" ? <Button type="button" variant="ghost" aria-label="新 Bot" title="新 Bot" disabled={!workspace.writable && !workspace.pendingBot} onClick={openCreator}><Plus aria-hidden="true" /></Button> : pendingInHeader ? <Button type="button" variant="ghost" aria-label={recovering ? "待处理，有人在找回" : `待处理 ${waiting}`} title="待处理" onClick={() => void navigate({ to: "/" })}><Inbox aria-hidden="true" />{recovering ? <ShieldAlert aria-hidden="true" className="size-4 text-danger" /> : waiting ? <CountBadge count={waiting} /> : null}</Button> : null}
+        {isMobile && pathname === "/" ? <Button type="button" variant="ghost" aria-label="新 Bot" title="新 Bot" disabled={!workspace.writable && !workspace.pendingBot} onClick={openCreator}><Plus aria-hidden="true" /></Button> : pendingInHeader ? <Button type="button" variant="ghost" aria-label={recovering ? "待处理，有人在找回" : waitingLabel(waiting)} title="待处理" onClick={() => void navigate({ to: "/" })}><Inbox aria-hidden="true" />{recovering ? <ShieldAlert aria-hidden="true" className="size-4 text-danger" /> : waiting ? <CountBadge count={waiting} /> : null}</Button> : null}
       </header>
       {workspace.joined ? null : <LocalSession onJoin={() => { if (home && home !== window.location.origin) window.location.assign(`${home}/join`); else void navigate({ to: "/join" }) }} />}
       {pathname === "/" ? null : <RecoveryAlert />}
@@ -183,10 +185,10 @@ const tabItems = [
 
 /** The phone's bottom tabs; the count on 消息 and the mark on 设置 stand in for what a wide screen shows in the sidebar. */
 function TabBar({ pathname,waiting,recovering,attention }: { pathname: string; waiting: number; recovering: boolean; attention: boolean }) {
-  return <nav aria-label="标签栏" data-toast-anchor="" className={layout.tabs}>{tabItems.map(({ to,icon: Icon,label }) => <Link key={to} to={to} replace aria-current={pathname === to ? "page" : undefined} className={layout.tab}><Icon aria-hidden="true" className="size-5 shrink-0" /><span>{label}</span>{to === "/" ? recovering ? <ShieldAlert aria-label="有人在找回" className="size-4 text-danger" /> : waiting ? <CountBadge count={waiting} /> : null : to === "/settings" && attention ? <CircleAlert aria-label="需要留意" className="size-4 text-warning" /> : null}</Link>)}</nav>
+  return <nav aria-label="标签栏" data-toast-anchor="" className={layout.tabs}>{tabItems.map(({ to,icon: Icon,label }) => <Link key={to} to={to} replace aria-current={pathname === to ? "page" : undefined} className={layout.tab}><Icon aria-hidden="true" className="size-5 shrink-0" /><span>{label}</span>{to === "/" ? recovering ? <ShieldAlert aria-label="有人在找回" className="size-4 text-danger" /> : waiting ? <CountBadge count={waiting} label={waitingLabel(waiting)} /> : null : to === "/settings" && attention ? <CircleAlert aria-label="需要留意" className="size-4 text-warning" /> : null}</Link>)}</nav>
 }
 function NavItem({ to,icon: Icon,label,active,badge,dot,alert }: { to: string; icon: LucideIcon; label: string; active: boolean; badge?: number; dot?: boolean; alert?: boolean }) {
-  return <li><Link to={to} aria-current={active ? "page" : undefined} className={layout.item}><Icon aria-hidden="true" /><span>{label}</span>{alert ? <span className="inline-flex items-center gap-1 text-danger"><ShieldAlert aria-hidden="true" className="size-4" />找回</span> : badge ? <CountBadge count={badge} /> : null}{dot ? <CircleAlert role="img" aria-label="需要留意" className="size-4 text-warning" /> : null}</Link></li>
+  return <li><Link to={to} aria-current={active ? "page" : undefined} className={layout.item}><Icon aria-hidden="true" /><span>{label}</span>{alert ? <span className="inline-flex items-center gap-1 text-danger"><ShieldAlert aria-hidden="true" className="size-4" />找回</span> : badge ? <CountBadge count={badge} label={waitingLabel(badge)} /> : null}{dot ? <CircleAlert role="img" aria-label="需要留意" className="size-4 text-warning" /> : null}</Link></li>
 }
 
 /** `side`: where the details open; the phone home list puts it below, so the Bot list above stays in view. */

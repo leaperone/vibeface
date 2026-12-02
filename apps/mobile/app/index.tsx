@@ -8,7 +8,7 @@ import { ScreenFaces } from '@/components/bot-face'
 import { EmptyState } from '@/components/kit'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { useWorkspace } from '@/data/context'
-import { useInbox } from '@/data/live'
+import { useWaiting } from '@/data/live'
 import { HomeList, NewBotButton } from '@/features/home/list'
 import { PendingSection } from '@/features/home/pending'
 import { useWide } from '@/lib/layout'
@@ -28,7 +28,7 @@ export default function Home() {
   const bar = useHeaderHeight()
   const frame = useSafeAreaFrame()
   const insets = useSafeAreaInsets()
-  const pending = useInbox().length > 0
+  const pending = useWaiting() > 0
   if (wide) return <>
     <Stack.Screen options={{ headerShown: false }} />
     {pending ? <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentContainerClassName="w-full max-w-3xl self-center p-6 pb-12" contentContainerStyle={{ paddingTop: insets.top + 24 }}>

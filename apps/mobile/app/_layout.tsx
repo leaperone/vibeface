@@ -23,6 +23,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useWorkspace } from '@/data/context'
 import { LiveWorkspace, useLive, useWaiting } from '@/data/live'
+import { waitingLabel } from '@vibeface/client/workspace/inbox.ts'
 import { NotificationBanner } from '@/features/home/notification-banner'
 import { IncomingShareEntry } from '@/features/share/incoming'
 import { HomeList } from '@/features/home/list'
@@ -131,7 +132,7 @@ function Screens() {
         </Stack>
         {tabbed ? <NavigationTabs bottom={insets.bottom} left={insets.left} right={insets.right} items={tabs.map(([href, label, icon]) => ({
           href: { pathname: href, params: { tab: '1' } }, label, icon, selected: pathname === href,
-          accessibilityLabel: href === '/' && waiting ? `${label}，${waiting} 件事等你决定` : label,
+          accessibilityLabel: href === '/' && waiting ? `${label}，${waitingLabel(waiting)}` : label,
           notice: href === '/' ? <Badge count={waiting} /> : undefined,
         }))} /> : null}
         {/* Keep background notifications clear of navigation and the composer. */}

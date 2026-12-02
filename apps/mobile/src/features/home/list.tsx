@@ -1,6 +1,6 @@
 import { NavigationRail } from '@/components/arc/navigation'
 import { Link, usePathname, type Href } from 'expo-router'
-import { BellRing, Bot, ChevronRight, Inbox, MessageSquare, MessagesSquare, Plus, RotateCw, Settings, ShieldAlert, Star, WifiOff, X } from 'lucide-react-native'
+import { BellRing, Bot, ChevronRight, MessageSquare, MessagesSquare, Plus, RotateCw, Settings, Star, WifiOff, X } from 'lucide-react-native'
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Alert, FlatList, Pressable, View, type FlatListProps, type ListViewToken } from 'react-native'
 import Animated, { LayoutAnimationConfig } from 'react-native-reanimated'
@@ -21,6 +21,7 @@ import { moodLabel } from '@vibeface/client/avatar/mood.ts'
 import { useWorkspace } from '@/data/context'
 import { useLive, useWaiting } from '@/data/live'
 import { emptyHome } from '@vibeface/client/workspace/home.ts'
+import { waitingLabel } from '@vibeface/client/workspace/inbox.ts'
 import { storageOf } from '@vibeface/client/workspace/storage.ts'
 import { ErrorText } from '@/components/action'
 import { fadeIn, fadeOut, move } from '@/lib/motion'
@@ -37,7 +38,7 @@ const Separator = () => <View className="ms-[76px] h-px bg-border-subtle" />
 
 /**
  * The home list: 待处理 while something waits, then every bot by its newest message. As a sidebar it draws its own title,
- * new-bot and settings buttons in place of the native header, a row leading to 待处理, and keeps the open screen's row lit.
+ * new-bot and settings buttons in place of the native header, 消息 counting what waits and leading to 待处理, and keeps the open screen's row lit.
  */
 export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?: number }) {
   const workspace = useWorkspace()
@@ -74,7 +75,7 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
         <ConnectionMenu connection={workspace.connection} /><NewBotButton />
       </View>
       <NavigationRail items={[
-        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: <Badge count={waiting} /> },
+        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: <Badge count={waiting} />, accessibilityLabel: device.pendingRecovery ? `消息，${recoveryCopy.pending}` : waiting ? `消息，${waitingLabel(waiting)}` : undefined },
         { href: '/settings', label: '设置', icon: Settings, selected: active('/settings') },
       ]} />
     </> : <View className="mb-2 mt-1"><PendingSection /></View>}
@@ -83,15 +84,6 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
       <ErrorText error={shared.error.text} />
       {shared.error.retry ? <Button variant="ghost" size="sm" className="self-start" onPress={shared.error.retry}><Icon as={RotateCw} /><Text>重试</Text></Button> : null}
     </View> : null}
-    {sidebar && waiting ? <Item key="pending" layout={move} entering={fadeIn} exiting={fadeOut} className="mb-2 mt-1">
-      <Link href="/" replace={replace} asChild>
-        <Pressable accessibilityRole="link" accessibilityLabel={device.pendingRecovery ? recoveryCopy.pending : `${waiting} 件事等你决定`} accessibilityState={{ selected: pathname === '/' }} className={cn('min-h-16 flex-row items-center gap-3 rounded-panel border px-3 py-2.5 active:bg-surface-muted', device.pendingRecovery ? 'border-danger-border bg-danger-subtle' : 'border-warning-border bg-warning-subtle', pathname === '/' && (device.pendingRecovery ? 'border-danger' : 'border-warning'))}>
-          <Icon as={device.pendingRecovery ? ShieldAlert : Inbox} className={cn('size-5', device.pendingRecovery ? 'text-danger' : 'text-warning')} />
-          <Text numberOfLines={2} className="min-w-0 flex-1 font-medium">{device.pendingRecovery ? recoveryCopy.pending : `${waiting} 件事等你决定`}</Text>
-          <Icon as={ChevronRight} className="text-muted" />
-        </Pressable>
-      </Link>
-    </Item> : null}
     <Text role="heading" className="mb-1 mt-4 px-3 text-sm font-medium text-muted">Bot</Text>
     </>}
     ListEmptyComponent={empty === 'unreachable' ? <View className="flex-1 justify-center"><EmptyState icon={WifiOff} title={offlineCopy.title(workspace.connection.entry)} action={

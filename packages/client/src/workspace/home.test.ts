@@ -78,6 +78,7 @@ test('on a phone every page below a tab leads back toward it', () => {
   for (const tab of ['/', '/settings']) assert.equal(backTo(tab), null, tab)
   for (const [from, to] of [['/b/bot', '/'], ['/b/bot/work/w1', '/b/bot'], ['/channels', '/'], ['/tasks/t1', '/'], ['/devices', '/settings'], ['/devices/d1', '/devices'], ['/settings/logs', '/settings'], ['/settings/lab', '/settings'], ['/settings/lab/transfers', '/settings/lab']]) assert.equal(backTo(from), to, from)
   assert.equal(backTo('/devices/d1', 'bot'), '/b/bot')
+  assert.equal(backTo('/tasks/t1', 'bot'), '/b/bot', 'a task conversation goes back to its bot')
   assert.equal(backTo('/settings', 'bot'), null)
 })
 

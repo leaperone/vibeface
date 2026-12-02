@@ -79,11 +79,11 @@ export function listTime(at: number, now: number): string {
 /** The phone's bottom tabs; each is a root with no way back. */
 export const tabs = ["/", "/settings"]
 
-/** On a phone every page below a tab goes back one level; null on a tab. */
+/** On a phone every page below a tab goes back one level; null on a tab. `bot`: the chat a device page was opened from, or a task's owner. */
 export function backTo(pathname: string, bot?: string): string | null {
   if (tabs.includes(pathname)) return null
-  // A device page opened from a chat goes back to that chat.
-  if (bot && pathname.startsWith("/devices")) return `/b/${encodeURIComponent(bot)}`
+  // A device page opened from a chat goes back to that chat; a task conversation goes back to its bot.
+  if (bot && (pathname.startsWith("/devices") || pathname.startsWith("/tasks/"))) return `/b/${encodeURIComponent(bot)}`
   const work = /^(\/b\/[^/]+)\/work\//.exec(pathname)
   if (work) return work[1]
   if (/^\/devices\/[^/]+/.test(pathname)) return "/devices"

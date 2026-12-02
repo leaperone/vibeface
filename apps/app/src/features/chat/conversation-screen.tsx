@@ -28,6 +28,7 @@ import { botCopy,placeChanges,scheduleName,scheduleTrigger } from '@vibeface/cli
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
 import { chatTaskState,nodeName,staleTaskLabel,taskActive,taskCopy,taskLabel,taskStale } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness,historySections,pendingChecks } from '@vibeface/client/workspace/model.ts'
+import { byTaskUrgency,taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer,foldAnswers,questionParts,workApproval } from '@vibeface/client/workspace/questions.ts'
 import { networkKey,storageOf } from '@vibeface/client/workspace/storage.ts'
 import { inJobGroup,type InputTarget,type ManagerJob,type PendingMessage,type Question,type SentBotMessage,type WorkRecord } from '@vibeface/client/workspace/types.ts'
@@ -422,7 +423,9 @@ function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set())
   const inRun = new Set(runs.flatMap((run) => run.tasks.map((task) => task.id)))
   const loose = tasks.filter((task) => !inRun.has(task.id)).reverse()
-  const conversations = (workspace.workspaceState?.tasks ?? []).filter((task) => task.owner_bot === botId)
+  const conversations = byTaskUrgency((workspace.workspaceState?.tasks ?? []).filter((task) => task.owner_bot === botId))
+  // A task conversation waiting on the person also waits in 待处理, so it marks 动态 as well.
+  const marked = attention + conversations.filter(taskNeedsPerson).length
   const row = (task: TaskRow) => {
     const { stale, away } = task
     return <li key={task.id}><Link to="/b/$botId/work/$workId" params={{ botId, workId: task.id }} onClick={leave} className="-mx-2 flex min-h-11 min-w-0 items-start gap-2 rounded-control px-2 py-3 hover:bg-surface-muted/60 active:bg-surface-muted">
@@ -432,7 +435,7 @@ function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen
     </Link></li>
   }
   return <>
-    <PageActions><Button ref={trigger} type="button" variant="ghost" size="sm" aria-label={attention ? `动态，${attention} 项要处理` : '动态'} title={attention ? `动态，${attention} 项要处理` : '动态'} onClick={() => onOpen(trigger.current)}><span className="relative inline-flex"><ListChecks aria-hidden="true" />{attention ? <Dot tone="warning" className="absolute -end-1 -top-1 ring-2 ring-surface" /> : null}</span></Button></PageActions>
+    <PageActions><Button ref={trigger} type="button" variant="ghost" size="sm" aria-label={marked ? `动态，${marked} 项要处理` : '动态'} title={marked ? `动态，${marked} 项要处理` : '动态'} onClick={() => onOpen(trigger.current)}><span className="relative inline-flex"><ListChecks aria-hidden="true" />{marked ? <Dot tone="warning" className="absolute -end-1 -top-1 ring-2 ring-surface" /> : null}</span></Button></PageActions>
     <Drawer open={open} onOpenChange={onOpenChange}>
       <DrawerContent title="动态" className="!w-full min-w-0 gap-0 sm:!max-w-md" onCloseAutoFocus={(event) => { event.preventDefault(); if (from.current) (from.current.isConnected ? from.current : trigger.current)?.focus({ preventScroll: true }) }}>
         <div className="grid content-start gap-6">
@@ -468,8 +471,8 @@ function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen
               </section>
             })}
           </>}
-          {conversations.length ? <ActivitySection title="任务对话"><ul className="divide-y">{conversations.map((task) => <li key={task.task_id}><Link to="/tasks/$taskId" params={{ taskId: task.task_id }} onClick={leave} className="-mx-2 flex min-h-11 min-w-0 items-center gap-2 rounded-control px-2 py-3 hover:bg-surface-muted/60 active:bg-surface-muted">
-            <span className="min-w-0 flex-1 break-words font-medium">{task.title}</span><WorkspaceTaskPill task={task} />
+          {conversations.length ? <ActivitySection title="任务对话"><ul className="divide-y">{conversations.map((task) => <li key={task.task_id}><Link to="/tasks/$taskId" params={{ taskId: task.task_id }} onClick={leave} className="-mx-2 flex min-h-11 min-w-0 items-start gap-2 rounded-control px-2 py-3 hover:bg-surface-muted/60 active:bg-surface-muted">
+            <span className="grid min-w-0 flex-1 gap-1"><span className="break-words font-medium">{task.title}</span>{task.waiting_reason ? <span className="break-words text-sm text-warning">{task.waiting_reason}</span> : null}</span><WorkspaceTaskPill task={task} />
             <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" />
           </Link></li>)}</ul></ActivitySection> : null}
           {after}

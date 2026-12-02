@@ -12,7 +12,7 @@ import { Link,useNavigate } from '@tanstack/react-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { workFailure } from '@vibeface/client/lib/errors.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import type { InboxItem } from '@vibeface/client/workspace/inbox.ts'
+import { waitingItems, waitingLabel, type InboxItem } from '@vibeface/client/workspace/inbox.ts'
 import { fixOnDevice,fixOnDeviceLabel,nodeName } from '@vibeface/client/workspace/labels.ts'
 import { questionNoticeIds } from '@vibeface/client/workspace/questions.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -22,6 +22,7 @@ import { useLayoutEffect,useRef,useState } from 'react'
 /** 待处理 atop the home list: every card the person acts on in place; nothing waiting, nothing shown. */
 export function PendingSection() {
   const items = useInbox()
+  const waiting = waitingItems(items).length
   const workspace = useWorkspace()
   const pendingAnswers = workspace.pendingAnswers ?? []
   const inputs = items.flatMap((item) => item.kind === 'undelivered' ? [item.message] : [])
@@ -57,7 +58,7 @@ export function PendingSection() {
     setBusy(null)
   }
   return <section className="grid gap-4" aria-labelledby="pending-heading">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2"><h2 id="pending-heading" className="text-xl font-medium">需要你处理</h2><CountBadge count={items.length} label={`${items.length} 项待处理`} /></div><span onFocus={() => { held.current = { key: bulkFocusKey, index: 0 } }}><IgnoreQuestions questions={questions} /></span></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2"><h2 id="pending-heading" className="text-xl font-medium">需要你处理</h2>{waiting ? <CountBadge count={waiting} label={waitingLabel(waiting)} /> : null}</div><span onFocus={() => { held.current = { key: bulkFocusKey, index: 0 } }}><IgnoreQuestions questions={questions} /></span></div>
     {inputs.length ? <section className="grid gap-3"><h3 className="text-sm font-medium text-secondary">待确认</h3>{inputs.map((input) => <div key={input.message_id} data-pending-input="" tabIndex={-1} onFocus={() => { held.current = { key: `undelivered:${input.message_id}`, index: 0 } }} className="grid gap-2 outline-none"><p className="line-clamp-2 text-sm">{input.text}</p><InputTargetLink target={input.target} conversationId={input.conversation_id} /><WorkspaceInputStatus pending={input} /></div>)}</section> : null}
     {attention.length ? <h3 className="mt-3 text-sm font-medium text-secondary">更新</h3> : null}
     {attention.length ? <div className="flex flex-wrap justify-end gap-2">

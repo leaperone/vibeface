@@ -56,6 +56,15 @@ export const workspaceTaskStateDescriptor = {
   deferred: { label: "稍后处理", attention: false, active: false, allowedActions: actionSets.continue },
 } satisfies Record<WorkspaceTask["state"], WorkspaceTaskStateDescriptor>
 
+/** A task conversation waiting on the person: it counts in 待处理 and in its bot's 动态. */
+export const taskNeedsPerson = (task: Pick<WorkspaceTask, "state">) => workspaceTaskStateDescriptor[task.state].attention
+
+/** Task conversations needing the person first, then unfinished ones, then completed or cancelled; newest first within each. */
+export function byTaskUrgency<T extends Pick<WorkspaceTask, "state" | "updated_at_ms">>(tasks: readonly T[]): T[] {
+  const rank = (task: T) => taskNeedsPerson(task) ? 0 : task.state === "completed" || task.state === "cancelled" ? 2 : 1
+  return [...tasks].sort((a, b) => rank(a) - rank(b) || b.updated_at_ms - a.updated_at_ms)
+}
+
 type InputStatusDescriptor = {
   label: string
   attention: boolean

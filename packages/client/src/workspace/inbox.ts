@@ -2,8 +2,9 @@ import { recoveryCopy } from "../identity/copy.ts"
 import type { ClientPrincipal, JoinRequest, PendingRecovery } from "../lib/node.ts"
 import { failedWork, nodeName } from "./labels.ts"
 import { botReadiness, workChecks } from "./model.ts"
+import { taskNeedsPerson } from "./presentation.ts"
 import { openQuestions, questionInboxDismissible, questionInboxKey } from "./questions.ts"
-import { isSessionNotification, type BotRecord, type CoordinationCheck, type NodeInfo, type NotificationRecord, type OpenWork, type PendingCheck, type PendingMessage, type Question, type WriteStatus } from "./types.ts"
+import { isSessionNotification, type BotRecord, type CoordinationCheck, type NodeInfo, type NotificationRecord, type OpenWork, type PendingCheck, type PendingMessage, type Question, type WorkspaceTask, type WriteStatus } from "./types.ts"
 
 export type WriteCardKind = "read_only" | "forked" | "conflicts"
 
@@ -18,6 +19,7 @@ export type InboxItem = { key: string; title: string; meta?: string } & (
   | { kind: "attention"; bot: BotRecord; notification: NotificationRecord }
   | { kind: "session"; bot: BotRecord; notification: NotificationRecord }
   | { kind: "failed"; work: OpenWork; bot: BotRecord }
+  | { kind: "task"; task: WorkspaceTask }
   | { kind: "setup"; device: string | undefined }
 )
 
@@ -33,6 +35,7 @@ export type InboxSource = {
     openWorks: OpenWork[]; nodes: NodeInfo[]; data: { checks: CoordinationCheck[] } | null
     pendingMessages: readonly PendingMessage[]
     notifications: readonly NotificationRecord[]; ignoredNotifications: ReadonlySet<string>; bots: readonly BotRecord[]
+    workspaceState: { tasks: readonly WorkspaceTask[] } | null
   }
 }
 
@@ -63,6 +66,9 @@ export function inboxItems({ device, workspace }: InboxSource): InboxItem[] {
     const bot = workspace.bots.find((item) => item.conversation_id === work.conversation_id)
     if (bot && failedWork(work)) items.push({ key: `failed:${work.work_id}`, kind: "failed", work, bot, title: work.title || "任务没有完成", meta: nodeName(work.target_node, { nodes: workspace.nodes }) })
   }
+  for (const task of workspace.workspaceState?.tasks ?? []) if (taskNeedsPerson(task)) items.push({
+    key: `task:${task.task_id}`, kind: "task", task, title: task.title, meta: workspace.bots.find((bot) => bot.bot_id === task.owner_bot)?.name,
+  })
   for (const message of workspace.pendingMessages.filter((item) => item.delivery === 'unknown' || item.rejected !== undefined || item.receipt?.stage === 'refused')) items.push({
     key: `undelivered:${message.message_id}`, kind: 'undelivered', message,
     title: message.rejected !== undefined || message.receipt?.stage === 'refused' ? '输入被拒绝' : '输入结果需要确认',
@@ -89,3 +95,6 @@ export function inboxItems({ device, workspace }: InboxSource): InboxItem[] {
 
 /** What 待处理 counts: every item but a question this device already answered. */
 export const waitingItems = (items: readonly InboxItem[]) => items.filter((item) => !(item.kind === "question" && item.done))
+
+/** How every count of waiting items reads aloud, on both ends. */
+export const waitingLabel = (count: number) => `${count} 件事等你决定`
