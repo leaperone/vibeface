@@ -183,8 +183,39 @@ def emit(**values):
     print("compiler-cache-trial " + json.dumps(values), flush=True)
 
 
+def choose_seed(pages, attempt, image):
+    prefix = f"compiler-cache-seed-{attempt}-{image}-"
+    names = {prefix + slot for slot in ("a", "b", "c")}
+    matching = [item["id"] for page in pages for item in page["artifacts"]
+                if item["name"] in names
+                and not item["expired"] and type(item["id"]) is int and item["id"] > 0]
+    return min(matching, default=None)
+
+
+def select_seed():
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    image = os.environ["ImageVersion"]
+    route = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/artifacts?per_page=30"
+    seed_id = None
+    for retry in range(3):
+        pages = json.loads(run("gh", "api", "--paginate", "--slurp", route, capture=True))
+        seed_id = choose_seed(pages, attempt, image)
+        if seed_id is not None:
+            break
+        if retry < 2:
+            time.sleep(2)
+    emit(phase="select-seed", runner_image=image, artifact_id=seed_id)
+    if seed_id is None:
+        raise SystemExit("No seed from this workflow attempt matches the runner image")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write(f"artifact_id={seed_id}\n")
+
+
 def main():
     mode, = sys.argv[1:]
+    if mode == "select":
+        select_seed()
+        return
     if mode not in ("seed", "pair"):
         raise SystemExit("Expected seed or pair")
     head = run("git", "rev-parse", "HEAD", capture=True)
