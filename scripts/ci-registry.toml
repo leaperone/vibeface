@@ -273,9 +273,15 @@ comment = "CI runs the host checks, not the Docker sandbox, so this stays local"
 [[preflight]]
 id = "delivery-probe"
 name = "Delivery service probe"
-paths = ["tests/fixtures/delivery-probe/**", "apps/core/src/delivery/**", "apps/core/src/net.rs", "apps/core/src/net/mesh/record.rs", "apps/core/src/runtime.rs", "apps/core/src/runtime/peers.rs", "scripts/verify-node.py", "crates/protocol/Cargo.toml"]
+paths = ["apps/core/src/delivery/**", "apps/core/src/net.rs", "apps/core/src/net/mesh/record.rs", "apps/core/src/runtime.rs", "apps/core/src/runtime/peers.rs", "scripts/verify-node.py", "crates/protocol/Cargo.toml"]
 groups = ["delivery_probe_protocol"]
 command = "cargo fmt --manifest-path tests/fixtures/delivery-probe/Cargo.toml -- --check && VIBEFACE_PROBE_SOURCE_ROOT=\"$PWD\" CARGO_TARGET_DIR=\"$PWD/.artifacts/delivery-probe/target\" cargo build --manifest-path tests/fixtures/delivery-probe/Cargo.toml --locked"
+[[preflight]]
+id = "delivery-probe-fixture"
+name = "Delivery service probe fixture"
+paths = ["tests/fixtures/delivery-probe/**"]
+command = "cargo fmt --manifest-path tests/fixtures/delivery-probe/Cargo.toml -- --check && VIBEFACE_PROBE_SOURCE_ROOT=\"$PWD\" CARGO_TARGET_DIR=\"$PWD/.artifacts/delivery-probe/target\" cargo build --manifest-path tests/fixtures/delivery-probe/Cargo.toml --locked"
+ci_check = "Build Linux package inputs"
 [[preflight]]
 id = "web-build"
 name = "Web build and packaged resources"
