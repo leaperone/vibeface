@@ -91,6 +91,7 @@ jobs:
       - name: Activate the pinned container on the configured host
         if: inputs.apply
         env:
+          GH_TOKEN: ${{ github.token }}
           SERVICE: ${{ matrix.service }}
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}

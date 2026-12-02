@@ -25,6 +25,7 @@ import urllib.request
 import uuid
 
 import deploy
+import schema_additive
 
 from unittest import TestCase
 
@@ -314,6 +315,36 @@ def capture_node_origin(destination):
     return origin
 
 
+def live_node_schema(config, ssh, user):
+    """Read the live Node database definitions read-only over the deployment connection."""
+    script = (ROOT / 'scripts/deploy-activate.py').read_text()
+    command = deployment_shell(user, ['python3', '-I', '-B', '-c', script, '--config', '-', '--node-schema'])
+    try:
+        response = subprocess.check_output([*ssh, command], input=json.dumps(config), text=True, timeout=90)
+        return schema_additive.from_master(json.loads(response))
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+        raise ValueError('could not read the live Node database schema') from error
+
+
+def production_schema_preflight(origin, info, config, ssh, user):
+    """Refuse before any host change when the live Node database lacks the candidate's additive schema."""
+    candidate = candidate_schema(origin['source_sha'], info['source_sha'])
+    if candidate is None:
+        print('Node schema preflight skipped: DATA_EPOCH changed', file=sys.stderr, flush=True)
+        return
+    try:
+        statements, summary = schema_additive.repair(live_node_schema(config, ssh, user), *candidate)
+    except schema_additive.NotAdditive as error:
+        raise ValueError('Node schema preflight refused: the candidate Core schema is not an additive upgrade '
+                         f'of the live Node database and needs a DATA_EPOCH bump: {error}') from None
+    if statements:
+        raise ValueError(
+            f'Node schema preflight refused ({schema_additive.describe(summary)}): the live Node database lacks '
+            'the candidate schema and nothing on the host was changed. Stop the Node, apply this DDL in one transaction to '
+            'node.sqlite3 in the Node data directory as the Node account (never root), then redeploy:\n' + '\n'.join(statements))
+    print('Node schema preflight up_to_date', file=sys.stderr, flush=True)
+
+
 def confirmed_rehearsal(output, info):
     receipt = json.loads((output / 'rehearsal-target.json').read_text())
     release_format.require(receipt['tag'] == info['tag'] and receipt['source_sha'] == info['source_sha'],
@@ -334,7 +365,11 @@ def activate(service, output):
     with timing('runner_archive_verify'):
         accepted_images = activation['archive_images'](archive, identity)
     origin = confirmed_rehearsal(output, info) if service == 'node' else None
-    with deployment_connection(service, output) as (_, settings, ssh, scp, remote, user):
+    with deployment_connection(service, output) as (config, settings, ssh, scp, remote, user):
+        if origin is not None and origin['mode'] == 'upgrade' and origin['tag'] != info['tag']:
+            # Read-only, before staging, the maintenance lease or any stop on the host.
+            with timing('runner_schema_preflight'):
+                production_schema_preflight(origin, info, config, ssh, user)
         with timing('runner_stage'):
             stage = subprocess.check_output(
                 [*ssh, 'umask 077; mktemp -d /tmp/vibeface-deploy.XXXXXXXX'], text=True).strip()
@@ -413,6 +448,39 @@ def rehearsal_schema_mismatch(image, data, candidate_config, host, project):
         return False
     return (isinstance(reply, dict) and reply.get('ok') is False
             and isinstance(reply.get('error'), str) and reply['error'].startswith('data_schema_mismatch: '))
+
+
+def pinned_source(sha, path):
+    release_format.require(re.fullmatch(r'[0-9a-f]{40}', sha), 'invalid Node source commit')
+    # The runner checkout is shallow and owned by another user, so read pinned sources from GitHub.
+    return deploy.gh('api', '-H', 'Accept: application/vnd.github.raw+json',
+                     f'repos/{deploy.REPOSITORY}/contents/{path}?ref={sha}')
+
+
+def candidate_schema(predecessor, candidate):
+    """Return the candidate schema and derived objects, or None when a DATA_EPOCH change rebuilds the data."""
+    if (schema_additive.data_epoch(pinned_source(predecessor, schema_additive.EPOCH))
+            != schema_additive.data_epoch(pinned_source(candidate, schema_additive.EPOCH))):
+        return None
+    return (pinned_source(candidate, schema_additive.SCHEMA),
+            schema_additive.derived_objects(pinned_source(candidate, schema_additive.GUARD)))
+
+
+def additive_schema_repair(predecessor, candidate, database):
+    """Repair the fixture while the old Core runs, as operators repair existing Nodes before an additive upgrade."""
+    target = candidate_schema(predecessor, candidate)
+    if target is None:
+        print('Node rehearsal additive_schema_repair skipped: DATA_EPOCH changed', file=sys.stderr, flush=True)
+        return []
+    try:
+        statements, summary = schema_additive.repair(pinned_source(predecessor, schema_additive.SCHEMA), *target)
+    except schema_additive.NotAdditive as error:
+        raise ValueError('rehearsal candidate_upgrade refused: the Core schema change is not additive '
+                         f'and needs a DATA_EPOCH bump: {error}') from None
+    if statements:
+        schema_additive.apply(database, statements)
+    print(f'Node rehearsal additive_schema_repair {schema_additive.describe(summary)}', file=sys.stderr, flush=True)
+    return statements
 
 
 def rehearse(output, *, origin_path=None):
@@ -506,6 +574,8 @@ def rehearse(output, *, origin_path=None):
                   'uid': 1001, 'gid': 1001, 'public_url': public_url}
         activate_fixture(seed, 'activated', 'predecessor_boot' if previous else 'candidate_first_boot')
         if previous and not already_current:
+            if additive_schema_repair(previous['source_sha'], info['source_sha'], data / 'node.sqlite3'):
+                checked(['chown', '-R', '1001:1001', str(data)])
             # Reproduce a host whose running old Core now sees the candidate's complete config format.
             candidate = host / 'candidate-state'
             initialize(info['images']['core'], candidate)
@@ -760,6 +830,7 @@ def self_test():
                     patch.object(os, 'chown'), patch.object(tempfile, 'mkdtemp', side_effect=tempdir) as directory, \
                     patch.object(deploy, 'previous', return_value={'tag': old['tag']} if has_previous else None) as lookup, \
                     patch(__name__ + '.build', return_value=old) as previous_build, \
+                    patch(__name__ + '.additive_schema_repair', return_value=['repair']) as repaired, \
                     patch(__name__ + '.checked', side_effect=command), \
                     patch('subprocess.check_output', side_effect=response), \
                     patch('subprocess.run', side_effect=activation):
@@ -799,6 +870,10 @@ def self_test():
                 directory.assert_any_call(dir=output, prefix='rehearsal-')
                 assert len(probes) == int(has_previous) and all(not path.exists() for _, path in probes)
                 assert len(probe_cleanup) == int(failure == 'probe-timeout')
+                if has_previous:
+                    repaired.assert_called_once_with(old['source_sha'], current['source_sha'], host / 'state/node.sqlite3')
+                else:
+                    repaired.assert_not_called()
                 if has_previous:
                     previous_build.assert_called_once_with('node', old['tag'], output / 'previous',
                                                            export_archive=False)
@@ -840,6 +915,83 @@ def self_test():
             if saving.poll() is None:
                 saving.kill()
                 saving.wait()
+    old_schema = 'CREATE TABLE `messages` (`id` text NOT NULL, PRIMARY KEY (`id`));\n'
+    guard = 'const DERIVED_TABLES: &[&str] = &[];\nconst DERIVED_INDEXES: &[(&str, &str)] = &[];\n'
+    sources = {('a', schema_additive.SCHEMA): old_schema, ('a', schema_additive.GUARD): guard,
+               ('b', schema_additive.SCHEMA): old_schema.replace(', PRIMARY', ', `quotes` text NULL, PRIMARY'),
+               ('b', schema_additive.GUARD): guard,
+               ('c', schema_additive.SCHEMA): old_schema.replace('`id` text', '`id` integer'),
+               ('c', schema_additive.GUARD): guard,
+               ('d', schema_additive.SCHEMA): old_schema.replace('`id` text', '`id` integer'),
+               ('d', schema_additive.GUARD): guard}
+    for sha in 'abcd':
+        sources[sha, schema_additive.EPOCH] = f'pub const DATA_EPOCH: u32 = {2 if sha == "d" else 1};'
+
+    def source(*args):
+        path, sha = args[-1].split('/contents/', 1)[1].split('?ref=')
+        return sources[sha[0], path]
+    with patch.object(deploy, 'gh', side_effect=source):
+        node = {'role': 'node', 'data_dir': '/srv/node'}
+        upgrade = {'mode': 'upgrade', 'tag': 'core-v0.0.1-hourly.2026120115', 'source_sha': 'a' * 40}
+
+        def live(schema):
+            with closing(sqlite3.connect(':memory:')) as db:
+                db.executescript(schema)
+                return json.dumps(schema_additive.master_sql(db))
+        for schema, candidate, refusal in (
+                (sources['b', schema_additive.SCHEMA], 'b', None),
+                (old_schema, 'b', 'ALTER TABLE `messages` ADD COLUMN `quotes` text NULL;'),
+                (old_schema, 'c', 'not an additive upgrade .* needs a DATA_EPOCH bump'),
+                (old_schema, 'd', None)):
+            with patch('subprocess.check_output', return_value=live(schema)) as query:
+                run = lambda: production_schema_preflight(upgrade, {'source_sha': candidate * 40}, node,
+                                                         ['ssh', 'host'], 'deploy')
+                if refusal:
+                    with TestCase().assertRaisesRegex(ValueError, 'Node schema preflight refused') as caught:
+                        run()
+                    assert re.search(refusal, str(caught.exception)), caught.exception
+                    assert ('ADD COLUMN' in str(caught.exception)) == (candidate == 'b') and '/srv/node' not in str(caught.exception)
+                else:
+                    run()
+                assert query.call_count == (0 if candidate == 'd' else 1)
+                if query.called:
+                    args, kwargs = query.call_args
+                    command = shlex.split(args[0][-1])
+                    assert args[0][:2] == ['ssh', 'host'] and command[:3] == ['exec', 'sudo', '-n']
+                    assert command[-3:] == ['--config', '-', '--node-schema']
+                    assert json.loads(kwargs['input']) == node and kwargs['timeout'] == 90
+        with patch('subprocess.check_output', side_effect=subprocess.CalledProcessError(255, ['ssh'])), \
+                TestCase().assertRaisesRegex(ValueError, 'could not read the live Node database schema'):
+            production_schema_preflight(upgrade, {'source_sha': 'b' * 40}, node, ['ssh', 'host'], 'deploy')
+    # The production preflight runs before staging; an already current Node skips it.
+    for origin_tag, preflight_called in ((upgrade['tag'], False), ('core-v0.0.1-hourly.2026120114', True)):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            info = {'targets': ['node'], 'tag': upgrade['tag'], 'version': '0.0.1-hourly.2026120115',
+                    'source_sha': 'b' * 40, 'images': {'core': 'sha256:' + 'b' * 64}}
+            (output / 'deployment.json').write_text(json.dumps(info))
+            activation = runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))
+            environment = dict(base, DEPLOY_CONFIG=json.dumps(node))
+            with patch.dict(os.environ, environment), patch(__name__ + '.checked'), \
+                    patch('runpy.run_path', return_value=dict(activation, archive_images=lambda *_: set())), \
+                    patch(__name__ + '.confirmed_rehearsal', return_value=dict(upgrade, tag=origin_tag)), \
+                    patch(__name__ + '.production_schema_preflight', side_effect=ValueError('refused')) as preflight, \
+                    patch('os.write'), patch('subprocess.run'), \
+                    patch('subprocess.check_output', side_effect=RuntimeError('staged')) as staged:
+                with TestCase().assertRaisesRegex(Exception, 'refused' if preflight_called else 'staged'):
+                    activate('node', output)
+                assert preflight.called == preflight_called and staged.called != preflight_called
+    with tempfile.TemporaryDirectory() as directory, patch.object(deploy, 'gh', side_effect=source):
+        database = Path(directory) / 'node.sqlite3'
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(old_schema + "INSERT INTO messages VALUES('kept');")
+        assert additive_schema_repair('a' * 40, 'b' * 40, database) == ['ALTER TABLE `messages` ADD COLUMN `quotes` text NULL;']
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute('SELECT id, quotes FROM messages').fetchall() == [('kept', None)]
+        assert additive_schema_repair('b' * 40, 'b' * 40, database) == []
+        with TestCase().assertRaisesRegex(ValueError, 'needs a DATA_EPOCH bump'):
+            additive_schema_repair('a' * 40, 'c' * 40, database)
+        assert additive_schema_repair('a' * 40, 'd' * 40, database) == []
     print('deployment transport, activation receipts and rehearsal self-test passed')
 
 

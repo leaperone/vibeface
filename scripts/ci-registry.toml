@@ -60,7 +60,7 @@ paths = ["release_tools"]
 scopes = ["release-tools"]
 [[primary]]
 id = "deploy-controller"
-exact = ["scripts/deploy-activate.py", "scripts/deploy-run.py", ".github/workflows/deploy-services.yml", "deploy/README.md"]
+exact = ["scripts/deploy-activate.py", "scripts/deploy-run.py", "scripts/schema_additive.py", ".github/workflows/deploy-services.yml", "deploy/README.md"]
 scopes = ["release-tools"]
 [[primary]]
 id = "provider-generated"
@@ -340,5 +340,5 @@ command = "bash -n scripts/sign-release.sh"
 [[preflight]]
 id = "migration"
 name = "Migration integrity"
-paths = ["apps/core/migrations/**", "apps/core/schema.hcl"]
-command = "atlas migrate validate --dir file://apps/core/migrations"
+paths = ["apps/core/migrations/**", "apps/core/schema.hcl", "scripts/schema_additive.py"]
+command = "atlas migrate validate --dir file://apps/core/migrations && python3 -B scripts/schema_additive.py check --base origin/main"
