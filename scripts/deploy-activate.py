@@ -602,19 +602,33 @@ def deployment_lock():
 def check_interrupted(config, journal_path):
     if checked_path(journal_path, missing=True).exists():
         pending = read_json(journal_path)
-        require(pending.get('schema') == 1, 'unsupported activation journal')
+        require(isinstance(pending, dict) and type(pending.get('schema')) is int and pending['schema'] == 1,
+                'unsupported activation journal')
         if pending['phase'] not in ('confirmed', 'rolled_back'):
             require(all(pending['config'][key] == config[key] for key in ('role', 'project', 'deploy_dir')),
                     'interrupted activation belongs to a different service')
             rollback(pending, journal_path)
             raise ValueError('interrupted activation was rolled back; rerun after checking the previous service')
+        return pending
+    return None
+
+
+def deployed_current(directory, journal):
+    path = checked_path(directory / 'current.json', missing=True)
+    if path.exists():
+        current = read_json(path)
+        require(isinstance(current, dict) and current, 'invalid current deployment receipt')
+        return current
+    require(journal is None or (journal['phase'] == 'rolled_back' and journal['previous'] is None),
+            'current deployment receipt is missing despite managed deployment history')
+    return None
 
 
 def node_origin(config, current):
     require(config['role'] == 'node', 'only Node has a rehearsal predecessor')
     if current is None:
         return {'mode': 'first_install'}
-    require(current.get('schema') == 1
+    require(type(current.get('schema')) is int and current['schema'] == 1
             and all(current[key] == config[key] for key in ('role', 'project', 'device_id')),
             'current Node receipt belongs to a different service')
     tag, version, source = (current[key] for key in ('tag', 'version', 'source_sha'))
@@ -629,9 +643,8 @@ def read_node_origin(config):
         directory = deployment_dir(config)
         current = None
         if directory.exists():
-            check_interrupted(config, directory / 'activation.json')
-            current_path = checked_path(directory / 'current.json', missing=True)
-            current = read_json(current_path) if current_path.exists() else None
+            journal = check_interrupted(config, directory / 'activation.json')
+            current = deployed_current(directory, journal)
         origin = node_origin(config, current)
         if current:
             running(current)
@@ -644,10 +657,9 @@ def activate(config, image, tag, source, version, *, rehearsed_from=None):
     with deployment_lock():
         directory = deployment_dir(config, create=True)
         image_preflight(config, image, tag, source, version)
-        current_path = checked_path(directory / 'current.json', missing=True)
-        journal_path = directory / 'activation.json'
-        current = read_json(current_path) if current_path.exists() else None
-        check_interrupted(config, journal_path)
+        current_path, journal_path = directory / 'current.json', directory / 'activation.json'
+        pending = check_interrupted(config, journal_path)
+        current = deployed_current(directory, pending)
         if rehearsed_from is not None:
             require(node_origin(config, current) == rehearsed_from,
                     'current Node release differs from the rehearsed predecessor')
@@ -1047,8 +1059,24 @@ server {
             for origin in ({'mode': 'first_install'}, dict(expected, source_sha='c' * 40)):
                 with TestCase().assertRaisesRegex(ValueError, 'differs from the rehearsed predecessor'):
                     activate(config, 'sha256:' + 'd' * 64, 'core-v0.0.1', 'c' * 40, '0.0.1', rehearsed_from=origin)
+            journal = directory / 'activation.json'
+            current_path = directory / 'current.json'
+            for recorded in ({'phase': 'confirmed', 'previous': None}, {'phase': 'rolled_back', 'previous': old}):
+                write_json(journal, {'schema': 1, 'config': config, **recorded})
+                for damaged in (None, 'null', '{}'):
+                    current_path.unlink(missing_ok=True)
+                    if damaged is not None:
+                        current_path.write_text(damaged)
+                    for operation in (lambda: read_node_origin(config),
+                                      lambda: activate(config, 'sha256:' + 'd' * 64, 'core-v0.0.1',
+                                                       'c' * 40, '0.0.1', rehearsed_from={'mode': 'first_install'})):
+                        with TestCase().assertRaisesRegex(ValueError, 'invalid current deployment receipt|managed deployment history'):
+                            operation()
+            current_path.unlink(missing_ok=True)
+            write_json(journal, {'schema': 1, 'config': config, 'phase': 'rolled_back', 'previous': None})
+            assert read_node_origin(config) == {'mode': 'first_install'}
             assert not list(directory.glob('release-*'))
-            write_json(directory / 'activation.json', {'schema': 1, 'config': config, 'phase': 'starting'})
+            write_json(journal, {'schema': 1, 'config': config, 'phase': 'starting'})
             with TestCase().assertRaisesRegex(ValueError, 'interrupted activation was rolled back'):
                 read_node_origin(config)
             recover.assert_called_once()
