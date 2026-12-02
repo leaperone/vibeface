@@ -84,25 +84,15 @@ def workspace_sources():
     return paths
 
 
-def native_outputs(official=False):
-    producer = TRIAL.parent / "ci-native" if official else ROOT / "target" / TARGET / "release"
+def native_outputs():
+    producer = ROOT / "target" / TARGET / "release"
     names = {name: digest(producer / name) for name in TOOLS[:2]}
-    probe = producer if official else TRIAL.parent / "delivery-probe/target/debug"
+    probe = TRIAL.parent / "delivery-probe/target/debug"
     names[TOOLS[2]] = digest(probe / TOOLS[2])
     return names
 
 
-def compile_commands(lane, env, seed):
-    if lane == "fast":
-        packages = json.loads(os.environ["CI_PLAN"])["rust_packages"]
-        if "vibeface-core" not in packages or len(packages) < 8:
-            raise SystemExit("Expected full fast test selection")
-        args = [part for p in packages for part in ("-p", p)]
-        if seed:
-            return [(["cargo", "--config", "profile.test.package.vibeface-core.opt-level=0",
-                       "test", "--locked", "--no-run", *args], env)]
-        return [(["python3", "-B", "scripts/ci.py", "test", "--tier", "fast", "--core-opt0",
-                  "--packages", *packages], env)]
+def compile_commands(env):
     flags = run("python3", "-B", "scripts/release-rustflags.py", capture=True, env=env)
     probe = str(TRIAL.parent / "delivery-probe/target")
     return [
@@ -113,7 +103,7 @@ def compile_commands(lane, env, seed):
     ]
 
 
-def perform(lane, label, paths, cache_dir=None, seed=False):
+def perform(label, paths, cache_dir=None):
     trace = TRIAL / f"{label}-rustc.jsonl"
     trace.write_text("")
     env = dict(os.environ, CARGO_NET_OFFLINE="true", CARGO_INCREMENTAL="0",
@@ -132,7 +122,7 @@ def perform(lane, label, paths, cache_dir=None, seed=False):
             os.utime(path, None)
         command_times = []
         logs = []
-        for i, (command, command_env) in enumerate(compile_commands(lane, env, seed)):
+        for i, (command, command_env) in enumerate(compile_commands(env)):
             log = TRIAL / f"{label}-{i}.log"
             with log.open("w") as out:
                 start = time.monotonic()
@@ -157,16 +147,7 @@ def perform(lane, label, paths, cache_dir=None, seed=False):
             "with_link_output": round(sum(x["seconds"] for x in records if x["with_link_output"]), 4),
             "other": round(sum(x["seconds"] for x in records if not x["with_link_output"]), 4),
         }
-        if lane == "fast" and not seed:
-            marker = re.search(r"^Rust test timing: (.*)$", logs[0], re.M)
-            matches = sorted(re.findall(r"^test (\S+) \.\.\. (ok|ignored.*|FAILED)\s*$", logs[0], re.M))
-            if not marker or len(matches) < 1000:
-                raise SystemExit("Incomplete fast test timing or outcome list")
-            result["test_phases"] = json.loads(marker[1])["phases"]
-            result["test_names_results_sha256"] = hashlib.sha256(json.dumps(matches).encode()).hexdigest()
-            result["test_count"] = len(matches)
-        elif lane == "native":
-            result["native_sha256"] = native_outputs()
+        result["native_sha256"] = native_outputs()
         if cache_dir:
             stats = json.loads(run(BINARY, "--show-stats", "--stats-format=json", env=env, capture=True))["stats"]
             result["rust_hits"] = stats["cache_hits"]["counts"].get("Rust", 0)
@@ -179,12 +160,12 @@ def perform(lane, label, paths, cache_dir=None, seed=False):
             run(BINARY, "--stop-server", env=env, capture=True)
 
 
-def restore(label, incoming=DOWNLOAD):
+def restore(label, expected_sha256):
     destination = TRIAL / label
     start = time.monotonic()
-    if digest(incoming) != (TRIAL / "seed.sha256").read_text().strip():
+    if digest(DOWNLOAD) != expected_sha256:
         raise SystemExit("Transferred compiler cache archive differs")
-    with tarfile.open(incoming) as archive:
+    with tarfile.open(DOWNLOAD) as archive:
         for member in archive:
             path = (destination / member.name).resolve()
             if not path.is_relative_to(destination) or not (member.isdir() or member.isfile()):
@@ -198,67 +179,77 @@ def restore(label, incoming=DOWNLOAD):
     return destination, round(time.monotonic() - start, 4)
 
 
+def emit(**values):
+    print("compiler-cache-trial " + json.dumps(values), flush=True)
+
+
 def main():
-    mode, lane = sys.argv[1:]
-    if mode not in ("seed", "pair") or lane not in ("fast", "native"):
-        raise SystemExit("Expected seed/pair and fast/native")
-    if run("git", "rev-parse", "HEAD", capture=True) != os.environ["GITHUB_SHA"]:
-        raise SystemExit("Trial checkout differs from the CI source")
-    if run("rustc", "-vV", capture=True).split("host: ")[-1].splitlines()[0] != TARGET:
-        raise SystemExit("Expected the native hosted Linux target")
-    TRIAL.mkdir(parents=True, exist_ok=True)
-    (TRIAL / "tmp").mkdir(exist_ok=True)
+    mode, = sys.argv[1:]
+    if mode not in ("seed", "pair"):
+        raise SystemExit("Expected seed or pair")
+    head = run("git", "rev-parse", "HEAD", capture=True)
+    rust = run("rustc", "-vV", capture=True)
+    if head != os.environ["GITHUB_SHA"] or rust.split("host: ")[-1].splitlines()[0] != TARGET:
+        raise SystemExit("Unexpected trial source or native hosted target")
+    identity = {"head": head, "rustc": rust, "runner_image": os.environ["ImageVersion"]}
     paths = workspace_sources()
+    (TRIAL / "tmp").mkdir(parents=True, exist_ok=True)
+    wrapper_path = TRIAL / "rustc-wrapper"
+    wrapper_path.write_text(f"#!/usr/bin/env bash\nexec python3 -B {shlex.quote(str(Path(__file__).resolve()))} rustc \"$@\"\n")
+    wrapper_path.chmod(0o700)
+    (TRIAL / "sccache.conf").write_text("\n")
+    setup = install()
     if mode == "seed":
-        wrapper_path = TRIAL / "rustc-wrapper"
-        wrapper_path.write_text(f"#!/usr/bin/env bash\nexec python3 -B {shlex.quote(str(Path(__file__).resolve()))} rustc \"$@\"\n")
-        wrapper_path.chmod(0o700)
-        (TRIAL / "sccache.conf").write_text("\n")
-        setup = install()
-        perform(lane, "seed", paths, SEED, seed=True)
-        start = time.monotonic()
+        for command, env in compile_commands(dict(os.environ)):
+            subprocess.run(command, cwd=ROOT, env=env, check=True, timeout=1200)
+        expected = native_outputs()
+        seeded = perform("seed", paths, SEED)
+        if seeded["native_sha256"] != expected:
+            raise SystemExit("Seed changed the stock binaries")
+        began = time.monotonic()
         with tarfile.open(ARCHIVE, "w:gz", compresslevel=1) as archive:
             archive.add(SEED, arcname=".")
-        (TRIAL / "seed.sha256").write_text(digest(ARCHIVE) + "\n")
-        print("compiler-cache-trial " + json.dumps({"tool_setup_s": setup, "archive_bytes": ARCHIVE.stat().st_size,
-              "archive_pack_and_hash_s": round(time.monotonic() - start, 4), "lane": lane}), flush=True)
+        sha256 = digest(ARCHIVE)
+        (TRIAL / "seed-receipt.json").write_text(json.dumps({"identity": identity, "native_sha256": expected,
+                                                            "cache_sha256": sha256}) + "\n")
+        emit(phase="seed-cost", identity=identity, tool_setup_s=setup, archive_bytes=ARCHIVE.stat().st_size,
+             archive_pack_and_hash_s=round(time.monotonic() - began, 4))
         return
-    transport_ok = lane == "native" and os.environ.get("PILOT_TRANSFER_OUTCOME") == "success"
-    incoming = DOWNLOAD if transport_ok else ARCHIVE
-    cache, restore_s = restore("restore", incoming)
-    # Alternate order across the two lanes in this pilot; repeated lane-specific pairs follow.
-    if lane == "fast":
-        before = perform(lane, "baseline", paths)
-        after = perform(lane, "candidate", paths, cache)
-        equal = before["test_names_results_sha256"] == after["test_names_results_sha256"]
-    else:
-        after = perform(lane, "candidate", paths, cache)
-        before = perform(lane, "baseline", paths)
-        equal = after["native_sha256"] == before["native_sha256"] == native_outputs(official=True)
-    print("compiler-cache-trial " + json.dumps({"phase": "pair", "lane": lane, "restore_validate_extract_s": restore_s,
-          "remote_transfer": transport_ok, "equal_results": equal, "warm_dependencies": not (before["other_compile_entries"] or after["other_compile_entries"])}),
-          flush=True)
-    if not equal:
-        raise SystemExit("Compiler cache pilot changed the verified output")
-    if lane == "native":
-        # Check an inherited cache with a changed dependency after uploading the
-        # genuine acceptance input. All edits are confined to this runner.
+
+    receipt = json.loads((DOWNLOAD.parent / "seed-receipt.json").read_text())
+    if receipt["identity"] != identity:
+        raise SystemExit("Seed source, toolchain or runner image differs")
+    cache, restore_s = restore("restore", receipt["cache_sha256"])
+    order = os.environ["PILOT_ORDER"]
+    if order not in ("baseline", "candidate"):
+        raise SystemExit("Invalid pair order")
+    second = "baseline" if order == "candidate" else "candidate"
+    arms = {label: perform(label, paths, cache if label == "candidate" else None) for label in (order, second)}
+    before, after = arms["baseline"], arms["candidate"]
+    equal = after["native_sha256"] == before["native_sha256"] == receipt["native_sha256"]
+    warm = not (before["other_compile_entries"] or after["other_compile_entries"])
+    rebuild = min(before["workspace_compile_entries"], after["workspace_compile_entries"]) >= 8
+    emit(phase="pair", identity=identity, first=order, tool_setup_s=setup, restore_validate_extract_s=restore_s,
+         equal_results=equal, warm_dependencies=warm, rebuild=rebuild, rust_hits=after["rust_hits"])
+    if not (equal and warm and rebuild and after["rust_hits"] > 0):
+        raise SystemExit("Pair did not verify equivalent workspace builds with a real cache hit")
+
+    if os.environ["PILOT_COLD"] == "true":
         protocol = ROOT / "crates/protocol/src/lib.rs"
         original = protocol.read_bytes()
         try:
             protocol.write_bytes(original + b"\n#[doc(hidden)]\npub const CI_CACHE_TRIAL_MARKER: u64 = 481;\n")
-            cold_cache, cold_restore_s = restore("cold-restore", incoming)
-            cold = perform(lane, "cold-candidate", paths, cold_cache)
-            default = perform(lane, "cold-baseline", paths)
+            cold_cache, cold_restore_s = restore("cold-restore", receipt["cache_sha256"])
+            cold = perform("cold-candidate", paths, cold_cache)
+            default = perform("cold-baseline", paths)
             cold_equal = cold["native_sha256"] == default["native_sha256"]
-            print("compiler-cache-trial " + json.dumps({"phase": "changed-dependency", "lane": lane,
-                  "restore_validate_extract_s": cold_restore_s, "equal_results": cold_equal}), flush=True)
-            if not cold_equal or not cold["rust_misses"]:
+            changed = cold["native_sha256"]["vibeface-delivery-probe"] != receipt["native_sha256"]["vibeface-delivery-probe"]
+            emit(phase="changed-dependency", restore_validate_extract_s=cold_restore_s, equal_results=cold_equal,
+                 probe_changed=changed, rust_misses=cold["rust_misses"])
+            if not (cold_equal and changed and cold["rust_misses"] > 0):
                 raise SystemExit("Changed dependency did not produce a verified compiler cache miss")
         finally:
             protocol.write_bytes(original)
-        if not transport_ok:
-            raise SystemExit("Native pilot measured a local fallback but its Actions download failed")
 
 
 if __name__ == "__main__":

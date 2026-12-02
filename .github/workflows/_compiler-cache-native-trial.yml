@@ -1,0 +1,80 @@
+name: Trial / Native workspace compiler cache
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/_compiler-cache-native-trial.yml
+      - scripts/compiler-cache-trial.py
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'perf/trial-workspace-compiler-cache'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    outputs:
+      artifact_id: ${{ steps.cache.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/setup-rust
+        with: {components: rustfmt}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: package-with-probe-x86_64-unknown-linux-gnu-${{ hashFiles('scripts/release-rustflags.py') }}-package
+          workspaces: |
+            . -> target
+            tests/fixtures/delivery-probe -> ../../../.artifacts/delivery-probe/target
+          save-if: 'false'
+      - name: Build original binaries and seed compiler cache
+        run: python3 -B scripts/compiler-cache-trial.py seed
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: cache
+        with:
+          name: compiler-cache-seed-${{ github.run_attempt }}
+          path: |
+            .artifacts/compiler-cache-trial/compiler-cache.tar.gz
+            .artifacts/compiler-cache-trial/seed-receipt.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  pair:
+    needs: seed
+    name: Native cache pair ${{ matrix.pair }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pair: 1, order: baseline, cold: false}
+          - {pair: 2, order: candidate, cold: false}
+          - {pair: 3, order: baseline, cold: false}
+          - {pair: 4, order: candidate, cold: false}
+          - {pair: 5, order: candidate, cold: true}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/setup-rust
+        with: {components: rustfmt}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: package-with-probe-x86_64-unknown-linux-gnu-${{ hashFiles('scripts/release-rustflags.py') }}-package
+          workspaces: |
+            . -> target
+            tests/fixtures/delivery-probe -> ../../../.artifacts/delivery-probe/target
+          save-if: 'false'
+      - name: Download the seed from the other runner
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.seed.outputs.artifact_id }}
+          merge-multiple: true
+          path: .artifacts/compiler-cache-trial/restored-download
+      - name: Compare default and restored workspace compilation
+        env:
+          PILOT_ORDER: ${{ matrix.order }}
+          PILOT_COLD: ${{ matrix.cold }}
+        run: python3 -B scripts/compiler-cache-trial.py pair
