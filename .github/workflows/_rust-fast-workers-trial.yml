@@ -1,0 +1,58 @@
+name: Trial / Rust fast test worker scheduling
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/_rust-fast-workers-trial.yml
+      - scripts/tests/ci/rust-fast-workers-trial.py
+
+permissions:
+  contents: read
+
+jobs:
+  pair:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'perf/rust-fast-execution'
+    name: Rust fast workers pair ${{ matrix.pair }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pair: 1, first: default}
+          - {pair: 2, first: double}
+          - {pair: 3, first: default}
+          - {pair: 4, first: double}
+          - {pair: 5, first: default}
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: test-opt1
+          save-if: 'false'
+      - name: Run the same frozen fast suite twice
+        shell: bash
+        env:
+          TRIAL_BASE: ${{ github.event.pull_request.base.sha }}
+          FIRST: ${{ matrix.first }}
+        run: |
+          CI_PLAN="$(python3 -B scripts/ci.py plan --base "$TRIAL_BASE" --head "$(git rev-parse HEAD)" --event pull_request)"
+          export CI_PLAN
+          python3 -B scripts/tests/ci/rust-fast-workers-trial.py "$FIRST"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: rust-fast-workers-${{ matrix.pair }}
+          path: .artifacts/rust-fast-workers/result.json
+          if-no-files-found: ignore
+          retention-days: 7
