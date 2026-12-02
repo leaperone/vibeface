@@ -91,10 +91,15 @@ jobs:
         if: needs.plan.outputs.rust == 'true'
         run: atlas migrate validate --dir file://apps/core/migrations
       - name: Check workflow, selectors and shell scripts
-        env:
-          GOTOOLCHAIN: go1.26.3
         run: |
-          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint_dir=.artifacts/actionlint
+          mkdir -p "$actionlint_dir"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --max-time 30 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            --output "$actionlint_dir/actionlint.tar.gz"
+          printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$actionlint_dir/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$actionlint_dir/actionlint.tar.gz" -C "$actionlint_dir" actionlint
+          "$actionlint_dir/actionlint"
           python3 scripts/check-source.py
           python3 scripts/check-cli-parity.py
           python3 scripts/verify-node.py --binary /usr/bin/true --artifacts .artifacts/native-clipboard-selfcheck --native-clipboard-selfcheck
