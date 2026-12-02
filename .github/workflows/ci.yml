@@ -296,15 +296,31 @@ jobs:
           shared-key: test-opt1
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run affected Rust tests except the exact heavy scenarios
+        id: fast
         env:
           CI_PLAN: ${{ needs.plan.outputs.plan }}
-        run: /usr/bin/time -v python3 scripts/ci.py test --tier fast --core-opt0 --plan-env CI_PLAN --timings-file .artifacts/ci-timings/rust-fast.json
+        run: |
+          rm -f target/cargo-timings/cargo-timing.html
+          /usr/bin/time -v python3 scripts/ci.py test --tier fast --core-opt0 --cargo-timings --plan-env CI_PLAN --timings-file .artifacts/ci-timings/rust-fast.json
+      - name: Summarize Cargo compilation without uploading the raw report
+        if: always()
+        continue-on-error: true
+        env:
+          FAST_OUTCOME: ${{ steps.fast.outcome }}
+        run: |
+          trap 'rm -f target/cargo-timings/*.html' EXIT
+          if [ "$FAST_OUTCOME" != success ]; then exit 0; fi
+          mkdir -p .artifacts/ci-timings
+          python3 -B scripts/ci-cargo-timings.py target/cargo-timings/cargo-timing.html > .artifacts/ci-timings/rust-fast-units.json.tmp
+          mv .artifacts/ci-timings/rust-fast-units.json.tmp .artifacts/ci-timings/rust-fast-units.json
       - name: Keep Rust fast timing evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rust-fast-timing-${{ github.sha }}
-          path: .artifacts/ci-timings/rust-fast.json
+          path: |
+            .artifacts/ci-timings/rust-fast.json
+            .artifacts/ci-timings/rust-fast-units.json
           if-no-files-found: warn
           retention-days: 7
 
