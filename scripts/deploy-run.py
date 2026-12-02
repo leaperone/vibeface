@@ -6,6 +6,7 @@ sys.dont_write_bytecode = True
 import release_archive
 import release_format
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import json
 import os
@@ -37,6 +38,37 @@ def image_id(image):
     value = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', image], text=True).strip()
     release_format.require(re.fullmatch(r'sha256:[0-9a-f]{64}', value), 'invalid Docker image identity')
     return value
+
+
+def export_image(archive, identity, *, smoke=None):
+    with subprocess.Popen(['docker', 'save', identity], stdout=subprocess.PIPE) as process:
+        def write_archive():
+            try:
+                with gzip.open(archive, 'wb', compresslevel=6) as compressed:
+                    shutil.copyfileobj(process.stdout, compressed)
+            except BaseException:
+                process.kill()
+                raise
+            finally:
+                process.stdout.close()
+            release_format.require(process.wait() == 0, 'cannot export container image')
+            # The host proves the archive the same way before docker load.
+            runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))['archive_images'](archive, identity)
+
+        try:
+            if smoke is None:
+                return write_archive()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                saved = pool.submit(write_archive)
+                try:
+                    smoke()
+                except BaseException:
+                    process.kill()
+                    raise
+                saved.result()
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def build(service, tag, output, *, export_archive=True):
@@ -73,6 +105,14 @@ def build(service, tag, output, *, export_archive=True):
             refused = subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', identity],
                                      capture_output=True, timeout=60)
             release_format.require(refused.returncode != 0, 'Core container initialized missing deployment data')
+            if export_archive:
+                archive = output / 'core.image.tar.gz'
+                # The image is already pinned, but do not expose its archive until smoke also passes.
+                with tempfile.TemporaryDirectory(dir=output, prefix='pending-core-') as temporary:
+                    pending = Path(temporary) / archive.name
+                    export_image(pending, identity, smoke=lambda: core_smoke(identity, info, output))
+                    pending.replace(archive)
+                continue
             core_smoke(identity, info, output)
         else:
             checked(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--entrypoint', 'nginx', identity, '-t'])
@@ -80,13 +120,7 @@ def build(service, tag, output, *, export_archive=True):
         if not export_archive:
             continue
         archive = output / f'{component}.image.tar.gz'
-        with gzip.open(archive, 'wb', compresslevel=6) as compressed:
-            process = subprocess.Popen(['docker', 'save', identity], stdout=subprocess.PIPE)
-            shutil.copyfileobj(process.stdout, compressed)
-            process.stdout.close()
-            release_format.require(process.wait() == 0, 'cannot export container image')
-        # The host proves the archive the same way before `docker load`; fail here, not on the host.
-        runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))['archive_images'](archive, identity)
+        export_image(archive, identity)
     info['images'] = images
     (output / 'deployment.json').write_text(json.dumps(info, indent=2) + '\n')
     return info
@@ -567,6 +601,22 @@ def self_test():
                     previous_build.assert_not_called()
                     assert initialized == [current['images']['core']]
                 assert len(cleaned) == 1, 'fixture containers were not cleaned up'
+    # Killing the owned save process must unblock its archive reader on a smoke failure.
+    popen = subprocess.Popen
+    with tempfile.TemporaryDirectory() as directory:
+        saving = popen([sys.executable, '-c', 'import time; time.sleep(5)'], stdout=subprocess.PIPE)
+        try:
+            with patch.object(subprocess, 'Popen', return_value=saving):
+                with TestCase().assertRaisesRegex(ValueError, 'fixture failed'):
+                    def fail_smoke():
+                        raise ValueError('fixture failed')
+                    export_image(Path(directory) / 'pending.tar.gz', 'fixture', smoke=fail_smoke)
+            assert saving.returncode is not None and saving.returncode != 0
+        finally:
+            if saving.poll() is None:
+                saving.kill()
+                saving.wait()
+
     print('deployment transport, activation receipts and rehearsal self-test passed')
 
 
