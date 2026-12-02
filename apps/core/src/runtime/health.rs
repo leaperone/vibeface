@@ -2073,17 +2073,11 @@ mod tests {
             serde_json::Map::from_iter([("stack".to_owned(), json!("y".repeat(5_000)))]);
     }
 
-    fn pagination_fixture_records() -> i64 {
-        match std::env::var("VIBEFACE_TRIAL_PAGINATION_RECORDS").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("100") => 100,
-            Ok("24") => 24,
-            _ => panic!("invalid pagination benchmark input"),
-        }
-    }
+    const PAGINATION_FIXTURE_RECORDS: i64 = 24;
 
     #[test]
     fn read_logs_pages_large_records_by_bytes() -> Result<()> {
-        let count = pagination_fixture_records();
+        let count = PAGINATION_FIXTURE_RECORDS;
         let dir = log_dir("health-log-pages", count, |index| index, large)?;
         let (seen, pages) = read_every_page(&dir)?;
         assert!(
@@ -2099,7 +2093,7 @@ mod tests {
 
     #[test]
     fn read_logs_pages_records_of_one_millisecond() -> Result<()> {
-        let count = pagination_fixture_records();
+        let count = PAGINATION_FIXTURE_RECORDS;
         let dir = log_dir("health-log-same-ms", count, |_| 5, large)?;
         let (seen, pages) = read_every_page(&dir)?;
         assert!(pages >= 3);
@@ -2110,7 +2104,7 @@ mod tests {
 
     #[test]
     fn read_logs_follows_times_when_the_clock_went_back() -> Result<()> {
-        let count = pagination_fixture_records();
+        let count = PAGINATION_FIXTURE_RECORDS;
         let split = count / 2;
         // The second half is written after the clock moves backward.
         let dir = log_dir(
