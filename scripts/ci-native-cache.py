@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Optional, bounded compiler-object reuse for the Linux package producer."""
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+LAB = ROOT / ".artifacts/native-compiler-cache"
+PLAN = LAB / "plan.json"
+OBJECTS = LAB / "objects"
+BINARY = LAB / "sccache"
+PREFIX = "ci-native-objects-v1-"
+TARGET = "x86_64-unknown-linux-gnu"
+LIMIT = 128 * 1024 * 1024
+TOOL = "v0.20.1"
+TOOL_SHA = "c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9"
+SLOTS = (PREFIX + "slot-1", PREFIX + "slot-2")
+OBJECT = re.compile(r"([0-9a-f])/([0-9a-f])/([0-9a-f]{64})$", re.ASCII)
+REPO = "leaperone/vibeface"
+
+
+def command(*args, env=None, timeout=15):
+    return subprocess.check_output(args, cwd=ROOT, env=env, timeout=timeout,
+                                   stderr=subprocess.DEVNULL).decode("utf-8").strip()
+
+
+def api(path):
+    return json.loads(command("gh", "api", f"repos/{REPO}/{path}"))
+
+
+def full_list(path, table):
+    data = api(path)
+    items = data[table]
+    if len(items) != data["total_count"]:
+        raise ValueError("incomplete cache inventory")
+    return items
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def report(phase, **values):
+    print("native-compiler-cache " + json.dumps({"phase": phase, **values}), flush=True)
+
+
+def environment():
+    return dict(os.environ, RUSTC_WRAPPER=str(LAB / "wrapper"), CARGO_INCREMENTAL="0",
+                SCCACHE_DIR=str(OBJECTS), SCCACHE_CACHE_SIZE="128M", SCCACHE_IGNORE_SERVER_IO_ERROR="1",
+                SCCACHE_SERVER_UDS=str(LAB / "server.sock"), SCCACHE_CONF=str(LAB / "sccache.conf"))
+
+
+def identity():
+    source = command("git", "rev-parse", "HEAD")
+    rust = command("rustc", "-vV")
+    image = os.environ["ImageVersion"]
+    if (source != os.environ["SOURCE_SHA"] or f"host: {TARGET}" not in rust.splitlines()
+            or not re.fullmatch(r"[\d.]+", image)):
+        raise ValueError("unexpected package input identity")
+    git_tree = command("git", "ls-tree", "-r", source, "--", "Cargo.lock", "Cargo.toml", ".cargo",
+                       "apps/core", "apps/cli", "crates", "tests/fixtures/delivery-probe", "packages/docs",
+                       "scripts/release-rustflags.py", "rust-toolchain.toml", ".github/actions/setup-rust")
+    jobs = (ROOT/".github/workflows/ci.yml").read_text().split("\n  package-native:\n", 1)[1]
+    native = jobs.split("\n  package:\n", 1)[0]
+    key = hashlib.sha256(json.dumps((image, rust, git_tree, native, digest(Path(__file__)),
+                                   os.environ.get("RUSTFLAGS"), os.environ.get("CARGO_ENCODED_RUSTFLAGS"))).encode()).hexdigest()
+    return source, key
+
+
+def trusted_run(run, repo_id, workflow):
+    return (run["event"] == "push" and run["head_branch"] == "main" and run["workflow_id"] == workflow
+            and run["repository"]["id"] == run["head_repository"]["id"] == repo_id
+            and run["run_attempt"] == 1)
+
+
+def matching_seed(artifact, run, repo_id, workflow, name):
+    origin = artifact.get("workflow_run") or {}
+    return (artifact["name"] == name and not artifact["expired"] and 0 < artifact["size_in_bytes"] <= LIMIT
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", artifact.get("digest") or "") is not None
+            and trusted_run(run, repo_id, workflow) and run["conclusion"] == "success"
+            and (origin.get("id"), origin.get("head_sha"), origin.get("head_branch"),
+                 origin.get("repository_id"), origin.get("head_repository_id"))
+                == (run["id"], run["head_sha"], "main", repo_id, repo_id))
+
+
+def available_slot():
+    for slot in SLOTS:
+        items = full_list(f"actions/artifacts?name={slot}&per_page=30", "artifacts")
+        if not any(not a["expired"] for a in items):
+            return slot
+    return None
+
+
+def plan():
+    source, key = identity()
+    name = PREFIX + key
+    repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])
+    workflow = api("actions/workflows/ci.yml")["id"]
+    writer = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/main"
+    current = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}") if writer else None
+    writer = current is not None and trusted_run(current, repo_id, workflow) and current["head_sha"] == source and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
+    result = {"source": source, "key": key, "name": name, "repo_id": repo_id, "workflow": workflow, "mode": "compile"}
+    candidates = full_list(f"actions/artifacts?name={name}&per_page=30", "artifacts")
+    for artifact in candidates:
+        if artifact["expired"] or not artifact.get("workflow_run"):
+            continue
+        run = api(f"actions/runs/{artifact['workflow_run']['id']}")
+        if matching_seed(artifact, run, repo_id, workflow, name) and re.fullmatch(r"[0-9a-f]{40}", run["head_sha"]):
+            relation = api(f"compare/{run['head_sha']}...{source}")["status"]
+            if relation in ("ahead", "identical"):
+                payloads = [item for item in full_list(f"actions/runs/{run['id']}/artifacts?per_page=100","artifacts")
+                            if item["name"] in SLOTS and matching_seed(item,run,repo_id,workflow,item["name"])]
+                if len(payloads)==1:
+                    result.update(mode="restore", artifact=str(payloads[0]["id"]), donor=run["head_sha"], run_id=str(run["id"]))
+                    break
+    if result["mode"] == "compile" and writer and not any(not item["expired"] for item in candidates):
+        if slot := available_slot():
+            result.update(mode="seed", slot=slot)
+    PLAN.write_text(json.dumps(result))
+    output(mode=result["mode"], artifact=result.get("artifact", ""), run_id=result.get("run_id", ""))
+    report("plan", mode=result["mode"], key=key, artifact=result.get("artifact"))
+
+
+def output(**values):
+    with open(os.environ["GITHUB_OUTPUT"], "a") as file:
+        for key, value in values.items():
+            print(f"{key}={value}", file=file)
+
+
+def object_name(name):
+    match = OBJECT.fullmatch(name)
+    return match is not None and match[1] + match[2] == match[3][:2]
+
+
+def restore(archive, expected):
+    if archive.stat().st_size > LIMIT or digest(archive) != expected:
+        raise ValueError("cache archive bounds or digest mismatch")
+    count, total = 0, 0
+    with tempfile.TemporaryDirectory(dir=LAB) as directory:
+        staging = Path(directory)/"objects"
+        staging.mkdir()
+        with tarfile.open(archive,"r:gz") as tar:
+            for member in tar:
+                name = PurePosixPath(member.name).as_posix()
+                count += 1
+                total += member.size
+                if count > 4096 or total > LIMIT or not member.isfile() or not object_name(name):
+                    raise ValueError("invalid cache entry")
+                output_path = staging/name
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as data, output_path.open("xb") as file:
+                    shutil.copyfileobj(data, file)
+                    if file.tell()!=member.size:
+                        raise ValueError("invalid cache object size")
+        if not count:
+            raise ValueError("empty cache")
+        staging.rename(OBJECTS)
+
+
+def install():
+    name = f"sccache-{TOOL}-x86_64-unknown-linux-musl.tar.gz"
+    archive = LAB/name
+    command("curl", "--fail", "--silent", "--location", "--proto", "=https", "--proto-redir", "=https",
+            "--max-time", "30", "--output", archive, f"https://github.com/mozilla/sccache/releases/download/{TOOL}/{name}", timeout=35)
+    if archive.stat().st_size != 10503508 or digest(archive) != TOOL_SHA:
+        raise ValueError("unexpected compiler cache tool")
+    with tarfile.open(archive) as tar:
+        member, = (m for m in tar if m.isfile() and PurePosixPath(m.name).name == "sccache")
+        with tar.extractfile(member) as data, BINARY.open("xb") as file:
+            shutil.copyfileobj(data, file)
+    BINARY.chmod(0o700)
+
+
+def prepare():
+    state = json.loads(PLAN.read_text())
+    if state["mode"] == "restore":
+        receipt = json.loads((LAB/"download/receipt.json").read_text())
+        if (receipt["source"],receipt["key"]) != (state["donor"],state["key"]):
+            raise ValueError("cache receipt differs from admitted source")
+        restore(LAB/"download/objects.tar.gz", receipt["sha256"])
+    elif state["mode"] != "seed":
+        return
+    install()
+    wrapper = LAB/"wrapper"
+    wrapper.write_text(f'#!/usr/bin/env bash\nexec python3 -B {shlex.quote(str(Path(__file__).resolve()))} rustc "$@"\n')
+    wrapper.chmod(0o700)
+    (LAB/"sccache.conf").touch()
+    env = environment()
+    command(BINARY,"--start-server",env=env)
+    try:
+        with (LAB/"build-env").open("w") as file:
+            for name in ("RUSTC_WRAPPER","CARGO_INCREMENTAL","SCCACHE_DIR","SCCACHE_CACHE_SIZE","SCCACHE_IGNORE_SERVER_IO_ERROR","SCCACHE_SERVER_UDS","SCCACHE_CONF"):
+                print(f"export {name}={shlex.quote(env[name])}",file=file)
+        output(ready="true")
+    except OSError:
+        command(BINARY,"--stop-server",env=env)
+        raise
+    report("prepare",mode=state["mode"])
+
+
+def finish():
+    state = json.loads(PLAN.read_text())
+    env = environment()
+    try:
+        stats = json.loads(command(BINARY,"--show-stats","--stats-format=json",env=env))["stats"]
+        report("stats", mode=state["mode"], rust_hits=stats["cache_hits"]["counts"].get("Rust",0),
+               rust_misses=stats["cache_misses"]["counts"].get("Rust",0))
+    finally:
+        command(BINARY,"--stop-server",env=env)
+    if state["mode"] != "seed" or os.environ["NATIVE_BUILD_SUCCESS"] != "true" or available_slot() != state["slot"]:
+        return
+    files = [f for f in OBJECTS.rglob("*") if f.is_file() and object_name(f.relative_to(OBJECTS).as_posix())]
+    if not files or sum(f.stat().st_size for f in files)>LIMIT:
+        return
+    archive = LAB/"objects.tar.gz"
+    with tarfile.open(archive,"w:gz",compresslevel=1) as tar:
+        for f in sorted(files):
+            tar.add(f,arcname=f.relative_to(OBJECTS).as_posix())
+    if archive.stat().st_size > LIMIT:
+        return
+    (LAB/"receipt.json").write_text(json.dumps({"source":state["source"],"key":state["key"],"sha256":digest(archive)}))
+    output(name=state["name"], slot=state["slot"])
+    report("seed", bytes=archive.stat().st_size)
+
+
+def rustc(args):
+    names = [args[i+1] for i,arg in enumerate(args[:-1]) if arg=="--crate-name"]
+    tool = [str(BINARY),*args] if names and names[0].startswith("vibeface") else args
+    os.execvp(tool[0],tool)
+
+
+if __name__=="__main__":
+    if sys.argv[1]=="rustc":
+        rustc(sys.argv[2:])
+    try:
+        if os.environ.get("GITHUB_REPOSITORY") != REPO:
+            raise ValueError("cache scope")
+        LAB.mkdir(parents=True,exist_ok=True)
+        {"plan":plan,"prepare":prepare,"finish":finish}[sys.argv[1]]()
+    except (OSError,ValueError,KeyError,TypeError,IndexError,subprocess.SubprocessError,tarfile.TarError) as error:
+        report("fallback", operation=sys.argv[1], reason=type(error).__name__)

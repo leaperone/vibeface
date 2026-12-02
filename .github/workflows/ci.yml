@@ -392,6 +392,12 @@ jobs:
     needs: plan
     if: needs.plan.outputs.package == 'true' && needs.plan.outputs.package_mode == 'web'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: ci-native-objects-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'main' || format('{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -406,12 +412,44 @@ jobs:
             . -> target
             tests/fixtures/delivery-probe -> ../../../.artifacts/delivery-probe/target
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Locate an exact native compiler cache
+        id: native-cache
+        continue-on-error: true
+        if: >-
+          needs.plan.outputs.delivery == 'true' && github.repository == 'leaperone/vibeface' &&
+          (github.event_name == 'push' || (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+        run: python3 -B scripts/ci-native-cache.py plan
+      - name: Download the admitted main compiler cache
+        id: native-cache-download
+        if: steps.native-cache.outputs.mode == 'restore'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ steps.native-cache.outputs.artifact }}
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.native-cache.outputs.run_id }}
+          merge-multiple: true
+          path: .artifacts/native-compiler-cache/download
+      - name: Prepare optional native compiler caching
+        id: native-cache-setup
+        if: >-
+          steps.native-cache.outputs.mode == 'seed' ||
+          (steps.native-cache.outputs.mode == 'restore' && steps.native-cache-download.outcome == 'success')
+        continue-on-error: true
+        run: python3 -B scripts/ci-native-cache.py prepare
       - name: Build and bind the Linux binaries to this source
         env:
           SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
         run: |
           target=x86_64-unknown-linux-gnu
           [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" && "$(rustc -vV | sed -n 's/^host: //p')" == "$target" ]]
+          if [[ '${{ steps.native-cache-setup.outputs.ready }}' == 'true' ]]; then
+            source .artifacts/native-compiler-cache/build-env
+          fi
           flags="$(python3 -B scripts/release-rustflags.py)"
           CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --release -p vibeface -p vibeface-core --locked --target "$target"
           native="$PWD/.artifacts/ci-native"
@@ -425,6 +463,9 @@ jobs:
           VIBEFACE_PROBE_SOURCE_ROOT: ${{ github.workspace }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/.artifacts/delivery-probe/target
         run: |
+          if [[ '${{ steps.native-cache-setup.outputs.ready }}' == 'true' ]]; then
+            source .artifacts/native-compiler-cache/build-env
+          fi
           cargo fmt --manifest-path tests/fixtures/delivery-probe/Cargo.toml -- --check
           cargo build --manifest-path tests/fixtures/delivery-probe/Cargo.toml --locked
           native="$PWD/.artifacts/ci-native"
@@ -438,6 +479,41 @@ jobs:
           if-no-files-found: error
           compression-level: 1
           retention-days: 14
+
+      - name: Finish optional native compiler caching
+        id: native-cache-finish
+        if: ${{ always() && steps.native-cache-setup.outputs.ready == 'true' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE_BUILD_SUCCESS: ${{ steps.upload.outcome == 'success' }}
+        run: python3 -B scripts/ci-native-cache.py finish
+      - name: Upload the one-day native compiler cache
+        id: native-cache-publish
+        if: >-
+          steps.native-cache-finish.outputs.name != '' && github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' && github.run_attempt == 1
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ steps.native-cache-finish.outputs.slot }}
+          path: |
+            .artifacts/native-compiler-cache/objects.tar.gz
+            .artifacts/native-compiler-cache/receipt.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Index the uploaded compiler cache key
+        if: >-
+          steps.native-cache-publish.outcome == 'success' && steps.native-cache-finish.outputs.name != '' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ steps.native-cache-finish.outputs.name }}
+          path: .artifacts/native-compiler-cache/receipt.json
+          if-no-files-found: error
+          retention-days: 1
 
   package:
     needs: [plan, crypto-web, web, package-native]
