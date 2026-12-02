@@ -368,13 +368,37 @@ def check_deployment(source, entries):
     activate = source.split('      - name: Activate the pinned container on the configured host', 1)
     require(len(activate) == 2 and re.search(r'^        if: inputs\.apply$', activate[1], re.M),
             'production activation must be disabled for validation runs')
-    require("|| 'vibeface-validation'" in source, 'validation must not use a production environment')
+    containers = workflow['containers']
+    require(not guard(containers) and needs(containers) == {'plan'},
+            'validation and apply must both run the planned container job')
+    require(scalar(containers, 'environment', indent=4)
+            == "${{ inputs.apply && format('vibeface-{0}', matrix.service) || 'vibeface-validation' }}",
+            'validation must not use a production environment')
     rehearsal = source.split('      - name: Rehearse the Core activation on this runner', 1)
     require(len(rehearsal) == 2 and rehearsal[1].index('deploy-run.py rehearse') < rehearsal[1].index('deploy-run.py activate'),
             'the Core activation must be rehearsed before the host activation')
     step = rehearsal[1].split('      - name:', 1)[0]
     require("        if: matrix.service == 'node'\n" in step and step.count('if:') == 1
             and 'continue-on-error' not in step, 'every Core deployment must pass the rehearsal')
+    predecessor = rehearsal[0].split('      - name: Resolve the Node rehearsal predecessor on the configured host', 1)
+    require(len(predecessor) == 2, 'Node apply must resolve the configured host predecessor before rehearsal')
+    capture, after_capture = predecessor[1].split('      - name:', 1)
+    require("        if: inputs.apply && matrix.service == 'node'\n" in capture
+            and capture.count('if:') == 1 and 'continue-on-error' not in capture
+            and scalar(capture, 'run', indent=8)
+            == 'python3 -B scripts/deploy-run.py node-origin --output .artifacts/node-rehearsal-origin.json'
+            and 'deploy-run.py build' not in predecessor[0] and 'deploy-run.py build' in after_capture,
+            'only Node apply may resolve the predecessor, and it must do so before packaging')
+    script = '''        run: |
+          args=(--output .artifacts/deploy)
+          if [[ "$APPLY" == "true" ]]; then
+            args+=(--origin .artifacts/node-rehearsal-origin.json)
+          fi
+          sudo --preserve-env=GH_TOKEN python3 -B scripts/deploy-run.py rehearse "${args[@]}"'''
+    require(scalar(step, 'APPLY', indent=10) == '${{ inputs.apply }}'
+            and step.partition('\n        run:')[2].rstrip() == script.removeprefix('        run:'),
+            'Node apply must rehearse the captured predecessor')
+
 
 
 def upload_names(source, app):
@@ -517,9 +541,22 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
     for candidate in (
         deployment.replace("github.ref == 'refs/heads/main' || !inputs.apply", 'true'),
         deployment.replace('fail-fast: true', 'fail-fast: false'),
+        deployment.replace('  containers:\n    needs: plan', '  containers:\n    if: inputs.apply\n    needs: plan'),
+        deployment.replace("environment: ${{ inputs.apply && format(", "environment: ${{ !inputs.apply && format("),
+        deployment.replace('          sudo --preserve-env=', '          args=(--output .artifacts/deploy)\n          sudo --preserve-env='),
+
         deployment.replace('if: inputs.apply', 'if: always()'),
         deployment.replace('deploy-run.py rehearse', 'deploy-run.py self-test'),
         deployment.replace("if: matrix.service == 'node'", "if: matrix.service == 'node' && inputs.apply"),
+        deployment.replace("if: inputs.apply && matrix.service == 'node'", "if: matrix.service == 'node'"),
+        deployment.replace("if: inputs.apply && matrix.service == 'node'", "if: inputs.apply"),
+        deployment.replace("deploy-run.py node-origin --output", "deploy-run.py node-origin --ignored-output"),
+        deployment.replace("args+=(--origin .artifacts/node-rehearsal-origin.json)", "args+=(--output .artifacts/deploy)"),
+        deployment.replace('if [[ "$APPLY" == "true" ]]', 'if [[ "$APPLY" == "false" ]]'),
+        deployment.replace('deploy-run.py rehearse "${args[@]}"', 'deploy-run.py rehearse --output .artifacts/deploy'),
+        deployment.replace('        run: python3 -B scripts/deploy-run.py node-origin',
+                           '        continue-on-error: true\n        run: python3 -B scripts/deploy-run.py node-origin'),
+
     ):
         rejects(lambda: check_deployment(candidate, deployment_entries))
     for service, entry in deployment_entries.items():
