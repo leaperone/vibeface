@@ -60,7 +60,7 @@ paths = ["release_tools"]
 scopes = ["release-tools"]
 [[primary]]
 id = "deploy-controller"
-exact = ["scripts/deploy-activate.py", "scripts/deploy-run.py"]
+exact = ["scripts/deploy-activate.py", "scripts/deploy-run.py", ".github/workflows/deploy-services.yml", "deploy/README.md"]
 scopes = ["release-tools"]
 [[primary]]
 id = "provider-generated"

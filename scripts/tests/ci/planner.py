@@ -177,13 +177,14 @@ def planner_matrix():
         selected = make_plan([path])
         assert selected["required_jobs"] == ["quick-check"] and not selected["full"] and not selected["docs_only"]
         assert not selected["desktop"] and not selected["web"] and not selected["local_process_modes"]
-    controller = ["scripts/deploy-activate.py", "scripts/deploy-run.py"]
+    controller = ["scripts/deploy-activate.py", "scripts/deploy-run.py", ".github/workflows/deploy-services.yml", "deploy/README.md"]
     for event in ("pull_request", "push"):
         for path in controller:
             assert make_plan([path], event)["required_jobs"] == ["quick-check"]
         core = ["apps/core/src/api.rs"]
         assert make_plan(controller + core, event)["required_jobs"] == make_plan(core, event)["required_jobs"]
-    assert make_plan(controller + ["deploy/core.Dockerfile"])["full"]
+    for unknown in ("deploy/core.Dockerfile", "deploy/runtime.py", ".github/workflows/deploy-node.yml"):
+        assert make_plan(controller + [unknown])["full"]
     for event in ("workflow_dispatch", "merge_group"):
         assert make_plan(controller, event)["full"]
     # Linux import fixtures do not exercise Windows ACL/signing: keep the original full gates.
