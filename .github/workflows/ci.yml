@@ -90,6 +90,11 @@ jobs:
       - name: Validate migration files without opening a database
         if: needs.plan.outputs.rust == 'true'
         run: atlas migrate validate --dir file://apps/core/migrations
+      - name: Require a DATA_EPOCH bump for non-additive schema changes
+        if: needs.plan.outputs.rust == 'true'
+        env:
+          SCHEMA_BASE: ${{ fromJSON(needs.plan.outputs.plan).coverage_base || 'HEAD^' }}
+        run: python3 -B scripts/schema_additive.py check --base "$SCHEMA_BASE"
       - name: Check workflow, selectors and shell scripts
         run: |
           actionlint_dir=.artifacts/actionlint

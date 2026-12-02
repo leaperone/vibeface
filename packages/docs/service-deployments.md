@@ -24,6 +24,8 @@ python3 scripts/deploy.py release --service node --tag 'core-v<version>'
 
 Node 使用 Core 的 x86_64 Linux 归档。部署前先在 runner 练习上一份完整 Core 到候选版的升级，确认原身份和数据保留，再请求线上 Node 的维护租约、备份与激活。失败遵守原有 journal/回滚流程，不以程序回退代替业务数据恢复。
 
+同一 `DATA_EPOCH` 下的 schema 只能做加法：新增表、索引，或可为空、带常量默认值的列。CI 的 `scripts/schema_additive.py check` 会打印对应 DDL，运维须在部署前用这些语句离线修复已有 Node；演练在旧版初始化的夹具上执行同一修复后再升级，并在日志记录 `Node rehearsal additive_schema_repair`。删除或修改列、约束、索引等非加法变更不能修复，必须提升 `DATA_EPOCH`。
+
 App/WWW 消费各自静态 component，校验文件摘要与 CSP 后包装为静态容器。App 浏览器直接连接官方 Node 网关，不由 App 容器转发 Node API。线上配置、SSH 身份和地址保存在部署 environments，不写入发布制品。
 
 核对对应 Actions 的最终结果、容器镜像摘要、实际版本和健康状态。Node 还需确认设备身份与浏览器接入/relay 行为，App/WWW 需读回 HTTPS 状态、静态页面和版本头。派发成功或上传完成不等于上线成功。请求结果未知时先按精确 Tag 与执行意图对账，再决定是否重跑。

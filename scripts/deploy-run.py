@@ -25,6 +25,7 @@ import urllib.request
 import uuid
 
 import deploy
+import schema_additive
 
 from unittest import TestCase
 
@@ -415,6 +416,26 @@ def rehearsal_schema_mismatch(image, data, candidate_config, host, project):
             and isinstance(reply.get('error'), str) and reply['error'].startswith('data_schema_mismatch: '))
 
 
+def additive_schema_repair(predecessor, candidate, database):
+    """Repair the fixture exactly as operators repair existing Nodes before an additive upgrade."""
+    def source(sha, path):
+        release_format.require(re.fullmatch(r'[0-9a-f]{40}', sha), 'invalid Node source commit')
+        # The runner checkout is shallow and owned by another user, so read pinned sources from GitHub.
+        return deploy.gh('api', '-H', 'Accept: application/vnd.github.raw+json',
+                         f'repos/{deploy.REPOSITORY}/contents/{path}?ref={sha}')
+    try:
+        statements, summary = schema_additive.repair(
+            source(predecessor, schema_additive.SCHEMA), source(candidate, schema_additive.SCHEMA),
+            schema_additive.derived_objects(source(candidate, schema_additive.GUARD)))
+    except schema_additive.NotAdditive as error:
+        raise ValueError('rehearsal candidate_upgrade refused: the Core schema change is not additive '
+                         f'and needs a DATA_EPOCH bump: {error}') from None
+    if statements:
+        schema_additive.apply(database, statements)
+    print(f'Node rehearsal additive_schema_repair {schema_additive.describe(summary)}', file=sys.stderr, flush=True)
+    return statements
+
+
 def rehearse(output, *, origin_path=None):
     """Rehearse a verified origin for apply, or the prior publication for validation."""
     release_format.require(os.geteuid() == 0 and sys.platform == 'linux',
@@ -506,6 +527,8 @@ def rehearse(output, *, origin_path=None):
                   'uid': 1001, 'gid': 1001, 'public_url': public_url}
         activate_fixture(seed, 'activated', 'predecessor_boot' if previous else 'candidate_first_boot')
         if previous and not already_current:
+            if additive_schema_repair(previous['source_sha'], info['source_sha'], data / 'node.sqlite3'):
+                checked(['chown', '-R', '1001:1001', str(data)])
             # Reproduce a host whose running old Core now sees the candidate's complete config format.
             candidate = host / 'candidate-state'
             initialize(info['images']['core'], candidate)
@@ -760,6 +783,7 @@ def self_test():
                     patch.object(os, 'chown'), patch.object(tempfile, 'mkdtemp', side_effect=tempdir) as directory, \
                     patch.object(deploy, 'previous', return_value={'tag': old['tag']} if has_previous else None) as lookup, \
                     patch(__name__ + '.build', return_value=old) as previous_build, \
+                    patch(__name__ + '.additive_schema_repair', return_value=['repair']) as repaired, \
                     patch(__name__ + '.checked', side_effect=command), \
                     patch('subprocess.check_output', side_effect=response), \
                     patch('subprocess.run', side_effect=activation):
@@ -799,6 +823,10 @@ def self_test():
                 directory.assert_any_call(dir=output, prefix='rehearsal-')
                 assert len(probes) == int(has_previous) and all(not path.exists() for _, path in probes)
                 assert len(probe_cleanup) == int(failure == 'probe-timeout')
+                if has_previous:
+                    repaired.assert_called_once_with(old['source_sha'], current['source_sha'], host / 'state/node.sqlite3')
+                else:
+                    repaired.assert_not_called()
                 if has_previous:
                     previous_build.assert_called_once_with('node', old['tag'], output / 'previous',
                                                            export_archive=False)
@@ -840,6 +868,27 @@ def self_test():
             if saving.poll() is None:
                 saving.kill()
                 saving.wait()
+    old_schema = 'CREATE TABLE `messages` (`id` text NOT NULL, PRIMARY KEY (`id`));\n'
+    guard = 'const DERIVED_TABLES: &[&str] = &[];\nconst DERIVED_INDEXES: &[(&str, &str)] = &[];\n'
+    sources = {('a', schema_additive.SCHEMA): old_schema, ('a', schema_additive.GUARD): guard,
+               ('b', schema_additive.SCHEMA): old_schema.replace(', PRIMARY', ', `quotes` text NULL, PRIMARY'),
+               ('b', schema_additive.GUARD): guard,
+               ('c', schema_additive.SCHEMA): old_schema.replace('`id` text', '`id` integer'),
+               ('c', schema_additive.GUARD): guard}
+
+    def source(*args):
+        path, sha = args[-1].split('/contents/', 1)[1].split('?ref=')
+        return sources[sha[0], path]
+    with tempfile.TemporaryDirectory() as directory, patch.object(deploy, 'gh', side_effect=source):
+        database = Path(directory) / 'node.sqlite3'
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(old_schema + "INSERT INTO messages VALUES('kept');")
+        assert additive_schema_repair('a' * 40, 'b' * 40, database) == ['ALTER TABLE `messages` ADD COLUMN `quotes` text NULL;']
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute('SELECT id, quotes FROM messages').fetchall() == [('kept', None)]
+        assert additive_schema_repair('b' * 40, 'b' * 40, database) == []
+        with TestCase().assertRaisesRegex(ValueError, 'needs a DATA_EPOCH bump'):
+            additive_schema_repair('a' * 40, 'c' * 40, database)
     print('deployment transport, activation receipts and rehearsal self-test passed')
 
 

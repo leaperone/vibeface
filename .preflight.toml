@@ -101,8 +101,8 @@ command = "bash -n scripts/sign-release.sh"
 
 [[domain_check]]
 name = "Migration integrity"
-trigger_paths = ["apps/core/migrations/**", "apps/core/schema.hcl"]
-command = "atlas migrate validate --dir file://apps/core/migrations"
+trigger_paths = ["apps/core/migrations/**", "apps/core/schema.hcl", "scripts/schema_additive.py"]
+command = "atlas migrate validate --dir file://apps/core/migrations && python3 -B scripts/schema_additive.py check --base origin/main"
 
 # END CI REGISTRY GENERATED DOMAINS
 [review]

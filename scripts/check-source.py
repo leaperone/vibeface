@@ -36,6 +36,7 @@ CHECKS = (
     ("scripts/deploy.py", "self-test"),
     ("scripts/deploy-run.py", "self-test"),
     ("scripts/deploy-activate.py", "--self-test"),
+    ("scripts/schema_additive.py", "--self-test"),
     ("deploy/runtime.py", "self-test"),
     ("deploy/static-config.py", "--self-test"),
     ("scripts/package-node-windows.py", "--self-test"),
