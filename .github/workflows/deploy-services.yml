@@ -61,6 +61,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Resolve the Node rehearsal predecessor on the configured host
+        if: inputs.apply && matrix.service == 'node'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_CONFIG: ${{ secrets.DEPLOY_CONFIG }}
+        run: python3 -B scripts/deploy-run.py node-origin --output .artifacts/node-rehearsal-origin.json
       - name: Verify and package published bytes in containers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,7 +81,13 @@ jobs:
         if: matrix.service == 'node'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sudo --preserve-env=GH_TOKEN python3 -B scripts/deploy-run.py rehearse --output .artifacts/deploy
+          APPLY: ${{ inputs.apply }}
+        run: |
+          args=(--output .artifacts/deploy)
+          if [[ "$APPLY" == "true" ]]; then
+            args+=(--origin .artifacts/node-rehearsal-origin.json)
+          fi
+          sudo --preserve-env=GH_TOKEN python3 -B scripts/deploy-run.py rehearse "${args[@]}"
       - name: Activate the pinned container on the configured host
         if: inputs.apply
         env:

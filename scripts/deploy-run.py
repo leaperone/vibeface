@@ -7,6 +7,7 @@ import release_archive
 import release_format
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import gzip
 import json
 import os
@@ -260,19 +261,12 @@ def transport(environment):
     return host, user, port
 
 
-def activate(service, output):
-    output = Path(output).resolve()
-    info = json.loads((output / 'deployment.json').read_text())
-    release_format.require(service in info['targets'], 'image was not prepared for this service')
-    component = 'www' if service == 'www' else 'app' if service == 'app' else 'core'
-    identity = info['images'][component]
-    release_format.require(re.fullmatch(r'sha256:[0-9a-f]{64}', identity), 'invalid prepared image ID')
-    archive = output / f'{component}.image.tar.gz'
-    accepted_images = runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))['archive_images'](archive, identity)
+@contextmanager
+def deployment_connection(service, directory):
     host, user, port = transport(os.environ)
     config = json.loads(os.environ['DEPLOY_CONFIG'])
     release_format.require(config['role'] == service, 'environment role does not match selected service')
-    with tempfile.TemporaryDirectory(dir=output, prefix='ssh-') as temporary:
+    with tempfile.TemporaryDirectory(dir=directory, prefix='ssh-') as temporary:
         temporary = Path(temporary)
         os.chmod(temporary, 0o700)
         key = temporary / 'key'; known = temporary / 'known_hosts'; settings = temporary / 'config.json'
@@ -286,23 +280,75 @@ def activate(service, output):
                    '-o', f'UserKnownHostsFile={known}', '-o', 'ConnectTimeout=15',
                    '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3']
         remote = f'{user}@{host}'
-        ssh = ['ssh', *options, '-p', port, remote]
+        ssh = ['ssh', '-T', *options, '-p', port, remote]
+        yield config, settings, ssh, ['scp', *options, '-P', port], remote, user
+
+
+def deployment_shell(user, command):
+    return ('exec ' if user == 'root' else 'exec sudo -n ') + shlex.join(command)
+
+
+def validate_origin(origin):
+    release_format.require(isinstance(origin, dict), 'invalid Node rehearsal origin')
+    if origin == {'mode': 'first_install'}:
+        return origin
+    release_format.require(set(origin) == {'mode', 'tag', 'source_sha'} and origin['mode'] == 'upgrade'
+                           and re.fullmatch(r'[0-9a-f]{40}', origin['source_sha'])
+                           and release_format.parse_tag(origin['tag'])[0] == 'core', 'invalid Node rehearsal origin')
+    return origin
+
+
+def capture_node_origin(destination):
+    destination = Path(destination).absolute()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with deployment_connection('node', destination.parent) as (config, _, ssh, _, _, user):
+        script = (ROOT / 'scripts/deploy-activate.py').read_text()
+        command = deployment_shell(user, ['python3', '-I', '-B', '-c', script, '--config', '-', '--node-origin'])
+        try:
+            response = subprocess.check_output([*ssh, command], input=json.dumps(config), text=True, timeout=90)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            raise ValueError('could not confirm the configured Node rehearsal predecessor') from error
+        origin = validate_origin(json.loads(response))
+    with destination.open('x') as file:
+        json.dump(origin, file)
+    return origin
+
+
+def confirmed_rehearsal(output, info):
+    receipt = json.loads((output / 'rehearsal-target.json').read_text())
+    release_format.require(receipt['tag'] == info['tag'] and receipt['source_sha'] == info['source_sha'],
+                           'Node rehearsal does not match the prepared candidate')
+    return validate_origin(receipt['origin'])
+
+
+def activate(service, output):
+    output = Path(output).resolve()
+    info = json.loads((output / 'deployment.json').read_text())
+    release_format.require(service in info['targets'], 'image was not prepared for this service')
+    component = 'www' if service == 'www' else 'app' if service == 'app' else 'core'
+    identity = info['images'][component]
+    release_format.require(re.fullmatch(r'sha256:[0-9a-f]{64}', identity), 'invalid prepared image ID')
+    archive = output / f'{component}.image.tar.gz'
+    accepted_images = runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))['archive_images'](archive, identity)
+    origin = confirmed_rehearsal(output, info) if service == 'node' else None
+    with deployment_connection(service, output) as (_, settings, ssh, scp, remote, user):
         stage = subprocess.check_output([*ssh, 'umask 077; mktemp -d /tmp/vibeface-deploy.XXXXXXXX'], text=True).strip()
         release_format.require(re.fullmatch(r'/tmp/vibeface-deploy\.[a-zA-Z0-9]+', stage), 'invalid remote staging directory')
         cleanup_stage = True
         try:
-            checked(['scp', *options, '-P', port, str(settings), str(ROOT / 'scripts/deploy-activate.py'),
+            checked([*scp, str(settings), str(ROOT / 'scripts/deploy-activate.py'),
                      str(output / f'{component}.image.tar.gz'), f'{remote}:{stage}/'], stdout=subprocess.DEVNULL)
-            checked(['scp', *options, '-P', port, '-r', str(ROOT / 'deploy'), f'{remote}:{stage}/'],
+            checked([*scp, '-r', str(ROOT / 'deploy'), f'{remote}:{stage}/'],
                     stdout=subprocess.DEVNULL)
             archive_digest = release_archive.digest(archive)
             command = ['python3', stage + '/deploy-activate.py', '--config', stage + '/config.json',
                        '--image', identity, '--tag', info['tag'], '--source-sha', info['source_sha'],
                        '--version', info['version'], '--archive', stage + f'/{component}.image.tar.gz',
                        '--archive-sha256', archive_digest]
+            if origin is not None:
+                command += ['--rehearsed-from', json.dumps(origin)]
             # A dropped SSH connection leaves activation state for reconciliation, never an automatic retry.
-            shell = ('set -eu; if [ "$(id -u)" != 0 ]; then sudo -n true; fi; ' +
-                     ('exec ' if user == 'root' else 'exec sudo -n ') + shlex.join(command))
+            shell = deployment_shell(user, command)
             receipt = json.loads(subprocess.check_output([*ssh, shell], text=True))
             release_format.require(receipt.get('status') in ('activated', 'already_active')
                             and receipt.get('image') in accepted_images
@@ -321,16 +367,24 @@ def activate(service, output):
             'image': receipt['image'], 'prepared_image': identity}
 
 
-def rehearse(output):
-    """Start the previous published Core, stage the candidate config, then upgrade and repeat."""
+def rehearse(output, *, origin_path=None):
+    """Rehearse a verified origin for apply, or the prior publication for validation."""
     release_format.require(os.geteuid() == 0 and sys.platform == 'linux',
                     'the activation rehearsal requires root on a disposable Linux runner')
     output = Path(output).resolve()
     info = json.loads((output / 'deployment.json').read_text())
-    previous = deploy.previous(info['tag'])
+    origin = validate_origin(json.loads(Path(origin_path).read_text())) if origin_path is not None else None
+    if origin is None:
+        previous = deploy.previous(info['tag'])
+    else:
+        previous = origin if origin['mode'] == 'upgrade' else None
+    already_current = bool(origin and previous and previous['tag'] == info['tag'])
     if previous:
         # The rehearsal starts this predecessor directly from the local Docker store.
-        previous = build('node', previous['tag'], output / 'previous', export_archive=False)
+        previous = info if already_current else build('node', previous['tag'], output / 'previous', export_archive=False)
+        if origin:
+            release_format.require(previous['source_sha'] == origin['source_sha'],
+                                   'deployed Node source differs from the predecessor release')
     seed = previous or info
     host = Path(tempfile.mkdtemp(dir=output, prefix='rehearsal-'))
     data, tls = host / 'state', host / 'tls'
@@ -403,7 +457,7 @@ def rehearse(output):
                   'listen': '0.0.0.0:4792', 'data_dir': str(data), 'tls_dir': str(tls), 'device_id': device,
                   'uid': 1001, 'gid': 1001, 'public_url': public_url}
         activate_fixture(seed, 'activated', 'predecessor_boot' if previous else 'candidate_first_boot')
-        if previous:
+        if previous and not already_current:
             # Reproduce a host whose running old Core now sees the candidate's complete config format.
             candidate = host / 'candidate-state'
             initialize(info['images']['core'], candidate)
@@ -420,8 +474,11 @@ def rehearse(output):
         if fixtures:
             subprocess.run(['docker', 'image', 'rm', *fixtures.values()],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if origin is not None:
+        with (output / 'rehearsal-target.json').open('x') as receipt:
+            json.dump({'tag': info['tag'], 'source_sha': info['source_sha'], 'origin': origin}, receipt)
     return {'service': 'node', 'tag': info['tag'], 'previous_tag': previous['tag'] if previous else None,
-            'mode': 'upgrade' if previous else 'first_release', 'rehearsal': receipts,
+            'mode': 'already_current' if already_current else 'upgrade' if previous else 'first_release', 'rehearsal': receipts,
             'identity_and_data_preserved': True}
 
 
@@ -434,6 +491,25 @@ def self_test():
         with TestCase().assertRaises(ValueError, msg='accepted invalid transport'):
             transport(dict(base, **{key: value}))
     from unittest.mock import patch
+    origin = {'mode': 'upgrade', 'tag': 'core-v0.0.1-hourly.2026120115', 'source_sha': 'a' * 40}
+    with tempfile.TemporaryDirectory() as temporary:
+        target = Path(temporary) / 'origin.json'
+        environment = dict(base, DEPLOY_CONFIG=json.dumps({'role': 'node'}))
+        with patch.dict(os.environ, environment), patch(__name__ + '.checked') as known, \
+                patch('subprocess.check_output', return_value=json.dumps(origin)) as query:
+            assert capture_node_origin(target) == json.loads(target.read_text()) == origin
+            known.assert_called_once()
+            args, kwargs = query.call_args
+            assert '-T' in args[0] and 'StrictHostKeyChecking=yes' in args[0]
+            command = shlex.split(args[0][-1])
+            assert command[:6] == ['exec', 'sudo', '-n', 'python3', '-I', '-B']
+            assert command[-3:] == ['--config', '-', '--node-origin']
+            compile(command[command.index('-c') + 1], 'remote-activator', 'exec')
+            assert json.loads(kwargs['input']) == {'role': 'node'} and kwargs['timeout'] == 90
+            query.side_effect = subprocess.CalledProcessError(255, ['ssh'])
+            with TestCase().assertRaisesRegex(ValueError, 'could not confirm'):
+                capture_node_origin(target.with_name('not-acknowledged.json'))
+            assert not target.with_name('not-acknowledged.json').exists()
     import hashlib
     import io
     import tarfile
@@ -454,6 +530,11 @@ def self_test():
                 info = {'targets': [service], 'tag': f'{component}-v0.0.1', 'version': '0.0.1',
                         'source_sha': 'c' * 40, 'images': {component: prepared_image}}
                 (output / 'deployment.json').write_text(json.dumps(info))
+                if service == 'node':
+                    with TestCase().assertRaises(FileNotFoundError):
+                        confirmed_rehearsal(output, info)
+                    (output / 'rehearsal-target.json').write_text(json.dumps(
+                        {'tag': info['tag'], 'source_sha': info['source_sha'], 'origin': {'mode': 'first_install'}}))
                 entries = {'manifest.json': json.dumps([{'Config': 'blobs/sha256/' + prepared_image[7:], 'RepoTags': None, 'Layers': []}]).encode(),
                            'index.json': json.dumps({'schemaVersion': 2, 'manifests': [
                                {'mediaType': manifest_type, 'digest': manifest_image, 'size': len(manifest_blob)}]}).encode(),
@@ -477,6 +558,10 @@ def self_test():
                         return stage + '\n'
                     assert f'{stage}/deploy-activate.py' in args[-1], args
                     assert f'--image {prepared_image}' in args[-1]
+                    command = shlex.split(args[-1])
+                    assert ('--rehearsed-from' in command) == (service == 'node')
+                    if service == 'node':
+                        assert json.loads(command[command.index('--rehearsed-from') + 1]) == {'mode': 'first_install'}
                     if dropped:
                         raise subprocess.CalledProcessError(255, args)
                     return json.dumps({'status': status, 'image': returned_image,
@@ -502,7 +587,12 @@ def self_test():
                 assert sum('deploy-activate.py' in args[-1] for args in calls if args[0] == 'ssh') == 1
                 assert sum(args[-1] == f'rm -rf -- {stage}' for args in calls) == (0 if dropped else 1)
     validate_config = runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))['validate_config']
-    for has_previous, failure in ((True, None), (False, None), (True, 'activation'), (True, 'data')):
+    for mode, failure in (('dry-upgrade', None), ('dry-fresh', None), ('deployed-upgrade', None),
+                          ('deployed-fresh', None), ('already-current', None),
+                          ('deployed-upgrade', 'activation'), ('deployed-upgrade', 'data'),
+                          ('deployed-upgrade', 'wrong-source')):
+        has_previous = mode.endswith('upgrade')
+        locked = not mode.startswith('dry-')
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary).resolve()
             host = output / 'host'; host.mkdir()
@@ -511,6 +601,14 @@ def self_test():
             old = {'tag': 'core-v0.0.1-hourly.2026110712', 'version': '0.0.1-hourly.2026110712',
                    'source_sha': 'b' * 40, 'images': {'core': 'sha256:' + 'b' * 64}}
             (output / 'deployment.json').write_text(json.dumps(current))
+            origin_path = None
+            if locked:
+                origin_path = output / 'origin.json'
+                choice = old if has_previous else current
+                origin = ({'mode': 'first_install'} if mode == 'deployed-fresh' else
+                          {'mode': 'upgrade', 'tag': choice['tag'],
+                           'source_sha': 'e' * 40 if failure == 'wrong-source' else choice['source_sha']})
+                origin_path.write_text(json.dumps(origin))
             initialized, activated, cleaned = [], [], []
             images = {current['images']['core']: 'sha256:' + 'c' * 64,
                       old['images']['core']: 'sha256:' + 'd' * 64}
@@ -574,24 +672,40 @@ def self_test():
                     'source_sha': expected['source_sha'], 'version': expected['version']}), '')
             with patch.object(os, 'geteuid', return_value=0), patch.object(sys, 'platform', 'linux'), \
                     patch.object(os, 'chown'), patch.object(tempfile, 'mkdtemp', return_value=str(host)) as directory, \
-                    patch.object(deploy, 'previous', return_value={'tag': old['tag']} if has_previous else None), \
+                    patch.object(deploy, 'previous', return_value={'tag': old['tag']} if has_previous else None) as lookup, \
                     patch(__name__ + '.build', return_value=old) as previous_build, \
                     patch(__name__ + '.checked', side_effect=command), \
                     patch('subprocess.check_output', side_effect=response), \
                     patch('subprocess.run', side_effect=activation):
                 try:
-                    result = rehearse(output)
+                    result = rehearse(output, origin_path=origin_path)
                 except ValueError as error:
                     expected_error = {'activation': 'rehearsal candidate_upgrade failed: fixture cross-version activation refused',
-                                      'data': 'rehearsal changed the existing Node identity or data'}
+                                      'data': 'rehearsal changed the existing Node identity or data',
+                                      'wrong-source': 'deployed Node source differs from the predecessor release'}
                     assert failure and str(error) == expected_error[failure]
+                    assert not (output / 'rehearsal-target.json').exists()
                 else:
                     assert failure is None, 'failed upgrade or lost data was accepted'
-                    assert result['mode'] == ('upgrade' if has_previous else 'first_release')
-                    assert result['previous_tag'] == (old['tag'] if has_previous else None)
+                    assert result['mode'] == ('already_current' if mode == 'already-current'
+                                              else 'upgrade' if has_previous else 'first_release')
+                    assert result['previous_tag'] == (old['tag'] if has_previous else
+                                                      current['tag'] if mode == 'already-current' else None)
+                    if locked:
+                        assert confirmed_rehearsal(output, current) == origin
+                    else:
+                        assert not (output / 'rehearsal-target.json').exists()
                     assert result['rehearsal'] == (['activated', 'activated', 'already_active'] if has_previous
                                                    else ['activated', 'already_active'])
                     assert result['identity_and_data_preserved'] is True
+                if locked:
+                    lookup.assert_not_called()
+                else:
+                    lookup.assert_called_once_with(current['tag'])
+                if failure == 'wrong-source':
+                    directory.assert_not_called()
+                    assert not initialized and not activated and not cleaned
+                    continue
                 directory.assert_called_once_with(dir=output, prefix='rehearsal-')
                 if has_previous:
                     previous_build.assert_called_once_with('node', old['tag'], output / 'previous',
@@ -641,7 +755,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('self-test')
-    sub.add_parser('rehearse').add_argument('--output', required=True)
+    sub.add_parser('node-origin').add_argument('--output', required=True)
+    rehearsal = sub.add_parser('rehearse')
+    rehearsal.add_argument('--output', required=True)
+    rehearsal.add_argument('--origin')
     for action in ('build', 'activate'):
         command = sub.add_parser(action)
         command.add_argument('--service', choices=deploy.SERVICES, required=True)
@@ -651,8 +768,10 @@ def main():
     args = parser.parse_args()
     if args.action == 'self-test':
         self_test()
+    elif args.action == 'node-origin':
+        capture_node_origin(args.output)
     elif args.action == 'rehearse':
-        print(json.dumps(rehearse(args.output)))
+        print(json.dumps(rehearse(args.output, origin_path=args.origin)))
     else:
         info = build(args.service, args.tag, args.output) if args.action == 'build' else activate(args.service, args.output)
         print(json.dumps(info))
