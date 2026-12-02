@@ -397,7 +397,7 @@ def rehearsal_schema_mismatch(image, data, candidate_config, host, project):
             try:
                 result = subprocess.run(
                     ['docker', 'run', '--rm', '-i', '--network', 'none', '--read-only', '--name', name,
-                     '--tmpfs', '/tmp:rw,nosuid,noexec,mode=1777', '-v', f'{snapshot}:/data',
+                     '--log-driver', 'none', '--pull', 'never', '--tmpfs', '/tmp:rw,nosuid,noexec,mode=1777', '-v', f'{snapshot}:/data',
                      '--entrypoint', '/opt/vibeface/vibeface-core', image, '--control'],
                     input=json.dumps({'command': 'access', 'data_dir': '/data', 'json': True}),
                     capture_output=True, text=True, timeout=10)
@@ -713,6 +713,8 @@ def self_test():
                     return subprocess.CompletedProcess(args, 0)
                 if args[:2] == ['docker', 'run']:
                     assert args[args.index('--network') + 1] == 'none' and '--read-only' in args
+                    assert args[args.index('--log-driver') + 1] == 'none'
+                    assert args[args.index('--pull') + 1] == 'never'
                     assert json.loads(kwargs['input']) == {'command': 'access', 'data_dir': '/data', 'json': True}
                     snapshot = Path(args[args.index('-v') + 1].removesuffix(':/data'))
                     assert snapshot.parent == host and snapshot != host / 'state'
