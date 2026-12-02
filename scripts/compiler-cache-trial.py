@@ -118,14 +118,14 @@ def perform(lane, label, paths, cache_dir=None, seed=False):
     trace.write_text("")
     env = dict(os.environ, CARGO_NET_OFFLINE="true", CARGO_INCREMENTAL="0",
                RUSTC_WRAPPER=str(TRIAL / "rustc-wrapper"), TRIAL_ENGINE="cache" if cache_dir else "baseline",
-               TMPDIR=str(TRIAL / "tmp"), TRIAL_RUSTC_TRACE=str(trace))
+               TRIAL_RUSTC_TRACE=str(trace))
     setup = 0.0
     if cache_dir:
         env.update(SCCACHE_DIR=str(cache_dir), SCCACHE_CACHE_SIZE="512M",
                    SCCACHE_SERVER_UDS=str(TRIAL / f"{label}.sock"),
                    SCCACHE_CONF=str(TRIAL / "sccache.conf"))
         began = time.monotonic()
-        run(BINARY, "--start-server", env=env, capture=True)
+        run(BINARY, "--start-server", env={**env, "TMPDIR": str(TRIAL / "tmp")}, capture=True)
         setup = time.monotonic() - began
     try:
         for path in paths:
@@ -140,6 +140,7 @@ def perform(lane, label, paths, cache_dir=None, seed=False):
                                      stdout=out, stderr=subprocess.STDOUT, timeout=1200)
                 command_times.append(round(time.monotonic() - start, 4))
             text = log.read_text(encoding="utf-8", errors="replace")
+            text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text)
             if ret.returncode:
                 print(f"Trial arm {label}, command {i}, exit {ret.returncode}", flush=True)
                 print("\n".join(line for line in text.splitlines()
@@ -222,7 +223,9 @@ def main():
         print("compiler-cache-trial " + json.dumps({"tool_setup_s": setup, "archive_bytes": ARCHIVE.stat().st_size,
               "archive_pack_and_hash_s": round(time.monotonic() - start, 4), "lane": lane}), flush=True)
         return
-    cache, restore_s = restore("restore", ARCHIVE if lane == "fast" else DOWNLOAD)
+    transport_ok = lane == "native" and os.environ.get("PILOT_TRANSFER_OUTCOME") == "success"
+    incoming = DOWNLOAD if transport_ok else ARCHIVE
+    cache, restore_s = restore("restore", incoming)
     # Alternate order across the two lanes in this pilot; repeated lane-specific pairs follow.
     if lane == "fast":
         before = perform(lane, "baseline", paths)
@@ -233,7 +236,7 @@ def main():
         before = perform(lane, "baseline", paths)
         equal = after["native_sha256"] == before["native_sha256"] == native_outputs(official=True)
     print("compiler-cache-trial " + json.dumps({"phase": "pair", "lane": lane, "restore_validate_extract_s": restore_s,
-          "remote_transfer": lane == "native", "equal_results": equal, "warm_dependencies": not (before["other_compile_entries"] or after["other_compile_entries"])}),
+          "remote_transfer": transport_ok, "equal_results": equal, "warm_dependencies": not (before["other_compile_entries"] or after["other_compile_entries"])}),
           flush=True)
     if not equal:
         raise SystemExit("Compiler cache pilot changed the verified output")
@@ -244,7 +247,7 @@ def main():
         original = protocol.read_bytes()
         try:
             protocol.write_bytes(original + b"\n#[doc(hidden)]\npub const CI_CACHE_TRIAL_MARKER: u64 = 481;\n")
-            cold_cache, cold_restore_s = restore("cold-restore")
+            cold_cache, cold_restore_s = restore("cold-restore", incoming)
             cold = perform(lane, "cold-candidate", paths, cold_cache)
             default = perform(lane, "cold-baseline", paths)
             cold_equal = cold["native_sha256"] == default["native_sha256"]
@@ -254,6 +257,8 @@ def main():
                 raise SystemExit("Changed dependency did not produce a verified compiler cache miss")
         finally:
             protocol.write_bytes(original)
+        if not transport_ok:
+            raise SystemExit("Native pilot measured a local fallback but its Actions download failed")
 
 
 if __name__ == "__main__":
