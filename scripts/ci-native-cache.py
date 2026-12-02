@@ -56,7 +56,7 @@ def report(phase, **values):
 
 def environment():
     return dict(os.environ, RUSTC_WRAPPER=str(LAB / "wrapper"), CARGO_INCREMENTAL="0",
-                SCCACHE_DIR=str(OBJECTS), SCCACHE_CACHE_SIZE="128M", SCCACHE_IGNORE_SERVER_IO_ERROR="1",
+                SCCACHE_DIR=str(OBJECTS), SCCACHE_CACHE_SIZE="128M",
                 SCCACHE_SERVER_UDS=str(LAB / "server.sock"), SCCACHE_CONF=str(LAB / "sccache.conf"))
 
 
@@ -222,7 +222,7 @@ def prepare():
     try:
         command(BINARY,"--start-server",env=env)
         with (LAB/"build-env").open("w") as file:
-            for name in ("RUSTC_WRAPPER","CARGO_INCREMENTAL","SCCACHE_DIR","SCCACHE_CACHE_SIZE","SCCACHE_IGNORE_SERVER_IO_ERROR","SCCACHE_SERVER_UDS","SCCACHE_CONF"):
+            for name in ("RUSTC_WRAPPER","CARGO_INCREMENTAL","SCCACHE_DIR","SCCACHE_CACHE_SIZE","SCCACHE_SERVER_UDS","SCCACHE_CONF"):
                 print(f"export {name}={shlex.quote(env[name])}",file=file)
         output(ready="true")
     except (OSError,subprocess.SubprocessError):
@@ -235,6 +235,11 @@ def prepare():
 def finish():
     state = json.loads(PLAN.read_text())
     env = environment()
+    if (LAB/"disabled").exists():
+        with suppress(OSError,subprocess.SubprocessError):
+            stop(env)
+        report("fallback", operation="compile", reason="cache client")
+        return
     try:
         stats = json.loads(command(BINARY,"--show-stats","--stats-format=json",env=env))["stats"]
         report("stats", mode=state["mode"], rust_hits=stats["cache_hits"]["counts"].get("Rust",0),
@@ -259,8 +264,18 @@ def finish():
 
 def rustc(args):
     names = [args[i+1] for i,arg in enumerate(args[:-1]) if arg=="--crate-name"]
-    tool = [str(BINARY),*args] if names and names[0].startswith("vibeface") else args
-    os.execvp(tool[0],tool)
+    disabled = LAB/"disabled"
+    if not names or not names[0].startswith("vibeface") or disabled.exists():
+        os.execvp(args[0],args)
+    result = subprocess.run([BINARY,*args],stderr=subprocess.PIPE)
+    if result.returncode == 2 and result.stderr.startswith(b"sccache: error:"):
+        # The pinned client can fail while contacting its server without invoking rustc.
+        with suppress(OSError):
+            disabled.touch()
+        print("native-compiler-cache: client error, using the original compiler",file=sys.stderr,flush=True)
+        os.execvp(args[0],args)
+    sys.stderr.buffer.write(result.stderr)
+    raise SystemExit(result.returncode if result.returncode >= 0 else 128-result.returncode)
 
 
 if __name__=="__main__":
