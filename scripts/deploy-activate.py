@@ -220,9 +220,26 @@ def container_info(manifest):
     return ids[0], info
 
 
+class ContainerNotRunning(ValueError):
+    def __init__(self, state):
+        super().__init__('container is not running')
+        status = state.get('Status')
+        self.diagnostic = 'container_state'
+        if status not in ('created', 'restarting', 'removing', 'paused', 'exited', 'dead'):
+            return
+        self.diagnostic += f'; state={status}'
+        code = state.get('ExitCode')
+        if status in ('restarting', 'exited', 'dead') and type(code) is int and 0 <= code <= 255:
+            self.diagnostic += f', exit_code={code}'
+        oom = state.get('OOMKilled')
+        if type(oom) is bool:
+            self.diagnostic += ', oom_killed=' + ('true' if oom else 'false')
+
+
 def healthy(manifest):
     container, info = container_info(manifest)
-    require(info['State']['Status'] == 'running', 'container is not running')
+    if info['State']['Status'] != 'running':
+        raise ContainerNotRunning(info['State'])
     require(info['State'].get('Health', {}).get('Status') == 'healthy', 'container health check has not passed')
     result = json.loads(docker('exec', container, 'python3', '/opt/vibeface/runtime.py', 'health'))
     require(result['status'] == 'running' and result['version'] == manifest['version'], 'running version differs')
@@ -247,7 +264,6 @@ def wait_healthy(manifest):
         'unexpected Compose container set': 'container_inventory',
         'container ownership or deployment configuration differs': 'container_ownership',
         'container image differs': 'container_image',
-        'container is not running': 'container_state',
         'container health check has not passed': 'container_health',
         'running version differs': 'running_version',
         'running identity differs': 'running_identity',
@@ -259,7 +275,8 @@ def wait_healthy(manifest):
             return healthy(manifest)
         except (ValueError, KeyError) as error:
             # Error details can contain command output; publish only the diagnostic category.
-            reason = checks.get(str(error), 'status_unavailable')
+            reason = (error.diagnostic if isinstance(error, ContainerNotRunning)
+                      else checks.get(str(error), 'status_unavailable'))
             time.sleep(2)
     raise ValueError(f'new container did not become healthy (last check: {reason})')
 
@@ -682,6 +699,21 @@ def self_test():
             with TestCase().assertRaisesRegex(ValueError, r'^new container did not become healthy \(last check: container_image\)$'):
                 wait_healthy(manifest)
             assert probe.call_count == pause.call_count == 45
+        inspected[0]['Image'] = 'expected'
+        for state, expected in (
+            ({'Status': 'exited', 'ExitCode': 137, 'OOMKilled': True, 'Error': 'never publish this'},
+             'container_state; state=exited, exit_code=137, oom_killed=true'),
+            ({'Status': 'restarting', 'ExitCode': 'invalid', 'OOMKilled': 1},
+             'container_state; state=restarting'),
+            ({'Status': 'untrusted diagnostic detail', 'ExitCode': 0}, 'container_state'),
+        ):
+            pause.reset_mock()
+            inspected[0]['State'] = state
+            with patch(__name__ + '.docker', return_value=json.dumps(inspected)) as probe:
+                with TestCase().assertRaises(ValueError) as timeout:
+                    wait_healthy(manifest)
+                assert str(timeout.exception) == f'new container did not become healthy (last check: {expected})'
+                assert probe.call_count == pause.call_count == 45
         with patch(__name__ + '.docker', side_effect=ValueError('untrusted diagnostic detail')):
             with TestCase().assertRaisesRegex(ValueError, r'^new container did not become healthy \(last check: status_unavailable\)$'):
                 wait_healthy(manifest)
