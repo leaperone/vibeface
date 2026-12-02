@@ -378,10 +378,15 @@ def activate(service, output):
         cleanup_stage = True
         try:
             with timing('runner_transfer'):
-                checked([*scp, str(settings), str(ROOT / 'scripts/deploy-activate.py'),
-                         str(archive), f'{remote}:{stage}/'], stdout=subprocess.DEVNULL)
-                checked([*scp, '-r', str(ROOT / 'deploy'), f'{remote}:{stage}/'],
-                        stdout=subprocess.DEVNULL)
+                with suppress(OSError, ValueError):
+                    os.write(sys.stderr.fileno(),
+                             f'deploy-transfer archive_bytes={archive.stat().st_size}\n'.encode('ascii'))
+                with timing('runner_transfer_archive_bundle'):
+                    checked([*scp, str(settings), str(ROOT / 'scripts/deploy-activate.py'),
+                             str(archive), f'{remote}:{stage}/'], stdout=subprocess.DEVNULL)
+                with timing('runner_transfer_support_tree'):
+                    checked([*scp, '-r', str(ROOT / 'deploy'), f'{remote}:{stage}/'],
+                            stdout=subprocess.DEVNULL)
             with timing('runner_archive_digest'):
                 archive_digest = release_archive.digest(archive)
             command = ['python3', stage + '/deploy-activate.py', '--config', stage + '/config.json',
@@ -644,7 +649,8 @@ def self_test():
                 ('activated', prepared_image, False), ('already_active', prepared_image, False),
                 ('activated', manifest_image, False), ('already_active', manifest_image, False),
                 ('activated', 'sha256:' + 'b' * 64, False), ('already_active', 'sha256:' + 'b' * 64, False),
-                ('activated', prepared_image, True)):
+                ('activated', prepared_image, True), ('scp_bundle_1', prepared_image, False),
+                ('scp_support_255', prepared_image, False)):
             with tempfile.TemporaryDirectory() as temporary:
                 output = Path(temporary)
                 info = {'targets': [service], 'tag': f'{component}-v0.0.1', 'version': '0.0.1',
@@ -671,6 +677,9 @@ def self_test():
                     if args[0] == 'scp':
                         assert args[-1] == f'root@host.example:{stage}/'
                     calls.append(args)
+                    if args[0] == 'scp' and ((status == 'scp_bundle_1' and '-r' not in args)
+                                            or (status == 'scp_support_255' and '-r' in args)):
+                        raise subprocess.CalledProcessError(1 if status == 'scp_bundle_1' else 255, args)
                 def response(args, **kwargs):
                     assert args[0] == 'ssh', args
                     calls.append(args)
@@ -694,7 +703,11 @@ def self_test():
                 with patch('os.write') as phases, patch.dict(os.environ, environment), \
                      patch(__name__ + '.checked', side_effect=transfer), \
                      patch('subprocess.check_output', side_effect=response), patch('subprocess.run', side_effect=cleanup):
-                    if dropped:
+                    if status.startswith('scp_'):
+                        with TestCase().assertRaises(subprocess.CalledProcessError) as caught:
+                            activate(service, output)
+                        assert caught.exception.returncode == int(status.rsplit('_', 1)[1])
+                    elif dropped:
                         with TestCase().assertRaises(subprocess.CalledProcessError) as caught:
                             activate(service, output)
                         assert caught.exception.returncode == 255
@@ -704,17 +717,23 @@ def self_test():
                     else:
                         assert activate(service, output) == {'service': service, 'tag': info['tag'],
                             'source_sha': 'c' * 40, 'image': returned_image, 'prepared_image': prepared_image}
-                expected = ['runner_archive_verify', 'runner_stage', 'runner_transfer',
+                expected = ['runner_archive_verify', 'runner_stage',
+                            'runner_transfer_archive_bundle', 'runner_transfer_support_tree', 'runner_transfer',
                             'runner_archive_digest', 'runner_activation']
                 outcome = 'error' if dropped or returned_image == 'sha256:' + 'b' * 64 else 'success'
                 assert all(call.args[0] == sys.stderr.fileno() for call in phases.call_args_list)
                 lines = [call.args[1].decode('ascii').rstrip('\n') for call in phases.call_args_list]
+                assert lines.pop(2) == f"deploy-transfer archive_bytes={(output / f'{component}.image.tar.gz').stat().st_size}"
+                states = ['success'] * 6 + [outcome]
+                if status.startswith('scp_'):
+                    expected = expected[:3] + (expected[3:4] if status == 'scp_support_255' else []) + ['runner_transfer']
+                    states = ['success'] * (len(expected) - 2) + ['error', 'error']
                 assert len(lines) == len(expected), lines
-                for name, state, line in zip(expected, ['success'] * 4 + [outcome], lines):
+                for name, state, line in zip(expected, states, lines):
                     assert re.fullmatch(rf'deploy-phase phase={name} outcome={state} seconds=\d+\.\d{{3}}', line), line
-                assert sum(args[0] == 'scp' for args in calls) == 2
-                assert sum('deploy-activate.py' in args[-1] for args in calls if args[0] == 'ssh') == 1
-                assert sum(args[-1] == f'rm -rf -- {stage}' for args in calls) == (0 if dropped else 1)
+                assert sum(args[0] == 'scp' for args in calls) == (1 if status == 'scp_bundle_1' else 2)
+                assert sum('deploy-activate.py' in args[-1] for args in calls if args[0] == 'ssh') == (0 if status.startswith('scp_') else 1)
+                assert sum(args[-1] == f'rm -rf -- {stage}' for args in calls) == (0 if dropped or status == 'scp_support_255' else 1)
     validate_config = runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))['validate_config']
     for mode, failure in (('dry-upgrade', None), ('dry-fresh', None), ('deployed-upgrade', None),
                           ('deployed-fresh', None), ('already-current', None),
