@@ -829,9 +829,29 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    let overlap = match input.targets.as_slice() {
+        [a, b, c]
+            if a.peer != b.peer
+                && a.peer != c.peer
+                && b.peer != c.peer
+                && a.address != b.address
+                && a.address != c.address
+                && b.address != c.address =>
+        {
+            tokio::try_join!(
+                handshake_budget_releases(&endpoint, a),
+                handshake_budget_releases(&endpoint, b),
+                handshake_budget_releases(&endpoint, c)
+            )?;
+            true
+        }
+        _ => false,
+    };
     let mut cases = Vec::new();
     for target in &input.targets {
-        handshake_budget_releases(&endpoint, target).await?;
+        if !overlap {
+            handshake_budget_releases(&endpoint, target).await?;
+        }
         let value = tokio::time::timeout(
             Duration::from_secs(15),
             service(
