@@ -341,7 +341,7 @@ def production_schema_preflight(origin, info, config, ssh, user):
         raise ValueError(
             f'Node schema preflight refused ({schema_additive.describe(summary)}): the live Node database lacks '
             'the candidate schema and nothing on the host was changed. Apply this DDL in one transaction to '
-            f"{config['data_dir']}/node.sqlite3 on the Node, then redeploy:\n" + '\n'.join(statements))
+            'node.sqlite3 in the Node data directory, then redeploy:\n' + '\n'.join(statements))
     print('Node schema preflight up_to_date', file=sys.stderr, flush=True)
 
 
@@ -950,7 +950,7 @@ def self_test():
                     with TestCase().assertRaisesRegex(ValueError, 'Node schema preflight refused') as caught:
                         run()
                     assert re.search(refusal, str(caught.exception)), caught.exception
-                    assert ('/srv/node/node.sqlite3' in str(caught.exception)) == (candidate == 'b')
+                    assert ('ADD COLUMN' in str(caught.exception)) == (candidate == 'b') and '/srv/node' not in str(caught.exception)
                 else:
                     run()
                 assert query.call_count == (0 if candidate == 'd' else 1)

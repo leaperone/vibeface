@@ -675,7 +675,10 @@ def read_node_schema(config):
     import sqlite3
     path = checked_path(Path(config['data_dir']) / 'node.sqlite3')
     require(path.is_file(), 'the Node database is missing')
-    db = sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=30)
+    # A cleanly closed database has no -wal: read it immutable so SQLite creates nothing beside it. A running
+    # Core owns its -wal/-shm, which a read-only connection then shares.
+    wal = path.with_name(path.name + '-wal').exists()
+    db = sqlite3.connect(path.absolute().as_uri() + ('?mode=ro' if wal else '?immutable=1'), uri=True, timeout=30)
     try:
         return [sql for (sql,) in db.execute(
             "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
@@ -1141,10 +1144,11 @@ server {
         db.executescript('PRAGMA journal_mode=WAL; CREATE TABLE t (id text PRIMARY KEY, v text NULL); '
                          'CREATE INDEX t_v ON t (v); INSERT INTO t VALUES (1, 2);')
         db.close()
-        before = database.read_bytes()
+        before, listing = database.read_bytes(), sorted(Path(temporary).iterdir())
         assert read_node_schema({'role': 'node', 'data_dir': temporary}) == [
             'CREATE TABLE t (id text PRIMARY KEY, v text NULL)', 'CREATE INDEX t_v ON t (v)']
         assert database.read_bytes() == before, 'reading the Node schema wrote to the database'
+        assert sorted(Path(temporary).iterdir()) == listing, 'reading the Node schema left files beside the database'
         with TestCase().assertRaisesRegex(ValueError, 'does not exist'):
             read_node_schema({'role': 'node', 'data_dir': str(Path(temporary) / 'absent')})
     print('deployment activation self-test passed')
@@ -1173,6 +1177,11 @@ def main():
     if args.node_schema:
         require(not any((args.node_origin, args.image, args.tag, args.source_sha, args.version, args.archive,
                          args.archive_sha256, args.rehearsed_from)), 'unexpected options for Node schema')
+        if os.geteuid() == 0:
+            # Any -wal/-shm SQLite creates must belong to the Node account, never root.
+            os.setgroups([])
+            os.setresgid(config['gid'], config['gid'], config['gid'])
+            os.setresuid(config['uid'], config['uid'], config['uid'])
         print(json.dumps(read_node_schema(config)))
         return
     if args.node_origin:
