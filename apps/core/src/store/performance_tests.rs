@@ -987,3 +987,16 @@ fn signed_pending_cascade_scale() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sent_bot_replies_seek_by_reply_instead_of_scanning_the_conversation() -> Result<()> {
+    let net = net()?;
+    let store = store(&net)?;
+    let sql = super::super::bots::SENT_BOT_ROWS
+        .replace("?1", "'n'")
+        .replace("?2", "'c'");
+    let plan = plan(&store, &sql)?;
+    assert!(plan.contains("messages_replies_status"), "{plan}");
+    assert!(!plan.contains("messages_history"), "{plan}");
+    Ok(())
+}
