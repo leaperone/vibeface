@@ -16,8 +16,9 @@ def summarize(report):
     match = re.search(r"(?m)^const UNIT_DATA =\s*(\[.*?^\]);", report, re.S)
     if not match:
         raise ValueError("Cargo timing unit data was unavailable")
-    units = []
-    for row in json.loads(match[1]):
+    rows = json.loads(match[1])
+    units = {}
+    for row in rows:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", row["name"]):
             raise ValueError("unexpected crate name")
         duration = seconds(row["duration"])
@@ -31,11 +32,26 @@ def summarize(report):
         target = row["target"]
         kind = ("test" if target.endswith("(test)") else "build-script" if "custom-build" in target
                 else "doc-test" if target.endswith("(doc test)") else "other")
-        units.append(dict(crate=row["name"], kind=kind, start_s=seconds(row["start"]), duration_s=duration, sections_s=sections))
+        unit_id = row["i"]
+        if type(unit_id) is not int or unit_id < 0 or unit_id in units:
+            raise ValueError("invalid Cargo timing unit id")
+        units[unit_id] = dict(crate=row["name"], kind=kind, start_s=seconds(row["start"]),
+                              duration_s=duration, sections_s=sections)
     if not units:
         raise ValueError("no positive-duration Cargo compilation units")
-    return {"unit_count": len(units), "slowest": sorted(units, key=lambda x: x["duration_s"], reverse=True)[:15],
-            "last_finished": sorted(units, key=lambda x: x["start_s"]+x["duration_s"], reverse=True)[:5]}
+    last_ids = sorted(units, key=lambda i: units[i]["start_s"] + units[i]["duration_s"], reverse=True)[:5]
+    # Cargo records release events, not every edge in the dependency graph.
+    unblocks = {i: [] for i in last_ids}
+    for row in rows:
+        if row["i"] not in units:
+            continue
+        for field, kind in (("unblocked_units", "unit"), ("unblocked_rmeta_units", "metadata")):
+            for target in row.get(field, []):
+                if type(target) is int and target in unblocks:
+                    unblocks[target].append(dict(id=row["i"], edge_kind=kind, **units[row["i"]]))
+    return {"unit_count": len(units), "slowest": sorted(units.values(), key=lambda x: x["duration_s"], reverse=True)[:15],
+            "last_finished": [units[i] for i in last_ids],
+            "last_unblock_events": [{"target_id": i, "target": units[i], "sources": unblocks[i]} for i in last_ids]}
 
 
 if __name__ == "__main__":
