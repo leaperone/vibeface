@@ -492,9 +492,6 @@ def rehearse(output, *, origin_path=None):
 
 
 def self_test():
-    from contextlib import redirect_stderr
-    from io import StringIO
-
     base = {'DEPLOY_HOST': 'host.example', 'DEPLOY_USER': 'deploy', 'DEPLOY_SSH_KEY': 'fixture',
             'DEPLOY_KNOWN_HOSTS': 'fixture', 'DEPLOY_CONFIG': '{}'}
     assert transport(base) == ('host.example', 'deploy', '22')
@@ -583,8 +580,7 @@ def self_test():
                     calls.append(args)
                     return subprocess.CompletedProcess(args, 0)
                 environment = dict(base, DEPLOY_USER='root', DEPLOY_CONFIG=json.dumps({'role': service}))
-                phases = StringIO()
-                with redirect_stderr(phases), patch.dict(os.environ, environment), \
+                with patch('os.write') as phases, patch.dict(os.environ, environment), \
                      patch(__name__ + '.checked', side_effect=transfer), \
                      patch('subprocess.check_output', side_effect=response), patch('subprocess.run', side_effect=cleanup):
                     if dropped:
@@ -600,7 +596,8 @@ def self_test():
                 expected = ['runner_archive_verify', 'runner_stage', 'runner_transfer',
                             'runner_archive_digest', 'runner_activation']
                 outcome = 'error' if dropped or returned_image == 'sha256:' + 'b' * 64 else 'success'
-                lines = phases.getvalue().splitlines()
+                assert all(call.args[0] == sys.stderr.fileno() for call in phases.call_args_list)
+                lines = [call.args[1].decode('ascii').rstrip('\n') for call in phases.call_args_list]
                 assert len(lines) == len(expected), lines
                 for name, state, line in zip(expected, ['success'] * 4 + [outcome], lines):
                     assert re.fullmatch(rf'deploy-phase phase={name} outcome={state} seconds=\d+\.\d{{3}}', line), line

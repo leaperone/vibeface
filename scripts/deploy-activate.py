@@ -46,8 +46,8 @@ def activation_timing(phase):
     finally:
         elapsed = time.monotonic() - start
         try:
-            print(f'deploy-phase phase={phase} outcome={outcome} seconds={elapsed:.3f}',
-                  file=sys.stderr, flush=True)
+            line = f'deploy-phase phase={phase} outcome={outcome} seconds={elapsed:.3f}\n'
+            os.write(sys.stderr.fileno(), line.encode('ascii'))
         except (OSError, ValueError):
             pass
 
@@ -778,6 +778,15 @@ def self_test():
     import tempfile
     from unittest.mock import patch
 
+    code = ("import runpy, sys; timing = runpy.run_path(sys.argv[1])['activation_timing']; "
+            "input(); exec(\"with timing('host_import'):\\n print('receipt')\")")
+    with subprocess.Popen([sys.executable, '-B', '-c', code, __file__],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True) as child:
+        child.stderr.close()
+        stdout, _ = child.communicate('start\n', timeout=5)
+        assert child.returncode == 0 and stdout == 'receipt\n'
+
     manifest = {'project': 'fixture', 'fingerprint': 'pin', 'image': 'expected'}
     inspected = [{'Config': {'Labels': {'com.docker.compose.project': 'fixture',
                                         'com.docker.compose.service': 'service',
@@ -871,7 +880,7 @@ def self_test():
             with patch.object(sys, 'argv', arguments + ['--image', pin, '--archive-sha256', checksum]), \
                     patch(__name__ + '.docker', return_value=loaded) as load, \
                     patch(__name__ + '.activate', return_value={}) as activation, \
-                    patch('builtins.print') as printed:
+                    patch('builtins.print') as printed, patch('os.write') as phase_log:
                 try:
                     main()
                 except ValueError:
@@ -887,11 +896,12 @@ def self_test():
                 if checksum != digest:
                     load.assert_not_called()
                 outcome = 'success' if accepted else 'error'
-                phase_log, *receipt = printed.call_args_list
-                assert re.fullmatch(rf'deploy-phase phase=host_import outcome={outcome} seconds=[0-9]+[.][0-9]{{3}}',
-                                    phase_log.args[0]), phase_log
-                assert phase_log.kwargs == {'file': sys.stderr, 'flush': True}
-                assert [call.args for call in receipt] == ([('{}',)] if accepted else [])
+                assert phase_log.call_count == 1
+                fd, line = phase_log.call_args.args
+                assert fd == sys.stderr.fileno()
+                assert re.fullmatch(rf'deploy-phase phase=host_import outcome={outcome} seconds=[0-9]+[.][0-9]{{3}}\n',
+                                    line.decode('ascii')), line
+                assert [call.args for call in printed.call_args_list] == ([('{}',)] if accepted else [])
     config = {'project': 'official-node', 'role': 'node', 'deploy_dir': '/srv/service-control/node',
               'listen': '0.0.0.0:4792', 'data_dir': '/var/lib/official-node', 'tls_dir': '/etc/official-node/tls',
               'device_id': 'a' * 64,
