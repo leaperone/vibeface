@@ -10,19 +10,14 @@ permissions:
 jobs:
   fetch:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'perf/ubuntu-apt-mirror-trial'
-    name: Ubuntu apt mirror pair ${{ matrix.pair }}
+    name: Ubuntu west mirror pair ${{ matrix.pair }}
     runs-on: ubuntu-24.04
     timeout-minutes: 38
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
-        include:
-          - {pair: 1, first: stock}
-          - {pair: 2, first: official}
-          - {pair: 3, first: stock}
-          - {pair: 4, first: official}
-          - {pair: 5, first: stock}
-          - {pair: 6, first: official}
+        pair: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {persist-credentials: false}
@@ -30,8 +25,6 @@ jobs:
         with: {apply: 'true'}
       - name: Compare full signed Desktop downloads through native APT
         shell: bash
-        env:
-          FIRST: ${{ matrix.first }}
         run: |
           [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
           out="$PWD/.artifacts/ubuntu-apt-mirror-trial"
@@ -50,7 +43,7 @@ jobs:
               assert mirrors.is_relative_to("/etc/apt") and mirrors.is_file()
               origin = urlsplit(next(line.split()[0] for line in mirrors.read_text().splitlines()
                                      if line.strip() and not line.lstrip().startswith("#")))
-              if origin.hostname and origin.hostname.endswith(".ec2.archive.ubuntu.com"):
+              if origin.hostname == "us-west-2.ec2.archive.ubuntu.com":
                   assert origin.scheme in {"http", "https"} and origin.path.rstrip("/") == "/ubuntu"
                   ec2.add(origin.hostname)
                   official = official.replace(f"URIs: {uri}\n", f"URIs: {origin.scheme}://archive.ubuntu.com/ubuntu\n")
@@ -64,13 +57,12 @@ jobs:
           (out / "official.sources").write_text(official)
           PY
           if [[ ! -f "$out/stock.sources" ]]; then
-            echo 'No paired APT transfer: runner is outside the EC2 cohort.'
+            echo 'No paired APT transfer: runner is outside the us-west-2 EC2 cohort.'
             exit 0
           fi
           pkg_list="$(sed -n 's/^          sudo apt-get install -y --no-install-recommends //p' .github/workflows/ci.yml)"
           [[ "$pkg_list" =~ ^[a-z0-9-]+(\ [a-z0-9-]+)*$ ]]
           read -ra deps <<< "$pkg_list"
-          if [[ "$FIRST" == stock ]]; then second=official; else second=stock; fi
           cache=/var/cache/apt
           # _apt can reach this mount without opening the runner's home directory.
           sudo mount --bind "$out/cache" "$cache"
@@ -91,7 +83,8 @@ jobs:
               -o "Dir::Cache::archives=$cache/$arm/archives" "$@"
           }
           export LC_ALL=C
-          for arm in "$FIRST" "$second"; do
+          # The two observed west-region pairs ran official first.
+          for arm in stock official; do
             apt_arm "$arm" -o APT::Update::Error-Mode=any update 2>&1 | tee "$out/$arm-update.log"
             apt_arm "$arm" --print-uris --download-only -y --no-install-recommends install "${deps[@]}" \
               | tee "$out/$arm-plan.log"
@@ -102,7 +95,7 @@ jobs:
             test -s "$out/$arm-plan.txt"
           done
           cmp "$out/stock-plan.txt" "$out/official-plan.txt"
-          for arm in "$FIRST" "$second"; do
+          for arm in stock official; do
             start="$(date +%s%N)"
             apt_arm "$arm" --download-only -y --no-install-recommends install "${deps[@]}" \
               2>&1 | tee "$out/$arm-fetch.log"
