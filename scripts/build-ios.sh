@@ -153,7 +153,7 @@ PY
   export IOS_SIGNING_TEAM="$team" IOS_SIGNING_PROFILE_UUID="$app_uuid" IOS_SHARE_SIGNING_PROFILE_UUID="$share_uuid" IOS_SIGNING_IDENTITY="$identity"
 fi
 
-"$root/scripts/build-mobile-secure.sh" ios
+"$root/scripts/build-mobile-secure.sh" ios --no-sim
 cd "$root/apps/mobile"
 npx expo prebuild --platform ios --no-install
 (cd ios && pod install)
