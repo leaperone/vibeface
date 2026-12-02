@@ -49,7 +49,6 @@ operation_catalog!(ReadCommand, ReadRequest, "read";
     Home, ReadRequest::Home, "home", "home", "rpc", ["bots"], "List Bots and the primary Bot.", "{}";
     Conversation, ReadRequest::Conversation{ .. }, "conversation", "conversation", "rpc", ["conversation"], "Read the initial conversation projection; use conversation-history for full paging.", "{\"conversation_id\":\"conversation-1\"}";
     Workspace, ReadRequest::Workspace, "workspace", "workspace", "rpc", ["workspace_state"], "Read full workspace state, including tasks, channels and deferred inputs.", "{}";
-    WorkspaceOverview, ReadRequest::WorkspaceOverview, "workspace-overview", "workspace_overview", "rpc", ["workspace_overview"], "Read the workspace overview.", "{}";
     WorkspaceHistory, ReadRequest::WorkspaceHistory{ .. }, "workspace-history", "workspace_history", "rpc", ["workspace_history"], "Read workspace events; follow next_cursor with cursor until complete.", "{\"channel_id\":null,\"task_id\":null,\"limit\":50}";
     MessageSearch, ReadRequest::MessageSearch(_), "message-search", "message_search", "rpc", ["message_search"], "Search committed visible message text in one Bot main, task or channel scope; follow next_cursor until complete.", "{\"scope\":{\"kind\":\"bot_main\",\"bot_id\":\"bot-1\"},\"query\":\"hello\",\"limit\":50}";
     Nodes, ReadRequest::Nodes, "nodes", "nodes", "rpc", ["nodes"], "List network Nodes.", "{}";

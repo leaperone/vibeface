@@ -250,7 +250,6 @@ business_commands! {
     ConversationHistory("conversation_history") => (Read, CommittedDisplay, None);
     OpenWorks("open_works") => (Read, CommittedDisplay, None);
     WorkDetail("work_detail") => (Read, AuthoritativeWriter, None);
-    WorkspaceOverview("workspace_overview") => (Read, CommittedDisplay, None);
     WorkspaceCommand("workspace_command") => (Ordered, AuthoritativeWriter, None);
     SignedReceipt("signed_receipt") => (Read, AuthoritativeWriter, None);
     WorkspaceCommandReceipt("workspace_command_receipt") => (Read, AuthoritativeWriter, None);
@@ -355,12 +354,6 @@ mod tests {
             ),
             (
                 "open_works",
-                Lane::Read,
-                ReadConsistency::CommittedDisplay,
-                SessionEffect::None,
-            ),
-            (
-                "workspace_overview",
                 Lane::Read,
                 ReadConsistency::CommittedDisplay,
                 SessionEffect::None,

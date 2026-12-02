@@ -109,7 +109,6 @@ fn every_unit_operation_accepts_only_its_discriminants() -> Result<()> {
         ReadRequest::WriteState,
         ReadRequest::Home,
         ReadRequest::Workspace,
-        ReadRequest::WorkspaceOverview,
         ReadRequest::Nodes,
         ReadRequest::NodeSettings,
         ReadRequest::Logs,

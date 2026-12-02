@@ -2,7 +2,6 @@
 use super::super::{
     graph::Graph,
     input::{input_from_event, resolve_with_graph, target_task, workspace_input_from},
-    overview,
     query::{bot_scope, graph_at, read_graph},
 };
 use crate::workspace::validation::valid_roots;
@@ -163,16 +162,6 @@ pub(super) fn assignment_for_input_from(
     input: &WorkspaceInput,
     graph: &Graph,
 ) -> Result<Option<Assignment>> {
-    assignment_for_input_with_history(connection, network, input, graph, false)
-}
-
-pub(super) fn assignment_for_input_with_history(
-    connection: &Connection,
-    network: &str,
-    input: &WorkspaceInput,
-    graph: &Graph,
-    bounded_history: bool,
-) -> Result<Option<Assignment>> {
     let Some(task_id) = target_task(&input.input.route.target) else {
         return Ok(None);
     };
@@ -213,11 +202,7 @@ pub(super) fn assignment_for_input_with_history(
     let source = log::event_from(connection, network, &input.source_event)?
         .context("task input source is missing")?;
     let known = log::CausalClock::before(connection, network, &source)?;
-    let at_input = if bounded_history {
-        overview::graph_at_task(connection, network, &known, task_id)?
-    } else {
-        graph_at(connection, network, Some(&known))?
-    };
+    let at_input = graph_at(connection, network, Some(&known))?;
     if let Some(task) = at_input.tasks.get(task_id) {
         if input.input.route.expected_revision != Some(task.revision) {
             return Ok(None);
