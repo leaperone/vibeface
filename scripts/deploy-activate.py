@@ -36,6 +36,22 @@ UNIT_DIRS = ('/etc/systemd/system', '/run/systemd/system', '/usr/local/lib/syste
              '/usr/lib/systemd/system', '/lib/systemd/system')
 
 
+@contextmanager
+def activation_timing(phase):
+    start = time.monotonic()
+    outcome = 'error'
+    try:
+        yield
+        outcome = 'success'
+    finally:
+        elapsed = time.monotonic() - start
+        try:
+            print(f'deploy-phase phase={phase} outcome={outcome} seconds={elapsed:.3f}',
+                  file=sys.stderr, flush=True)
+        except OSError:
+            pass
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
