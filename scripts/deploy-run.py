@@ -492,6 +492,9 @@ def rehearse(output, *, origin_path=None):
 
 
 def self_test():
+    from contextlib import redirect_stderr
+    from io import StringIO
+
     base = {'DEPLOY_HOST': 'host.example', 'DEPLOY_USER': 'deploy', 'DEPLOY_SSH_KEY': 'fixture',
             'DEPLOY_KNOWN_HOSTS': 'fixture', 'DEPLOY_CONFIG': '{}'}
     assert transport(base) == ('host.example', 'deploy', '22')
@@ -580,7 +583,9 @@ def self_test():
                     calls.append(args)
                     return subprocess.CompletedProcess(args, 0)
                 environment = dict(base, DEPLOY_USER='root', DEPLOY_CONFIG=json.dumps({'role': service}))
-                with patch.dict(os.environ, environment), patch(__name__ + '.checked', side_effect=transfer), \
+                phases = StringIO()
+                with redirect_stderr(phases), patch.dict(os.environ, environment), \
+                     patch(__name__ + '.checked', side_effect=transfer), \
                      patch('subprocess.check_output', side_effect=response), patch('subprocess.run', side_effect=cleanup):
                     if dropped:
                         with TestCase().assertRaises(subprocess.CalledProcessError) as caught:
@@ -592,6 +597,13 @@ def self_test():
                     else:
                         assert activate(service, output) == {'service': service, 'tag': info['tag'],
                             'source_sha': 'c' * 40, 'image': returned_image, 'prepared_image': prepared_image}
+                expected = ['runner_archive_verify', 'runner_stage', 'runner_transfer',
+                            'runner_archive_digest', 'runner_activation']
+                outcome = 'error' if dropped or returned_image == 'sha256:' + 'b' * 64 else 'success'
+                lines = phases.getvalue().splitlines()
+                assert len(lines) == len(expected), lines
+                for name, state, line in zip(expected, ['success'] * 4 + [outcome], lines):
+                    assert re.fullmatch(rf'deploy-phase phase={name} outcome={state} seconds=\d+\.\d{{3}}', line), line
                 assert sum(args[0] == 'scp' for args in calls) == 2
                 assert sum('deploy-activate.py' in args[-1] for args in calls if args[0] == 'ssh') == 1
                 assert sum(args[-1] == f'rm -rf -- {stage}' for args in calls) == (0 if dropped else 1)

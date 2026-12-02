@@ -48,7 +48,7 @@ def activation_timing(phase):
         try:
             print(f'deploy-phase phase={phase} outcome={outcome} seconds={elapsed:.3f}',
                   file=sys.stderr, flush=True)
-        except OSError:
+        except (OSError, ValueError):
             pass
 
 
@@ -672,7 +672,8 @@ def read_node_origin(config):
 def activate(config, image, tag, source, version, *, rehearsed_from=None):
     with deployment_lock():
         directory = deployment_dir(config, create=True)
-        image_preflight(config, image, tag, source, version)
+        with activation_timing('host_image_preflight'):
+            image_preflight(config, image, tag, source, version)
         current_path, journal_path = directory / 'current.json', directory / 'activation.json'
         pending = check_interrupted(config, journal_path)
         current = deployed_current(directory, pending)
@@ -726,30 +727,35 @@ def activate(config, image, tag, source, version, *, rehearsed_from=None):
         write_json(journal_path, journal)
         try:
             if config['role'] in CORE_ROLES:
-                with lease(current):
+                with activation_timing('host_lease_and_stop'), lease(current):
                     if current:
                         journal['phase'] = 'stopping_previous'; write_json(journal_path, journal)
                         stop(current)
-                with node_lock(config):
+                with activation_timing('host_offline_backup'), node_lock(config):
                     backup_data(config, release / 'data.before.tar.gz')
             elif current:
-                journal['phase'] = 'stopping_previous'; write_json(journal_path, journal)
-                stop(current)
+                with activation_timing('host_lease_and_stop'):
+                    journal['phase'] = 'stopping_previous'; write_json(journal_path, journal)
+                    stop(current)
             journal['phase'] = 'starting'; write_json(journal_path, journal)
-            compose(target, 'up', '-d', '--no-build', '--pull', 'never', 'service')
-            wait_healthy(target)
+            with activation_timing('host_container_start'):
+                compose(target, 'up', '-d', '--no-build', '--pull', 'never', 'service')
+            with activation_timing('host_readiness'):
+                wait_healthy(target)
             if config['role'] in CORE_ROLES:
                 require(hashlib.sha256((Path(config['data_dir']) / 'identity.json').read_bytes()).hexdigest()
                         == journal['identity_sha256'], 'new container changed the existing identity')
-            if nginx_data is not None:
-                journal['phase'] = 'switching_nginx'; write_json(journal_path, journal)
-                nginx_apply(config, nginx_data, Path(config['nginx_config']).stat())
-            healthy(target)
-            nginx_matches(config, target)
-            write_json(current_path, target)
-            journal['phase'] = 'confirmed'; write_json(journal_path, journal)
+            with activation_timing('host_confirmation'):
+                if nginx_data is not None:
+                    journal['phase'] = 'switching_nginx'; write_json(journal_path, journal)
+                    nginx_apply(config, nginx_data, Path(config['nginx_config']).stat())
+                healthy(target)
+                nginx_matches(config, target)
+                write_json(current_path, target)
+                journal['phase'] = 'confirmed'; write_json(journal_path, journal)
         except BaseException:
-            rollback(journal, journal_path)
+            with activation_timing('host_rollback'):
+                rollback(journal, journal_path)
             raise
         prune(directory, release, current, image)
         return {'status': 'activated', 'image': image, 'source_sha': source, 'version': version}
@@ -865,7 +871,7 @@ def self_test():
             with patch.object(sys, 'argv', arguments + ['--image', pin, '--archive-sha256', checksum]), \
                     patch(__name__ + '.docker', return_value=loaded) as load, \
                     patch(__name__ + '.activate', return_value={}) as activation, \
-                    patch('builtins.print'):
+                    patch('builtins.print') as printed:
                 try:
                     main()
                 except ValueError:
@@ -880,6 +886,12 @@ def self_test():
                     activation.assert_not_called()
                 if checksum != digest:
                     load.assert_not_called()
+                outcome = 'success' if accepted else 'error'
+                phase_log, *receipt = printed.call_args_list
+                assert re.fullmatch(rf'deploy-phase phase=host_import outcome={outcome} seconds=[0-9]+[.][0-9]{{3}}',
+                                    phase_log.args[0]), phase_log
+                assert phase_log.kwargs == {'file': sys.stderr, 'flush': True}
+                assert [call.args for call in receipt] == ([('{}',)] if accepted else [])
     config = {'project': 'official-node', 'role': 'node', 'deploy_dir': '/srv/service-control/node',
               'listen': '0.0.0.0:4792', 'data_dir': '/var/lib/official-node', 'tls_dir': '/etc/official-node/tls',
               'device_id': 'a' * 64,
@@ -1135,7 +1147,8 @@ def main():
     image = args.image
     if args.archive:
         # A containerd-store host names the pinned image by its manifest digest; activate it under that local ID.
-        image = import_image(args.archive, args.archive_sha256, args.image)
+        with activation_timing('host_import'):
+            image = import_image(args.archive, args.archive_sha256, args.image)
     origin = {} if args.rehearsed_from is None else {'rehearsed_from': args.rehearsed_from}
     print(json.dumps(activate(config, image, args.tag, args.source_sha, args.version, **origin)))
 
