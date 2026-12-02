@@ -329,18 +329,26 @@ def activate(service, output):
     identity = info['images'][component]
     release_format.require(re.fullmatch(r'sha256:[0-9a-f]{64}', identity), 'invalid prepared image ID')
     archive = output / f'{component}.image.tar.gz'
-    accepted_images = runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))['archive_images'](archive, identity)
+    activation = runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))
+    timing = activation['activation_timing']
+    with timing('runner_archive_verify'):
+        accepted_images = activation['archive_images'](archive, identity)
     origin = confirmed_rehearsal(output, info) if service == 'node' else None
     with deployment_connection(service, output) as (_, settings, ssh, scp, remote, user):
-        stage = subprocess.check_output([*ssh, 'umask 077; mktemp -d /tmp/vibeface-deploy.XXXXXXXX'], text=True).strip()
-        release_format.require(re.fullmatch(r'/tmp/vibeface-deploy\.[a-zA-Z0-9]+', stage), 'invalid remote staging directory')
+        with timing('runner_stage'):
+            stage = subprocess.check_output(
+                [*ssh, 'umask 077; mktemp -d /tmp/vibeface-deploy.XXXXXXXX'], text=True).strip()
+            release_format.require(re.fullmatch(r'/tmp/vibeface-deploy\.[a-zA-Z0-9]+', stage),
+                                   'invalid remote staging directory')
         cleanup_stage = True
         try:
-            checked([*scp, str(settings), str(ROOT / 'scripts/deploy-activate.py'),
-                     str(output / f'{component}.image.tar.gz'), f'{remote}:{stage}/'], stdout=subprocess.DEVNULL)
-            checked([*scp, '-r', str(ROOT / 'deploy'), f'{remote}:{stage}/'],
-                    stdout=subprocess.DEVNULL)
-            archive_digest = release_archive.digest(archive)
+            with timing('runner_transfer'):
+                checked([*scp, str(settings), str(ROOT / 'scripts/deploy-activate.py'),
+                         str(archive), f'{remote}:{stage}/'], stdout=subprocess.DEVNULL)
+                checked([*scp, '-r', str(ROOT / 'deploy'), f'{remote}:{stage}/'],
+                        stdout=subprocess.DEVNULL)
+            with timing('runner_archive_digest'):
+                archive_digest = release_archive.digest(archive)
             command = ['python3', stage + '/deploy-activate.py', '--config', stage + '/config.json',
                        '--image', identity, '--tag', info['tag'], '--source-sha', info['source_sha'],
                        '--version', info['version'], '--archive', stage + f'/{component}.image.tar.gz',
@@ -349,11 +357,12 @@ def activate(service, output):
                 command += ['--rehearsed-from', json.dumps(origin)]
             # A dropped SSH connection leaves activation state for reconciliation, never an automatic retry.
             shell = deployment_shell(user, command)
-            receipt = json.loads(subprocess.check_output([*ssh, shell], text=True))
-            release_format.require(receipt.get('status') in ('activated', 'already_active')
-                            and receipt.get('image') in accepted_images
-                            and receipt.get('source_sha') == info['source_sha']
-                            and receipt.get('version') == info['version'], 'invalid remote activation receipt')
+            with timing('runner_activation'):
+                receipt = json.loads(subprocess.check_output([*ssh, shell], text=True))
+                release_format.require(receipt.get('status') in ('activated', 'already_active')
+                                and receipt.get('image') in accepted_images
+                                and receipt.get('source_sha') == info['source_sha']
+                                and receipt.get('version') == info['version'], 'invalid remote activation receipt')
         except subprocess.CalledProcessError as error:
             # SSH status 255 means the remote outcome is unknown; retain the stage for
             # reconciliation. Known command failures have completed and can be cleaned.
@@ -571,7 +580,8 @@ def self_test():
                     calls.append(args)
                     return subprocess.CompletedProcess(args, 0)
                 environment = dict(base, DEPLOY_USER='root', DEPLOY_CONFIG=json.dumps({'role': service}))
-                with patch.dict(os.environ, environment), patch(__name__ + '.checked', side_effect=transfer), \
+                with patch('os.write') as phases, patch.dict(os.environ, environment), \
+                     patch(__name__ + '.checked', side_effect=transfer), \
                      patch('subprocess.check_output', side_effect=response), patch('subprocess.run', side_effect=cleanup):
                     if dropped:
                         with TestCase().assertRaises(subprocess.CalledProcessError) as caught:
@@ -583,6 +593,14 @@ def self_test():
                     else:
                         assert activate(service, output) == {'service': service, 'tag': info['tag'],
                             'source_sha': 'c' * 40, 'image': returned_image, 'prepared_image': prepared_image}
+                expected = ['runner_archive_verify', 'runner_stage', 'runner_transfer',
+                            'runner_archive_digest', 'runner_activation']
+                outcome = 'error' if dropped or returned_image == 'sha256:' + 'b' * 64 else 'success'
+                assert all(call.args[0] == sys.stderr.fileno() for call in phases.call_args_list)
+                lines = [call.args[1].decode('ascii').rstrip('\n') for call in phases.call_args_list]
+                assert len(lines) == len(expected), lines
+                for name, state, line in zip(expected, ['success'] * 4 + [outcome], lines):
+                    assert re.fullmatch(rf'deploy-phase phase={name} outcome={state} seconds=\d+\.\d{{3}}', line), line
                 assert sum(args[0] == 'scp' for args in calls) == 2
                 assert sum('deploy-activate.py' in args[-1] for args in calls if args[0] == 'ssh') == 1
                 assert sum(args[-1] == f'rm -rf -- {stage}' for args in calls) == (0 if dropped else 1)
