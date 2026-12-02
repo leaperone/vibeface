@@ -368,7 +368,12 @@ def check_deployment(source, entries):
     activate = source.split('      - name: Activate the pinned container on the configured host', 1)
     require(len(activate) == 2 and re.search(r'^        if: inputs\.apply$', activate[1], re.M),
             'production activation must be disabled for validation runs')
-    require("|| 'vibeface-validation'" in source, 'validation must not use a production environment')
+    containers = workflow['containers']
+    require(not guard(containers) and needs(containers) == {'plan'},
+            'validation and apply must both run the planned container job')
+    require(scalar(containers, 'environment', indent=4)
+            == "${{ inputs.apply && format('vibeface-{0}', matrix.service) || 'vibeface-validation' }}",
+            'validation must not use a production environment')
     rehearsal = source.split('      - name: Rehearse the Core activation on this runner', 1)
     require(len(rehearsal) == 2 and rehearsal[1].index('deploy-run.py rehearse') < rehearsal[1].index('deploy-run.py activate'),
             'the Core activation must be rehearsed before the host activation')
@@ -380,12 +385,18 @@ def check_deployment(source, entries):
     capture, after_capture = predecessor[1].split('      - name:', 1)
     require("        if: inputs.apply && matrix.service == 'node'\n" in capture
             and capture.count('if:') == 1 and 'continue-on-error' not in capture
-            and 'deploy-run.py node-origin --output .artifacts/node-rehearsal-origin.json' in capture
-            and 'deploy-run.py build' in after_capture,
+            and scalar(capture, 'run', indent=8)
+            == 'python3 -B scripts/deploy-run.py node-origin --output .artifacts/node-rehearsal-origin.json'
+            and 'deploy-run.py build' not in predecessor[0] and 'deploy-run.py build' in after_capture,
             'only Node apply may resolve the predecessor, and it must do so before packaging')
-    require('APPLY: ${{ inputs.apply }}' in step and 'if [[ "$APPLY" == "true" ]]' in step
-            and 'args+=(--origin .artifacts/node-rehearsal-origin.json)' in step
-            and 'deploy-run.py rehearse "${args[@]}"' in step,
+    script = '''        run: |
+          args=(--output .artifacts/deploy)
+          if [[ "$APPLY" == "true" ]]; then
+            args+=(--origin .artifacts/node-rehearsal-origin.json)
+          fi
+          sudo --preserve-env=GH_TOKEN python3 -B scripts/deploy-run.py rehearse "${args[@]}"'''
+    require(scalar(step, 'APPLY', indent=10) == '${{ inputs.apply }}'
+            and step.partition('\n        run:')[2].rstrip() == script.removeprefix('        run:'),
             'Node apply must rehearse the captured predecessor')
 
 
@@ -530,6 +541,10 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
     for candidate in (
         deployment.replace("github.ref == 'refs/heads/main' || !inputs.apply", 'true'),
         deployment.replace('fail-fast: true', 'fail-fast: false'),
+        deployment.replace('  containers:\n    needs: plan', '  containers:\n    if: inputs.apply\n    needs: plan'),
+        deployment.replace("environment: ${{ inputs.apply && format(", "environment: ${{ !inputs.apply && format("),
+        deployment.replace('          sudo --preserve-env=', '          args=(--output .artifacts/deploy)\n          sudo --preserve-env='),
+
         deployment.replace('if: inputs.apply', 'if: always()'),
         deployment.replace('deploy-run.py rehearse', 'deploy-run.py self-test'),
         deployment.replace("if: matrix.service == 'node'", "if: matrix.service == 'node' && inputs.apply"),
