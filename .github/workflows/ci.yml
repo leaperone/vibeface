@@ -323,15 +323,6 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-      - name: Download compiler cache pilot snapshot
-        if: >-
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          github.head_ref == 'perf/trial-workspace-compiler-cache'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: compiler-cache-pilot-fast-${{ github.run_attempt }}
-          path: .artifacts/compiler-cache-trial/restored-download/
       - name: Compare default and cached workspace compilation
         timeout-minutes: 40
         if: >-

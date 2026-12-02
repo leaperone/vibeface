@@ -178,12 +178,12 @@ def perform(lane, label, paths, cache_dir=None, seed=False):
             run(BINARY, "--stop-server", env=env, capture=True)
 
 
-def restore(label):
+def restore(label, incoming=DOWNLOAD):
     destination = TRIAL / label
     start = time.monotonic()
-    if digest(DOWNLOAD) != (TRIAL / "seed.sha256").read_text().strip():
+    if digest(incoming) != (TRIAL / "seed.sha256").read_text().strip():
         raise SystemExit("Transferred compiler cache archive differs")
-    with tarfile.open(DOWNLOAD) as archive:
+    with tarfile.open(incoming) as archive:
         for member in archive:
             path = (destination / member.name).resolve()
             if not path.is_relative_to(destination) or not (member.isdir() or member.isfile()):
@@ -222,7 +222,7 @@ def main():
         print("compiler-cache-trial " + json.dumps({"tool_setup_s": setup, "archive_bytes": ARCHIVE.stat().st_size,
               "archive_pack_and_hash_s": round(time.monotonic() - start, 4), "lane": lane}), flush=True)
         return
-    cache, restore_s = restore("restore")
+    cache, restore_s = restore("restore", ARCHIVE if lane == "fast" else DOWNLOAD)
     # Alternate order across the two lanes in this pilot; repeated lane-specific pairs follow.
     if lane == "fast":
         before = perform(lane, "baseline", paths)
@@ -233,7 +233,7 @@ def main():
         before = perform(lane, "baseline", paths)
         equal = after["native_sha256"] == before["native_sha256"] == native_outputs(official=True)
     print("compiler-cache-trial " + json.dumps({"phase": "pair", "lane": lane, "restore_validate_extract_s": restore_s,
-          "equal_results": equal, "warm_dependencies": not (before["other_compile_entries"] or after["other_compile_entries"])}),
+          "remote_transfer": lane == "native", "equal_results": equal, "warm_dependencies": not (before["other_compile_entries"] or after["other_compile_entries"])}),
           flush=True)
     if not equal:
         raise SystemExit("Compiler cache pilot changed the verified output")
