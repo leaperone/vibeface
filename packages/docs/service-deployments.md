@@ -24,7 +24,7 @@ python3 scripts/deploy.py release --service node --tag 'core-v<version>'
 
 Node 使用 Core 的 x86_64 Linux 归档。部署前先在 runner 练习从线上正在运行的 Core（只验证不部署时用上一份完整 Core）到候选版的升级，确认原身份和数据保留，再请求线上 Node 的维护租约、备份与激活。失败遵守原有 journal/回滚流程，不以程序回退代替业务数据恢复。
 
-同一 `DATA_EPOCH` 下的 schema 只能做加法：新增表、索引，或可为空、带常量默认值的列。CI 的 `scripts/schema_additive.py check` 会打印对应 DDL，运维须在部署前用这些语句离线修复已有 Node；演练在旧版初始化的夹具上执行同一修复后再升级，并在日志记录 `Node rehearsal additive_schema_repair`。删除或修改列、约束、索引等非加法变更不能修复，必须提升 `DATA_EPOCH`。
+同一 `DATA_EPOCH` 下 Node 数据库（`apps/core/migrations/1_initial.sql`）的 schema 只能做加法：新增表、索引，或可为空或带常量默认值的列。演练在旧版 Core 初始化并运行的夹具上执行修复后再升级，并在日志记录 `Node rehearsal additive_schema_repair`。生产激活在维护租约和停机之前，经部署 SSH 只读读取线上 Node 数据库的 schema，与候选版对比；缺少加法对象时拒绝部署、不改动主机，并打印针对该 Node 计算的 DDL，运维在该 Node 的 `node.sqlite3` 上用一个事务执行后重新部署。`scripts/schema_additive.py check` 在 CI 中按单次变更打印 DDL，仅供参考。前后 `DATA_EPOCH` 不同时演练和生产预检都跳过这项对比。删除或修改列、约束、索引等非加法变更不能修复，必须提升 `DATA_EPOCH`。
 
 App/WWW 消费各自静态 component，校验文件摘要与 CSP 后包装为静态容器。App 浏览器直接连接官方 Node 网关，不由 App 容器转发 Node API。线上配置、SSH 身份和地址保存在部署 environments，不写入发布制品。
 

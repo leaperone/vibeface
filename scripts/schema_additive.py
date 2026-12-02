@@ -113,13 +113,18 @@ def column_definition(create, column):
     items, current, depth, i = [], '', 0, 0
     while i < len(body):
         c = body[i]
-        if body.startswith('--', i):
-            end = body.find('\n', i)
-            i = len(body) if end < 0 else end
-            continue
-        if body.startswith('/*', i):
-            end = body.find('*/', i + 2)
-            i = len(body) if end < 0 else end + 2
+        if body.startswith('--', i) or body.startswith('/*', i) or c.isspace():
+            # Comments and whitespace outside quotes separate tokens; literals keep their bytes.
+            if body.startswith('--', i):
+                end = body.find('\n', i)
+                i = len(body) if end < 0 else end
+            elif body.startswith('/*', i):
+                end = body.find('*/', i + 2)
+                i = len(body) if end < 0 else end + 2
+            else:
+                i += 1
+            if current and not current.endswith(' '):
+                current += ' '
             continue
         if c in '\'"`[':
             close = ']' if c == '[' else c
@@ -145,7 +150,7 @@ def column_definition(create, column):
     for item in items:
         tokens = sql_tokens(item)
         if tokens and tokens[0] == column.lower():
-            return ' '.join(item.split())
+            return item.strip()
     raise NotAdditive(f'{column}: definition not found')
 
 
@@ -203,7 +208,7 @@ def repair(old_sql, new_sql, derived=(frozenset(), frozenset())):
             elif shape['sql'] is None:
                 if table in old:
                     problems.append(f'{table}.{index}: new implicit UNIQUE or PRIMARY KEY index')
-            elif index not in derived_indexes and table not in derived_tables:
+            elif index not in derived_indexes and (table in old or table not in derived_tables):
                 statements.append(shape['sql'] + ';')
                 summary['indexes'].append(f'{table}.{index}')
     if problems:
@@ -216,15 +221,35 @@ def repair(old_sql, new_sql, derived=(frozenset(), frozenset())):
         except sqlite3.Error as error:
             raise NotAdditive(f'repair statement refused by SQLite: {error}') from error
         repaired = read_shape(check)
+    # Like schema_guard.rs, only a missing derived table or a missing derived index is left for Core to rebuild.
     for table, target in new.items():
-        if table in derived_tables:
-            continue
         got = repaired.get(table)
-        wanted = {name: index['shape'] for name, index in target['indexes'].items() if name not in derived_indexes}
-        if (got is None or got['columns'] != target['columns'] or got['constraints'] != target['constraints']
+        if got is None and table in derived_tables:
+            continue
+        if got is None:
+            raise NotAdditive(f'{table}: repair does not reproduce the new schema')
+        wanted = {name: index['shape'] for name, index in target['indexes'].items()
+                  if name not in derived_indexes or name in got['indexes']}
+        if (got['columns'] != target['columns'] or got['constraints'] != target['constraints']
                 or {name: got['indexes'][name]['shape'] for name in wanted if name in got['indexes']} != wanted):
             raise NotAdditive(f'{table}: repair does not reproduce the new schema')
     return statements, summary
+
+
+MASTER_QUERY = ("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, rowid")
+
+
+def master_sql(db):
+    """Dump the stored definitions of a live database in a replayable order."""
+    return [sql for (sql,) in db.execute(MASTER_QUERY)]
+
+
+def from_master(definitions):
+    """Rebuild schema text from sqlite_master definitions so repair() can compare a live database."""
+    if not isinstance(definitions, list) or not all(isinstance(sql, str) for sql in definitions):
+        raise ValueError('invalid live schema definitions')
+    return ''.join(sql + ';\n' for sql in definitions)
 
 
 def describe(summary):
@@ -268,8 +293,9 @@ def check(base):
         statements, summary = repair(old_sql, new_sql, derived_objects((ROOT / GUARD).read_text()))
     except NotAdditive as error:
         raise SystemExit(f'Core schema change is not additive and needs a DATA_EPOCH bump: {error}')
-    print(f'Additive Core schema change ({describe(summary)}); repair existing Nodes offline before deployment with:')
+    print(f'Additive Core schema change ({describe(summary)}). For reference, a Node on the base schema needs:')
     print('\n'.join(statements) or '-- no statements: Core rebuilds the derived objects itself')
+    print('The production deployment computes the exact DDL against the live Node and refuses until it is applied.')
 
 
 def self_test():
@@ -299,6 +325,25 @@ def self_test():
     commented = changed(', PRIMARY', ", -- reply quotes, as JSON\n `quotes` text NULL /* nullable */, PRIMARY")
     test.assertEqual(repair(base, commented)[0], ['ALTER TABLE `items` ADD COLUMN `quotes` text NULL;'])
     test.assertEqual(repair(base, base)[0], [])
+    spaced = changed(', PRIMARY', ", `tag` text NOT NULL DEFAULT 'a  b' /* two spaces */, PRIMARY")
+    test.assertEqual(repair(base, spaced)[0], ["ALTER TABLE `items` ADD COLUMN `tag` text NOT NULL DEFAULT 'a  b';"])
+    # An existing derived table still needs its new non-derived index; a new derived table is left to Core.
+    lookup = "CREATE TABLE `lookup` (`id` text NOT NULL, `at` integer NULL, PRIMARY KEY (`id`));\n"
+    indexed = base + lookup + 'CREATE INDEX `lookup_at` ON `lookup` (`at`);\n'
+    derived_lookup = (frozenset({'lookup'}), frozenset())
+    test.assertEqual(repair(base + lookup, indexed, derived_lookup)[0], ['CREATE INDEX `lookup_at` ON `lookup` (`at`);'])
+    test.assertEqual(repair(base, indexed, derived_lookup)[0], [])
+    test.assertEqual(repair(base + lookup, indexed, (frozenset({'lookup'}), frozenset({'lookup_at'})))[0], [])
+    with closing(load(nullable)) as db:
+        test.assertEqual(repair(from_master(master_sql(db)), nullable)[0], [])
+    with closing(load(base)) as db:
+        db.execute('ALTER TABLE `items` ADD COLUMN `quotes` text NULL')
+        test.assertEqual(repair(from_master(master_sql(db)), nullable)[0], [])
+    with closing(load(base)) as db:
+        test.assertEqual(repair(from_master(master_sql(db)), nullable)[0],
+                         ['ALTER TABLE `items` ADD COLUMN `quotes` text NULL;'])
+    with test.assertRaises(ValueError):
+        from_master([None])
     for new, reason in ((changed('`body` text', '`body` integer'), 'items.body'),
                         (changed('`body` text NOT NULL, ', ''), 'column dropped'),
                         (changed(', PRIMARY', ', `owner` text NOT NULL, PRIMARY'), 'NOT NULL without DEFAULT'),
@@ -321,6 +366,8 @@ def self_test():
     derived = derived_objects((ROOT / GUARD).read_text())
     test.assertTrue(derived[0] and derived[1])
     test.assertEqual(repair(current, current, derived)[0], [])
+    with closing(load(current)) as db:
+        test.assertEqual(repair(from_master(master_sql(db)), current, derived)[0], [])
     messages = re.search(r'^CREATE TABLE `messages` .*$', current, re.M)[0]
     without = current.replace(messages, messages.replace(', `quotes` text NULL', ''))
     if without != current:
