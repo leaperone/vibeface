@@ -60,6 +60,26 @@ def environment():
                 SCCACHE_SERVER_UDS=str(LAB / "server.sock"), SCCACHE_CONF=str(LAB / "sccache.conf"))
 
 
+def compile_tree(source):
+    # These two docs are copied into the package after compile, unlike the bridge reference.
+    package_guides = {"packages/docs/ci.md", "packages/docs/service-deployments.md"}
+    inputs = command("git", "ls-tree", "-r", "-z", source, "--", "Cargo.lock", "Cargo.toml", ".cargo",
+                     "apps/core", "apps/cli", "crates", "tests/fixtures/delivery-probe", "packages/docs",
+                     "scripts/release-rustflags.py", "rust-toolchain.toml", ".github/actions/setup-rust")
+    return "\0".join(row for row in inputs.split("\0") if row.partition("\t")[2] not in package_guides)
+
+
+def compile_recipe(workflow):
+    native = workflow.split("\n  package-native:\n", 1)[1].split("\n  package:\n", 1)[0]
+    lookup, = list(re.finditer(r"(?ms)^      - name: Locate an exact native compiler cache\n.*?(?=^      - )",
+                               native))
+    recipe, if_count = re.subn(r"(?m)^        if: (?:>-\n(?:          [^\n]*\n)+|[^\n]+\n)", "", lookup[0])
+    recipe, seed_count = re.subn(r"(?m)^          CI_NATIVE_CACHE_SEED: [^\n]*\n", "", recipe)
+    if if_count != 1 or seed_count != 1:
+        raise ValueError("native cache lookup no longer has the expected routing")
+    return native[:lookup.start()] + recipe + native[lookup.end():]
+
+
 def identity():
     source = command("git", "rev-parse", "HEAD")
     rust = command("rustc", "-vV")
@@ -67,11 +87,8 @@ def identity():
     if (source != os.environ["SOURCE_SHA"] or f"host: {TARGET}" not in rust.splitlines()
             or not re.fullmatch(r"[\d.]+", image)):
         raise ValueError("unexpected package input identity")
-    git_tree = command("git", "ls-tree", "-r", source, "--", "Cargo.lock", "Cargo.toml", ".cargo",
-                       "apps/core", "apps/cli", "crates", "tests/fixtures/delivery-probe", "packages/docs",
-                       "scripts/release-rustflags.py", "rust-toolchain.toml", ".github/actions/setup-rust")
-    jobs = (ROOT/".github/workflows/ci.yml").read_text().split("\n  package-native:\n", 1)[1]
-    native = jobs.split("\n  package:\n", 1)[0]
+    git_tree = compile_tree(source)
+    native = compile_recipe((ROOT/".github/workflows/ci.yml").read_text())
     key = hashlib.sha256(json.dumps((image, rust, git_tree, native, digest(Path(__file__)),
                                    os.environ.get("RUSTFLAGS"), os.environ.get("CARGO_ENCODED_RUSTFLAGS"))).encode()).hexdigest()
     return source, key
@@ -279,7 +296,47 @@ def rustc(args):
     raise SystemExit(result.returncode if result.returncode >= 0 else 128-result.returncode)
 
 
+def self_test():
+    from unittest.mock import patch
+
+    workflow = (ROOT/".github/workflows/ci.yml").read_text()
+    recipe = compile_recipe(workflow)
+    first = workflow.index("      - name: Locate an exact native compiler cache")
+    prefix, lookup = workflow[:first], workflow[first:]
+    condition = "github.repository == 'leaperone/vibeface'"
+    seed = "CI_NATIVE_CACHE_SEED: ${{ needs.plan.outputs.delivery }}"
+    assert condition in lookup and seed in lookup
+    assert compile_recipe(prefix+lookup.replace(condition, "false", 1).replace(seed, "CI_NATIVE_CACHE_SEED: false", 1)) == recipe
+    for old, new in (
+        ("SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}", "SOURCE_SHA: unknown"),
+        ("cargo build --release -p vibeface", "cargo build --debug -p vibeface"),
+    ):
+        assert old in lookup
+        assert compile_recipe(prefix+lookup.replace(old, new, 1)) != recipe
+
+    LAB.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=LAB.parent) as folder, patch(__name__ + ".ROOT", Path(folder)):
+        command("git", "init", "-q")
+        docs = ROOT/"packages/docs"
+        docs.mkdir(parents=True)
+        for name in ("ci.md", "service-deployments.md", "codex-app-server.md"):
+            (docs/name).write_text("original")
+        def save():
+            command("git", "add", "packages/docs")
+            return compile_tree(command("git", "write-tree"))
+        baseline = save()
+        for name in ("ci.md", "service-deployments.md"):
+            (docs/name).write_text("packaging guide edit")
+            assert save() == baseline
+        (docs/"codex-app-server.md").write_text("embedded reference edit")
+        assert save() != baseline
+    print("Linux compiler cache inputs and lookup routing self-test passed")
+
+
 if __name__=="__main__":
+    if sys.argv[1]=="self-test":
+        self_test()
+        sys.exit(0)
     if sys.argv[1]=="rustc":
         rustc(sys.argv[2:])
     try:
