@@ -208,9 +208,11 @@ export function ConnectionCapsule({ side = "top" }: { side?: "top" | "bottom" })
       ? { label: "离线", icon: WifiOff, tone: "text-secondary" }
       : workspace.writeState.state === "forked"
       ? { label: terms.paused.label, icon: terms.paused.icon, tone: "text-warning" }
+      : workspace.writeNotice && !workspace.readPending
+      ? { label: terms.paused.label, icon: terms.paused.icon, tone: "text-warning" }
       : workspace.readOnlyNotice && workspace.writeState.state !== "aligning"
       ? { label: terms.readOnly.label, icon: terms.readOnly.icon, tone: "text-warning" }
-      : link.kind === "online" && link.catchingUp || workspace.writeNotice || workspace.writeState.state === "aligning" || workspace.data && workspace.incomplete
+      : link.kind === "online" && link.catchingUp || workspace.readPending || workspace.writeState.state === "aligning" || workspace.data && workspace.incomplete
         ? { label: terms.syncing.label, icon: terms.syncing.icon, tone: "text-info" }
         : { label: device.ready && connectionPath(device.ready.entry, entrances ?? []) === "relay" ? "经转发" : "在线", icon: Wifi, tone: "text-success", encrypted: true }
   return <Popover>

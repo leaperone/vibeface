@@ -1610,6 +1610,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     joined, synced,
     writable: !ledgerFailed && joined && booted && current() && sameRead() && writeState.state === "writable",
     writeNotice: ledgerFailed ? outboxCorruptNotice : !sameRead() ? "正在补读这个节点的记录，已暂停写入。" : "",
+    readPending: !ledgerFailed && (readConnection.current !== connection || readGeneration.current !== connectionGeneration),
     writeState, readOnlyNotice: writeState.state === "writable" ? "" : writeNotices[writeState.state],
     diagnostics: (sinceMs: number) => { requireCurrent(); return connection.request("diagnostics", { since_ms: sinceMs }) },
     logs: async (filter: LogFilter) => { requireCurrent(); return parseLogs(await connection.request("logs", filter)) },
