@@ -17,7 +17,7 @@ export const Route = createFileRoute('/_app/')({
 
 /**
  * A phone shows the list with 待处理 on top. A wide screen, whose sidebar is the list, decides once per visit after the
- * first full read: something waiting keeps 待处理 in the pane, even after the last item is handled; else the last chat opens.
+ * first sync: something waiting keeps 待处理 in the pane, even after the last item is handled; else the last chat opens.
  */
 function Home() {
   const workspace = useWorkspace()
@@ -25,7 +25,7 @@ function Home() {
   const narrow = useIsMobile()
   const items = useInbox()
   const [stay, setStay] = useState<boolean | null>(null)
-  if (stay === null && workspace.synced && workspace.workspaceState) setStay(waitingItems(items).length > 0)
+  if (stay === null && workspace.synced) setStay(waitingItems(items).length > 0)
   const bot = homeBot({ narrow: narrow || stay !== false, conversation, bots: workspace.bots, current: workspace.conversationId })
   if (bot) return work ? <Navigate to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work }} search={message ? { message } : {}} replace /> : <Navigate to="/b/$botId" params={{ botId: bot.bot_id }} search={{ ...(routine ? { routine } : {}), ...(message ? { message } : {}), ...(notification ? { notification } : {}) }} replace />
   if (narrow || stay === false) return <ConversationList />

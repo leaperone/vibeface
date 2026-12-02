@@ -1,6 +1,6 @@
 import { NavigationRail } from '@/components/arc/navigation'
 import { Link, usePathname, type Href } from 'expo-router'
-import { BellRing, Bot, ChevronRight, MessageSquare, MessagesSquare, Plus, RotateCw, Settings, Star, WifiOff, X } from 'lucide-react-native'
+import { BellRing, Bot, ChevronRight, MessageSquare, MessagesSquare, Plus, RotateCw, Settings, ShieldAlert, Star, WifiOff, X } from 'lucide-react-native'
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Alert, FlatList, Pressable, View, type FlatListProps, type ListViewToken } from 'react-native'
 import Animated, { LayoutAnimationConfig } from 'react-native-reanimated'
@@ -75,7 +75,7 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
         <ConnectionMenu connection={workspace.connection} /><NewBotButton />
       </View>
       <NavigationRail items={[
-        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: <Badge count={waiting} />, accessibilityLabel: device.pendingRecovery ? `消息，${recoveryCopy.pending}` : waiting ? `消息，${waitingLabel(waiting)}` : undefined },
+        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: device.pendingRecovery ? <Icon as={ShieldAlert} className="size-5 text-danger" /> : <Badge count={waiting} />, accessibilityLabel: device.pendingRecovery ? `消息，${recoveryCopy.pending}` : waiting ? `消息，${waitingLabel(waiting)}` : undefined },
         { href: '/settings', label: '设置', icon: Settings, selected: active('/settings') },
       ]} />
     </> : <View className="mb-2 mt-1"><PendingSection /></View>}

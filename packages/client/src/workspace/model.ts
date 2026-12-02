@@ -19,6 +19,13 @@ import { providerIds, type ProviderId } from "../lib/node.ts"
 import { failureKinds, type FailureKind } from "../lib/errors.ts"
 import { EYES, HUES, OUTLINES, type Avatar } from "../avatar/face.ts"
 
+/** Core's waiting reason codes, as the person reads them; an unknown code shows nothing. */
+const waitingReasons: Record<string, string | undefined> = {
+  assignment_not_adopted: '等执行方接手',
+  dependencies_incomplete: '等前置任务完成',
+  dispatch_budget: '派发额度已用完',
+}
+
 export function inputText(value: string, label: string, maxBytes: number): string {
   const normalized = value.trim()
   if (!normalized) throw new Error(`${label}不能为空。`)
@@ -287,7 +294,7 @@ function workspaceChannel(value: unknown): WorkspaceChannel {
 }
 function workspaceTask(value: unknown): WorkspaceTask {
   const data = record(value)
-  return { task_id: text(data.task_id), channel_id: optionalText(data.channel_id), root_task_id: text(data.root_task_id), parent_task_id: optionalText(data.parent_task_id), owner_bot: text(data.owner_bot), title: text(data.title), request: text(data.request), expected_result: text(data.expected_result), source_events: texts(data.source_events), dependencies: texts(data.dependencies), reply_only: flag(data.reply_only), revision: number(data.revision), action: taskAction(data.action), request_event: text(data.request_event), event_hash: text(data.event_hash), created_at_ms: number(data.created_at_ms), updated_at_ms: number(data.updated_at_ms), state: taskState(data.state), waiting_reason: optionalText(data.waiting_reason), current_assignment: optionalText(data.current_assignment) }
+  return { task_id: text(data.task_id), channel_id: optionalText(data.channel_id), root_task_id: text(data.root_task_id), parent_task_id: optionalText(data.parent_task_id), owner_bot: text(data.owner_bot), title: text(data.title), request: text(data.request), expected_result: text(data.expected_result), source_events: texts(data.source_events), dependencies: texts(data.dependencies), reply_only: flag(data.reply_only), revision: number(data.revision), action: taskAction(data.action), request_event: text(data.request_event), event_hash: text(data.event_hash), created_at_ms: number(data.created_at_ms), updated_at_ms: number(data.updated_at_ms), state: taskState(data.state), waiting_reason: waitingReasons[optionalText(data.waiting_reason) ?? ''], current_assignment: optionalText(data.current_assignment) }
 }
 function workspaceAssignment(value: unknown): WorkspaceAssignment {
   const data = record(value), submitted = data.submitted_result == null ? null : record(data.submitted_result)

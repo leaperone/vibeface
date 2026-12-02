@@ -32,8 +32,8 @@ test('task conversations waiting on the person wait in 待处理 under their bot
   const states = ['running', 'waiting_user', 'update_pending', 'stop_pending', 'needs_reconciliation', 'completed', 'deferred'] as const
   state.workspace.workspaceState = { tasks: states.map((state) => ({ task_id: state, owner_bot: 'b', title: state, state, updated_at_ms: 0 }) as unknown as WorkspaceTask) }
   const tasks = inboxItems(state).filter((item) => item.kind === 'task')
-  assert.deepEqual(tasks.map((item) => [item.key, item.meta]), [['task:waiting_user', '助手'], ['task:update_pending', '助手'], ['task:stop_pending', '助手'], ['task:needs_reconciliation', '助手']])
-  assert.equal(waitingItems(inboxItems(state)).length - waitingItems(inboxItems({ ...state, workspace: { ...state.workspace, workspaceState: null } })).length, 4)
+  assert.deepEqual(tasks.map((item) => [item.key, item.meta]), [['task:waiting_user', '助手'], ['task:needs_reconciliation', '助手']])
+  assert.equal(waitingItems(inboxItems(state)).length - waitingItems(inboxItems({ ...state, workspace: { ...state.workspace, workspaceState: null } })).length, 2)
 })
 
 test('unknown inputs keep separate Inbox IDs and their original Task and Channel targets', () => {

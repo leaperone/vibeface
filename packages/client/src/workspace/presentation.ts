@@ -57,7 +57,8 @@ export const workspaceTaskStateDescriptor = {
 } satisfies Record<WorkspaceTask["state"], WorkspaceTaskStateDescriptor>
 
 /** A task conversation waiting on the person: it counts in 待处理 and in its bot's 动态. */
-export const taskNeedsPerson = (task: Pick<WorkspaceTask, "state">) => workspaceTaskStateDescriptor[task.state].attention
+/** Only these wait on the person; update_pending and stop_pending wait on the executor. */
+export const taskNeedsPerson = (task: Pick<WorkspaceTask, "state">) => task.state === "waiting_user" || task.state === "needs_reconciliation"
 
 /** Task conversations needing the person first, then unfinished ones, then completed or cancelled; newest first within each. */
 export function byTaskUrgency<T extends Pick<WorkspaceTask, "state" | "updated_at_ms">>(tasks: readonly T[]): T[] {
