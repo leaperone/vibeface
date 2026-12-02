@@ -437,11 +437,12 @@ jobs:
         id: native-cache
         continue-on-error: true
         if: >-
-          needs.plan.outputs.delivery == 'true' && github.repository == 'leaperone/vibeface' &&
+          github.repository == 'leaperone/vibeface' &&
           (github.event_name == 'push' || (github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository))
         env:
           GH_TOKEN: ${{ github.token }}
+          CI_NATIVE_CACHE_SEED: ${{ needs.plan.outputs.delivery }}
           SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
         run: python3 -B scripts/ci-native-cache.py plan
       - name: Download the admitted main compiler cache

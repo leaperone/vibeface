@@ -122,7 +122,8 @@ def plan():
     name = PREFIX + key
     repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])
     workflow = api("actions/workflows/ci.yml")["id"]
-    writer = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/main"
+    writer = (os.environ.get("CI_NATIVE_CACHE_SEED") == "true" and os.environ["GITHUB_EVENT_NAME"] == "push"
+              and os.environ["GITHUB_REF"] == "refs/heads/main")
     current = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}") if writer else None
     writer = current is not None and trusted_run(current, repo_id, workflow) and current["head_sha"] == source and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
     result = {"source": source, "key": key, "name": name, "repo_id": repo_id, "workflow": workflow, "mode": "compile"}
