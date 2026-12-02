@@ -216,6 +216,28 @@ async fn handshake_budget_releases(endpoint: &Endpoint, target: &Target) -> Resu
     .context("stalled service handshake or first stream kept its peer budget")?;
     Ok(())
 }
+async fn check_service_after_idle_timeout(
+    endpoint: &Endpoint,
+    identity: &Identity,
+    target: &Target,
+) -> Result<()> {
+    handshake_budget_releases(endpoint, target).await?;
+    let value = tokio::time::timeout(
+        Duration::from_secs(15),
+        service(
+            endpoint,
+            identity,
+            target,
+            json!({"op":"charity","request":{"op":"announce"}}),
+        ),
+    )
+    .await??;
+    ensure!(
+        value.get("error").is_none() && value.get("result").is_some(),
+        "positive service announcement failed"
+    );
+    Ok(())
+}
 async fn private_rejected(endpoint: &Endpoint, target: &Target, alpn: &[u8]) -> Result<()> {
     let closed = match endpoint.connect(target.addr()?, alpn).await {
         Ok(connection) => connection.closed().await.to_string(),
@@ -829,23 +851,33 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    // The charity fixture runs three different Nodes. Overlap only their idle
+    // timeout controls and immediate positives; other checks stay serial.
+    let budgets_checked = if let [a, b, c] = input.targets.as_slice()
+        && [a, b, c]
+            .iter()
+            .all(|target| target.address.ip().is_loopback())
+        && !a.peer.eq_ignore_ascii_case(&b.peer)
+        && !a.peer.eq_ignore_ascii_case(&c.peer)
+        && !b.peer.eq_ignore_ascii_case(&c.peer)
+        && a.address != b.address
+        && a.address != c.address
+        && b.address != c.address
+    {
+        tokio::try_join!(
+            check_service_after_idle_timeout(&endpoint, &identity, a),
+            check_service_after_idle_timeout(&endpoint, &identity, b),
+            check_service_after_idle_timeout(&endpoint, &identity, c),
+        )?;
+        true
+    } else {
+        false
+    };
     let mut cases = Vec::new();
     for target in &input.targets {
-        handshake_budget_releases(&endpoint, target).await?;
-        let value = tokio::time::timeout(
-            Duration::from_secs(15),
-            service(
-                &endpoint,
-                &identity,
-                target,
-                json!({"op":"charity","request":{"op":"announce"}}),
-            ),
-        )
-        .await??;
-        ensure!(
-            value.get("error").is_none() && value.get("result").is_some(),
-            "positive service announcement failed"
-        );
+        if !budgets_checked {
+            check_service_after_idle_timeout(&endpoint, &identity, target).await?;
+        }
         for request in [
             json!({"op":"key","unexpected":true}),
             json!({"op":"unknown"}),
