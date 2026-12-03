@@ -1887,7 +1887,7 @@ impl Runtime {
         for HashedEvent { hash, event } in &ingested.stored {
             match &event.body {
                 EventBody::BotDeleted { .. } => {
-                    self.bot_deleted(network, &event.scope_id, &hash);
+                    self.bot_deleted(network, &event.scope_id, hash);
                     continue;
                 }
                 // A move stops this Node's turn in that conversation without delay.
