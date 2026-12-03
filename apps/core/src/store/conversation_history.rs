@@ -163,21 +163,34 @@ impl Store {
     ) -> Result<(String, Option<HistoryBoundary>)> {
         // Ordinary appends leave this unchanged. Governance changes and new fork evidence
         // invalidate all old windows, including rows whose keyset boundary still exists.
-        let bundle: String = self.connection.query_row(
-            "SELECT bundle FROM networks WHERE network_id=?",
-            [network],
-            |row| row.get(0),
+        let (bundle, fork_count, fork_hash, global_revision, conversation_revision): (
+            String,
+            u64,
+            Option<String>,
+            u64,
+            u64,
+        ) = self.connection.query_row(
+            "SELECT n.bundle,
+                    (SELECT count(*) FROM events WHERE network_id=?1 AND main=0),
+                    (SELECT max(hash) FROM events WHERE network_id=?1 AND main=0),
+                    COALESCE((SELECT revision FROM conversation_history_revisions
+                              WHERE network_id=?1 AND conversation_id=''),0),
+                    COALESCE((SELECT revision FROM conversation_history_revisions
+                              WHERE network_id=?1 AND conversation_id=?2),0)
+             FROM networks n WHERE n.network_id=?1",
+            params![network, conversation],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )?;
-        let forks: (u64, Option<String>) = self.connection.query_row(
-            "SELECT count(*),max(hash) FROM events WHERE network_id=? AND main=0",
-            [network],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let revisions: (u64, u64) = self.connection.query_row(
-            "SELECT COALESCE((SELECT revision FROM conversation_history_revisions WHERE network_id=?1 AND conversation_id=''),0),
-                    COALESCE((SELECT revision FROM conversation_history_revisions WHERE network_id=?1 AND conversation_id=?2),0)",
-            params![network, conversation], |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let forks = (fork_count, fork_hash);
+        let revisions = (global_revision, conversation_revision);
         let authority = digest(&serde_json::to_vec(&(bundle, forks, revisions))?);
         let before = cursor
             .map(|cursor| -> Result<Option<HistoryBoundary>> {
