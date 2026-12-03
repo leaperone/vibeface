@@ -230,6 +230,7 @@ impl Store {
             .0)
     }
 
+    #[cfg(test)]
     pub(crate) fn conversation_history_start_cursor(
         &self,
         network: &str,
