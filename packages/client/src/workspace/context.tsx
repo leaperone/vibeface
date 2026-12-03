@@ -704,6 +704,10 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       const next = mergeConversation(retained, records)
       persistConversation(id, next)
       if (id === activeId.current) { dataRef.current = next; setData(next) }
+    } else if (id === activeId.current) {
+      // A push may arrive while the first snapshot is still being established. Without a cache,
+      // retain the signal and reread after that snapshot instead of leaving the view stale.
+      scheduleRefresh()
     }
   }
   /** A change the Node pushed without its records: the bot list, and the conversation if it is open. */
@@ -713,6 +717,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     const next = parseBots(rawBots)
     botsRef.current = next; setBots(next); setPrimary(parsePrimary(rawBots))
     if (id === activeId.current && sameRead()) await readConversation(id)
+    else if (id === activeId.current) scheduleRefresh()
   }
 
   const loadPending = async () => {
