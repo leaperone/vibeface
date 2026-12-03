@@ -11,18 +11,17 @@ inputs:
 runs:
   using: composite
   steps:
-    # Hayabuild keeps $CI_CACHE_DIR on the Mac between jobs of this repository; the workspace target/ is wiped.
-    # Release jobs sign and stage binaries from the target dir after cargo releases its lock, so concurrent jobs get one per slot.
-    - name: Keep cargo caches warm on Hayabuild
-      shell: bash
-      run: |
-        [[ -n "${CI_CACHE_DIR:-}" ]] || exit 0
-        mkdir -p "$CI_CACHE_DIR/cargo-home/bin"
-        echo "CARGO_HOME=$CI_CACHE_DIR/cargo-home" >> "$GITHUB_ENV"
-        [[ -z "${HAYABUILD_SLOT:-}" ]] || echo "CARGO_TARGET_DIR=$CI_CACHE_DIR/cargo-target-slot-$HAYABUILD_SLOT" >> "$GITHUB_ENV"
-        echo "$CI_CACHE_DIR/cargo-home/bin" >> "$GITHUB_PATH"
     - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
       with:
         toolchain: ${{ inputs.toolchain }}
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
+    # Hayabuild keeps $CI_CACHE_DIR on the Mac between jobs of this repository; the workspace target/ is wiped.
+    # Set after the toolchain: rustup-init cannot write its env file inside $CI_CACHE_DIR.
+    # Release jobs sign and stage binaries from the target dir after cargo releases its lock, so concurrent jobs get one per slot.
+    - name: Keep cargo caches warm on Hayabuild
+      shell: bash
+      run: |
+        [[ -n "${CI_CACHE_DIR:-}" ]] || exit 0
+        echo "CARGO_HOME=$CI_CACHE_DIR/cargo-home" >> "$GITHUB_ENV"
+        [[ -z "${HAYABUILD_SLOT:-}" ]] || echo "CARGO_TARGET_DIR=$CI_CACHE_DIR/cargo-target-slot-$HAYABUILD_SLOT" >> "$GITHUB_ENV"
