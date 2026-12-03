@@ -38,17 +38,18 @@ jobs:
       - uses: ./.github/actions/setup-rust
       # CI_CACHE_DIR is a virtio-fs share on Hayabuild: cargo truncates objects and rustup hits
       # ENOTTY when working in it, so builds stay on the VM disk and only a tarball lives there.
-      - name: Restore cargo caches from this Hayabuild Mac
+      - name: Restore cargo target from this Hayabuild Mac
         id: mac-cache
         if: runner.os == 'macOS'
         env:
           APP: ${{ inputs.app }}
         run: |
           [[ -n "${CI_CACHE_DIR:-}" ]] || exit 0
-          tarball="$CI_CACHE_DIR/cargo-$APP.tar"
+          find "$CI_CACHE_DIR" -maxdepth 1 -name 'cargo-*.tar.*' -mmin +180 -delete
+          tarball="$CI_CACHE_DIR/cargo-$APP-$(rustc -V | shasum | cut -c1-12).tar"
           echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
           [[ -f "$tarball" ]] || exit 0
-          tar -xPf "$tarball" || rm -rf target "$CARGO_HOME/registry"
+          tar -xf "$tarball" || rm -rf target
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         if: steps.mac-cache.outputs.tarball == ''
         with:
@@ -83,17 +84,25 @@ jobs:
               "$PY" -B scripts/verify-windows-imports.py "target/$TARGET/release/vibeface.exe"
             fi
           fi
-      - name: Save cargo caches on this Hayabuild Mac
-        if: steps.mac-cache.outputs.tarball != ''
+      # Only main and tags write the tarball that signed release builds restore.
+      - name: Save cargo target on this Hayabuild Mac
+        if: steps.mac-cache.outputs.tarball != '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/ci/hayabuild-cargo-tar')
+        continue-on-error: true
         env:
+          APP: ${{ inputs.app }}
+          TARGET: ${{ inputs.target }}
           TARBALL: ${{ steps.mac-cache.outputs.tarball }}
         run: |
-          if ! tar -cPf "$TARBALL.$$" target "$CARGO_HOME/registry/index" "$CARGO_HOME/registry/cache"; then
-            rm -f "$TARBALL.$$"
-            echo '::warning::Could not save cargo caches on this Mac'
-            exit 0
+          # Workspace crates rebuild on every run; dropping them keeps the tarball from growing per version.
+          read -ra packages <<< "$(cargo metadata --no-deps --format-version 1 | "$PY" -B -c 'import json, sys; print(" ".join("-p " + p["name"] for p in json.load(sys.stdin)["packages"]))')"
+          cargo clean --release --target "$TARGET" "${packages[@]}"
+          tmp="$(mktemp "$TARBALL.XXXXXX")"
+          if tar -cf "$tmp" target && mv -f "$tmp" "$TARBALL"; then
+            find "$CI_CACHE_DIR" -maxdepth 1 -name "cargo-$APP-*.tar" ! -name "${TARBALL##*/}" -delete
+          else
+            rm -f "$tmp"
+            echo '::warning::Could not save the cargo target on this Mac'
           fi
-          mv -f "$TARBALL.$$" "$TARBALL"
       - name: Sign and notarize selected macOS program
         if: runner.os == 'macOS'
         env:
