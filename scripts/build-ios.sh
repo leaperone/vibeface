@@ -153,11 +153,7 @@ PY
   export IOS_SIGNING_TEAM="$team" IOS_SIGNING_PROFILE_UUID="$app_uuid" IOS_SHARE_SIGNING_PROFILE_UUID="$share_uuid" IOS_SIGNING_IDENTITY="$identity"
 fi
 
-# Hayabuild's xcodebuild shim adds build-only flags that -create-xcframework and -exportArchive reject.
-plain_xcodebuild="$root/.artifacts/ios-build/plain-xcodebuild"
-mkdir -p "$plain_xcodebuild"
-ln -sf /usr/bin/xcodebuild "$plain_xcodebuild/xcodebuild"
-PATH="$plain_xcodebuild:$PATH" "$root/scripts/build-mobile-secure.sh" ios
+"$root/scripts/build-mobile-secure.sh" ios
 cd "$root/apps/mobile"
 npx expo prebuild --platform ios --no-install
 (cd ios && pod install)
@@ -184,7 +180,7 @@ test -d "$extension"
 if (( configured == 4 )); then
   test -e "$app/embedded.mobileprovision"
   test -e "$extension/embedded.mobileprovision"
-  "$plain_xcodebuild/xcodebuild" -exportArchive -archivePath "$archive" -exportPath "$root/.artifacts/ios-build/export" -exportOptionsPlist "$private/export-options.plist"
+  xcodebuild -exportArchive -archivePath "$archive" -exportPath "$root/.artifacts/ios-build/export" -exportOptionsPlist "$private/export-options.plist"
   test -f "$root/.artifacts/ios-build/export/Vibeface.ipa"
 else
   [[ ! -e "$app/embedded.mobileprovision" && ! -e "$extension/embedded.mobileprovision" ]] || {
