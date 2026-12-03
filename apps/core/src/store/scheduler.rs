@@ -5,7 +5,7 @@ use crate::{crypto::LocalIdentity, model::*, providers::Provider, scheduling::*}
 use anyhow::{Context as _, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 use vibeface_bridge::failure::{ExecFailure, ProviderStage};
 
 const JOB_COLUMNS: &str = "conversation_id,trigger,kind,sequence,basis,reply_to,message_id,state,attempt_id,attempt_boot,attempt_permission,detail,failure,runtime,tool_calls,scope,accepted_at_ms";
@@ -1058,17 +1058,30 @@ fn next_startable_from(
     }
     let mut queued = query_jobs(tx, "state='queued'", [])?;
     order_queue(&mut queued);
+    let mut owners = BTreeMap::<String, Option<String>>::new();
+    let mut deleted_cache = BTreeMap::<String, bool>::new();
     let mut selected = None;
     for mut job in queued {
-        let owned = conversation_from(tx, network, &job.conversation_id)?
-            .and_then(|conversation| conversation.owner)
-            .as_deref()
-            == Some(local.as_str());
+        let owner = if let Some(owner) = owners.get(&job.conversation_id) {
+            owner.clone()
+        } else {
+            let owner = conversation_from(tx, network, &job.conversation_id)?
+                .and_then(|conversation| conversation.owner);
+            owners.insert(job.conversation_id.clone(), owner.clone());
+            owner
+        };
+        let owned = owner.as_deref() == Some(local.as_str());
         if !owned && job.kind != TriggerKind::AgentTask {
             hand_off_from(tx, network, &job.conversation_id)?;
             continue;
         }
-        let deleted = super::bots::bot_deleted_from(tx, network, &job.conversation_id)?;
+        let deleted = if let Some(deleted) = deleted_cache.get(&job.conversation_id) {
+            *deleted
+        } else {
+            let deleted = super::bots::bot_deleted_from(tx, network, &job.conversation_id)?;
+            deleted_cache.insert(job.conversation_id.clone(), deleted);
+            deleted
+        };
         if deleted {
             let outcome = JobOutcome::Cancelled(BOT_DELETED.into());
             let change = TaskJobChange::Ended {
