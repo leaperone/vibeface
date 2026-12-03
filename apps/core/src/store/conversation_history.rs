@@ -230,6 +230,7 @@ impl Store {
             .0)
     }
 
+    #[cfg(test)]
     pub(crate) fn conversation_history_start_cursor(
         &self,
         network: &str,
@@ -237,8 +238,23 @@ impl Store {
         section: HistorySection,
     ) -> Result<String> {
         let (authority, _) = self.history_cursor(network, conversation, section, None)?;
+        self.conversation_history_start_cursor_with_authority(
+            network,
+            conversation,
+            section,
+            &authority,
+        )
+    }
+
+    pub(crate) fn conversation_history_start_cursor_with_authority(
+        &self,
+        network: &str,
+        conversation: &str,
+        section: HistorySection,
+        authority: &str,
+    ) -> Result<String> {
         Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Cursor {
-            binding: cursor_binding(network, conversation, section, &authority)?,
+            binding: cursor_binding(network, conversation, section, authority)?,
             before: None,
         })?))
     }

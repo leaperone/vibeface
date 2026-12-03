@@ -89,3 +89,13 @@ test('job state groups name real states, and chat screens use the shared chat he
   })
   assert.deepEqual(offenders, [], 'chat screens use the client chat helpers instead of their own copies')
 })
+
+test('jobStates and WorkspaceTaskRow stay file-local', () => {
+  const root = fileURLToPath(new URL('../../../../', import.meta.url))
+  const types = readFileSync(join(root, 'packages/client/src/workspace/types.ts'), 'utf8')
+  const workspace = readFileSync(join(root, 'apps/mobile/src/features/workspace/workspace.tsx'), 'utf8')
+  assert.equal(/^export const jobStates\b/m.test(types), false)
+  assert.match(types, /^const jobStates = \{/m)
+  assert.equal(/^export function WorkspaceTaskRow\b/m.test(workspace), false)
+  assert.match(workspace, /^function WorkspaceTaskRow\(/m)
+})

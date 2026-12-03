@@ -11,7 +11,7 @@ export function behind(seen: Vector, vector: unknown): boolean {
   return Object.entries(seen).some(([author, seq]) => !(typeof have[author] === 'number' && have[author] >= seq))
 }
 
-export function absorb(seen: Vector, vector: unknown) {
+function absorb(seen: Vector, vector: unknown) {
   if (!vector || typeof vector !== 'object') return
   for (const [author, seq] of Object.entries(vector as Vector)) if (typeof seq === 'number' && !(seen[author] >= seq)) seen[author] = seq
 }

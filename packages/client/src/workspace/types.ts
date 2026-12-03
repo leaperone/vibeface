@@ -190,7 +190,7 @@ export type TurnRuntime = {
   stage: ProviderStage; execution: 'not_started' | 'started' | 'unknown'; attempted_at_ms: number
   switched_from: { provider: ProviderId; model: string | null; reasoning_effort: string | null } | null; switch_reason: FailureKind | null
 }
-export const jobStates = {
+const jobStates = {
   queued: { rank: 10, phase: 'waiting' }, pending_delivery: { rank: 10, phase: 'waiting' },
   claimed: { rank: 20, phase: 'active' }, running: { rank: 30, phase: 'active' }, steering: { rank: 35, phase: 'active' },
   cancelling: { rank: 40, phase: 'active' }, publishing: { rank: 50, phase: 'active' }, reconciling: { rank: 80, phase: 'active' },

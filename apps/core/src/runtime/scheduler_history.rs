@@ -280,6 +280,7 @@ impl Runtime {
                     conflicts.next_cursor,
                 ),
             ];
+            let authority = store.conversation_history_authority(&query_network, &query_scope)?;
             let mut starts = Vec::new();
             for (name, field, owner_section, local_section, next) in sections {
                 let next = next
@@ -295,10 +296,11 @@ impl Runtime {
                     })
                     .transpose()?;
                 value["history"][name] = json!({"complete":next.is_none(),"next_cursor":next});
-                let start = store.conversation_history_start_cursor(
+                let start = store.conversation_history_start_cursor_with_authority(
                     &query_network,
                     &query_scope,
                     local_section,
+                    &authority,
                 )?;
                 let start = owner_cursor(
                     &query_network,
