@@ -84,25 +84,6 @@ jobs:
               "$PY" -B scripts/verify-windows-imports.py "target/$TARGET/release/vibeface.exe"
             fi
           fi
-      # Only main and tags write the tarball that signed release builds restore.
-      - name: Save cargo target on this Hayabuild Mac
-        if: steps.mac-cache.outputs.tarball != '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/ci/hayabuild-cargo-tar')
-        continue-on-error: true
-        env:
-          APP: ${{ inputs.app }}
-          TARGET: ${{ inputs.target }}
-          TARBALL: ${{ steps.mac-cache.outputs.tarball }}
-        run: |
-          # Workspace crates rebuild on every run; dropping them keeps the tarball from growing per version.
-          read -ra packages <<< "$(cargo metadata --no-deps --format-version 1 | "$PY" -B -c 'import json, sys; print(" ".join("-p " + p["name"] for p in json.load(sys.stdin)["packages"]))')"
-          cargo clean --release --target "$TARGET" "${packages[@]}"
-          tmp="$(mktemp "$TARBALL.XXXXXX")"
-          if tar -cf "$tmp" target && mv -f "$tmp" "$TARBALL"; then
-            find "$CI_CACHE_DIR" -maxdepth 1 -name "cargo-$APP-*.tar" ! -name "${TARBALL##*/}" -delete
-          else
-            rm -f "$tmp"
-            echo '::warning::Could not save the cargo target on this Mac'
-          fi
       - name: Sign and notarize selected macOS program
         if: runner.os == 'macOS'
         env:
@@ -152,3 +133,22 @@ jobs:
           name: native-input-${{ inputs.app }}-${{ inputs.target }}-${{ inputs.source_sha }}-${{ github.run_attempt }}
           path: .artifacts/native-input/*
           if-no-files-found: error
+      # Only main and tags write the tarball that signed release builds restore.
+      - name: Save cargo target on this Hayabuild Mac
+        if: steps.mac-cache.outputs.tarball != '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/ci/hayabuild-cargo-tar')
+        continue-on-error: true
+        env:
+          APP: ${{ inputs.app }}
+          TARGET: ${{ inputs.target }}
+          TARBALL: ${{ steps.mac-cache.outputs.tarball }}
+        run: |
+          # Workspace crates rebuild on every run; dropping them keeps the tarball from growing per version.
+          read -ra packages <<< "$(cargo metadata --no-deps --format-version 1 | "$PY" -B -c 'import json, sys; print(" ".join("-p " + p["name"] for p in json.load(sys.stdin)["packages"]))')"
+          cargo clean --release --target "$TARGET" "${packages[@]}"
+          tmp="$(mktemp "$TARBALL.XXXXXX")"
+          if tar -cf "$tmp" target && mv -f "$tmp" "$TARBALL"; then
+            find "$CI_CACHE_DIR" -maxdepth 1 -name "cargo-$APP-*.tar" ! -name "${TARBALL##*/}" -delete
+          else
+            rm -f "$tmp"
+            echo '::warning::Could not save the cargo target on this Mac'
+          fi
