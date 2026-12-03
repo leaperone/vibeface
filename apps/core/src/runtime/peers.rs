@@ -6,6 +6,7 @@
 use super::*;
 use crate::clock::now_ms;
 use crate::net::{self, AddressRecord, Net, SignedAddress, relay::RelayGrant};
+use crate::store::Ingested;
 use crate::store::admission::{
     AdmissionRejected, PeerAdmission, PeerAdmissionState, PeerCommand, PeerEnvelope,
     authorize_peer_node_from,
@@ -26,6 +27,7 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOB_CHUNK: usize = 64 * 1024;
 const BLOB_SYNC_BYTES: u64 = 1024 * 1024;
+const SYNC_PUSH_BURST: usize = 32;
 /// A source that sends nothing for this long while its connection stays open loses the
 /// download; the committed offset stays for the next try.
 const BLOB_IDLE: Duration = Duration::from_secs(30);
@@ -1287,11 +1289,12 @@ impl Runtime {
                 .call("peers.heads", move |store| store.heads(&arg0))
                 .await
         }?;
+        let mut local_heads = before.clone();
         for _pass in 0..4 {
             let mut progressed = false;
             for (author, (seq, _)) in &vector {
                 loop {
-                    let local = self.local_seq(network, author).await?;
+                    let local = local_heads.get(author).map_or(0, |head| head.0);
                     if local >= *seq {
                         break;
                     }
@@ -1307,8 +1310,16 @@ impl Runtime {
                     if events.is_empty() {
                         break;
                     }
-                    self.ingest(network, &events).await?;
-                    if self.local_seq(network, author).await? == local {
+                    let ingested = self.ingest(network, &events).await?;
+                    for stored in ingested.stored {
+                        let entry = local_heads
+                            .entry(stored.event.author.clone())
+                            .or_insert((0, stored.hash.clone()));
+                        if stored.event.seq > entry.0 {
+                            *entry = (stored.event.seq, stored.hash);
+                        }
+                    }
+                    if local_heads.get(author).map_or(0, |head| head.0) == local {
                         break;
                     }
                     progressed = true;
@@ -1319,7 +1330,7 @@ impl Runtime {
             }
         }
         for (author, head) in &vector {
-            let our_max = self.local_seq(network, author).await?;
+            let our_max = local_heads.get(author).map_or(0, |head| head.0);
             reconcile_log(
                 our_max,
                 (head.0, &head.1),
@@ -1334,7 +1345,7 @@ impl Runtime {
                     .is_some())
                 },
                 |from, limit| self.pull(network, peer, author, from, limit),
-                |events| async move { self.ingest(network, &events).await },
+                |events| async move { self.ingest(network, &events).await.map(|_| ()) },
             )
             .await?;
         }
@@ -1396,7 +1407,7 @@ impl Runtime {
             };
             let event: Event = serde_json::from_str(&last.canonical_body)?;
             after = Some((event.author, event.seq, last.hash.clone()));
-            self.ingest(network, &events).await?;
+            self.ingest(network, &events).await.map(|_| ())?;
             cursor(after.clone());
         }
         Ok(true)
@@ -1846,7 +1857,7 @@ impl Runtime {
         .unwrap_or(0))
     }
 
-    async fn ingest(self: &Arc<Self>, network: &str, events: &[SignedEvent]) -> Result<()> {
+    async fn ingest(self: &Arc<Self>, network: &str, events: &[SignedEvent]) -> Result<Ingested> {
         let ingested = {
             let network = network.to_owned();
             let events = events.to_vec();
@@ -1858,7 +1869,8 @@ impl Runtime {
                 })
                 .await?
         };
-        if ingested.rebuilt {
+        let push_records = !ingested.rebuilt && ingested.stored.len() <= SYNC_PUSH_BURST;
+        if !push_records {
             self.publish_reread(network);
         }
         for (event, status) in events.iter().zip(&ingested.statuses) {
@@ -1872,23 +1884,25 @@ impl Runtime {
                 IngestStatus::Accepted | IngestStatus::Pending | IngestStatus::Duplicate => {}
             }
         }
-        for HashedEvent { hash, event } in ingested.stored {
-            match event.body {
+        for HashedEvent { hash, event } in &ingested.stored {
+            match &event.body {
                 EventBody::BotDeleted { .. } => {
-                    self.bot_deleted(network, &event.scope_id, &hash);
+                    self.bot_deleted(network, &event.scope_id, hash);
                     continue;
                 }
                 // A move stops this Node's turn in that conversation without delay.
                 EventBody::ConversationOwner { .. } => self.schedule_wakeup.notify_one(),
                 _ => {}
             }
-            let _ = self.events.send(Update {
-                network_id: network.into(),
-                payload: json!({"type":"changed","conversation_id":event.scope_id,"event_hash":hash,
-                    "author":event.author,"seq":event.seq}),
-            });
+            if push_records {
+                let _ = self.events.send(Update {
+                    network_id: network.into(),
+                    payload: json!({"type":"changed","conversation_id":event.scope_id,"event_hash":hash,
+                        "author":event.author,"seq":event.seq}),
+                });
+            }
         }
-        Ok(())
+        Ok(ingested)
     }
 
     async fn have_loop(self: Arc<Self>) {

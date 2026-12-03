@@ -621,7 +621,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     setReadFailed(false)
     try {
       const readingId = activeId.current
-      const conversationRead = conversationCache && readingId ? readConversation(readingId) : null
+      const conversationRead = readingId ? readConversation(readingId) : null
       // The metadata read may take longer; retain the read error until this refresh awaits it.
       conversationRead?.catch(() => {})
       const [, rawNotifications, rawBots, rawWrite, rawQuestions, rawWorks] = await Promise.all([
@@ -704,6 +704,10 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       const next = mergeConversation(retained, records)
       persistConversation(id, next)
       if (id === activeId.current) { dataRef.current = next; setData(next) }
+    } else if (id === activeId.current) {
+      // A push may arrive while the first snapshot is still being established. Without a cache,
+      // retain the signal and reread after that snapshot instead of leaving the view stale.
+      scheduleRefresh()
     }
   }
   /** A change the Node pushed without its records: the bot list, and the conversation if it is open. */
@@ -713,6 +717,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     const next = parseBots(rawBots)
     botsRef.current = next; setBots(next); setPrimary(parsePrimary(rawBots))
     if (id === activeId.current && sameRead()) await readConversation(id)
+    else if (id === activeId.current) scheduleRefresh()
   }
 
   const loadPending = async () => {
