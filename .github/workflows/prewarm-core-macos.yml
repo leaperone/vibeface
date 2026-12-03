@@ -27,13 +27,14 @@ jobs:
       - uses: ./.github/actions/setup-rust
       # Reuse the existing macOS key from the native release build job.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: env.CARGO_TARGET_DIR == ''
         id: lookup
         with:
           shared-key: build
           lookup-only: 'true'
           save-if: 'false'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: steps.lookup.outputs.cache-hit != 'true'
+        if: env.CARGO_TARGET_DIR == '' && steps.lookup.outputs.cache-hit != 'true'
         with:
           shared-key: build
       - name: Build exact Core release dependencies on a miss
@@ -46,7 +47,7 @@ jobs:
           CARGO_ENCODED_RUSTFLAGS="$(python3 -B scripts/release-rustflags.py)"
           export CARGO_ENCODED_RUSTFLAGS
           cargo build --release --locked -p vibeface-core --target "$target"
-          binary="target/$target/release/vibeface-core"
+          binary="${CARGO_TARGET_DIR:-target}/$target/release/vibeface-core"
           [[ "$(lipo -archs "$binary")" == arm64 ]]
           expected="$(python3 -B -c 'import tomllib; print(tomllib.load(open("apps/core/Cargo.toml", "rb"))["package"]["version"])')"
           [[ "$("$binary" --version)" == "vibeface-core $expected" ]]
