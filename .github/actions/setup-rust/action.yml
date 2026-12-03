@@ -22,6 +22,6 @@ runs:
     - name: Keep cargo caches warm on Hayabuild
       shell: bash
       run: |
-        [[ -n "${CI_CACHE_DIR:-}" ]] || exit 0
+        [[ -n "${CI_CACHE_DIR:-}" && -n "${HAYABUILD_SLOT:-}" ]] || exit 0
         echo "CARGO_HOME=$CI_CACHE_DIR/cargo-home" >> "$GITHUB_ENV"
-        [[ -z "${HAYABUILD_SLOT:-}" ]] || echo "CARGO_TARGET_DIR=$CI_CACHE_DIR/cargo-target-slot-$HAYABUILD_SLOT" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_DIR=$CI_CACHE_DIR/cargo-target-slot-$HAYABUILD_SLOT" >> "$GITHUB_ENV"
