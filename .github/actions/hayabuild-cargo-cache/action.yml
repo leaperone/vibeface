@@ -28,12 +28,14 @@ runs:
       run: |
         [[ -n "${CI_CACHE_DIR:-}" ]] || { echo enabled=false >> "$GITHUB_OUTPUT"; exit 0; }
         echo enabled=true >> "$GITHUB_OUTPUT"
-        find "$CI_CACHE_DIR" -maxdepth 1 -name 'cargo-*.tar.*' -mmin +180 -delete
+        find "$CI_CACHE_DIR" -maxdepth 1 -name 'cargo-*.tar.*' -mmin +180 -delete 2>/dev/null || true
         tarball="$CI_CACHE_DIR/cargo-$NAME-$(rustc -V | shasum | cut -c1-12).tar"
         echo "HAYABUILD_CARGO_TARBALL=$tarball" >> "$GITHUB_ENV"
         [[ -f "$tarball" ]] || exit 0
+        # ponytail: size cap instead of per-lockfile keys; stale dependency artifacts reset once it is hit.
+        if (( $(stat -f %z "$tarball") > 8000000000 )); then rm -f "$tarball"; exit 0; fi
         tar -xf "$tarball" || rm -rf target
-    # Only main and tags write the tarball that signed release builds restore.
+    # Only main and tags save here; other jobs of this repository on the Mac can still write CI_CACHE_DIR.
     - name: Save cargo target on this Mac
       if: >-
         inputs.mode == 'save' && env.HAYABUILD_CARGO_TARBALL != '' &&
@@ -48,13 +50,14 @@ runs:
         read -ra packages <<< "$(cargo metadata --no-deps --format-version 1 | python3 -B -c 'import json, sys; print(" ".join("-p " + p["name"] for p in json.load(sys.stdin)["packages"]))' || true)"
         targets=()
         for target in $TARGET; do targets+=(--target "$target"); done
-        tmp="$(mktemp "$HAYABUILD_CARGO_TARBALL.XXXXXX")"
+        tmp=''
         if (( ${#packages[@]} )) &&
+          tmp="$(mktemp "$HAYABUILD_CARGO_TARBALL.XXXXXX")" &&
           cargo clean --release "${targets[@]}" "${packages[@]}" &&
           tar -cf "$tmp" target &&
           mv -f "$tmp" "$HAYABUILD_CARGO_TARBALL"; then
-          find "$CI_CACHE_DIR" -maxdepth 1 -name "cargo-$NAME-*.tar" ! -name "${HAYABUILD_CARGO_TARBALL##*/}" -delete
+          find "$CI_CACHE_DIR" -maxdepth 1 -name "cargo-$NAME-*.tar" ! -name "${HAYABUILD_CARGO_TARBALL##*/}" -delete 2>/dev/null || true
         else
-          rm -f "$tmp"
+          [[ -z "$tmp" ]] || rm -f "$tmp"
           echo '::warning::Could not save the cargo target on this Mac'
         fi

@@ -31,7 +31,7 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 | `release-mobile.yml` | Release / Mobile | `mobile-v*` push、手动 | Android 与 iOS 制品 |
 | `release-www.yml` | Release / Website | 手动 | 官网与文档，完整发布后自动部署官网 |
 | `npm-publish.yml` | Release / npm | CLI 发布调用、手动 | 核对原始 CLI npm artifact；stable、rc、hourly 分别使用 latest、rc、hourly；手动默认只验证 |
-| `prewarm-core.yml` | Cache / Core release dependencies | 依赖相关路径的 main push | 为 Linux 与 Windows 的 Core 发布预热 Rust 依赖缓存，Tag 发布读取 main 的缓存 |
+| `prewarm-core.yml` | Cache / Core release dependencies | 依赖相关路径的 main push、每日定时 | 为 Linux 与 Windows 的 Core 发布预热 Rust 依赖缓存，Tag 发布读取 main 的缓存 |
 | `prewarm-desktop-windows.yml` | Cache / Windows Desktop release dependencies | 相关路径的 main push | 为 Windows Desktop 发布预热缓存 |
 | `deploy-node.yml`、`deploy-app.yml`、`deploy-www.yml` | Deploy / Node、Web App、Website | 自动派发或手动 | 分别消费 Core、App、www 的精确已发布 Tag；手动 `apply=false` 默认构建验证与排练 |
 
@@ -48,7 +48,7 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 
 ## PR、main 与 merge queue 的核心检查
 
-PR 从目标分支基线与 GitHub 生成的合并快照计算差异；未分类路径仍触发整个工作区的核心检查。`main` push 按路径运行核心检查；merge queue 无路径筛选，执行整个工作区的核心检查。
+PR 从目标分支基线与 GitHub 生成的合并快照计算差异；未分类路径仍触发整个工作区的核心检查。下表是 main push 的选择。PR 只运行其中的静态快检、Rust Clippy、Web、Mobile 与门户检查；Rust 快速测试、Desktop 检查、Delivery、Web 独立测试和组包验收留到 main push，PR 的 preflight 在本机运行受影响的项。`main` push 按路径运行核心检查；merge queue 无路径筛选，执行整个工作区的核心检查。
 
 自动 `main` push 从同仓库 `ci.yml` 最近的成功 main push 运行中选择已验证的祖先提交，以该提交到当前 HEAD 的累计差异选取检查。较早的 Rust 提交被取消或跳过后，后续文档提交仍包含未通过的 Rust 差异。查询只读最近 100 条成功运行，排除当前运行、相同 HEAD、其他分支和事件；无可信祖先、API 失败、无 token 或历史不匹配时选择全部核心检查，绝不退回事件的 `before`。CI 规则文件本身的变化也会选取全部核心检查。
 
@@ -295,7 +295,7 @@ Rust 缓存命中不表示当前 workspace 无需编译。每次仍由 Cargo 核
 
 当前 pinned `rust-cache` 主要保存第三方依赖，未启用 `cache-workspace-crates`。单独打开该选项仍不能保证新 checkout 复用本项目产物：Cargo 会因源码文件时间更新而重编，而且精确命中的不可变缓存不会追加保存。这里保留现有配置，不通过改写源码时间绕过 Cargo 的失效检查。
 
-macOS 与 iOS 发布构建运行在 Hayabuild，PR 不使用 Hayabuild。iOS 的 Rust xcframework 用 `/usr/bin/xcodebuild` 生成，因为 Hayabuild 的 xcodebuild shim 会给 `-create-xcframework` 加上 `-derivedDataPath`；archive 仍经 shim 使用其 DerivedData 缓存。Hayabuild 的 job 在一次性 VM 中运行，`$CI_CACHE_DIR` 是每台 Mac 持久的 virtio-fs 共享目录，rustc 与 rustup 直接在其中工作会失败。`hayabuild-cargo-cache` 动作因此在 VM 本地盘编译，构建前从共享目录解开按 rustc 版本命名的 `target/` 包，上传制品后删除本项目 crate 的产物再写回。只有 main 与 Tag 写入；Hayabuild 上不使用 rust-cache。缓存按 Mac 各存一份，落到新 Mac 时冷构建一次。
+macOS 与 iOS 发布构建运行在 Hayabuild，PR 不使用 Hayabuild。iOS 的 Rust xcframework 用 `/usr/bin/xcodebuild` 生成，因为 Hayabuild 的 xcodebuild shim 会给 `-create-xcframework` 加上 `-derivedDataPath`；archive 仍经 shim 使用其 DerivedData 缓存。Hayabuild 的 job 在一次性 VM 中运行，`$CI_CACHE_DIR` 是每台 Mac 持久的 virtio-fs 共享目录，rustc 与 rustup 直接在其中工作会失败。`hayabuild-cargo-cache` 动作因此在 VM 本地盘编译，构建前从共享目录解开按 rustc 版本命名的 `target/` 包，上传制品后删除本项目 crate 的产物再写回。保存步骤只在 main 与 Tag 运行，但本仓库任何在 Hayabuild 上运行的 job 都能写该目录，签名发布因此信任同仓库分支。包超过 8 GB 时丢弃重建。Hayabuild 上不使用 rust-cache。缓存按 Mac 各存一份，落到新 Mac 时冷构建一次。
 
 Android 使用官方 Gradle 缓存动作和 Gradle build cache，保留 `arm64-v8a` 与 `x86_64` 的 release 构建。手动运行可以写入其 Git ref 的缓存。缓存命中仍需执行原构建和制品检查，不能替代本次提交的验收。
 
