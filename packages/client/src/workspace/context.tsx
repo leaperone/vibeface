@@ -621,7 +621,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     setReadFailed(false)
     try {
       const readingId = activeId.current
-      const conversationRead = conversationCache && readingId ? readConversation(readingId) : null
+      const conversationRead = readingId ? readConversation(readingId) : null
       // The metadata read may take longer; retain the read error until this refresh awaits it.
       conversationRead?.catch(() => {})
       const [, rawNotifications, rawBots, rawWrite, rawQuestions, rawWorks] = await Promise.all([
