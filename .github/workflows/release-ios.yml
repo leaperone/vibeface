@@ -25,7 +25,7 @@ permissions:
 jobs:
   build:
     name: Build iOS device archive
-    runs-on: macos-26
+    runs-on: hayabuild-macos
     timeout-minutes: 90
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -34,10 +34,8 @@ jobs:
         with: {ref: '${{ inputs.source_sha }}', persist-credentials: false}
       - uses: ./.github/actions/setup-rust
         with: {targets: 'aarch64-apple-ios,aarch64-apple-ios-sim'}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/hayabuild-cargo-cache
+        with: {mode: restore, name: ios}
       - uses: ./.github/actions/setup-js
         with: {pnpm: 'true'}
       - name: Verify requested release identity
@@ -116,3 +114,5 @@ jobs:
             .artifacts/ios/*.ipa.provenance.json
             .artifacts/ios/release.json
           if-no-files-found: error
+      - uses: ./.github/actions/hayabuild-cargo-cache
+        with: {mode: save, name: ios, target: aarch64-apple-ios aarch64-apple-ios-sim}

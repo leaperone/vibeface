@@ -10,7 +10,7 @@ inputs:
     description: Tarball name, one per build flavour
     required: true
   target:
-    description: Rust target triple whose workspace artifacts are dropped before saving
+    description: Space-separated Rust target triples whose workspace artifacts are dropped before saving
     default: ''
 outputs:
   enabled:
@@ -46,9 +46,11 @@ runs:
         # Workspace crates rebuild on every run; dropping them keeps the tarball from growing per version.
         # A failed save only warns: the release itself already succeeded.
         read -ra packages <<< "$(cargo metadata --no-deps --format-version 1 | python3 -B -c 'import json, sys; print(" ".join("-p " + p["name"] for p in json.load(sys.stdin)["packages"]))' || true)"
+        targets=()
+        for target in $TARGET; do targets+=(--target "$target"); done
         tmp="$(mktemp "$HAYABUILD_CARGO_TARBALL.XXXXXX")"
         if (( ${#packages[@]} )) &&
-          cargo clean --release ${TARGET:+--target "$TARGET"} "${packages[@]}" &&
+          cargo clean --release "${targets[@]}" "${packages[@]}" &&
           tar -cf "$tmp" target &&
           mv -f "$tmp" "$HAYABUILD_CARGO_TARBALL"; then
           find "$CI_CACHE_DIR" -maxdepth 1 -name "cargo-$NAME-*.tar" ! -name "${HAYABUILD_CARGO_TARBALL##*/}" -delete
