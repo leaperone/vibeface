@@ -44,7 +44,7 @@ jobs:
     with:
       app: cli
       source_sha: ${{ needs.identity.outputs.source_sha }}
-      runner: macos-15
+      runner: hayabuild-macos
       target: aarch64-apple-darwin
     secrets: inherit
   compose-macos:
@@ -53,7 +53,7 @@ jobs:
     uses: ./.github/workflows/release-compose.yml
     with:
       source_sha: ${{ needs.identity.outputs.source_sha }}
-      runner: macos-15
+      runner: hayabuild-macos
       target: aarch64-apple-darwin
       native_artifact_id: ${{ needs.native-macos.outputs.artifact_id }}
   native-linux-x64:

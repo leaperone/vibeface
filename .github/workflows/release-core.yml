@@ -44,7 +44,7 @@ jobs:
     with:
       app: core
       source_sha: ${{ needs.identity.outputs.source_sha }}
-      runner: macos-15
+      runner: hayabuild-macos
       target: aarch64-apple-darwin
     secrets: inherit
   native-linux-x64:
