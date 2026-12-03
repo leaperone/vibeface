@@ -170,14 +170,16 @@ impl Store {
             u64,
             u64,
         ) = self.connection.query_row(
-            "SELECT n.bundle,
-                    (SELECT count(*) FROM events WHERE network_id=?1 AND main=0),
-                    (SELECT max(hash) FROM events WHERE network_id=?1 AND main=0),
+            "WITH fork_stats AS (
+                    SELECT count(*) AS fork_count,max(hash) AS fork_hash
+                    FROM events WHERE network_id=?1 AND main=0
+             )
+             SELECT n.bundle,fork_stats.fork_count,fork_stats.fork_hash,
                     COALESCE((SELECT revision FROM conversation_history_revisions
                               WHERE network_id=?1 AND conversation_id=''),0),
                     COALESCE((SELECT revision FROM conversation_history_revisions
                               WHERE network_id=?1 AND conversation_id=?2),0)
-             FROM networks n WHERE n.network_id=?1",
+             FROM networks n CROSS JOIN fork_stats WHERE n.network_id=?1",
             params![network, conversation],
             |row| {
                 Ok((
