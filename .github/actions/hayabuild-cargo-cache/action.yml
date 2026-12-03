@@ -1,0 +1,58 @@
+name: Hayabuild cargo target cache
+description: >-
+  Keep target/ in a tarball on this Hayabuild Mac. CI_CACHE_DIR is a virtio-fs share inside the job
+  VM where rustc truncates objects and rustup hits ENOTTY, so builds stay on the VM disk.
+inputs:
+  mode:
+    description: restore before the build, or save after it
+    required: true
+  name:
+    description: Tarball name, one per build flavour
+    required: true
+  target:
+    description: Rust target triple whose workspace artifacts are dropped before saving
+    default: ''
+outputs:
+  enabled:
+    description: Whether this job runs on a Hayabuild Mac
+    value: ${{ steps.restore.outputs.enabled }}
+runs:
+  using: composite
+  steps:
+    - name: Restore cargo target from this Mac
+      id: restore
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+      run: |
+        [[ -n "${CI_CACHE_DIR:-}" ]] || { echo enabled=false >> "$GITHUB_OUTPUT"; exit 0; }
+        echo enabled=true >> "$GITHUB_OUTPUT"
+        find "$CI_CACHE_DIR" -maxdepth 1 -name 'cargo-*.tar.*' -mmin +180 -delete
+        tarball="$CI_CACHE_DIR/cargo-$NAME-$(rustc -V | shasum | cut -c1-12).tar"
+        echo "HAYABUILD_CARGO_TARBALL=$tarball" >> "$GITHUB_ENV"
+        [[ -f "$tarball" ]] || exit 0
+        tar -xf "$tarball" || rm -rf target
+    # Only main and tags write the tarball that signed release builds restore.
+    - name: Save cargo target on this Mac
+      if: >-
+        inputs.mode == 'save' && env.HAYABUILD_CARGO_TARBALL != '' &&
+        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/ci/hayabuild-cargo-tar')
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        # Workspace crates rebuild on every run; dropping them keeps the tarball from growing per version.
+        # A failed save only warns: the release itself already succeeded.
+        read -ra packages <<< "$(cargo metadata --no-deps --format-version 1 | python3 -B -c 'import json, sys; print(" ".join("-p " + p["name"] for p in json.load(sys.stdin)["packages"]))' || true)"
+        tmp="$(mktemp "$HAYABUILD_CARGO_TARBALL.XXXXXX")"
+        if (( ${#packages[@]} )) &&
+          cargo clean --release ${TARGET:+--target "$TARGET"} "${packages[@]}" &&
+          tar -cf "$tmp" target &&
+          mv -f "$tmp" "$HAYABUILD_CARGO_TARBALL"; then
+          find "$CI_CACHE_DIR" -maxdepth 1 -name "cargo-$NAME-*.tar" ! -name "${HAYABUILD_CARGO_TARBALL##*/}" -delete
+        else
+          rm -f "$tmp"
+          echo '::warning::Could not save the cargo target on this Mac'
+        fi

@@ -36,22 +36,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.source_sha }}', persist-credentials: false}
       - uses: ./.github/actions/setup-rust
-      # CI_CACHE_DIR is a virtio-fs share on Hayabuild: cargo truncates objects and rustup hits
-      # ENOTTY when working in it, so builds stay on the VM disk and only a tarball lives there.
-      - name: Restore cargo target from this Hayabuild Mac
+      - uses: ./.github/actions/hayabuild-cargo-cache
         id: mac-cache
-        if: runner.os == 'macOS'
-        env:
-          APP: ${{ inputs.app }}
-        run: |
-          [[ -n "${CI_CACHE_DIR:-}" ]] || exit 0
-          find "$CI_CACHE_DIR" -maxdepth 1 -name 'cargo-*.tar.*' -mmin +180 -delete
-          tarball="$CI_CACHE_DIR/cargo-$APP-$(rustc -V | shasum | cut -c1-12).tar"
-          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
-          [[ -f "$tarball" ]] || exit 0
-          tar -xf "$tarball" || rm -rf target
+        with: {mode: restore, name: '${{ inputs.app }}'}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: steps.mac-cache.outputs.tarball == ''
+        if: steps.mac-cache.outputs.enabled != 'true'
         with:
           key: ${{ runner.os == 'Windows' && 'windows-static-crt' || '' }}
           # Tag runs restore main's caches but never save: a tag's cache serves only that tag.
@@ -133,22 +122,5 @@ jobs:
           name: native-input-${{ inputs.app }}-${{ inputs.target }}-${{ inputs.source_sha }}-${{ github.run_attempt }}
           path: .artifacts/native-input/*
           if-no-files-found: error
-      # Only main and tags write the tarball that signed release builds restore.
-      - name: Save cargo target on this Hayabuild Mac
-        if: steps.mac-cache.outputs.tarball != '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/ci/hayabuild-cargo-tar')
-        continue-on-error: true
-        env:
-          APP: ${{ inputs.app }}
-          TARGET: ${{ inputs.target }}
-          TARBALL: ${{ steps.mac-cache.outputs.tarball }}
-        run: |
-          # Workspace crates rebuild on every run; dropping them keeps the tarball from growing per version.
-          read -ra packages <<< "$(cargo metadata --no-deps --format-version 1 | "$PY" -B -c 'import json, sys; print(" ".join("-p " + p["name"] for p in json.load(sys.stdin)["packages"]))')"
-          cargo clean --release --target "$TARGET" "${packages[@]}"
-          tmp="$(mktemp "$TARBALL.XXXXXX")"
-          if tar -cf "$tmp" target && mv -f "$tmp" "$TARBALL"; then
-            find "$CI_CACHE_DIR" -maxdepth 1 -name "cargo-$APP-*.tar" ! -name "${TARBALL##*/}" -delete
-          else
-            rm -f "$tmp"
-            echo '::warning::Could not save the cargo target on this Mac'
-          fi
+      - uses: ./.github/actions/hayabuild-cargo-cache
+        with: {mode: save, name: '${{ inputs.app }}', target: '${{ inputs.target }}'}

@@ -146,8 +146,8 @@ def changed_ranges_and_metadata(scratch):
                 arguments.base = None
                 selected = event_plan(arguments)
                 diff.assert_called_with(new_base, pr_head, "pull_request")
-                assert selected == dict(make_plan(paths), coverage_base=new_base, coverage_head=pr_head, coverage_reason="event-range", baseline_run_id=None)
-                assert selected["test_tiers"] == ["fast"]
+                assert selected == dict(make_plan(paths, "pull_request"), coverage_base=new_base, coverage_head=pr_head, coverage_reason="event-range", baseline_run_id=None)
+                assert selected["test_tiers"] == [] and "rust-check" in selected["required_jobs"]
         git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "user.name=CI self-test", "-c", "user.email=ci@example.invalid", "merge", "--quiet", "--no-ff", "--no-edit", pr_head, cwd=directory)
         merge_head = git("rev-parse", "HEAD", cwd=directory).decode().strip()
         environment.update(GITHUB_ACTIONS="true", GITHUB_SHA=merge_head)

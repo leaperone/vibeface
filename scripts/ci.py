@@ -83,7 +83,7 @@ def local_process_modes(paths, full):
     return [mode for mode, _ in LOCAL_PROCESS_RULES if mode in selected]
 
 
-def make_plan(paths, event="pull_request", ref_type="branch", channel="hourly", *, package_policy="standard"):
+def make_plan(paths, event="push", ref_type="branch", channel="hourly", *, package_policy="standard"):
     scopes = set()
     for path in paths:
         scopes.update(primary_scopes(path))
@@ -105,6 +105,8 @@ def scope_plan(scopes, event, ref_type, channel, *, package_policy="standard"):
     ):
         raise ValueError("Invalid CI scopes or scenario")
     extended = event in {"schedule", "workflow_dispatch"} or ref_type == "tag"
+    # Pull requests get lint, types, and builds only; tests and packaging run after merge on main.
+    checks_only = event == "pull_request"
     full = "full" in scopes or extended or event == "merge_group"
     affected = set(DEPENDENTS) if full else scopes & set(DEPENDENTS)
     for crate in tuple(affected):
@@ -117,13 +119,13 @@ def scope_plan(scopes, event, ref_type, channel, *, package_policy="standard"):
     packages = [package for crate, package in CRATES.items() if crate in affected]
     # Mobile behavior tests still live in the Web suite.
     web = full or bool(scopes & {"web", "mobile"}) or bool(affected & {"node", "cli", "control"})
-    web_tests = "web-tests" in scopes and not web
+    web_tests = "web-tests" in scopes and not web and not checks_only
     crypto = web or web_tests
     www = full or "www" in scopes
     mobile = full or "mobile" in scopes
-    desktop = full or "desktop" in scopes or bool(affected & {"client"})
+    desktop = (full or "desktop" in scopes or bool(affected & {"client"})) and not checks_only
     slow = "node" in affected and extended
-    delivery = full or "delivery" in affected or "delivery-acceptance" in scopes
+    delivery = (full or "delivery" in affected or "delivery-acceptance" in scopes) and not checks_only
     platforms = PLATFORMS if "node" in affected and extended and package_policy == "standard" else PLATFORMS[:1]
     plan = {
         "full": full,
@@ -144,16 +146,18 @@ def scope_plan(scopes, event, ref_type, channel, *, package_policy="standard"):
         "node": "node" in affected,
         "delivery": delivery,
         "rust_packages": packages,
-        "test_tiers": (["fast"] if packages else []) + (["slow"] if slow else []),
+        "test_tiers": (["fast"] if packages and not checks_only else []) + (["slow"] if slow else []),
         "package_mode": "node" if "node" in affected and extended else "web",
-        "package_matrix": {"include": list(platforms) if web else []},
+        "package_matrix": {"include": list(platforms) if web and not checks_only else []},
         "npm": channel == "hourly" and "node" in affected and extended and package_policy == "standard",
     }
     required = {"quick-check"}
     if crypto:
         required.add("crypto-web")
     if web:
-        required.update(("web", "package"))
+        required.add("web")
+        if not checks_only:
+            required.add("package")
     if web_tests:
         required.add("web-tests")
     if mobile:
@@ -161,7 +165,9 @@ def scope_plan(scopes, event, ref_type, channel, *, package_policy="standard"):
     if desktop:
         required.add("desktop-check")
     if packages:
-        required.update(("rust-check", "rust-fast"))
+        required.add("rust-check")
+    if "fast" in plan["test_tiers"]:
+        required.add("rust-fast")
     if slow:
         required.add("rust-slow")
     if delivery:
@@ -305,6 +311,7 @@ def write_plan(plan, output=None):
             "mobile": str(plan["mobile"]).lower(),
             "desktop": str(plan["desktop"]).lower(),
             "rust": str(bool(plan["rust_packages"])).lower(),
+            "fast": str("fast" in plan["test_tiers"]).lower(),
             "slow": str("slow" in plan["test_tiers"]).lower(),
             "delivery": str(plan["delivery"]).lower(),
             "source_sha": plan["coverage_head"],
