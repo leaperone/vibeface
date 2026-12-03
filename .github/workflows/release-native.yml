@@ -36,7 +36,21 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.source_sha }}', persist-credentials: false}
       - uses: ./.github/actions/setup-rust
+      # CI_CACHE_DIR is a virtio-fs share on Hayabuild: cargo truncates objects and rustup hits
+      # ENOTTY when working in it, so builds stay on the VM disk and only a tarball lives there.
+      - name: Restore cargo caches from this Hayabuild Mac
+        id: mac-cache
+        if: runner.os == 'macOS'
+        env:
+          APP: ${{ inputs.app }}
+        run: |
+          [[ -n "${CI_CACHE_DIR:-}" ]] || exit 0
+          tarball="$CI_CACHE_DIR/cargo-$APP.tar"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          [[ -f "$tarball" ]] || exit 0
+          tar -xPf "$tarball" || rm -rf target "$CARGO_HOME/registry"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.mac-cache.outputs.tarball == ''
         with:
           key: ${{ runner.os == 'Windows' && 'windows-static-crt' || '' }}
           # Tag runs restore main's caches but never save: a tag's cache serves only that tag.
@@ -69,6 +83,17 @@ jobs:
               "$PY" -B scripts/verify-windows-imports.py "target/$TARGET/release/vibeface.exe"
             fi
           fi
+      - name: Save cargo caches on this Hayabuild Mac
+        if: steps.mac-cache.outputs.tarball != ''
+        env:
+          TARBALL: ${{ steps.mac-cache.outputs.tarball }}
+        run: |
+          if ! tar -cPf "$TARBALL.$$" target "$CARGO_HOME/registry/index" "$CARGO_HOME/registry/cache"; then
+            rm -f "$TARBALL.$$"
+            echo '::warning::Could not save cargo caches on this Mac'
+            exit 0
+          fi
+          mv -f "$TARBALL.$$" "$TARBALL"
       - name: Sign and notarize selected macOS program
         if: runner.os == 'macOS'
         env:
