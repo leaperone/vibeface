@@ -48,6 +48,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(python3 -c 'import json; print(json.load(open("apps/mobile/app.json"))["expo"]["extra"]["releaseVersion"])')" = "$RELEASE_VERSION"
       - run: pnpm install --frozen-lockfile
+      # Hayabuild Macs do not ship CocoaPods; GitHub-hosted images do.
+      - run: command -v pod >/dev/null || brew install cocoapods
       - name: Build generic iOS device archive
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
