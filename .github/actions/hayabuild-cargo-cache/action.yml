@@ -33,7 +33,7 @@ runs:
         echo "HAYABUILD_CARGO_TARBALL=$tarball" >> "$GITHUB_ENV"
         [[ -f "$tarball" ]] || exit 0
         # ponytail: size cap instead of per-lockfile keys; stale dependency artifacts reset once it is hit.
-        if (( $(stat -f %z "$tarball") > 8000000000 )); then rm -f "$tarball"; exit 0; fi
+        if (( $(stat -f %z "$tarball") > 8000000000 )); then rm -f "$tarball" || true; exit 0; fi
         tar -xf "$tarball" || rm -rf target
     # Only main and tags save here; other jobs of this repository on the Mac can still write CI_CACHE_DIR.
     - name: Save cargo target on this Mac
@@ -58,6 +58,6 @@ runs:
           mv -f "$tmp" "$HAYABUILD_CARGO_TARBALL"; then
           find "$CI_CACHE_DIR" -maxdepth 1 -name "cargo-$NAME-*.tar" ! -name "${HAYABUILD_CARGO_TARBALL##*/}" -delete 2>/dev/null || true
         else
-          [[ -z "$tmp" ]] || rm -f "$tmp"
+          [[ -z "$tmp" ]] || rm -f "$tmp" || true
           echo '::warning::Could not save the cargo target on this Mac'
         fi

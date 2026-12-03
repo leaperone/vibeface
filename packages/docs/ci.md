@@ -48,7 +48,7 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 
 ## PR、main 与 merge queue 的核心检查
 
-PR 从目标分支基线与 GitHub 生成的合并快照计算差异；未分类路径仍触发整个工作区的核心检查。下表是 main push 的选择。PR 只运行其中的静态快检、Rust Clippy、Web、Mobile 与门户检查；Rust 快速测试、Desktop 检查、Delivery、Web 独立测试和组包验收留到 main push，PR 的 preflight 在本机运行受影响的项。`main` push 按路径运行核心检查；merge queue 无路径筛选，执行整个工作区的核心检查。
+PR 从目标分支基线与 GitHub 生成的合并快照计算差异；未分类路径仍触发整个工作区的核心检查。下表是 main push 的选择。PR 只运行其中的静态快检、Rust Clippy、浏览器密码学构建、Web、Mobile 与门户检查；Rust 快速测试、Desktop 检查、Delivery、Web 独立测试和组包验收留到 main push，PR 的 preflight 在本机运行受影响的项。`main` push 按路径运行核心检查；merge queue 无路径筛选，执行整个工作区的核心检查。
 
 自动 `main` push 从同仓库 `ci.yml` 最近的成功 main push 运行中选择已验证的祖先提交，以该提交到当前 HEAD 的累计差异选取检查。较早的 Rust 提交被取消或跳过后，后续文档提交仍包含未通过的 Rust 差异。查询只读最近 100 条成功运行，排除当前运行、相同 HEAD、其他分支和事件；无可信祖先、API 失败、无 token 或历史不匹配时选择全部核心检查，绝不退回事件的 `before`。CI 规则文件本身的变化也会选取全部核心检查。
 
