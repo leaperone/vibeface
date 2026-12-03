@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import type { ChangedEvent } from './progress.ts'
 import { absorbPush, behind, catchUpParams, hold, keepsRead, noteNotices, readFinished, settle, type Vector } from './replay.ts'
 
@@ -70,4 +71,10 @@ test('a catch-up check carries the vector alone, so a notice still on its way as
   assert.deepEqual(params, { vector: { a: 3 } })
   seen.a = 4
   assert.deepEqual(params.vector, { a: 3 }, 'a copy, not the live watermark')
+})
+
+test('absorb stays file-local; callers go through settle and absorbPush', () => {
+  const source = readFileSync(new URL('./replay.ts', import.meta.url), 'utf8')
+  assert.equal(/^export function absorb\b/m.test(source), false)
+  assert.match(source, /^function absorb\(/m)
 })

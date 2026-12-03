@@ -321,6 +321,25 @@ fn routine_reply_pages_keep_the_same_scope_truth_as_the_full_projection() -> Res
 }
 
 #[test]
+fn start_cursors_reuse_a_fetched_authority() -> Result<()> {
+    let net = net()?;
+    let origin = store(&net)?;
+    let authority = origin.conversation_history_authority(&net.network, "c")?;
+    for section in vibeface_protocol::history::HistorySection::ALL {
+        assert_eq!(
+            origin.conversation_history_start_cursor(&net.network, "c", section)?,
+            origin.conversation_history_start_cursor_with_authority(
+                &net.network,
+                "c",
+                section,
+                &authority,
+            )?,
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn settings_deletion_invalidates_loaded_history_but_tail_messages_do_not() -> Result<()> {
     let net = net()?;
     let (mut origin, _, schedule) = scheduled_on_both(&net, 60)?;

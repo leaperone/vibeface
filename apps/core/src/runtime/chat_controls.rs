@@ -329,7 +329,12 @@ impl Runtime {
                             .to_owned();
                         history_starts.insert(
                             name,
-                            store.conversation_history_start_cursor(network, scope, section)?,
+                            store.conversation_history_start_cursor_with_authority(
+                                network,
+                                scope,
+                                section,
+                                &history_authority,
+                            )?,
                         );
                     }
                     let works = store.conversation_works_page(network, scope, None, 50)?;
