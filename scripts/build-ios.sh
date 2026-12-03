@@ -153,7 +153,8 @@ PY
   export IOS_SIGNING_TEAM="$team" IOS_SIGNING_PROFILE_UUID="$app_uuid" IOS_SHARE_SIGNING_PROFILE_UUID="$share_uuid" IOS_SIGNING_IDENTITY="$identity"
 fi
 
-"$root/scripts/build-mobile-secure.sh" ios
+# Hayabuild's xcodebuild shim adds -derivedDataPath to every call, which -create-xcframework and -exportArchive reject.
+CI_DERIVED_DATA= "$root/scripts/build-mobile-secure.sh" ios
 cd "$root/apps/mobile"
 npx expo prebuild --platform ios --no-install
 (cd ios && pod install)
@@ -180,7 +181,7 @@ test -d "$extension"
 if (( configured == 4 )); then
   test -e "$app/embedded.mobileprovision"
   test -e "$extension/embedded.mobileprovision"
-  xcodebuild -exportArchive -archivePath "$archive" -exportPath "$root/.artifacts/ios-build/export" -exportOptionsPlist "$private/export-options.plist"
+  CI_DERIVED_DATA= xcodebuild -exportArchive -archivePath "$archive" -exportPath "$root/.artifacts/ios-build/export" -exportOptionsPlist "$private/export-options.plist"
   test -f "$root/.artifacts/ios-build/export/Vibeface.ipa"
 else
   [[ ! -e "$app/embedded.mobileprovision" && ! -e "$extension/embedded.mobileprovision" ]] || {
