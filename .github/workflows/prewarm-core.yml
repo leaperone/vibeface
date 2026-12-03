@@ -1,0 +1,64 @@
+name: Cache / Core release dependencies
+on:
+  # Daily as well: a new stable rustc or an evicted cache needs a writer without a dependency change.
+  schedule:
+    - cron: '40 6 * * *'
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - '**/Cargo.toml'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - scripts/release-rustflags.py
+      - .github/actions/setup-rust/action.yml
+      - .github/workflows/release-native.yml
+      - .github/workflows/prewarm-core.yml
+permissions:
+  contents: read
+concurrency:
+  group: core-release-dependencies
+  cancel-in-progress: false
+jobs:
+  dependencies:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Release / native restores these keys: rust-cache prefixes the job id `build` with `key`.
+          - {runner: windows-2025, target: x86_64-pc-windows-msvc, key: windows-static-crt-build}
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, key: build}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, key: build}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    defaults:
+      run: {shell: bash}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        id: lookup
+        with:
+          shared-key: ${{ matrix.key }}
+          lookup-only: 'true'
+          save-if: 'false'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.lookup.outputs.cache-hit != 'true'
+        with:
+          shared-key: ${{ matrix.key }}
+      - uses: ./.github/actions/msvc-environment
+        if: steps.lookup.outputs.cache-hit != 'true' && runner.os == 'Windows'
+      - name: Build exact Core release dependencies on a miss
+        if: steps.lookup.outputs.cache-hit != 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(rustc -vV | sed -n 's/^host: //p')" == "$TARGET" ]]
+          py="$(command -v python3 || command -v python)"
+          CARGO_ENCODED_RUSTFLAGS="$("$py" -B scripts/release-rustflags.py)"
+          if [[ "$TARGET" == *-windows-msvc ]]; then CARGO_ENCODED_RUSTFLAGS+=$'\x1f-C\x1ftarget-feature=+crt-static'; fi
+          export CARGO_ENCODED_RUSTFLAGS
+          cargo build --release --locked -p vibeface-core --target "$TARGET"

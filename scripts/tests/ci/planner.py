@@ -270,11 +270,15 @@ def planner_matrix():
     assert not make_plan(["apps/core/src/api.rs"])["npm"]
     assert not make_plan(["apps/core/src/api.rs"], channel="stable")["npm"]
     assert not make_plan(["apps/core/src/api.rs"], channel="rc")["npm"]
-    for event in ("pull_request", "push", "merge_group"):
+    for event in ("push", "merge_group"):
         core = make_plan(["Cargo.lock"], event)
         assert core["test_tiers"] == ["fast"] and not core["check_msrv"] and not core["npm"]
         assert core["package_matrix"]["include"] == list(PLATFORMS[:1])
         assert core["package_mode"] == "web" and "rust-check" in core["required_jobs"]
+    pull = make_plan(["Cargo.lock"], "pull_request")
+    assert pull["test_tiers"] == [] and pull["package_matrix"]["include"] == [] and not pull["desktop"] and not pull["delivery"]
+    assert {"rust-check", "web", "mobile-check", "www"} <= set(pull["required_jobs"])
+    assert not {"rust-fast", "package", "desktop-check", "delivery", "web-tests"} & set(pull["required_jobs"])
     for event, ref_type in (("schedule", "branch"), ("workflow_dispatch", "branch"), ("push", "tag")):
         extended = make_plan([], event, ref_type=ref_type)
         assert extended["test_tiers"] == ["fast", "slow"] and extended["check_msrv"] and extended["npm"]

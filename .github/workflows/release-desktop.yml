@@ -41,7 +41,11 @@ jobs:
       - uses: ./.github/actions/native-desktop
       - uses: ./.github/actions/msvc-environment
         if: runner.os == 'Windows'
+      - uses: ./.github/actions/hayabuild-cargo-cache
+        id: mac-cache
+        with: {mode: restore, name: 'desktop-${{ inputs.target }}'}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.mac-cache.outputs.enabled != 'true'
         with:
           key: gpui-native-${{ inputs.target }}
           cache-on-failure: true
@@ -104,3 +108,5 @@ jobs:
           name: desktop-release-${{ inputs.target }}-${{ inputs.source_sha }}-${{ github.run_attempt }}
           path: .artifacts/desktop/*
           if-no-files-found: error
+      - uses: ./.github/actions/hayabuild-cargo-cache
+        with: {mode: save, name: 'desktop-${{ inputs.target }}', target: '${{ inputs.target }}'}

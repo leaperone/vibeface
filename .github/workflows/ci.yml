@@ -46,6 +46,7 @@ jobs:
       mobile: ${{ steps.select.outputs.mobile }}
       desktop: ${{ steps.select.outputs.desktop }}
       rust: ${{ steps.select.outputs.rust }}
+      fast: ${{ steps.select.outputs.fast }}
       slow: ${{ steps.select.outputs.slow }}
       delivery: ${{ steps.select.outputs.delivery }}
       package: ${{ steps.select.outputs.package }}
@@ -281,7 +282,7 @@ jobs:
   rust-fast:
     name: Rust fast tests
     needs: plan
-    if: needs.plan.outputs.rust == 'true'
+    if: needs.plan.outputs.fast == 'true'
     runs-on: ubuntu-24.04
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: '1'

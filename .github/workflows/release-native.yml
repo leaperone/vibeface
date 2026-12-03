@@ -36,7 +36,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.source_sha }}', persist-credentials: false}
       - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/hayabuild-cargo-cache
+        id: mac-cache
+        with: {mode: restore, name: '${{ inputs.app }}'}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.mac-cache.outputs.enabled != 'true'
         with:
           key: ${{ runner.os == 'Windows' && 'windows-static-crt' || '' }}
           # Tag runs restore main's caches but never save: a tag's cache serves only that tag.
@@ -118,3 +122,5 @@ jobs:
           name: native-input-${{ inputs.app }}-${{ inputs.target }}-${{ inputs.source_sha }}-${{ github.run_attempt }}
           path: .artifacts/native-input/*
           if-no-files-found: error
+      - uses: ./.github/actions/hayabuild-cargo-cache
+        with: {mode: save, name: '${{ inputs.app }}', target: '${{ inputs.target }}'}
