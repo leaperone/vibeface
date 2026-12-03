@@ -37,7 +37,7 @@ runs:
     - name: Save cargo target on this Mac
       if: >-
         inputs.mode == 'save' && env.HAYABUILD_CARGO_TARBALL != '' &&
-        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/ci/hayabuild-cargo-tar')
+        (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
       shell: bash
       env:
         NAME: ${{ inputs.name }}
