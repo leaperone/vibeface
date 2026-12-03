@@ -18,7 +18,7 @@ runs:
       run: |
         [[ -n "${CI_CACHE_DIR:-}" ]] || exit 0
         echo "CARGO_HOME=$CI_CACHE_DIR/cargo-home" >> "$GITHUB_ENV"
-        echo "CARGO_TARGET_DIR=$CI_CACHE_DIR/cargo-target-slot-${HAYABUILD_SLOT:-0}" >> "$GITHUB_ENV"
+        [[ -z "${HAYABUILD_SLOT:-}" ]] || echo "CARGO_TARGET_DIR=$CI_CACHE_DIR/cargo-target-slot-$HAYABUILD_SLOT" >> "$GITHUB_ENV"
         echo "$CI_CACHE_DIR/cargo-home/bin" >> "$GITHUB_PATH"
     - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
       with:
