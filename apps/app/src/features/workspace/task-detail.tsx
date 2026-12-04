@@ -14,7 +14,7 @@ import { outcomeUnknown,rawError,workFailure } from "@vibeface/client/lib/errors
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { folderLabels } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
-import { agentLaneLabels,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
+import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
 import { workChecks,type WorkCheck } from "@vibeface/client/workspace/model.ts"
 import { projectName,workApproval } from "@vibeface/client/workspace/questions.ts"
 import type { WorkDetail } from '@vibeface/client/workspace/types.ts'
@@ -25,7 +25,7 @@ import { Bot,ChevronLeft,Circle,CircleAlert,CircleCheck,CircleDot,CircleQuestion
 import { useEffect,useId,useRef,useState,useSyncExternalStore } from "react"
 import { ActionButton } from "./present"
 import { QuestionCard } from "./question-card"
-import { BackOnline,confirmText } from "./task-activity"
+import { BackOnline } from "./task-activity"
 import { InputQueue,WorkspaceInputStatus } from "./workspace-chat"
 
 const tone = (state: string): Tone => state === "failed" ? "danger" : state === "completed" ? "success" : ["waiting", "awaiting_confirmation"].includes(state) ? "warning" : taskActive(state) ? "info" : "neutral"

@@ -4,11 +4,11 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
+import { confirmText, taskAgent } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { mergeConversation, mergeWorkspaceState } from "./records.ts"
 import { mergeConversationSnapshot } from "./history.ts"
-import { taskAgent } from "./labels.ts"
 import type { NodeInfo } from "./types.ts"
 
 const mainScope: SessionScope = { kind: 'main' }
@@ -344,6 +344,15 @@ test("a work waits for confirmation only once its device cannot report it", () =
   assert.equal(confirmReason({ ...running, state: "unverified", outcome: "unverified" }, node(true, true)), "unverified")
   const open = parseOpenWorks({ works: [{ ...work("w1"), conversation_id: "chat" }] })
   assert.deepEqual(workChecks(open, node(false)).map((item) => item.kind === "work" && [item.check_id, item.conversation_id, item.reason]), [["work:w1", "chat", "offline"]])
+})
+
+test("pending check copy names the device and a short cause", () => {
+  assert.equal(confirmText({ reason: "offline", detail: "" }, "Mac"), "Mac 离线")
+  assert.equal(confirmText({ reason: "disconnected", detail: "" }, "Mac"), "Mac 上的 Codex 断开")
+  assert.equal(confirmText({ reason: "unverified", detail: "设备已移除" }, "Mac"), "Mac 已移除")
+  assert.equal(confirmText({ reason: "unverified", detail: "restarted mid-turn" }, "Mac"), "设备重启了")
+  assert.equal(confirmText({ reason: "unverified", detail: "stream closed" }, "Mac"), "连接断了")
+  assert.equal(confirmText({ reason: "unverified", detail: "unknown" }, "Mac"), "结果没法自动确认")
 })
 
 

@@ -3,7 +3,7 @@ import test from "node:test"
 import type { LiveProgress } from "../lib/progress.ts"
 import { mergeProgress } from "../lib/progress.ts"
 import type { ManagerJob, NodeInfo, WorkCard } from "../workspace/types.ts"
-import { activeHandoffs, announced, besideStream, handoffsEqual, pendingOnTheWay, presenceElapsed, presenceMood, presenceOwnRow, presenceTicks, replyConnection, replyDuration, replyPresence } from "./presence.ts"
+import { activeHandoffs, announced, besideStream, emptyHandoffs, handoffsEqual, pendingOnTheWay, presenceElapsed, presenceMood, presenceOwnRow, presenceTicks, replyConnection, replyDuration, replyPresence } from "./presence.ts"
 
 const now = 1_000_000
 type Job = Pick<ManagerJob, "state" | "hold_reason" | "runtime" | "message_id" | "reply_message_id" | "trigger">
@@ -153,6 +153,9 @@ test("activeHandoffs builds read-only inline rows with live steps and calm reass
   assert.equal(offline.items[0].stale, true)
   assert.equal(offline.reassurance, null, "offline strip does not stack a third offline banner")
   assert.equal(handoffsEqual(active, activeHandoffs({ works: [work()], nodes, progress: [nativeLive], online: true, deviceName: () => "Mac Studio", now })), true)
+  const none = activeHandoffs({ works: [], nodes, progress: [], online: true, deviceName: () => "Mac Studio", now })
+  assert.equal(none, emptyHandoffs)
+  assert.deepEqual(emptyHandoffs, { items: [], reassurance: null, needsClock: false })
 })
 
 test("stopping and a lost connection outrank the rest, each saying which side is gone", () => {

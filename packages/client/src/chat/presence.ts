@@ -56,6 +56,8 @@ export type HandoffSummary = {
   needsClock: boolean
 }
 
+export const emptyHandoffs: HandoffSummary = { items: [], reassurance: null, needsClock: false }
+
 /** A running turn this device heard from, then not for this long, is quiet rather than thinking. */
 const QUIET_AFTER_MS = 60_000
 /** The clock stays hidden for a wait shorter than this. */
@@ -322,6 +324,7 @@ export function activeHandoffs(input: {
       since: work.dispatched_at_ms ?? null,
     })
   }
+  if (!items.length) return emptyHandoffs
   const hasAway = items.some((item) => item.away)
   const hasLongActive = items.some((item) => item.active && item.since != null && input.now - item.since >= REASSURE_AFTER_MS)
   // When this device itself is offline, each row already marks stale and the composer shows the offline bar; skip a third notice.

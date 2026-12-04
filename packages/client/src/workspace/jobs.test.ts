@@ -67,7 +67,7 @@ test('job state groups name real states, and chat screens use the shared chat he
   assert.equal(inJobGroup('replying', 'running'), true)
   assert.equal(inJobGroup('replying', 'queued'), false)
   const root = fileURLToPath(new URL('../../../../', import.meta.url))
-  const chatSources = ['apps/mobile/app/b/[botId].tsx', 'apps/mobile/src/data/live.tsx', 'apps/mobile/src/data/cached.ts', 'apps/mobile/src/features/chat', 'apps/app/src/features/chat', 'apps/app/src/features/workspace/question-card.tsx', 'apps/app/src/components/arc/conversation-thread.tsx']
+  const chatSources = ['apps/mobile/app/b/[botId].tsx', 'apps/mobile/src/data/live.tsx', 'apps/mobile/src/data/cached.ts', 'apps/mobile/src/features/chat', 'apps/app/src/features/chat', 'apps/app/src/features/workspace/question-card.tsx', 'apps/app/src/features/workspace/task-activity.tsx', 'apps/app/src/components/arc/conversation-thread.tsx']
   const files = (path: string): string[] => statSync(join(root, path)).isDirectory() ? readdirSync(join(root, path)).flatMap((name) => files(join(path, name))) : /\.tsx?$/.test(path) && !path.endsWith('.test.ts') ? [path] : []
   const canonical = [
     { rule: 'job state lists come from jobGroups', pattern: /\[[^\]]*['"][a-z_]+['"][^\]]*\]\s*\.includes\(\s*job\.state\s*\)|\b(busyStates|streamingStates)\b/ },
@@ -82,6 +82,8 @@ test('job state groups name real states, and chat screens use the shared chat he
     { rule: 'missing quote copy comes from quoteMissing', pattern: /原消息不在已加载的记录里/ },
     { rule: 'browser takeover copy comes from browserTakeoverHint', pattern: /请在运行设备的浏览器中完成操作/ },
     { rule: 'bulk ignore confirm delay comes from bulkIgnoreConfirmAfterMs', pattern: /CONFIRM_ARMS_AFTER_MS/ },
+    { rule: 'pending check copy comes from confirmText', pattern: /`\$\{device\} 离线`/ },
+    { rule: 'empty handoff summary comes from emptyHandoffs', pattern: /items:\s*\[\],\s*reassurance:\s*null,\s*needsClock:\s*false/ },
   ]
   const offenders = chatSources.flatMap(files).flatMap((path) => {
     const source = readFileSync(join(root, path), 'utf8')
