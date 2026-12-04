@@ -181,7 +181,10 @@ function inbox(signal: AbortSignal | undefined, timeoutMs: number, onClose: (err
 async function socketCarrier(url: string, connect: string | null, signal: AbortSignal | undefined, onClose: (error: Error) => void, timeoutMs: number, onQueued?: (position: number) => void): Promise<Carrier> {
   // React Native sends its default native Origin; the public Node only allows the official app origin.
   const WebSocketWithOptions = WebSocket as unknown as new (url: string, protocols?: string | string[], options?: unknown) => WebSocket
-  const socket = new WebSocketWithOptions(url, undefined, { headers: { origin: 'https://app.vibeface.dev' } })
+  const navigator = globalThis.navigator
+  const socket = navigator && 'product' in navigator && navigator.product === 'ReactNative'
+    ? new WebSocketWithOptions(url, [], { headers: { origin: 'https://app.vibeface.dev' } })
+    : new WebSocket(url)
   socket.binaryType = 'arraybuffer'
   const frames = inbox(signal, timeoutMs, onClose, () => socket.close(), onQueued)
   socket.addEventListener('message', (event: MessageEvent) => {
