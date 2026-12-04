@@ -29,7 +29,8 @@ import { listTime } from '@/lib/time'
 import { useRun } from '@/lib/use-run'
 import { cn } from '@/lib/utils'
 import { mobilePlatform } from '@/platform'
-import type { BotRecord } from '@vibeface/client/workspace/types.ts'
+import type { BotRecord, SessionDigest } from '@vibeface/client/workspace/types.ts'
+import { activeSessionDigestForBot, sessionDigestPreview } from '@vibeface/client/workspace/model.ts'
 
 // A bot lifted to the top by a new message, or rows closing over the 待处理 card, glide instead of jumping.
 const Item = withUniwind(Animated.View)
@@ -67,6 +68,7 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
     contentContainerStyle={sidebar ? { paddingTop: insets.top, paddingBottom: insets.bottom + 32 } : { minHeight }}
     CellRendererComponent={Cell} ItemSeparatorComponent={Separator} onViewableItemsChanged={onViewable}
     renderItem={({ item: bot }) => <BotRow bot={bot} mood={botMood(bot, workspace, shared)} primary={workspace.primary === bot.conversation_id} unread={workspace.unread[bot.conversation_id] ?? 0}
+      digest={activeSessionDigestForBot(shared?.sessionDigests ?? [], bot.conversation_id)}
       time={bot.last_message ? listTime(bot.last_message.created_at_ms, now) : undefined} active={active(`/b/${bot.bot_id}`)} replace={replace} still={!shown.has(bot.bot_id)} />}
     ListHeaderComponent={<>
     {sidebar ? <>
@@ -137,12 +139,13 @@ function NotifyTip() {
   </Item>
 }
 
-const BotRow = memo(function BotRow({ bot, mood, primary, still, ...row }: { bot: BotRecord; mood: Mood; primary: boolean; unread: number; time?: string; active: boolean; replace: boolean; still: boolean }) {
+const BotRow = memo(function BotRow({ bot, mood, primary, still, digest, ...row }: { bot: BotRecord; mood: Mood; primary: boolean; unread: number; digest: SessionDigest | null; time?: string; active: boolean; replace: boolean; still: boolean }) {
   const last = bot.last_message
+  const preview = digest ? sessionDigestPreview(digest) : last ? `${last.role === 'user' ? '你：' : ''}${last.text}` : '还没有消息'
   return <Row {...row} href={`/b/${bot.bot_id}`} avatar={<BotFace bot={bot} mood={mood} size={44} still={still} />} name={bot.name}
     mark={primary ? <Icon as={Star} className="size-3.5 fill-muted text-muted" /> : null}
     label={[bot.name, primary ? '主 Bot' : '', moodLabel[mood]].filter(Boolean).join('，')}
-    preview={last ? `${last.role === 'user' ? '你：' : ''}${last.text}` : '还没有消息'} />
+    preview={preview} />
 })
 
 function Row({ href, replace, active, avatar, name, mark, label, preview, unread, time }: { href: Href; replace: boolean; active: boolean; avatar: ReactNode; name: string; mark?: ReactNode; label?: string; preview: string; unread: number; time?: string }) {

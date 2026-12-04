@@ -96,3 +96,6 @@ CREATE INDEX `skills_history` ON `skills` (`network_id`, `skill_id`) WHERE skill
 CREATE INDEX `scheduler_jobs_context` ON `scheduler_jobs` (`conversation_id`, json_extract(detail,'$.into.attempt_id'), `sequence`) WHERE state IN ('steering','steered');
 CREATE INDEX `workspace_assignments_work` ON `workspace_assignments_lookup` (`network_id`, `work_id`, `created_at_ms`, `assignment_id`) WHERE work_id IS NOT NULL;
 CREATE INDEX `events_input_identity` ON `events` (`network_id`, `subject`) WHERE kind = 'input_posted';
+CREATE TABLE `session_digests` (`network_id` text NOT NULL, `node` text NOT NULL, `provider` text NOT NULL, `session_id` text NOT NULL, `conversation_id` text NULL, `work_id` text NULL, `status` text NOT NULL, `goal` text NOT NULL, `phase` text NOT NULL, `progress` text NOT NULL, `blockers` text NOT NULL, `workspace_label` text NOT NULL, `source_cursor` text NOT NULL DEFAULT '', `revision` integer NOT NULL DEFAULT 1, `updated_at_ms` integer NOT NULL, PRIMARY KEY (`network_id`, `node`, `provider`, `session_id`));
+CREATE INDEX `session_digests_conversation` ON `session_digests` (`network_id`, `conversation_id`, `updated_at_ms`) WHERE conversation_id IS NOT NULL;
+CREATE INDEX `session_digests_updated` ON `session_digests` (`network_id`, `updated_at_ms`);

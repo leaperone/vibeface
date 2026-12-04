@@ -818,6 +818,7 @@ impl Runtime {
         event: HookEvent,
         schema: Option<HookRequest>,
     ) -> Result<Value> {
+        self.record_hook_digest(&event).await;
         match event.hold {
             Some(kind) => self.hold_request(event, kind, schema).await,
             None => self.queue_event(event, None).await,
@@ -1892,7 +1893,10 @@ impl Runtime {
             }
             _ => {}
         }
+        let digest_cwd = entry.cwd.clone();
         trim_threads(&mut threads);
+        drop(threads);
+        self.record_app_server_digest(event, &digest_cwd);
     }
 
     pub(super) fn start_triage(self: &Arc<Self>) {
@@ -1947,6 +1951,18 @@ impl Runtime {
             }
         }) {
             tracing::debug!(%error, "session scan worker skipped while the Node is shutting down");
+        }
+        let node = self.clone();
+        if let Err(error) = self.background_tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loop {
+                if let Err(error) = node.scan_session_digests().await {
+                    tracing::debug!(%error, "session digest scan failed");
+                }
+                tokio::time::sleep(super::session_digests::DIGEST_SCAN_EVERY).await;
+            }
+        }) {
+            tracing::debug!(%error, "session digest worker skipped while the Node is shutting down");
         }
     }
 
@@ -2800,11 +2816,10 @@ impl Runtime {
             .fold(false, |found, t| net::same_token(&t.hash, &hash) | found)
     }
 
-    pub(super) async fn questions(&self, access: &Access) -> Result<Value> {
+    pub(super) async fn questions(&self, access: &Access, input: &Value) -> Result<Value> {
         let network = access.network_id().to_owned();
         let (questions, dismissed_questions) = self
-            .store
-            .read("triage.questions", move |store| {
+            .read_display(access, input, "triage.questions", move |store| {
                 Ok((
                     store.unanswered_questions(&network)?,
                     store.dismissed_inbox_questions(&network)?,

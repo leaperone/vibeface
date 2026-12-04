@@ -144,3 +144,11 @@ test('terminal records see the last delta before paint and a switch cancels the 
   t.mock.timers.tick(50)
   assert.deepEqual(painted, [['one two'], []])
 })
+
+test('session_digest pushes stay typed without triggering workspace invalidation', () => {
+  const digest = { network_id: 'net', node: 'node-a', provider: 'codex', session_id: 's1', status: 'running', goal: 'Fix sync', phase: 'Testing', progress: [], blockers: '', workspace_label: 'vibeface', revision: 1, updated_at_ms: 100 }
+  const parsed = parseChanged({ type: 'session_digest', conversation_id: 'conv-1', digest })
+  assert.deepEqual(parsed, { type: 'session_digest', conversation_id: 'conv-1', digest })
+  const existing = mergeProgress([], manager(1, { type: 'text_delta', text: 'live' }))
+  assert.equal(mergeProgress(existing, parsed), existing)
+})

@@ -61,6 +61,7 @@ const DERIVED_TABLES: &[&str] = &[
     "conversation_history_revisions",
     "workspace_tasks_lookup",
     "workspace_assignments_lookup",
+    "session_digests",
 ];
 const DERIVED_INDEXES: &[(&str, &str)] = &[
     ("events", "events_input_identity"),
@@ -91,6 +92,8 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
     ("memories", "memories_history"),
     ("skills", "skills_history"),
     ("workspace_assignments_lookup", "workspace_assignments_work"),
+    ("session_digests", "session_digests_conversation"),
+    ("session_digests", "session_digests_updated"),
 ];
 
 // The new covering indexes or existing primary keys already serve these prefixes.

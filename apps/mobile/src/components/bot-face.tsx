@@ -116,7 +116,7 @@ export function BotFace({ bot, mood, size, still }: { bot: FaceBot; mood: Mood; 
  * other bot has only the list's busy state, read from the device serving the list.
  */
 export function botMood(bot: BotRecord, workspace: Workspace, live: ReturnType<typeof useLive>): Mood {
-  const chat = workspace.conversations[bot.conversation_id]
+  const chat = live?.conversationId === bot.conversation_id ? workspace.conversations[bot.conversation_id] : undefined
   const busy = !chat ? bot.busy : !chat.replying ? null : chat.messages.some((message) => message.state === 'streaming') ? 'replying' : 'thinking'
   const owner = live?.conversationId === bot.conversation_id ? live.data?.conversation?.owner : undefined
   return moodOf({

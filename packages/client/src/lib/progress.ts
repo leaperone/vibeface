@@ -15,6 +15,7 @@ export type ChangedEvent =
   | { type: 'resync' }
   | { type: 'invalidate'; conversation_id?: string }
   | { type: 'records'; conversation_id: string; value: Record<string, unknown> }
+  | { type: 'session_digest'; conversation_id?: string; digest: Record<string, unknown> }
   | ManagerProgressEvent | NativeProgressEvent
 type LiveProgressFields = {
   key: string; conversation_id: string
@@ -56,6 +57,9 @@ export function parseChanged(value: unknown): ChangedEvent {
     if (!isRecord(value)) return { type: 'invalidate' }
     if (value.type === 'resync') return { type: 'resync' }
     if (value.type === 'records') return { type: 'records', conversation_id: requiredText(value.conversation_id), value }
+    if (value.type === 'session_digest' && isRecord(value.digest)) {
+      return { type: 'session_digest', ...(typeof value.conversation_id === 'string' ? { conversation_id: value.conversation_id } : {}), digest: value.digest }
+    }
     if (value.type === 'changed' && typeof value.conversation_id === 'string') return { type: 'invalidate', conversation_id: value.conversation_id }
     if (value.type !== 'manager_progress' && value.type !== 'native_progress') return { type: 'invalidate' }
     const conversation_id = requiredText(value.conversation_id), progress = parseProgress(value.progress)
@@ -67,7 +71,7 @@ export function parseChanged(value: unknown): ChangedEvent {
 }
 
 export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now = Date.now()): LiveProgress[] {
-  if (event.type === 'resync' || event.type === 'invalidate' || event.type === 'records') return previous
+  if (event.type === 'resync' || event.type === 'invalidate' || event.type === 'records' || event.type === 'session_digest') return previous
   const key = event.type === 'manager_progress'
     ? JSON.stringify(['manager', event.conversation_id, event.source_node, event.trigger])
     : JSON.stringify(['native', event.conversation_id, event.target_node, event.work_id])

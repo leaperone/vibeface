@@ -243,7 +243,7 @@ macro_rules! business_commands {
     }
 }
 business_commands! {
-    Nodes("nodes") => (Read, AuthoritativeWriter, None);
+    Nodes("nodes") => (Read, CommittedDisplay, None);
     Conversations("conversations") => (Read, CommittedDisplay, None);
     CreateConversation("create_conversation") => (Ordered, AuthoritativeWriter, None);
     Conversation("conversation") => (Ordered, AuthoritativeWriter, Observe);
@@ -264,8 +264,8 @@ business_commands! {
     UploadAttachment("upload_attachment") => (Ordered, AuthoritativeWriter, None);
     InterruptWork("interrupt_work") => (Control, AuthoritativeWriter, None);
     CodexState("codex_state") => (Ordered, AuthoritativeWriter, None);
-    Bots("bots") => (Read, AuthoritativeWriter, None);
-    Questions("questions") => (Read, AuthoritativeWriter, None);
+    Bots("bots") => (Read, CommittedDisplay, None);
+    Questions("questions") => (Read, CommittedDisplay, None);
     Answer("answer") => (Ordered, AuthoritativeWriter, None);
     CreateBot("create_bot") => (Ordered, AuthoritativeWriter, None);
     DeleteBot("delete_bot") => (Ordered, AuthoritativeWriter, None);
@@ -280,6 +280,7 @@ business_commands! {
     DismissUnanswered("dismiss_unanswered") => (Ordered, AuthoritativeWriter, None);
     Resolve("resolve") => (Ordered, AuthoritativeWriter, None);
     Notifications("notifications") => (Read, CommittedDisplay, None);
+    SessionDigests("session_digests") => (Read, CommittedDisplay, None);
     RegisterPush("register_push") => (Ordered, AuthoritativeWriter, None);
     UnregisterPush("unregister_push") => (Ordered, AuthoritativeWriter, None);
     DismissWork("dismiss_work") => (Ordered, AuthoritativeWriter, None);
@@ -383,6 +384,12 @@ mod tests {
                 SessionEffect::None,
             ),
             (
+                "session_digests",
+                Lane::Read,
+                ReadConsistency::CommittedDisplay,
+                SessionEffect::None,
+            ),
+            (
                 "workspace_command_receipt",
                 Lane::Read,
                 ReadConsistency::AuthoritativeWriter,
@@ -421,7 +428,19 @@ mod tests {
             (
                 "nodes",
                 Lane::Read,
-                ReadConsistency::AuthoritativeWriter,
+                ReadConsistency::CommittedDisplay,
+                SessionEffect::None,
+            ),
+            (
+                "bots",
+                Lane::Read,
+                ReadConsistency::CommittedDisplay,
+                SessionEffect::None,
+            ),
+            (
+                "questions",
+                Lane::Read,
+                ReadConsistency::CommittedDisplay,
                 SessionEffect::None,
             ),
             (

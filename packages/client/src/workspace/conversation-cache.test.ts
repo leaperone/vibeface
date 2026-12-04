@@ -63,22 +63,24 @@ test('network, device and conversation keys isolate equal IDs and scoped clearin
 
 test('corrupt JSON, invalid timestamps, identity mismatches, stale revisions and invalid payloads never become display records', () => {
   const valid = { ...key('A'), savedAt: 0, revision: 1, payload: snapshot() }
+  const validSize = new TextEncoder().encode(JSON.stringify(valid)).length
+  const validIndex = JSON.stringify([[0, 1, scope.networkId, scope.deviceId, 'A', 0, validSize]])
   const shown = (index: string, value: unknown = valid) => {
     const local = storage()
     local.setItem(conversationSlotKey(0), typeof value === 'string' ? value : JSON.stringify(value))
     local.setItem(conversationCacheStorageKey, index)
     return createConversationCache({ storage: local }).read(key('A'))
   }
-  assert.equal(shown('[[0,1]]')?.savedAt, 0)
-  for (const index of ['{', '{}', '[[0]]', '[[-1,1]]', '[[0.5,1]]', '[[0,"1"]]', '[[0,2]]']) assert.equal(shown(index), null)
+  assert.equal(shown(validIndex)?.savedAt, 0)
+  for (const index of ['{', '{}', '[[0]]', '[[0,1]]', '[[-1,1,"network","phone","A",0,10]]', '[[0.5,1,"network","phone","A",0,10]]', '[[0,"1","network","phone","A",0,10]]', '[[0,2,"network","phone","A",0,10]]', '[[0,1,"network","phone","A",-1,10]]', '[[0,1,"network","phone","A",0,0]]']) assert.equal(shown(index), null)
   for (const value of ['{', 'null', '', { ...valid, savedAt: -1 }, { ...valid, payload: snapshot('B') }, { ...valid, payload: { ...snapshot(), history: {} } }, { ...valid, revision: 2 }, { ...valid, revision: undefined }]) {
-    assert.equal(shown('[[0,1]]', value), null)
+    assert.equal(shown(validIndex, value), null)
   }
   const local = storage(), cache = createConversationCache({ storage: local })
   cache.save({ ...key('A'), payload: snapshot() })
   const good: unknown = JSON.parse(local.getItem(conversationCacheStorageKey) ?? 'null')
   assert.ok(Array.isArray(good))
-  local.setItem(conversationCacheStorageKey, JSON.stringify([null, {}, [7, 1], ...good]))
+  local.setItem(conversationCacheStorageKey, JSON.stringify([null, {}, [7, 1, scope.networkId, scope.deviceId, 'missing', 1, 10], ...good]))
   assert.equal(cache.all(scope).length, 1)
   assert.throws(() => cache.save({ ...key('A'), payload: snapshot('B') }))
 })
@@ -112,7 +114,7 @@ test('a save writes only its own conversation and the small index; replaced and 
   assert.deepEqual(writes.map(([name, value]) => [name, value.includes('B-new'), /[AC]-text/.test(value)]), [
     [conversationSlotKey(3), true, false], [conversationCacheStorageKey, false, false], [conversationSlotKey(1), false, false],
   ])
-  assert.ok((local.getItem(conversationCacheStorageKey) ?? '').length < 100)
+  assert.ok((local.getItem(conversationCacheStorageKey) ?? '').length < 256)
   assert.equal(local.getItem(conversationSlotKey(1)), '')
   assert.deepEqual(createConversationCache({ storage: local }).all(scope).map((item) => [item.conversationId, item.payload.messages[0]?.message_id]), [['A', 'A-text'], ['C', 'C-text'], ['B', 'B-new']])
   cache.clear(scope)
@@ -149,10 +151,33 @@ test('another cache instance keeps unchanged snapshots and rereads only the conv
   assert.equal(reader.read(key('B'))?.payload.messages[0]?.message_id, 'B-new')
   const counted = { getItem: (name: string) => { reads.push(name); return local.getItem(name) }, setItem: local.setItem }
   const owner = createConversationCache({ storage: counted }), sibling = createConversationCache({ storage: counted })
+  assert.equal(owner.read(key('B'))?.payload.messages[0]?.message_id, 'B-new')
   owner.save({ ...key('C'), payload: snapshot('C') })
   reads.length = 0
   assert.deepEqual(sibling.all(scope).map((item) => item.conversationId), ['B', 'C'])
   assert.deepEqual(reads, [conversationCacheStorageKey], 'instances over the same storage reuse each other\'s parsed copies')
+})
+
+test('cold read, stats and save decode only the targeted slot instead of every cached conversation', () => {
+  const local = storage()
+  const writer = createConversationCache({ storage: local })
+  for (const id of ['A', 'B', 'C']) writer.save({ ...key(id), payload: snapshot(id, { messages: [message(`${id}-body`)] }) })
+  const reads: string[] = []
+  const cold = createConversationCache({
+    storage: {
+      getItem: (name) => { reads.push(name); return local.getItem(name) },
+      setItem: local.setItem,
+    },
+  })
+  assert.deepEqual(cold.keys(scope), ['A', 'B', 'C'])
+  assert.equal(cold.stats(scope).conversations, 3)
+  assert.deepEqual(reads, [conversationCacheStorageKey, conversationCacheStorageKey], 'keys and stats read only the lightweight index')
+  reads.length = 0
+  assert.equal(cold.read(key('B'))?.payload.messages[0]?.message_id, 'B-body')
+  assert.deepEqual(reads, [conversationCacheStorageKey, conversationSlotKey(1)], 'read touches only the target slot')
+  reads.length = 0
+  cold.save({ ...key('C'), payload: snapshot('C', { messages: [message('C-updated')] }) })
+  assert.deepEqual(reads, [conversationCacheStorageKey], 'save updates index and evictions without reading untouched slots')
 })
 
 test('a failed disk write retains bounded in-memory conversations for immediate switching', () => {

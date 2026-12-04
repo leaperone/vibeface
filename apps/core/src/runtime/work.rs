@@ -135,6 +135,9 @@ impl Runtime {
             self.drop_stop(work_id).await?;
         }
         self.publish_changed(network, &record.conversation, Changed::Work(work_id));
+        if !quiet || !record.progress.is_empty() {
+            self.record_work_digest(network, &record).await;
+        }
         if receipt.is_some() {
             self.wake_scheduler()?;
         }

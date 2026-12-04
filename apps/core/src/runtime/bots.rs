@@ -58,43 +58,37 @@ impl Runtime {
         Ok(json!({"bot":bot}))
     }
 
-    pub(super) async fn bots(&self, access: &Access) -> Result<Value> {
+    pub(super) async fn bots(&self, access: &Access, input: &Value) -> Result<Value> {
         ensure!(
             access.is_user(),
             "Bot definitions are unavailable to Agent tokens"
         );
-        let state = self.membership_state().await?;
-        ensure!(
-            state.genesis.network_id == access.network_id(),
-            "wrong personal network"
-        );
-        let (bots, mut last, mut busy, primary, successor) = {
-            let (network, allowed_scope, local) = (
+        let (bots, mut last, mut busy, primary, successor, session_digests) = {
+            let (network, allowed_scope) = (
                 access.network_id().to_owned(),
                 access.conversation_id().map(str::to_owned),
-                self.identity.device_id()?,
             );
-            self.store
-                .call("bots.list", move |store| {
-                    store.authorize_node(&network, &local)?;
-                    let bots = store
-                        .bots(&network)?
-                        .into_iter()
-                        .filter(|bot| {
-                            allowed_scope
-                                .as_ref()
-                                .is_none_or(|scope| scope == &bot.conversation_id)
-                        })
-                        .collect::<Vec<_>>();
-                    Ok((
-                        bots,
-                        store.last_messages(&network)?,
-                        store.busy_conversations()?,
-                        store.primary_bot(&network)?,
-                        store.primary_successor(&network)?,
-                    ))
-                })
-                .await?
+            self.read_display(access, input, "bots.list", move |store| {
+                let bots = store
+                    .bots(&network)?
+                    .into_iter()
+                    .filter(|bot| {
+                        allowed_scope
+                            .as_ref()
+                            .is_none_or(|scope| scope == &bot.conversation_id)
+                    })
+                    .collect::<Vec<_>>();
+                let digests = store.list_session_digests(&network, allowed_scope.as_deref(), 40)?;
+                Ok((
+                    bots,
+                    store.last_messages(&network)?,
+                    store.busy_conversations()?,
+                    store.primary_bot(&network)?,
+                    store.primary_successor(&network)?,
+                    digests,
+                ))
+            })
+            .await?
         };
         let bots: Vec<_> = bots
             .into_iter()
@@ -107,7 +101,9 @@ impl Runtime {
                 value
             })
             .collect();
-        Ok(json!({"bots":bots,"primary":primary,"successor":successor}))
+        Ok(
+            json!({"bots":bots,"primary":primary,"successor":successor,"session_digests":session_digests}),
+        )
     }
 
     /// The user pauses, resumes or deletes a schedule; the scheduler reads the projection, so a

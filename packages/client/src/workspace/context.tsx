@@ -19,6 +19,7 @@ import {
   parseBot, parseBots, parseCreateBot, parsePrimary, parsePendingBot, record,
   parseArtifactPage, parseBinaryPage, parseWriteStatus, parseQuestions, parseQuestionInbox, parseAnswer, parseOpenWorks, parseRecords, attachmentName, signedOrder, attachmentLimit,
   parseInputReceipt, parseInputNotSaved, parsePendingMessage, parseScopeContext, parseWorkDetail, parseWorkspaceCommand, parseWorkspaceCommandResult, parseWorkspaceCommandNotSaved, parseWorkspaceHistory, parseWorkspaceState,
+  parseSessionDigest, parseSessionDigests, mergeSessionDigest,
 } from "./model.ts"
 import type { Attachment } from "../chat/types.ts"
 import type { Avatar } from "../avatar/face.ts"
@@ -35,7 +36,7 @@ import { networkKey, newId, storageOf } from "./storage.ts"
 import type {
   HistorySection, AnswerResult, ConversationPayload, MemoryBase, MemoryControlResult, NodeInfo, NodeReportSnapshot, NotificationRecord, PendingAnswer, Question,
   PendingMessage, WorkspaceView, BotRecord, CreateBotRequest, PendingBot, BotProject, PendingCheck, WriteState, WriteStatus, OpenWork, ScheduleAction,
-  InputControlAction, InputOptions, InputReceipt, InputNotSaved, InputTarget, WorkDetailWork, WorkspaceCommand, WorkspaceCommandResult, WorkspaceCommandNotSaved, WorkspaceDomainState, WorkspaceFilter,
+  InputControlAction, InputOptions, InputReceipt, InputNotSaved, InputTarget, SessionDigest, WorkDetailWork, WorkspaceCommand, WorkspaceCommandResult, WorkspaceCommandNotSaved, WorkspaceDomainState, WorkspaceFilter,
 } from "./types.ts"
 import { isMainNotification, isReplyEnded, isSessionNotification, isTerminalJobState } from "./types.ts"
 
@@ -176,6 +177,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const [bots, setBots] = useState<BotRecord[]>([])
   const botsRef = useRef<BotRecord[]>([])
   botsRef.current = bots
+  const [sessionDigests, setSessionDigests] = useState<SessionDigest[]>([])
   const [primary, setPrimary] = useState<string | null>(null)
   const [pendingBot, setPendingBot] = useState<PendingBot | null>(null)
   const [refreshing, setRefreshing] = useState(false)
@@ -252,7 +254,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     nodeRequest.current = { connection, generation: connectionGeneration, checkingConnections: checkConnections, read }
     return read
   }, [connection, connectionGeneration, current])
-  const readMethods = new Set(['message_search', 'conversation_history', 'conversation', 'bots', 'nodes', 'notifications', 'questions', 'open_works', 'write_status', 'workspace_state', 'workspace_history', 'work_detail', 'scope_context', 'read_artifact', 'logs', 'history'])
+  const readMethods = new Set(['message_search', 'conversation_history', 'conversation', 'bots', 'nodes', 'notifications', 'questions', 'open_works', 'write_status', 'workspace_state', 'workspace_history', 'work_detail', 'scope_context', 'read_artifact', 'logs', 'history', 'session_digests'])
   async function rpc(method: string, params?: Record<string, unknown>, sideEffectGuard?: () => void) {
     requireCurrent()
     if (!readMethods.has(method)) {
@@ -636,6 +638,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       botsRef.current = nextBots
       dismissedQuestionsRef.current = nextDismissedQuestions
       setNotifications(nextNotifications); setBots(nextBots); setPrimary(parsePrimary(rawBots)); setWriteState(parseWriteStatus(rawWrite)); setQuestions(nextQuestions); setDismissedQuestions(nextDismissedQuestions); setOpenWorks(openWorksRef.current)
+      if (record(rawBots).session_digests !== undefined) setSessionDigests(parseSessionDigests(rawBots))
       if (botCreationRef.current && nextBots.some((item) => item.bot_id === botCreationRef.current?.bot_id)) clearPendingBot()
       notificationsRef.current = nextNotifications
       if (platform.explicitMessageRead && viewRef.current === 'chat' && platform.foreground()) {
@@ -716,6 +719,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     requireCurrent()
     const next = parseBots(rawBots)
     botsRef.current = next; setBots(next); setPrimary(parsePrimary(rawBots))
+    if (record(rawBots).session_digests !== undefined) setSessionDigests(parseSessionDigests(rawBots))
     if (id === activeId.current && sameRead()) await readConversation(id)
     else if (id === activeId.current) scheduleRefresh()
   }
@@ -885,6 +889,11 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       if (!current()) return
       const track = (read: Promise<void>) => { pushReads.current += 1; read.catch(() => scheduleRefresh()).finally(() => { pushReads.current -= 1 }) }
       if (event.type === "records") { track(applyRecords(event.value)); return }
+      if (event.type === "session_digest") {
+        const parsed = parseSessionDigest(event.digest)
+        if (parsed) setSessionDigests((previous) => mergeSessionDigest(previous, parsed))
+        return
+      }
       if (event.type === "resync") { scheduleRefresh(); return }
       if (event.type === "invalidate") {
         if (event.conversation_id === undefined) scheduleRefresh()
@@ -1009,6 +1018,13 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     workspaceStateRef.current = mergeWorkspaceState(previous, next, scoped)
     workspaceSource.current = { connection, generation: connectionGeneration }
     setWorkspaceState(workspaceStateRef.current)
+  }
+  const readSessionDigests = async (filter: { conversation_id?: string; limit?: number } = {}) => {
+    requireCurrent()
+    const next = parseSessionDigests(await rpc('session_digests', filter))
+    requireCurrent()
+    if (filter.conversation_id === undefined) setSessionDigests(next)
+    return next
   }
   const readWorkspaceState = async (filter: WorkspaceFilter = {}) => {
     requireCurrent()
@@ -1605,7 +1621,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       viewRef.current = next; setView(next); clearMessages()
       if (next === "chat") scheduleRefresh()
       else { onScreen.current = null; setFresh(new Set<string>()) }
-    }, nodes, nodesRead: nodeReport !== null, nodeReport, refreshNodes, conversationId, data: visibleData, dataOrigin: visibleOrigin, conversationLoading, conversationError, refreshConversation, markMessagesRead, fresh, notifications, ignoredNotifications, questions, dismissedQuestions, openWorks, answered, pendingAnswers, bots, primary, selectedBot, pendingBot,
+    }, nodes, nodesRead: nodeReport !== null, nodeReport, refreshNodes, conversationId, data: visibleData, dataOrigin: visibleOrigin, conversationLoading, conversationError, refreshConversation, markMessagesRead, fresh, notifications, ignoredNotifications, questions, dismissedQuestions, openWorks, answered, pendingAnswers, bots, sessionDigests, readSessionDigests, primary, selectedBot, pendingBot,
     historyLoading, loadHistory, cancelHistory, refreshing, incomplete, chatSlot, pendingMessages, messageBusy, canSaveMessages, liveProgress, interrupted,
     readNotificationRecord: async (expected: { notification_id: string; conversation_id: string; target: InputTarget }) => {
       requireCurrent()

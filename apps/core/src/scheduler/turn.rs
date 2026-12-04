@@ -508,7 +508,7 @@ impl TurnAttempt {
         if let Some(fresh) = &mut fresh_history {
             fresh.pending_blobs = pending;
         }
-        let (works, dispatches, mut bot, memories, schedule, pending_checks) = {
+        let (works, dispatches, mut bot, memories, session_digests, schedule, pending_checks) = {
             let network = network.clone();
             let conversation = conversation.clone();
             let job = job.clone();
@@ -529,6 +529,33 @@ impl TurnAttempt {
             *sessions=filtered;
         }
         if job.scope!=SessionScope::Main { bot["sent"]=json!([]); bot["sent_omitted"]=json!(0); }
+        let mut session_digests = Vec::new();
+        for digest in store.list_session_digests(&network, Some(&conversation), 24)? {
+            if store.scheduler_native_in_scope(&network, &job, &digest.session_id)? {
+                session_digests.push(digest);
+            }
+        }
+        if let Some(sessions) = bot["sessions"].as_array_mut() {
+            for session in sessions.iter_mut() {
+                let Some(node_id) = session["node"].as_str() else {
+                    continue;
+                };
+                let Some(session_id) = session["session_id"].as_str() else {
+                    continue;
+                };
+                if let Some(digest) = session_digests
+                    .iter()
+                    .find(|item| item.node == node_id && item.session_id == session_id)
+                {
+                    let line = digest.one_line_summary();
+                    if !line.is_empty() {
+                        session["summary"] = json!(line);
+                    }
+                    session["status"] = json!(digest.status);
+                    session["phase"] = json!(digest.phase);
+                }
+            }
+        }
         let memories: Vec<_> = store.memory_records(&network, &conversation)?
             .into_iter().filter(|record| record.essential)
             .map(|record| MemoryContextEntry { memory_id: record.entry.memory_id,
@@ -549,7 +576,7 @@ impl TurnAttempt {
             "detail":if crate::model::looks_secret(&check.detail) { "[redacted]" } else { prefix(&check.detail, 1_000) },
             "created_at_ms":check.created_at_ms}))
         .collect();
-        Ok((works, dispatches, bot, memories, schedule, pending_checks))
+        Ok((works, dispatches, bot, memories, session_digests, schedule, pending_checks))
     }).await?
         };
         bot["configured_bot"] = stable.bot.clone();
@@ -610,6 +637,7 @@ impl TurnAttempt {
                         session_generation: claimed.shown.session_generation,
                         rules_in_stable: true,
                         memories: Some(&memories),
+                        session_digests: Some(&session_digests),
                     },
                 )?;
                 shown.dynamic = Some(dynamic.fingerprint.clone());

@@ -388,7 +388,7 @@ fn slept(wall: Duration, monotonic: Duration) -> bool {
     wall.saturating_sub(monotonic) > WAKE_GAP
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum SelectedPath {
     Direct,
