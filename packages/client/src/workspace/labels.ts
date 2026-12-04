@@ -1,7 +1,7 @@
 import { type MembershipView, type ProviderId } from "../lib/node.ts"
 import type { LiveProgress } from "../lib/progress.ts"
 import { confirmReason } from "./model.ts"
-import type { AgentLane, ContextProjection, MemoryEntry, NodeInfo, QueueHoldReason, ResolvedModel, SessionHandoff, SubagentTool, SubagentUsage, WorkCard, WorkRecord } from "./types.ts"
+import type { AgentLane, ConfirmReason, ContextProjection, MemoryEntry, NodeInfo, QueueHoldReason, ResolvedModel, SessionHandoff, SubagentTool, SubagentUsage, WorkCard, WorkRecord } from "./types.ts"
 import { isJobState, type JobState } from "./types.ts"
 
 export const subagentToolLabels = { command: '执行命令', file_change: '修改文件', web_search: '检索网页', tool: '调用工具' } satisfies Record<SubagentTool['kind'], string>
@@ -147,6 +147,15 @@ export const staleTaskLabel = "状态未知"
 export const interruptedCopy = { reason: "中途停下了，不会自动重做" }
 /** A task sent to a device that is offline starts once that device is back. */
 export const taskCopy = { away: "离线，上线后开始" }
+/** Short reason a work needs the person; the original text stays in the details. */
+export function confirmText(check: { reason: ConfirmReason; detail: string }, device: string): string {
+  return check.reason === "offline" ? `${device} 离线`
+    : check.reason === "disconnected" ? `${device} 上的 Codex 断开`
+    : check.detail.startsWith("设备已移除") ? `${device} 已移除`
+    : /restart/i.test(check.detail) ? "设备重启了"
+    : /stream closed|frame limit|disconnect|connection/i.test(check.detail) ? "连接断了"
+    : "结果没法自动确认"
+}
 /** What the person asks the bot after a task ended badly, in both apps. */
 export type FollowUp = "check" | "resume" | "retry"
 export const followUpCopy: Record<FollowUp, { action: string; ask: (title: string) => string }> = {

@@ -17,7 +17,7 @@ import { awaitsDevice,botCanSend,botReach,canRetryJob,canSend,composerHint,input
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
-import { activeHandoffs,besideStream,latestAssistantTime,pendingOnTheWay,presenceOwnRow,presenceTicks,replyConnection,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
+import { activeHandoffs,besideStream,emptyHandoffs,latestAssistantTime,pendingOnTheWay,presenceOwnRow,presenceTicks,replyConnection,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
 import { requestRuns,runOutcome,taskOpen } from '@vibeface/client/chat/runs.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
@@ -212,7 +212,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const handoffs = bot ? activeHandoffs({
     works, nodes: workspace.nodes, progress: workspace.liveProgress, online: workspace.connectionOnline,
     askingWorkIds, deviceName: (id) => nodeName(id, lookup), now,
-  }) : { items: [], reassurance: null, needsClock: false }
+  }) : emptyHandoffs
   const runningHandoffs = handoffs.items.filter((item) => item.active).length
   // Only what the clock alone can change keeps it running, so a long queue hold does not redraw the chat every few seconds.
   // It only redraws: each render reads the time itself, so a reading taken while the clock was off never decides a phase.

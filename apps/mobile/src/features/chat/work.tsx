@@ -7,13 +7,13 @@ import { Pressable, View } from 'react-native'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { failureText, taskError, workFailure, type FailureKind } from '@vibeface/client/lib/errors.ts'
 import { replyUnsettled, runtimeLabel, sameTarget } from '@vibeface/client/chat/protocol.ts'
-import { activeHandoffs, handoffsEqual, type HandoffSummary } from '@vibeface/client/chat/presence.ts'
+import { activeHandoffs, emptyHandoffs, handoffsEqual, type HandoffSummary } from '@vibeface/client/chat/presence.ts'
 import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 import { requestRuns, runOutcome, taskOpen } from '@vibeface/client/chat/runs.ts'
 import { unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/node.ts'
 import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
-import { chatTaskState, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { chatTaskState, confirmText, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
 import { taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer, foldAnswers, questionOpen, questionParts, workApproval } from '@vibeface/client/workspace/questions.ts'
@@ -38,20 +38,9 @@ export type Row = { key: string; node: ReactNode }
 /** Why a reply or task failed: its kind's words, else the first line of its original text. */
 const cause = (kind: FailureKind | undefined, raw: string | null | undefined) => failureText(kind) || (raw ? taskError(raw).split('\n').at(-1) ?? '' : '')
 
-/** Short reason a work needs the person. */
-function confirmText(check: Pick<WorkCheck, 'reason' | 'detail'>, device: string): string {
-  if (check.reason === 'offline') return `${device} 离线`
-  if (check.reason === 'disconnected') return `${device} 上的 Codex 断开`
-  if (check.detail.startsWith('设备已移除')) return `${device} 已移除`
-  if (/restart/i.test(check.detail)) return '设备重启了'
-  if (/stream closed|frame limit|disconnect|connection/i.test(check.detail)) return '连接断了'
-  return '结果没法自动确认'
-}
-
 type Live = NonNullable<ReturnType<typeof useLive>>
 type Data = NonNullable<Live['data']>
 type Summary = { failures: ReadonlyMap<string, Row[]>; attention: number; handoffs: HandoffSummary }
-const emptyHandoffs: HandoffSummary = { items: [], reassurance: null, needsClock: false }
 const quiet: Summary = { failures: new Map(), attention: 0, handoffs: emptyHandoffs }
 
 /** Each work in the state the chat shows. */
@@ -329,7 +318,7 @@ export function ConfirmCard({ check }: { check: PendingCheck }) {
     actions={<ActionButton disabled={!shared.writable} action={() => shared.confirmStopped(check)}>确认已停止</ActionButton>} />
   const device = nodeName(check.target_node, lookup)
   if (check.kind === 'device') return <ActionCard icon={confirmIcons[check.reason]} title={`${check.works.length} 个任务`}>
-    <Text>{check.reason === 'offline' ? `${device} 离线` : `${device} 上的 Codex 断开`} · 它们做完了吗？</Text>
+    <Text>{confirmText(check, device)} · 它们做完了吗？</Text>
     {check.works.map((work) => <View key={work.work_id} className="gap-2">
       <Text numberOfLines={2} className="font-medium">{work.title || '任务结果'}</Text>
       <View className="flex-row gap-2">

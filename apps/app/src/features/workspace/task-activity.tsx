@@ -6,7 +6,7 @@ import { ActionCard,DetailRow,Details,toast } from "@/components/arc/product-kit
 import { Link } from "@tanstack/react-router"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
-import { nodeName } from "@vibeface/client/workspace/labels.ts"
+import { confirmText, nodeName } from "@vibeface/client/workspace/labels.ts"
 import type { WorkCheck } from "@vibeface/client/workspace/model.ts"
 import type { PendingCheck } from "@vibeface/client/workspace/types.ts"
 import { Textarea } from "@vibeface/uiarc/textarea/textarea.tsx"
@@ -19,15 +19,6 @@ function checkReason(check: Pick<PendingCheck, "detail">): string {
   if (/restart/i.test(check.detail)) return "设备在 Bot 工作时重启了。"
   if (/stream closed|frame limit|disconnect|connection/i.test(check.detail)) return "和 Bot 的连接断了。"
   return "这次的结果没法自动确认。"
-}
-
-export function confirmText(check: Pick<WorkCheck, "reason" | "detail">, device: string): string {
-  return check.reason === "offline" ? `${device} 离线`
-    : check.reason === "disconnected" ? `${device} 上的 Codex 断开`
-    : check.detail.startsWith("设备已移除") ? `${device} 已移除`
-    : /restart/i.test(check.detail) ? "设备重启了"
-    : /stream closed|frame limit|disconnect|connection/i.test(check.detail) ? "连接断了"
-    : "结果没法自动确认"
 }
 
 const confirmIcons = { offline: WifiOff, disconnected: Unplug, unverified: CircleQuestionMark }
@@ -80,7 +71,7 @@ export function ConfirmCard({ check, inbox = false }: { check: PendingCheck; inb
     title={`待确认 · ${check.works.length} 个任务`}
     meta={device}
   >
-    <p className="text-secondary">{check.reason === "offline" ? `${device} 离线` : `${device} 上的 Codex 断开`} · 它们做完了吗？</p>
+    <p className="text-secondary">{confirmText(check, device)} · 它们做完了吗？</p>
     <ul className="divide-y overflow-hidden rounded-control border bg-surface">
       {check.works.map((work) => {
         const bot = botOf(work)

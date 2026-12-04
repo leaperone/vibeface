@@ -13,7 +13,7 @@ import { awaitsDevice, botReach, botCanSend, composerHint, inputTargetKey, input
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { heldMessages, mergedOutcomes, messageTimes, sameReplyText } from '@vibeface/client/chat/timeline.ts'
-import { besideStream, presenceOwnRow, replyDuration, type HandoffSummary } from '@vibeface/client/chat/presence.ts'
+import { besideStream, emptyHandoffs, presenceOwnRow, replyDuration, type HandoffSummary } from '@vibeface/client/chat/presence.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples, useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -50,8 +50,6 @@ import { useChatSummary, type Row } from '@/features/chat/work'
 import { RecoveryAlert } from '@/features/recovery/recovery'
 import { useWide } from '@/lib/layout'
 import { mobilePlatform } from '@/platform'
-
-const emptyHandoffs: HandoffSummary = { items: [], reassurance: null, needsClock: false }
 
 /** One row of the chat: a message, or a question or status line between them. */
 type Entry = { key: string; message: ChatMessage; time?: string; took?: string; grouped: boolean; quote?: QuotePreview } | (Row & { attached?: boolean })
