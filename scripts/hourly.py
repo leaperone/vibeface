@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reconcile the daily Core and client batch, or Core alone on demand, from verified main sources."""
+"""Reconcile the daily Core and client batch from verified main sources."""
 
 import sys
 sys.dont_write_bytecode = True
@@ -257,17 +257,6 @@ def reconcile_app(app, base, batch, pins, previous_tag):
     return {'status': 'dispatched', 'tag': tag, 'runs': [r['html_url'] for r in runs]}
 
 
-def run_hourly(now):
-    require_coordinator_context()
-    batch = now.astimezone(datetime.timezone.utc).strftime('%Y%m%d%H')
-    release_context.git('fetch', '--quiet', 'origin', 'main', '--tags')
-    base = green_main()
-    previous = latest_release_tags(('core',))
-    outcomes = {'core': reconcile_app('core', base, batch, {}, previous.get('core'))}
-    print(json.dumps({'batch': batch, 'main_commit': base, 'applications': outcomes}, indent=2))
-    return outcomes
-
-
 def client_cutoff(created_at):
     local = created_at.astimezone(ZoneInfo(CLIENT_TIME_ZONE))
     slot = local.replace(hour=CLIENT_RELEASE_HOUR, minute=0, second=0, microsecond=0)
@@ -280,7 +269,7 @@ def client_source(cutoff, batch):
     # A forced CI rerun can change which runs the API reports as green at the cutoff.
     # Each generated tag records the main parent selected when the batch began.
     sources = set()
-    for app in CLIENT_APPS:
+    for app in DAILY_APPS:
         for tag in release_context.git('tag', '--list', f'{app}-v*-hourly.*').splitlines():
             _, version, _ = release_format.parse_tag(tag)
             tag_batch = version.rsplit('.', 1)[1]
@@ -436,7 +425,7 @@ def main():
     elif args.clients:
         run_clients()
     else:
-        run_hourly(datetime.datetime.now(datetime.timezone.utc))
+        parser.error('choose --clients or --self-test')
 
 
 if __name__ == '__main__':
