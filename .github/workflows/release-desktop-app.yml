@@ -44,7 +44,7 @@ jobs:
     with:
       source_sha: ${{ needs.identity.outputs.source_sha }}
       runtime_tag: ${{ needs.identity.outputs.runtime_tag }}
-      runner: ${{ true && 'macos-15' || 'hayabuild-macos' }}
+      runner: ${{ endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.') && 'macos-15' || 'hayabuild-macos' }}
       target: aarch64-apple-darwin
       sign: true
     secrets: inherit

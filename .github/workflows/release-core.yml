@@ -44,7 +44,7 @@ jobs:
     with:
       app: core
       source_sha: ${{ needs.identity.outputs.source_sha }}
-      runner: ${{ true && 'macos-15' || 'hayabuild-macos' }}
+      runner: ${{ endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.') && 'macos-15' || 'hayabuild-macos' }}
       target: aarch64-apple-darwin
     secrets: inherit
   native-linux-x64:
