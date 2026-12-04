@@ -302,20 +302,17 @@ def coordinator_job(source, name, group, command):
 
 
 def check_hourly(source):
-    require(events(source) == {'schedule', 'workflow_run', 'workflow_dispatch'}
-            and re.findall(r"^    - cron: '([^']+)'$", source, re.M) == ['17 * * * *']
-            and "workflows: ['CI / Core']" in source and 'types: [completed]' in source and 'branches: [main]' in source,
-            'Core coordinator must preserve the hourly schedule and completed main CI trigger')
+    require(events(source) == {'schedule', 'workflow_dispatch'}
+            and re.findall(r"^    - cron: '([^']+)'\n      timezone: ([^\n]+)$", source, re.M)
+            == [('0 17 * * *', 'America/Los_Angeles')]
+            and source.count('cron:') == 1,
+            'Core coordinator must run daily at 17:00 America/Los_Angeles, before the client batch')
     block = coordinator_job(source, 'hourly', 'independent-hourly-releases', 'python3 -B scripts/hourly.py')
     for ref in ('refs/heads/main', 'refs/heads/other'):
-        for event in ('schedule', 'workflow_dispatch', 'workflow_run'):
-            for origin in ('push', 'pull_request'):
-                for conclusion in ('success', 'failure', 'cancelled', 'skipped'):
-                    context = {'github.ref': ref, 'github.event_name': event,
-                               'github.event.workflow_run.event': origin, 'github.event.workflow_run.conclusion': conclusion}
-                    expected = ref == 'refs/heads/main' and (event != 'workflow_run' or (origin == 'push' and conclusion == 'success'))
-                    require(evaluate(guard(block), context=context) == expected,
-                            'coordinator must reject failed/fork CI and non-main execution')
+        for event in ('schedule', 'workflow_dispatch'):
+            context = {'github.ref': ref, 'github.event_name': event}
+            require(evaluate(guard(block), context=context) == (ref == 'refs/heads/main'),
+                    'coordinator must reject non-main execution')
 
 
 def check_daily(source):
@@ -504,9 +501,9 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
         require(candidate != helpers[filename], 'helper mutation did not reach ' + filename)
         rejects(lambda: check_helpers(helpers | {filename: candidate}))
     for before, after in (
-        ("cron: '17 * * * *'", "cron: '17 5 * * *'"),
-        ("github.event.workflow_run.conclusion == 'success'", "github.event.workflow_run.conclusion != 'failure'"),
-        ("github.event.workflow_run.event == 'push'", "github.event.workflow_run.event == 'pull_request'"),
+        ("cron: '0 17 * * *'", "cron: '17 * * * *'"),
+        ('America/Los_Angeles', 'UTC'),
+        ('on:\n', "on:\n  workflow_run:\n    workflows: ['CI / Core']\n"),
         ("github.ref == 'refs/heads/main'", 'true'),
         ('cancel-in-progress: false', 'cancel-in-progress: true'),
         ('GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: empty'),
