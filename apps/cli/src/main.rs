@@ -2104,7 +2104,7 @@ async fn watch_command(options: Watch) -> Result<()> {
         .session_id
         .unwrap_or_else(triage::default_session_id);
     ensure!(
-        !session_id.is_empty() && session_id.len() <= 256,
+        !session_id.trim().is_empty() && session_id.len() <= 256,
         "session_id must be 1..=256 bytes"
     );
     let default_app = options

@@ -133,7 +133,7 @@ where
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.1 = true;
-            self.notify.notify_waiters();
+            self.notify.notify_one();
         }
 
         async fn recv(&self) -> Option<ProgramStatus> {
@@ -371,7 +371,10 @@ where
     let query_writer = master_writer.clone();
     let queue_out = queue.clone();
     let default_app_out = default_app.clone();
-    let output_handle = tokio::task::spawn_blocking(move || -> bool {
+    let (output_done_tx, output_done_rx) = tokio::sync::oneshot::channel::<bool>();
+    // Use an OS thread rather than `spawn_blocking` so an orphaned background daemon holding
+    // the PTY slave FD cannot block Tokio `Runtime::drop()` after the child exits.
+    std::thread::spawn(move || {
         let mut master = std::fs::File::from(master_reader_fd);
         let mut stdout = std::io::stdout();
         let mut scanner = Osc7501Scanner::new();
@@ -428,14 +431,16 @@ where
             let _ = stdout.write_all(&trailing);
             let _ = stdout.flush();
         }
-        ephemeral_active
+        let _ = output_done_tx.send(ephemeral_active);
     });
 
     let exit_status = tokio::task::spawn_blocking(move || child.wait()).await??;
+    // Stop forwarding signals immediately once the child has been reaped to avoid PID reuse.
+    drop(_signal_guard);
     // Bound post-exit output drain so orphaned background daemons holding the PTY slave cannot
     // trap the user's terminal in raw mode indefinitely.
     let ephemeral_active =
-        match tokio::time::timeout(std::time::Duration::from_millis(500), output_handle).await {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), output_done_rx).await {
             Ok(Ok(active)) => active,
             _ => true,
         };
