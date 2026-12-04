@@ -2,22 +2,58 @@ import type { Mood } from '../avatar/face.ts'
 import { providerNames } from '../lib/node.ts'
 import type { LiveProgress } from '../lib/progress.ts'
 import { elapsedLabel } from '../workspace/elapsed.ts'
-import { queueHoldLabels } from '../workspace/labels.ts'
-import { inJobGroup, type ManagerJob, type ProviderStage, type QueueHoldReason } from '../workspace/types.ts'
+import { chatTaskState, parseSummarySteps, queueHoldLabels, taskActive, taskStale } from '../workspace/labels.ts'
+import { inJobGroup, type ManagerJob, type NodeInfo, type ProviderStage, type QueueHoldReason, type WorkCard, type WorkPhase } from '../workspace/types.ts'
 import type { PendingMessage } from './types.ts'
 
 /**
  * What the bot is doing about the person's newest message, from the moment they send it until its reply is complete.
  * Every label states a recorded fact: the outbox's delivery, the job's queue hold or provider stage, a running tool,
- * or what this device has and has not heard.
+ * a work handoff recap, or what this device has and has not heard.
  */
 export type ReplyPresence = {
-  phase: 'sending' | 'delivered' | 'held' | 'starting' | 'thinking' | 'tool' | 'landing' | 'quiet' | 'stopping' | 'offline' | 'unreachable'
+  phase:
+    | 'sending'
+    | 'forwarding'
+    | 'delivered'
+    | 'held'
+    | 'starting'
+    | 'thinking'
+    | 'tool'
+    | 'summarizing'
+    | 'landing'
+    | 'quiet'
+    | 'stopping'
+    | 'offline'
+    | 'unreachable'
   label: string
+  /** Optional calm reassurance when a wait stretches; omitted for quick replies. */
+  hint?: string
   /** When the wait began, as the message records it; devices' clocks may differ, so the row never counts below zero. */
   since: number | null
   /** Progress is arriving or expected any moment, so the label may shimmer. */
   active: boolean
+}
+
+/** A running background task handed off by the bot, shown inline in the chat as a read-only status row. */
+export type HandoffItem = {
+  work_id: string
+  title: string
+  device: string
+  state: string
+  step: string
+  active: boolean
+  away: boolean
+  stale: boolean
+  since: number | null
+}
+
+export type HandoffSummary = {
+  items: HandoffItem[]
+  /** Calm reassurance shown under long-running or offline handoffs. */
+  reassurance: string | null
+  /** Whether a slow timer should keep checking until the reassurance threshold is reached. */
+  needsClock: boolean
 }
 
 /** A running turn this device heard from, then not for this long, is quiet rather than thinking. */
@@ -25,7 +61,17 @@ const QUIET_AFTER_MS = 60_000
 /** The clock stays hidden for a wait shorter than this. */
 const ELAPSED_AFTER_MS = 5_000
 /** A sent message already in the history counts as awaiting its job for this long. */
-const DELIVERED_GRACE_MS = 15_000
+const DELIVERED_GRACE_MS = 30_000
+/** A delivery waiting longer than this reassures the person not to resend. */
+const SLOW_DELIVERY_HINT_AFTER_MS = 12_000
+/** An active turn or background handoff running longer than this invites the person to leave safely. */
+const REASSURE_AFTER_MS = 20_000
+/** Bridges the brief gap between a finished work and the bot's recap job appearing. */
+const HANDOFF_RECAP_GRACE_MS = 12_000
+
+const BACKGROUND_REASSURANCE = '后台处理中，可先离开，完成后会提醒'
+const SLOW_DELIVERY_REASSURANCE = '设备响应稍慢，不用重发'
+const OFFLINE_HANDOFF_REASSURANCE = '设备上线后会自动继续，无需重发'
 
 /** The chat's own words for the holds a person meets there; the rest read as they do on the task pages. */
 const holdLabels: Partial<Record<QueueHoldReason, string>> = {
@@ -36,7 +82,14 @@ const holdLabels: Partial<Record<QueueHoldReason, string>> = {
 const starting: readonly ProviderStage[] = ['validate', 'install', 'launch', 'authentication', 'model_list', 'session_start', 'turn_start']
 const toolLabels: Record<string, string> = {
   command: '正在运行命令', 'file change': '正在修改文件', 'web search': '正在联网搜索', codex: '正在交给 Codex',
+  dispatch_work: '正在交接任务', track_work: '正在交接任务', message_bot: '正在联系其他 Bot',
+  fetch_url: '正在读取网页', recall: '正在查阅记忆',
 }
+const workPhaseLabels: Record<WorkPhase, string> = {
+  waiting: '等待目录空闲', started: '刚开始处理', running: '正在处理中', interrupting: '正在停止', finishing: '正在收尾',
+}
+
+type PresenceWork = Pick<WorkCard, 'work_id' | 'state' | 'outcome' | 'finished_at_ms' | 'dispatched_at_ms'>
 
 type PresenceInput = {
   conversationId: string
@@ -46,6 +99,10 @@ type PresenceInput = {
   newestSent?: { message_id: string; created_at_ms: number } | null
   jobs: readonly Pick<ManagerJob, 'state' | 'hold_reason' | 'runtime' | 'message_id' | 'reply_message_id' | 'trigger'>[]
   progress: readonly LiveProgress[]
+  /** Works of this conversation, used to bridge work completion into the bot's recap turn. */
+  works?: readonly PresenceWork[]
+  /** Timestamp of the newest assistant message in history, to know whether a finished work was already reported. */
+  latestAssistantAt?: number | null
   /** When a message this device's history holds was written, to start the clock at the message a job answers. */
   sentAt: (message_id: string) => number | undefined
   /** `offline`: this device lost its connection. `unreachable`: the device running the bot cannot be reached. */
@@ -71,10 +128,37 @@ export function pendingOnTheWay<T extends Pick<PendingMessage, 'message_id' | 'd
 
 /** A new send's wait gets its own row while an older reply still streams; the rest sits under that reply. */
 export function presenceOwnRow(presence: ReplyPresence | null, streaming: boolean): boolean {
-  return presence != null && (!streaming || presence.phase === 'sending' || presence.phase === 'delivered' || presence.phase === 'held')
+  return presence != null && (!streaming || presence.phase === 'sending' || presence.phase === 'forwarding' || presence.phase === 'delivered' || presence.phase === 'held')
 }
 
-export function replyPresence({ conversationId, pending, newestSent, jobs, progress, sentAt, connection, now }: PresenceInput): ReplyPresence | null {
+function backgroundHint(since: number | null, now: number): { hint: string } | Record<string, never> {
+  return since != null && now - since >= REASSURE_AFTER_MS ? { hint: BACKGROUND_REASSURANCE } : {}
+}
+
+function slowDeliveryHint(since: number, now: number): { hint: string } | Record<string, never> {
+  return now - since >= SLOW_DELIVERY_HINT_AFTER_MS ? { hint: SLOW_DELIVERY_REASSURANCE } : {}
+}
+
+function recentFinishedWork(
+  works: readonly PresenceWork[] | undefined,
+  jobs: readonly Pick<ManagerJob, 'trigger' | 'state'>[],
+  latestAssistantAt: number | null | undefined,
+  now: number,
+): PresenceWork | undefined {
+  if (!works?.length) return undefined
+  for (let index = works.length - 1; index >= 0; index -= 1) {
+    const work = works[index]
+    if (work.finished_at_ms == null || !work.outcome || work.outcome === 'rejected' || work.outcome === 'unverified') continue
+    const age = now - work.finished_at_ms
+    if (age < 0 || age >= HANDOFF_RECAP_GRACE_MS) continue
+    if (latestAssistantAt != null && latestAssistantAt >= work.finished_at_ms) continue
+    if (jobs.some((job) => job.trigger === `work:${work.work_id}`)) continue
+    return work
+  }
+  return undefined
+}
+
+export function replyPresence({ conversationId, pending, newestSent, jobs, progress, works, latestAssistantAt, sentAt, connection, now }: PresenceInput): ReplyPresence | null {
   const landed = (id: string | undefined) => id !== undefined && sentAt(id) !== undefined
   const heardOf = (job: { trigger: string }) => progress.find((item) => item.kind === 'manager' && item.conversation_id === conversationId && item.trigger === job.trigger)
   // A job whose reply this device already shows is done here, whatever the scheduler snapshot still says.
@@ -83,19 +167,28 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
   const turns = unfinished.filter((item) => inJobGroup('replying', item.state))
   const job = turns.find(heardOf) ?? turns.find((item) => item.state !== 'steering') ?? turns[0] ?? unfinished[0]
   if (job) {
-    const since = (job.message_id ? sentAt(job.message_id) : undefined) ?? null
+    const workTriggerId = job.trigger.startsWith('work:') ? job.trigger.slice(5) : null
+    const workQuestion = job.trigger.startsWith('work_question:')
+    const relatedWork = workTriggerId ? works?.find((item) => item.work_id === workTriggerId) : undefined
+    const since = (job.message_id ? sentAt(job.message_id) : undefined) ?? relatedWork?.finished_at_ms ?? (workTriggerId || workQuestion ? job.runtime?.attempted_at_ms ?? null : null)
     if (unfinished.some((item) => item.state === 'cancelling')) return { phase: 'stopping', label: '正在停止', since: null, active: false }
     if (connection === 'offline') return { phase: 'offline', label: '本机已断线，重连后继续显示', since, active: false }
     if (connection === 'unreachable') return { phase: 'unreachable', label: 'Bot 所在设备暂时连不上', since, active: false }
     if (!inJobGroup('replying', job.state)) return { phase: 'held', label: job.hold_reason ? holdLabels[job.hold_reason] ?? queueHoldLabels[job.hold_reason] : '排队中', since, active: false }
     const live = heardOf(job)
+    const hint = backgroundHint(since, now)
     const tool = live?.tools.at(-1)
-    if (tool) return { phase: 'tool', label: toolLabels[tool.name] ?? '正在使用工具', since, active: true }
-    if (!live && job.runtime?.stage === 'compact') return { phase: 'starting', label: '正在整理上下文', since, active: true }
-    if (!live && job.runtime && starting.includes(job.runtime.stage)) return { phase: 'starting', label: `正在启动 ${providerNames[job.runtime.provider]}`, since, active: true }
+    if (tool) return { phase: 'tool', label: toolLabels[tool.name] ?? '正在使用工具', ...hint, since, active: true }
+    if (!live && job.runtime?.stage === 'compact') return { phase: 'starting', label: '正在整理上下文', ...hint, since, active: true }
+    if (!live && job.runtime?.stage === 'handoff') return { phase: 'starting', label: '正在交接上下文', ...hint, since, active: true }
+    if (!live && job.runtime?.stage === 'read_back') return { phase: 'starting', label: '正在确认进展', ...hint, since, active: true }
+    if (!live && job.runtime?.stage === 'record') return { phase: 'landing', label: '正在整理回复', since, active: true }
+    if (!live && job.runtime && starting.includes(job.runtime.stage)) return { phase: 'starting', label: `正在启动 ${providerNames[job.runtime.provider]}`, ...hint, since, active: true }
     // Only this device's own clock, and only after it heard this turn: a reload or another device's clock proves no silence.
-    if (live && now - live.at >= QUIET_AFTER_MS) return { phase: 'quiet', label: '已超过 1 分钟没有新进展', since, active: false }
-    return { phase: 'thinking', label: '思考中', since, active: true }
+    if (live && now - live.at >= QUIET_AFTER_MS) return { phase: 'quiet', label: '仍在处理，暂未收到新进展', hint: '可先离开，或查看动态', since, active: false }
+    if (workTriggerId) return { phase: 'summarizing', label: '任务已完成，正在整理回复', ...hint, since, active: true }
+    if (workQuestion) return { phase: 'thinking', label: '正在处理任务提问', ...hint, since, active: true }
+    return { phase: 'thinking', label: '思考中', ...hint, since, active: true }
   }
   // Produced on its device, not synced here yet: the row hands over to the reply instead of leaving a gap.
   if (jobs.some((item) => inJobGroup('produced', item.state) && item.reply_message_id && !landed(item.reply_message_id) && landed(item.message_id))) {
@@ -109,16 +202,102 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
       const kept = sending.delivery === 'saved' || sending.delivery === 'uploading'
       return { phase: 'sending', label: kept ? '本机已断线，重连后发送' : '本机已断线，重连后继续显示', since: null, active: false }
     }
-    // The entry device taking it is not the bot's device having it yet.
-    return sending.delivery === 'accepted' && sending.receipt?.stage !== 'entry_accepted'
-      ? { phase: 'delivered', label: '已送达，等待处理', since: sending.created_at_ms, active: true }
+    // The entry device taking it is not the bot's device having it yet; name the relay step so the wait feels alive.
+    if (sending.delivery === 'accepted' && sending.receipt?.stage === 'entry_accepted') {
+      return { phase: 'forwarding', label: '已收到，正转给负责设备', ...slowDeliveryHint(sending.created_at_ms, now), since: sending.created_at_ms, active: true }
+    }
+    return sending.delivery === 'accepted'
+      ? { phase: 'delivered', label: '已送达，等待处理', ...slowDeliveryHint(sending.created_at_ms, now), since: sending.created_at_ms, active: true }
       : { phase: 'sending', label: '正在确认送达', since: sending.created_at_ms, active: true }
+  }
+  if (connection === 'online') {
+    const recap = recentFinishedWork(works, jobs, latestAssistantAt, now)
+    if (recap) return { phase: 'summarizing', label: '任务已完成，正在整理回复', since: recap.finished_at_ms, active: true }
   }
   // A job that already ended for it, replied or not, is the answer; nothing is still on its way.
   if (newestSent && Math.abs(now - newestSent.created_at_ms) < DELIVERED_GRACE_MS && !jobs.some((item) => item.message_id === newestSent.message_id)) {
-    return { phase: 'delivered', label: '已送达，等待处理', since: newestSent.created_at_ms, active: true }
+    return { phase: 'delivered', label: '已送达，等待处理', ...slowDeliveryHint(newestSent.created_at_ms, now), since: newestSent.created_at_ms, active: true }
   }
   return null
+}
+
+function shortLine(text: string, limit = 48): string {
+  const first = text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? ''
+  return first.length > limit ? `${first.slice(0, limit - 1)}…` : first
+}
+
+function handoffStep(input: {
+  work: Pick<WorkCard, 'work_id' | 'target_node' | 'summary' | 'phase'>
+  state: string
+  device: string
+  away: boolean
+  stale: boolean
+  progress: readonly LiveProgress[]
+}): string {
+  if (input.away) return '离线，上线后开始'
+  if (input.stale) return '连接断开，重连后更新'
+  if (input.state === 'dispatch_waiting') return `正在转给 ${input.device}`
+  if (input.state === 'accepted') return `已交给 ${input.device}，准备开始`
+  if (input.state === 'awaiting_children') return '等待子任务完成'
+  if (['interrupting', 'stop_waiting', 'stop_timed_out'].includes(input.state)) return '正在停止'
+  const live = input.progress.find((item) => item.kind === 'native' && item.work_id === input.work.work_id && item.target_node === input.work.target_node)
+  const tool = live?.tools.at(-1)
+  if (tool) return toolLabels[tool.name] ?? '正在使用工具'
+  const steps = parseSummarySteps(input.work.summary)
+  const current = steps?.find((step) => step.state === 'current')
+  if (current) return shortLine(current.text)
+  const summary = shortLine(input.work.summary)
+  if (summary) return summary
+  if (input.work.phase && workPhaseLabels[input.work.phase]) return workPhaseLabels[input.work.phase]
+  return '正在处理中'
+}
+
+/**
+ * Active background works handed off by the bot, newest first.
+ * Excludes works currently paused on a user question (already shown inline as QuestionCards) and finished works.
+ */
+export function activeHandoffs(input: {
+  works: readonly WorkCard[]
+  nodes: NodeInfo[]
+  progress: readonly LiveProgress[]
+  online: boolean
+  /** Work IDs currently paused on an open question card in the chat. */
+  askingWorkIds?: ReadonlySet<string>
+  deviceName: (deviceId: string) => string
+  now: number
+}): HandoffSummary {
+  const items: HandoffItem[] = []
+  for (let index = input.works.length - 1; index >= 0; index -= 1) {
+    const work = input.works[index]
+    if (input.askingWorkIds?.has(work.work_id)) continue
+    const state = chatTaskState(work, input.works, input.nodes)
+    if (!taskActive(state) && state !== 'awaiting_children') continue
+    const device = input.deviceName(work.target_node)
+    const away = state === 'dispatch_waiting' && input.nodes.some((node) => node.device_id === work.target_node && !node.online)
+    const stale = taskStale(state, input.online) || !input.online && state === 'awaiting_children'
+    const active = taskActive(state) && !stale && !away
+    const step = handoffStep({ work, state, device, away, stale, progress: input.progress })
+    items.push({
+      work_id: work.work_id,
+      title: work.title || '后台任务',
+      device,
+      state,
+      step,
+      active,
+      away,
+      stale,
+      since: work.dispatched_at_ms,
+    })
+  }
+  const hasAway = items.some((item) => item.away)
+  const hasLongActive = items.some((item) => item.active && item.since != null && input.now - item.since >= REASSURE_AFTER_MS)
+  const reassurance = !items.length ? null
+    : !input.online ? '重连后会继续更新进展'
+    : hasAway ? OFFLINE_HANDOFF_REASSURANCE
+    : hasLongActive ? BACKGROUND_REASSURANCE
+    : null
+  const needsClock = input.online && items.some((item) => item.active && item.since != null && input.now - item.since < REASSURE_AFTER_MS + 5_000)
+  return { items, reassurance, needsClock }
 }
 
 /**
@@ -127,7 +306,7 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
  */
 export function presenceMood({ phase, active }: Pick<ReplyPresence, 'phase' | 'active'>): Mood {
   return phase === 'offline' || phase === 'unreachable' || phase === 'sending' && !active ? 'asleep'
-    : phase === 'starting' || phase === 'thinking' || phase === 'tool' || phase === 'landing' ? 'thinking' : 'idle'
+    : phase === 'starting' || phase === 'thinking' || phase === 'tool' || phase === 'summarizing' || phase === 'landing' ? 'thinking' : 'idle'
 }
 
 /** A change worth saying aloud; a tool starting or ending many times a turn is not. */
@@ -135,11 +314,22 @@ export const announced = (phase: ReplyPresence['phase']) => phase !== 'tool' && 
 
 /**
  * Whether a phase can change by the clock alone, so a screen needs to look again without any event: a sent message
- * about to stop counting as on its way, or a turn this device heard from that may go quiet.
+ * about to show slow-delivery reassurance or stop counting as on its way, an active turn approaching background
+ * reassurance or quiet, or a recently finished work bridging to its recap turn.
  */
-export function presenceTicks({ conversationId, newestSent, jobs, progress, now }: Pick<PresenceInput, 'conversationId' | 'newestSent' | 'jobs' | 'progress' | 'now'>): boolean {
-  return Boolean(newestSent && Math.abs(now - newestSent.created_at_ms) < DELIVERED_GRACE_MS + 5_000 && !jobs.some((item) => item.message_id === newestSent.message_id))
-    || jobs.some((item) => inJobGroup('replying', item.state)) && progress.some((item) => item.kind === 'manager' && item.conversation_id === conversationId)
+export function presenceTicks({ conversationId, pending, newestSent, jobs, progress, works, latestAssistantAt, sentAt, now }: Pick<PresenceInput, 'conversationId' | 'newestSent' | 'jobs' | 'progress' | 'works' | 'latestAssistantAt' | 'now'> & { pending?: PresenceInput['pending']; sentAt?: PresenceInput['sentAt'] }): boolean {
+  if (pending?.some((item) => awaitsDelivery(item) && item.delivery === 'accepted' && now - item.created_at_ms < SLOW_DELIVERY_HINT_AFTER_MS + 5_000)) return true
+  if (newestSent && Math.abs(now - newestSent.created_at_ms) < DELIVERED_GRACE_MS + 5_000 && !jobs.some((item) => item.message_id === newestSent.message_id)) return true
+  const replying = jobs.filter((item) => inJobGroup('replying', item.state))
+  if (replying.length) {
+    if (progress.some((item) => item.kind === 'manager' && item.conversation_id === conversationId)) return true
+    if (sentAt && replying.some((item) => {
+      const workId = item.trigger.startsWith('work:') ? item.trigger.slice(5) : null
+      const since = (item.message_id ? sentAt(item.message_id) : undefined) ?? (workId ? works?.find((work) => work.work_id === workId)?.finished_at_ms : undefined) ?? item.runtime?.attempted_at_ms ?? null
+      return since != null && now - since >= 0 && now - since < REASSURE_AFTER_MS + 5_000
+    })) return true
+  }
+  return Boolean(recentFinishedWork(works, jobs, latestAssistantAt, now))
 }
 
 /** What a streaming reply's own text does not show; the rest would repeat it. */
