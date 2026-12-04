@@ -405,6 +405,7 @@ pub mod inspection;
 pub mod maintenance;
 pub mod managed_node;
 pub mod observation;
+pub mod osc7501;
 pub mod provider;
 pub mod tool_receipt;
 

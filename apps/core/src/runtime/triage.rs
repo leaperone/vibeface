@@ -15,8 +15,9 @@ use crate::{
         triage::{BudgetStatus, TriageAdmission},
     },
     triage::{
-        self, AnswerAuthority, AnswerResponse, Delivery, HeldAnswerControl, HeldAnswerRequest,
-        HookEvent, HookRequest, OutboxEntry, RequestKind, SealedAgentEvent, TriageConfig,
+        self, AgentObservation, AnswerAuthority, AnswerResponse, BlockKind, Delivery,
+        HeldAnswerControl, HeldAnswerRequest, OutboxEntry, ProgramState, RequestKind,
+        SealedAgentEvent, TerminalStatusReport, TriageConfig,
     },
 };
 use anyhow::{Context as _, Result, bail, ensure};
@@ -24,7 +25,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -51,11 +52,8 @@ const SEEN_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 const NO_THREAD: &str = "app-server";
 /// How long a held App Server request waits for the coordination Agent before the fallback answer.
 pub const AGENT_ANSWER_WITHIN: Duration = Duration::from_secs(120);
-/// How long a hook's held request waits; its session sits blocked in front of the user meanwhile.
-pub const HOOK_ANSWER_WITHIN: Duration = Duration::from_secs(30);
 const WEBHOOK_KEY: &str = "triage-webhook.key";
 const DECISION_TOKENS: &str = "decision-tokens.json";
-pub const SPOOL_DIR: &str = "hook-spool";
 
 fn public_https(url: &str) -> bool {
     reqwest::Url::parse(url)
@@ -87,6 +85,8 @@ pub(crate) struct TriageState {
     outbox: tokio::sync::Notify,
     /// Metadata stays together until a completed thread's last answer has been consumed.
     threads: Arc<std::sync::Mutex<HashMap<String, ThreadMetadata>>>,
+    /// Latest OSC 7501 status tracked per terminal session for cycle sequencing and deduplication.
+    terminal_sessions: std::sync::Mutex<HashMap<String, TerminalSessionState>>,
     started_ms: i64,
     pub(super) turn: tokio::sync::Mutex<()>,
     active: std::sync::Mutex<Option<String>>,
@@ -135,6 +135,31 @@ fn trim_threads(threads: &mut HashMap<String, ThreadMetadata>) {
     }
 }
 
+#[derive(Default)]
+struct TerminalSessionState {
+    cycle: u64,
+    in_cycle: bool,
+    last_state: Option<ProgramState>,
+    last_kind: Option<BlockKind>,
+    last_id: Option<String>,
+    last_title: Option<String>,
+    last_msg: Option<String>,
+    touched_ms: i64,
+}
+
+fn trim_terminal_sessions(sessions: &mut HashMap<String, TerminalSessionState>) {
+    while sessions.len() > 1024 {
+        let Some(oldest) = sessions
+            .iter()
+            .min_by_key(|(_, entry)| entry.touched_ms)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        sessions.remove(&oldest);
+    }
+}
+
 impl TriageState {
     pub(crate) fn new(config: TriageConfig) -> Self {
         Self {
@@ -144,6 +169,7 @@ impl TriageState {
             wake: Default::default(),
             outbox: Default::default(),
             threads: Default::default(),
+            terminal_sessions: Default::default(),
             started_ms: now_ms(),
             turn: Default::default(),
             active: Default::default(),
@@ -195,7 +221,7 @@ struct HeldRequest {
     answer_manager: Option<ManagerConfig>,
     kind: RequestKind,
     received_ms: i64,
-    /// `None` while a question holds it for the user. A hook's stays: the hook waits only so long.
+    /// `None` while a question holds it for the user.
     answer_by_ms: Option<i64>,
     question_id: Option<String>,
     fallback_reason: Option<&'static str>,
@@ -215,14 +241,6 @@ enum Reply {
         turn_id: Option<String>,
         params: Value,
     },
-    /// The hook waiting on `/api/hooks/wait`.
-    Hook {
-        #[serde(skip)]
-        answer: tokio::sync::watch::Sender<Option<Value>>,
-        /// A hook came to wait; once none waits any more, its session no longer takes an answer.
-        #[serde(skip)]
-        waited: bool,
-    },
 }
 
 impl HeldRequest {
@@ -240,16 +258,15 @@ impl HeldRequest {
             response: self.response.clone(),
         }
     }
-    /// What asked, for logs: the App Server method, or a hook.
+    /// What asked, for logs: the App Server method.
     fn origin(&self) -> &str {
         match &self.reply {
             Reply::AppServer { method, .. } => method,
-            Reply::Hook { .. } => "hook",
         }
     }
 }
 
-/// Keeps how a held request was answered, so a second answer and its hook's wait find it.
+/// Keeps how a held request was answered, so a second answer finds it.
 fn remember(
     answered: &mut HashMap<String, Value>,
     request: &HeldRequest,
@@ -273,11 +290,6 @@ fn remember(
     }
     answered.insert(request_id.into(), outcome.clone());
     outcome
-}
-
-/// What the hook prints when nobody answered: its session decides.
-fn undecided() -> Value {
-    json!({"decision":null})
 }
 
 /// Approvals ask permission; every other App Server request asks a question.
@@ -327,44 +339,6 @@ fn codex_answer_response(method: &str, params: &Value) -> AnswerResponse {
     }
 }
 
-fn hook_answer_response(event: &HookEvent, schema: Option<&HookRequest>) -> Result<AnswerResponse> {
-    if let Some(schema) = schema {
-        ensure!(
-            schema.provider == event.agent
-                && schema.session_id == event.session_id
-                && schema.turn_id == event.turn_id
-                && Some(schema.kind) == event.hold,
-            "hook request metadata does not belong to this event"
-        );
-    }
-    Ok(match (Provider::from(event.agent), event.hold) {
-        (Provider::Claude, Some(RequestKind::Permission)) => AnswerResponse::Approval {
-            allow_once: Some(json!({"behavior":"allow"})),
-            deny: json!({"behavior":"deny"}),
-        },
-        (Provider::Opencode, Some(RequestKind::Permission)) => AnswerResponse::Approval {
-            allow_once: Some(json!({"reply":"once"})),
-            deny: json!({"reply":"reject"}),
-        },
-        (Provider::Claude, Some(RequestKind::Question)) => match schema
-            .and_then(|s| s.questions.clone())
-        {
-            Some(questions) if questions.is_array() => AnswerResponse::ClaudeQuestion { questions },
-            _ => AnswerResponse::Unsupported,
-        },
-        (Provider::Opencode, Some(RequestKind::Question)) => {
-            match schema.and_then(|s| s.questions.clone()) {
-                Some(questions) if questions.is_array() => {
-                    AnswerResponse::OpencodeQuestion { questions }
-                }
-                _ => AnswerResponse::Unsupported,
-            }
-        }
-        (Provider::Pi, Some(RequestKind::Continue)) => AnswerResponse::Continue,
-        _ => AnswerResponse::Unsupported,
-    })
-}
-
 fn validate_answer_result(
     response: &AnswerResponse,
     question: &Value,
@@ -412,10 +386,6 @@ fn validate_answer_result(
         Ok(())
     };
     match response {
-        AnswerResponse::Continue => ensure!(
-            result == &json!({"text":text}),
-            "continuation must use the user's original text"
-        ),
         AnswerResponse::CodexQuestion { questions } => {
             ensure!(only(result, "answers"), "invalid requestUserInput response");
             let questions = questions
@@ -440,50 +410,6 @@ fn validate_answer_result(
                 let custom =
                     q["options"].as_array().is_none_or(Vec::is_empty) || q["isOther"] == true;
                 selection(q, values, custom, false)?;
-            }
-        }
-        AnswerResponse::ClaudeQuestion { questions } => {
-            ensure!(only(result, "answers"), "invalid AskUserQuestion response");
-            let questions = questions
-                .as_array()
-                .context("invalid original question schema")?;
-            let answers = result["answers"]
-                .as_object()
-                .context("answers must be an object")?;
-            ensure!(
-                !questions.is_empty() && questions.len() == answers.len(),
-                "every original question needs one answer"
-            );
-            for q in questions {
-                let key = q["question"]
-                    .as_str()
-                    .context("original question has no text")?;
-                let answer = answers
-                    .get(key)
-                    .context("answer uses another question's text")?;
-                selection(q, std::slice::from_ref(answer), true, false)?;
-            }
-        }
-        AnswerResponse::OpencodeQuestion { questions } => {
-            ensure!(
-                only(result, "answers"),
-                "invalid OpenCode question response"
-            );
-            let questions = questions
-                .as_array()
-                .context("invalid original question schema")?;
-            let answers = result["answers"]
-                .as_array()
-                .context("answers must be an array")?;
-            ensure!(
-                !questions.is_empty() && questions.len() == answers.len(),
-                "every original question needs one answer"
-            );
-            for (q, answer) in questions.iter().zip(answers) {
-                let values = answer
-                    .as_array()
-                    .context("each question answer must be an array")?;
-                selection(q, values, q["custom"] != false, q["multiple"] == true)?;
             }
         }
         AnswerResponse::Approval { .. } => unreachable!("approval was checked above"),
@@ -804,123 +730,117 @@ impl Runtime {
         Ok(self.membership_state().await?.genesis.network_id)
     }
 
-    /// Takes one event from a hook, a scan or the App Server. Test events are acknowledged and
-    /// dropped; so is everything while no coordination Agent is configured to judge it, and
-    /// everything of a session its bot stopped following. A session no bot owns, or whose bot
-    /// was deleted, goes to the primary bot first; without a bot its events drop. An event ID
-    /// seen before is a duplicate, whichever source sent it first.
-    pub(crate) async fn ingest_agent_event(&self, event: HookEvent) -> Result<Value> {
-        self.ingest_hook_event(event, None).await
+    /// Takes one event from OSC 7501 terminal status, a scan or the App Server. Test events are
+    /// acknowledged and dropped; so is everything while no coordination Agent is configured to
+    /// judge it, and everything of a session its bot stopped following. A session no bot owns, or
+    /// whose bot was deleted, goes to the primary bot first; without a bot its events drop. An
+    /// event ID seen before is a duplicate, whichever source sent it first.
+    pub(crate) async fn ingest_agent_event(&self, mut event: AgentObservation) -> Result<Value> {
+        event.hold = None;
+        self.record_observation_digest(&event).await;
+        self.queue_event(event, None).await
     }
 
-    pub(crate) async fn ingest_hook_event(
+    /// Ingests one non-blocking OSC 7501 terminal status report from `vibeface watch` or
+    /// `vibeface report`. Updates live `SessionDigest` for every valid state and forwards
+    /// actionable states (`blocked`, `done`, `error`) into triage without ever blocking the caller.
+    pub(crate) async fn ingest_terminal_status(
         &self,
-        event: HookEvent,
-        schema: Option<HookRequest>,
+        report: TerminalStatusReport,
     ) -> Result<Value> {
-        self.record_hook_digest(&event).await;
-        match event.hold {
-            Some(kind) => self.hold_request(event, kind, schema).await,
-            None => self.queue_event(event, None).await,
+        report.validate()?;
+        if report.test {
+            return Ok(json!({"status": "test", "ok": true}));
         }
+        self.record_terminal_status_digest(&report).await;
+        let turn_id = {
+            let mut sessions = lock(&self.triage.terminal_sessions);
+            trim_terminal_sessions(&mut sessions);
+            let entry = sessions.entry(report.session_id.clone()).or_default();
+            let same = entry.last_state == Some(report.status.state)
+                && entry.last_kind == report.status.kind
+                && entry.last_id == report.status.id
+                && entry.last_title == report.status.title
+                && entry.last_msg == report.status.msg;
+            entry.touched_ms = now_ms();
+            match report.status.state {
+                ProgramState::Working => {
+                    if !entry.in_cycle {
+                        entry.cycle = entry.cycle.saturating_add(1);
+                        entry.in_cycle = true;
+                    }
+                }
+                ProgramState::Blocked => {
+                    if !entry.in_cycle {
+                        entry.cycle = entry.cycle.saturating_add(1);
+                        entry.in_cycle = true;
+                    }
+                }
+                ProgramState::Done | ProgramState::Error => {
+                    if !entry.in_cycle {
+                        entry.cycle = entry.cycle.saturating_add(1);
+                    }
+                    entry.in_cycle = false;
+                }
+                ProgramState::Idle | ProgramState::Clear => {
+                    entry.in_cycle = false;
+                }
+            }
+            entry.last_state = Some(report.status.state);
+            entry.last_kind = report.status.kind;
+            entry.last_id = report.status.id.clone();
+            entry.last_title = report.status.title.clone();
+            entry.last_msg = report.status.msg.clone();
+
+            if same
+                && matches!(
+                    report.status.state,
+                    ProgramState::Working | ProgramState::Idle | ProgramState::Clear
+                )
+            {
+                return Ok(json!({
+                    "status": "duplicate",
+                    "state": report.status.state.as_str(),
+                }));
+            }
+
+            if let Some(explicit) = report.turn_id.as_deref().filter(|id| !id.is_empty()) {
+                explicit.to_owned()
+            } else {
+                let id_part = report.status.id.as_deref().unwrap_or("");
+                match report.status.state {
+                    ProgramState::Blocked => {
+                        let kind = report.status.kind.map_or("blocked", BlockKind::as_str);
+                        let title = report.status.title.as_deref().unwrap_or("");
+                        let msg = report.status.msg.as_deref().unwrap_or("");
+                        let digest =
+                            vibeface_control::observation::hex32(&[kind, id_part, title, msg]);
+                        format!("osc:{}:blocked:{}", entry.cycle, &digest[..12])
+                    }
+                    _ => {
+                        if id_part.is_empty() {
+                            format!("osc:{}", entry.cycle)
+                        } else {
+                            format!("osc:{}:{id_part}", entry.cycle)
+                        }
+                    }
+                }
+            }
+        };
+        let Some(observation) = triage::from_terminal_status(&report, turn_id) else {
+            return Ok(json!({
+                "status": "recorded",
+                "state": report.status.state.as_str(),
+            }));
+        };
+        self.queue_event(observation, None).await
     }
 
-    /// A hook's event whose session waits for the answer: held like an App Server request, and
-    /// answered to the hook waiting on `/api/hooks/wait`. An event that is not queued holds
-    /// nothing, and neither does a second one for a request already held; their hooks leave
-    /// the decision to the session.
-    async fn hold_request(
+    async fn queue_event(
         &self,
-        event: HookEvent,
-        kind: RequestKind,
-        schema: Option<HookRequest>,
+        event: AgentObservation,
+        request_id: Option<String>,
     ) -> Result<Value> {
-        let response = hook_answer_response(&event, schema.as_ref())?;
-        let request_id = SealedAgentEvent::id_for(
-            &self.identity.device_id()?,
-            event.agent,
-            &event.session_id,
-            &event.turn_id,
-            event.event,
-        );
-        let now = now_ms();
-        let request = HeldRequest {
-            request_id: request_id.clone(),
-            provider: event.agent.into(),
-            session_id: event.session_id.clone(),
-            session_turn: event.turn_id.clone(),
-            generation: uuid::Uuid::new_v4().simple().to_string(),
-            permission_epoch: self
-                .local_permission_epoch
-                .load(std::sync::atomic::Ordering::Acquire),
-            owner_epoch: None,
-            response,
-            answer_manager: self.capture_answer_manager().ok().flatten(),
-            kind,
-            received_ms: now,
-            answer_by_ms: Some(now + HOOK_ANSWER_WITHIN.as_millis() as i64),
-            question_id: None,
-            fallback_reason: None,
-            reply: Reply::Hook {
-                answer: tokio::sync::watch::channel(None).0,
-                waited: false,
-            },
-        };
-        match lock(&self.triage.requests).entry(request_id.clone()) {
-            Entry::Occupied(_) => return Ok(json!({"status":"duplicate","event_id":request_id})),
-            Entry::Vacant(slot) => slot.insert(request),
-        };
-        let provider = event.agent;
-        let queued = self.queue_event(event, Some(request_id.clone())).await;
-        match queued {
-            Ok(mut result) if result["status"] == "accepted" && result["test"] != true => {
-                tracing::info!(event = "request.held", request = %request_id, provider = provider.name(), ?kind,
-                    "hook request held");
-                result["request_id"] = json!(request_id);
-                self.triage.wake.notify_one();
-                Ok(result)
-            }
-            queued => {
-                lock(&self.triage.requests).remove(&request_id);
-                queued
-            }
-        }
-    }
-
-    /// `/api/hooks/wait`: the answer to a hook's held request once it is given, or
-    /// `{"decision":null}` at its deadline or when nothing is held, so the hook leaves the
-    /// decision to its session.
-    pub(crate) async fn wait_request(&self, request_id: &str) -> Value {
-        let held = match lock(&self.triage.requests).get_mut(request_id) {
-            Some(HeldRequest {
-                reply: Reply::Hook { answer, waited },
-                answer_by_ms: Some(by),
-                ..
-            }) => {
-                *waited = true;
-                Some((answer.subscribe(), *by))
-            }
-            _ => None,
-        };
-        let Some((mut answer, by)) = held else {
-            // Answered before its hook came to wait.
-            return lock(&self.triage.answered)
-                .get(request_id)
-                .and_then(|done| done.get("answer").cloned())
-                .unwrap_or_else(undecided);
-        };
-        let left = Duration::from_millis(u64::try_from(by - now_ms()).unwrap_or(0));
-        let answered = tokio::time::timeout(left, answer.wait_for(Option::is_some))
-            .await
-            .is_ok();
-        if !answered {
-            let _ = self.answer_request(request_id, None, "fallback").await;
-        }
-        let answer = answer.borrow().clone();
-        answer.unwrap_or_else(undecided)
-    }
-
-    async fn queue_event(&self, event: HookEvent, request_id: Option<String>) -> Result<Value> {
         crate::logging::add_private_path(Path::new(&event.cwd));
         let mut event = SealedAgentEvent::seal(
             event,
@@ -1154,7 +1074,7 @@ impl Runtime {
         if cwd.is_empty() {
             cwd = handed.params["cwd"].as_str().unwrap_or_default().to_owned();
         }
-        let event = HookEvent {
+        let event = AgentObservation {
             source: triage::Source::AppServer,
             agent: Provider::Codex.into(),
             event: triage::Kind::NeedsInput,
@@ -1222,7 +1142,7 @@ impl Runtime {
             return Ok(done.clone());
         }
         let node = self.identity.device_id()?;
-        let (request, result, decision, settled) = {
+        let (request, result, decision) = {
             let mut requests = lock(&self.triage.requests);
             let mut answered = lock(&self.triage.answered);
             if let Some(request) = requests.get(request_id) {
@@ -1266,60 +1186,27 @@ impl Runtime {
                     let (result, decision) = vibeface_bridge::methods::fallback(method);
                     (result, decision.to_owned())
                 }
-                (None, Reply::Hook { .. }) => (Ok(undecided()), "undecided".to_owned()),
             };
-            // A hook is answered here at once, so its wait always finds the answer. An answer
-            // given at the same time finds an App Server's while it is sent.
-            let settled = match &request.reply {
-                Reply::AppServer { .. } => {
-                    let sending = json!({"request_id":request_id,"by":by,"sending":true});
-                    answered.insert(request_id.into(), sending);
-                    None
-                }
-                Reply::Hook {
-                    answer: waiting,
-                    waited,
-                } => {
-                    // Its hook left at the deadline, or when the user answered in the session.
-                    let (sent, given) = if *waited && waiting.receiver_count() == 0 {
-                        let left = "the session no longer waits for this request";
-                        (Err(left.to_owned()), None)
-                    } else {
-                        let given = result.clone().unwrap_or_else(|_| undecided());
-                        waiting.send_replace(Some(given.clone()));
-                        (Ok(()), Some(given))
-                    };
-                    let outcome = remember(
-                        &mut answered,
-                        &request,
-                        request_id,
-                        &decision,
-                        by,
-                        sent,
-                        given,
-                    );
-                    Some(outcome)
-                }
-            };
-            (request, result, decision, settled)
+            // An answer given at the same time finds the App Server's while it is sent.
+            let Reply::AppServer { .. } = &request.reply;
+            let sending = json!({"request_id":request_id,"by":by,"sending":true});
+            answered.insert(request_id.into(), sending);
+            (request, result, decision)
         };
-        let outcome = match (settled, &request.reply) {
-            (Some(outcome), _) => outcome,
-            (None, Reply::Hook { .. }) => unreachable!("a hook is answered with its removal"),
-            (None, Reply::AppServer { rpc_id, .. }) => {
-                let sent = (self.codex.client().respond(rpc_id, result, &decision).await)
-                    .map_err(|error| error.message);
-                let mut answered = lock(&self.triage.answered);
-                remember(
-                    &mut answered,
-                    &request,
-                    request_id,
-                    &decision,
-                    by,
-                    sent,
-                    None,
-                )
-            }
+        let Reply::AppServer { rpc_id, .. } = &request.reply;
+        let sent = (self.codex.client().respond(rpc_id, result, &decision).await)
+            .map_err(|error| error.message);
+        let outcome = {
+            let mut answered = lock(&self.triage.answered);
+            remember(
+                &mut answered,
+                &request,
+                request_id,
+                &decision,
+                by,
+                sent,
+                None,
+            )
         };
         let request_id = request_id.to_owned();
         let answered = by != "fallback";
@@ -1843,7 +1730,7 @@ impl Runtime {
                     .as_ref()
                     .map_or("completed", |status| status.as_str());
                 let classification_unknown = entry.background.is_none();
-                let mut event = HookEvent {
+                let mut event = AgentObservation {
                     source: triage::Source::AppServer,
                     agent: Provider::Codex.into(),
                     event: triage::Kind::TurnEnd,
@@ -2189,13 +2076,7 @@ impl Runtime {
                 .await
                 .map_err(manager::ManagerError::not_started)?;
             self.coordination_turn(Some(attempt.id()), |cli| {
-                triage::wake_prompt(
-                    &offered,
-                    &bots,
-                    cli,
-                    AGENT_ANSWER_WITHIN.as_secs(),
-                    HOOK_ANSWER_WITHIN.as_secs(),
-                )
+                triage::wake_prompt(&offered, &bots, cli, AGENT_ANSWER_WITHIN.as_secs())
             })
             .await
         }
@@ -2347,9 +2228,8 @@ impl Runtime {
             && let Some(request) = lock(&self.triage.requests).get_mut(request_id)
             && request.question_id.is_none()
         {
-            if let Reply::AppServer { .. } = request.reply {
-                request.answer_by_ms = None;
-            }
+            let Reply::AppServer { .. } = request.reply;
+            request.answer_by_ms = None;
             request.question_id = Some(question_id.clone());
         }
         let mut sent = false;
@@ -2586,21 +2466,6 @@ impl Runtime {
     }
 
     async fn scan_sources(&self) -> Result<()> {
-        let spool = self.data_dir.join(SPOOL_DIR);
-        if let Ok(entries) = std::fs::read_dir(&spool) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let parsed = std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<HookEvent>(&bytes).ok());
-                if let Some(event) = parsed
-                    && let Err(error) = self.ingest_agent_event(event).await
-                {
-                    tracing::debug!(%error, "spooled hook event was rejected");
-                }
-                let _ = std::fs::remove_file(path);
-            }
-        }
         if !self.has_membership().await? {
             return Ok(());
         }

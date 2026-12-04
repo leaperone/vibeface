@@ -25,7 +25,7 @@ fn shared_events_keep_relative_context_without_local_identity() {
     let private_project = private_root.join("project");
     let private_project_text = private_project.to_string_lossy();
     let event = SealedAgentEvent::seal(
-        HookEvent {
+        AgentObservation {
             repo: Some(private_project_text.to_string()),
             last_message: format!("failed in {private_project_text}/src"),
             ..turn("session", "turn", &private_project_text)

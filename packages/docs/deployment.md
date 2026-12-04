@@ -118,11 +118,15 @@ Cursor 只使用官方 Agent CLI 的已有订阅登录，缺认证时提供所�
 }
 ```
 
-安装 hooks 默认改 Node-owned 的 Claude/Codex 根，pi 和 opencode 的扩展仍写入本机用户目录。`--home` 将这四种产品的 hook 和扩展改写到指定目录下，只改变文件位置。写入的文件见 [回答本人自己开的会话](node.md#回答本人自己开的会话)：
+观察本机终端里手工启动的 Coding Agent 会话不需要修改任何 Agent 配置文件，也不会在 `~/.claude`、`~/.codex`、`~/.pi` 或 `~/.config/opencode` 中写入 hook 或扩展。有两种接入方式，均基于标准 OSC 7501 终端状态协议，见 [观察本人自己开的会话](node.md#观察本人自己开的会话)：
 
 ```sh
-vibeface hooks install [--home '<包含各 Agent 配置的目录>']
-vibeface hooks status [--home '<同一个目录>']
+# 方式 1：透明 PTY 包装，任意终端可用
+vibeface watch -- claude
+
+# 方式 2：在已解析 OSC 7501 的终端（如 Rex、Ghostty）中上报状态
+vibeface report --state done --app claude --title "Build finished" --msg "All checks passed"
+vibeface report --test
 ```
 
 本地执行保留所需的真实路径。共享事件和 webhook 使用工作区相对标识，日志隐藏已配置的私有目录。诊断导出提供配置摘要，不输出本机配置文件全文。

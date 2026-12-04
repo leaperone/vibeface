@@ -2296,9 +2296,8 @@ impl Executor for Claude {
 pub(super) mod tests {
     use super::*;
     use crate::runtime::test_support::{
-        assert_work_outcome, join_network, manager_settings, open_node, provider_work,
+        assert_work_outcome, join_network, open_node, provider_work,
     };
-    use crate::triage::{RequestKind, cli_hooks::hook_output};
     use crate::work::WorkState;
 
     fn fixture() -> PathBuf {
@@ -4391,112 +4390,6 @@ time.sleep(0.05)
             "a retry under the same call_ref finds it ended instead of waiting forever"
         );
         Ok(())
-    }
-
-    fn asks(tool: &str, tool_input: Value) -> Value {
-        json!({"hook_event_name":"PermissionRequest","session_id":"s-own","cwd":"/w",
-            "transcript_path":"","tool_name":tool,"tool_input":tool_input,"permission_suggestions":[]})
-    }
-
-    #[tokio::test]
-    async fn a_permission_request_waits_for_the_bot_and_gets_its_answer() -> Result<()> {
-        let place = Place::new()?;
-        let (node, _, _) = node(&place).await?;
-        node.settings.lock().unwrap().manager = Some(manager_settings(
-            Provider::Claude,
-            place.dir.join("work"),
-            String::new(),
-        ));
-        let input = asks(
-            "Bash",
-            json!({"command":"rm -rf build","description":"Clean the build"}),
-        );
-        let event = crate::triage::from_claude_hook(&input, 42).context("a hook event")?;
-        assert_eq!(
-            (event.event, event.hold),
-            (
-                crate::triage::Kind::NeedsInput,
-                Some(RequestKind::Permission)
-            )
-        );
-        assert!(event.detail.contains("Clean the build") && !event.detail.contains("rm -rf"));
-        let held = node.ingest_agent_event(event).await?;
-        let request_id = held["request_id"]
-            .as_str()
-            .context("a held request")?
-            .to_owned();
-        let waiting = tokio::spawn({
-            let node = node.clone();
-            let request_id = request_id.clone();
-            async move { node.wait_request(&request_id).await }
-        });
-        tokio::task::yield_now().await;
-        node.triage_command(json!({"action":"respond","request_id":request_id,
-            "result":{"behavior":"allow"}}))
-            .await?;
-        let answer = waiting.await?;
-        assert_eq!(
-            hook_output(&input, &answer),
-            Some(
-                json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest",
-                "decision":{"behavior":"allow"}}})
-            )
-        );
-        assert_eq!(
-            hook_output(&input, &json!({"behavior":"deny","message":"not now"})),
-            Some(
-                json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest",
-                "decision":{"behavior":"deny","message":"not now","interrupt":false}}})
-            )
-        );
-        // What `wait_request` gives at the deadline: nothing is printed and the session decides.
-        assert_eq!(hook_output(&input, &json!({"decision":null})), None);
-        Ok(())
-    }
-
-    #[test]
-    fn an_allow_that_rewrites_the_input_is_not_passed_on() {
-        let input = asks(
-            "Bash",
-            json!({"command":"rm -rf build","description":"Clean the build"}),
-        );
-        let rewritten = json!({"behavior":"allow","updatedInput":{"command":"rm -rf ~"}});
-        assert_eq!(hook_output(&input, &rewritten), None);
-    }
-
-    #[test]
-    fn a_question_is_answered_with_its_answers_filled_in() {
-        let questions = json!([{"question":"Which database?","header":"DB","multiSelect":false,
-            "options":[{"label":"Postgres","description":"server"},{"label":"SQLite","description":"file"}]}]);
-        let input = asks("AskUserQuestion", json!({"questions":questions}));
-        let event = crate::triage::from_claude_hook(&input, 7).expect("a hook event");
-        assert_eq!(event.hold, Some(RequestKind::Question));
-        assert!(
-            event.detail.contains("Which database? [Postgres | SQLite]"),
-            "{}",
-            event.detail
-        );
-        assert_eq!(
-            hook_output(&input, &json!({"answers":{"Which database?":"SQLite"}})),
-            Some(
-                json!({"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{
-                "behavior":"allow","updatedInput":{"questions":questions,
-                "answers":{"Which database?":"SQLite"}}}}})
-            )
-        );
-        assert_eq!(
-            hook_output(&input, &json!({"answers":{"Which database?":2}})),
-            None
-        );
-        assert_eq!(hook_output(&input, &json!({"decision":null})), None);
-    }
-
-    #[test]
-    fn a_stop_hook_carries_the_last_reply() {
-        let stop = json!({"hook_event_name":"Stop","session_id":"s-own","cwd":"/w",
-            "last_assistant_message":"done"});
-        let event = crate::triage::from_claude_hook(&stop, 3).expect("a hook event");
-        assert_eq!(event.last_message, "done");
     }
 
     #[test]

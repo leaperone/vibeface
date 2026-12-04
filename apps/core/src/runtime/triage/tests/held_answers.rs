@@ -1,6 +1,7 @@
 use super::super::test_support::{
-    Server, answer, answered_once, app_server, asks_permission, cleanup, handed, main_input_fact,
-    read, running_work, turn, unanswered, with_agent, with_node,
+    Server, answer, answered_once, app_server, cleanup, handed, hold_codex_approval,
+    hold_codex_approval_on_server, main_input_fact, read, running_work, turn, unanswered,
+    with_agent, with_node,
 };
 use super::super::*;
 use crate::config::Config;
@@ -127,180 +128,105 @@ async fn a_held_request_is_answered_by_the_agent_once() -> Result<()> {
     .await
 }
 
-async fn hold_hook_request(node: &Runtime, event: HookEvent) -> Result<String> {
-    node.ingest_agent_event(event).await?["request_id"]
-        .as_str()
-        .context("a held request")
-        .map(str::to_owned)
-}
-
-async fn hook_waiter(node: &Arc<Runtime>, request_id: &str) -> tokio::task::JoinHandle<Value> {
-    let node = node.clone();
-    let request_id = request_id.to_owned();
-    let waiting = tokio::spawn(async move { node.wait_request(&request_id).await });
-    tokio::task::yield_now().await;
-    waiting
-}
-
-fn expire_hook_request(node: &Runtime, request_id: &str) -> Result<()> {
-    node.triage
-        .requests
-        .lock()
-        .unwrap()
-        .get_mut(request_id)
-        .context("held")?
-        .answer_by_ms = Some(now_ms() + 50);
-    Ok(())
-}
-
-async fn hook_reply_or_expiry(
-    node: &Arc<Runtime>,
-    event: impl Fn(&str) -> Result<HookEvent>,
-    ids: [&str; 2],
-    source: (&str, &str),
-    reply: Value,
-    unanswered: &str,
-) -> Result<()> {
-    let request_id = hold_hook_request(node, event(ids[0])?).await?;
-    let listed = node.triage_command(json!({"action":"requests"})).await?["requests"][0].clone();
-    assert_eq!(
-        (listed["provider"].clone(), listed["kind"].clone()),
-        (json!(source.0), json!(source.1))
-    );
-    let waiting = hook_waiter(node, &request_id).await;
-    node.triage_command(json!({"action":"respond","request_id":request_id,"result":reply}))
-        .await?;
-    assert_eq!(waiting.await?, reply);
-
-    let request_id = hold_hook_request(node, event(ids[1])?).await?;
-    expire_hook_request(node, &request_id)?;
-    assert_eq!(
-        node.wait_request(&request_id).await,
-        json!({"decision":null}),
-        "{unanswered}"
-    );
-    Ok(())
-}
-
 #[tokio::test]
-async fn a_hook_waits_for_the_answer_to_its_request() -> Result<()> {
+async fn terminal_osc_7501_status_updates_digests_and_queues_actionable_transitions() -> Result<()>
+{
     with_node(async |node, admin, _| {
         with_agent(&node);
         bot(&node, &admin, "c", "前端", &[]).await?;
-        let request_id = hold_hook_request(&node, asks_permission("s1")).await?;
-        assert!(
-            node.ingest_agent_event(asks_permission("s1")).await?["request_id"].is_null(),
-            "a request is held once"
-        );
-        let listed =
-            node.triage_command(json!({"action":"requests"})).await?["requests"][0].clone();
-        assert_eq!(
-            (listed["provider"].clone(), listed["kind"].clone()),
-            (json!("claude"), json!("permission"))
-        );
-        assert_eq!(
-            listed["answer_by_ms"].as_i64().context("a deadline")?
-                - listed["received_ms"].as_i64().context("received")?,
-            HOOK_ANSWER_WITHIN.as_millis() as i64,
-            "a hook's request is held only as long as its session can wait"
-        );
-        let waiting = hook_waiter(&node, &request_id).await;
-        // What a hook's wait sees once the request is gone from the held ones.
-        let seen = std::thread::spawn({
-            let node = node.clone();
-            let request_id = request_id.clone();
-            move || loop {
-                let requests = node.triage.requests.lock().unwrap();
-                if !requests.contains_key(&request_id) {
-                    return node
-                        .triage
-                        .answered
-                        .lock()
-                        .unwrap()
-                        .get(&request_id)
-                        .cloned();
-                }
-            }
-        });
+        let report = |state: ProgramState,
+                      kind: Option<BlockKind>,
+                      title: Option<&str>,
+                      msg: Option<&str>| TerminalStatusReport {
+            session_id: "term-osc-1".into(),
+            turn_id: None,
+            cwd: "/w".into(),
+            repo: None,
+            git_branch: Some("main".into()),
+            git_head: None,
+            pid: Some(100),
+            ts_ms: now_ms(),
+            test: false,
+            status: triage::ProgramStatus {
+                state,
+                kind,
+                progress: (state == ProgramState::Working).then_some(35),
+                id: None,
+                app: Some("claude".into()),
+                title: title.map(str::to_owned),
+                msg: msg.map(str::to_owned),
+            },
+        };
 
-        let answered = node
-            .triage_command(json!({"action":"respond","request_id":request_id,
-                "result":{"behavior":"allow"}}))
+        let probe = node
+            .ingest_terminal_status(TerminalStatusReport {
+                test: true,
+                ..report(ProgramState::Idle, None, None, None)
+            })
             .await?;
-        let seen = seen.join().unwrap().context("answered")?;
-        assert_eq!(
-            (seen["answer"].clone(), seen.get("sending")),
-            (json!({"behavior":"allow"}), None),
-            "a hook's request is never seen gone and not yet answered"
-        );
-        assert_eq!(
-            (answered["answered"].clone(), answered["by"].clone()),
-            (json!(true), json!("agent"))
-        );
-        assert_eq!(waiting.await?, json!({"behavior":"allow"}));
-        assert_eq!(
-            node.wait_request(&request_id).await,
-            json!({"behavior":"allow"}),
-            "a hook that comes to wait late still gets the answer"
-        );
+        assert_eq!(probe["status"], "test");
+
+        let working = node
+            .ingest_terminal_status(report(
+                ProgramState::Working,
+                None,
+                Some("Running tests"),
+                None,
+            ))
+            .await?;
+        assert_eq!(working["status"], "recorded");
         assert_eq!(
             node.triage_command(json!({"action":"events"})).await?["events"],
             json!([])
         );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-}
 
-#[tokio::test]
-async fn an_unanswered_hook_request_goes_back_to_its_session() -> Result<()> {
-    with_node(async |node, admin, _| {
-        with_agent(&node);
-        bot(&node, &admin, "c", "前端", &[]).await?;
-        let request_id = hold_hook_request(&node, asks_permission("s1")).await?;
-        expire_hook_request(&node, &request_id)?;
-        assert_eq!(
-            node.wait_request(&request_id).await,
-            json!({"decision":null})
-        );
-        assert_eq!(
-            node.triage_command(json!({"action":"requests"})).await?["requests"],
-            json!([])
-        );
-        let late = node
-            .triage_command(json!({"action":"respond","request_id":request_id,
-                "result":{"behavior":"allow"}}))
+        let blocked = node
+            .ingest_terminal_status(report(
+                ProgramState::Blocked,
+                Some(BlockKind::Permission),
+                Some("Approve command"),
+                Some("Run cargo test?"),
+            ))
             .await?;
-        assert_eq!(
-            (late["decision"].clone(), late["by"].clone()),
-            (json!("undecided"), json!("fallback")),
-            "a late answer gets the first one"
+        assert_eq!(blocked["status"], "accepted");
+        assert!(
+            blocked.get("request_id").is_none(),
+            "OSC 7501 terminal observations are non-blocking and never hold a transport"
         );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-}
+        let dup_blocked = node
+            .ingest_terminal_status(report(
+                ProgramState::Blocked,
+                Some(BlockKind::Permission),
+                Some("Approve command"),
+                Some("Run cargo test?"),
+            ))
+            .await?;
+        assert_eq!(dup_blocked["status"], "duplicate");
 
-#[tokio::test]
-async fn an_answer_after_the_hook_left_is_not_reported_as_given() -> Result<()> {
-    with_node(async |node, admin, _| {
-        with_agent(&node);
-        bot(&node, &admin, "c", "前端", &[]).await?;
-        let request_id = hold_hook_request(&node, asks_permission("s1")).await?;
-        let waiting = hook_waiter(&node, &request_id).await;
-        waiting.abort();
-        let _ = waiting.await;
-        let answered = node
-            .triage_command(json!({"action":"respond","request_id":request_id,
-                "result":{"behavior":"allow"}}))
+        let done = node
+            .ingest_terminal_status(report(
+                ProgramState::Done,
+                None,
+                Some("Tests passed"),
+                Some("All 12 tests passed."),
+            ))
             .await?;
-        assert_eq!(
-            (answered["answered"].clone(), answered["error"].clone()),
-            (
-                json!(false),
-                json!("the session no longer waits for this request")
-            )
-        );
+        assert_eq!(done["status"], "accepted");
+        let events = node.triage_command(json!({"action":"events"})).await?["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["source"], "terminal");
+        assert_eq!(events[0]["agent"], "claude");
+        assert_eq!(events[0]["event"], "needs_input");
+        assert_eq!(events[1]["event"], "turn_end");
+        assert_eq!(events[1]["status"], "completed");
+
+        let cleared = node
+            .ingest_terminal_status(report(ProgramState::Clear, None, None, None))
+            .await?;
+        assert_eq!(cleared["status"], "recorded");
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -311,9 +237,10 @@ async fn answers_given_at_once_all_get_the_first() -> Result<()> {
     with_node(async |node, admin, _| {
         with_agent(&node);
         bot(&node, &admin, "c", "前端", &[]).await?;
+        let (_server, _) = app_server(&node).await?;
         for session in 0..20 {
-            let request_id =
-                hold_hook_request(&node, asks_permission(&format!("s{session}"))).await?;
+            let held = hold_codex_approval(&node, &format!("s{session}")).await?;
+            let request_id = held["request_id"].as_str().context("request")?.to_owned();
             let start = Arc::new(tokio::sync::Barrier::new(4));
             let answers: Vec<_> = (0..4)
                 .map(|_| {
@@ -321,7 +248,7 @@ async fn answers_given_at_once_all_get_the_first() -> Result<()> {
                         (node.clone(), request_id.clone(), start.clone());
                     tokio::spawn(async move {
                         start.wait().await;
-                        node.respond_unclaimed_request(&request_id, json!({"behavior":"allow"}))
+                        node.respond_unclaimed_request(&request_id, json!({"decision":"accept"}))
                             .await
                     })
                 })
@@ -353,23 +280,24 @@ async fn peer_respond_uses_the_unclaimed_queue_and_preserves_the_first_answer() 
         for node in [&a, &b] { node.install_membership(membership.clone()).await?; }
         with_agent(&b);
         bot(&b, &admin, "c", "前端", &[]).await?;
+        let (mut server, _) = app_server(&b).await?;
         for node in [&a, &b] { node.start_network().await?; }
         a.net()?.learn(&b.net()?.addr()).await;
         b.net()?.learn(&a.net()?.addr()).await;
         outsider.learn(&b.net()?.addr()).await;
         let network = b.network_id().await?;
         let respond = |request: &Value| json!({"action":"respond","node":target,
-            "request_id":request["request_id"],"result":{"behavior":"allow"}});
-        let pending = b.ingest_agent_event(asks_permission("remote-pending")).await?;
+            "request_id":request["request_id"],"result":{"decision":"accept"}});
+        let pending = hold_codex_approval_on_server(&b, &mut server, "remote-pending").await?;
         let denied = outsider.request(&target, net::RPC,
-            &json!({"network_id":network,"type":"respond","request_id":pending["request_id"],"result":{"behavior":"allow"}}), Duration::from_secs(5)).await;
+            &json!({"network_id":network,"type":"respond","request_id":pending["request_id"],"result":{"decision":"accept"}}), Duration::from_secs(5)).await;
         assert!(denied.is_err(), "a nonmember cannot answer a pending request");
         let first = a.triage_command(respond(&pending)).await?;
         assert_eq!(first["answered"], true);
-        let mut repeated = respond(&pending); repeated["result"] = json!({"behavior":"deny"});
+        let mut repeated = respond(&pending); repeated["result"] = json!({"decision":"decline"});
         assert_eq!(a.triage_command(repeated).await?, first, "a retry reads the first response without sending another answer");
         for state in ["claimed", "dismissed", "unknown", "question"] {
-            let held = b.ingest_agent_event(asks_permission(state)).await?;
+            let held = hold_codex_approval(&b, state).await?;
             match state {
                 "dismissed" => { b.triage_command(json!({"action":"dismiss","event_id":held["event_id"]})).await?; }
                 "question" => { lock(&b.triage.requests).get_mut(held["request_id"].as_str().unwrap()).unwrap().question_id = Some("standing-user-question".into()); }
@@ -390,7 +318,7 @@ async fn peer_respond_uses_the_unclaimed_queue_and_preserves_the_first_answer() 
                 }
             }
             assert!(a.triage_command(respond(&held)).await.is_err(), "peer cannot answer {state}");
-            assert!(b.triage_command(json!({"action":"respond","request_id":held["request_id"],"result":{"behavior":"allow"}})).await.is_err(), "local caller cannot answer {state}");
+            assert!(b.triage_command(json!({"action":"respond","request_id":held["request_id"],"result":{"decision":"accept"}})).await.is_err(), "local caller cannot answer {state}");
             assert!(!lock(&b.triage.answered).contains_key(held["request_id"].as_str().unwrap()));
         }
         Ok::<_, anyhow::Error>(())
@@ -402,54 +330,6 @@ async fn peer_respond_uses_the_unclaimed_queue_and_preserves_the_first_answer() 
     cleanup(a, dir_a).await?;
     cleanup(b, dir_b).await?;
     result
-}
-
-#[tokio::test]
-async fn a_pi_session_whose_turn_ended_gets_its_next_message_or_nothing() -> Result<()> {
-    with_node(async |node, admin, _| {
-        with_agent(&node);
-        bot(&node, &admin, "c", "前端", &[]).await?;
-        let ended = |turn: &str| {
-            triage::from_pi_extension(&json!({"session_id":"p1","turn_id":turn,"cwd":"/w",
-                "stop_reason":"stop","last_message":"Tests written."}))
-            .context("a turn end")
-        };
-        hook_reply_or_expiry(
-            &node,
-            ended,
-            ["e1", "e2"],
-            ("pi", "continue"),
-            json!({"text":"Now run them."}),
-            "nothing is sent to a session nobody answered",
-        )
-        .await?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn an_opencode_permission_gets_its_reply_or_goes_back_to_the_session() -> Result<()> {
-    with_node(async |node, admin, _| {
-        with_agent(&node);
-        bot(&node, &admin, "c", "前端", &[]).await?;
-        let asks = |request: &str| {
-            triage::from_opencode_plugin(&json!({"event":"permission.asked",
-                "session_id":"ses_1","request_id":request,"cwd":"/w","permission":"bash"}))
-            .context("a permission request")
-        };
-        hook_reply_or_expiry(
-            &node,
-            asks,
-            ["per_1", "per_2"],
-            ("opencode", "permission"),
-            json!({"reply":"always"}),
-            "an unanswered request is left to the user",
-        )
-        .await?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
 }
 
 #[tokio::test]
@@ -543,7 +423,8 @@ async fn native_request_questions_use_the_real_work_turn_without_merging_request
 }
 
 #[tokio::test]
-async fn native_question_targets_require_matching_held_sources_and_keep_hook_turns() -> Result<()> {
+async fn native_question_targets_require_matching_held_sources_and_keep_terminal_turns()
+-> Result<()> {
     for case in [
         "missing-held",
         "missing-event-request",
@@ -556,9 +437,7 @@ async fn native_question_targets_require_matching_held_sources_and_keep_hook_tur
         "node",
         "missing-turn",
         "unknown-turn",
-        "transport",
-        "hook",
-        "held-hook",
+        "terminal",
     ] {
         with_node(async |node, admin, _| {
             with_agent(&node);
@@ -590,25 +469,11 @@ async fn native_question_targets_require_matching_held_sources_and_keep_hook_tur
                     "node" => stored["node"] = json!(LocalIdentity::generate().device_id()?),
                     "missing-turn" => request.session_turn.clear(),
                     "unknown-turn" => request.session_turn = "unknown-turn".into(),
-                    "transport" => {
-                        request.reply = Reply::Hook {
-                            answer: tokio::sync::watch::channel(None).0,
-                            waited: false,
-                        }
-                    }
-                    "hook" | "held-hook" => {
-                        stored["source"] = json!("hook");
+                    "terminal" => {
+                        stored["source"] = json!("terminal");
                         stored["turn_id"] = json!("u-1");
-                        request.session_turn = "not-the-hook-turn".into();
-                        if case == "hook" {
-                            stored["request_id"] = Value::Null;
-                            about.request_id = None;
-                        } else {
-                            request.reply = Reply::Hook {
-                                answer: tokio::sync::watch::channel(None).0,
-                                waited: false,
-                            };
-                        }
+                        stored["request_id"] = Value::Null;
+                        about.request_id = None;
                     }
                     _ => {}
                 }
@@ -636,7 +501,7 @@ async fn native_question_targets_require_matching_held_sources_and_keep_hook_tur
                     },
                 )
                 .await;
-            if matches!(case, "hook" | "held-hook") {
+            if case == "terminal" {
                 raised?;
                 let card = {
                     let network = (network).to_owned();
@@ -647,7 +512,7 @@ async fn native_question_targets_require_matching_held_sources_and_keep_hook_tur
                         })
                         .await
                 }?
-                .context("hook question")?;
+                .context("terminal question")?;
                 assert_eq!(
                     card["target"],
                     json!({"kind":"work","work_id":"native-source-work"}),
@@ -776,23 +641,21 @@ async fn own_words_on_a_held_approval_decline_it() -> Result<()> {
 async fn a_held_question_keeps_the_choices_its_request_needs() -> Result<()> {
     with_node(async |node, admin, _| {
         with_agent(&node);
-        bot(&node, &admin, "c", "Bot", &[]).await?;
-        let event = HookEvent {
-            hold: Some(RequestKind::Question),
-            ..asks_permission("held-question")
-        };
-        let schema = HookRequest {
-            provider: event.agent,
-            session_id: event.session_id.clone(),
-            turn_id: event.turn_id.clone(),
-            kind: RequestKind::Question,
-            questions: Some(json!([{"question":"Which database?","options":[{"label":"SQLite"}]}])),
-        };
-        let held = node.ingest_hook_event(event, Some(schema)).await?;
+        bot(&node, &admin, "c", "Bot", &["held-question"]).await?;
+        let params = json!({
+            "threadId": "held-question",
+            "turnId": "u-1",
+            "itemId": "q-1",
+            "questions": [{"id":"db","question":"Which database?","options":[{"label":"SQLite"}]}]
+        });
+        let request_id =
+            triage::request_id("item/tool/requestUserInput", &params).context("request_id")?;
+        node.on_codex_request(&handed(73, "item/tool/requestUserInput", params))
+            .await;
         let event = node.triage_command(json!({"action":"events"})).await?["events"][0].clone();
         let raised = node
             .triage_command(json!({"action":"raise","event_id":event["event_id"],
-            "request_id":held["request_id"],"severity":"attention","question":"Which database?",
+            "request_id":request_id,"severity":"attention","question":"Which database?",
             "choices":["SQLite"]}))
             .await?;
         assert_eq!(
@@ -1614,7 +1477,7 @@ async fn answer_control_claims_reject_changed_bindings_and_unknown_never_replays
     let before = async {
         with_agent(&node);
         bot(&node, &admin, "c", "Bot", &[]).await?;
-        let held = node.ingest_agent_event(asks_permission("answer-control")).await?;
+        let held = hold_codex_approval(&node, "answer-control").await?;
         let event = node.triage_command(json!({"action":"events"})).await?["events"][0].clone();
         let raised = node.triage_command(json!({"action":"raise","event_id":event["event_id"],
             "request_id":held["request_id"],"severity":"attention","question":"run?","choices":["model supplied approval"]})).await?;
@@ -1640,15 +1503,15 @@ async fn answer_control_claims_reject_changed_bindings_and_unknown_never_replays
             }).await?
         };
         *lock(&node.triage.active) = Some(attempt.id().into());
-        let base = json!({"_attempt":attempt.id(),"action":"respond","request_id":held["request_id"],"result":{"behavior":"allow"}});
+        let base = json!({"_attempt":attempt.id(),"action":"respond","request_id":held["request_id"],"result":{"decision":"accept"}});
         for changed in [
             json!({"_attempt":attempt.id(),"action":"raise","event_id":event["event_id"],"severity":"info","question":"other"}),
             json!({"_attempt":attempt.id(),"action":"dismiss","event_id":event["event_id"]}),
             json!({"_attempt":attempt.id(),"action":"events"}),
-            json!({"_attempt":attempt.id(),"action":"respond","request_id":"another-request","result":{"behavior":"allow"}}),
-            json!({"_attempt":attempt.id(),"action":"respond","node":"another-node","request_id":held["request_id"],"result":{"behavior":"allow"}}),
-            json!({"_attempt":attempt.id(),"action":"respond","request_id":held["request_id"],"result":{"behavior":"allow","updatedInput":{"command":"other"}}}),
-            json!({"_attempt":"old-claim","action":"respond","request_id":held["request_id"],"result":{"behavior":"allow"}}),
+            json!({"_attempt":attempt.id(),"action":"respond","request_id":"another-request","result":{"decision":"accept"}}),
+            json!({"_attempt":attempt.id(),"action":"respond","node":"another-node","request_id":held["request_id"],"result":{"decision":"accept"}}),
+            json!({"_attempt":attempt.id(),"action":"respond","request_id":held["request_id"],"result":{"decision":"accept","extra":true}}),
+            json!({"_attempt":"old-claim","action":"respond","request_id":held["request_id"],"result":{"decision":"accept"}}),
         ] { assert!(node.triage_command(changed).await.is_err()); }
         assert_eq!(node.triage_command(json!({"_attempt":attempt.id(),"action":"requests"})).await?["requests"].as_array().unwrap().len(), 1);
         let request_id = held["request_id"].as_str().context("request")?;
@@ -1700,7 +1563,7 @@ async fn answer_control_claims_reject_changed_bindings_and_unknown_never_replays
         assert!(
             reopened
                 .triage_command(
-                    json!({"action":"respond","request_id":request,"result":{"behavior":"allow"}})
+                    json!({"action":"respond","request_id":request,"result":{"decision":"accept"}})
                 )
                 .await
                 .is_err()
@@ -1783,27 +1646,6 @@ fn answer_results_use_the_original_question_schema_and_text() -> Result<()> {
     ] {
         assert!(validate_answer_result(&schema, &json!({}), "SQLite", &result).is_err());
     }
-    let event = triage::from_claude_hook(&json!({"hook_event_name":"PermissionRequest","session_id":"session",
-        "tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which database?","options":[{"label":"SQLite"}]}]}}), 10).context("event")?;
-    let mut hook = HookRequest {
-        provider: event.agent,
-        session_id: event.session_id.clone(),
-        turn_id: event.turn_id.clone(),
-        kind: RequestKind::Question,
-        questions: Some(json!([{"question":"Which database?","options":[{"label":"SQLite"}]}])),
-    };
-    let response = hook_answer_response(&event, Some(&hook))?;
-    assert!(
-        validate_answer_result(
-            &response,
-            &json!({}),
-            "SQLite",
-            &json!({"answers":{"Which database?":"SQLite"}})
-        )
-        .is_ok()
-    );
-    hook.session_id = "other-session".into();
-    assert!(hook_answer_response(&event, Some(&hook)).is_err());
     Ok(())
 }
 

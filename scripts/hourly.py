@@ -28,7 +28,7 @@ PENDING = {'dispatched', 'dispatched_existing_tag', 'in_progress', 'waiting_for_
 INPUTS = {
     'core': ('apps/core/*', 'crates/protocol/*', 'crates/control/*', 'crates/bridge/*', 'crates/secure/*', 'crates/client/*', 'crates/delivery/*', 'Cargo.toml', 'Cargo.lock', '.cargo/*', 'config/*', 'rust-toolchain*', 'scripts/sign-release.sh', 'scripts/windows-signing.mjs', 'scripts/private-control.mjs', 'scripts/release-rustflags.py', '.github/workflows/release-native.yml'),
     'app': ('apps/app/*', 'packages/client/*', 'packages/theme/*', 'crates/secure/*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain*', 'pnpm*', 'package.json', 'scripts/build-web*', 'scripts/check-web.sh', 'scripts/build-inputs.py'),
-    'cli': ('apps/cli/*', 'apps/core/extensions/generated/pi.ts', 'apps/core/extensions/generated/opencode.ts', 'crates/control/*', 'crates/client/*', 'crates/bridge/*', 'crates/native-transport/*', 'crates/secure/*', 'crates/protocol/*', 'Cargo.toml', 'Cargo.lock', '.cargo/*', 'rust-toolchain*', 'install.sh', 'scripts/install*', 'scripts/package-*', 'scripts/offline-docs*', 'packages/docs/*', 'scripts/release-contract.mjs', 'scripts/release-metadata.mjs', 'scripts/fixtures/release-contract.json', 'scripts/windows-signing.mjs', 'scripts/private-control.mjs'),
+    'cli': ('apps/cli/*', 'crates/control/*', 'crates/client/*', 'crates/bridge/*', 'crates/native-transport/*', 'crates/secure/*', 'crates/protocol/*', 'Cargo.toml', 'Cargo.lock', '.cargo/*', 'rust-toolchain*', 'install.sh', 'scripts/install*', 'scripts/package-*', 'scripts/offline-docs*', 'packages/docs/*', 'scripts/release-contract.mjs', 'scripts/release-metadata.mjs', 'scripts/fixtures/release-contract.json', 'scripts/windows-signing.mjs', 'scripts/private-control.mjs'),
     'desktop': ('apps/desktop/*', 'crates/client/*', 'crates/native-transport/*', 'crates/secure/*', 'crates/bridge/*', 'crates/control/*', 'crates/protocol/*', 'Cargo.toml', 'Cargo.lock', '.cargo/*', 'scripts/build-desktop.mjs', 'scripts/verify-desktop.mjs', 'scripts/release-contract.mjs', 'scripts/release-metadata.mjs', 'scripts/fixtures/release-contract.json', 'scripts/sealed-runtime.mjs', 'scripts/private-control.mjs', 'scripts/zip-directory.py', 'scripts/windows-signing.mjs', 'scripts/import-mac-identity.sh', '.github/actions/native-desktop/*'),
     'mobile': ('apps/mobile/*', 'packages/client/*', 'packages/theme/*', 'packages/secure-native/*', 'crates/secure/*', 'crates/secure-ffi/*', 'crates/native-transport/*', 'crates/protocol/*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain*', 'pnpm*', 'package.json', 'scripts/build-mobile*', 'scripts/build-ios*', 'scripts/verify-ios*', 'scripts/ios_device.py', 'scripts/ios_signing.py', '.github/workflows/release-apps.yml', '.github/workflows/release-ios.yml'),
     'www': ('apps/www/*', 'packages/docs/*', 'packages/theme/*', 'pnpm*', 'package.json'),
@@ -389,15 +389,6 @@ def self_test():
             selected = input_digest('app', source)
         assert selected != unchanged, 'App build input digest must include Web checks'
         unchanged = selected
-    for provider in ('pi', 'opencode'):
-        source_path = f'apps/core/extensions/{provider}.ts'
-        template = f'apps/core/extensions/generated/{provider}.ts'
-        for path, embedded in ((source_path, False), (template, True)):
-            listing = f'100644 blob base\tCargo.toml\n100644 blob before\t{path}\n'
-            with mock.patch.object(release_context, 'git', return_value=listing):
-                before = input_digest('cli', source)
-            with mock.patch.object(release_context, 'git', return_value=listing.replace('blob before', 'blob after')):
-                assert (input_digest('cli', source) != before) == embedded, path
     for path, consumers in (
         ('.github/actions/setup-js/action.yml', set(release_format.APPS)),
         ('.github/actions/setup-rust/action.yml', set(release_format.APPS) - {'www'}),

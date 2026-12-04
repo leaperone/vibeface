@@ -252,9 +252,6 @@ def planner_matrix():
         assert make_plan([path])["rust_packages"] == list(PACKAGES)
     assert make_plan(["apps/app/src/a.tsx", "apps/core/src/api.rs"])["rust_packages"] == ["vibeface-core"]
     assert make_plan(["apps/cli/src/main.rs"])["rust_packages"] == ["vibeface"]
-    for provider in ("pi", "opencode"):
-        path = f"apps/core/extensions/generated/{provider}.ts"
-        assert make_plan([path])["rust_packages"] == ["vibeface-core", "vibeface"]
     assert make_plan(["apps/core/schema.hcl"])["node"]
     assert make_plan(["install.sh"])["node"]
     for path in ("packages/client/src/avatar/derived-faces.json", "packages/client/src/avatar/face.ts"):

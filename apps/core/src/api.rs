@@ -32,9 +32,8 @@ pub(crate) const MAX_CLIENT_SOCKETS: usize = 256;
 const MAX_DECISIONS: usize = 16;
 const DECISIONS_PER_MINUTE: u32 = 12;
 const MAX_DECISION_SOURCES: usize = 256;
-const HOOKS: &str = "/api/hooks";
-/// A hook whose event holds a request waits here for the answer.
-const HOOKS_WAIT: &str = "/api/hooks/wait";
+/// Non-blocking OSC 7501 terminal status observations from `vibeface watch` or `vibeface report`.
+const OBSERVATIONS_STATUS: &str = "/api/observations/status";
 const TRIAGE: &str = "/api/triage";
 const LOG: &str = "/api/log";
 /// What a page of another allowed origin may read: the Noise socket and this Node's device ID.
@@ -573,8 +572,7 @@ fn browser_router_with_assets(
     }
     if local {
         routes = routes
-            .route(HOOKS, post(hooks))
-            .route(HOOKS_WAIT, post(wait_hook))
+            .route(OBSERVATIONS_STATUS, post(observations_status))
             .route(TRIAGE, post(triage))
             .route(LOG, post(log));
     }
@@ -621,9 +619,6 @@ async fn boundary(State(app): State<App>, request: Request, next: Next) -> Respo
                 Method::GET | Method::HEAD | Method::OPTIONS
             ) {
                 Ok(None)
-            } else if request.uri().path() == HOOKS_WAIT {
-                // A hook waits up to its request's deadline; that must not hold off an update.
-                app.node.maintenance.enter().map(|_| None)
             } else {
                 app.node.maintenance.enter().map(Some)
             };
@@ -696,7 +691,7 @@ async fn check_boundary(
     if path == "/api/local/setup" {
         check_local_setup(site, headers, ip)?;
     }
-    if path == HOOKS || path == HOOKS_WAIT || path == TRIAGE || path == LOG {
+    if path == OBSERVATIONS_STATUS || path == TRIAGE || path == LOG {
         check_hook(headers, ip)?;
         if app.local && !bearer(headers).is_some_and(|token| app.node.local_access.is_owner(token))
         {
@@ -719,8 +714,7 @@ async fn check_boundary(
             || path == "/api/local/launch"
             || path == "/api/decision";
         let bearer_call = (is_tool && bearer(headers).is_some())
-            || path == HOOKS
-            || path == HOOKS_WAIT
+            || path == OBSERVATIONS_STATUS
             || path == TRIAGE
             || path == LOG;
         if !bearer_call
@@ -1161,29 +1155,19 @@ async fn mcp(State(app): State<App>, headers: HeaderMap, Json(input): Json<Value
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
-async fn hooks(State(app): State<App>, Json(mut input): Json<Value>) -> ApiResult<Json<Value>> {
-    let schema: Option<vibeface_control::observation::HookRequest> = input
-        .as_object_mut()
-        .ok_or_else(|| ApiError::bad("hook event must be an object"))?
-        .remove("_request")
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(ApiError::bad)?;
-    let event: vibeface_control::observation::HookEvent =
+/// Non-blocking OSC 7501 terminal status observations from `vibeface watch` or `vibeface report`.
+async fn observations_status(
+    State(app): State<App>,
+    Json(input): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let report: vibeface_control::osc7501::TerminalStatusReport =
         serde_json::from_value(input).map_err(ApiError::bad)?;
     Ok(Json(
         app.node
-            .ingest_hook_event(event, schema)
+            .ingest_terminal_status(report)
             .await
             .map_err(ApiError::bad)?,
     ))
-}
-
-async fn wait_hook(State(app): State<App>, Json(input): Json<Value>) -> ApiResult<Json<Value>> {
-    let request_id = input["request_id"]
-        .as_str()
-        .ok_or_else(|| ApiError::bad("request_id is required"))?;
-    Ok(Json(app.node.wait_request(request_id).await))
 }
 
 /// The coordination Agent's triage answers, from `vibeface triage` on this device.
@@ -2064,15 +2048,14 @@ mod tests {
                         }
                     }
                 }
-                for path in [HOOKS, HOOKS_WAIT, TRIAGE, LOG] {
+                for path in [OBSERVATIONS_STATUS, TRIAGE, LOG] {
                     let url = format!("{}{path}", origins[0]);
                     let event = json!({"session_id":"s","turn_id":"t","action":"events"});
                     let status = |request: reqwest::RequestBuilder| async {
                         Ok::<_, anyhow::Error>(request.send().await?.status())
                     };
                     let body = match path {
-                        HOOKS => json!({"session_id":"s","turn_id":"t"}),
-                        HOOKS_WAIT => json!({}),
+                        OBSERVATIONS_STATUS => json!({"session_id":"","status":{"state":"done"}}),
                         LOG => json!({"source":"node","records":[]}),
                         _ => event,
                     };

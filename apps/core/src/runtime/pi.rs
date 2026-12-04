@@ -3688,7 +3688,7 @@ mod tests {
             let now = now_ms();
             store.queue_triage_event(
                 crate::triage::SealedAgentEvent::seal(
-                    crate::triage::HookEvent {
+                    crate::triage::AgentObservation {
                         session_id: "event-1".into(),
                         ts_ms: now,
                         ..Default::default()
@@ -3803,13 +3803,5 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
-    }
-
-    #[test]
-    fn the_extension_stays_out_of_the_runs_the_node_starts() {
-        let Some(crate::providers::Watch::Extension { source, .. }) = Provider::Pi.watch() else {
-            panic!("pi is watched through its extension");
-        };
-        assert!(source.contains(&format!("if (process.env.{RUN_ENV}) return;")));
     }
 }

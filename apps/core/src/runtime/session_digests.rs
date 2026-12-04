@@ -1,7 +1,7 @@
 //! Runtime orchestration for rolling `SessionDigest` feeds:
 //! - Managed work updates (`signal_work` across all providers)
 //! - Real-time Codex App Server notifications
-//! - Hook events from Codex / Claude Code / opencode
+//! - OSC 7501 terminal status observations
 //! - Incremental file scans of Codex `rollout-*.jsonl` and Claude Code session transcripts
 //! - Lightweight read-only peer replication and WAL `CommittedDisplay` client reads.
 
@@ -12,7 +12,7 @@ use crate::{
         extract_claude_transcript_delta, extract_codex_rollout_delta, format_plan_steps,
         workspace_label_from_cwd,
     },
-    triage::HookEvent,
+    triage::{AgentObservation, ProgramState, TerminalStatusReport, infer_provider},
     work::{WorkRecord, WorkState},
 };
 use rusqlite::{OptionalExtension as _, params};
@@ -397,8 +397,79 @@ impl Runtime {
         });
     }
 
-    /// Maps a Codex / Claude / opencode `HookEvent` directly into a `SessionDigest` update.
-    pub(super) async fn record_hook_digest(&self, event: &HookEvent) {
+    /// Maps an OSC 7501 terminal status report directly into a `SessionDigest` update.
+    pub(super) async fn record_terminal_status_digest(&self, report: &TerminalStatusReport) {
+        if report.session_id.is_empty() || report.test {
+            return;
+        }
+        let Ok(network) = self.network_id().await else {
+            return;
+        };
+        let Ok(local_node) = self.identity.device_id() else {
+            return;
+        };
+        let provider: Provider = infer_provider(report.status.app.as_deref()).into();
+        let roots = self.settings_snapshot().roots;
+        let workspace_label =
+            (!report.cwd.is_empty()).then(|| workspace_label_from_cwd(&report.cwd, &roots));
+
+        let first_line = report
+            .status
+            .title
+            .as_deref()
+            .or(report.status.msg.as_deref())
+            .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+            .map(str::to_owned);
+        let (status, blockers, clear_blockers) = match report.status.state {
+            ProgramState::Working => (SessionDigestStatus::Running, None, true),
+            ProgramState::Blocked => {
+                let fallback = match report.status.kind {
+                    Some(kind) => format!("Waiting for {}", kind.as_str()),
+                    None => "Waiting for decision".to_owned(),
+                };
+                (
+                    SessionDigestStatus::WaitingDecision,
+                    Some(first_line.clone().unwrap_or(fallback)),
+                    false,
+                )
+            }
+            ProgramState::Done => (SessionDigestStatus::Completed, None, true),
+            ProgramState::Error => (
+                SessionDigestStatus::Failed,
+                Some(
+                    first_line
+                        .clone()
+                        .unwrap_or_else(|| "Turn failed".to_owned()),
+                ),
+                false,
+            ),
+            ProgramState::Idle | ProgramState::Clear => (SessionDigestStatus::Idle, None, true),
+        };
+        let append_progress = first_line
+            .as_ref()
+            .filter(|_| !matches!(report.status.state, ProgramState::Blocked))
+            .cloned()
+            .into_iter()
+            .collect();
+
+        let update = SessionDigestUpdate {
+            node: local_node,
+            provider,
+            session_id: report.session_id.clone(),
+            status: Some(status),
+            phase: first_line,
+            append_progress,
+            blockers,
+            clear_blockers,
+            workspace_label,
+            updated_at_ms: now_ms(),
+            ..Default::default()
+        };
+        let _ = self.record_session_digest_local(&network, update).await;
+    }
+
+    /// Maps an `AgentObservation` directly into a `SessionDigest` update.
+    pub(super) async fn record_observation_digest(&self, event: &AgentObservation) {
         if event.session_id.is_empty() || event.test {
             return;
         }

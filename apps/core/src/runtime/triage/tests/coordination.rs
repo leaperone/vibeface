@@ -1,6 +1,8 @@
 use super::super::test_support::{
-    CoordinationReply, asks_permission, cleanup, coordination_app_server, coordination_server,
-    owner_of, turn, turn_starts, unanswered, with_agent, with_node,
+    CoordinationReply, app_server, cleanup, coordination_app_server,
+    coordination_app_server_with_push, coordination_server, hold_codex_approval,
+    hold_codex_approval_on_server, hold_codex_approval_via_push, owner_of, turn, turn_starts,
+    unanswered, with_agent, with_node,
 };
 use super::super::*;
 use crate::runtime::test_support::{bot, instructed_bot, named_socket, node};
@@ -267,8 +269,9 @@ async fn triage_claims_gate_late_mutators_and_keep_handled_results_read_only() -
     with_node(async |node, admin, _| {
         with_agent(&node);
         bot(&node, &admin, "c", "前端", &[]).await?;
+        let (mut server, _) = app_server(&node).await?;
         let queued = node.ingest_agent_event(turn("ordinary", "t", "/tmp")).await?;
-        let held = node.ingest_agent_event(asks_permission("request")).await?;
+        let held = hold_codex_approval_on_server(&node, &mut server, "request").await?;
         let network = node.network_id().await?;
         let TriageAdmission::Claimed(attempt) = {
             let network = (network).to_owned();
@@ -280,7 +283,7 @@ async fn triage_claims_gate_late_mutators_and_keep_handled_results_read_only() -
         let id = attempt.id().to_owned();
         *lock(&node.triage.active) = Some(id.clone());
         let raise = json!({"action":"raise","event_id":queued["event_id"],"severity":"attention","question":"继续吗？","choices":["继续","停下"]});
-        let respond = json!({"action":"respond","request_id":held["request_id"],"result":{"behavior":"allow"}});
+        let respond = json!({"action":"respond","request_id":held["request_id"],"result":{"decision":"accept"}});
         for action in [&raise, &respond, &json!({"action":"dismiss","event_id":queued["event_id"]})] {
             assert!(node.triage_command(action.clone()).await.is_err(), "an unscoped caller cannot change a claimed row");
             let mut late = action.clone(); late["_attempt"] = json!("old-attempt");
@@ -319,7 +322,8 @@ async fn triage_claims_gate_late_mutators_and_keep_handled_results_read_only() -
             }).await
             }?.is_empty(), "a complete turn settles the retained response event");
 
-        let failed_response = node.ingest_agent_event(asks_permission("respond-before-failure")).await?;
+        let failed_response =
+            hold_codex_approval_on_server(&node, &mut server, "respond-before-failure").await?;
         let TriageAdmission::Claimed(attempt) = {
             let network = (network).to_owned();
             let boot = (node.boot).to_owned();
@@ -329,7 +333,7 @@ async fn triage_claims_gate_late_mutators_and_keep_handled_results_read_only() -
         }? else { bail!("respond before failure claim"); };
         let failed_id = attempt.id().to_owned();
         *lock(&node.triage.active) = Some(failed_id.clone());
-        let response = json!({"action":"respond","_attempt":failed_id,"request_id":failed_response["request_id"],"result":{"behavior":"allow"}});
+        let response = json!({"action":"respond","_attempt":failed_id,"request_id":failed_response["request_id"],"result":{"decision":"accept"}});
         let answered = node.triage_command(response.clone()).await?;
         assert_eq!(answered["answered"], true);
         let failure = Err(manager::ManagerError {
@@ -358,7 +362,7 @@ async fn triage_claims_gate_late_mutators_and_keep_handled_results_read_only() -
         assert_eq!(node.triage_status().await?["budget"]["used"], 2, "a model failure after responding keeps its charge");
 
         let unknown = node.ingest_agent_event(turn("uncertain", "t", "/tmp")).await?;
-        let held = node.ingest_agent_event(asks_permission("uncertain-request")).await?;
+        let held = hold_codex_approval(&node, "uncertain-request").await?;
         let TriageAdmission::Claimed(attempt) = {
             let network = (network).to_owned();
             let boot = (node.boot).to_owned();
@@ -378,7 +382,7 @@ async fn triage_claims_gate_late_mutators_and_keep_handled_results_read_only() -
         for action in [
             json!({"action":"dismiss","event_id":unknown["event_id"],"_attempt":stale}),
             json!({"action":"raise","event_id":unknown["event_id"],"_attempt":stale,"severity":"attention","question":"不应提问"}),
-            json!({"action":"respond","request_id":held["request_id"],"_attempt":stale,"result":{"behavior":"allow"}}),
+            json!({"action":"respond","request_id":held["request_id"],"_attempt":stale,"result":{"decision":"accept"}}),
         ] { assert!(node.triage_command(action).await.is_err(), "Unknown rows are fenced even within the same boot"); }
         assert_eq!(unanswered(&node).await?.len(), 1);
         assert_eq!(lock(&node.triage.answered).len(), 2);
@@ -395,8 +399,8 @@ async fn restarting_triage_fences_every_claim_and_still_reviews_new_pending_even
         with_agent(&node);
         bot(&node, &admin, "c", "前端", &[]).await?;
         let network = node.network_id().await?;
-        let mut calls = coordination_app_server(&node).await?;
-        let answered_request = node.ingest_agent_event(asks_permission("respond-before-crash")).await?;
+        let (mut calls, push) = coordination_app_server_with_push(&node).await?;
+        let answered_request = hold_codex_approval_via_push(&node, &push, "respond-before-crash").await?;
         let TriageAdmission::Claimed(answered_attempt) = {
             let network = (network).to_owned();
             let boot = (node.boot).to_owned();
@@ -405,7 +409,7 @@ async fn restarting_triage_fences_every_claim_and_still_reviews_new_pending_even
             }).await
         }? else { bail!("response claim"); };
         *lock(&node.triage.active) = Some(answered_attempt.id().into());
-        assert_eq!(node.triage_command(json!({"action":"respond","_attempt":answered_attempt.id(),"request_id":answered_request["request_id"],"result":{"behavior":"allow"}})).await?["answered"], true);
+        assert_eq!(node.triage_command(json!({"action":"respond","_attempt":answered_attempt.id(),"request_id":answered_request["request_id"],"result":{"decision":"accept"}})).await?["answered"], true);
         let retained = {
             let context_boot = (node.boot).to_owned();
             let context_attempt = (answered_attempt.id()).to_owned();
@@ -516,7 +520,7 @@ async fn restarting_triage_retains_orphan_events_without_recreating_request_tran
     let before = async {
         with_agent(&node);
         bot(&node, &admin, "c", "前端", &[]).await?;
-        let held = node.ingest_agent_event(asks_permission("orphan")).await?;
+        let held = hold_codex_approval(&node, "orphan").await?;
         node.ingest_agent_event(turn("ordinary", "t", "/tmp"))
             .await?;
         Ok::<_, anyhow::Error>(held["request_id"].as_str().context("request")?.to_owned())
@@ -540,12 +544,11 @@ async fn restarting_triage_retains_orphan_events_without_recreating_request_tran
         assert!(
             reopened
                 .triage_command(
-                    json!({"action":"respond","request_id":request,"result":{"behavior":"allow"}})
+                    json!({"action":"respond","request_id":request,"result":{"decision":"accept"}})
                 )
                 .await
                 .is_err()
         );
-        assert_eq!(reopened.wait_request(&request).await, undecided());
         let mut calls = coordination_app_server(&reopened).await?;
         reopened.wake_agent().await?;
         reopened.wake_agent().await?;
@@ -572,7 +575,7 @@ async fn triage_private_claims_roundtrip_but_external_and_malformed_metadata_are
         let mut forged = serde_json::to_value(&ingress)?;
         forged["_triage"] = json!({"attempt":"forged","boot":"forged","state":"in_flight"});
         assert!(
-            serde_json::from_value::<HookEvent>(forged).is_err(),
+            serde_json::from_value::<AgentObservation>(forged).is_err(),
             "external ingress cannot supply an internal claim"
         );
         node.ingest_agent_event(ingress).await?;
@@ -936,7 +939,7 @@ async fn coordination_budget_keeps_unoffered_events_and_request_deadlines() -> R
             deferred.event,
         );
         node.ingest_agent_event(deferred).await?;
-        let held = node.ingest_agent_event(asks_permission("s2")).await?;
+        let held = hold_codex_approval(&node, "s2").await?;
         let request_id = held["request_id"]
             .as_str()
             .context("a held request")?
