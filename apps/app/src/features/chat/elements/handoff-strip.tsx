@@ -8,7 +8,8 @@ const VISIBLE_LIMIT = 2
 
 /** Ticks independently so only the elapsed badge redraws every second, not the chat thread. */
 function HandoffClock({ since, active }: { since: number | null; active: boolean }) {
-  const elapsed = presenceElapsed({ since }, useNow(1000, active && since != null))
+  const now = useNow(1000, active && since != null)
+  const elapsed = active ? presenceElapsed({ since }, now) : null
   return elapsed ? <span aria-hidden="true" className="shrink-0 whitespace-nowrap text-xs text-secondary tabular-nums">{elapsed}</span> : null
 }
 

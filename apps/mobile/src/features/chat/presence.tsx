@@ -7,12 +7,13 @@ import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 import { Text } from '@/components/arc/text'
 import { BotFace, type FaceBot } from '@/components/bot-face'
 import { fadeIn } from '@/lib/motion'
+import { cn } from '@/lib/utils'
 
 const Fade = withUniwind(Animated.View)
 const Pulse = withUniwind(Animated.View)
 
 /** Subtle breathing opacity while a turn or handoff step is actively progressing; stays static under Reduced Motion. */
-export function BreathingText({ active, children, className, numberOfLines = 2 }: { active: boolean; children: string; className?: string; numberOfLines?: number }) {
+export function BreathingText({ active, children, className, containerClassName, numberOfLines = 2 }: { active: boolean; children: string; className?: string; containerClassName?: string; numberOfLines?: number }) {
   const reduced = useReducedMotion()
   const live = active && !reduced
   const opacity = useSharedValue(1)
@@ -34,8 +35,8 @@ export function BreathingText({ active, children, className, numberOfLines = 2 }
     return () => { cancelAnimation(opacity); opacity.value = 1 }
   }, [live, opacity])
   const style = useAnimatedStyle(() => ({ opacity: opacity.value }))
-  return <Pulse style={live ? style : undefined} className="min-w-0 shrink">
-    <Text numberOfLines={numberOfLines} className={className ?? 'shrink text-sm text-secondary'}>{children}</Text>
+  return <Pulse style={style} className={cn('min-w-0 shrink', containerClassName)}>
+    <Text numberOfLines={numberOfLines} className={className ?? 'text-sm text-secondary'}>{children}</Text>
   </Pulse>
 }
 

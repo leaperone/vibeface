@@ -3,7 +3,7 @@ import { providerNames } from '../lib/node.ts'
 import type { LiveProgress } from '../lib/progress.ts'
 import { elapsedLabel } from '../workspace/elapsed.ts'
 import { chatTaskState, parseSummarySteps, queueHoldLabels, taskActive, taskStale } from '../workspace/labels.ts'
-import { inJobGroup, type ManagerJob, type NodeInfo, type ProviderStage, type QueueHoldReason, type WorkCard, type WorkPhase } from '../workspace/types.ts'
+import { inJobGroup, type ManagerJob, type NodeInfo, type ProviderStage, type QueueHoldReason, type WorkCard, type WorkOutcome, type WorkPhase } from '../workspace/types.ts'
 import type { PendingMessage } from './types.ts'
 
 /**
@@ -89,7 +89,7 @@ const workPhaseLabels: Record<WorkPhase, string> = {
   waiting: '等待目录空闲', started: '刚开始处理', running: '正在处理中', interrupting: '正在停止', finishing: '正在收尾',
 }
 
-type PresenceWork = Pick<WorkCard, 'work_id' | 'state' | 'outcome' | 'finished_at_ms' | 'dispatched_at_ms'>
+type PresenceWork = Pick<WorkCard, 'work_id' | 'state' | 'outcome' | 'finished_at_ms' | 'dispatched_at_ms' | 'target'> & { trigger?: string }
 
 type PresenceInput = {
   conversationId: string
@@ -150,6 +150,19 @@ function jobSince(
   return (job.message_id ? sentAt?.(job.message_id) : undefined) ?? relatedWork?.finished_at_ms ?? (workTriggerId || workQuestion ? job.runtime?.attempted_at_ms ?? null : null)
 }
 
+function recapLabel(outcome: WorkOutcome | null | undefined): string {
+  if (outcome === 'completed') return '任务已完成，正在整理回复'
+  if (outcome === 'failed') return '任务失败，正在整理回复'
+  if (outcome === 'interrupted') return '任务已中断，正在整理回复'
+  return '任务已结束，正在整理回复'
+}
+
+function reportsToMainChat(work: PresenceWork): boolean {
+  if (work.trigger?.startsWith('task:') || work.trigger?.startsWith('assignment:')) return false
+  if (work.target && work.target.kind !== 'bot_main' && work.target.kind !== 'routine') return false
+  return true
+}
+
 function recentFinishedWork(
   works: readonly PresenceWork[] | undefined,
   jobs: readonly Pick<ManagerJob, 'trigger' | 'state'>[],
@@ -159,6 +172,7 @@ function recentFinishedWork(
   if (!works?.length) return undefined
   for (let index = works.length - 1; index >= 0; index -= 1) {
     const work = works[index]
+    if (!reportsToMainChat(work)) continue
     if (work.finished_at_ms == null || !work.outcome || work.outcome === 'rejected' || work.outcome === 'unverified') continue
     const age = now - work.finished_at_ms
     if (age < -5_000 || age >= HANDOFF_RECAP_GRACE_MS) continue
@@ -196,7 +210,10 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
     if (!live && job.runtime && starting.includes(job.runtime.stage)) return { phase: 'starting', label: `正在启动 ${providerNames[job.runtime.provider]}`, ...hint, since, active: true }
     // Only this device's own clock, and only after it heard this turn: a reload or another device's clock proves no silence.
     if (live && now - live.at >= QUIET_AFTER_MS) return { phase: 'quiet', label: '仍在处理，暂未收到新进展', hint: '可先离开，或查看动态', since, active: false }
-    if (workTriggerId) return { phase: 'summarizing', label: '任务已完成，正在整理回复', ...hint, since, active: true }
+    if (workTriggerId) {
+      const relatedWork = works?.find((item) => item.work_id === workTriggerId)
+      return { phase: 'summarizing', label: recapLabel(relatedWork?.outcome), ...hint, since, active: true }
+    }
     if (workQuestion) return { phase: 'thinking', label: '正在处理任务提问', ...hint, since, active: true }
     return { phase: 'thinking', label: '思考中', ...hint, since, active: true }
   }
@@ -222,7 +239,7 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
   }
   if (connection === 'online') {
     const recap = recentFinishedWork(works, jobs, latestAssistantAt, now)
-    if (recap) return { phase: 'summarizing', label: '任务已完成，正在整理回复', since: recap.finished_at_ms ?? null, active: true }
+    if (recap) return { phase: 'summarizing', label: recapLabel(recap.outcome), since: recap.finished_at_ms ?? null, active: true }
   }
   // A job that already ended for it, replied or not, is the answer; nothing is still on its way.
   if (newestSent && Math.abs(now - newestSent.created_at_ms) < DELIVERED_GRACE_MS && !jobs.some((item) => item.message_id === newestSent.message_id)) {
@@ -236,28 +253,34 @@ function shortLine(text: string, limit = 48): string {
   return first.length > limit ? `${first.slice(0, limit - 1)}…` : first
 }
 
+const stoppingStates = new Set(['interrupting', 'stop_waiting', 'stop_timed_out'])
+
 function handoffStep(input: {
   work: Pick<WorkCard, 'work_id' | 'target_node' | 'summary' | 'phase'>
   state: string
-  device: string
   away: boolean
   stale: boolean
   progress: readonly LiveProgress[]
 }): string {
   if (input.away) return '离线，上线后开始'
   if (input.stale) return '连接断开，重连后更新'
-  if (input.state === 'dispatch_waiting') return `正在转给 ${input.device}`
-  if (input.state === 'accepted') return `已交给 ${input.device}，准备开始`
+  if (input.state === 'dispatch_waiting') return '正在转交设备'
+  if (input.state === 'accepted') return '已接收，准备开始'
   if (input.state === 'awaiting_children') return '等待子任务完成'
-  if (['interrupting', 'stop_waiting', 'stop_timed_out'].includes(input.state)) return '正在停止'
+  if (stoppingStates.has(input.state)) return '正在停止'
   const live = input.progress.find((item) => item.kind === 'native' && item.work_id === input.work.work_id && item.target_node === input.work.target_node)
   const tool = live?.tools.at(-1)
   if (tool) return toolLabels[tool.name] ?? '正在使用工具'
   const steps = parseSummarySteps(input.work.summary)
-  const current = steps?.find((step) => step.state === 'current')
-  if (current) return shortLine(current.text)
-  const summary = shortLine(input.work.summary)
-  if (summary) return summary
+  if (steps) {
+    const current = steps.find((step) => step.state === 'current')
+    if (current) return shortLine(current.text)
+    const next = steps.find((step) => step.state === 'pending')
+    if (next) return shortLine(next.text)
+  } else {
+    const summary = shortLine(input.work.summary)
+    if (summary) return summary
+  }
   if (input.work.phase && workPhaseLabels[input.work.phase]) return workPhaseLabels[input.work.phase]
   return '正在处理中'
 }
@@ -285,8 +308,8 @@ export function activeHandoffs(input: {
     const device = input.deviceName(work.target_node)
     const away = state === 'dispatch_waiting' && input.nodes.some((node) => node.device_id === work.target_node && !node.online)
     const stale = taskStale(state, input.online) || !input.online && state === 'awaiting_children'
-    const active = taskActive(state) && !stale && !away
-    const step = handoffStep({ work, state, device, away, stale, progress: input.progress })
+    const active = taskActive(state) && !stoppingStates.has(state) && !stale && !away
+    const step = handoffStep({ work, state, away, stale, progress: input.progress })
     items.push({
       work_id: work.work_id,
       title: work.title || '后台任务',
@@ -344,7 +367,7 @@ export function presenceTicks({ conversationId, pending, newestSent, jobs, progr
   const replying = jobs.filter((item) => inJobGroup('replying', item.state) && !landed(item.reply_message_id))
   if (replying.length) {
     if (progress.some((item) => item.kind === 'manager' && item.conversation_id === conversationId && now - item.at < QUIET_AFTER_MS + 5_000)) return true
-    if (sentAt && replying.some((item) => {
+    if (replying.some((item) => {
       const since = jobSince(item, sentAt, works)
       return since != null && now - since >= -5_000 && now - since < REASSURE_AFTER_MS + 5_000
     })) return true

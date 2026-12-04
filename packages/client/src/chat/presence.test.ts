@@ -84,10 +84,20 @@ test("long active waits show calm background reassurance and work recap bridges 
   const doneWork = { work_id: "w1", state: "finished" as const, outcome: "completed" as const, dispatched_at_ms: now - 40_000, finished_at_ms: now - 4_000 }
   const recapJob = presence({ jobs: [job("running", { trigger: "work:w1", message_id: undefined })], works: [doneWork] })
   assert.deepEqual(recapJob, { phase: "summarizing", label: "任务已完成，正在整理回复", since: now - 4_000, active: true })
+  const failedWork = { ...doneWork, work_id: "w2", outcome: "failed" as const }
+  assert.equal(presence({ jobs: [job("running", { trigger: "work:w2", message_id: undefined })], works: [failedWork] })?.label, "任务失败，正在整理回复")
+  assert.equal(presence({ works: [failedWork], latestAssistantAt: now - 50_000 })?.label, "任务失败，正在整理回复")
+  const stoppedWork = { ...doneWork, work_id: "w3", outcome: "interrupted" as const }
+  assert.equal(presence({ jobs: [job("running", { trigger: "work:w3", message_id: undefined })], works: [stoppedWork] })?.label, "任务已中断，正在整理回复")
+  assert.equal(presence({ works: [stoppedWork], latestAssistantAt: now - 50_000 })?.label, "任务已中断，正在整理回复")
+  assert.equal(presence({ jobs: [job("running", { trigger: "work:missing", message_id: undefined })], works: [] })?.label, "任务已结束，正在整理回复")
   const bridged = presence({ works: [doneWork], latestAssistantAt: now - 50_000 })
   assert.deepEqual(bridged, { phase: "summarizing", label: "任务已完成，正在整理回复", since: now - 4_000, active: true })
   const skewedWork = { ...doneWork, finished_at_ms: now + 2_000 }
   assert.equal(presence({ works: [skewedWork], latestAssistantAt: now - 50_000 })?.phase, "summarizing", "mild remote clock lead still bridges to recap")
+  assert.equal(presence({ works: [{ ...doneWork, trigger: "task:root" }], latestAssistantAt: now - 50_000 }), null, "task-scoped sub-works do not bridge into main chat")
+  assert.equal(presence({ works: [{ ...doneWork, trigger: "assignment:a1" }], latestAssistantAt: now - 50_000 }), null, "assignment sub-works do not bridge into main chat")
+  assert.equal(presence({ works: [{ ...doneWork, target: { kind: "task", task_id: "t1" } }], latestAssistantAt: now - 50_000 }), null, "non-main work targets do not bridge into main chat")
   assert.equal(presence({ works: [doneWork], latestAssistantAt: now - 1_000 }), null, "an assistant message after finish already reported the work")
   assert.equal(presence({ works: [{ ...doneWork, finished_at_ms: now - 20_000 }], latestAssistantAt: now - 50_000 }), null, "recap bridge expires quickly")
   assert.equal(presence({ jobs: [job("running", { trigger: "work_question:q1", message_id: undefined })] })?.label, "正在处理任务提问")
@@ -118,6 +128,20 @@ test("activeHandoffs builds read-only inline rows with live steps and calm reass
   assert.equal(withSteps.items[0].step, "修改登录校验")
   assert.equal(withSteps.reassurance, null)
   assert.equal(withSteps.needsClock, true)
+
+  const pendingOnlySteps = work({ work_id: "w3", summary: "✓ 读取日志\n· 运行测试", dispatched_at_ms: now - 6_000 })
+  assert.equal(activeHandoffs({ works: [pendingOnlySteps], nodes, progress: [], online: true, deviceName: () => "Mac Studio", now }).items[0].step, "运行测试")
+  const allDoneSteps = work({ work_id: "w4", summary: "✓ 读取日志\n✓ 运行测试", phase: "finishing", dispatched_at_ms: now - 6_000 })
+  assert.equal(activeHandoffs({ works: [allDoneSteps], nodes, progress: [], online: true, deviceName: () => "Mac Studio", now }).items[0].step, "正在收尾")
+
+  const dispatching = activeHandoffs({ works: [work({ state: "dispatch_waiting" }), work({ work_id: "w5", state: "accepted" })], nodes, progress: [], online: true, deviceName: () => "Mac Studio", now })
+  assert.equal(dispatching.items[0].step, "已接收，准备开始")
+  assert.equal(dispatching.items[1].step, "正在转交设备")
+
+  const stopping = activeHandoffs({ works: [work({ state: "interrupting", dispatched_at_ms: now - 30_000 })], nodes, progress: [], online: true, deviceName: () => "Mac Studio", now })
+  assert.equal(stopping.items[0].active, false)
+  assert.equal(stopping.items[0].step, "正在停止")
+  assert.equal(stopping.reassurance, null)
 
   const awayNodes: NodeInfo[] = [{ device_id: "node-b", name: "Mac Studio", online: false, revoked: false } as NodeInfo]
   const away = activeHandoffs({ works: [work({ state: "dispatch_waiting" })], nodes: awayNodes, progress: [], online: true, deviceName: () => "Mac Studio", now })
@@ -197,6 +221,7 @@ test("the clock is watched only when it alone can change the row", () => {
   assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 2_000 } }), true)
   assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 60_000 } }), false)
   assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 2_000 }, jobs: [job("completed")] }), false)
+  assert.equal(ticks({ jobs: [job("running", { trigger: "work:w1", message_id: undefined })], works: [{ work_id: "w1", state: "finished", outcome: "completed", dispatched_at_ms: now - 40_000, finished_at_ms: now - 4_000 }] }), true)
 })
 
 test("this device's connection is recorded as the presence row sees it", () => {

@@ -19,7 +19,8 @@ const VISIBLE_LIMIT = 2
 
 /** Ticks independently so only the elapsed text updates each second, never the chat list. */
 function HandoffClock({ since, active }: { since: number | null; active: boolean }) {
-  const elapsed = presenceElapsed({ since }, useNow(1000, active && since != null))
+  const now = useNow(1000, active && since != null)
+  const elapsed = active ? presenceElapsed({ since }, now) : null
   return elapsed ? <Text accessibilityElementsHidden importantForAccessibility="no" className="shrink-0 text-xs text-secondary" style={{ fontVariant: ['tabular-nums'] }}>{elapsed}</Text> : null
 }
 
@@ -37,7 +38,7 @@ function SpinningLoader({ active }: { active: boolean }) {
     return () => { cancelAnimation(angle); angle.value = 0 }
   }, [spinning, angle])
   const style = useAnimatedStyle(() => ({ transform: [{ rotate: `${angle.value}deg` }] }))
-  return <Spin style={spinning ? style : undefined} className="mt-0.5"><Icon as={LoaderCircle} className="size-4 text-info" /></Spin>
+  return <Spin style={style} className="mt-0.5"><Icon as={LoaderCircle} className="size-4 text-info" /></Spin>
 }
 
 function HandoffIcon({ item }: { item: HandoffItem }) {
@@ -74,7 +75,7 @@ export function HandoffStrip({ handoffs, botId, hideReassurance = false }: { han
                 <View className="flex-row items-center gap-1">
                   <Text numberOfLines={1} className="max-w-[40%] shrink text-sm text-secondary">{item.device}</Text>
                   <Text accessibilityElementsHidden importantForAccessibility="no" className="shrink-0 text-sm text-secondary">·</Text>
-                  <BreathingText active={item.active} numberOfLines={1} className="min-w-0 flex-1 text-sm text-secondary">{item.step}</BreathingText>
+                  <BreathingText active={item.active} numberOfLines={1} containerClassName="flex-1" className="text-sm text-secondary">{item.step}</BreathingText>
                 </View>
               </View>
               <Icon as={ChevronRight} className="mt-0.5 size-4 text-muted" />

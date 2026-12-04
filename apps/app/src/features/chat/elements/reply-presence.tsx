@@ -27,7 +27,7 @@ export function ReplyPresenceLine({ presence, bot }: { presence: ReplyPresence; 
         <span className="min-w-0"><TextShimmer active={presence.active}>{presence.label}</TextShimmer></span>
         <PresenceClock presence={presence} />
       </p>
-      {presence.hint ? <p className="text-xs text-secondary">{presence.hint}</p> : null}
+      {presence.hint ? <p aria-hidden="true" className="text-xs text-secondary">{presence.hint}</p> : null}
     </div>
   </div>
 }

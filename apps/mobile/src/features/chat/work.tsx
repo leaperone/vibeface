@@ -93,19 +93,19 @@ export function useChatSummary(conversationId: string): Summary {
   const liveProgress = shared?.liveProgress, connectionOnline = shared?.connectionOnline ?? false
   const botId = shared?.bots.find((bot) => bot.conversation_id === conversationId)?.bot_id
   const askingWorkIds = useMemo(() => {
-    if (!data || !shared) return new Set<string>()
+    if (!data || !shared || !nodes) return new Set<string>()
     return new Set(
       data.works
-        .filter((work) => Boolean(workApproval({ work, conversationId, questions: data.questions, answered: shared.answered })))
+        .filter((work) => chatTaskState(work, data.works, nodes) === 'running' && Boolean(workApproval({ work, conversationId, questions: data.questions, answered: shared.answered })))
         .map((work) => work.work_id),
     )
-  }, [data, shared?.answered, conversationId])
+  }, [data, nodes, shared?.answered, conversationId])
   const lastHandoffs = useRef<HandoffSummary>(emptyHandoffs)
   // Always evaluate against Date.now() so a stopped clock never feeds a stale timestamp to a newly arrived work.
   const computed = !data || !nodes || !liveProgress
     ? emptyHandoffs
     : activeHandoffs({
-        works: data.works, nodes, progress: liveProgress, online: connectionOnline, askingWorkIds,
+        works: data.works, nodes, progress: liveProgress, online: connectionOnline && shared?.dataOrigin !== 'cache', askingWorkIds,
         deviceName: (id) => nodeName(id, { nodes, directory }), now: Date.now(),
       })
   useNow(5000, computed.needsClock)
