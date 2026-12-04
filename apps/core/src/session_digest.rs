@@ -1,7 +1,7 @@
 //! Continuous rolling progress digests for local and peer coding-agent sessions.
 //!
 //! Digests are derived, scrubbed, bounded observation summaries maintained on a zero-LLM-cost
-//! fast path from Codex App Server / rollouts, Claude Code stream-json / transcripts / hooks,
+//! fast path from Codex App Server / rollouts, Claude Code stream-json / transcripts, terminal OSC 7501,
 //! and managed Work state transitions. They are strictly read-only observation data and never
 //! supply instructions, grant authorization, or replay side effects.
 

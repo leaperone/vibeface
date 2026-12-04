@@ -2915,16 +2915,33 @@ def triage_checks(run, workspace, a, network, passed):
 
         original_thread = next(thread_id for thread_id, thread in threads.items() if thread["cwd"].endswith(owner))
         completed_turn = threads[original_thread]["turns"][-1]["id"]
-        replayed = node_cli(a, "hook", "codex", stdin=json.dumps({"hook_event_name": "Stop", "session_id": original_thread,
-                            "turn_id": completed_turn, "cwd": threads[original_thread]["cwd"], "last_assistant_message": "done"}))
+        replayed = node_cli(a, "report", "--state", "done", "--app", "codex", "--session-id", original_thread,
+                            "--turn-id", completed_turn, "--cwd", threads[original_thread]["cwd"], "--msg", "done")
         source = hook_source(raise_dir, "triage-hook-source")
         thread_id = source["thread_id"]
-        hook = {"hook_event_name": "Stop", "session_id": thread_id, "turn_id": source["turn_id"], "cwd": str(raise_dir),
-                "last_assistant_message": "需要你决定下一步 needs-human"}
         for _ in range(2):
-            node_cli(a, "hook", "codex", stdin=json.dumps(hook))
-        tested_hook = json.loads(node_cli(a, "hook", "codex", "--test").stdout)
-        require(tested_hook["status"] == "accepted" and replayed.returncode == 0, "the hook CLI reaches the local Node")
+            node_cli(a, "report", "--state", "done", "--app", "codex", "--session-id", thread_id,
+                     "--turn-id", source["turn_id"], "--cwd", str(raise_dir),
+                     "--msg", "需要你决定下一步 needs-human")
+        tested_report = json.loads(node_cli(a, "report", "--test").stdout)
+        require(tested_report["status"] == "test" and replayed.returncode == 0, "the report CLI reaches the local Node")
+        if os.name == "posix":
+            watch_dir = workspace / "triage-watch"
+            watch_dir.mkdir()
+            watch_session = "pty-watch-" + uuid.uuid4().hex[:8]
+            msg_b64 = base64.b64encode(b"approve cargo test").decode("ascii")
+            script = (
+                "import sys; "
+                "sys.stdout.write('\\x1b]7501;state=working:app=claude\\x07'); "
+                f"sys.stdout.write('\\x1b]7501;state=blocked:kind=permission:app=claude:msg={msg_b64}\\x07'); "
+                "sys.stdout.write('pty-output-ok\\n'); sys.stdout.flush()"
+            )
+            watched = node_cli(a, "watch", "--session-id", watch_session, "--app", "claude", "--cwd", str(watch_dir),
+                               "--", sys.executable, "-c", script)
+            require("pty-output-ok" in watched.stdout, "vibeface watch forwards child PTY stdout")
+            wait_for("the PTY OSC 7501 observation reaches triage", lambda: any(
+                row["session_id"] == watch_session and row["action"] == "dismiss"
+                for row in fixture_records(run, "triage-actions.jsonl")), timeout=90)
         question = wait_for("the Agent asks in the chat that owns the session", lambda: next(
             (row for row in a.client.rpc("questions")["questions"] if row["about"]["cwd"] == shared_raise_dir), None), timeout=90)
         question_id = question["question_id"]
@@ -2946,9 +2963,8 @@ def triage_checks(run, workspace, a, network, passed):
                 and signed[-1]["body"]["type"] == "question" and signed[-1]["body"]["answer"]["question_id"] == question_id,
                 "a 5xx is retried with the same event_id until accepted")
         require(str(workspace) not in json.dumps(signed), "the signed webhook must not expose the local workspace path")
-        dead_hook = {"hook_event_name": "Stop", "session_id": "dead-session", "turn_id": "dead-turn", "cwd": str(raise_dir),
-                     "last_assistant_message": "dead-letter needs-human"}
-        node_cli(a, "hook", "codex", stdin=json.dumps(dead_hook))
+        node_cli(a, "report", "--state", "done", "--app", "codex", "--session-id", "dead-session",
+                 "--turn-id", "dead-turn", "--cwd", str(raise_dir), "--msg", "dead-letter needs-human")
         wait_for("a 4xx goes to the dead letters", lambda: a.client.call("triage_settings")["outbox"]["dead"] >= 1, timeout=90)
         foreign = next(row for row in a.client.rpc("questions")["questions"] if row["about"]["session_id"] == "dead-session")
         primary = a.client.rpc("bots")["primary"]
@@ -2984,9 +3000,9 @@ def triage_checks(run, workspace, a, network, passed):
         decide_dir = workspace / "triage-raise-decision"
         decide_dir.mkdir()
         decision_source = hook_source(decide_dir, "triage-decision-source")
-        node_cli(a, "hook", "codex", stdin=json.dumps({"hook_event_name": "Stop", "session_id": decision_source["thread_id"],
-                                                       "turn_id": decision_source["turn_id"],
-                                                       "cwd": str(decide_dir), "last_assistant_message": "choose-next needs-human"}))
+        node_cli(a, "report", "--state", "done", "--app", "codex", "--session-id", decision_source["thread_id"],
+                 "--turn-id", decision_source["turn_id"], "--cwd", str(decide_dir),
+                 "--msg", "choose-next needs-human")
         pending = wait_for("the Agent asks about the live session again", lambda: next(
             (row for row in a.client.rpc("questions")["questions"] if row["about"]["cwd"] == "workspace-1/triage-raise-decision"), None), timeout=90)
         require(pending.get("target") == {"kind": "work", "work_id": decision_source["work_id"]}
@@ -3019,7 +3035,7 @@ def triage_checks(run, workspace, a, network, passed):
         a.client.request("/api/decision", decision, origin=False, headers=bearer, status=401)
         log = (a.directory / "process.log").read_text(errors="replace")
         require(secret not in log and tokens["token"] not in log, "logs carry neither the webhook secret nor the token")
-        passed("hooks reach the Agent once; questions go to the owning chat and a signed, retried webhook; answers return once",
+        passed("terminal observations reach the Agent once; questions go to the owning chat and a signed, retried webhook; answers return once",
                question=question_id, webhook_deliveries=len(receiver.deliveries))
     finally:
         receiver.close()
@@ -3027,18 +3043,15 @@ def triage_checks(run, workspace, a, network, passed):
 
 def foreign_session_checks(run, workspace, a, network, passed):
     """A session no bot started goes to the primary bot once, with no question; that bot sees it in its turn and hands
-    it to another bot or stops following it with hand_over_session, and a session nobody drives is left alone."""
-    labels = ("keep", "hand", "mute", "next", "exec")
+    it to another bot or stops following it with hand_over_session."""
+    labels = ("keep", "hand", "mute", "next")
     sessions = {label: "foreign-" + label + "-" + uuid.uuid4().hex[:8] for label in labels}
     directory = workspace / "foreign"
     directory.mkdir()
-    rollout = directory / "exec-rollout.jsonl"
-    rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": sessions["exec"], "source": "exec",
-                                   "originator": "codex_exec"}}) + "\n")
 
-    def hook(session, turn, message="tests fail", **extra):
-        node_cli(a, "hook", "codex", stdin=json.dumps({"hook_event_name": "Stop", "session_id": session, "turn_id": turn,
-                                                       "cwd": str(directory), "last_assistant_message": message, **extra}))
+    def report(session, turn, message="tests fail"):
+        node_cli(a, "report", "--state", "done", "--app", "codex", "--session-id", session,
+                 "--turn-id", turn, "--cwd", str(directory), "--msg", message)
 
     def listed(conversation):
         return {row["session_id"]: row for row in a.client.rpc("conversation", conversation_id=conversation)["sessions"]}
@@ -3058,16 +3071,15 @@ def foreign_session_checks(run, workspace, a, network, passed):
 
     require(a.client.rpc("bots")["primary"] == "bot-history-alpha", "the first bot created is the primary one")
     for label in ("keep", "hand", "mute"):
-        hook(sessions[label], "t1")
-        hook(sessions[label], "t2")
-    hook(sessions["exec"], "t1", "needs-human", transcript_path=str(rollout))
+        report(sessions[label], "t1")
+        report(sessions[label], "t2")
     wait_for("each session goes to the primary bot", lambda: all(sessions[label] in listed("bot-history-alpha")
              for label in ("keep", "hand", "mute")), timeout=60)
     wait_for("the attributed sessions reach the Agent", lambda: all(len(triaged(sessions[label])) == 2 for label in ("keep", "hand", "mute")), timeout=90)
     require(not any(row["about"]["session_id"] in sessions.values() for row in a.client.rpc("questions")["questions"]),
             "nobody is asked who takes a session")
     require(sorted(body["session_id"] for body in owner_events("session_attributed")) == sorted(sessions[label] for label in ("keep", "hand", "mute"))
-            and all(not row["muted"] for row in listed("bot-history-alpha").values()), "a repeated hook attributes a session once")
+            and all(not row["muted"] for row in listed("bot-history-alpha").values()), "a repeated report attributes a session once")
 
     alpha = listed("bot-history-alpha")
     versions.update({label: alpha[sessions[label]]["version"] for label in ("hand", "mute")})
@@ -3094,26 +3106,23 @@ def foreign_session_checks(run, workspace, a, network, passed):
     require(listed("bot-history-alpha")[sessions["mute"]]["muted"], "the muted session stays in its bot's chat, marked")
 
     a.client.rpc("set_primary_bot", conversation_id="bot-history-beta")
-    hook(sessions["next"], "t1")
+    report(sessions["next"], "t1")
     wait_for("the next session goes to the new primary", lambda: sessions["next"] in listed("bot-history-beta"), timeout=60)
 
     before = {label: len(triaged(sessions[label])) for label in labels}
     for label in ("mute", "hand"):
-        hook(sessions[label], "t3", "needs-human")
+        report(sessions[label], "t3", "needs-human")
     later = wait_for("a later question about the handed-over session lands in its new bot's chat", lambda: next(
         (row for row in a.client.rpc("questions")["questions"] if row["about"]["session_id"] == sessions["hand"]
          and row["conversation_id"] == "bot-history-beta"), None), timeout=90)
-    require_quiet("a muted session and one nobody drives stay quiet and unowned", lambda: len(triaged(sessions["mute"])) == before["mute"]
-                  and not triaged(sessions["exec"]) and sessions["exec"] not in listed("bot-history-alpha")
-                  and sessions["exec"] not in listed("bot-history-beta"))
+    require_quiet("a muted session stays quiet", lambda: len(triaged(sessions["mute"])) == before["mute"])
     attributed = owner_events("session_attributed")
     require(sorted(body["session_id"] for body in attributed) == sorted(sessions[label] for label in ("keep", "hand", "hand", "mute", "next"))
             and [body["session_id"] for body in owner_events("session_muted")] == [sessions["mute"]],
             "each attribution, hand-over and mute is written exactly once")
-    passed("a session no bot started goes to the primary bot once; its bot hands it over and stops following it once each; "
-           "a codex exec session is skipped",
+    passed("a session no bot started goes to the primary bot once; its bot hands it over and stops following it once each",
            kept=sessions["keep"], handed=sessions["hand"], muted=sessions["mute"], next=sessions["next"],
-           skipped=sessions["exec"], later=later["question_id"])
+           later=later["question_id"])
 
 
 def no_agent_checks(run, a, passed):
@@ -3123,11 +3132,11 @@ def no_agent_checks(run, a, passed):
     a.start()
     a.client.connect()
     a.client.authenticate()
-    event = {"source": "hook", "agent": "codex", "event": "turn_end", "session_id": "no-agent", "turn_id": "t", "cwd": "/tmp"}
-    local_post(a, "/api/hooks", event, status=401, owner=False)
+    event = {"session_id": "no-agent", "turn_id": "t", "cwd": "/tmp", "status": {"state": "done", "app": "codex"}}
+    local_post(a, "/api/observations/status", event, status=401, owner=False)
     for field, placeholder in (("schema_version", 0), ("event_id", ""), ("node", ""), ("host", ""), ("request_id", None)):
-        local_post(a, "/api/hooks", {**event, field: placeholder}, status=400)
-    dropped = local_post(a, "/api/hooks", event)
+        local_post(a, "/api/observations/status", {**event, field: placeholder}, status=400)
+    dropped = local_post(a, "/api/observations/status", event)
     require(dropped["status"] == "dropped", "without an Agent an event is dropped, not queued")
     marker = run / "fixture-codex-global-request"
     marker.write_text(uuid.uuid4().hex[:8])
@@ -3155,10 +3164,17 @@ def triage_budget_checks(run, workspace, a, network, passed):
     def status():
         return a.client.call("triage_settings")["status"]
 
-    def event(session, hold=False):
-        return {"source": "hook", "agent": "claude" if hold else "codex", "event": "needs_input" if hold else "turn_end",
-                "session_id": session, "turn_id": "budget-turn", "cwd": str(workspace),
-                **({"hold": "permission"} if hold else {})}
+    def event(session, blocked=False):
+        return {
+            "session_id": session,
+            "turn_id": "budget-turn",
+            "cwd": str(workspace),
+            "status": (
+                {"state": "blocked", "kind": "permission", "app": "claude", "msg": "Approve?"}
+                if blocked
+                else {"state": "done", "app": "codex", "msg": "done"}
+            ),
+        }
 
     def invocations():
         return fixture_records(run, "triage-invocations.jsonl")
@@ -3169,39 +3185,34 @@ def triage_budget_checks(run, workspace, a, network, passed):
     usage(limit)
     before = len(invocations())
     ordinary = event("budget-ordinary")
-    local_post(a, "/api/hooks", ordinary)
-    held = local_post(a, "/api/hooks", event("budget-deadline", hold=True))
+    local_post(a, "/api/observations/status", ordinary)
+    local_post(a, "/api/observations/status", event("budget-deadline", blocked=True))
     paused = wait_for("budget denial leaves events pending", lambda: (value if
         (value := status())["budget"]["paused_reason"] == "budget_exhausted" and value["pending_events"] == 2 else None))
     require(paused["budget"]["used"] == paused["budget"]["limit"] == limit and paused["budget"]["retry_at_ms"] > time.time() * 1000,
             "the existing settings response gives usage and the UTC retry boundary")
-    requests = json.loads(node_cli(a, "requests").stdout)["requests"]
-    require(any(row["request_id"] == held["request_id"] for row in requests), "budget denial preserves the original held request")
-    wait_for("the original hook deadline falls back", lambda: not json.loads(node_cli(a, "requests").stdout)["requests"], timeout=45)
-    expired = json.loads(node_cli(a, "triage", "events").stdout)["events"]
-    require(len(expired) == 2 and all(row.get("request_id") is None for row in expired) and len(invocations()) == before,
-            "deadline fallback retains both unreviewed events without a model call")
-    local_post(a, "/api/hooks", event("budget-orphan", hold=True))
+    require(len(invocations()) == before, "budget denial retains both unreviewed events without a model call")
+    local_post(a, "/api/observations/status", event("budget-orphan", blocked=True))
     a.stop(crash=True)
     stop_fixture_processes(run)
     a.start()
     a.client.connect()
     a.client.authenticate()
     require(status()["pending_events"] == 3 and not json.loads(node_cli(a, "requests").stdout)["requests"],
-            "restart retains Pending events without recreating the orphan transport")
+            "restart retains Pending events without recreating any orphan transport")
     usage(0)
     wait_for("restored budget reviews every retained event", lambda: all(len(actions(session)) == 1 for session in
              ("budget-ordinary", "budget-deadline", "budget-orphan")) and status()["inflight_events"] == 0, timeout=90)
     require(len(invocations()) == before + 1 and status()["pending_events"] == 0,
             "one recovered batch invokes exactly once")
-    require(local_post(a, "/api/hooks", ordinary)["status"] == "duplicate", "repeat scans keep the same seen event")
+    require(local_post(a, "/api/observations/status", ordinary)["status"] == "duplicate", "repeat scans keep the same seen event")
     require_quiet("repeat scans do not replay actions", lambda: len(invocations()) == before + 1)
-    passed("triage budget denial retains events, deadline fallback keeps review data and recovery runs one batch",
+    passed("triage budget denial retains events and recovery runs one batch",
            used=paused["budget"]["used"], limit=limit, recovered_actions=3)
 
     hold = run / "hold-triage"
     hold.touch()
-    unknown = local_post(a, "/api/hooks", event("budget-unknown"))
+    unknown = local_post(a, "/api/observations/status", event("budget-unknown"))
     accepted = wait_for("the controlled coordination turn starts before its crash", lambda:
                         invocations()[-1] if len(invocations()) == before + 2 and status()["inflight_events"] == 1 else None, timeout=90)
     require(accepted["attempt"], "the real CLI turn receives an exact attempt context")
@@ -3219,7 +3230,7 @@ def triage_budget_checks(run, workspace, a, network, passed):
     late = subprocess.run([str(a.binary), "triage", "dismiss", "--event-id", unknown["event_id"]],
                           env=late_env, capture_output=True, text=True, timeout=30)
     require(late.returncode != 0 and "no longer active" in late.stderr, "an old CLI attempt cannot mutate Unknown evidence")
-    local_post(a, "/api/hooks", event("budget-positive-after-unknown"))
+    local_post(a, "/api/observations/status", event("budget-positive-after-unknown"))
     wait_for("a fresh Pending event remains reviewable beside Unknown", lambda: len(actions("budget-positive-after-unknown")) == 1
              and status()["inflight_events"] == 0, timeout=90)
     require(not actions("budget-unknown") and status()["unknown_events"] == 1 and len(invocations()) == before + 3,
@@ -6254,8 +6265,12 @@ def public_node_acceptance(options):
                  (scheduler_record(m, network, "work:" + source["work_id"]) or {}).get("state") == "completed", timeout=60)
         thread_id = source["thread_id"]
         for _ in range(2):
-            local_post(m, "/api/hooks", {"source": "hook", "agent": "codex", "event": "turn_end", "session_id": thread_id,
-                                         "turn_id": source["turn_id"], "cwd": str(work_dir), "last_message": "需要你决定 needs-human"})
+            local_post(m, "/api/observations/status", {
+                "session_id": thread_id,
+                "turn_id": source["turn_id"],
+                "cwd": str(work_dir),
+                "status": {"state": "done", "app": "codex", "msg": "需要你决定 needs-human"},
+            })
         question = wait_for("M's Agent asks in the chat that owns the thread", lambda: next(
             (row for row in m.client.rpc("questions")["questions"] if row["about"]["session_id"] == thread_id), None), timeout=90)
         question_id = question["question_id"]
@@ -6280,8 +6295,12 @@ def public_node_acceptance(options):
         before_unknown = len([row for row in fixture_records(fixture, "codex-rpc.jsonl")
                               if row["message"].get("method") in ("turn/start", "turn/steer")
                               and row["message"]["params"].get("threadId") == thread_id])
-        local_post(m, "/api/hooks", {"source": "hook", "agent": "codex", "event": "turn_end", "session_id": thread_id,
-                                     "turn_id": "pe-unknown-turn", "cwd": str(work_dir), "last_message": "needs-human"})
+        local_post(m, "/api/observations/status", {
+            "session_id": thread_id,
+            "turn_id": "pe-unknown-turn",
+            "cwd": str(work_dir),
+            "status": {"state": "done", "app": "codex", "msg": "needs-human"},
+        })
         unknown = wait_for("the unknown-turn question remains unscoped", lambda: next(
             (row for row in m.client.rpc("questions")["questions"]
              if row["about"]["session_id"] == thread_id and row["question_id"] != question_id), None), timeout=60)
@@ -6449,8 +6468,8 @@ def mesh_acceptance(options):
         local = Client(f"http://127.0.0.1:{node.local_port}", None)
         for path in ("/", "/api/info", "/api/client", "/api/local/info", "/vibeface_secure_bg.wasm"):
             local.request(path, status=404)
-        hook = json.loads(node_cli(node, "hook", "codex", "--test").stdout)
-        require(hook["status"] == "accepted", "the headless Node handles a real local hook")
+        probe = json.loads(node_cli(node, "report", "--test").stdout)
+        require(probe["status"] == "test", "the headless Node handles a real local terminal observation")
         tool_port = int((node.directory / "tool-port").read_text())
         tools = Client(f"http://127.0.0.1:{tool_port}", None)
         tools.request("/sdk.v1.SdkCustomToolCallbackService/CallCustomTool",
@@ -6541,7 +6560,7 @@ def mesh_acceptance(options):
         wait_for("C withdraws its closed webpage", lambda: any(
             json.loads(row["payload"])["device_id"] == c.device_id and json.loads(row["payload"])["gateway_url"] is None
             for row in b.client.call("entrances")["entrances"]), timeout=60)
-        passed("serve-no-web-keeps-hooks-tool-auth-maintenance-and-sync", web_enabled=status["web_enabled"])
+        passed("serve-no-web-keeps-observations-tool-auth-maintenance-and-sync", web_enabled=status["web_enabled"])
         c.stop()
         c.start(no_web=True, bare=True)
         stopped_browser(c)

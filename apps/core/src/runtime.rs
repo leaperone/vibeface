@@ -63,9 +63,7 @@ pub(crate) use health::{MAX_LOG_READ, health_turn_tool, runs_health_turns};
 pub use manager_control::RegisteredInvocation;
 pub(crate) use observation::{ObservationGuard, native_progress};
 pub use settings::NodeSettings;
-pub use triage::{
-    AGENT_ANSWER_WITHIN, HOOK_ANSWER_WITHIN, SPOOL_DIR as HOOK_SPOOL, TRIAGE_URL_ENV,
-};
+pub use triage::{AGENT_ANSWER_WITHIN, TRIAGE_URL_ENV};
 
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -295,9 +295,9 @@ async fn events_dedupe_and_questions_go_once_to_the_owner_and_signed_webhooks() 
 
         let first = node.ingest_agent_event(turn("s1", "t1", &format!("{project_text}/app"))).await?;
         assert_eq!(first["status"], "accepted");
-        let scanned = HookEvent { source: triage::Source::SessionScan, status: Some("completed".into()), ..turn("s1", "t1", &format!("{project_text}/app")) };
+        let scanned = AgentObservation { source: triage::Source::SessionScan, status: Some("completed".into()), ..turn("s1", "t1", &format!("{project_text}/app")) };
         assert_eq!(node.ingest_agent_event(scanned).await?["status"], "duplicate");
-        let test = node.ingest_agent_event(HookEvent { test: true, ..turn("s9", "t9", "/x") }).await?;
+        let test = node.ingest_agent_event(AgentObservation { test: true, ..turn("s9", "t9", "/x") }).await?;
         assert_eq!(test["test"], true);
         node.ingest_agent_event(turn("s1", "t2", &format!("{project_text}/app"))).await?;
         node.ingest_agent_event(turn("s2", "t1", elsewhere.to_string_lossy().as_ref())).await?;

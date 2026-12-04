@@ -63,10 +63,6 @@ id = "deploy-controller"
 exact = ["scripts/deploy-activate.py", "scripts/deploy-run.py", "scripts/schema_additive.py", ".github/workflows/deploy-services.yml", "deploy/README.md"]
 scopes = ["release-tools"]
 [[primary]]
-id = "provider-generated"
-exact = ["apps/core/extensions/generated/pi.ts", "apps/core/extensions/generated/opencode.ts"]
-scopes = ["node", "cli"]
-[[primary]]
 id = "web-unit-tests"
 regex = "^apps/app/src/(?:lib/[^/]+|features/[^/]+/[^/]+)\\.test\\.ts$"
 scopes = ["web-tests"]
@@ -240,11 +236,6 @@ id = "delivery-charity"
 paths = ["delivery", "delivery_probe_protocol"]
 ordinary = false
 
-[[preflight]]
-id = "provider-hooks"
-name = "Provider hook templates"
-paths = ["apps/core/extensions/**", "package.json", "pnpm-lock.yaml"]
-command = "node apps/core/extensions/generate.mjs --check && node node_modules/typescript/bin/tsc -p apps/core/extensions/tsconfig.json && node --test --test-timeout=10000 apps/core/extensions/test/hooks.test.mjs"
 [[preflight]]
 id = "rust-lint"
 name = "Rust lint"

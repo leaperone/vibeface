@@ -12,12 +12,14 @@ use std::{
     process::Command,
     time::Duration,
 };
-use vibeface_bridge::{platform::privatefs, transport};
+#[cfg(test)]
+use vibeface_bridge::platform::privatefs;
+use vibeface_bridge::transport;
 use vibeface_control::{
     ControlRequest,
     init::{DEFAULT_LISTEN, DEFAULT_LOCAL_LISTEN, InitOptions},
     maintenance::{self, MaintenanceCommand, MaintenanceResponse, SecretString, WalletCommand},
-    observation,
+    osc7501::{ProgramState, ProgramStatus, TerminalStatusReport},
 };
 
 mod cli_client;
@@ -31,6 +33,7 @@ mod terminal;
 mod triage;
 mod tui;
 mod update;
+mod watch;
 
 const NO_HOME: &str = "no absolute home directory: pass --data-dir or set VIBEFACE_DATA_DIR";
 #[derive(Parser)]
@@ -122,10 +125,10 @@ enum Action {
         #[command(subcommand)]
         command: CodexCommand,
     },
-    /// Handle one provider hook event from standard input.
-    Hook(Hook),
-    /// Install, inspect, or remove provider hooks.
-    Hooks(Hooks),
+    /// Run a command under a transparent PTY that observes OSC 7501 status updates.
+    Watch(Watch),
+    /// Report one OSC 7501 terminal status update to the local Node.
+    Report(Report),
     /// Inspect or update the coordination queue.
     Triage(Triage),
     /// List pending coordination requests.
@@ -597,43 +600,70 @@ struct LocalNode {
 }
 
 #[derive(Args)]
-struct Hook {
-    /// Provider that emitted this hook.
-    #[arg(value_enum)]
-    agent: triage::Provider,
+struct Watch {
+    /// Application identifier fallback when OSC 7501 frames omit `app`.
+    #[arg(long)]
+    app: Option<String>,
+    /// Stable terminal session identifier.
+    #[arg(long)]
+    session_id: Option<String>,
+    /// Working directory for the child command and reported metadata.
+    #[arg(long)]
+    cwd: Option<PathBuf>,
     #[command(flatten)]
     local: LocalNode,
-    /// Send a synthetic hook event.
-    #[arg(long)]
-    test: bool,
-    /// Show the operation without applying it.
-    #[arg(long)]
-    dry_run: bool,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum HooksAction {
-    /// Install provider hooks.
-    Install,
-    /// Remove installed provider hooks.
-    Uninstall,
-    /// Show provider hook configuration.
-    Status,
-    /// Send a synthetic provider event.
-    Test,
+    /// Command and arguments to run under the transparent PTY.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
 }
 
 #[derive(Args)]
-struct Hooks {
-    /// Hook operation.
-    #[arg(value_enum)]
-    action: HooksAction,
+struct Report {
+    /// OSC 7501 state (`idle`, `working`, `blocked`, `done`, `error`, `clear`).
+    #[arg(long, value_enum, conflicts_with_all = ["osc", "stdin", "test"])]
+    state: Option<triage::ReportState>,
+    /// OSC 7501 block kind (only valid with `--state blocked`).
+    #[arg(long, value_enum, conflicts_with_all = ["osc", "stdin", "test"])]
+    kind: Option<triage::ReportBlockKind>,
+    /// OSC 7501 progress percentage (0..=100, only valid with `working` or `blocked`).
+    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
+    progress: Option<u8>,
+    /// OSC 7501 hierarchical subtask ID (e.g. `build/tests`).
+    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
+    id: Option<String>,
+    /// OSC 7501 application name (e.g. `claude`, `codex`, `pi`, `opencode`).
+    #[arg(long, conflicts_with = "test")]
+    app: Option<String>,
+    /// Short notification title (UTF-8, max 192 bytes).
+    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
+    title: Option<String>,
+    /// Detailed status message (UTF-8, max 2,048 bytes).
+    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
+    msg: Option<String>,
+    /// Raw OSC 7501 payload (`key=value:...`) or full escape sequence.
+    #[arg(long, conflicts_with_all = ["state", "stdin", "test"])]
+    osc: Option<String>,
+    /// Read either a JSON `TerminalStatusReport` or raw OSC 7501 payload from stdin.
+    #[arg(long, conflicts_with_all = ["state", "osc", "test"])]
+    stdin: bool,
+    /// Stable terminal session identifier.
+    #[arg(long)]
+    session_id: Option<String>,
+    /// Optional explicit turn identifier for cross-source deduplication.
+    #[arg(long)]
+    turn_id: Option<String>,
+    /// Working directory associated with the terminal session.
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Optional PID of the reporting program.
+    #[arg(long)]
+    pid: Option<u32>,
     #[command(flatten)]
     local: LocalNode,
-    /// Provider configuration home directory.
-    #[arg(long, value_parser = absolute_path)]
-    home: Option<PathBuf>,
-    /// Preview hook file changes for install or uninstall.
+    /// Send a synthetic connectivity test report.
+    #[arg(long, conflicts_with_all = ["state", "osc", "stdin"])]
+    test: bool,
+    /// Print the normalized JSON report without sending it.
     #[arg(long)]
     dry_run: bool,
 }
@@ -730,11 +760,25 @@ impl TriageAction {
     }
 }
 
+#[derive(Debug)]
+struct CliExitCode(u8);
+
+impl std::fmt::Display for CliExitCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "child exited with status {}", self.0)
+    }
+}
+
+impl std::error::Error for CliExitCode {}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match run_cli().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
+            if let Some(exit) = error.downcast_ref::<CliExitCode>() {
+                return std::process::ExitCode::from(exit.0);
+            }
             if let Some(failure) = error.downcast_ref::<CliToolFailure>() {
                 eprintln!("{}", failure.0);
             } else {
@@ -818,13 +862,8 @@ async fn run_cli() -> Result<()> {
             call_ref,
         }) => call_tool(name, json, call_ref).await,
         Some(Action::Codex { socket, command }) => codex(socket, command).await,
-        Some(Action::Hook(options)) => {
-            if let Err(error) = hook(options).await {
-                eprintln!("vibeface hook: {error:#}");
-            }
-            Ok(())
-        }
-        Some(Action::Hooks(options)) => hooks(options).await,
+        Some(Action::Watch(options)) => watch_command(options).await,
+        Some(Action::Report(options)) => report_command(options).await,
         Some(Action::Triage(options)) => match options.action.operator()? {
             Some((method, params)) => {
                 let result = manage::operator(&options.local.data_dir, method, params).await?;
@@ -1458,23 +1497,6 @@ fn read_bounded_local(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_text_bounded(path: &Path, limit: u64) -> Result<Option<String>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink(),
-                "local input is not a regular file"
-            );
-            let bytes = read_bounded_local(path, limit)?;
-            Ok(Some(
-                String::from_utf8(bytes).context("local input must be UTF-8")?,
-            ))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
 /// The value a caller would pass to `--passphrase-fd` to hand `file` over.
 #[cfg(test)]
 fn handed_over_reference(file: &fs::File) -> i64 {
@@ -1925,325 +1947,228 @@ fn report_tool_failure(
     CliToolFailure(tool_failure(name, args, stage, unknown, error)).into()
 }
 
-fn hook_event(agent: triage::Provider, input: &Value) -> Option<triage::HookEvent> {
-    match agent {
-        triage::Provider::Codex => {
-            let first = input["transcript_path"]
-                .as_str()
-                .and_then(|path| fs::File::open(path).ok())
-                .and_then(|file| {
-                    let mut line = String::new();
-                    std::io::BufRead::read_line(
-                        &mut std::io::BufReader::new(file.take(1 << 20)),
-                        &mut line,
-                    )
-                    .ok()
-                    .map(|_| line)
-                })
-                .unwrap_or_default();
-            let meta = observation::rollout_meta(&first);
-            observation::interactive_codex(&meta["source"], meta["originator"].as_str())
-                .then(|| triage::from_hook(agent, input, 0))
-                .flatten()
-        }
-        triage::Provider::Claude => {
-            triage::interactive_claude(std::env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref())
-                .then(|| {
-                    let bytes = input["transcript_path"]
-                        .as_str()
-                        .and_then(|path| fs::metadata(path).ok())
-                        .map_or(0, |metadata| metadata.len());
-                    triage::from_hook(agent, input, bytes)
-                })
-                .flatten()
-        }
-        triage::Provider::Pi | triage::Provider::Opencode => triage::from_hook(agent, input, 0),
-        triage::Provider::Cursor => None,
+fn enrich_git_context(report: &mut TerminalStatusReport) {
+    if report.cwd.is_empty() {
+        return;
     }
-}
-
-async fn hook(options: Hook) -> Result<()> {
-    let (mut event, input) = if options.test {
-        (
-            triage::HookEvent {
-                source: triage::Source::Test,
-                agent: options.agent.into(),
-                session_id: "test".into(),
-                turn_id: uuid::Uuid::new_v4().to_string(),
-                cwd: std::env::current_dir()?.to_string_lossy().into(),
-                test: true,
-                ..Default::default()
-            },
-            Value::Null,
-        )
-    } else {
-        let mut bytes = Vec::new();
-        std::io::stdin().take(1 << 20).read_to_end(&mut bytes)?;
-        let input: Value = serde_json::from_slice(&bytes).context("hook input is not JSON")?;
-        let Some(event) = hook_event(options.agent, &input) else {
-            return Ok(());
-        };
-        (event, input)
-    };
-    if !event.cwd.is_empty() {
-        event.repo = git(&event.cwd, &["rev-parse", "--show-toplevel"]).and_then(|top| {
+    if report.repo.is_none() {
+        report.repo = git(&report.cwd, &["rev-parse", "--show-toplevel"]).and_then(|top| {
             Path::new(&top)
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         });
-        event.git_branch = git(&event.cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
-        event.git_head = git(&event.cwd, &["rev-parse", "HEAD"]);
     }
-    let mut body = serde_json::to_value(&event)?;
+    if report.git_branch.is_none() {
+        report.git_branch = git(&report.cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    }
+    if report.git_head.is_none() {
+        report.git_head = git(&report.cwd, &["rev-parse", "HEAD"]);
+    }
+}
+
+fn build_report(options: &Report) -> Result<TerminalStatusReport> {
+    let cwd = match &options.cwd {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => std::env::current_dir()?.to_string_lossy().into_owned(),
+    };
+    let session_id = options
+        .session_id
+        .clone()
+        .unwrap_or_else(triage::default_session_id);
+    if options.test {
+        let mut report = TerminalStatusReport {
+            session_id: "test".into(),
+            turn_id: Some(uuid::Uuid::new_v4().to_string()),
+            cwd,
+            repo: None,
+            git_branch: None,
+            git_head: None,
+            pid: options.pid.or_else(|| Some(std::process::id())),
+            ts_ms: now_ms(),
+            test: true,
+            status: ProgramStatus {
+                state: ProgramState::Idle,
+                kind: None,
+                progress: None,
+                id: None,
+                app: options.app.clone(),
+                title: None,
+                msg: None,
+            },
+        };
+        enrich_git_context(&mut report);
+        report.validate()?;
+        return Ok(report);
+    }
+    let mut report = if options.stdin {
+        let mut bytes = Vec::new();
+        std::io::stdin().take(65_536).read_to_end(&mut bytes)?;
+        let mut parsed = triage::parse_stdin_report(&bytes, || session_id.clone(), || cwd.clone())?;
+        if let Some(id) = &options.session_id {
+            parsed.session_id = id.clone();
+        }
+        if let Some(turn) = &options.turn_id {
+            parsed.turn_id = Some(turn.clone());
+        }
+        if let Some(path) = &options.cwd {
+            parsed.cwd = path.to_string_lossy().into_owned();
+        }
+        if let Some(pid) = options.pid {
+            parsed.pid = Some(pid);
+        }
+        if parsed.status.app.is_none()
+            && let Some(app) = &options.app
+        {
+            parsed.status.app = Some(app.clone());
+        }
+        if parsed.ts_ms <= 0 {
+            parsed.ts_ms = now_ms();
+        }
+        parsed
+    } else if let Some(osc) = &options.osc {
+        let mut status = triage::parse_osc_input(osc)?;
+        if status.app.is_none() {
+            status.app = options.app.clone();
+        }
+        TerminalStatusReport {
+            session_id,
+            turn_id: options.turn_id.clone(),
+            cwd,
+            repo: None,
+            git_branch: None,
+            git_head: None,
+            pid: options.pid,
+            ts_ms: now_ms(),
+            test: false,
+            status,
+        }
+    } else {
+        let state = options
+            .state
+            .context("pass --state, --osc, --stdin, or --test")?;
+        TerminalStatusReport {
+            session_id,
+            turn_id: options.turn_id.clone(),
+            cwd,
+            repo: None,
+            git_branch: None,
+            git_head: None,
+            pid: options.pid,
+            ts_ms: now_ms(),
+            test: false,
+            status: ProgramStatus {
+                state: state.into(),
+                kind: options.kind.map(Into::into),
+                progress: options.progress,
+                id: options.id.clone(),
+                app: options.app.clone(),
+                title: options.title.clone(),
+                msg: options.msg.clone(),
+            },
+        }
+    };
+    enrich_git_context(&mut report);
+    report.validate()?;
+    Ok(report)
+}
+
+async fn report_command(options: Report) -> Result<()> {
+    let report = build_report(&options)?;
+    let body = serde_json::to_value(&report)?;
     if options.dry_run {
         println!("{}", serde_json::to_string_pretty(&body)?);
         return Ok(());
     }
-    if let Some(kind) = event.hold {
-        let questions = match options.agent {
-            triage::Provider::Claude => input["tool_input"].get("questions"),
-            triage::Provider::Opencode => input.get("questions"),
-            _ => None,
-        };
-        body["_request"] = serde_json::to_value(observation::HookRequest {
-            provider: event.agent,
-            session_id: event.session_id.clone(),
-            turn_id: event.turn_id.clone(),
-            kind,
-            questions: questions.cloned(),
-        })?;
-    }
-    let sent = post_local(&options.local, "/api/hooks", &body, Duration::from_secs(5)).await;
-    match sent {
-        Ok(result) if options.test => println!("{result}"),
-        Ok(result) => {
-            if let Some(request_id) = result["request_id"].as_str() {
-                let answer = post_local(
-                    &options.local,
-                    "/api/hooks/wait",
-                    &json!({"request_id":request_id}),
-                    Duration::from_secs(triage::HOOK_ANSWER_WITHIN_SECS + 10),
-                )
-                .await?;
-                let output = match options.agent {
-                    triage::Provider::Claude => triage::hook_output(&input, &answer),
-                    _ => (answer != json!({"decision":null})).then_some(answer),
-                };
-                if let Some(output) = output {
-                    println!("{}", serde_json::to_string(&output)?);
-                }
-            }
-        }
-        Err(error) => {
-            let mut spool_body = body;
-            spool_body
-                .as_object_mut()
-                .context("hook event must be an object")?
-                .remove("_request");
-            spool_body["hold"] = Value::Null;
-            let spool = options.local.data_dir.join(triage::SPOOL_DIR);
-            private_dir(&spool)?;
-            private_write(
-                &spool.join(format!("{}.json", uuid::Uuid::new_v4())),
-                &serde_json::to_vec(&spool_body)?,
-            )?;
-            return Err(error.context("spooled for the Node's next scan"));
-        }
-    }
+    let result = post_local(
+        &options.local,
+        triage::OBSERVATIONS_STATUS_PATH,
+        &body,
+        Duration::from_secs(5),
+    )
+    .await?;
+    println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }
 
-async fn hooks(options: Hooks) -> Result<()> {
-    if matches!(options.action, HooksAction::Test) {
-        let result = post_local(&options.local, "/api/hooks", &json!({"source":"test","session_id":"test","turn_id":uuid::Uuid::new_v4().to_string(),"test":true}), Duration::from_secs(5)).await?;
-        ensure!(
-            result["status"] == "accepted",
-            "unexpected answer: {result}"
-        );
-        println!(
-            "Node received the test event {}",
-            result["event_id"].as_str().unwrap_or_default()
-        );
-        return Ok(());
+async fn watch_command(options: Watch) -> Result<()> {
+    let (program, args) = options
+        .command
+        .split_first()
+        .context("command is required")?;
+    let cwd = match options.cwd {
+        Some(path) => path,
+        None => std::env::current_dir()?,
+    };
+    let cwd_text = cwd.to_string_lossy().into_owned();
+    let session_id = options
+        .session_id
+        .unwrap_or_else(triage::default_session_id);
+    ensure!(
+        !session_id.trim().is_empty() && session_id.len() <= 256,
+        "session_id must be 1..=256 bytes"
+    );
+    let default_app = options
+        .app
+        .or_else(|| triage::infer_app_from_command(program));
+    if let Some(app) = default_app.as_deref() {
+        vibeface_control::osc7501::validate_app(app)?;
     }
-    let program = std::env::current_exe()?;
-    let data_dir = options
-        .local
-        .data_dir
-        .canonicalize()
-        .unwrap_or_else(|_| options.local.data_dir.clone());
-    let home = options
-        .home
-        .clone()
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .filter(|path| path.is_absolute())
-        .context("HOME is not an absolute path; pass --home")?;
-    let claude_home = options
-        .home
-        .as_deref()
-        .map(|path| path.join(".claude"))
-        .unwrap_or_else(|| data_dir.join("providers/claude"));
-    let codex_home = options
-        .home
-        .as_deref()
-        .map(|path| path.join(".codex"))
-        .unwrap_or_else(|| data_dir.join("providers/codex"));
-    let stamp = now_ms();
-    let mut planned = Vec::new();
-    for file in triage::hook_files_with_claude_root(&home, &claude_home, &codex_home) {
-        let mut settings: Value = match fs::read(&file.path) {
-            Ok(bytes) if bytes.len() > 1 << 20 => bail!("{} exceeds 1 MiB", file.path.display()),
-            Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Value::Null,
-            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
-                format!("{} is not valid JSON; left unchanged", file.path.display())
-            })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
-            Err(error) => return Err(error.into()),
-        };
-        let command = triage::hook_command(&program, file.agent, &data_dir);
-        let changed = match options.action {
-            HooksAction::Install => triage::add_hooks(&mut settings, &file, &command)?,
-            HooksAction::Uninstall => triage::remove_hooks(&mut settings, &file),
-            HooksAction::Status | HooksAction::Test => {
-                let events = triage::installed(&settings, &file);
-                println!(
-                    "{}: {}",
-                    file.path.display(),
-                    if events.is_empty() {
-                        "not installed".into()
-                    } else {
-                        events.join(", ")
-                    }
-                );
-                continue;
-            }
-        };
-        planned.push((file.path, settings, changed, command));
-    }
-    let extensions = extension_steps(&options, &home, &program, &data_dir)?;
-    for (path, settings, changed, command) in planned {
-        if changed.is_empty() {
-            println!("{}: unchanged", path.display());
-            continue;
-        }
-        if options.dry_run {
-            println!(
-                "{}: would change {} with `{command}`",
-                path.display(),
-                changed.join(", ")
-            );
-            continue;
-        }
-        if path.exists() {
-            let backup = path.with_file_name(format!(
-                "{}.bak-vibeface-{stamp}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            fs::copy(&path, &backup)?;
-            println!("{}: backed up to {}", path.display(), backup.display());
-        } else if let Some(parent) = path.parent() {
-            private_dir(parent)?;
-        }
-        private_write(&path, &serde_json::to_vec_pretty(&settings)?)?;
-        println!("{}: changed {}", path.display(), changed.join(", "));
-    }
-    for (path, step) in extensions {
-        match step {
-            ExtensionStep::Unchanged => println!("{}: unchanged", path.display()),
-            ExtensionStep::Write(_) if options.dry_run => {
-                println!("{}: would write", path.display())
-            }
-            ExtensionStep::Write(code) => {
-                if let Some(parent) = path.parent() {
-                    private_dir(parent)?;
+    let repo = git(&cwd_text, &["rev-parse", "--show-toplevel"]).and_then(|top| {
+        Path::new(&top)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    });
+    let git_branch = git(&cwd_text, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let git_head = git(&cwd_text, &["rev-parse", "HEAD"]);
+    let local = options.local;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let code = watch::run_pty_watch(
+        program,
+        args,
+        &cwd,
+        default_app,
+        move |status, child_pid| {
+            let local = LocalNode {
+                data_dir: local.data_dir.clone(),
+                node_url: local.node_url.clone(),
+            };
+            let client = client.clone();
+            let report = TerminalStatusReport {
+                session_id: session_id.clone(),
+                turn_id: None,
+                cwd: cwd_text.clone(),
+                repo: repo.clone(),
+                git_branch: git_branch.clone(),
+                git_head: git_head.clone(),
+                pid: Some(child_pid),
+                ts_ms: now_ms(),
+                test: false,
+                status,
+            };
+            async move {
+                if let Ok(body) = serde_json::to_value(&report) {
+                    let _ = post_local_with_client(
+                        &client,
+                        &local,
+                        triage::OBSERVATIONS_STATUS_PATH,
+                        &body,
+                    )
+                    .await;
                 }
-                private_write(&path, code.as_bytes())?;
-                println!(
-                    "{}: written; sessions already open load it after a restart",
-                    path.display()
-                );
             }
-            ExtensionStep::Remove if options.dry_run => {
-                println!("{}: would remove", path.display())
-            }
-            ExtensionStep::Remove => {
-                fs::remove_file(&path)?;
-                println!("{}: removed", path.display());
-            }
-        }
-    }
-    if matches!(options.action, HooksAction::Install) {
-        let config = codex_home.join("config.toml");
-        let enabled = read_text_bounded(&config, 1 << 20)
-            .ok()
-            .flatten()
-            .and_then(|text| text.parse::<toml::Table>().ok())
-            .is_some_and(|table| {
-                table
-                    .get("features")
-                    .and_then(|f| f.get("hooks"))
-                    .and_then(|h| h.as_bool())
-                    == Some(true)
-            });
-        if !enabled {
-            println!(
-                "Codex runs hooks only with `[features] hooks = true` in {}; this command does not edit it.",
-                config.display()
-            );
-        }
-        println!(
-            "Codex asks to trust a new hook before its first run; sessions already open pick hooks up after a restart or resume."
-        );
+        },
+    )
+    .await?;
+    if code != 0 {
+        return Err(CliExitCode(code).into());
     }
     Ok(())
-}
-
-enum ExtensionStep {
-    Unchanged,
-    Write(String),
-    Remove,
-}
-
-fn extension_steps(
-    options: &Hooks,
-    home: &Path,
-    program: &Path,
-    data_dir: &Path,
-) -> Result<Vec<(PathBuf, ExtensionStep)>> {
-    let mut steps = Vec::new();
-    for agent in triage::Provider::ALL {
-        let Some(triage::Watch::Extension { file, source }) = agent.watch() else {
-            continue;
-        };
-        let path = home.join(file);
-        let current = read_text_bounded(&path, 1 << 20)?;
-        let ours = current
-            .as_deref()
-            .is_some_and(|text| text.lines().next() == source.lines().next());
-        let code = triage::extension_code(source, program, agent, data_dir);
-        let step = match options.action {
-            HooksAction::Status | HooksAction::Test => {
-                println!(
-                    "{}: {}",
-                    path.display(),
-                    if ours { "installed" } else { "not installed" }
-                );
-                continue;
-            }
-            HooksAction::Install if current.as_deref() == Some(code.as_str()) => {
-                ExtensionStep::Unchanged
-            }
-            HooksAction::Install if current.is_some() && !ours => bail!(
-                "{} was not written by vibeface; nothing was changed",
-                path.display()
-            ),
-            HooksAction::Install => ExtensionStep::Write(code),
-            HooksAction::Uninstall if !ours => ExtensionStep::Unchanged,
-            HooksAction::Uninstall => ExtensionStep::Remove,
-        };
-        steps.push((path, step));
-    }
-    Ok(steps)
 }
 
 async fn triage_post(local: &LocalNode, mut body: Value) -> Result<()> {
@@ -2256,15 +2181,25 @@ async fn triage_post(local: &LocalNode, mut body: Value) -> Result<()> {
 }
 
 async fn post_local(local: &LocalNode, path: &str, body: &Value, total: Duration) -> Result<Value> {
-    let credential = vibeface_control::LocalHttpCredential::read(&local.data_dir)?;
-    let url = origin(local.node_url.as_deref().unwrap_or(&credential.origin))?;
-    credential.require_origin(&url)?;
-    let response = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .timeout(total)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .build()?
+        .build()?;
+    post_local_with_client(&client, local, path, body).await
+}
+
+async fn post_local_with_client(
+    client: &reqwest::Client,
+    local: &LocalNode,
+    path: &str,
+    body: &Value,
+) -> Result<Value> {
+    let credential = vibeface_control::LocalHttpCredential::read(&local.data_dir)?;
+    let url = origin(local.node_url.as_deref().unwrap_or(&credential.origin))?;
+    credential.require_origin(&url)?;
+    let response = client
         .post(url.join(path.trim_start_matches('/'))?)
         .bearer_auth(credential.capability)
         .json(body)
@@ -2294,10 +2229,12 @@ fn git(cwd: &str, args: &[&str]) -> Option<String> {
     (output.status.success() && !text.is_empty()).then_some(text)
 }
 
+#[cfg(test)]
 fn private_dir(path: &Path) -> Result<()> {
     privatefs::create_dir(path)
 }
 
+#[cfg(test)]
 fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(path) {
         ensure!(
@@ -3100,67 +3037,60 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn hooks_install_writes_pi_extension_once_and_removes_only_its_own() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("vibeface-hooks-{}", uuid::Uuid::new_v4()));
-        let home = dir.join("home");
-        let data = dir.join("data");
-        let run = |action| {
-            hooks(Hooks {
-                action,
-                local: LocalNode {
-                    data_dir: data.clone(),
-                    node_url: None,
-                },
-                home: Some(home.clone()),
-                dry_run: false,
-            })
+    #[test]
+    fn report_builds_valid_osc_7501_payloads_from_flags_and_raw_osc() -> Result<()> {
+        let cli = Cli::try_parse_from([
+            "vibeface",
+            "report",
+            "--state",
+            "blocked",
+            "--kind",
+            "permission",
+            "--app",
+            "claude",
+            "--session-id",
+            "term-42",
+            "--title",
+            "Need approval",
+            "--msg",
+            "Run cargo test?",
+            "--cwd",
+            "/tmp",
+            "--dry-run",
+        ])?;
+        let Some(Action::Report(options)) = cli.command else {
+            bail!("expected Report action");
         };
-        run(HooksAction::Install).await?;
-        let path = home.join(".pi/agent/extensions/vibeface.ts");
-        let code = fs::read_to_string(&path)?;
-        assert!(code.starts_with("// vibeface:") && code.contains("const HOOK ="));
-        run(HooksAction::Install).await?;
-        assert_eq!(fs::read_to_string(&path)?, code);
-        run(HooksAction::Uninstall).await?;
-        assert!(!path.exists());
-        fs::write(&path, "// the user's own\n")?;
-        assert!(run(HooksAction::Install).await.is_err());
-        run(HooksAction::Uninstall).await?;
-        assert_eq!(fs::read_to_string(&path)?, "// the user's own\n");
-        fs::remove_dir_all(dir)?;
-        Ok(())
-    }
+        let built = build_report(&options)?;
+        assert_eq!(built.session_id, "term-42");
+        assert_eq!(built.status.state, ProgramState::Blocked);
+        assert_eq!(
+            built.status.kind,
+            Some(vibeface_control::osc7501::BlockKind::Permission)
+        );
+        assert_eq!(built.status.app.as_deref(), Some("claude"));
+        assert_eq!(built.status.msg.as_deref(), Some("Run cargo test?"));
 
-    #[tokio::test]
-    async fn hooks_install_writes_the_opencode_plugin_once() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("vibeface-hooks-{}", uuid::Uuid::new_v4()));
-        let home = dir.join("home");
-        let data = dir.join("data");
-        let run = |action| {
-            hooks(Hooks {
-                action,
-                local: LocalNode {
-                    data_dir: data.clone(),
-                    node_url: None,
-                },
-                home: Some(home.clone()),
-                dry_run: false,
-            })
+        let osc_cli = Cli::try_parse_from([
+            "vibeface",
+            "report",
+            "--osc",
+            "state=done:app=codex:msg=ZG9uZQ==",
+            "--session-id",
+            "term-43",
+            "--cwd",
+            "/tmp",
+        ])?;
+        let Some(Action::Report(osc_options)) = osc_cli.command else {
+            bail!("expected Report action");
         };
-        run(HooksAction::Install).await?;
-        let path = home.join(".config/opencode/plugins/vibeface.ts");
-        let code = fs::read_to_string(&path)?;
-        assert!(code.contains("const HOOK ="));
-        run(HooksAction::Install).await?;
-        assert_eq!(fs::read_to_string(&path)?, code);
-        run(HooksAction::Uninstall).await?;
-        assert!(!path.exists());
-        let settings = home.join(".claude/settings.json");
-        fs::write(&settings, b"{invalid JSON")?;
-        assert!(run(HooksAction::Install).await.is_err());
-        assert_eq!(fs::read(&settings)?, b"{invalid JSON");
-        fs::remove_dir_all(dir)?;
+        let osc_built = build_report(&osc_options)?;
+        assert_eq!(osc_built.status.state, ProgramState::Done);
+        assert_eq!(osc_built.status.app.as_deref(), Some("codex"));
+        assert_eq!(osc_built.status.msg.as_deref(), Some("done"));
+
+        assert!(Cli::try_parse_from(["vibeface", "hooks", "install"]).is_err());
+        assert!(Cli::try_parse_from(["vibeface", "hook", "claude"]).is_err());
         Ok(())
     }
 
@@ -3168,11 +3098,11 @@ mod tests {
     fn private_writes_replace_whole_files_and_preserve_failed_replacements() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vibeface-write-{}", uuid::Uuid::new_v4()));
         private_dir(&dir)?;
-        let path = dir.join("hook.json");
+        let path = dir.join("status.json");
         private_write(&path, b"old complete content")?;
         private_write(&path, b"new complete content")?;
         assert_eq!(fs::read(&path)?, b"new complete content");
-        privatefs::ensure_private(&path, "the hook fixture")?;
+        privatefs::ensure_private(&path, "the status fixture")?;
         let linked = dir.join("linked");
         privatefs::link_dir(&fs::canonicalize(&dir)?, &linked)?;
         assert!(private_write(&linked, b"must not replace a link").is_err());
@@ -3190,39 +3120,6 @@ mod tests {
             assert!(private_write(&long, b"replacement must fail").is_err());
             assert_eq!(fs::read(&long)?, b"old complete content");
         }
-        fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn hooks_install_uses_node_owned_provider_roots_by_default() -> Result<()> {
-        static HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _guard = HOME_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("vibeface-hooks-{}", uuid::Uuid::new_v4()));
-        let home = dir.join("home");
-        let data = dir.join("data");
-        let previous = std::env::var_os("HOME");
-        unsafe {
-            std::env::set_var("HOME", &home);
-        }
-        let result = hooks(Hooks {
-            action: HooksAction::Install,
-            local: LocalNode {
-                data_dir: data.clone(),
-                node_url: None,
-            },
-            home: None,
-            dry_run: false,
-        })
-        .await;
-        match previous {
-            Some(value) => unsafe { std::env::set_var("HOME", value) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
-        result?;
-        assert!(data.join("providers/codex/hooks.json").is_file());
-        assert!(data.join("providers/claude/settings.json").is_file());
-        assert!(!home.join(".codex").exists() && !home.join(".claude").exists());
         fs::remove_dir_all(dir)?;
         Ok(())
     }

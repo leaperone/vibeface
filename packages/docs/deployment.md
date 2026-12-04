@@ -104,7 +104,7 @@ pi 的认证目录不变，只有 session 目录固定为 `<data-dir>/providers/
 
 Cursor 只使用官方 Agent CLI 的已有订阅登录，缺认证时提供所选 CLI 的 `login` 命令，不自动打开浏览器。网页打开设备页「Bot 与任务」里的「AI 服务」或首次引导选择服务的一步，以及返回页面时，自动接入并重新检查 Cursor，不开启用途。Node 忽略已有私有文件中的 Cursor API key/token 和 credential-store 覆盖，拒绝新设置，并在子进程边界清除这些覆盖。检查先读官方 status JSON，再按需初始化私有空 ACP 会话取得模型目录，不发送模型提示。Node 设置私有 CURSOR_CONFIG_DIR 和 CURSOR_DATA_DIR，保持真实 HOME 供 CLI 读取认证。CLI 自身用户和项目资源仍按官方规则加载；Node 工具只取得当前 attempt 的作用域认证。
 
-## 配置会话扫描和 hooks
+## 配置会话扫描和终端观测
 
 会话扫描默认关闭。需要扫描时，在 `config.json` 的 `triage` 中配置：
 
@@ -118,11 +118,15 @@ Cursor 只使用官方 Agent CLI 的已有订阅登录，缺认证时提供所�
 }
 ```
 
-安装 hooks 默认改 Node-owned 的 Claude/Codex 根，pi 和 opencode 的扩展仍写入本机用户目录。`--home` 将这四种产品的 hook 和扩展改写到指定目录下，只改变文件位置。写入的文件见 [回答本人自己开的会话](node.md#回答本人自己开的会话)：
+观察本机终端里手工启动的 Coding Agent 会话不需要修改任何 Agent 配置文件，也不会在 `~/.claude`、`~/.codex`、`~/.pi` 或 `~/.config/opencode` 中写入 hook 或扩展。有两种接入方式，均基于标准 OSC 7501 终端状态协议，见 [观察本人自己开的会话](node.md#观察本人自己开的会话)：
 
 ```sh
-vibeface hooks install [--home '<包含各 Agent 配置的目录>']
-vibeface hooks status [--home '<同一个目录>']
+# 方式 1：透明 PTY 包装，任意终端可用
+vibeface watch -- claude
+
+# 方式 2：在已解析 OSC 7501 的终端（如 Rex、Ghostty）中上报状态
+vibeface report --state done --app claude --title "Build finished" --msg "All checks passed"
+vibeface report --test
 ```
 
 本地执行保留所需的真实路径。共享事件和 webhook 使用工作区相对标识，日志隐藏已配置的私有目录。诊断导出提供配置摘要，不输出本机配置文件全文。

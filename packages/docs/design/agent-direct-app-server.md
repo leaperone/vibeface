@@ -160,14 +160,12 @@ Codex Bot 在 App Server 上的协调回合用 `sandboxMode=danger-full-access`�
 
 | 来源 | 方式 |
 |---|---|
-| Codex hook | `Stop`、`PermissionRequest` 调用 `vibeface hook codex` |
-| Claude Code hook | `Stop`、`StopFailure`、`Notification`、`PermissionRequest` 调用 `vibeface hook claude` |
-| pi 扩展 | `~/.pi/agent/extensions/vibeface.ts` 调用 `vibeface hook pi` |
-| OpenCode 插件 | `~/.config/opencode/plugins/vibeface.ts` 调用 `vibeface hook opencode` |
+| 终端 OSC 7501（PTY 包装） | `vibeface watch -- <命令...>` 透明包装任意终端会话，解析标准 OSC 7501（Program Status Protocol）状态序列并异步上报 |
+| 终端 OSC 7501（原生终端上报） | 支持 OSC 7501 的终端（如 Rex、Ghostty 脚本）调用 `vibeface report` 非阻塞上报状态 |
 | App Server | 本机 App Server 报告的所有线程的 `turn/completed`（完成、失败、中断） |
 | 会话扫描 | 默认关闭；显式启用后，每 5 分钟扫描 `triage.codex_sessions` 配置目录下 24 小时内修改的 `rollout-*.jsonl`，按文件记录已读偏移，读 `task_complete`、`turn_aborted` |
 
-`vibeface hook` 从 stdin 读 hook 输入，补上 git 分支和提交，POST 到本机 Node 的 `/api/hooks`。该路由只在本机监听器上，只接受回环地址、没有 `Origin` 和转发头、并带所有者 bearer 的 JSON 请求：`vibeface hook` 读取数据目录私有的 `local-access.json`，按其中记录的 origin 发请求并附 capability，浏览器跨站请求和读不到该目录的进程一律拒绝；同一 OS 账户的完整 Shell 不在此隔离之内。Node 不在线时写入数据目录的 `hook-spool/`，Node 每次扫描（启动 5 秒后，之后每 5 分钟）时读入。Node 第一次见到启动前就存在的 rollout 文件时从文件末尾开始读，不把历史当新事件。hook 总是以 0 退出，连接超时 2 秒，上报总超时 5 秒；事件带 `hold`（会话挂着请求等回答：Claude Code 的 `PermissionRequest`、pi 的回合结束、OpenCode 的 `permission.asked` 和 `question.asked`）时，hook 再向 `/api/hooks/wait` 等最多 40 秒，Node 给这类请求的回答期限是 30 秒（`HOOK_ANSWER_WITHIN`）。
+`vibeface watch` 与 `vibeface report` 将 OSC 7501 状态（`TerminalStatusReport`）POST 到本机 Node 的 `/api/observations/status`。该路由只在本机监听器上，只接受回环地址、没有 `Origin` 和转发头、并带所有者 bearer 的 JSON 请求：CLI 读取数据目录私有的 `local-access.json`，按其中记录的 origin 发请求并附 capability，浏览器跨站请求和读不到该目录的进程一律拒绝；同一 OS 账户的完整 Shell 不在此隔离之内。Node 对每条合法状态立即更新本机 `SessionDigest`，并将需要关注的状态转换（`blocked` → `needs_input`，`done` / `error` → `turn_end`）转为分诊观测事件入队，绝不阻塞本地终端进程。Node 第一次见到启动前就存在的 rollout 文件时从文件末尾开始读，不把历史当新事件。
 
 Core 封装后的存储与脱敏输出格式（普通事件 schema_version 1）：
 
@@ -176,11 +174,12 @@ Core 封装后的存储与脱敏输出格式（普通事件 schema_version 1）�
   cwd, repo, git_branch, git_head, last_message, detail, ts_ms, test, request_id, hold }
 ```
 
-外部 `/api/hooks`、CLI dry-run 和离线 spool 使用共享 `HookEvent`：上述格式去掉 `schema_version`、`event_id`、`node`、`host`、`request_id` 五个字段，共 15 字段；外部发送这五个字段（即使为空）会被拒绝。Core 用本机身份封装，只有已捕获的活请求才能绑定 `request_id`。`_request` 是单独的不可信请求描述，不携带传输或回答权限。离线 spool 清除 `hold` 与 `_request`，恢复不会重建活请求。
+外部 `/api/observations/status` 使用 `TerminalStatusReport`（包含 `session_id`、可选 `turn_id`、`cwd`、`pid`、`ts_ms`、`test` 及严格按官方 OSC 7501 规范校验的 `status: {state, kind?, progress?, id?, app?, title?, msg?}`），并拒绝携带 Core 内部封装字段（`schema_version`、`event_id`、`node`、`host`、`request_id`）的未知键。Core 用本机身份封装为 `AgentObservation`，只有 Codex App Server 已捕获的活请求才能绑定 `request_id`。
 
-- `agent`：`codex`、`cursor`、`claude`、`pi` 或 `opencode`；Cursor 当前没有 hook 适配器。`event`：`turn_end`、`needs_input`、`notification`。`status`：`completed`、`failed`、`interrupted` 或空。
-- `event_id = sha256(node, agent, session_id, turn_key, event)` 的前 32 个十六进制字符。`turn_key` 是回合编号；Claude 没有回合编号，用 transcript 的字节长度。同一回合从 hook、App Server 和扫描进来得到同一个 `event_id`，只处理一次。
-- `last_message` 最多 4000 字，`detail` 最多 2000 字。
+- `source`：`terminal`（OSC 7501）、`app_server` 或 `session_scan`。
+- `agent`：由 OSC 7501 `app` 推断的 `codex`、`cursor`、`claude`、`pi`、`opencode` 或其他程序标识。`event`：`turn_end`、`needs_input`、`notification`。`status`：`completed`、`failed`、`interrupted` 或空。
+- `event_id = sha256(node, agent, session_id, turn_key, event)` 的前 32 个十六进制字符。`turn_key` 是回合编号或本机终端状态周期序号；同一回合从终端上报、App Server 和扫描进来且携带相同 `turn_id` 时得到同一个 `event_id`，只处理一次。
+- `last_message` 最多 4000 字，`detail` 最多 2000 字；OSC 7501 原始 `title` ≤ 192 字节、`msg` ≤ 2048 字节、整条序列 ≤ 4096 字节。
 
 ### 4.2 判断
 
@@ -192,7 +191,7 @@ Core 封装后的存储与脱敏输出格式（普通事件 schema_version 1）�
   - `vibeface triage raise --event-id <ID> --severity info|attention|urgent --question <问题> [--choice <标签>]... [--request-id <ID>]`：需要本人看，在拥有该会话的 Bot 聊天里提问。`--choice` 可重复，最多 8 个，文字回答总是可用；`--request-id` 让提问挂住该请求。
   - `vibeface requests`、`vibeface respond <request_id> '<result-json>'`：查看和回答挂起的服务端请求（1.2），也走 `/api/triage`。
   - `vibeface triage dismiss --event-id <ID>`：静默处理。
-- 命令走本机监听器的 `/api/triage`，边界与 `/api/hooks` 相同（回环、无 `Origin`、所有者 bearer 与 origin 绑定）。唤醒时 Node 把本机监听器地址放进 `VIBEFACE_TRIAGE_URL`，把本轮 attempt 放进 `VIBEFACE_TRIAGE_ATTEMPT`；私有回答控制只接受带该 attempt 的 `respond`。
+- 命令走本机监听器的 `/api/triage`，边界与 `/api/observations/status` 相同（回环、无 `Origin`、所有者 bearer 与 origin 绑定）。唤醒时 Node 把本机监听器地址放进 `VIBEFACE_TRIAGE_URL`，把本轮 attempt 放进 `VIBEFACE_TRIAGE_ATTEMPT`；私有回答控制只接受带该 attempt 的 `respond`。
 - 没有配置协调 Agent 时，事件直接丢弃，不排队也不过期；服务端请求立即按兜底回复。
 
 `raise` 和 `dismiss` 按 `event_id` 幂等，重复调用返回第一次的结果。同一 session 同一请求已有未回答的提问时，`raise` 返回原提问，这是确定性去重，不是判断。
@@ -226,13 +225,13 @@ Core 封装后的存储与脱敏输出格式（普通事件 schema_version 1）�
 
 Grok Bot 用 HTTPS 调 webhook 正文里的 `answer.url`（即 `triage_settings` 的 `decision_url`）：`POST <answer.url>`，`Authorization: Bearer <决定令牌>`，正文 `{device_id, question_id, choice?, text?}`，`choice`（选项序号）与 `text` 二选一，返回 `{question_id, answer_id, status, text}`。`forwarding.any` 的公共节点不校验令牌也不核对成员，经 iroh 的 `vibeface/decision/1` 按设备编号经 mesh 转给任一目标设备。目标 Node 用本机保存的令牌哈希校验，令牌只能调用这一个接口，不能读会话、改设置或做别的操作。令牌在网页设置里生成，只显示一次，可撤销。成员 Node 自己有公网 HTTPS 时，同一路由直接处理本机的提问，其他设备的只转给当前成员 Node，非成员目标拒绝。`answer.url` 是 `<public_url>/api/decision`；`public_url` 不是公网 HTTPS 时，改用默认 bootstrap 节点（`config/public-bootstrap.json` 的 `issuer`）在 mesh 记录里公告、且 `/api/info` 验证为该设备的网关，即 `https://node.vibeface.dev:4792/api/decision`；验证不过就仍用 `public_url`。答复带着决定令牌，所以从不改用其他设备公告的网关。令牌错误返回 401。每台 Node 同时最多处理 16 个 decision 请求，每分钟最多记 256 个来源、每来源 12 次（IPv6 按 /56 计），超出回 429，来源按 [node.md](../node.md) 的 `--trusted-proxy` 规则认定。
 
-## 6. 安装 hook
+## 6. 终端 OSC 7501 接入
 
 ```sh
-vibeface hooks install --data-dir <数据目录> [--home <目录>] [--dry-run]
-vibeface hooks status --data-dir <数据目录> [--home <目录>]
-vibeface hooks test --data-dir <数据目录>
-vibeface hooks uninstall --data-dir <数据目录> [--home <目录>] [--dry-run]
+vibeface watch [--data-dir <数据目录>] [--session-id <ID>] [--app <名称>] -- <命令...>
+vibeface report [--data-dir <数据目录>] --state <状态> [--kind <类型>] [--progress <0-100>] [--app <名称>] [--title <标题>] [--msg <正文>] [--dry-run]
+vibeface report [--data-dir <数据目录>] --osc '<原始 OSC 7501 载荷>'
+vibeface report [--data-dir <数据目录>] --test
 ```
 
-`install` 默认修改 Node-owned 的 Claude/Codex hook 根，pi 和 opencode 的扩展仍写入本机用户目录。给 `--home` 时，这四种产品的 hook 和扩展都写入指定目录下；该参数只改变文件位置。先备份原文件，只追加本工具的条目，重复执行不会重复添加。`uninstall` 只删本工具的条目。`--dry-run` 展示将要修改的内容。`test` 仅向明确指定的 Node 发送测试事件。Codex 的 hook 功能仍须由部署者在配置中开启。
+`watch` 通过透明 PTY 包装任意子命令，自动响应 OSC 7501 能力探针（`ESC ] 7501 ; ? ST`），并在子进程输出状态帧、回到 shell prompt（`OSC 133;A/D`）、终端重置（`ESC c`）或退出时将状态异步上报给本机 Node；退出码原样透传子进程。`report` 供已原生支持 OSC 7501 的终端或脚本直接上报单条状态，`--dry-run` 只校验并输出将发送的 JSON 载荷，`--test` 仅向明确指定的 Node 发送探活请求。两者均不修改任何 Coding Agent 配置文件。

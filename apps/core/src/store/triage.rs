@@ -729,7 +729,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::triage::{AnswerResponse, HookEvent, RequestKind};
+    use crate::triage::{AgentObservation, AnswerResponse, RequestKind};
     use serde_json::json;
 
     #[test]
@@ -747,7 +747,7 @@ mod tests {
                 provider: crate::providers::Provider::Claude,
                 session_id: "session".into(),
                 turn_id: "native-turn".into(),
-                transport: "hook".into(),
+                transport: "item/commandExecution/requestApproval".into(),
                 generation: "generation".into(),
                 permission_epoch: 7,
                 owner_epoch: Some(8),
@@ -759,7 +759,7 @@ mod tests {
         let expected = json!({
             "schema_version":0,"event_id":"answer:question-hash:answer-hash",
             "node":"node","host":"","request_id":"captured-request",
-            "source":"hook","agent":"claude","event":"needs_input","status":null,
+            "source":"terminal","agent":"claude","event":"needs_input","status":null,
             "session_id":"session","turn_id":"native-turn","cwd":"","repo":null,
             "git_branch":null,"git_head":null,"last_message":"","detail":"",
             "ts_ms":123,"test":false,"hold":null
@@ -779,7 +779,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&restored.event)?, expected);
         assert_eq!(restored.answer.as_ref(), Some(&control));
         assert!(restored.eligible(Some(("boot", "attempt"))));
-        assert!(serde_json::from_str::<HookEvent>(&encoded).is_err());
+        assert!(serde_json::from_str::<AgentObservation>(&encoded).is_err());
         for field in ["_triage", "_answer"] {
             let mut invalid: Value = serde_json::from_str(&encoded)?;
             invalid[field]["unexpected"] = json!(true);
@@ -799,7 +799,7 @@ mod tests {
             params![123, row.event.event_id(), row.event.request_id(), encoded],
         )?;
         let mut ordinary = SealedAgentEvent::seal(
-            HookEvent {
+            AgentObservation {
                 session_id: "ordinary".into(),
                 hold: Some(RequestKind::Permission),
                 ..Default::default()

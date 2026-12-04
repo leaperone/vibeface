@@ -309,18 +309,67 @@ pub(super) async fn state(node: &Runtime, work_id: &str) -> Result<crate::work::
     .state)
 }
 
-pub(super) fn asks_permission(session: &str) -> HookEvent {
-    HookEvent {
-        agent: Provider::Claude.into(),
-        event: triage::Kind::NeedsInput,
-        hold: Some(RequestKind::Permission),
-        ..turn(session, "t1", "/w")
-    }
+pub(super) async fn hold_codex_approval(node: &Arc<Runtime>, session: &str) -> Result<Value> {
+    hold_codex_approval_inner(node, None, session).await
 }
 
-pub(super) fn turn(session: &str, turn: &str, cwd: &str) -> HookEvent {
-    HookEvent {
-        source: triage::Source::Hook,
+pub(super) async fn hold_codex_approval_on_server(
+    node: &Arc<Runtime>,
+    server: &mut Server,
+    session: &str,
+) -> Result<Value> {
+    use futures_util::SinkExt as _;
+    let (rpc, method, params) = next_codex_approval(node, session);
+    let request = json!({"id":rpc,"method":method,"params":params});
+    server.send(request.to_string().into()).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !node.codex.client().snapshot().await["pending_requests"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == rpc))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    hold_codex_approval_inner(node, Some((rpc, method, params)), session).await
+}
+
+fn next_codex_approval(node: &Arc<Runtime>, session: &str) -> (i64, &'static str, Value) {
+    static NEXT_RPC: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(500);
+    let rpc = NEXT_RPC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let item_id = format!("item-{session}-{rpc}");
+    lock(&node.triage.threads)
+        .entry(session.to_owned())
+        .or_insert_with(|| ThreadMetadata {
+            cwd: "/tmp".into(),
+            background: Some(false),
+            ..Default::default()
+        });
+    let params = json!({"threadId":session,"turnId":"u-1","itemId":item_id,"cwd":"/tmp","command":"fixture"});
+    (rpc, "item/commandExecution/requestApproval", params)
+}
+
+async fn hold_codex_approval_inner(
+    node: &Arc<Runtime>,
+    existing: Option<(i64, &'static str, Value)>,
+    session: &str,
+) -> Result<Value> {
+    let (rpc, method, params) = existing.unwrap_or_else(|| next_codex_approval(node, session));
+    let request_id = triage::request_id(method, &params).context("request_id")?;
+    let event_id = SealedAgentEvent::id_for(
+        &node.identity.device_id()?,
+        Provider::Codex.into(),
+        session,
+        &format!("request:{request_id}"),
+        triage::Kind::NeedsInput,
+    );
+    node.on_codex_request(&handed(rpc, method, params)).await;
+    Ok(json!({"status":"accepted","event_id":event_id,"request_id":request_id}))
+}
+
+pub(super) fn turn(session: &str, turn: &str, cwd: &str) -> AgentObservation {
+    AgentObservation {
+        source: triage::Source::Terminal,
         session_id: session.into(),
         turn_id: turn.into(),
         cwd: cwd.into(),
@@ -431,16 +480,58 @@ pub(super) async fn coordination_app_server(
     coordination_server(node, CoordinationReply::Complete).await
 }
 
+pub(super) async fn coordination_app_server_with_push(
+    node: &Runtime,
+) -> Result<(
+    tokio::sync::mpsc::UnboundedReceiver<Value>,
+    tokio::sync::mpsc::UnboundedSender<Value>,
+)> {
+    coordination_server_inner(node, CoordinationReply::Complete).await
+}
+
+pub(super) async fn hold_codex_approval_via_push(
+    node: &Arc<Runtime>,
+    push: &tokio::sync::mpsc::UnboundedSender<Value>,
+    session: &str,
+) -> Result<Value> {
+    let (rpc, method, params) = next_codex_approval(node, session);
+    let request = json!({"id":rpc,"method":method,"params":params});
+    push.send(request)
+        .map_err(|_| anyhow::anyhow!("coordination server closed"))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !node.codex.client().snapshot().await["pending_requests"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == rpc))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    hold_codex_approval_inner(node, Some((rpc, method, params)), session).await
+}
+
 pub(super) async fn coordination_server(
     node: &Runtime,
     response: CoordinationReply,
 ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Value>> {
+    Ok(coordination_server_inner(node, response).await?.0)
+}
+
+async fn coordination_server_inner(
+    node: &Runtime,
+    response: CoordinationReply,
+) -> Result<(
+    tokio::sync::mpsc::UnboundedReceiver<Value>,
+    tokio::sync::mpsc::UnboundedSender<Value>,
+)> {
     use futures_util::{SinkExt as _, StreamExt as _};
     let mut listener = vibeface_bridge::platform::ipc::Listener::bind(
         &vibeface_bridge::platform::ipc::Endpoint::from_path(&named_socket(node))?,
     )
     .await?;
     let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+    let (push_tx, push_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let push_rx = Arc::new(std::sync::Mutex::new(Some(push_rx)));
     tokio::spawn(async move {
         loop {
             let stream = tokio::select! {
@@ -448,19 +539,31 @@ pub(super) async fn coordination_server(
                 accepted = listener.accept() => match accepted { Ok(stream) => stream, Err(_) => break },
             };
             let sent = sent.clone();
+            let mut my_push_rx = push_rx.lock().unwrap().take();
             tokio::spawn(async move {
                 let Ok(mut server) = tokio_tungstenite::accept_async(stream).await else {
                     return;
                 };
                 loop {
-                    let message = tokio::select! {
+                    let incoming = tokio::select! {
                         _ = sent.closed() => break,
+                        pushed = async {
+                            match my_push_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if let Some(msg) = pushed {
+                                let _ = server.send(msg.to_string().into()).await;
+                            }
+                            continue;
+                        }
                         message = server.next() => match message { Some(Ok(message)) => message, _ => break },
                     };
-                    let Ok(request) = serde_json::from_slice::<Value>(&message.into_data()) else {
+                    let Ok(request) = serde_json::from_slice::<Value>(&incoming.into_data()) else {
                         continue;
                     };
-                    if request.get("id").is_none() {
+                    if request.get("id").is_none() || request.get("method").is_none() {
                         continue;
                     }
                     let _ = sent.send(request.clone());
@@ -495,7 +598,7 @@ pub(super) async fn coordination_server(
         }
     });
     tokio::time::timeout(Duration::from_secs(5), connected(node)).await?;
-    Ok(received)
+    Ok((received, push_tx))
 }
 
 pub(super) fn turn_starts(
