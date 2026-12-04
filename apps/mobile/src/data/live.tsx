@@ -99,6 +99,50 @@ function Device({ children }: { children: ReactNode }) {
   </SharedWorkspace>
 }
 
+function lazyConversations(
+  scope: { networkId: string; deviceId: string } | null,
+  overrides: Record<string, Conversation>,
+  pending: readonly PendingMessage[],
+  blockedError?: string,
+): Record<string, Conversation> {
+  const materialized = new Map<string, Conversation>(Object.entries(overrides))
+  const read = (id: string): Conversation | undefined => {
+    if (materialized.has(id)) return materialized.get(id)
+    if (!scope || !scope.networkId || !scope.deviceId) return undefined
+    const record = localConversations.read({ networkId: scope.networkId, deviceId: scope.deviceId, conversationId: id })
+    if (!record) return undefined
+    const projected = cachedConversation(record, pending)
+    const value = blockedError ? { ...projected, blocked: blockedError } : projected
+    materialized.set(id, value)
+    return value
+  }
+  const allKeys = () => {
+    const keys = new Set(materialized.keys())
+    if (scope && scope.networkId && scope.deviceId) {
+      for (const id of localConversations.keys({ networkId: scope.networkId, deviceId: scope.deviceId })) keys.add(id)
+    }
+    return [...keys]
+  }
+  return new Proxy({} as Record<string, Conversation>, {
+    get(_target, prop) {
+      return typeof prop === 'string' ? read(prop) : undefined
+    },
+    has(_target, prop) {
+      if (typeof prop !== 'string') return false
+      if (materialized.has(prop)) return true
+      return Boolean(scope && scope.networkId && scope.deviceId && localConversations.keys({ networkId: scope.networkId, deviceId: scope.deviceId }).includes(prop))
+    },
+    ownKeys() {
+      return allKeys()
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      if (typeof prop !== 'string') return undefined
+      const value = read(prop)
+      return value ? { configurable: true, enumerable: true, value } : undefined
+    },
+  })
+}
+
 /** Before a member connection: joining, or resuming saved credentials. */
 function Offline({ children }: { children: ReactNode }) {
   const device = useDevice()
@@ -119,10 +163,10 @@ function Offline({ children }: { children: ReactNode }) {
     }).catch((cause) => { if (active) setPendingState({ key: scopeKey, items: [], error: messageOf(cause, '读取本地待发消息') }) })
     return () => { active = false }
   }, [seen, scopeKey])
-  const conversations = useMemo(() => Object.fromEntries(seen && scope ? localConversations.all({ networkId: scope.network_id, deviceId: scope.device_id }).map((record) => {
-    const conversation = cachedConversation(record, pending)
-    return [record.conversationId, pendingError ? { ...conversation, blocked: pendingError } : conversation]
-  }) : []), [seen, scopeKey, pending, pendingError])
+  const conversations = useMemo(
+    () => lazyConversations(seen && scope ? { networkId: scope.network_id, deviceId: scope.device_id } : null, {}, pending, pendingError || undefined),
+    [seen, scopeKey, pending, pendingError],
+  )
   const gone = device.phase === 'removed' || session.phase === 'joining'
   const generation = device.connectionGeneration()
   useEffect(() => { if (gone && device.connectionGeneration() === generation) writeStorage('last-seen', null) }, [gone, generation])
@@ -152,12 +196,11 @@ function Live({ children }: { children: ReactNode }) {
   const scope = device.displayScope
   const seen = useMemo(() => lastSeen(scope), [scope?.network_id, scope?.device_id, scope?.entry_device_id, device.phase])
 
-  const cached = useMemo(() => localConversations.all({ networkId, deviceId: me ?? '' }), [networkId, me, data, shared.generation])
-  // The open conversation shows what the workspace holds, so its stored copy is not projected only to be replaced.
-  const replaced = data && conversationId && (shared.dataOrigin === 'cache' || shared.dataOrigin === 'network') ? conversationId : null
-  const cachedConversations = useMemo(() => Object.fromEntries(cached.filter((record) => record.conversationId !== replaced).map((record) => [record.conversationId, cachedConversation(record, shared.pendingMessages)])), [cached, replaced, shared.pendingMessages])
-  const conversations: Record<string, Conversation> = { ...cachedConversations }
-  if (data && conversationId && shared.dataOrigin === 'cache') conversations[conversationId] = cachedConversation({ networkId, deviceId: me ?? '', conversationId, savedAt: cached.find((record) => record.conversationId === conversationId)?.savedAt ?? Date.now(), payload: data }, shared.pendingMessages)
+  const activeOverrides: Record<string, Conversation> = {}
+  if (data && conversationId && shared.dataOrigin === 'cache') {
+    const savedAt = localConversations.read({ networkId, deviceId: me ?? '', conversationId })?.savedAt ?? Date.now()
+    activeOverrides[conversationId] = cachedConversation({ networkId, deviceId: me ?? '', conversationId, savedAt, payload: data }, shared.pendingMessages)
+  }
   // Live progress re-renders this far more often than the conversation itself changes.
   // A presence phase turns on this clock: a sent message stops counting as on its way, a heard turn starts counting as quiet.
   // Only what the clock alone can change keeps it running, so a long queue hold does not re-render the workspace every few seconds.
@@ -195,7 +238,7 @@ function Live({ children }: { children: ReactNode }) {
     for (const item of pending) if (!data.messages.some((message) => message.message_id === item.message_id)) messages.push({ message_id: item.message_id, event_hash: item.message_id, role: 'user', text: item.text, created_at_ms: item.created_at_ms, state: 'sending', ...(item.quotes ? { quotes: item.quotes } : {}) })
     if (live) messages.push({ message_id: `live:${live.key}`, event_hash: `live:${live.key}`, role: 'assistant', text: live.text, created_at_ms: Date.now(), state: 'streaming', in_reply_to: liveTrigger })
     const stopJob = jobs.find((job) => data.scheduler?.capabilities?.cancel === true && inJobGroup('stoppable', job.state))
-    conversations[conversationId] = {
+    activeOverrides[conversationId] = {
       origin: { kind: 'network' },
       messages, before: timeline.before, rest: timeline.rest, answers: folded.answers, hidden: folded.hidden,
       unread: unread ? 'question_id' in unread ? `q:${unread.question_id}` : unread.message_id : null,
@@ -216,6 +259,7 @@ function Live({ children }: { children: ReactNode }) {
     }
   }
 
+  const conversations = lazyConversations(networkId && me ? { networkId, deviceId: me } : null, activeOverrides, shared.pendingMessages)
   const { unread } = mainConversationAttention({
     bots: shared.bots, notifications, questions, ignoredNotifications: shared.ignoredNotifications, answered,
     includeSessionNotifications: false,

@@ -26,6 +26,7 @@ pub mod providers;
 pub mod runtime;
 pub mod scheduler;
 pub mod scheduling;
+pub mod session_digest;
 pub mod store;
 pub mod tools;
 pub mod triage;

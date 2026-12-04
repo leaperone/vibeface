@@ -114,6 +114,7 @@ fn every_unit_operation_accepts_only_its_discriminants() -> Result<()> {
         ReadRequest::Logs,
         ReadRequest::Diagnostics,
         ReadRequest::OpenWorks,
+        ReadRequest::SessionDigests,
         ReadRequest::ShareLink,
         ReadRequest::TestCodexAppServer,
         ReadRequest::Questions,
@@ -201,6 +202,10 @@ fn missing_reads_use_the_web_methods_and_exact_time_window() {
     assert_eq!(
         ReadRequest::OpenWorks.wire(),
         (true, "open_works", json!({}))
+    );
+    assert_eq!(
+        ReadRequest::SessionDigests.wire(),
+        (true, "session_digests", json!({}))
     );
     assert_eq!(
         ReadRequest::ShareLink.wire(),

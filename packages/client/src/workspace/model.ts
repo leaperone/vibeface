@@ -11,7 +11,7 @@ import type {
   WorkPhase, WorkIsolation, WorkDetail, SubagentProgress, SubagentStatus, SubagentTool,
   AgentLane, QueueHoldReason, ContextProjection, ManagerJob, ScopeJob, SentCoverage, MemoryConflict,
   InputTarget, InputIntent, InputReceipt, InputNotSaved, InputControlAction, QueuedInput, ScopeContext, SessionScope, WorkspaceChannel, WorkspaceTask, WorkspaceAssignment, WorkspaceCommand, WorkspaceCommandResult, WorkspaceCommandNotSaved, WorkspaceDomainState, WorkspaceHistory, WorkspaceHistoryBody, WorkspaceInputBody, WorkspaceSpeaker, MessageSearchScope, MessageSearchPage,
-  NodeObservation, NodeReport, NodeSessionPath, SelectedNodePath,
+  NodeObservation, NodeReport, NodeSessionPath, SelectedNodePath, SessionDigest, SessionDigestStatus,
 } from "./types.ts"
 import { parseMemoryEntry, parseMemorySyncConflict, parseMemorySyncConflicts } from "./memory.ts"
 import { answerId, questionInboxKey } from "./questions.ts"
@@ -1064,4 +1064,95 @@ function conversationMemoryConflicts(value: unknown): ConversationMemoryConflict
 function historyScoped<T extends { conversation_id: string }>(items: T[], conversationId: string): T[] {
   if (items.some((item) => item.conversation_id !== conversationId)) throw new Error('历史记录包含其他对话的内容。')
   return items
+}
+
+const sessionDigestStatuses = new Set<SessionDigestStatus>(['running', 'waiting_decision', 'blocked', 'idle', 'completed', 'failed'])
+const digestStatusRank: Record<SessionDigestStatus, number> = {
+  waiting_decision: 0,
+  blocked: 1,
+  running: 2,
+  failed: 3,
+  idle: 4,
+  completed: 5,
+}
+const digestStatusLabel: Record<SessionDigestStatus, string> = {
+  running: '进行中',
+  waiting_decision: '待确认',
+  blocked: '受阻',
+  idle: '空闲',
+  completed: '已完成',
+  failed: '失败',
+}
+
+export function parseSessionDigest(value: unknown): SessionDigest | null {
+  try {
+    const data = record(value)
+    const status = data.status as SessionDigestStatus
+    const provider = data.provider as ProviderId
+    if (!sessionDigestStatuses.has(status) || typeof provider !== 'string' || !provider) return null
+    return {
+      network_id: text(data.network_id),
+      node: text(data.node),
+      provider,
+      session_id: text(data.session_id),
+      conversation_id: typeof data.conversation_id === 'string' && data.conversation_id ? data.conversation_id : null,
+      work_id: typeof data.work_id === 'string' && data.work_id ? data.work_id : null,
+      status,
+      goal: typeof data.goal === 'string' ? data.goal : '',
+      phase: typeof data.phase === 'string' ? data.phase : '',
+      progress: Array.isArray(data.progress) ? data.progress.filter((item): item is string => typeof item === 'string' && item.length > 0) : [],
+      blockers: typeof data.blockers === 'string' ? data.blockers : '',
+      workspace_label: typeof data.workspace_label === 'string' ? data.workspace_label : '',
+      revision: typeof data.revision === 'number' && Number.isSafeInteger(data.revision) ? data.revision : 1,
+      updated_at_ms: typeof data.updated_at_ms === 'number' && Number.isSafeInteger(data.updated_at_ms) ? data.updated_at_ms : 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function parseSessionDigests(value: unknown): SessionDigest[] {
+  if (!value || typeof value !== 'object') return []
+  const data = record(value)
+  const raw = Array.isArray(data.digests) ? data.digests : Array.isArray(data.session_digests) ? data.session_digests : []
+  const parsed: SessionDigest[] = []
+  for (const item of raw) {
+    const digest = parseSessionDigest(item)
+    if (digest) parsed.push(digest)
+  }
+  return sortSessionDigests(parsed)
+}
+
+function digestKey(item: SessionDigest): string {
+  return `${item.node}:${item.provider}:${item.session_id}`
+}
+
+function sortSessionDigests(items: SessionDigest[]): SessionDigest[] {
+  return [...items].sort((left, right) =>
+    digestStatusRank[left.status] - digestStatusRank[right.status]
+    || right.updated_at_ms - left.updated_at_ms
+    || left.session_id.localeCompare(right.session_id))
+}
+
+export function mergeSessionDigest(previous: readonly SessionDigest[], incoming: SessionDigest): SessionDigest[] {
+  const key = digestKey(incoming)
+  const existing = previous.find((item) => digestKey(item) === key)
+  if (existing && (incoming.revision < existing.revision || (incoming.revision === existing.revision && incoming.updated_at_ms < existing.updated_at_ms))) {
+    return [...previous]
+  }
+  return sortSessionDigests([...previous.filter((item) => digestKey(item) !== key), incoming]).slice(0, 64)
+}
+
+export function activeSessionDigestForBot(digests: readonly SessionDigest[], conversationId: string): SessionDigest | null {
+  for (const item of digests) {
+    if (item.conversation_id !== conversationId) continue
+    if (item.status === 'running' || item.status === 'waiting_decision' || item.status === 'blocked') return item
+  }
+  return null
+}
+
+export function sessionDigestPreview(digest: SessionDigest): string {
+  const detail = digest.blockers || digest.phase || digest.progress.at(-1) || digest.goal
+  const label = digestStatusLabel[digest.status]
+  return detail ? `${label} · ${detail}` : label
 }

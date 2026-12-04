@@ -174,8 +174,22 @@ pub(super) struct PeerSync {
     confirmed: bool,
     /// What the peer last answered to `capabilities`, kept to show while it is offline.
     capabilities: Option<Value>,
+    /// Cached result of the latest `capabilities` probe, so routine refreshes do not block.
+    probe_checked_ms: Option<i64>,
+    probe_live: Option<bool>,
+    probe_path: Option<crate::net::SelectedPath>,
+    probe_rtt_ms: Option<u32>,
+    probe_inflight: bool,
     /// Why the latest failed sync with the peer failed.
     last_error: Option<String>,
+}
+
+pub(super) struct CachedPeerProbe {
+    pub(super) live: bool,
+    pub(super) checked_at_ms: Option<i64>,
+    pub(super) path: Option<crate::net::SelectedPath>,
+    pub(super) rtt_ms: Option<u32>,
+    pub(super) needs_background_refresh: bool,
 }
 
 #[derive(Clone)]
@@ -798,6 +812,7 @@ impl Runtime {
                 | "health_problems"
                 | "read_logs"
                 | "read_health"
+                | "session_digests"
         ))
         .then(|| self.maintenance.enter())
         .transpose()?;
@@ -849,6 +864,10 @@ impl Runtime {
             "join_changed" => {
                 self.publish_reread(network);
                 Ok(json!({}))
+            }
+            "session_digests" => {
+                self.handle_session_digests_rpc(network, origin, input)
+                    .await
             }
             "pending_joins" => Ok(
                 json!({"requests":({ let admin = field(input, "admin")?.to_owned(); self.store.call("peers.pending_joins", move |store| store.pending_joins(&admin)).await }?)}),
@@ -1429,7 +1448,7 @@ impl Runtime {
             return {
                 let arg0 = (peer).to_owned();
                 self.store
-                    .call("peers.peer_capabilities", move |store| {
+                    .read("peers.peer_capabilities", move |store| {
                         store.peer_capabilities(&arg0)
                     })
                     .await
@@ -1472,6 +1491,63 @@ impl Runtime {
         states
             .get(peer)
             .map_or((false, None), |state| (state.failures > 0, state.synced_ms))
+    }
+
+    pub(super) fn cached_peer_probe(&self, peer: &str, max_age_ms: i64) -> Option<CachedPeerProbe> {
+        let now = now_ms();
+        let mut states = self.sync_peers.lock().expect("sync peers");
+        let state = states.get_mut(peer)?;
+        if state.failures > 0 {
+            return None;
+        }
+        if let (Some(checked_at_ms), Some(live)) = (state.probe_checked_ms, state.probe_live)
+            && now.saturating_sub(checked_at_ms) <= max_age_ms
+        {
+            return Some(CachedPeerProbe {
+                live,
+                checked_at_ms: Some(checked_at_ms),
+                path: state.probe_path.clone(),
+                rtt_ms: state.probe_rtt_ms,
+                needs_background_refresh: false,
+            });
+        }
+        if state.synced_ms.is_some() && state.capabilities.is_some() {
+            let needs_background_refresh = !state.probe_inflight;
+            if needs_background_refresh {
+                state.probe_inflight = true;
+            }
+            return Some(CachedPeerProbe {
+                live: true,
+                checked_at_ms: state.probe_checked_ms,
+                path: state.probe_path.clone(),
+                rtt_ms: state.probe_rtt_ms,
+                needs_background_refresh,
+            });
+        }
+        None
+    }
+
+    pub(super) fn record_peer_probe(
+        &self,
+        peer: &str,
+        live: bool,
+        path: Option<crate::net::SelectedPath>,
+        rtt_ms: Option<u32>,
+    ) {
+        let mut states = self.sync_peers.lock().expect("sync peers");
+        let state = states.entry(peer.to_owned()).or_default();
+        state.probe_checked_ms = Some(now_ms());
+        state.probe_live = Some(live);
+        state.probe_path = path;
+        state.probe_rtt_ms = rtt_ms;
+        state.probe_inflight = false;
+    }
+
+    pub(super) fn clear_peer_probe_inflight(&self, peer: &str) {
+        let mut states = self.sync_peers.lock().expect("sync peers");
+        if let Some(state) = states.get_mut(peer) {
+            state.probe_inflight = false;
+        }
     }
 
     /// Writable once every other current member Node has confirmed this device's log since
@@ -1955,7 +2031,7 @@ impl Runtime {
     }
 
     /// Other member Nodes this one can ask right now.
-    async fn member_peers(&self) -> Result<(String, Vec<String>)> {
+    pub(super) async fn member_peers(&self) -> Result<(String, Vec<String>)> {
         let view = self.membership_state().await?.project()?;
         let local = self.identity.device_id()?;
         let peers = view

@@ -16,6 +16,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const ESSENTIAL_MEMORY_BUDGET: usize = 8_192;
+pub const SESSION_DIGEST_BUDGET: usize = 6_144;
 const SKILL_INDEX_BUDGET: usize = 3_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -122,6 +123,8 @@ pub struct DynamicContext {
     pub coverage: ContextCoverage,
     #[serde(default)]
     pub memory: Value,
+    #[serde(default)]
+    pub session_digests: Value,
     #[serde(default)]
     pub session_generation: u64,
     #[serde(default)]
@@ -247,6 +250,157 @@ pub fn compile_memory(
     Ok(MemoryDelivery { context, shown })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionDigestContextEntry {
+    pub key: String,
+    pub node: String,
+    pub provider: Provider,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    pub status: crate::session_digest::SessionDigestStatus,
+    pub goal: String,
+    pub phase: String,
+    pub progress: Vec<String>,
+    pub blockers: String,
+    pub workspace_label: String,
+    pub revision: u64,
+    pub updated_at_ms: i64,
+}
+
+impl From<&crate::session_digest::SessionDigest> for SessionDigestContextEntry {
+    fn from(item: &crate::session_digest::SessionDigest) -> Self {
+        Self {
+            key: item.key(),
+            node: item.node.clone(),
+            provider: item.provider,
+            session_id: item.session_id.clone(),
+            work_id: item.work_id.clone(),
+            status: item.status,
+            goal: item.goal.clone(),
+            phase: item.phase.clone(),
+            progress: item.progress.clone(),
+            blockers: item.blockers.clone(),
+            workspace_label: item.workspace_label.clone(),
+            revision: item.revision,
+            updated_at_ms: item.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SessionDigestContext {
+    Snapshot {
+        notice: String,
+        entries: Vec<SessionDigestContextEntry>,
+        omitted: usize,
+        budget_bytes: usize,
+    },
+    Delta {
+        notice: String,
+        upserts: Vec<SessionDigestContextEntry>,
+        removed: Vec<String>,
+        omitted: usize,
+        budget_bytes: usize,
+    },
+}
+
+impl SessionDigestContext {
+    pub fn omitted(&self) -> usize {
+        match self {
+            Self::Snapshot { omitted, .. } | Self::Delta { omitted, .. } => *omitted,
+        }
+    }
+
+    fn pending(&mut self, count: usize) {
+        match self {
+            Self::Snapshot { omitted, .. } | Self::Delta { omitted, .. } => *omitted = count,
+        }
+    }
+}
+
+pub struct SessionDigestDelivery {
+    pub context: SessionDigestContext,
+    pub shown: BTreeMap<String, String>,
+}
+
+/// Compiles bounded, untrusted session progress snapshots or deltas for the coordinator Bot.
+/// Unchanged sessions are omitted on resumed turns; budget omissions never delete previously
+/// delivered rows from `shown`.
+pub fn compile_session_digests(
+    digests: &[crate::session_digest::SessionDigest],
+    previous: Option<&BTreeMap<String, String>>,
+) -> Result<SessionDigestDelivery> {
+    let entries: Vec<SessionDigestContextEntry> = digests
+        .iter()
+        .map(SessionDigestContextEntry::from)
+        .collect();
+    let mut current = BTreeMap::new();
+    for entry in &entries {
+        current.insert(entry.key.clone(), digest(&serde_json::to_vec(entry)?));
+    }
+    let upserts: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            current.get(&entry.key).is_some_and(|fingerprint| {
+                previous.is_none_or(|seen| seen.get(&entry.key) != Some(fingerprint))
+            })
+        })
+        .collect();
+    let removed: Vec<_> = previous
+        .into_iter()
+        .flat_map(|seen| seen.keys())
+        .filter(|key| !current.contains_key(*key))
+        .cloned()
+        .collect();
+    let mut pending = upserts.len() + removed.len();
+    let notice = crate::session_digest::DIGEST_OBSERVATION_NOTICE.to_owned();
+    let mut context = match previous {
+        Some(_) => SessionDigestContext::Delta {
+            notice,
+            upserts: vec![],
+            removed: vec![],
+            omitted: pending,
+            budget_bytes: SESSION_DIGEST_BUDGET,
+        },
+        None => SessionDigestContext::Snapshot {
+            notice,
+            entries: vec![],
+            omitted: pending,
+            budget_bytes: SESSION_DIGEST_BUDGET,
+        },
+    };
+    let mut shown = previous.cloned().unwrap_or_default();
+    for key in removed {
+        let mut candidate = context.clone();
+        if let SessionDigestContext::Delta { removed, .. } = &mut candidate {
+            removed.push(key.clone());
+        }
+        candidate.pending(pending - 1);
+        if serde_json::to_vec(&candidate)?.len() <= SESSION_DIGEST_BUDGET {
+            context = candidate;
+            pending -= 1;
+            shown.remove(&key);
+        }
+    }
+    for entry in upserts {
+        let mut candidate = context.clone();
+        match &mut candidate {
+            SessionDigestContext::Snapshot { entries, .. } => entries.push(entry.clone()),
+            SessionDigestContext::Delta { upserts, .. } => upserts.push(entry.clone()),
+        }
+        candidate.pending(pending - 1);
+        if serde_json::to_vec(&candidate)?.len() <= SESSION_DIGEST_BUDGET {
+            context = candidate;
+            pending -= 1;
+            shown.insert(entry.key.clone(), current[&entry.key].clone());
+        }
+    }
+    Ok(SessionDigestDelivery { context, shown })
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RedactionReport {
     pub stable_values: usize,
@@ -262,6 +416,8 @@ pub struct ContextCoverage {
     pub questions_omitted: usize,
     pub attachments_omitted: usize,
     pub memory_omitted: usize,
+    #[serde(default)]
+    pub session_digests_omitted: usize,
     #[serde(default)]
     pub checkpoint_omitted: usize,
     #[serde(default)]
@@ -304,7 +460,7 @@ impl DynamicContext {
             "trigger": self.trigger, "local_work_roots": self.local_work_roots,
             "handoff": self.handoff, "questions": self.questions.entries,
             "pending_checks": self.pending_checks.entries, "attachments": self.attachments.entries,
-            "memory_context": self.memory, "coverage": self.coverage,
+            "memory_context": self.memory, "session_digests": self.session_digests, "coverage": self.coverage,
         });
         if self.memory["mode"] == "delta"
             && self.memory["upserts"] == json!([])
@@ -314,6 +470,19 @@ impl DynamicContext {
             data.as_object_mut()
                 .expect("context object")
                 .remove("memory_context");
+        }
+        let omit_digests = self.session_digests.is_null()
+            || (self.session_digests["mode"] == "snapshot"
+                && self.session_digests["entries"] == json!([])
+                && self.session_digests["omitted"] == 0)
+            || (self.session_digests["mode"] == "delta"
+                && self.session_digests["upserts"] == json!([])
+                && self.session_digests["removed"] == json!([])
+                && self.session_digests["omitted"] == 0);
+        if omit_digests {
+            data.as_object_mut()
+                .expect("context object")
+                .remove("session_digests");
         }
         let mut instructions = json!(self.instructions);
         self.redacted_values = redact_content(&mut data) + redact_content(&mut instructions);
@@ -599,6 +768,7 @@ mod tests {
                 ..ContextCoverage::default()
             },
             memory: Value::Null,
+            session_digests: Value::Null,
             session_generation: 0,
             redacted_values: 0,
         };
@@ -833,5 +1003,65 @@ mod tests {
         );
         assert_eq!(block["omitted"], 2);
         assert!(block.to_string().len() <= ESSENTIAL_MEMORY_BUDGET);
+    }
+
+    #[test]
+    fn session_digest_delta_omits_unchanged_sessions_and_carries_observation_notice() -> Result<()>
+    {
+        let make =
+            |session_id: &str, phase: &str, revision: u64| crate::session_digest::SessionDigest {
+                network_id: "net".into(),
+                node: "node-a".into(),
+                provider: Provider::Codex,
+                session_id: session_id.into(),
+                conversation_id: Some("conv-1".into()),
+                work_id: None,
+                status: crate::session_digest::SessionDigestStatus::Running,
+                goal: "Optimize mobile sync".into(),
+                phase: phase.into(),
+                progress: vec!["✓ Split cache".into()],
+                blockers: String::new(),
+                workspace_label: "vibeface".into(),
+                source_cursor: "rollout:100".into(),
+                revision,
+                updated_at_ms: 1000 + revision as i64,
+            };
+        let initial = compile_session_digests(&[make("s1", "Running tests", 1)], None)?;
+        match &initial.context {
+            SessionDigestContext::Snapshot {
+                notice,
+                entries,
+                omitted,
+                ..
+            } => {
+                assert_eq!(notice, crate::session_digest::DIGEST_OBSERVATION_NOTICE);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(*omitted, 0);
+            }
+            other => panic!("expected snapshot, got {other:?}"),
+        }
+
+        let unchanged =
+            compile_session_digests(&[make("s1", "Running tests", 1)], Some(&initial.shown))?;
+        let mut ctx = dynamic()?;
+        ctx.session_digests = serde_json::to_value(&unchanged.context)?;
+        ctx.render()?;
+        assert!(
+            !ctx.rendered.contains("\"session_digests\""),
+            "unchanged delta should be omitted from rendered prompt"
+        );
+
+        let updated = compile_session_digests(&[make("s1", "All green", 2)], Some(&initial.shown))?;
+        match &updated.context {
+            SessionDigestContext::Delta {
+                upserts, removed, ..
+            } => {
+                assert_eq!(upserts.len(), 1);
+                assert_eq!(upserts[0].phase, "All green");
+                assert!(removed.is_empty());
+            }
+            other => panic!("expected delta, got {other:?}"),
+        }
+        Ok(())
     }
 }

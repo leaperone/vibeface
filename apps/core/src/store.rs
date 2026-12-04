@@ -36,6 +36,7 @@ mod reduce;
 pub(crate) mod scheduler;
 pub(crate) mod scheduler_history;
 pub(crate) mod scope_projection;
+pub(crate) mod session_digests;
 mod sync;
 pub(crate) mod triage;
 pub use sync::{MAX_PULL_BYTES, MAX_PULL_EVENTS};

@@ -426,13 +426,22 @@ impl Runtime {
         (listed && used < max).then_some((grant, max))
     }
 
+    async fn relay_membership_view(&self) -> Result<crate::identity::AuthorizationView> {
+        if let (_, super::ClientAuthorityState::Ready(Some(state))) = self.client_membership() {
+            return state.project();
+        }
+        self.store
+            .read("relay.membership_state", |store| store.public_state())
+            .await?
+            .project()
+    }
+
     /// What `token`, a relay grant, admits `device` under, while the member who asked for it
     /// still is one: removing a device retires the grants it got.
     pub(super) async fn grant_admits(&self, token: &str, device: &str) -> Option<Hold> {
         let (grant, max_bytes) = self.held_grant(token, device)?;
-        self.membership_state()
+        self.relay_membership_view()
             .await
-            .and_then(|state| state.project())
             .is_ok_and(|view| view.client(&grant.issuer).is_ok())
             .then_some(Hold {
                 issuer: grant.issuer,
@@ -446,11 +455,7 @@ impl Runtime {
         // A membership read that fails says nothing about the issuers; closing on it would cut
         // every granted phone off over a transient store error, so only membership is not
         // checked this round.
-        let view = match self
-            .membership_state()
-            .await
-            .and_then(|state| state.project())
-        {
+        let view = match self.relay_membership_view().await {
             Ok(view) => Some(view),
             Err(error) => {
                 tracing::warn!(event = "relay.grant_membership_unread", error = %format!("{error:#}"), "could not read the membership; relay grants were checked without it");

@@ -1765,6 +1765,7 @@ struct DynamicExtras<'a> {
     session_generation: u64,
     rules_in_stable: bool,
     memories: Option<&'a [MemoryContextEntry]>,
+    session_digests: Option<&'a [crate::session_digest::SessionDigest]>,
 }
 
 #[expect(
@@ -1864,6 +1865,11 @@ fn compile_dynamic_with_limit(
         thread.and_then(|shown| shown.memory.as_ref()),
     )?;
     let memory = serde_json::to_value(&delivery.context)?;
+    let digest_delivery = agent_context::compile_session_digests(
+        extras.session_digests.unwrap_or(&[]),
+        thread.and_then(|shown| shown.session_digests.as_ref()),
+    )?;
+    let session_digests = serde_json::to_value(&digest_delivery.context)?;
     let mut bot = bot;
     if let Some(fields) = bot.as_object_mut() {
         fields.remove("memory");
@@ -2083,6 +2089,7 @@ fn compile_dynamic_with_limit(
                 .as_u64()
                 .map(|count| count as usize)
                 .unwrap_or_else(|| bot_indexes_omitted.get("memory").copied().unwrap_or(0)),
+            session_digests_omitted: digest_delivery.context.omitted(),
             checkpoint_omitted,
             handoff_omitted: usize::from(handoff_value != handoff),
             pending_checks_omitted: pending_checks.omitted,
@@ -2145,6 +2152,7 @@ fn compile_dynamic_with_limit(
             fingerprint: String::new(),
             coverage,
             memory: memory.clone(),
+            session_digests: session_digests.clone(),
             session_generation: extras.session_generation,
             redacted_values: 0,
         };
@@ -2175,6 +2183,7 @@ fn compile_dynamic_with_limit(
     );
     let mut shown = thread.cloned().unwrap_or_default();
     shown.memory = Some(delivery.shown);
+    shown.session_digests = Some(digest_delivery.shown);
     shown.session_generation = extras.session_generation;
     // A bot cut short here is shown whole again next turn.
     shown.bot = (budgets[3] == INDEX_BUDGET).then_some(bot_digest);

@@ -507,3 +507,21 @@ export type HistorySection = keyof HistoryItems
 export type HistoryCoverage = { next_cursor: string | null; complete: boolean }
 export type ConversationHistory = { [S in HistorySection]: HistoryCoverage }
 export type HistoryPage = { [S in HistorySection]: { conversation_id: string; history_authority: string; section: S; items: HistoryItems[S][] } & HistoryCoverage }[HistorySection]
+
+export type SessionDigestStatus = 'running' | 'waiting_decision' | 'blocked' | 'idle' | 'completed' | 'failed'
+export type SessionDigest = {
+  network_id: string
+  node: string
+  provider: ProviderId
+  session_id: string
+  conversation_id: string | null
+  work_id: string | null
+  status: SessionDigestStatus
+  goal: string
+  phase: string
+  progress: string[]
+  blockers: string
+  workspace_label: string
+  revision: number
+  updated_at_ms: number
+}

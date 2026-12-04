@@ -50,6 +50,7 @@ mod relay;
 mod reply_directory;
 mod schedule_delivery;
 mod scheduler_history;
+mod session_digests;
 mod settings;
 mod triage;
 mod work;
@@ -1295,6 +1296,7 @@ impl Runtime {
         }
         match &command {
             Ok(BusinessCommand::Nodes(_)) => {
+                const ROUTINE_PROBE_CACHE_MS: i64 = 15_000;
                 let include_observation = access.is_user();
                 let check_connections = match input.get("check_connections") {
                     Some(check) => {
@@ -1305,20 +1307,28 @@ impl Runtime {
                     }
                     None => false,
                 };
-                let query_network = network.to_owned();
-                let bundle = self
-                    .store
-                    .call("node_membership", move |store| {
-                        store.trust_bundle(&query_network)
-                    })
-                    .await?
-                    .context("unknown network")?;
                 let local = self.identity.device_id()?;
                 let query_network = network.to_owned();
-                let heads = self
-                    .store
-                    .call("node_heads", move |store| store.heads(&query_network))
-                    .await?;
+                let (bundle, heads) = if snapshot {
+                    self.read_display(&access, input, "node_membership_and_heads", move |store| {
+                        let bundle = store
+                            .trust_bundle(&query_network)?
+                            .context("unknown network")?;
+                        let heads = store.heads(&query_network)?;
+                        Ok((bundle, heads))
+                    })
+                    .await?
+                } else {
+                    self.store
+                        .read("node_membership_and_heads", move |store| {
+                            let bundle = store
+                                .trust_bundle(&query_network)?
+                                .context("unknown network")?;
+                            let heads = store.heads(&query_network)?;
+                            Ok((bundle, heads))
+                        })
+                        .await?
+                };
                 let mut nodes = vec![];
                 let view = bundle.project()?;
                 let display_names = node_display_names(&bundle);
@@ -1343,6 +1353,71 @@ impl Runtime {
                             },
                         );
                     }
+                    let (_, last_synced_at_ms) = self.peer_sync_status(&member.device_id);
+                    let counts = self
+                        .net
+                        .get()
+                        .map(|net| net.link_counts(&member.device_id))
+                        .unwrap_or_default();
+                    if !check_connections
+                        && let Some(cached) =
+                            self.cached_peer_probe(&member.device_id, ROUTINE_PROBE_CACHE_MS)
+                    {
+                        if cached.needs_background_refresh {
+                            let node = self.clone();
+                            let bg_network = network.to_owned();
+                            let peer_id = member.device_id.clone();
+                            if self
+                                .background_tasks
+                                .spawn(async move {
+                                    let answer = tokio::time::timeout(
+                                        Duration::from_secs(3),
+                                        node.peer_request_with_connection(
+                                            &bg_network,
+                                            &peer_id,
+                                            json!({"type":"capabilities"}),
+                                            std::convert::identity,
+                                        ),
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok);
+                                    let live = answer.is_some();
+                                    let (path, rtt_ms) = answer
+                                        .as_ref()
+                                        .and_then(|(_, connection)| {
+                                            crate::net::selected_link(connection)
+                                        })
+                                        .map_or((None, None), |(path, rtt)| {
+                                            (Some(path), Some(rtt))
+                                        });
+                                    node.record_peer_probe(&peer_id, live, path, rtt_ms);
+                                    let _ = node
+                                        .peer_capabilities(
+                                            &peer_id,
+                                            answer.map(|(answer, _)| answer),
+                                        )
+                                        .await;
+                                })
+                                .is_err()
+                            {
+                                self.clear_peer_probe_inflight(&member.device_id);
+                            }
+                        }
+                        let observation = NodeObservation {
+                            checked_at_ms: cached.checked_at_ms,
+                            last_synced_at_ms,
+                            path: include_observation.then_some(cached.path).flatten(),
+                            rtt_ms: include_observation.then_some(cached.rtt_ms).flatten(),
+                            path_changes: counts.path_changes,
+                            disconnects: counts.disconnects,
+                        };
+                        return (
+                            cached.live,
+                            self.peer_capabilities(&member.device_id, None).await,
+                            observation,
+                        );
+                    }
                     // A routine refresh skips peers whose last sync failed. An explicit check
                     // gives the user a fresh probe even when the sync loop has backed off.
                     let attempted = check_connections || !self.sync_failing(&member.device_id);
@@ -1364,17 +1439,23 @@ impl Runtime {
                     };
                     let live = answer.is_some();
                     // The path and its round-trip time, both of the connection that answered.
-                    let (path, rtt_ms) = answer
+                    let (raw_path, raw_rtt_ms) = answer
                         .as_ref()
-                        .filter(|_| include_observation)
                         .and_then(|(_, connection)| crate::net::selected_link(connection))
                         .map_or((None, None), |(path, rtt)| (Some(path), Some(rtt)));
-                    let (_, last_synced_at_ms) = self.peer_sync_status(&member.device_id);
-                    let counts = self
-                        .net
-                        .get()
-                        .map(|net| net.link_counts(&member.device_id))
-                        .unwrap_or_default();
+                    if attempted {
+                        self.record_peer_probe(
+                            &member.device_id,
+                            live,
+                            raw_path.clone(),
+                            raw_rtt_ms,
+                        );
+                    }
+                    let (path, rtt_ms) = if include_observation {
+                        (raw_path, raw_rtt_ms)
+                    } else {
+                        (None, None)
+                    };
                     let observation = NodeObservation {
                         checked_at_ms: attempted.then(now_ms),
                         last_synced_at_ms,
@@ -1533,8 +1614,8 @@ impl Runtime {
                 ensure!(access.is_user(), "only the user reaches the App Server");
                 self.codex_state(network, input).await
             }
-            Ok(BusinessCommand::Bots(_)) => self.bots(&access).await,
-            Ok(BusinessCommand::Questions(_)) => self.questions(&access).await,
+            Ok(BusinessCommand::Bots(_)) => self.bots(&access, input).await,
+            Ok(BusinessCommand::Questions(_)) => self.questions(&access, input).await,
             Ok(BusinessCommand::Answer(_)) => self.answer_question(&access, input).await,
             Ok(BusinessCommand::CreateBot(_)) => self.create_bot(&access, input).await,
             Ok(BusinessCommand::DeleteBot(_)) => self.delete_bot(&access, input).await,
@@ -1573,6 +1654,7 @@ impl Runtime {
                     } else { Ok(json!({"notifications":store.display_notifications(&network, &client)?})) }
                 }).await
             }
+            Ok(BusinessCommand::SessionDigests(_)) => self.session_digests(&access, input).await,
             Ok(BusinessCommand::DismissWork(_)) => {
                 ensure!(access.is_user(), "only clients close failed works");
                 let scope = scope.context("conversation_id is required")?;

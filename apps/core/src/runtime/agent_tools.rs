@@ -535,7 +535,7 @@ impl Runtime {
                                     .context("this turn is not running here")
                             })
                             .transpose()?;
-                        let sessions = store
+                        let mut sessions = store
                             .attributed_sessions(&network, &scope)?
                             .into_iter()
                             .filter_map(|session| {
@@ -556,7 +556,51 @@ impl Runtime {
                                 }
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        list_sessions(&sessions, &args)
+                        let digests: Vec<_> = store
+                            .list_session_digests(&network, Some(&scope), 64)?
+                            .into_iter()
+                            .filter_map(|digest| {
+                                match job
+                                    .as_ref()
+                                    .map(|job| {
+                                        store.scheduler_native_in_scope(
+                                            &network,
+                                            job,
+                                            &digest.session_id,
+                                        )
+                                    })
+                                    .transpose()
+                                {
+                                    Ok(Some(false)) => None,
+                                    Ok(_) => Some(Ok(digest)),
+                                    Err(error) => Some(Err(error)),
+                                }
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        for session in &mut sessions {
+                            let node_id = session["node"].as_str().unwrap_or("");
+                            let session_id = session["session_id"].as_str().unwrap_or("");
+                            if let Some(digest) = digests
+                                .iter()
+                                .find(|item| item.node == node_id && item.session_id == session_id)
+                            {
+                                session["digest"] = json!({
+                                    "status": digest.status,
+                                    "goal": digest.goal,
+                                    "phase": digest.phase,
+                                    "progress": digest.progress,
+                                    "blockers": digest.blockers,
+                                    "workspace_label": digest.workspace_label,
+                                    "revision": digest.revision,
+                                    "updated_at_ms": digest.updated_at_ms,
+                                });
+                            }
+                        }
+                        let mut listed = list_sessions(&sessions, &args)?;
+                        if let Some(obj) = listed.as_object_mut() {
+                            obj.insert("digests".into(), json!(digests));
+                        }
+                        Ok(listed)
                     })
                     .await
             }
