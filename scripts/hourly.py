@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reconcile hourly Core and daily client releases from verified main sources."""
+"""Reconcile the daily Core and client batch, or Core alone on demand, from verified main sources."""
 
 import sys
 sys.dont_write_bytecode = True
@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 COORDINATOR_SCHEMA = 2
 REPO = release_format.GITHUB_REPO
 CLIENT_APPS = ('app', 'cli', 'desktop', 'mobile')
+DAILY_APPS = ('core', *CLIENT_APPS)
 CLIENT_TIME_ZONE = 'America/Los_Angeles'
 CLIENT_RELEASE_HOUR = 18
 PENDING = {'dispatched', 'dispatched_existing_tag', 'in_progress', 'waiting_for_manifest'}
@@ -310,13 +311,9 @@ def run_clients():
     batch = cutoff.strftime('%Y%m%d%H')
     release_context.git('fetch', '--quiet', 'origin', 'main', '--tags')
     base = client_source(cutoff, batch)
-    previous = latest_release_tags(('core', *CLIENT_APPS), core_cutoff=cutoff)
+    previous = latest_release_tags(DAILY_APPS, core_cutoff=cutoff)
+    # Core rides the same batch so the CLI pins a Core built from the very source it ships.
     ready, outcomes, active = {}, {}, {}
-    try:
-        release_format.require('core' in previous, 'no complete Core release at the daily cutoff')
-        ready['core'] = published_pin(previous['core'])
-    except (ValueError, subprocess.SubprocessError) as error:
-        outcomes['core_dependency'] = {'status': 'failed', 'error': str(error)}
 
     while True:
         for app, (tag, source) in list(active.items()):
@@ -335,7 +332,7 @@ def run_clients():
             del active[app]
             print(json.dumps({app: outcomes[app]}), flush=True)
 
-        for app in CLIENT_APPS:
+        for app in DAILY_APPS:
             dependencies = release_format.DEPENDENCIES[app]
             if app in outcomes or any(dependency not in ready for dependency in dependencies):
                 continue
@@ -358,7 +355,7 @@ def run_clients():
             break
         time.sleep(60)
 
-    for app in CLIENT_APPS:
+    for app in DAILY_APPS:
         if app not in outcomes:
             outcomes[app] = {'status': 'waiting_for_dependencies',
                              'dependencies': [dep for dep in release_format.DEPENDENCIES[app] if dep not in ready]}

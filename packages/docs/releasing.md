@@ -38,7 +38,7 @@ CLI 包中的 `BUILD-INFO.json` 记录包的来源。发行包中，CLI 的身�
 
 ## 自动发布
 
-`hourly.yml` 在 `America/Los_Angeles` 每日 17:00 或手动运行时对账 Core，早于客户端批次一小时。`daily.yml` 仅在 `America/Los_Angeles` 每日 18:00 定时启动客户端发布，并跟随夏令时。构建和发布可能稍后完成。
+`daily.yml` 仅在 `America/Los_Angeles` 每日 18:00 定时启动当日批次，并跟随夏令时：先对账 Core，CLI 等这次 Core 完成后锁定它，Core 失败时整个批次失败。`hourly.yml` 只在手动运行时单独对账 Core，用于补发。构建和发布可能稍后完成。
 
 协调器用 `vibeface-release` GitHub App 的短期 token（仓库变量 `VIBEFACE_RELEASE_APP_ID`、secret `VIBEFACE_RELEASE_APP_PRIVATE_KEY`，仅 contents/workflows 写权限）推送生成的 tag，其余 API 与派发仍用 `GITHUB_TOKEN`；tag 推送触发的发布运行会被复用，不重复派发。
 

@@ -1,9 +1,6 @@
-name: Release / Core Daily
-run-name: Core daily release / ${{ github.event_name }} / ${{ github.ref_name }}
+name: Release / Core Reconcile
+run-name: Core reconcile / ${{ github.event_name }} / ${{ github.ref_name }}
 on:
-  schedule:
-    - cron: '0 17 * * *'
-      timezone: America/Los_Angeles
   workflow_dispatch:
 permissions:
   contents: read

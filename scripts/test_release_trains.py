@@ -262,7 +262,7 @@ class ReleaseTrains(unittest.TestCase):
 
                 def observe(app, tag, source):
                     self.assertEqual(tag, newest.get(app, f'{app}-v{version}'))
-                    self.assertEqual(source, base)
+                    self.assertEqual(source, core['source_commit'] if app == 'core' else base)
                     attempts[app] = attempts.get(app, 0) + 1
                     return [{'status': 'completed' if attempts[app] > 1 else 'in_progress',
                              'conclusion': 'failure' if app == failed_app else 'success',
@@ -310,7 +310,7 @@ class ReleaseTrains(unittest.TestCase):
                     else:
                         result = hourly.run_clients()
                         self.assertEqual({app: outcome['status'] for app, outcome in result.items()},
-                                         {app: 'released' for app in ('app', 'cli', 'desktop', 'mobile')})
+                                         {'core': 'unchanged'} | {app: 'released' for app in ('app', 'cli', 'desktop', 'mobile')})
                 green.assert_called_once_with(cutoff)
                 latest.assert_called_once_with(('core', 'app', 'cli', 'desktop', 'mobile'), core_cutoff=cutoff)
                 consumers = {None: ['cli', 'desktop'], 'app': [], 'cli': ['desktop']}
