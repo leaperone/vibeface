@@ -17,7 +17,7 @@ import { awaitsDevice,botCanSend,botReach,canRetryJob,canSend,composerHint,input
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
-import { besideStream,pendingOnTheWay,presenceOwnRow,presenceTicks,replyConnection,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
+import { activeHandoffs,besideStream,latestAssistantTime,pendingOnTheWay,presenceOwnRow,presenceTicks,replyConnection,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
 import { requestRuns,runOutcome,taskOpen } from '@vibeface/client/chat/runs.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
@@ -42,6 +42,7 @@ import './chat.css'
 import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { HistoryControls } from './history-controls'
 import { ReplyPresenceLine } from './elements/reply-presence'
+import { HandoffStrip } from './elements/handoff-strip'
 import { QuoteBar } from './elements/quote'
 import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 
@@ -204,16 +205,31 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   // The row under the newest message says what is recorded about it, from the send itself onward; a streaming reply carries only what its text does not show.
   const awaited = !routeRoutine && newest?.role === 'user' && !newest.answers ? newest : null
   const onTheWay = routeRoutine ? [] : pendingOnTheWay(pendingMessages, data?.messages ?? [])
+  const sentAt = (id: string) => data?.messages.find((message) => message.message_id === id)?.created_at_ms
+  const latestAssistantAt = latestAssistantTime(data?.messages)
+  const askingWorkIds = new Set(tasks.filter((task) => task.state === 'waiting').map((task) => task.id))
+  const now = Date.now()
+  const handoffs = bot ? activeHandoffs({
+    works, nodes: workspace.nodes, progress: workspace.liveProgress, online: workspace.connectionOnline,
+    askingWorkIds, deviceName: (id) => nodeName(id, lookup), now,
+  }) : { items: [], reassurance: null, needsClock: false }
+  const runningHandoffs = handoffs.items.filter((item) => item.active).length
   // Only what the clock alone can change keeps it running, so a long queue hold does not redraw the chat every few seconds.
   // It only redraws: each render reads the time itself, so a reading taken while the clock was off never decides a phase.
-  useNow(5000, !routeRoutine && Boolean(conversationId) && presenceTicks({ conversationId: conversationId ?? '', newestSent: awaited, jobs, progress: workspace.liveProgress, now: Date.now() }))
+  useNow(5000, !routeRoutine && Boolean(conversationId) && (handoffs.needsClock || presenceTicks({
+    conversationId: conversationId ?? '', pending: onTheWay, newestSent: awaited, jobs, progress: workspace.liveProgress, works, latestAssistantAt, sentAt, now,
+  })))
   const presence = asked || !conversationId ? null : replyPresence({
-    conversationId, pending: onTheWay, newestSent: awaited, jobs, progress: workspace.liveProgress, now: Date.now(),
-    sentAt: (id) => data?.messages.find((message) => message.message_id === id)?.created_at_ms,
+    conversationId, pending: onTheWay, newestSent: awaited, jobs, progress: workspace.liveProgress, works, latestAssistantAt, sentAt, now,
     connection: replyConnection(workspace.connectionOnline, remote?.reachable),
   })
+  const showPresenceRow = Boolean(presence && presenceOwnRow(presence, live.length > 0))
+  if (!routeRoutine && bot && handoffs.items.length) entries.push({
+    key: 'handoffs',
+    node: <HandoffStrip handoffs={handoffs} botId={bot.bot_id} onOpenActivity={openActivity} hideReassurance={Boolean(showPresenceRow && (presence?.hint || presence?.phase === 'offline'))} />,
+  })
   // While the last reply still streams, a new message's own wait gets its own row instead of sitting under that reply.
-  if (presence && presenceOwnRow(presence, live.length > 0)) entries.push({ key: 'activity', node: <ReplyPresenceLine presence={presence} bot={bot} /> })
+  if (presence && showPresenceRow) entries.push({ key: 'activity', node: <ReplyPresenceLine presence={presence} bot={bot} /> })
   else if (presence && besideStream(presence.phase)) for (const entry of entries) if ('message' in entry && entry.message.state === 'streaming') entry.presence = presence
   const answered = newest?.role === 'assistant' && newest.in_reply_to ? entries.find((entry) => 'message' in entry && entry.message.message_id === newest.message_id) : undefined
   if (answered && 'message' in answered) answered.took = replyDuration(data?.messages.find((message) => message.message_id === newest?.in_reply_to)?.created_at_ms, newest!.created_at_ms) ?? undefined
@@ -304,7 +320,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const chooseFirst = (example: string) => { if (text.trim() || files.length) return; setText(example); welcome.dismiss(); document.getElementById('message-text')?.focus() }
 
   if (missing) return <section className="conversation-screen" aria-label="对话"><Chat key="missing" entries={[]} empty={<NoBot />} /></section>
-  const history = active && bot ? <TaskHistory key={`task-history:${conversationId}`} tasks={tasks} runs={runs} botId={bot.bot_id} attention={attention} open={activityOpen} onOpenChange={setActivityOpen} onOpen={openActivity} from={activityFrom}
+  const history = active && bot ? <TaskHistory key={`task-history:${conversationId}`} tasks={tasks} runs={runs} botId={bot.bot_id} attention={attention} running={runningHandoffs} open={activityOpen} onOpenChange={setActivityOpen} onOpen={openActivity} from={activityFrom}
     before={<>
       {cards.length || requery ? <ActivitySection title="要处理">{cards}{requery && !reconciling.length ? <div className="grid gap-2"><p className="text-sm text-secondary">再查一次只会更新记录，不会重新执行。</p><ActionButton variant="ghost" className="justify-self-start" disabled={!workspace.connectionOnline} action={() => workspace.refresh()}>再查一次</ActionButton></div> : null}</ActivitySection> : null}
       {sending.length ? <ActivitySection title="发送中">{sending.map(inputStatus)}</ActivitySection> : null}
@@ -413,7 +429,7 @@ function ActivitySection({ title, children }: { title: string; children: ReactNo
  * The header's 动态 drawer: what waits on the person and what is in flight (`before`), this chat's tasks, then records (`after`).
  * The tasks no request of the person started come first under 任务, then `runs`, the others grouped under their request; all newest first.
  */
-function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen, from, before, after }: { tasks: TaskRow[]; runs: RunGroup[]; botId: string; attention: number; open: boolean; onOpenChange: (open: boolean) => void; onOpen: (from: HTMLElement | null) => void; from: RefObject<HTMLElement | null>; before: ReactNode; after: ReactNode }) {
+function TaskHistory({ tasks, runs, botId, attention, running, open, onOpenChange, onOpen, from, before, after }: { tasks: TaskRow[]; runs: RunGroup[]; botId: string; attention: number; running: number; open: boolean; onOpenChange: (open: boolean) => void; onOpen: (from: HTMLElement | null) => void; from: RefObject<HTMLElement | null>; before: ReactNode; after: ReactNode }) {
   const workspace = useWorkspace()
   const { directory } = useDevice()
   const trigger = useRef<HTMLButtonElement>(null)
@@ -434,8 +450,9 @@ function TaskHistory({ tasks, runs, botId, attention, open, onOpenChange, onOpen
       <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" />
     </Link></li>
   }
+  const triggerLabel = marked ? `动态，${marked} 项要处理` : running ? `动态，${running} 项进行中` : '动态'
   return <>
-    <PageActions><Button ref={trigger} type="button" variant="ghost" size="sm" aria-label={marked ? `动态，${marked} 项要处理` : '动态'} title={marked ? `动态，${marked} 项要处理` : '动态'} onClick={() => onOpen(trigger.current)}><span className="relative inline-flex"><ListChecks aria-hidden="true" />{marked ? <Dot tone="warning" className="absolute -end-1 -top-1 ring-2 ring-surface" /> : null}</span></Button></PageActions>
+    <PageActions><Button ref={trigger} type="button" variant="ghost" size="sm" aria-label={triggerLabel} title={triggerLabel} onClick={() => onOpen(trigger.current)}><span className="relative inline-flex"><ListChecks aria-hidden="true" />{marked ? <Dot tone="warning" className="absolute -end-1 -top-1 ring-2 ring-surface" /> : running ? <Dot tone="info" className="absolute -end-1 -top-1 ring-2 ring-surface" /> : null}</span></Button></PageActions>
     <Drawer open={open} onOpenChange={onOpenChange}>
       <DrawerContent title="动态" className="!w-full min-w-0 gap-0 sm:!max-w-md" onCloseAutoFocus={(event) => { event.preventDefault(); if (from.current) (from.current.isConnected ? from.current : trigger.current)?.focus({ preventScroll: true }) }}>
         <div className="grid content-start gap-6">

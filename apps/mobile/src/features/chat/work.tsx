@@ -7,6 +7,8 @@ import { Pressable, View } from 'react-native'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { failureText, taskError, workFailure, type FailureKind } from '@vibeface/client/lib/errors.ts'
 import { replyUnsettled, runtimeLabel, sameTarget } from '@vibeface/client/chat/protocol.ts'
+import { activeHandoffs, handoffsEqual, type HandoffSummary } from '@vibeface/client/chat/presence.ts'
+import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 import { requestRuns, runOutcome, taskOpen } from '@vibeface/client/chat/runs.ts'
 import { unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/node.ts'
@@ -14,7 +16,7 @@ import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges
 import { chatTaskState, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
 import { taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
-import { awaitsAnswer, foldAnswers, questionOpen, questionParts } from '@vibeface/client/workspace/questions.ts'
+import { awaitsAnswer, foldAnswers, questionOpen, questionParts, workApproval } from '@vibeface/client/workspace/questions.ts'
 import { avatarChangeWords } from '@vibeface/client/avatar/pick.ts'
 import type { AvatarEdit, BotChange, BotChangeRecord, InputControlAction, ManagerJob, Overwritten, PendingCheck, QueuedInput, ScheduleView, SkillSet, WorkRecord } from '@vibeface/client/workspace/types.ts'
 import { BotFace } from '@/components/bot-face'
@@ -48,8 +50,9 @@ function confirmText(check: Pick<WorkCheck, 'reason' | 'detail'>, device: string
 
 type Live = NonNullable<ReturnType<typeof useLive>>
 type Data = NonNullable<Live['data']>
-type Summary = { failures: ReadonlyMap<string, Row[]>; attention: number }
-const quiet: Summary = { failures: new Map(), attention: 0 }
+type Summary = { failures: ReadonlyMap<string, Row[]>; attention: number; handoffs: HandoffSummary }
+const emptyHandoffs: HandoffSummary = { items: [], reassurance: null, needsClock: false }
+const quiet: Summary = { failures: new Map(), attention: 0, handoffs: emptyHandoffs }
 
 /** Each work in the state the chat shows. */
 function shownTasks(shared: Pick<Live, 'nodes' | 'connectionOnline'>, data: Data) {
@@ -79,14 +82,35 @@ function needsPerson(shared: Pick<Live, 'nodes' | 'pendingMessages' | 'workspace
 }
 
 /**
- * What the chat knows besides messages. The list keeps only `failures`, a one-line JobLine after the message that got no
- * reply; everything else lives on the activity page, counted by `attention` for the header badge.
+ * What the chat knows besides messages: failure lines, active read-only handoff rows shown inline,
+ * and the attention count for the header badge.
  */
 export function useChatSummary(conversationId: string): Summary {
   const shared = useLive()
+  const { directory } = useDevice()
   const data = shared && shared.conversationId === conversationId ? shared.data : null
   const nodes = shared?.nodes, pendingMessages = shared?.pendingMessages, workspaceState = shared?.workspaceState
+  const liveProgress = shared?.liveProgress, connectionOnline = shared?.connectionOnline ?? false
   const botId = shared?.bots.find((bot) => bot.conversation_id === conversationId)?.bot_id
+  const askingWorkIds = useMemo(() => {
+    if (!data || !shared) return new Set<string>()
+    return new Set(
+      data.works
+        .filter((work) => Boolean(workApproval({ work, conversationId, questions: data.questions, answered: shared.answered })))
+        .map((work) => work.work_id),
+    )
+  }, [data, shared?.answered, conversationId])
+  const lastHandoffs = useRef<HandoffSummary>(emptyHandoffs)
+  // Always evaluate against Date.now() so a stopped clock never feeds a stale timestamp to a newly arrived work.
+  const computed = !data || !nodes || !liveProgress
+    ? emptyHandoffs
+    : activeHandoffs({
+        works: data.works, nodes, progress: liveProgress, online: connectionOnline, askingWorkIds,
+        deviceName: (id) => nodeName(id, { nodes, directory }), now: Date.now(),
+      })
+  useNow(5000, computed.needsClock)
+  if (!handoffsEqual(lastHandoffs.current, computed)) lastHandoffs.current = computed
+  const handoffs = lastHandoffs.current
   return useMemo(() => {
     if (!data || !nodes || !pendingMessages) return quiet
     const jobs = data.scheduler?.jobs ?? []
@@ -96,9 +120,10 @@ export function useChatSummary(conversationId: string): Summary {
     const tasks = (workspaceState?.tasks ?? []).filter((task) => task.owner_bot === botId && taskNeedsPerson(task)).length
     return {
       failures,
+      handoffs,
       attention: (need.ownerAway ? 1 : 0) + need.reconciling.length + need.checks.length + need.lost.length + need.deferred.length + tasks,
     }
-  }, [data, nodes, pendingMessages, workspaceState, conversationId, botId])
+  }, [data, nodes, pendingMessages, workspaceState, handoffs, conversationId, botId])
 }
 
 /**

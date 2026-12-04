@@ -32,8 +32,8 @@ export function PrimaryMark({ labeled = false }: { labeled?: boolean }) {
 export function CountBadge({ count, label, className }: { count: number; label?: string; className?: string }) {
   return <Badge tone="info" aria-label={label} className={cn("tabular-nums", className)}>{count}</Badge>
 }
-export function Dot({ tone = "brand", label, className }: { tone?: "brand" | "warning"; label?: string; className?: string }) {
-  return <span role={label ? "img" : undefined} aria-label={label} className={cn("size-2 shrink-0 rounded-pill", tone === "brand" ? "bg-accent" : "bg-warning", className)} />
+export function Dot({ tone = "brand", label, className }: { tone?: "brand" | "info" | "warning"; label?: string; className?: string }) {
+  return <span role={label ? "img" : undefined} aria-label={label} className={cn("size-2 shrink-0 rounded-pill", tone === "warning" ? "bg-warning" : tone === "info" ? "bg-info" : "bg-accent", className)} />
 }
 export const PageActionsSlot = createContext<HTMLElement | null>(null)
 export function PageActions({ children }: { children: ReactNode }) { const slot = useContext(PageActionsSlot); return slot ? createPortal(children, slot) : null }

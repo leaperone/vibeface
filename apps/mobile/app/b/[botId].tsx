@@ -13,7 +13,7 @@ import { awaitsDevice, botReach, botCanSend, composerHint, inputTargetKey, input
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { heldMessages, mergedOutcomes, messageTimes, sameReplyText } from '@vibeface/client/chat/timeline.ts'
-import { besideStream, presenceOwnRow, replyDuration } from '@vibeface/client/chat/presence.ts'
+import { besideStream, presenceOwnRow, replyDuration, type HandoffSummary } from '@vibeface/client/chat/presence.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
 import { cooperationExamples, useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
@@ -37,6 +37,7 @@ import { inJobGroup, type InputTarget, type ManagerJob, type Question } from '@v
 import type { ReadAttachment } from '@/features/chat/attachments'
 import { Composer } from '@/features/chat/composer'
 import { Message } from '@/features/chat/message'
+import { HandoffStrip } from '@/features/chat/handoff-strip'
 import { PresenceRow } from '@/features/chat/presence'
 import { QuoteBar } from '@/features/chat/quote'
 import { useChatDraftOwner, useDraftView, type ChatDraftOwner } from '@/features/chat/use-chat-draft'
@@ -49,6 +50,8 @@ import { useChatSummary, type Row } from '@/features/chat/work'
 import { RecoveryAlert } from '@/features/recovery/recovery'
 import { useWide } from '@/lib/layout'
 import { mobilePlatform } from '@/platform'
+
+const emptyHandoffs: HandoffSummary = { items: [], reassurance: null, needsClock: false }
 
 /** One row of the chat: a message, or a question or status line between them. */
 type Entry = { key: string; message: ChatMessage; time?: string; took?: string; grouped: boolean; quote?: QuotePreview } | (Row & { attached?: boolean })
@@ -66,7 +69,7 @@ function awayFromLatest(event: NativeScrollEvent, inset: Pick<NativeScrollEvent[
  * Only messages and questions: questions sit right before the first message written after them, 新消息 above what the badge counted and a
  * reply that never came as one line after its message; the newest entry is first for the inverted list. The rest is on the activity page.
  */
-function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, bot: FaceBot, offline: boolean, jobs: readonly ManagerJob[]): Entry[] {
+function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, handoffs: HandoffSummary, bot: FaceBot & { bot_id: string }, offline: boolean, jobs: readonly ManagerJob[]): Entry[] {
   const rows: Entry[] = []
   // As on the web: a message sent while the bot replies waits behind it, or is taken into the running turn; a merged one keeps the outcome.
   const held = heldMessages(jobs), merged = mergedOutcomes(jobs)
@@ -106,7 +109,12 @@ function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, bot: 
   // The row under the newest message says what is recorded about it, from the send itself onward. While the last reply
   // still streams, only a new message's own wait gets a row; the rest sits under that reply.
   const streaming = chat.messages.some((message) => message.state === 'streaming')
-  if (chat.presence && presenceOwnRow(chat.presence, streaming)) {
+  const showPresenceRow = Boolean(chat.presence && presenceOwnRow(chat.presence, streaming))
+  if (handoffs.items.length) rows.push({
+    key: 'handoffs',
+    node: <HandoffStrip handoffs={handoffs} botId={bot.bot_id} hideReassurance={Boolean(showPresenceRow && (chat.presence?.hint || chat.presence?.phase === 'offline'))} />,
+  })
+  if (chat.presence && showPresenceRow) {
     rows.push({ key: 'activity', node: <PresenceRow presence={chat.presence} bot={bot} offline={offline} /> })
   }
   return rows.reverse()
@@ -226,7 +234,8 @@ export default function ChatScreen() {
   // Times say the date once it is no longer today, so a new day builds the rows again too.
   const day = new Date().toDateString()
   const jobs = live && live.conversationId === id ? live.data?.scheduler?.jobs : undefined
-  const listed = useMemo(() => chat && bot ? entries(chat, extras.failures, bot, offline, jobs ?? []) : [], [chat, extras.failures, bot, offline, day, jobs])
+  const handoffs = extras.handoffs ?? emptyHandoffs
+  const listed = useMemo(() => chat && bot ? entries(chat, extras.failures, handoffs, bot, offline, jobs ?? []) : [], [chat, extras.failures, handoffs, bot, offline, day, jobs])
   const history = live && live.conversationId === id ? live.data?.history : undefined
   const rows: Entry[] = history && live && (!history.messages.complete || !history.questions.complete) ? [...listed, { key: 'history-controls', node: <HistoryControls key={`${live.generation}:${id}`} workspace={live} sections={['messages', 'questions']} /> }] : listed
   const latestRows = useRef<Entry[]>(rows)
@@ -314,7 +323,7 @@ export default function ChatScreen() {
   const read = live ? readAttachment : undefined
   // Under a streaming reply only what its text does not show: a running tool, a stall, a stop. Kept stable so rows do not re-render per delta.
   const busy = chat?.presence && besideStream(chat.presence.phase) ? chat.presence : undefined
-  const activity = useMemo(() => busy, [busy?.phase, busy?.label, busy?.since, busy?.active])
+  const activity = useMemo(() => busy, [busy?.phase, busy?.label, busy?.hint, busy?.since, busy?.active])
   const renderItem = useCallback(({ item }: { item: Entry }) => !('message' in item) ? <>{item.node}</> : bot
     ? <Message message={item.message} bot={bot} time={item.time} took={item.took} activity={item.message.state === 'streaming' ? activity : undefined} offline={offline} retry={item.message === newest ? retry : undefined} attachmentScope={attachmentScope} readAttachment={read} onQuote={quote} quote={item.quote} onJump={jump} remember={!routine && canRememberMessage(item.message, device.ready?.principal.device_id, bot.bot_id)} conversationId={id} />
     : null, [bot, offline, newest, retry, attachmentScope, read, quote, jump, routine, id, device.ready?.principal.device_id, activity])
@@ -391,11 +400,13 @@ export default function ChatScreen() {
       {workspace.primary === bot.conversation_id ? <Icon as={Star} className="size-3.5 fill-muted text-muted" /> : null}
     </Pressable>
   </Link>
+  const runningHandoffs = handoffs.items.filter((item) => item.active).length
+  const activityLabel = extras.attention ? `动态，${extras.attention} 项要处理` : runningHandoffs ? `动态，${runningHandoffs} 项进行中` : '动态'
   // No background here: the screen paints it, and a painted view would come first natively and hide the list from scrollEdgeEffects.
   return <View className="flex-1">
     <Stack.Screen options={{
       title: bot.name,
-      headerRight: () => <View className="flex-row"><Link href={`/b/${bot.bot_id}/activity`} asChild><Button variant="ghost" iconOnly accessibilityLabel={extras.attention ? `动态，${extras.attention} 项要处理` : '动态'}><Icon as={ListChecks} className="size-5" />{extras.attention ? <View pointerEvents="none" className="absolute right-2 top-2 size-2 rounded-pill bg-warning" /> : null}</Button></Link><Link href={{ pathname: '/search', params: { bot: bot.bot_id } }} asChild><Button variant="ghost" iconOnly accessibilityLabel="搜索聊天记录"><Icon as={Search} className="size-5" /></Button></Link><Link href={`/b/${bot.bot_id}/about`} asChild><Button variant="ghost" iconOnly accessibilityLabel={`${bot.name} 设置`}><Icon as={Settings} className="size-5" /></Button></Link></View>,
+      headerRight: () => <View className="flex-row"><Link href={`/b/${bot.bot_id}/activity`} asChild><Button variant="ghost" iconOnly accessibilityLabel={activityLabel}><Icon as={ListChecks} className="size-5" />{extras.attention ? <View pointerEvents="none" className="absolute right-2 top-2 size-2 rounded-pill bg-warning" /> : runningHandoffs ? <View pointerEvents="none" className="absolute right-2 top-2 size-2 rounded-pill bg-info" /> : null}</Button></Link><Link href={{ pathname: '/search', params: { bot: bot.bot_id } }} asChild><Button variant="ghost" iconOnly accessibilityLabel="搜索聊天记录"><Icon as={Search} className="size-5" /></Button></Link><Link href={`/b/${bot.bot_id}/about`} asChild><Button variant="ghost" iconOnly accessibilityLabel={`${bot.name} 设置`}><Icon as={Settings} className="size-5" /></Button></Link></View>,
       // iOS 26 measures the edge blur on the un-inverted list and covers every message once the chat outgrows the screen.
       scrollEdgeEffects: { top: 'hidden', bottom: 'hidden', left: 'hidden', right: 'hidden' },
       headerTransparent: ios,

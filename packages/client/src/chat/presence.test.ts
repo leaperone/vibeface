@@ -3,7 +3,7 @@ import test from "node:test"
 import type { LiveProgress } from "../lib/progress.ts"
 import { mergeProgress } from "../lib/progress.ts"
 import type { ManagerJob, NodeInfo, WorkCard } from "../workspace/types.ts"
-import { activeHandoffs, announced, besideStream, pendingOnTheWay, presenceElapsed, presenceMood, presenceOwnRow, presenceTicks, replyConnection, replyDuration, replyPresence } from "./presence.ts"
+import { activeHandoffs, announced, besideStream, handoffsEqual, pendingOnTheWay, presenceElapsed, presenceMood, presenceOwnRow, presenceTicks, replyConnection, replyDuration, replyPresence } from "./presence.ts"
 
 const now = 1_000_000
 type Job = Pick<ManagerJob, "state" | "hold_reason" | "runtime" | "message_id" | "reply_message_id" | "trigger">
@@ -86,6 +86,8 @@ test("long active waits show calm background reassurance and work recap bridges 
   assert.deepEqual(recapJob, { phase: "summarizing", label: "任务已完成，正在整理回复", since: now - 4_000, active: true })
   const bridged = presence({ works: [doneWork], latestAssistantAt: now - 50_000 })
   assert.deepEqual(bridged, { phase: "summarizing", label: "任务已完成，正在整理回复", since: now - 4_000, active: true })
+  const skewedWork = { ...doneWork, finished_at_ms: now + 2_000 }
+  assert.equal(presence({ works: [skewedWork], latestAssistantAt: now - 50_000 })?.phase, "summarizing", "mild remote clock lead still bridges to recap")
   assert.equal(presence({ works: [doneWork], latestAssistantAt: now - 1_000 }), null, "an assistant message after finish already reported the work")
   assert.equal(presence({ works: [{ ...doneWork, finished_at_ms: now - 20_000 }], latestAssistantAt: now - 50_000 }), null, "recap bridge expires quickly")
   assert.equal(presence({ jobs: [job("running", { trigger: "work_question:q1", message_id: undefined })] })?.label, "正在处理任务提问")
@@ -121,7 +123,12 @@ test("activeHandoffs builds read-only inline rows with live steps and calm reass
   const away = activeHandoffs({ works: [work({ state: "dispatch_waiting" })], nodes: awayNodes, progress: [], online: true, deviceName: () => "Mac Studio", now })
   assert.equal(away.items[0].away, true)
   assert.equal(away.items[0].active, false)
-  assert.equal(away.reassurance, "设备上线后会自动继续，无需重发")
+  assert.equal(away.reassurance, "设备上线后会自动继续，不用重发")
+
+  const offline = activeHandoffs({ works: [work()], nodes, progress: [], online: false, deviceName: () => "Mac Studio", now })
+  assert.equal(offline.items[0].stale, true)
+  assert.equal(offline.reassurance, null, "offline strip does not stack a third offline banner")
+  assert.equal(handoffsEqual(active, activeHandoffs({ works: [work()], nodes, progress: [nativeLive], online: true, deviceName: () => "Mac Studio", now })), true)
 })
 
 test("stopping and a lost connection outrank the rest, each saying which side is gone", () => {
@@ -186,6 +193,7 @@ test("the clock is watched only when it alone can change the row", () => {
   assert.equal(ticks({ jobs: [job("queued", { hold_reason: "provider_serial" })] }), false, "a long hold changes by an event, not by time")
   assert.equal(ticks({ jobs: [job("running")] }), false, "a turn not heard from cannot go quiet")
   assert.equal(ticks({ jobs: [job("running")], progress: [live()] }), true)
+  assert.equal(ticks({ jobs: [job("running")], progress: [live({ at: now - 70_000 })] }), false, "once quiet is reached, the 5s timer stops")
   assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 2_000 } }), true)
   assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 60_000 } }), false)
   assert.equal(ticks({ newestSent: { message_id: "m1", created_at_ms: now - 2_000 }, jobs: [job("completed")] }), false)

@@ -1605,7 +1605,7 @@ test("workspace preserves bot and message requests while routing native decision
         '@vibeface/client/avatar/face.ts': { faceOf: () => ({ hue: 0 }) }, '@vibeface/client/workspace/bot-settings.ts': { botCopy, scheduleName }, '@vibeface/client/workspace/home.ts': { unreachable },
         '@vibeface/client/chat/protocol.ts': { heldByNetwork, quoteLine, quotePreview, inputIntents, inputIntentLabel, promptIntent, awaitsDevice: () => false, botReach, botCanSend, composerHint, inputTargetKey, reachDevice, replyUnsettled, starterExamples, starters }, '@vibeface/client/chat/timeline.ts': { messageTimes: () => new Map() },
         '@/components/bot-face': { BotFace: 'BotFace', ScreenFaces: 'ScreenFaces', botMood: () => 'idle' }, '@/components/kit': { botTint: () => ({}), EmptyState: 'EmptyState' },
-        '@vibeface/client/workspace/labels.ts': taskLabels, '@/features/chat/work': { useChatSummary: () => ({ failures: new Map(), attention: 0 }), useChatActivity: () => null }, '@/lib/layout': { useWide: () => false },
+        '@vibeface/client/workspace/labels.ts': taskLabels, '@/features/chat/work': { useChatSummary: () => ({ failures: new Map(), attention: 0, handoffs: { items: [], reassurance: null, needsClock: false } }), useChatActivity: () => null }, '@/lib/layout': { useWide: () => false },
         '@/features/chat/chrome': { ChatMaterial: 'ChatMaterial', useChatChrome: () => glass ? { kind: 'glass', colorScheme: theme } : { kind: 'solid' } },
       }, { requestAnimationFrame: (run: () => void) => run(), setInterval: () => 1, clearInterval() {} })
       const stack = { Screen: 'Screen', Protected: 'Protected' }
@@ -3911,7 +3911,7 @@ test('empty chat starters preserve an editable unsent draft', () => {
   } finally { harness.app.close() }
 })
 
-test('chat tasks stay out of the message list and remain available in the activity drawer', () => {
+test('finished chat tasks stay out of the message list while active handoffs surface inline and all tasks remain in the activity drawer', () => {
   const messages = [
     { message_id: 'one', event_hash: 'one', role: 'user', text: '核对项目', created_at_ms: 1 },
     { message_id: 'reply', event_hash: 'reply', role: 'assistant', text: '已开始核对', created_at_ms: 2, in_reply_to: 'one' },
@@ -3922,7 +3922,7 @@ test('chat tasks stay out of the message list and remain available in the activi
   shared.data = parseConversation({ ...context, messages, works: [complete('root'), complete('sibling'), parityWork({ work_id: 'child', trigger: 'task:root' }), complete('orphan', 'message:missing')] })
   const harness = conversationHarness(() => shared)
   try {
-    assert.equal(harness.chatEntries().map((entry) => entry.key).join(), 'one,reply,two')
+    assert.equal(harness.chatEntries().map((entry) => entry.key).join(), 'one,reply,two,handoffs')
     const elements = harness.render()
     const history = elements.find(({ type }) => typeof type === 'function' && type.name === 'TaskHistory')
     assert.equal(history, undefined, 'an inactive chat never mounts a history portal')
@@ -3933,6 +3933,9 @@ test('chat tasks stay out of the message list and remain available in the activi
     assert.notEqual(historyKey, chatKey, 'history and the retained chat are different siblings during reconciliation')
     const drawer = active.find(({ type }) => typeof type === 'function' && type.name === 'TaskHistory')
     assert.equal((drawer?.props.tasks as unknown[]).length, 4, 'every task, including the orphan, is listed in the drawer')
+    assert.equal(drawer?.props.running, 1, 'the header indicator reflects active background handoffs')
+    shared.data = parseConversation({ ...context, messages, works: [complete('root'), complete('sibling'), complete('child', 'task:root'), complete('orphan', 'message:missing')] })
+    assert.equal(harness.chatEntries().map((entry) => entry.key).join(), 'one,reply,two', 'once every work finishes, no task strip stays in the message list')
   } finally { harness.app.close() }
 })
 
@@ -5361,7 +5364,7 @@ test('native chat activity keeps runtime diagnostics and result checks out of th
     '@/data/live': { useLive: () => shared }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
     '@vibeface/client/chat/protocol.ts': { heldByNetwork, quoteLine, quotePreview, inputIntents, inputIntentLabel, promptIntent, canRetryJob, replyUnsettled, runtimeLabel }, '@vibeface/client/workspace/model.ts': workspaceModel,
     '@vibeface/client/workspace/bot-settings.ts': { placeChanges, scheduleTrigger }, '@vibeface/client/workspace/labels.ts': taskLabels,
-    '@vibeface/client/workspace/questions.ts': { questionOpen, foldAnswers }, '@vibeface/client/lib/errors.ts': errors,
+    '@vibeface/client/workspace/questions.ts': workspaceQuestions, '@vibeface/client/lib/errors.ts': errors,
   }
   // The header badge and the activity page read the same work through separate hooks, each with its own hook slots.
   const summary = componentHarness('../../../../../apps/mobile/src/features/chat/work.tsx', workDependencies)
@@ -5453,7 +5456,7 @@ function nativeChatHarness(os: string, dependencies: Record<string, unknown>) {
     '@vibeface/client/lib/node.ts': { messageOf, providerNames },
     '@vibeface/client/avatar/face.ts': { faceOf: () => ({ hue: 0 }) }, '@vibeface/client/workspace/home.ts': { unreachable }, '@vibeface/client/workspace/bot-settings.ts': { botCopy, scheduleName },
     '@/components/kit': { botTint: () => ({}), EmptyState: 'EmptyState', Details: 'Details' }, '@/components/bot-face': { BotFace: 'BotFace', ScreenFaces: 'ScreenFaces', botMood: () => 'idle' },
-    '@vibeface/client/workspace/questions.ts': workspaceQuestions, '@vibeface/client/workspace/labels.ts': taskLabels, '@/features/chat/work': { useChatSummary: () => ({ failures: new Map(), attention: 0 }), useChatActivity: () => null }, '@/lib/layout': { useWide: () => false },
+    '@vibeface/client/workspace/questions.ts': workspaceQuestions, '@vibeface/client/workspace/labels.ts': taskLabels, '@/features/chat/work': { useChatSummary: () => ({ failures: new Map(), attention: 0, handoffs: { items: [], reassurance: null, needsClock: false } }), useChatActivity: () => null }, '@/lib/layout': { useWide: () => false },
     ...dependencies,
   }, { requestAnimationFrame: (run: () => void) => run() })
 }

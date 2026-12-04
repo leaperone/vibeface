@@ -71,7 +71,7 @@ const HANDOFF_RECAP_GRACE_MS = 12_000
 
 const BACKGROUND_REASSURANCE = '后台处理中，可先离开，完成后会提醒'
 const SLOW_DELIVERY_REASSURANCE = '设备响应稍慢，不用重发'
-const OFFLINE_HANDOFF_REASSURANCE = '设备上线后会自动继续，无需重发'
+const OFFLINE_HANDOFF_REASSURANCE = '设备上线后会自动继续，不用重发'
 
 /** The chat's own words for the holds a person meets there; the rest read as they do on the task pages. */
 const holdLabels: Partial<Record<QueueHoldReason, string>> = {
@@ -139,6 +139,17 @@ function slowDeliveryHint(since: number, now: number): { hint: string } | Record
   return now - since >= SLOW_DELIVERY_HINT_AFTER_MS ? { hint: SLOW_DELIVERY_REASSURANCE } : {}
 }
 
+function jobSince(
+  job: Pick<ManagerJob, 'trigger' | 'message_id' | 'runtime'>,
+  sentAt: ((message_id: string) => number | undefined) | undefined,
+  works: readonly PresenceWork[] | undefined,
+): number | null {
+  const workTriggerId = job.trigger.startsWith('work:') ? job.trigger.slice(5) : null
+  const workQuestion = job.trigger.startsWith('work_question:')
+  const relatedWork = workTriggerId ? works?.find((item) => item.work_id === workTriggerId) : undefined
+  return (job.message_id ? sentAt?.(job.message_id) : undefined) ?? relatedWork?.finished_at_ms ?? (workTriggerId || workQuestion ? job.runtime?.attempted_at_ms ?? null : null)
+}
+
 function recentFinishedWork(
   works: readonly PresenceWork[] | undefined,
   jobs: readonly Pick<ManagerJob, 'trigger' | 'state'>[],
@@ -150,7 +161,7 @@ function recentFinishedWork(
     const work = works[index]
     if (work.finished_at_ms == null || !work.outcome || work.outcome === 'rejected' || work.outcome === 'unverified') continue
     const age = now - work.finished_at_ms
-    if (age < 0 || age >= HANDOFF_RECAP_GRACE_MS) continue
+    if (age < -5_000 || age >= HANDOFF_RECAP_GRACE_MS) continue
     if (latestAssistantAt != null && latestAssistantAt >= work.finished_at_ms) continue
     if (jobs.some((job) => job.trigger === `work:${work.work_id}`)) continue
     return work
@@ -169,8 +180,7 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
   if (job) {
     const workTriggerId = job.trigger.startsWith('work:') ? job.trigger.slice(5) : null
     const workQuestion = job.trigger.startsWith('work_question:')
-    const relatedWork = workTriggerId ? works?.find((item) => item.work_id === workTriggerId) : undefined
-    const since = (job.message_id ? sentAt(job.message_id) : undefined) ?? relatedWork?.finished_at_ms ?? (workTriggerId || workQuestion ? job.runtime?.attempted_at_ms ?? null : null)
+    const since = jobSince(job, sentAt, works)
     if (unfinished.some((item) => item.state === 'cancelling')) return { phase: 'stopping', label: '正在停止', since: null, active: false }
     if (connection === 'offline') return { phase: 'offline', label: '本机已断线，重连后继续显示', since, active: false }
     if (connection === 'unreachable') return { phase: 'unreachable', label: 'Bot 所在设备暂时连不上', since, active: false }
@@ -212,7 +222,7 @@ export function replyPresence({ conversationId, pending, newestSent, jobs, progr
   }
   if (connection === 'online') {
     const recap = recentFinishedWork(works, jobs, latestAssistantAt, now)
-    if (recap) return { phase: 'summarizing', label: '任务已完成，正在整理回复', since: recap.finished_at_ms, active: true }
+    if (recap) return { phase: 'summarizing', label: '任务已完成，正在整理回复', since: recap.finished_at_ms ?? null, active: true }
   }
   // A job that already ended for it, replied or not, is the answer; nothing is still on its way.
   if (newestSent && Math.abs(now - newestSent.created_at_ms) < DELIVERED_GRACE_MS && !jobs.some((item) => item.message_id === newestSent.message_id)) {
@@ -286,18 +296,28 @@ export function activeHandoffs(input: {
       active,
       away,
       stale,
-      since: work.dispatched_at_ms,
+      since: work.dispatched_at_ms ?? null,
     })
   }
   const hasAway = items.some((item) => item.away)
   const hasLongActive = items.some((item) => item.active && item.since != null && input.now - item.since >= REASSURE_AFTER_MS)
-  const reassurance = !items.length ? null
-    : !input.online ? '重连后会继续更新进展'
+  // When this device itself is offline, each row already marks stale and the composer shows the offline bar; skip a third notice.
+  const reassurance = !items.length || !input.online ? null
     : hasAway ? OFFLINE_HANDOFF_REASSURANCE
     : hasLongActive ? BACKGROUND_REASSURANCE
     : null
-  const needsClock = input.online && items.some((item) => item.active && item.since != null && input.now - item.since < REASSURE_AFTER_MS + 5_000)
+  const needsClock = input.online && items.some((item) => item.active && item.since != null && input.now - item.since >= -5_000 && input.now - item.since < REASSURE_AFTER_MS + 5_000)
   return { items, reassurance, needsClock }
+}
+
+/** Value equality for HandoffSummary so 5s clock ticks that change nothing preserve referential identity. */
+export function handoffsEqual(left: HandoffSummary, right: HandoffSummary): boolean {
+  if (left.reassurance !== right.reassurance || left.needsClock !== right.needsClock || left.items.length !== right.items.length) return false
+  return left.items.every((item, index) => {
+    const other = right.items[index]
+    return item.work_id === other.work_id && item.title === other.title && item.device === other.device && item.state === other.state
+      && item.step === other.step && item.active === other.active && item.away === other.away && item.stale === other.stale && item.since === other.since
+  })
 }
 
 /**
@@ -318,15 +338,15 @@ export const announced = (phase: ReplyPresence['phase']) => phase !== 'tool' && 
  * reassurance or quiet, or a recently finished work bridging to its recap turn.
  */
 export function presenceTicks({ conversationId, pending, newestSent, jobs, progress, works, latestAssistantAt, sentAt, now }: Pick<PresenceInput, 'conversationId' | 'newestSent' | 'jobs' | 'progress' | 'works' | 'latestAssistantAt' | 'now'> & { pending?: PresenceInput['pending']; sentAt?: PresenceInput['sentAt'] }): boolean {
-  if (pending?.some((item) => awaitsDelivery(item) && item.delivery === 'accepted' && now - item.created_at_ms < SLOW_DELIVERY_HINT_AFTER_MS + 5_000)) return true
+  const landed = (id: string | undefined) => id !== undefined && sentAt?.(id) !== undefined
+  if (pending?.some((item) => awaitsDelivery(item) && item.delivery === 'accepted' && now - item.created_at_ms >= -5_000 && now - item.created_at_ms < SLOW_DELIVERY_HINT_AFTER_MS + 5_000)) return true
   if (newestSent && Math.abs(now - newestSent.created_at_ms) < DELIVERED_GRACE_MS + 5_000 && !jobs.some((item) => item.message_id === newestSent.message_id)) return true
-  const replying = jobs.filter((item) => inJobGroup('replying', item.state))
+  const replying = jobs.filter((item) => inJobGroup('replying', item.state) && !landed(item.reply_message_id))
   if (replying.length) {
-    if (progress.some((item) => item.kind === 'manager' && item.conversation_id === conversationId)) return true
+    if (progress.some((item) => item.kind === 'manager' && item.conversation_id === conversationId && now - item.at < QUIET_AFTER_MS + 5_000)) return true
     if (sentAt && replying.some((item) => {
-      const workId = item.trigger.startsWith('work:') ? item.trigger.slice(5) : null
-      const since = (item.message_id ? sentAt(item.message_id) : undefined) ?? (workId ? works?.find((work) => work.work_id === workId)?.finished_at_ms : undefined) ?? item.runtime?.attempted_at_ms ?? null
-      return since != null && now - since >= 0 && now - since < REASSURE_AFTER_MS + 5_000
+      const since = jobSince(item, sentAt, works)
+      return since != null && now - since >= -5_000 && now - since < REASSURE_AFTER_MS + 5_000
     })) return true
   }
   return Boolean(recentFinishedWork(works, jobs, latestAssistantAt, now))
@@ -338,6 +358,15 @@ export const besideStream = (phase: ReplyPresence['phase']) => phase === 'tool' 
 /** The clock beside a presence label, or null while the wait is still short. */
 export function presenceElapsed(presence: Pick<ReplyPresence, 'since'>, now: number): string | null {
   return presence.since != null && now - presence.since >= ELAPSED_AFTER_MS ? elapsedLabel(now - presence.since) : null
+}
+
+/** Timestamp of the newest assistant message in a list, without relying on ES2023 Array.prototype.findLast. */
+export function latestAssistantTime(messages: readonly { role: string; created_at_ms: number }[] | undefined): number | null {
+  if (!messages?.length) return null
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === 'assistant') return messages[index].created_at_ms
+  }
+  return null
 }
 
 /** How long a finished reply took, from the message it answers; null for a quick one or an unknown start. */
