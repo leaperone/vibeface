@@ -58,6 +58,8 @@ pub enum ReadRequest {
     #[serde(deserialize_with = "empty_operation")]
     OpenWorks,
     #[serde(deserialize_with = "empty_operation")]
+    SessionDigests,
+    #[serde(deserialize_with = "empty_operation")]
     ShareLink,
     #[serde(deserialize_with = "empty_operation")]
     TestCodexAppServer,
@@ -2780,6 +2782,7 @@ impl ReadRequest {
                 json!({"since_ms":since_ms,"until_ms":until_ms}),
             ),
             Self::OpenWorks => (true, "open_works", json!({})),
+            Self::SessionDigests => (true, "session_digests", json!({})),
             Self::ShareLink => (false, "share_link", json!({})),
             Self::TestCodexAppServer => (false, "test_codex_app_server", json!({})),
             Self::Questions => (true, "questions", json!({})),

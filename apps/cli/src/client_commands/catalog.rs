@@ -71,6 +71,7 @@ operation_catalog!(ReadCommand, ReadRequest, "read";
     ArtifactBytes, ReadRequest::ArtifactBytes{ .. }, "artifact-bytes", "artifact_bytes", "rpc", ["read_artifact"], "Read one binary artifact page. Use client files get for a verified complete download.", "{\"conversation_id\":\"conversation-1\",\"blob_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"offset\":0}";
     Delivery, ReadRequest::Delivery(_), "delivery", "delivery", "request", ["delivery"], "Read delivery with op status, list, providers or budgets and no other fields; get/read require order_id; find_intent requires intent_id.", "{\"op\":\"status\"}";
     OpenWorks, ReadRequest::OpenWorks, "open-works", "open_works", "rpc", ["open_works"], "List open work across conversations.", "{}";
+    SessionDigests, ReadRequest::SessionDigests, "session-digests", "session_digests", "rpc", ["session_digests"], "List rolling session progress digests across conversations.", "{}";
     ShareLink, ReadRequest::ShareLink, "share-link", "share_link", "request", ["share_link"], "Read the selected Node share link.", "{}";
 );
 
