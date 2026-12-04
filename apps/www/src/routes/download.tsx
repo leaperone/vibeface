@@ -18,7 +18,7 @@ function DownloadPage() {
         title="从公开 Releases 获取安装包。"
         lede={
           <p>
-            预览版每天发布。Desktop、CLI、Android、iOS 和 Web App 使用独立的发布线，下载页只展示当前可安装状态。
+            Hourly 每小时发布。Desktop、CLI、Android、iOS 和 Web App 使用独立的发布线，下载页只展示当前可安装状态。
           </p>
         }
         actions={

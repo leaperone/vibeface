@@ -15,7 +15,7 @@
 
 生产模块不反向 import CLI、hourly 或 tests。跨模块访问 ROOT、run、identity 使用 `release_context.<name>`，不复制全局绑定；fixture patch 定义 owner。库 import 不改变 Python bytecode policy。每个入口在首次本地 import 前关闭 bytecode；shell/workflow 的内联 Python 使用 `-B`。
 
-`hourly.py` 继续拥有输入选择、按通过 main CI 的源码调度、单写对账和派发。八个生产 owner 都是六应用的公共构建输入；`tests/release` 不影响应用构建输入。`release_source.expected_tree` 会写 Git objects，验收只在一次性 fixture repository 中运行。
+`hourly.py` 继续拥有输入选择、main CI 调度、单写对账和派发。八个生产 owner 都是六应用的公共构建输入；`tests/release` 不影响应用构建输入。`release_source.expected_tree` 会写 Git objects，验收只在一次性 fixture repository 中运行。
 
 `tests/release/runner.py` 惰性运行原 `release.py self-test` 案例；`test_cli.py` 用真实 CLI 子进程、固定 baseline 和独立 literal/字节 oracle，`test_publisher.py` 用持久 fake gh state 验证未知写的跨 invocation 对账，`test_source.py` 用隔离 Git 对象验证精确生成与来源。fake git/gh/aapt 拒绝未知 argv；环境使用 allowlist，禁用网络边界，不继承凭据。原 train 测试也只修改一次性 fixture Git repository。
 
