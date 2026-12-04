@@ -301,23 +301,6 @@ def coordinator_job(source, name, group, command):
     return block
 
 
-def check_hourly(source):
-    require(events(source) == {'schedule', 'workflow_run', 'workflow_dispatch'}
-            and re.findall(r"^    - cron: '([^']+)'$", source, re.M) == ['17 * * * *']
-            and "workflows: ['CI / Core']" in source and 'types: [completed]' in source and 'branches: [main]' in source,
-            'Core coordinator must preserve the hourly schedule and completed main CI trigger')
-    block = coordinator_job(source, 'hourly', 'independent-hourly-releases', 'python3 -B scripts/hourly.py')
-    for ref in ('refs/heads/main', 'refs/heads/other'):
-        for event in ('schedule', 'workflow_dispatch', 'workflow_run'):
-            for origin in ('push', 'pull_request'):
-                for conclusion in ('success', 'failure', 'cancelled', 'skipped'):
-                    context = {'github.ref': ref, 'github.event_name': event,
-                               'github.event.workflow_run.event': origin, 'github.event.workflow_run.conclusion': conclusion}
-                    expected = ref == 'refs/heads/main' and (event != 'workflow_run' or (origin == 'push' and conclusion == 'success'))
-                    require(evaluate(guard(block), context=context) == expected,
-                            'coordinator must reject failed/fork CI and non-main execution')
-
-
 def check_daily(source):
     require(events(source) == {'schedule'}
             and re.findall(r"^    - cron: '([^']+)'\n      timezone: ([^\n]+)$", source, re.M)
@@ -424,18 +407,17 @@ def check_artifact_names(entries, helpers):
                 app + ' producer and collector artifact names must be distinct')
 
 
-def check_all(entries, helpers, hourly, daily, deployment, deployment_entries):
+def check_all(entries, helpers, daily, deployment, deployment_entries):
     require(set(entries) == set(ENTRIES), 'missing independent release entry')
     for app, source in entries.items():
         check_entry(app, source)
     check_helpers(helpers)
     check_artifact_names(entries, helpers)
-    check_hourly(hourly)
     check_daily(daily)
     check_deployment(deployment, deployment_entries)
 
 
-def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
+def self_test(entries, helpers, daily, deployment, deployment_entries):
     checked = 0
 
     def rejects(action):
@@ -449,10 +431,10 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
 
     colliding = entries['app'].replace('name: app-static-', 'name: app-release-', 1)
     require(colliding != entries['app'], 'App artifact collision mutation did not reach its producer')
-    rejects(lambda: check_all(entries | {'app': colliding}, helpers, hourly, daily, deployment, deployment_entries))
+    rejects(lambda: check_all(entries | {'app': colliding}, helpers, daily, deployment, deployment_entries))
     colliding = helpers['release-collect.yml'].replace('name: ${{ inputs.app }}-release-', 'name: app-static-', 1)
     require(colliding != helpers['release-collect.yml'], 'artifact collision mutation did not reach the collector')
-    rejects(lambda: check_all(entries, helpers | {'release-collect.yml': colliding}, hourly, daily, deployment, deployment_entries))
+    rejects(lambda: check_all(entries, helpers | {'release-collect.yml': colliding}, daily, deployment, deployment_entries))
 
     for app, source in entries.items():
         first = ('compose-macos' if app == 'cli' else 'native-macos' if app == 'core'
@@ -503,18 +485,7 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
         candidate = helpers[filename].replace(before, after, 1)
         require(candidate != helpers[filename], 'helper mutation did not reach ' + filename)
         rejects(lambda: check_helpers(helpers | {filename: candidate}))
-    for before, after in (
-        ("cron: '17 * * * *'", "cron: '17 5 * * *'"),
-        ("github.event.workflow_run.conclusion == 'success'", "github.event.workflow_run.conclusion != 'failure'"),
-        ("github.event.workflow_run.event == 'push'", "github.event.workflow_run.event == 'pull_request'"),
-        ("github.ref == 'refs/heads/main'", 'true'),
-        ('cancel-in-progress: false', 'cancel-in-progress: true'),
-        ('GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: empty'),
-    ):
-        candidate = hourly.replace(before, after, 1)
-        require(candidate != hourly, 'coordinator mutation did not reach its guard')
-        rejects(lambda: check_hourly(candidate))
-    for source, checker in ((hourly, check_hourly), (daily, check_daily)):
+    for source, checker in ((daily, check_daily),):
         app_step = re.search(r'^      - id: release-app\n.*?(?=^      - |\Z)', source, re.M | re.S)
         require(app_step is not None, 'coordinator release App mutation did not reach its step')
         mutations = (
@@ -574,13 +545,12 @@ def main():
     directory = ROOT / '.github/workflows'
     entries = {app: (directory / filename).read_text() for app, filename in ENTRIES.items()}
     helpers = {filename: (directory / filename).read_text() for filename in HELPERS}
-    hourly = (directory / 'hourly.yml').read_text()
     daily = (directory / 'daily.yml').read_text()
     deployment = (directory / 'deploy-services.yml').read_text()
     deployment_entries = {service: (directory / f'deploy-{service}.yml').read_text() for service in ('node', 'app', 'www')}
-    check_all(entries, helpers, hourly, daily, deployment, deployment_entries)
+    check_all(entries, helpers, daily, deployment, deployment_entries)
     if args.self_test:
-        self_test(entries, helpers, hourly, daily, deployment, deployment_entries)
+        self_test(entries, helpers, daily, deployment, deployment_entries)
         import runpy
         runpy.run_path(str(ROOT / 'scripts/release-entry.py'))['self_test']()
     print('Independent release DAG passed: six scopes, complete application manifests, exact artifact IDs, pinned dependencies and complete-only consumers')
