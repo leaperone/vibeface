@@ -620,31 +620,31 @@ struct Watch {
 #[derive(Args)]
 struct Report {
     /// OSC 7501 state (`idle`, `working`, `blocked`, `done`, `error`, `clear`).
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with_all = ["osc", "stdin", "test"])]
     state: Option<triage::ReportState>,
     /// OSC 7501 block kind (only valid with `--state blocked`).
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with_all = ["osc", "stdin", "test"])]
     kind: Option<triage::ReportBlockKind>,
     /// OSC 7501 progress percentage (0..=100, only valid with `working` or `blocked`).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
     progress: Option<u8>,
     /// OSC 7501 hierarchical subtask ID (e.g. `build/tests`).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
     id: Option<String>,
     /// OSC 7501 application name (e.g. `claude`, `codex`, `pi`, `opencode`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "test")]
     app: Option<String>,
     /// Short notification title (UTF-8, max 192 bytes).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
     title: Option<String>,
     /// Detailed status message (UTF-8, max 2,048 bytes).
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
     msg: Option<String>,
     /// Raw OSC 7501 payload (`key=value:...`) or full escape sequence.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["state", "stdin", "test"])]
     osc: Option<String>,
     /// Read either a JSON `TerminalStatusReport` or raw OSC 7501 payload from stdin.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["state", "osc", "test"])]
     stdin: bool,
     /// Stable terminal session identifier.
     #[arg(long)]
@@ -661,7 +661,7 @@ struct Report {
     #[command(flatten)]
     local: LocalNode,
     /// Send a synthetic connectivity test report.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["state", "osc", "stdin"])]
     test: bool,
     /// Print the normalized JSON report without sending it.
     #[arg(long)]
@@ -2016,6 +2016,11 @@ fn build_report(options: &Report) -> Result<TerminalStatusReport> {
         if let Some(pid) = options.pid {
             parsed.pid = Some(pid);
         }
+        if parsed.status.app.is_none()
+            && let Some(app) = &options.app
+        {
+            parsed.status.app = Some(app.clone());
+        }
         if parsed.ts_ms <= 0 {
             parsed.ts_ms = now_ms();
         }
@@ -2098,9 +2103,16 @@ async fn watch_command(options: Watch) -> Result<()> {
     let session_id = options
         .session_id
         .unwrap_or_else(triage::default_session_id);
+    ensure!(
+        !session_id.is_empty() && session_id.len() <= 256,
+        "session_id must be 1..=256 bytes"
+    );
     let default_app = options
         .app
         .or_else(|| triage::infer_app_from_command(program));
+    if let Some(app) = default_app.as_deref() {
+        vibeface_control::osc7501::validate_app(app)?;
+    }
     let repo = git(&cwd_text, &["rev-parse", "--show-toplevel"]).and_then(|top| {
         Path::new(&top)
             .file_name()
@@ -2109,36 +2121,49 @@ async fn watch_command(options: Watch) -> Result<()> {
     let git_branch = git(&cwd_text, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let git_head = git(&cwd_text, &["rev-parse", "HEAD"]);
     let local = options.local;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
 
-    let code = watch::run_pty_watch(program, args, &cwd, default_app, move |status| {
-        let local = LocalNode {
-            data_dir: local.data_dir.clone(),
-            node_url: local.node_url.clone(),
-        };
-        let report = TerminalStatusReport {
-            session_id: session_id.clone(),
-            turn_id: None,
-            cwd: cwd_text.clone(),
-            repo: repo.clone(),
-            git_branch: git_branch.clone(),
-            git_head: git_head.clone(),
-            pid: Some(std::process::id()),
-            ts_ms: now_ms(),
-            test: false,
-            status,
-        };
-        async move {
-            if let Ok(body) = serde_json::to_value(&report) {
-                let _ = post_local(
-                    &local,
-                    triage::OBSERVATIONS_STATUS_PATH,
-                    &body,
-                    Duration::from_secs(2),
-                )
-                .await;
+    let code = watch::run_pty_watch(
+        program,
+        args,
+        &cwd,
+        default_app,
+        move |status, child_pid| {
+            let local = LocalNode {
+                data_dir: local.data_dir.clone(),
+                node_url: local.node_url.clone(),
+            };
+            let client = client.clone();
+            let report = TerminalStatusReport {
+                session_id: session_id.clone(),
+                turn_id: None,
+                cwd: cwd_text.clone(),
+                repo: repo.clone(),
+                git_branch: git_branch.clone(),
+                git_head: git_head.clone(),
+                pid: Some(child_pid),
+                ts_ms: now_ms(),
+                test: false,
+                status,
+            };
+            async move {
+                if let Ok(body) = serde_json::to_value(&report) {
+                    let _ = post_local_with_client(
+                        &client,
+                        &local,
+                        triage::OBSERVATIONS_STATUS_PATH,
+                        &body,
+                    )
+                    .await;
+                }
             }
-        }
-    })
+        },
+    )
     .await?;
     if code != 0 {
         return Err(CliExitCode(code).into());
@@ -2156,15 +2181,25 @@ async fn triage_post(local: &LocalNode, mut body: Value) -> Result<()> {
 }
 
 async fn post_local(local: &LocalNode, path: &str, body: &Value, total: Duration) -> Result<Value> {
-    let credential = vibeface_control::LocalHttpCredential::read(&local.data_dir)?;
-    let url = origin(local.node_url.as_deref().unwrap_or(&credential.origin))?;
-    credential.require_origin(&url)?;
-    let response = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .timeout(total)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .build()?
+        .build()?;
+    post_local_with_client(&client, local, path, body).await
+}
+
+async fn post_local_with_client(
+    client: &reqwest::Client,
+    local: &LocalNode,
+    path: &str,
+    body: &Value,
+) -> Result<Value> {
+    let credential = vibeface_control::LocalHttpCredential::read(&local.data_dir)?;
+    let url = origin(local.node_url.as_deref().unwrap_or(&credential.origin))?;
+    credential.require_origin(&url)?;
+    let response = client
         .post(url.join(path.trim_start_matches('/'))?)
         .bearer_auth(credential.capability)
         .json(body)

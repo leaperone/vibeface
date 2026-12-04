@@ -745,7 +745,7 @@ impl Runtime {
     /// `vibeface report`. Updates live `SessionDigest` for every valid state and forwards
     /// actionable states (`blocked`, `done`, `error`) into triage without ever blocking the caller.
     pub(crate) async fn ingest_terminal_status(
-        &self,
+        self: &Arc<Self>,
         report: TerminalStatusReport,
     ) -> Result<Value> {
         report.validate()?;
@@ -777,7 +777,7 @@ impl Runtime {
                     }
                 }
                 ProgramState::Done | ProgramState::Error => {
-                    if !entry.in_cycle {
+                    if !entry.in_cycle && !same {
                         entry.cycle = entry.cycle.saturating_add(1);
                     }
                     entry.in_cycle = false;

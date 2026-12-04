@@ -82,6 +82,12 @@ impl From<ReportBlockKind> for BlockKind {
 /// (`\x1b]7501;state=done:app=claude\x1b\\` or BEL-terminated).
 pub fn parse_osc_input(raw: &str) -> Result<ProgramStatus> {
     let trimmed = raw.trim();
+    if trimmed.starts_with("\x1b]7501;") && trimmed.len() > osc7501::MAX_SEQUENCE_BYTES {
+        bail!(
+            "OSC 7501 sequence exceeds {} bytes",
+            osc7501::MAX_SEQUENCE_BYTES
+        );
+    }
     let payload = if let Some(rest) = trimmed.strip_prefix("\x1b]7501;") {
         rest.strip_suffix("\x1b\\")
             .or_else(|| rest.strip_suffix('\x07'))

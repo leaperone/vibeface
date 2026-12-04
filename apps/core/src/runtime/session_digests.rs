@@ -398,7 +398,10 @@ impl Runtime {
     }
 
     /// Maps an OSC 7501 terminal status report directly into a `SessionDigest` update.
-    pub(super) async fn record_terminal_status_digest(&self, report: &TerminalStatusReport) {
+    pub(super) async fn record_terminal_status_digest(
+        self: &Arc<Self>,
+        report: &TerminalStatusReport,
+    ) {
         if report.session_id.is_empty() || report.test {
             return;
         }
@@ -413,12 +416,10 @@ impl Runtime {
         let workspace_label =
             (!report.cwd.is_empty()).then(|| workspace_label_from_cwd(&report.cwd, &roots));
 
-        let first_line = report
-            .status
-            .title
-            .as_deref()
-            .or(report.status.msg.as_deref())
-            .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+        let first_line = [report.status.title.as_deref(), report.status.msg.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
             .map(str::to_owned);
         let (status, blockers, clear_blockers) = match report.status.state {
             ProgramState::Working => (SessionDigestStatus::Running, None, true),
@@ -465,7 +466,7 @@ impl Runtime {
             updated_at_ms: now_ms(),
             ..Default::default()
         };
-        let _ = self.record_session_digest_local(&network, update).await;
+        let _ = self.record_session_digest(&network, update).await;
     }
 
     /// Maps an `AgentObservation` directly into a `SessionDigest` update.

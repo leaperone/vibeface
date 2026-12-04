@@ -763,7 +763,7 @@ fn check_local_setup(site: &Site, headers: &HeaderMap, peer: IpAddr) -> ApiResul
     Ok(())
 }
 
-/// Hooks and `vibeface triage` run as local processes: a loopback peer, and no `Origin`, so no web page can post.
+/// Terminal observations and `vibeface triage` run as local processes: a loopback peer, and no `Origin`, so no web page can post.
 fn check_hook(headers: &HeaderMap, peer: IpAddr) -> ApiResult<()> {
     if !peer.is_loopback()
         || headers.contains_key(header::ORIGIN)

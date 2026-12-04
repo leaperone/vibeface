@@ -254,7 +254,7 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_app(app: &str) -> Result<()> {
+pub fn validate_app(app: &str) -> Result<()> {
     ensure!(
         !app.is_empty() && app.len() <= MAX_APP_BYTES,
         "OSC 7501 `app` must be 1..={MAX_APP_BYTES} bytes"
@@ -388,7 +388,10 @@ pub fn format_sequence(status: &ProgramStatus) -> Result<String> {
 pub struct Osc7501Scanner {
     mode: ScanMode,
     buf: Vec<u8>,
+    probe_hold: Vec<u8>,
 }
+
+const QUERY_PREFIX: &[u8] = b"\x1b]7501;?";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum ScanMode {
@@ -409,94 +412,169 @@ impl Osc7501Scanner {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<ScannerEvent> {
         let mut events = Vec::new();
         for &byte in bytes {
-            match self.mode {
-                ScanMode::Ground => {
-                    if byte == 0x1b {
-                        self.mode = ScanMode::Esc;
-                    }
-                }
-                ScanMode::Esc => match byte {
-                    b']' => {
-                        self.buf.clear();
-                        self.mode = ScanMode::Osc;
-                    }
-                    b'c' => {
-                        // Full terminal reset (RIS).
-                        events.push(ScannerEvent::EphemeralClear);
-                        self.mode = ScanMode::Ground;
-                    }
-                    0x1b => {
-                        self.mode = ScanMode::Esc;
-                    }
-                    _ => {
-                        self.mode = ScanMode::Ground;
-                    }
-                },
-                ScanMode::Osc => match byte {
-                    0x07 => {
-                        // Terminated by BEL; sequence length is `ESC ]` (2) + buf + BEL (1).
-                        self.finish_osc(1, &mut events);
-                        self.mode = ScanMode::Ground;
-                    }
-                    0x1b => {
-                        self.mode = ScanMode::OscEsc;
-                    }
-                    _ => {
-                        // Maximum OSC interior length before terminator is MAX_SEQUENCE_BYTES - 3.
-                        if self.buf.len() < MAX_SEQUENCE_BYTES - 3 {
-                            self.buf.push(byte);
-                        } else {
-                            self.buf.clear();
-                            self.mode = ScanMode::OscOverflow;
-                        }
-                    }
-                },
-                ScanMode::OscEsc => match byte {
-                    b'\\' => {
-                        // Terminated by ST (`ESC \`); sequence length is `ESC ]` (2) + buf + ST (2).
-                        self.finish_osc(2, &mut events);
-                        self.mode = ScanMode::Ground;
-                    }
-                    b']' => {
-                        // Aborted previous OSC and started a new one.
-                        self.buf.clear();
-                        self.mode = ScanMode::Osc;
-                    }
-                    b'c' => {
-                        self.buf.clear();
-                        events.push(ScannerEvent::EphemeralClear);
-                        self.mode = ScanMode::Ground;
-                    }
-                    0x1b => {
-                        self.buf.clear();
-                        self.mode = ScanMode::Esc;
-                    }
-                    _ => {
-                        self.buf.clear();
-                        self.mode = ScanMode::Ground;
-                    }
-                },
-                ScanMode::OscOverflow => match byte {
-                    0x07 => self.mode = ScanMode::Ground,
-                    0x1b => self.mode = ScanMode::OscOverflowEsc,
-                    _ => {}
-                },
-                ScanMode::OscOverflowEsc => match byte {
-                    b'\\' => self.mode = ScanMode::Ground,
-                    b']' => {
-                        self.buf.clear();
-                        self.mode = ScanMode::Osc;
-                    }
-                    b'c' => {
-                        events.push(ScannerEvent::EphemeralClear);
-                        self.mode = ScanMode::Ground;
-                    }
-                    0x1b => self.mode = ScanMode::Esc,
-                    _ => self.mode = ScanMode::Ground,
-                },
-            }
+            self.step(byte, &mut events);
         }
         events
+    }
+
+    /// Scans `bytes` for OSC 7501 events while returning the passthrough bytes for the outer
+    /// terminal, stripping only `ESC ] 7501 ; ? ST` capability queries that the wrapper answers
+    /// directly (preventing duplicate replies when nested inside an OSC 7501-capable terminal).
+    pub fn feed_passthrough(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<ScannerEvent>) {
+        let mut passthrough = Vec::with_capacity(bytes.len());
+        let mut events = Vec::new();
+        for &byte in bytes {
+            self.step(byte, &mut events);
+            self.filter_probe_byte(byte, &mut passthrough);
+        }
+        (passthrough, events)
+    }
+
+    /// Flushes any trailing partial prefix bytes buffered by `feed_passthrough` on EOF.
+    pub fn flush_passthrough(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.probe_hold)
+    }
+
+    fn filter_probe_byte(&mut self, byte: u8, out: &mut Vec<u8>) {
+        let held = self.probe_hold.len();
+        if held == 0 {
+            if byte == 0x1b {
+                self.probe_hold.push(byte);
+            } else {
+                out.push(byte);
+            }
+        } else if held < QUERY_PREFIX.len() {
+            if byte == QUERY_PREFIX[held] {
+                self.probe_hold.push(byte);
+            } else {
+                out.extend_from_slice(&self.probe_hold);
+                self.probe_hold.clear();
+                if byte == 0x1b {
+                    self.probe_hold.push(byte);
+                } else {
+                    out.push(byte);
+                }
+            }
+        } else if held == QUERY_PREFIX.len() {
+            match byte {
+                0x07 => self.probe_hold.clear(),
+                0x1b => self.probe_hold.push(byte),
+                _ => {
+                    out.extend_from_slice(&self.probe_hold);
+                    self.probe_hold.clear();
+                    out.push(byte);
+                }
+            }
+        } else {
+            // `probe_hold` holds `\x1b]7501;?\x1b`.
+            match byte {
+                b'\\' => self.probe_hold.clear(),
+                b']' => {
+                    out.extend_from_slice(&self.probe_hold[..QUERY_PREFIX.len()]);
+                    self.probe_hold.clear();
+                    self.probe_hold.extend_from_slice(b"\x1b]");
+                }
+                0x1b => {
+                    out.extend_from_slice(&self.probe_hold);
+                    self.probe_hold.clear();
+                    self.probe_hold.push(0x1b);
+                }
+                _ => {
+                    out.extend_from_slice(&self.probe_hold);
+                    self.probe_hold.clear();
+                    out.push(byte);
+                }
+            }
+        }
+    }
+
+    fn step(&mut self, byte: u8, events: &mut Vec<ScannerEvent>) {
+        match self.mode {
+            ScanMode::Ground => {
+                if byte == 0x1b {
+                    self.mode = ScanMode::Esc;
+                }
+            }
+            ScanMode::Esc => match byte {
+                b']' => {
+                    self.buf.clear();
+                    self.mode = ScanMode::Osc;
+                }
+                b'c' => {
+                    // Full terminal reset (RIS).
+                    events.push(ScannerEvent::EphemeralClear);
+                    self.mode = ScanMode::Ground;
+                }
+                0x1b => {
+                    self.mode = ScanMode::Esc;
+                }
+                _ => {
+                    self.mode = ScanMode::Ground;
+                }
+            },
+            ScanMode::Osc => match byte {
+                0x07 => {
+                    // Terminated by BEL; sequence length is `ESC ]` (2) + buf + BEL (1).
+                    self.finish_osc(1, events);
+                    self.mode = ScanMode::Ground;
+                }
+                0x1b => {
+                    self.mode = ScanMode::OscEsc;
+                }
+                _ => {
+                    // Maximum OSC interior length before terminator is MAX_SEQUENCE_BYTES - 3.
+                    if self.buf.len() < MAX_SEQUENCE_BYTES - 3 {
+                        self.buf.push(byte);
+                    } else {
+                        self.buf.clear();
+                        self.mode = ScanMode::OscOverflow;
+                    }
+                }
+            },
+            ScanMode::OscEsc => match byte {
+                b'\\' => {
+                    // Terminated by ST (`ESC \`); sequence length is `ESC ]` (2) + buf + ST (2).
+                    self.finish_osc(2, events);
+                    self.mode = ScanMode::Ground;
+                }
+                b']' => {
+                    // Aborted previous OSC and started a new one.
+                    self.buf.clear();
+                    self.mode = ScanMode::Osc;
+                }
+                b'c' => {
+                    self.buf.clear();
+                    events.push(ScannerEvent::EphemeralClear);
+                    self.mode = ScanMode::Ground;
+                }
+                0x1b => {
+                    self.buf.clear();
+                    self.mode = ScanMode::Esc;
+                }
+                _ => {
+                    self.buf.clear();
+                    self.mode = ScanMode::Ground;
+                }
+            },
+            ScanMode::OscOverflow => match byte {
+                0x07 => self.mode = ScanMode::Ground,
+                0x1b => self.mode = ScanMode::OscOverflowEsc,
+                _ => {}
+            },
+            ScanMode::OscOverflowEsc => match byte {
+                b'\\' => self.mode = ScanMode::Ground,
+                b']' => {
+                    self.buf.clear();
+                    self.mode = ScanMode::Osc;
+                }
+                b'c' => {
+                    events.push(ScannerEvent::EphemeralClear);
+                    self.mode = ScanMode::Ground;
+                }
+                0x1b => self.mode = ScanMode::Esc,
+                _ => self.mode = ScanMode::Ground,
+            },
+        }
     }
 
     fn finish_osc(&mut self, terminator_bytes: usize, events: &mut Vec<ScannerEvent>) {
@@ -753,5 +831,72 @@ mod tests {
         assert_eq!(infer_provider(Some("cursor")), Provider::Cursor);
         assert_eq!(infer_provider(Some("terraform")), Provider::Codex);
         assert_eq!(infer_provider(None), Provider::Codex);
+    }
+
+    #[test]
+    fn strict_base64_and_unknown_report_fields_are_enforced() {
+        // Unpadded valid base64 decodes cleanly ("A" = "QQ", "AB" = "QUI").
+        let unpadded = parse_payload("state=done:title=QQ:msg=QUI").expect("unpadded base64");
+        assert_eq!(
+            unpadded,
+            Osc7501Frame::Status(ProgramStatus {
+                state: ProgramState::Done,
+                kind: None,
+                progress: None,
+                id: None,
+                app: None,
+                title: Some("A".into()),
+                msg: Some("AB".into()),
+            })
+        );
+        // Invalid padding and non-canonical trailing bits are rejected.
+        for bad in ["AA=", "====", "Q=Q=", "QR==", "QWF="] {
+            assert!(
+                parse_payload(&format!("state=done:msg={bad}")).is_none(),
+                "must reject invalid base64 `{bad}`"
+            );
+        }
+        // Forged internal fields on TerminalStatusReport are rejected by deny_unknown_fields.
+        for field in ["schema_version", "event_id", "node", "host", "request_id"] {
+            let json = serde_json::json!({
+                "session_id": "s1",
+                "cwd": "/tmp",
+                "status": {"state": "done", "app": "claude"},
+                field: "forged"
+            });
+            assert!(
+                serde_json::from_value::<TerminalStatusReport>(json).is_err(),
+                "must reject unknown field `{field}`"
+            );
+        }
+    }
+
+    #[test]
+    fn passthrough_strips_only_capability_queries_across_chunk_splits() {
+        let mut scanner = Osc7501Scanner::new();
+        let stream = concat!(
+            "\x1b[32mhi\x1b[0m",
+            "\x1b]7501;?\x07",
+            "mid",
+            "\x1b]7501;state=working:app=claude\x1b\\",
+            "\x1b]7501;?\x1b\\",
+            "end"
+        );
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        for chunk in stream.as_bytes().chunks(3) {
+            let (pass, ev) = scanner.feed_passthrough(chunk);
+            out.extend_from_slice(&pass);
+            events.extend(ev);
+        }
+        out.extend_from_slice(&scanner.flush_passthrough());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\x1b[32mhi\x1b[0mmid\x1b]7501;state=working:app=claude\x1b\\end"
+        );
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], ScannerEvent::Query);
+        assert!(matches!(events[1], ScannerEvent::Status(_)));
+        assert_eq!(events[2], ScannerEvent::Query);
     }
 }

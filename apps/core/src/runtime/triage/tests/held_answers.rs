@@ -212,16 +212,70 @@ async fn terminal_osc_7501_status_updates_digests_and_queues_actionable_transiti
             ))
             .await?;
         assert_eq!(done["status"], "accepted");
+        let dup_done = node
+            .ingest_terminal_status(report(
+                ProgramState::Done,
+                None,
+                Some("Tests passed"),
+                Some("All 12 tests passed."),
+            ))
+            .await?;
+        assert_eq!(
+            dup_done["status"], "duplicate",
+            "retrying an identical Done status without turn_id must not advance the cycle"
+        );
+        // A new Working -> Done cycle with the same text must queue as a fresh turn.
+        let working_again = node
+            .ingest_terminal_status(report(
+                ProgramState::Working,
+                None,
+                Some("Running tests"),
+                None,
+            ))
+            .await?;
+        assert_eq!(working_again["status"], "recorded");
+        let done_again = node
+            .ingest_terminal_status(report(
+                ProgramState::Done,
+                None,
+                Some("Tests passed"),
+                Some("All 12 tests passed."),
+            ))
+            .await?;
+        assert_eq!(done_again["status"], "accepted");
+        // Repeated Error without turn_id must also deduplicate.
+        let err_first = node
+            .ingest_terminal_status(report(
+                ProgramState::Error,
+                None,
+                Some("Build failed"),
+                Some("compile error"),
+            ))
+            .await?;
+        assert_eq!(err_first["status"], "accepted");
+        let err_dup = node
+            .ingest_terminal_status(report(
+                ProgramState::Error,
+                None,
+                Some("Build failed"),
+                Some("compile error"),
+            ))
+            .await?;
+        assert_eq!(err_dup["status"], "duplicate");
         let events = node.triage_command(json!({"action":"events"})).await?["events"]
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 4);
         assert_eq!(events[0]["source"], "terminal");
         assert_eq!(events[0]["agent"], "claude");
         assert_eq!(events[0]["event"], "needs_input");
         assert_eq!(events[1]["event"], "turn_end");
         assert_eq!(events[1]["status"], "completed");
+        assert_eq!(events[2]["event"], "turn_end");
+        assert_eq!(events[2]["status"], "completed");
+        assert_eq!(events[3]["event"], "turn_end");
+        assert_eq!(events[3]["status"], "failed");
 
         let cleared = node
             .ingest_terminal_status(report(ProgramState::Clear, None, None, None))

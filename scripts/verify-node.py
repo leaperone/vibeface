@@ -3035,7 +3035,7 @@ def triage_checks(run, workspace, a, network, passed):
         a.client.request("/api/decision", decision, origin=False, headers=bearer, status=401)
         log = (a.directory / "process.log").read_text(errors="replace")
         require(secret not in log and tokens["token"] not in log, "logs carry neither the webhook secret nor the token")
-        passed("hooks reach the Agent once; questions go to the owning chat and a signed, retried webhook; answers return once",
+        passed("terminal observations reach the Agent once; questions go to the owning chat and a signed, retried webhook; answers return once",
                question=question_id, webhook_deliveries=len(receiver.deliveries))
     finally:
         receiver.close()
