@@ -1,4 +1,4 @@
-/target/
+/target
 /.artifacts/
 apps/www/.artifacts/
 apps/www/.source/
