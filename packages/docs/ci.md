@@ -295,7 +295,7 @@ Rust 缓存命中不表示当前 workspace 无需编译。每次仍由 Cargo 核
 
 当前 pinned `rust-cache` 主要保存第三方依赖，未启用 `cache-workspace-crates`。单独打开该选项仍不能保证新 checkout 复用本项目产物：Cargo 会因源码文件时间更新而重编，而且精确命中的不可变缓存不会追加保存。这里保留现有配置，不通过改写源码时间绕过 Cargo 的失效检查。
 
-macOS 与 iOS 发布构建运行在 Hayabuild，PR 不使用 Hayabuild。iOS 的 Rust xcframework 用 `/usr/bin/xcodebuild` 生成，因为 Hayabuild 的 xcodebuild shim 会给 `-create-xcframework` 加上 `-derivedDataPath`；archive 仍经 shim 使用其 DerivedData 缓存。Hayabuild 的 job 在一次性 VM 中运行，`$CI_CACHE_DIR` 是每台 Mac 持久的 virtio-fs 共享目录，rustc 与 rustup 直接在其中工作会失败。`hayabuild-cargo-cache` 动作因此在 VM 本地盘编译，构建前从共享目录解开按 rustc 版本命名的 `target/` 包，上传制品后删除本项目 crate 的产物再写回。保存步骤只在 main 与 Tag 运行，但本仓库任何在 Hayabuild 上运行的 job 都能写该目录，签名发布因此信任同仓库分支。包超过 8 GB 时丢弃重建。Hayabuild 上不使用 rust-cache。缓存按 Mac 各存一份，落到新 Mac 时冷构建一次。
+macOS 与 iOS 发布构建运行在 Hayabuild，PR 不使用 Hayabuild。iOS 的 Rust xcframework 用 `/usr/bin/xcodebuild` 生成，因为 Hayabuild 的 xcodebuild shim 会给 `-create-xcframework` 加上 `-derivedDataPath`；archive 仍经 shim 使用其 DerivedData 缓存。Hayabuild 的 job 在一次性 VM 中运行，`$CI_CACHE_DIR` 是账号专属、按仓库区分、跨 job 保留的本地 APFS 缓存盘。`hayabuild-cargo-cache` 动作在 setup-rust 之前把 `CARGO_HOME`、`RUSTUP_HOME` 放到该盘，并把仓库的 `target` 链接到盘上按构建类型命名的目录，工具链、依赖和产物都直接复用；目录超过 20 GB 时清空重建。本仓库任何在 Hayabuild 上运行的 job 都会写该目录，签名发布因此信任同仓库分支。Hayabuild 上不使用 rust-cache。缓存按 Mac 各存一份，同一账号并发的第二个 job 也用另一块盘，这两种情况首次冷构建。
 
 Android 使用官方 Gradle 缓存动作和 Gradle build cache，保留 `arm64-v8a` 与 `x86_64` 的 release 构建。手动运行可以写入其 Git ref 的缓存。缓存命中仍需执行原构建和制品检查，不能替代本次提交的验收。
 
