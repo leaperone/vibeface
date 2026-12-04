@@ -29,7 +29,10 @@ where
     use std::io::{IsTerminal, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
     use tokio::sync::Notify;
     use vibeface_control::osc7501::{CAPABILITY_REPLY, Osc7501Scanner, ProgramState, ScannerEvent};
 
@@ -276,7 +279,10 @@ where
         .spawn()
         .with_context(|| format!("failed to start `{program}`"))?;
     let child_pid = child.id();
-    // Drop the parent's slave FD immediately so reading master sees EOF when child exits.
+    // Drop `command` (which still holds `Stdio::from(slave_{in,out,err})`) and `slave_fd`
+    // immediately so the parent holds zero PTY slave descriptors and Linux PTY reads see EIO
+    // as soon as the child exits.
+    drop(command);
     drop(slave_fd);
 
     let queue = StatusQueue::new();
@@ -371,7 +377,9 @@ where
     let query_writer = master_writer.clone();
     let queue_out = queue.clone();
     let default_app_out = default_app.clone();
-    let (output_done_tx, output_done_rx) = tokio::sync::oneshot::channel::<bool>();
+    let ephemeral_flag = Arc::new(AtomicBool::new(false));
+    let ephemeral_out = ephemeral_flag.clone();
+    let (output_done_tx, output_done_rx) = tokio::sync::oneshot::channel::<()>();
     // Use an OS thread rather than `spawn_blocking` so an orphaned background daemon holding
     // the PTY slave FD cannot block Tokio `Runtime::drop()` after the child exits.
     std::thread::spawn(move || {
@@ -379,7 +387,6 @@ where
         let mut stdout = std::io::stdout();
         let mut scanner = Osc7501Scanner::new();
         let mut buf = [0u8; 8192];
-        let mut ephemeral_active = false;
         loop {
             match master.read(&mut buf) {
                 Ok(0) => break,
@@ -401,12 +408,11 @@ where
                                 if status.app.is_none() {
                                     status.app = default_app_out.clone();
                                 }
-                                ephemeral_active = status.state.is_ephemeral();
+                                ephemeral_out.store(status.state.is_ephemeral(), Ordering::Release);
                                 queue_out.push(status);
                             }
                             ScannerEvent::EphemeralClear => {
-                                if ephemeral_active {
-                                    ephemeral_active = false;
+                                if ephemeral_out.swap(false, Ordering::AcqRel) {
                                     queue_out.push(ProgramStatus {
                                         state: ProgramState::Clear,
                                         kind: None,
@@ -431,7 +437,7 @@ where
             let _ = stdout.write_all(&trailing);
             let _ = stdout.flush();
         }
-        let _ = output_done_tx.send(ephemeral_active);
+        let _ = output_done_tx.send(());
     });
 
     let exit_status = tokio::task::spawn_blocking(move || child.wait()).await??;
@@ -439,11 +445,8 @@ where
     drop(_signal_guard);
     // Bound post-exit output drain so orphaned background daemons holding the PTY slave cannot
     // trap the user's terminal in raw mode indefinitely.
-    let ephemeral_active =
-        match tokio::time::timeout(std::time::Duration::from_millis(500), output_done_rx).await {
-            Ok(Ok(active)) => active,
-            _ => true,
-        };
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), output_done_rx).await;
+    let ephemeral_active = ephemeral_flag.load(Ordering::Acquire);
     if let Ok(mut guard) = raw_guard.lock() {
         let _ = guard.take();
     }
