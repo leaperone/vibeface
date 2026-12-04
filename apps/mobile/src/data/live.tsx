@@ -14,7 +14,7 @@ import { mainConversationAttention } from '@vibeface/client/workspace/home.ts'
 import { inboxItems, waitingItems, type InboxItem } from '@vibeface/client/workspace/inbox.ts'
 import { addressName, deviceOnline, entryLabel } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness, parsePendingMessage } from '@vibeface/client/workspace/model.ts'
-import { pendingOnTheWay, presenceTicks, replyConnection, replyPresence } from '@vibeface/client/chat/presence.ts'
+import { latestAssistantTime, pendingOnTheWay, presenceTicks, replyConnection, replyPresence } from '@vibeface/client/chat/presence.ts'
 import type { PendingMessage } from '@vibeface/client/chat/types.ts'
 import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 import { notificationBadgeCount, notificationPreferences, notificationUnreadCounts, watchNotificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
@@ -206,8 +206,13 @@ function Live({ children }: { children: ReactNode }) {
   // Only what the clock alone can change keeps it running, so a long queue hold does not re-render the workspace every few seconds.
   // It only redraws: each render reads the time itself, so a reading taken while the clock was off never decides a phase.
   const awaited = data?.messages.at(-1)
-  useNow(5000, Boolean(data && conversationId && presenceTicks({
-    conversationId, newestSent: awaited?.role === 'user' && !awaited.answers ? awaited : null, jobs: data.scheduler?.jobs ?? [], progress: shared.liveProgress, now: Date.now(),
+  const mainPending = conversationId ? shared.pendingMessages.filter((item) => item.conversation_id === conversationId && item.target.kind === 'bot_main') : []
+  const onTheWay = data ? pendingOnTheWay(mainPending, data.messages) : []
+  const latestAssistantAt = latestAssistantTime(data?.messages)
+  const sentAt = (id: string) => data?.messages.find((message) => message.message_id === id)?.created_at_ms
+  useNow(5000, Boolean(data && shared.dataOrigin === 'network' && conversationId && presenceTicks({
+    conversationId, pending: onTheWay, newestSent: awaited?.role === 'user' && !awaited.answers ? awaited : null,
+    jobs: data.scheduler?.jobs ?? [], progress: shared.liveProgress, works: data.works, latestAssistantAt, sentAt, now: Date.now(),
   })))
   const shown = useMemo(() => {
     if (!data || shared.dataOrigin !== 'network') return null
@@ -249,9 +254,9 @@ function Live({ children }: { children: ReactNode }) {
         && !data.messages.some((message) => message.message_id === job.reply_message_id) && messages.some((message) => message.message_id === job.message_id)),
       // As on the web: a question waiting on the person is the status, and a reply already shown ends the wait.
       presence: handedOver || data.questions.some((question) => awaitsAnswer(question, answered, folded.answers)) ? null : replyPresence({
-        conversationId, pending: pendingOnTheWay(pending, data.messages),
-        newestSent: newest?.role === 'user' && !newest.answers ? newest : null, jobs, progress: shared.liveProgress, now: Date.now(),
-        sentAt: (id) => data.messages.find((message) => message.message_id === id)?.created_at_ms,
+        conversationId, pending: onTheWay,
+        newestSent: newest?.role === 'user' && !newest.answers ? newest : null, jobs, progress: shared.liveProgress,
+        works: data.works, latestAssistantAt, sentAt, now: Date.now(),
         connection: replyConnection(shared.connectionOnline, data.scheduler?.remote?.reachable),
       }),
       stoppable: Boolean(stopJob && shared.writable),

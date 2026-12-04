@@ -7,7 +7,7 @@ import { withUniwind } from 'uniwind'
 import { failureText, replyFailure } from '@vibeface/client/lib/errors.ts'
 import { ActionButton } from '@/components/action'
 import { BotFace, type FaceBot } from '@/components/bot-face'
-import { PresenceClock, usePresenceAnnouncement } from '@/features/chat/presence'
+import { BreathingText, PresenceClock, usePresenceAnnouncement } from '@/features/chat/presence'
 import type { ReplyPresence } from '@vibeface/client/chat/presence.ts'
 import { MessageBubble } from '@/components/arc/chat'
 import { Icon } from '@/components/arc/icon'
@@ -101,9 +101,17 @@ export const Message = memo(function Message({ message, bot, time: shown, took, 
     {message.text ? <Hold choose={message.state !== 'streaming' ? choose : null}><View accessibilityLiveRegion={message.state === 'streaming' ? 'none' : 'polite'}><Markdown text={message.text} streaming={message.state === 'streaming'} /></View></Hold> : null}
     {attachments}
     {feedback}
-    {message.state === 'streaming' ? <View accessible accessibilityRole={activity ? 'text' : 'image'} accessibilityLiveRegion={activityLive} accessibilityLabel={activity?.label ?? '正在回复'} className="min-h-7 flex-row items-center gap-2">
-      <BotFace bot={bot} mood={offline || activity?.phase === 'unreachable' ? 'asleep' : 'replying'} size={24} />
-      {activity ? <><Text numberOfLines={2} className="shrink text-sm text-secondary">{activity.label}</Text><PresenceClock presence={activity} /></> : null}
+    {message.state === 'streaming' ? <View accessible accessibilityRole={activity ? 'text' : 'image'} accessibilityLiveRegion={activityLive} accessibilityLabel={activity ? (activity.hint ? `${activity.label}，${activity.hint}` : activity.label) : '正在回复'} className="min-h-7 flex-row items-start gap-2">
+      <View className="h-6 justify-center">
+        <BotFace bot={bot} mood={offline || activity?.phase === 'unreachable' ? 'asleep' : 'replying'} size={24} />
+      </View>
+      {activity ? <View className="min-w-0 flex-1 gap-0.5 pt-0.5">
+        <View className="flex-row items-center gap-2">
+          <BreathingText active={activity.active && !offline}>{activity.label}</BreathingText>
+          <PresenceClock presence={activity} />
+        </View>
+        {activity.hint ? <Text numberOfLines={2} className="text-xs text-secondary">{activity.hint}</Text> : null}
+      </View> : null}
     </View> : null}
     {stopped ? <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
       <View className="flex-row items-center gap-1"><Icon as={failed ? CircleX : CirclePause} className={failed ? 'text-danger' : 'text-muted'} /><Text className={failed ? 'text-sm text-danger' : 'text-sm text-muted'}>{stopped}</Text></View>
