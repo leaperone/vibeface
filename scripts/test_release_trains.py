@@ -84,7 +84,17 @@ class ReleaseTrains(unittest.TestCase):
     def test_coordinator_changes_do_not_rebuild_applications(self):
         self.assert_changed_inputs('scripts/hourly.py', set())
 
-    def test_coordinator_never_schedules_the_website(self):
+    def test_core_coordinator_never_schedules_clients_or_website(self):
+        with (patch.object(hourly, 'require_coordinator_context'),
+              patch.object(release_context, 'git'),
+              patch.object(hourly, 'green_main', return_value='a' * 40),
+              patch.object(hourly, 'latest_release_tags', return_value={}) as latest,
+              patch.object(hourly, 'reconcile_app', return_value={'status': 'unchanged'}) as reconcile,
+              patch('sys.stdout', new_callable=StringIO)):
+            result = hourly.run_hourly(datetime.fromisoformat('2026-11-18T02:17:00Z'))
+        self.assertEqual(result, {'core': {'status': 'unchanged'}})
+        latest.assert_called_once_with(('core',))
+        reconcile.assert_called_once_with('core', 'a' * 40, '2026111802', {}, None)
         with self.assertRaisesRegex(ValueError, 'no scheduled release'):
             hourly.reconcile_app('www', 'a' * 40, '2026111802', {}, None)
 
@@ -252,7 +262,7 @@ class ReleaseTrains(unittest.TestCase):
 
                 def observe(app, tag, source):
                     self.assertEqual(tag, newest.get(app, f'{app}-v{version}'))
-                    self.assertEqual(source, core['source_commit'] if app == 'core' else base)
+                    self.assertEqual(source, base)
                     attempts[app] = attempts.get(app, 0) + 1
                     return [{'status': 'completed' if attempts[app] > 1 else 'in_progress',
                              'conclusion': 'failure' if app == failed_app else 'success',
@@ -300,7 +310,7 @@ class ReleaseTrains(unittest.TestCase):
                     else:
                         result = hourly.run_clients()
                         self.assertEqual({app: outcome['status'] for app, outcome in result.items()},
-                                         {'core': 'unchanged'} | {app: 'released' for app in ('app', 'cli', 'desktop', 'mobile')})
+                                         {app: 'released' for app in ('app', 'cli', 'desktop', 'mobile')})
                 green.assert_called_once_with(cutoff)
                 latest.assert_called_once_with(('core', 'app', 'cli', 'desktop', 'mobile'), core_cutoff=cutoff)
                 consumers = {None: ['cli', 'desktop'], 'app': [], 'cli': ['desktop']}

@@ -1,4 +1,4 @@
-name: Release / Daily
+name: Release / Clients Daily
 on:
   schedule:
     - cron: '0 18 * * *'
