@@ -317,6 +317,10 @@ impl CodexClient {
         self.cache.read().await.snapshot()
     }
 
+    pub async fn connection_state(&self) -> Value {
+        self.cache.read().await.connection.clone()
+    }
+
     /// What the web shows: connection, each thread's status, plan, reasoning summary and token
     /// usage, and rate limits. Commands, output, diffs and changed files stay out.
     pub async fn status(&self) -> Value {
@@ -484,6 +488,8 @@ const TEXT_LIMIT: usize = 16_384;
 const VALUE_LIMIT: usize = 16_384;
 const ITEM_LIMIT: usize = 200;
 const RING_LIMIT: usize = 20;
+const THREAD_LIMIT: usize = 1_024;
+const HIDDEN_LIMIT: usize = 128;
 const THREAD_CACHE_LIMIT: usize = 1024;
 
 /// Large payloads (audio, long output) are kept as a marker so the state stays small.
@@ -629,6 +635,19 @@ impl Default for Cache {
 }
 
 impl Cache {
+    fn bounded_insert(map: &mut BTreeMap<String, Value>, key: String, value: Value) {
+        if !map.contains_key(&key) && map.len() >= HIDDEN_LIMIT { map.pop_first(); }
+        map.insert(key, value);
+    }
+    fn evict_threads(&mut self) {
+        while self.threads.len() > THREAD_LIMIT {
+            let Some(id) = self.threads.iter().filter(|(_, state)| {
+                matches!(state.status["type"].as_str(), Some("notLoaded" | "idle" | "unknown")) && state.active_turn.is_none()
+            }).min_by_key(|(_, state)| state.updated_at_ms).map(|(id, _)| id.clone())
+            .or_else(|| self.threads.keys().next().cloned()) else { break };
+            self.threads.remove(&id);
+        }
+    }
     fn trim_threads(&mut self) {
         while self.threads.len() > THREAD_CACHE_LIMIT {
             let Some(oldest) = self
@@ -740,7 +759,7 @@ impl Cache {
                 );
             }
             (Some(Category::Output), None) => {
-                self.hidden.insert(method.into(), bounded(params));
+                Self::bounded_insert(&mut self.hidden, method.into(), bounded(params));
             }
             (_, None) if method == "thread/started" => {}
             (_, None) => {
@@ -752,6 +771,7 @@ impl Cache {
             self.observe_thread(&params["thread"]);
         }
         let Some(id) = thread else {
+            self.evict_threads();
             return;
         };
         let state = self.threads.entry(id.into()).or_default();
@@ -769,7 +789,7 @@ impl Cache {
             "thread/settings/updated" => state.settings = bounded(&params["threadSettings"]),
             "thread/goal/updated" => state.goal = bounded(&params["goal"]),
             "thread/goal/cleared" => state.goal = Value::Null,
-            "thread/tokenUsage/updated" => state.token_usage = params["tokenUsage"].clone(),
+            "thread/tokenUsage/updated" => state.token_usage = bounded(&params["tokenUsage"]),
             "turn/started" => {
                 state.status = json!({"type":"active","activeFlags":[]});
                 state.begin_turn(&params["turn"]);
@@ -814,7 +834,7 @@ impl Cache {
                 }
             }
             "turn/diff/updated" => {
-                state.hidden.insert("diff".into(), bounded(&params["diff"]));
+                Self::bounded_insert(&mut state.hidden, "diff".into(), bounded(&params["diff"]));
             }
             method if methods::category(method) == Some(Category::Output) => {
                 if let (Some(id), Some(delta)) = (item_id, params["delta"].as_str()) {
@@ -823,7 +843,7 @@ impl Cache {
                         delta,
                     );
                 } else {
-                    state.hidden.insert(method.into(), bounded(params));
+                    Self::bounded_insert(&mut state.hidden, method.into(), bounded(params));
                 }
             }
             method
@@ -858,6 +878,7 @@ impl Cache {
                 state.events.insert(method.into(), bounded(params));
             }
         }
+        self.evict_threads();
         self.trim_threads();
     }
 }

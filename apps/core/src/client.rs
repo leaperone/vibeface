@@ -33,7 +33,7 @@ use std::{
     num::NonZeroU32,
     path::Path,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -67,6 +67,9 @@ const FORWARD_DIAL_TIMEOUT: Duration = Duration::from_secs(7);
 const QUEUE_NOTICE: Duration = Duration::from_secs(2);
 /// What a waiting browser may send before its turn: its first handshake message.
 const QUEUED_FRAMES: usize = 4;
+/// All browser, CLI, and forwarded client sessions share one process-wide budget.
+pub(crate) static CLIENT_SOCKETS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(crate::api::MAX_CLIENT_SOCKETS)));
 /// Sessions from devices that are not members yet (joining, recovering) share a few slots and
 /// close after `GUEST_LIFETIME`, longer than an invite lives.
 static GUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
@@ -522,13 +525,19 @@ async fn relay_frames(
     let mut pace = rate.map(|rate| Pace::new(rate, Instant::now()));
     loop {
         let (frame, to_target) = tokio::select! {
-            frame = client.next() => match frame {
+            frame = tokio::time::timeout(IDLE_TIMEOUT, client.next()) => match frame {
+                Err(_) => return Err(anyhow!("forwarded client read timed out")),
+                Ok(frame) => match frame {
                 Some(Ok(Message::Close(_))) | None => return Ok(()),
                 Some(frame) => (frame?, true),
+                },
             },
-            frame = target.next() => match frame {
+            frame = tokio::time::timeout(IDLE_TIMEOUT, target.next()) => match frame {
+                Err(_) => return Err(anyhow!("forwarded target read timed out")),
+                Ok(frame) => match frame {
                 None => return Ok(()),
                 Some(frame) => (frame?, false),
+                },
             },
         };
         if let Some(pace) = &mut pace {
@@ -543,9 +552,13 @@ async fn relay_frames(
             }
         }
         if to_target {
-            target.send(frame).await?;
+            tokio::time::timeout(CALL_TIMEOUT, target.send(frame))
+                .await
+                .context("forwarded client write timed out")??;
         } else {
-            client.send(frame).await?;
+            tokio::time::timeout(CALL_TIMEOUT, client.send(frame))
+                .await
+                .context("forwarded client write timed out")??;
         }
     }
 }
@@ -579,7 +592,11 @@ impl Pace {
 
 /// The target side of `vibeface/client/1`: each stream is one forwarded client session.
 pub async fn serve_forwarded(node: Arc<Runtime>, connection: Connection) -> Result<()> {
-    while let Ok((send, recv)) = connection.accept_bi().await {
+    while let Ok((mut send, recv)) = connection.accept_bi().await {
+        let Ok(permit) = CLIENT_SOCKETS.clone().try_acquire_owned() else {
+            let _ = send.reset(0u32.into());
+            continue;
+        };
         let node = node.clone();
         let transport = SessionTransport::Quic(connection.clone());
         tokio::spawn(async move {
@@ -588,6 +605,7 @@ pub async fn serve_forwarded(node: Arc<Runtime>, connection: Connection) -> Resu
             {
                 tracing::debug!(%error, "forwarded client session closed");
             }
+            drop(permit);
         });
     }
     Ok(())

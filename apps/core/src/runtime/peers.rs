@@ -15,7 +15,7 @@ use iroh::{
     endpoint::{Connection, ConnectionError},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
-use std::sync::Weak;
+use std::{io::Read, sync::Weak};
 
 mod peer_delivery;
 
@@ -1845,8 +1845,8 @@ impl Runtime {
         let records =
             tokio::task::spawn_blocking(move || crate::logging::read(&dir, &filter)).await??;
         let secrets: Vec<String> = self.relay_tokens().cloned().collect();
-        let stderr: Vec<String> = std::fs::read_to_string(self.data_dir.join("service.stderr.log"))
-            .unwrap_or_default()
+        let stderr_text = tail_file(&self.data_dir.join("service.stderr.log"), 2 * 1024 * 1024);
+        let stderr: Vec<String> = stderr_text
             .lines()
             .rev()
             .take(50)
@@ -2739,6 +2739,27 @@ impl Runtime {
         }?;
         Ok(())
     }
+}
+
+fn tail_file(path: &Path, max_bytes: u64) -> String {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(length) = file.metadata().map(|meta| meta.len()) else {
+        return String::new();
+    };
+    let start = length.saturating_sub(max_bytes);
+    if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if std::io::Read::take(file, max_bytes)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Refuses a new download once 64 objects or 256 MiB are already staged.

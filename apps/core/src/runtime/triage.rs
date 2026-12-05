@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -47,6 +48,8 @@ const HELD_INSTRUCTIONS_BYTES: usize = 2 * crate::model::MAX_INSTRUCTIONS_BYTES;
 const WORK_PROMPT_BYTES: usize = 2000;
 const SCAN_EVERY: Duration = Duration::from_secs(300);
 const SCAN_WINDOW_MS: i64 = 24 * 3600 * 1000;
+const MAX_ROLLOUT_FILES: usize = 256;
+const MAX_ROLLOUT_READ_BYTES: u64 = 32 * 1024 * 1024;
 const SEEN_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 /// The session of an App Server request that belongs to no thread.
 const NO_THREAD: &str = "app-server";
@@ -2489,7 +2492,7 @@ impl Runtime {
             .codex_sessions
             .as_ref()
             .context("codex_sessions is required")?;
-        for path in rollouts(root, now_ms() - SCAN_WINDOW_MS) {
+        for path in rollouts(root, now_ms() - SCAN_WINDOW_MS).into_iter().take(MAX_ROLLOUT_FILES) {
             let rollout = crate::crypto::digest(path.to_string_lossy().as_bytes());
             let mark: Option<usize> = {
                 let rollout = rollout.clone();
@@ -2511,15 +2514,38 @@ impl Runtime {
             {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            let Ok(metadata) = std::fs::metadata(&path) else {
                 continue;
             };
             let offset = match mark {
                 Some(mark) => mark,
-                None if modified_ms(&path) < self.triage.started_ms => text.len(),
+                None if modified_ms(&path) < self.triage.started_ms => {
+                    let end = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+                    self.store.call("triage.scan_mark", move |store| {
+                        store.connection.execute("INSERT INTO triage_scans(rollout,scanned_to) VALUES(?,?) ON CONFLICT(rollout) DO UPDATE SET scanned_to=excluded.scanned_to", params![rollout, end])?;
+                        Ok(())
+                    }).await?;
+                    continue;
+                }
                 None => 0,
             };
-            let (events, end) = triage::scan_rollout(&text, offset);
+            if metadata.len().saturating_sub(offset as u64) > MAX_ROLLOUT_READ_BYTES { continue; }
+            let Ok(mut file) = std::fs::File::open(&path) else { continue };
+            let mut metadata_bytes = Vec::new();
+            if file.by_ref().take(128 * 1024).read_to_end(&mut metadata_bytes).is_err() { continue; }
+            if file.seek(SeekFrom::Start(offset as u64)).is_err() { continue; }
+            let mut chunk = String::new();
+            if file.take(MAX_ROLLOUT_READ_BYTES).read_to_string(&mut chunk).is_err() { continue; }
+            let metadata_line = metadata_bytes.split(|byte| *byte == b'\n').next().unwrap_or_default();
+            let prefix = String::from_utf8_lossy(metadata_line);
+            let (text, local_offset) = if offset == 0 { (chunk, 0) } else {
+                let mut text = prefix.into_owned();
+                let local_offset = text.len();
+                text.push_str(&chunk);
+                (text, local_offset)
+            };
+            let (events, local_end) = triage::scan_rollout(&text, local_offset);
+            let end = offset.saturating_add(local_end.saturating_sub(local_offset));
             for event in events {
                 if let Err(error) = self.ingest_agent_event(event).await {
                     tracing::debug!(%error, "scanned turn was not triaged");

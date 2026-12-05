@@ -1231,7 +1231,7 @@ impl Runtime {
     /// connection dropped the read before an answer. An error it returns is an answer.
     async fn probe_app_server(&self) -> Option<bool> {
         let client = self.codex.client();
-        if client.status().await["connection"]["state"] != "connected" {
+        if client.connection_state().await["state"] != "connected" {
             return None;
         }
         let read = client.request("account/read", json!({"refreshToken":false}));

@@ -206,11 +206,7 @@ impl Store {
                     )
                     .optional()?
                     .context("Bot not found")?;
-                for message in self
-                    .main_messages(network, &conversation)?
-                    .into_iter()
-                    .take(2048)
-                {
+                for message in self.main_messages(network, &conversation)? {
                     let event = log::event_from(&self.connection, network, &message.event_hash)?
                         .context("message event not found")?;
                     candidates.push((
@@ -241,7 +237,7 @@ impl Store {
                     MessageSearchScope::BotMain { .. } => unreachable!(),
                 };
                 for (rank, event) in
-                    self.workspace_history_events_limited(network, channel, task, None, 4096)?
+                    self.workspace_history_events_limited(network, channel, task, None, usize::MAX)?
                 {
                     let (message_id, text) = match event.body {
                         EventBody::InputPosted {
