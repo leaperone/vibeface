@@ -31,6 +31,7 @@ pub enum WorkKind {
     Claude,
     Pi,
     Opencode,
+    Antigravity,
     Task,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

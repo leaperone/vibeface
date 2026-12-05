@@ -156,6 +156,7 @@ pub enum Provider {
     Cursor,
     Opencode,
     Pi,
+    Antigravity,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -622,6 +622,11 @@ impl Runtime {
             )
             .await
             .ok()?,
+            crate::providers::Provider::Antigravity => self
+                .antigravity
+                .probe_reply(&turn.thread, turn.turn.as_deref(), &check.attempt_id)
+                .await
+                .ok()?,
             _ => return None,
         };
         let Probe::Terminal {

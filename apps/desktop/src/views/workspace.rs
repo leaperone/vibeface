@@ -664,6 +664,7 @@ impl Desktop {
             (vibeface_client::Provider::Claude, "claude"),
             (vibeface_client::Provider::Pi, "pi"),
             (vibeface_client::Provider::Opencode, "opencode"),
+            (vibeface_client::Provider::Antigravity, "antigravity"),
         ] {
             page = page.child(
                 self.row(

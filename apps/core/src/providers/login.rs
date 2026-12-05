@@ -94,6 +94,7 @@ fn environment_authentication(provider: Provider, local: &Local) -> bool {
             "CLAUDE_CODE_OAUTH_TOKEN",
         ],
         Provider::Cursor | Provider::Pi | Provider::Opencode => &[],
+        Provider::Antigravity => &["GEMINI_API_KEY", "AGY_LLM_GATEWAY_URL"],
     };
     names.iter().any(|name| {
         local.env.get(provider).contains_key(*name)
@@ -121,7 +122,9 @@ impl ProviderRoots {
                     AuthenticationSource::PrivateLogin
                 };
             }
-            Provider::Cursor => return AuthenticationSource::LocalCliLogin,
+            Provider::Cursor | Provider::Antigravity => {
+                return AuthenticationSource::LocalCliLogin;
+            }
             Provider::Pi | Provider::Opencode => return AuthenticationSource::ProviderDefault,
         };
         if owned_import(root, &root.join("auth.json")).is_some() {
@@ -160,7 +163,9 @@ impl ProviderRoots {
                 &self.claude_config,
                 ".credentials.json",
             ),
-            Provider::Cursor | Provider::Pi | Provider::Opencode => return Ok(false),
+            Provider::Cursor | Provider::Pi | Provider::Opencode | Provider::Antigravity => {
+                return Ok(false);
+            }
         };
         let target = target_root.join(name);
         let existing = match std::fs::symlink_metadata(&target) {

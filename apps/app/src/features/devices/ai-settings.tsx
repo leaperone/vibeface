@@ -15,11 +15,11 @@ import { RadioGroup } from "@vibeface/uiarc/radio-group/radio-group.tsx"
 import { Select } from "@vibeface/uiarc/select/select.tsx"
 import { Switch } from "@vibeface/uiarc/switch/switch.tsx"
 import { Textarea } from "@vibeface/uiarc/textarea/textarea.tsx"
-import { Asterisk,Braces,ChevronRight,CircleAlert,CircleCheck,CircleDashed,Copy,Download,FolderOpen,FolderPlus,List,LoaderCircle,Lock,Monitor,MousePointer2,Pencil,Pi,Play,PlugZap,Plus,Power,RotateCw,SquareTerminal,Trash2,Unplug,X,type LucideIcon } from "lucide-react"
+import { Asterisk,Braces,ChevronRight,CircleAlert,CircleCheck,CircleDashed,Copy,Download,FolderOpen,FolderPlus,List,LoaderCircle,Lock,Monitor,MousePointer2,Orbit,Pencil,Pi,Play,PlugZap,Plus,Power,RotateCw,SquareTerminal,Trash2,Unplug,X,type LucideIcon } from "lucide-react"
 import { useEffect,useRef,useState,type ChangeEvent,type ComponentProps,type ReactNode } from "react"
 
 const docs = "https://github.com/leaperone/vibeface/blob/main/packages/docs/"
-export const providerIcons: Record<ProviderId, LucideIcon> = { codex: SquareTerminal, cursor: MousePointer2, claude: Asterisk, pi: Pi, opencode: Braces }
+export const providerIcons: Record<ProviderId, LucideIcon> = { codex: SquareTerminal, cursor: MousePointer2, claude: Asterisk, pi: Pi, opencode: Braces, antigravity: Orbit }
 const states: Record<Availability, { label: string; tone: Tone; icon: LucideIcon }> = {
   ready: { label: "可用", tone: "success", icon: CircleCheck },
   unverified: { label: "未验证，可尝试", tone: "neutral", icon: CircleDashed },
@@ -30,7 +30,7 @@ const states: Record<Availability, { label: string; tone: Tone; icon: LucideIcon
 /** Where each provider's program comes from, and how the device uses it. */
 const install: Record<ProviderId, string> = {
   codex: "https://github.com/openai/codex", cursor: docs + "node.md#使用-cursor-cli", claude: "https://docs.anthropic.com/en/docs/claude-code",
-  pi: "https://www.npmjs.com/package/@earendil-works/pi-coding-agent", opencode: "https://opencode.ai",
+  pi: "https://www.npmjs.com/package/@earendil-works/pi-coding-agent", opencode: "https://opencode.ai", antigravity: "https://antigravity.google",
 }
 const services: Record<string, string> = { OPENAI_API_KEY: "OpenAI", ANTHROPIC_API_KEY: "Anthropic", GEMINI_API_KEY: "Gemini" }
 /** A variable the provider needs, named after its service where there is one; the variable itself goes in a tooltip. */
@@ -372,7 +372,7 @@ export function AiSettings({ onboarding = false, compact = false, targetName, on
       {options?.length === 0 ? <div className="grid gap-3">
         {/* The hint itself is the status, so another check that finds nothing still reads out without a blank line held for it. */}
         <p role="status" className="text-sm text-secondary">{rereading ? "正在重新检测这台电脑的 AI 服务"
-          : `${reread === "done" && !shownError ? "检测完成，仍未找到 AI 服务。" : "这台电脑上还没找到 AI 服务。"}装好 Codex、Claude Code 或 Cursor 后，再检测一次。`}</p>
+          : `${reread === "done" && !shownError ? "检测完成，仍未找到 AI 服务。" : "这台电脑上还没找到 AI 服务。"}装好 Codex、Claude Code、Cursor 或 Antigravity 后，再检测一次。`}</p>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <Button type="button" variant="secondary" disabled={busy !== ""} aria-busy={busy !== "" || undefined} onClick={readAgain}><BusyIcon busy={busy === "load" || busy === "connect_local"} icon={RotateCw} />再检测一次</Button>
           <a className="hit-area relative text-sm font-medium text-foreground underline underline-offset-4" href={docs + "node.md#配置管理-agent"} target="_blank" rel="noopener noreferrer">怎么安装</a>
@@ -404,7 +404,7 @@ export function AiSettings({ onboarding = false, compact = false, targetName, on
   if (!response) return error ? <InlineError error={error.cause} action={{ label: "重试", onClick: () => void load() }} /> : <div className="grid gap-2"><Skeleton className="h-14" /><Skeleton className="h-14" /></div>
   const { roots, manager } = response.settings
   const groups = providerGroups(response.providers)
-  const shown = compact ? response.providers.filter((item) => item.provider === "codex" || item.provider === "cursor" || item.roles.length > 0) : groups.shown
+  const shown = compact ? response.providers.filter((item) => item.provider === "codex" || item.provider === "cursor" || (item.provider === "antigravity" && item.installed) || item.roles.length > 0) : groups.shown
   const folded = response.providers.filter((item) => !shown.includes(item))
   const card = (item: ProviderStatus) => <ProviderCard key={item.provider} item={item} response={response} compact={compact} busy={busy} models={item.probe.catalog.state === "available" ? item.probe.catalog.models : null} probe={() => probe(item.provider)}
     error={error?.at === item.provider ? error.cause : null} test={test} reconcile={reconcile}
@@ -415,7 +415,7 @@ export function AiSettings({ onboarding = false, compact = false, targetName, on
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
         <div className="grid min-w-0 flex-1 basis-44 gap-1">
           <h3 className="text-lg font-medium">AI 服务</h3>
-          <p className="text-sm text-secondary [overflow-wrap:anywhere]">{targetName ? `在「${targetName}」上检测 Codex、Claude Code 和 Cursor` : "检测这台电脑的 Codex、Claude Code 和 Cursor"}</p>
+          <p className="text-sm text-secondary [overflow-wrap:anywhere]">{targetName ? `在「${targetName}」上检测 Codex、Claude Code、Cursor 和 Antigravity` : "检测这台电脑的 Codex、Claude Code、Cursor 和 Antigravity"}</p>
         </div>
         <Button type="button" variant={compact ? "primary" : "secondary"} disabled={busy !== "" || needsRead} aria-busy={busy === "connect_local" || undefined} onClick={() => void connectLocal()}><BusyIcon busy={busy === "connect_local"} icon={PlugZap} />自动接入</Button>
       </div>

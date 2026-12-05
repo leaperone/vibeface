@@ -36,13 +36,19 @@ fn provider_setup(
             json!({"directory":null,"command":format!("env {unset} {} login",quote(&local.bin(provider).to_string_lossy()))}),
         );
     }
+    if provider == Provider::Antigravity {
+        return Some(json!({
+            "directory": null,
+            "command": format!("{} auth login", quote(&local.bin(provider).to_string_lossy()))
+        }));
+    }
     let directory = match provider {
         Provider::Codex if local.launches(provider) => &roots.codex_home,
         Provider::Claude => &roots.claude_config,
         // A custom endpoint authenticates with its own token; an opencode login adds nothing.
         Provider::Opencode if local.switches.opencode_endpoint.is_some() => return None,
         Provider::Opencode => &roots.opencode,
-        Provider::Codex | Provider::Cursor | Provider::Pi => return None,
+        Provider::Codex | Provider::Cursor | Provider::Pi | Provider::Antigravity => return None,
     };
     let mut argv = vec!["env".to_owned()];
     if provider == Provider::Opencode {
@@ -71,7 +77,7 @@ fn provider_setup(
         Provider::Codex => vec!["login".into()],
         Provider::Claude => vec!["auth".into(), "login".into()],
         Provider::Opencode => vec!["--standalone".into(), "auth".into(), "login".into()],
-        Provider::Cursor | Provider::Pi => unreachable!(),
+        Provider::Cursor | Provider::Pi | Provider::Antigravity => unreachable!(),
     });
     Some(json!({"directory":directory,"command":argv.join(" ")}))
 }
@@ -273,7 +279,7 @@ impl Runtime {
             Provider::Opencode => self
                 .opencode
                 .configuration_pending(&local.bin(provider), &local.launch_env(provider)),
-            Provider::Cursor | Provider::Claude | Provider::Pi => false,
+            Provider::Cursor | Provider::Claude | Provider::Pi | Provider::Antigravity => false,
         }
     }
 
@@ -294,7 +300,7 @@ impl Runtime {
             Provider::Opencode => self
                 .opencode
                 .launch_differs(&local.bin(provider), &local.launch_env(provider)),
-            Provider::Cursor | Provider::Claude | Provider::Pi => false,
+            Provider::Cursor | Provider::Claude | Provider::Pi | Provider::Antigravity => false,
         }
     }
 
@@ -409,6 +415,10 @@ impl Runtime {
                             self.launch_lease_error(Provider::Opencode, local, error)
                         })?,
                 )),
+            },
+            Provider::Antigravity => Sdk::Antigravity {
+                bin: local.bin(Provider::Antigravity),
+                antigravity: self.antigravity.clone(),
             },
         };
         Ok(ManagerConfig {
@@ -743,13 +753,13 @@ impl Runtime {
             !change.connect_local
                 || matches!(
                     provider,
-                    Provider::Codex | Provider::Claude | Provider::Cursor
+                    Provider::Codex | Provider::Claude | Provider::Cursor | Provider::Antigravity
                 ),
-            "local connection is available for Codex, Claude Code and Cursor"
+            "local connection is available for Codex, Claude Code, Cursor and Antigravity"
         );
         let connect = (matches!(
             provider,
-            Provider::Codex | Provider::Claude | Provider::Cursor
+            Provider::Codex | Provider::Claude | Provider::Cursor | Provider::Antigravity
         ) && (change.connect_local
             || change.bot == Some(true)
             || change.execution == Some(true)))

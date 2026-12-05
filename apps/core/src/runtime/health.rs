@@ -2353,6 +2353,7 @@ mod tests {
             (Provider::Cursor, false),
             (Provider::Pi, false),
             (Provider::Opencode, false),
+            (Provider::Antigravity, false),
         ] {
             assert_eq!(super::runs_health_turns(provider), runs, "{provider:?}");
         }

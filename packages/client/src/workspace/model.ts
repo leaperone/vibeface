@@ -450,7 +450,7 @@ function contextProjection(value: unknown): ContextProjection | null {
   const data = record(value), coverage = record(data.coverage)
   const stage = data.stage, provider = data.provider
   if (stage !== 'compiled' && stage !== 'started' && stage !== 'completed' && stage !== 'failed' && stage !== 'cancelled' && stage !== 'interrupted' && stage !== 'unknown') throw new Error('未知的上下文状态。')
-  if (provider !== 'codex' && provider !== 'cursor' && provider !== 'claude' && provider !== 'pi' && provider !== 'opencode') throw new Error('未知的 AI 服务。')
+  if (provider !== 'codex' && provider !== 'cursor' && provider !== 'claude' && provider !== 'pi' && provider !== 'opencode' && provider !== 'antigravity') throw new Error('未知的 AI 服务。')
   const fingerprint = (value: unknown) => { const digest = text(value); if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error('上下文指纹格式不对。'); return digest }
   const session = data.session_status == null ? null : record(data.session_status)
   return {

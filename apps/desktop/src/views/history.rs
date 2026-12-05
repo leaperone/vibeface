@@ -664,6 +664,7 @@ pub enum ChangeProvider {
     Cursor,
     Opencode,
     Pi,
+    Antigravity,
 }
 #[derive(Clone, Debug, serde::Deserialize, Serialize)]
 pub struct ChangeAvatar {

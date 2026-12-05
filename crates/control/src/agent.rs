@@ -63,7 +63,7 @@ fn outgoing_model(tracked: &Value) -> Result<Option<String>> {
     ensure!(
         matches!(
             value.get("provider").and_then(Value::as_str),
-            Some("codex" | "cursor" | "claude" | "pi" | "opencode")
+            Some("codex" | "cursor" | "claude" | "pi" | "opencode" | "antigravity")
         ),
         "the Node returned an invalid frozen model selection"
     );

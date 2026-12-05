@@ -2441,7 +2441,7 @@ mod tests {
 
     #[test]
     fn init_cli_maps_every_provider_and_rejects_partial_manager_or_zero_limits() {
-        for provider in ["codex", "cursor", "claude", "pi", "opencode"] {
+        for provider in ["codex", "cursor", "claude", "pi", "opencode", "antigravity"] {
             let bin = format!("{provider}={TEST_BIN_PATH}");
             let options = parsed_init(&[
                 "vibeface",

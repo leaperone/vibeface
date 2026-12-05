@@ -2893,7 +2893,7 @@ test("automatic connection checks the three local services without changing uses
     try {
       render(); await settleComponent()
       let elements = render()
-      assert.ok(elements.some((element) => elementText(element).includes('在「远端工作机」上检测 Codex、Claude Code 和 Cursor')))
+      assert.ok(elements.some((element) => elementText(element).includes('在「远端工作机」上检测 Codex、Claude Code、Cursor 和 Antigravity')))
       const connect = elements.find(({ type, props }) => type === 'Button' && elementText(props.children) === '自动接入')
       assert.ok(connect?.props.onClick)
       connect.props.onClick(); connect.props.onClick()
@@ -2922,7 +2922,7 @@ test("automatic connection checks the three local services without changing uses
       }
       await settleComponent(); await settleComponent()
       const writes = calls.filter((call) => call.method === 'configure_provider').map((call) => JSON.parse(JSON.stringify(call.params)))
-      assert.deepEqual(writes, [{ provider: 'codex', connect_local: true }, { provider: 'claude', connect_local: true }, { provider: 'cursor', connect_local: true }])
+      assert.deepEqual(writes, [{ provider: 'codex', connect_local: true }, { provider: 'claude', connect_local: true }, { provider: 'cursor', connect_local: true }, { provider: 'antigravity', connect_local: true }])
       elements = render()
       const button = elements.find(({ type, props }) => type === 'Button' && elementText(props.children) === '自动接入')
       assert.equal(button?.props.disabled, outcome === 'unreadable', 'a failed read blocks another attempt until the settings can be read')

@@ -47,6 +47,7 @@ pub enum Provider {
     Claude,
     Pi,
     Opencode,
+    Antigravity,
 }
 
 impl From<Provider> for vibeface_control::provider::Provider {
@@ -57,6 +58,7 @@ impl From<Provider> for vibeface_control::provider::Provider {
             Provider::Claude => Self::Claude,
             Provider::Pi => Self::Pi,
             Provider::Opencode => Self::Opencode,
+            Provider::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -69,6 +71,7 @@ impl From<vibeface_control::provider::Provider> for Provider {
             vibeface_control::provider::Provider::Claude => Self::Claude,
             vibeface_control::provider::Provider::Pi => Self::Pi,
             vibeface_control::provider::Provider::Opencode => Self::Opencode,
+            vibeface_control::provider::Provider::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -581,7 +584,9 @@ impl ProviderDescriptor {
             stable_prompt: match provider {
                 Provider::Codex => StablePromptPlacement::ThreadInstructions,
                 Provider::Cursor => StablePromptPlacement::TurnInstructions,
-                Provider::Claude | Provider::Pi => StablePromptPlacement::SessionInstructions,
+                Provider::Claude | Provider::Pi | Provider::Antigravity => {
+                    StablePromptPlacement::SessionInstructions
+                }
                 Provider::Opencode => StablePromptPlacement::UserTurnPrefix,
             },
             dynamic_context: DynamicContextPlacement::UserTurn,
@@ -589,7 +594,7 @@ impl ProviderDescriptor {
             skill_injection: match provider {
                 Provider::Codex | Provider::Cursor | Provider::Pi => SkillInjection::Folder,
                 Provider::Claude => SkillInjection::Plugin,
-                Provider::Opencode => SkillInjection::PromptIndex,
+                Provider::Opencode | Provider::Antigravity => SkillInjection::PromptIndex,
             },
             workspace_required: true,
             sandbox: if provider == Provider::Codex {
@@ -597,7 +602,7 @@ impl ProviderDescriptor {
             } else {
                 SandboxMode::ProviderControlled
             },
-            steer: provider != Provider::Cursor,
+            steer: !matches!(provider, Provider::Cursor | Provider::Antigravity),
             concurrency: if provider == Provider::Codex {
                 ConcurrencyMode::Parallel
             } else {
@@ -610,7 +615,10 @@ impl ProviderDescriptor {
                 CapabilitySupport::Unsupported
             },
             approvals: CapabilitySupport::Unsupported,
-            model_catalog: if matches!(provider, Provider::Codex | Provider::Cursor) {
+            model_catalog: if matches!(
+                provider,
+                Provider::Codex | Provider::Cursor | Provider::Antigravity
+            ) {
                 CapabilitySupport::Supported
             } else {
                 CapabilitySupport::Unsupported
@@ -626,7 +634,7 @@ impl ProviderDescriptor {
             cancel_confirmation_evidence: match provider {
                 Provider::Codex => CancelEvidence::AppServerTurnEnd,
                 Provider::Cursor => CancelEvidence::ProviderTerminal,
-                Provider::Claude | Provider::Pi | Provider::Opencode => {
+                Provider::Claude | Provider::Pi | Provider::Opencode | Provider::Antigravity => {
                     CancelEvidence::ProviderTerminalOrManagedProcessExit
                 }
             },
@@ -653,12 +661,13 @@ impl ProviderDescriptor {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 5] = [
+    pub const ALL: [Provider; 6] = [
         Provider::Codex,
         Provider::Cursor,
         Provider::Claude,
         Provider::Pi,
         Provider::Opencode,
+        Provider::Antigravity,
     ];
 
     /// How config, events, the CLI and peers name the provider; serde and clap agree.
@@ -674,6 +683,7 @@ impl Provider {
             Provider::Claude => "Claude Code",
             Provider::Pi => "pi",
             Provider::Opencode => "opencode",
+            Provider::Antigravity => "Antigravity",
         }
     }
 
@@ -681,6 +691,7 @@ impl Provider {
     pub fn default_bin(self) -> &'static str {
         match self {
             Provider::Cursor => "agent",
+            Provider::Antigravity => "agy",
             Provider::Codex | Provider::Claude | Provider::Pi | Provider::Opencode => self.name(),
         }
     }
@@ -691,7 +702,11 @@ impl Provider {
     pub fn key_variables(self, env: &BTreeMap<String, String>) -> Result<Vec<String>> {
         match self {
             Provider::Codex => crate::manager::provider_environment_keys(env),
-            Provider::Cursor | Provider::Claude | Provider::Pi | Provider::Opencode => Ok(vec![]),
+            Provider::Cursor
+            | Provider::Claude
+            | Provider::Pi
+            | Provider::Opencode
+            | Provider::Antigravity => Ok(vec![]),
         }
     }
 
@@ -702,7 +717,8 @@ impl Provider {
             | Provider::Cursor
             | Provider::Claude
             | Provider::Pi
-            | Provider::Opencode => &[Role::Agent, Role::Execution],
+            | Provider::Opencode
+            | Provider::Antigravity => &[Role::Agent, Role::Execution],
         }
     }
 
@@ -717,6 +733,7 @@ impl Provider {
             Self::Codex => &["none", "minimal", "low", "medium", "high", "xhigh"],
             Self::Claude => &["low", "medium", "high", "max"],
             Self::Pi => &["off", "minimal", "low", "medium", "high", "xhigh"],
+            Self::Antigravity => &["low", "medium", "high", "xhigh", "max"],
             Self::Cursor | Self::Opencode => &[],
         };
         ensure!(
@@ -743,15 +760,23 @@ impl Provider {
         match self {
             Provider::Codex => Sessions::AppServer,
             Provider::Opencode => Sessions::Store(crate::runtime::opencode::SERVER),
-            Provider::Cursor | Provider::Claude | Provider::Pi => Sessions::Process,
+            Provider::Cursor | Provider::Claude | Provider::Pi | Provider::Antigravity => {
+                Sessions::Process
+            }
         }
     }
 
     /// What a work on the provider can ask for.
     pub fn work(self) -> WorkCapabilities {
         WorkCapabilities {
-            images: matches!(self, Provider::Codex | Provider::Pi | Provider::Opencode),
-            effort: matches!(self, Provider::Codex | Provider::Claude | Provider::Pi),
+            images: matches!(
+                self,
+                Provider::Codex | Provider::Pi | Provider::Opencode | Provider::Antigravity
+            ),
+            effort: matches!(
+                self,
+                Provider::Codex | Provider::Claude | Provider::Pi | Provider::Antigravity
+            ),
             any_thread: self == Provider::Codex,
         }
     }
@@ -801,7 +826,7 @@ impl Provider {
         match self {
             Provider::Cursor => &["CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR"],
             Provider::Opencode => &["OPENCODE_SERVER_", "OPENCODE_CONFIG_CONTENT"],
-            Provider::Codex | Provider::Claude | Provider::Pi => &[],
+            Provider::Codex | Provider::Claude | Provider::Pi | Provider::Antigravity => &[],
         }
     }
 
@@ -821,7 +846,11 @@ impl Provider {
     pub fn model(self, model: &str) -> String {
         match self {
             Provider::Cursor if model.trim().is_empty() => "auto".into(),
-            Provider::Codex | Provider::Claude | Provider::Pi if model == "auto" => String::new(),
+            Provider::Codex | Provider::Claude | Provider::Pi | Provider::Antigravity
+                if model == "auto" =>
+            {
+                String::new()
+            }
             _ => model.into(),
         }
     }
@@ -1224,12 +1253,15 @@ impl ProviderRoots {
                 ),
                 ("OPENCODE_CONFIG_DIR", self.opencode.join("config/opencode")),
             ],
-            Provider::Cursor => vec![],
+            Provider::Cursor | Provider::Antigravity => vec![],
         };
         let mut env: BTreeMap<_, _> = paths
             .into_iter()
             .map(|(name, path)| (name.into(), path.to_string_lossy().into_owned()))
             .collect();
+        if provider == Provider::Antigravity {
+            env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+        }
         if provider == Provider::Opencode {
             for name in [
                 "OPENCODE_DISABLE_PROJECT_CONFIG",
@@ -1669,6 +1701,7 @@ mod tests {
             (Provider::Pi, Some("off"), "none"),
             (Provider::Cursor, None, "medium"),
             (Provider::Opencode, None, "medium"),
+            (Provider::Antigravity, Some("max"), "off"),
         ] {
             assert!(provider.validate_reasoning_effort(accepted).is_ok());
             assert!(provider.validate_reasoning_effort(Some(rejected)).is_err());
@@ -2258,7 +2291,7 @@ requires_openai_auth = false
         use clap::ValueEnum as _;
         assert_eq!(
             Provider::ALL.map(Provider::name),
-            ["codex", "cursor", "claude", "pi", "opencode"]
+            ["codex", "cursor", "claude", "pi", "opencode", "antigravity"]
         );
         for provider in Provider::ALL {
             assert_eq!(serde_json::to_value(provider).unwrap(), provider.name());
@@ -2293,7 +2326,9 @@ requires_openai_auth = false
                 match provider {
                     Provider::Codex => StablePromptPlacement::ThreadInstructions,
                     Provider::Cursor => StablePromptPlacement::TurnInstructions,
-                    Provider::Claude | Provider::Pi => StablePromptPlacement::SessionInstructions,
+                    Provider::Claude | Provider::Pi | Provider::Antigravity => {
+                        StablePromptPlacement::SessionInstructions
+                    }
                     Provider::Opencode => StablePromptPlacement::UserTurnPrefix,
                 }
             );
