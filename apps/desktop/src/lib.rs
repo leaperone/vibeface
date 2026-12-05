@@ -8,6 +8,8 @@ mod application;
 pub mod host;
 mod node_log;
 mod theme;
+#[allow(dead_code)]
+mod theme_tokens;
 pub mod ui;
 mod update;
 pub mod views;

@@ -71,7 +71,9 @@ pub struct Desktop {
     startup_local_attempted: bool,
     pub history_query: Entity<InputState>,
     _history_query_events: Subscription,
+    pub log_view: crate::views::log_entries::LogViewState,
     pub form: Option<Form>,
+    _form_events: Vec<Subscription>,
     pub selected: Option<String>,
     pub target_kind: usize,
     pub selected_target: Option<InputTarget>,
@@ -118,6 +120,7 @@ impl Desktop {
                 cx.notify();
             }
         });
+        let log_view = crate::views::log_entries::LogViewState::new(window, cx);
         let composer = cx.new(|cx| {
             // gpui-base 0.9.1 `InputBaseState::enter` (state.rs:2385-2488)
             // emits PressEnter without inserting a newline when submit_on_enter
@@ -215,7 +218,9 @@ impl Desktop {
             startup_local_attempted: false,
             history_query,
             _history_query_events: history_events,
+            log_view,
             form: None,
+            _form_events: Vec::new(),
             selected: None,
             target_kind: 0,
             selected_target: None,
@@ -459,11 +464,20 @@ impl Desktop {
                 self.notice_is_error = false;
             }
             Event::Detail(rows) => self.detail = rows,
+            Event::Logs { records, query } => {
+                self.log_view.apply_loaded(records, query);
+            }
+            Event::CopyText { text, notice } => {
+                crate::host::platform::copy_text(cx, text);
+                self.notice = Some(notice);
+                self.notice_is_error = false;
+            }
             Event::Error(error) => {
                 self.pending_action = false;
                 self.notice = Some(error);
                 self.notice_is_error = true;
                 self.form_pending = false;
+                self.log_view.busy = false;
             }
             Event::Attachments {
                 conversation_id,
@@ -906,12 +920,7 @@ impl Desktop {
             {
                 self.send(Command::Host(HostAction::Refresh), cx);
             }
-            Route::Logs => self.send(
-                Command::ReadLogs {
-                    search: String::new(),
-                },
-                cx,
-            ),
+            Route::Logs => self.load_logs(cx),
             Route::Transfers => self.send(Command::Transfers, cx),
             _ => {}
         }
@@ -1059,13 +1068,30 @@ impl Desktop {
             self.attachments.clear();
             self.send(Command::SelectAttachmentScope(scope), cx);
         }
-        self.form = Some(Form::new(
-            editor,
-            values,
-            self.snapshot.generation,
-            window,
-            cx,
-        ));
+        let form = Form::new(editor, values, self.snapshot.generation, window, cx);
+        self._form_events.clear();
+        if matches!(form.editor, Editor::OpencodeEndpoint) {
+            for field in &form.fields {
+                let sub = match &field.control {
+                    crate::views::forms::FieldControl::SingleLine(state) => {
+                        cx.subscribe(state, |_, _, event, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                cx.notify();
+                            }
+                        })
+                    }
+                    crate::views::forms::FieldControl::MultiLine(state) => {
+                        cx.subscribe(state, |_, _, event, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                cx.notify();
+                            }
+                        })
+                    }
+                };
+                self._form_events.push(sub);
+            }
+        }
+        self.form = Some(form);
         self.form_pending = false;
         self.notice = None;
         cx.notify();
@@ -1219,7 +1245,7 @@ impl Desktop {
     pub(crate) fn conversation_id(&self) -> Option<String> {
         self.selected.clone()
     }
-    fn enqueue_form(
+    pub(crate) fn enqueue_form(
         &mut self,
         editor: Editor,
         values: BTreeMap<String, String>,
@@ -1244,7 +1270,9 @@ impl Desktop {
             .filter(|form| Some(&form.submission_id) == submission_id.as_ref())
         {
             for field in &form.fields {
-                if ["unlock_password", "password", "ticket", "token"].contains(&field.key) {
+                if ["unlock_password", "password", "ticket", "token", "api_key"]
+                    .contains(&field.key)
+                {
                     field.control.set_value("", window, cx);
                 }
             }
@@ -1348,7 +1376,7 @@ impl Desktop {
             }
         }
     }
-    fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.form_pending {
             return;
         }
@@ -1700,7 +1728,11 @@ impl Render for Desktop {
                 .into_any_element();
         }
         let p = self.palette();
-        let content = if let Some(form) = &self.form {
+        let content = if let Some(form) = &self.form
+            && matches!(form.editor, Editor::OpencodeEndpoint)
+        {
+            self.render_opencode_endpoint_form(form, cx)
+        } else if let Some(form) = &self.form {
             self.page()
                 .child(form.render())
                 .children(
@@ -1880,29 +1912,7 @@ impl Render for Desktop {
                         cx,
                     ))
                     .into_any_element(),
-                Route::Logs => self
-                    .page()
-                    .child(
-                        Button::new("save-diagnostics")
-                            .label("保存脱敏诊断包")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_diagnostics(cx))),
-                    )
-                    .child(self.open_editor(
-                        "filter-logs",
-                        "筛选日志",
-                        Editor::Logs,
-                        BTreeMap::new(),
-                        cx,
-                    ))
-                    .child(self.button(
-                        "refresh-logs",
-                        "刷新日志",
-                        Command::ReadLogs {
-                            search: String::new(),
-                        },
-                        cx,
-                    ))
-                    .into_any_element(),
+                Route::Logs => self.logs(cx),
             }
         };
         let mut main = div()

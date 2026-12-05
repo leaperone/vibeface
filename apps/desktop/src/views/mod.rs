@@ -6,6 +6,7 @@ pub(crate) mod composer_keys;
 pub mod forms;
 pub mod history;
 pub mod history_view;
+pub mod log_entries;
 pub mod offline;
 pub mod questions;
 pub mod records;

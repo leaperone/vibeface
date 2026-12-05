@@ -73,6 +73,7 @@ pub enum SettingsKind {
     Triage,
     Relay,
     Provider(Provider),
+    OpencodeEndpoint,
 }
 #[derive(Clone)]
 pub enum Command {
@@ -212,7 +213,11 @@ pub enum Command {
     },
     NodeSettings(String),
     ReadLogs {
-        search: String,
+        query: crate::views::log_entries::LogQuery,
+    },
+    CopyLogs {
+        query: crate::views::log_entries::LogQuery,
+        what: String,
     },
     Transfers,
     SelectAttachmentScope(String),
@@ -237,6 +242,14 @@ pub enum Event {
     Notice(String),
     Error(String),
     Detail(Vec<(String, String)>),
+    Logs {
+        records: Vec<crate::views::log_entries::LogRecord>,
+        query: crate::views::log_entries::LogQuery,
+    },
+    CopyText {
+        text: String,
+        notice: String,
+    },
     Attachments {
         conversation_id: String,
         attachments: Vec<vibeface_protocol::workspace::Attachment>,
@@ -951,6 +964,7 @@ impl Command {
                 | Self::ReadTriage
                 | Self::NodeSettings(_)
                 | Self::ReadLogs { .. }
+                | Self::CopyLogs { .. }
                 | Self::DiagnosticsSave(_)
         )
     }

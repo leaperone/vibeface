@@ -46,6 +46,7 @@ impl Backend {
             | Editor::NodeSettings
             | Editor::Triage
             | Editor::Provider
+            | Editor::OpencodeEndpoint
             | Editor::Relay) => self.save_settings(editor, values).await,
             Editor::Transfer => self.save_delivery(values).await,
         }
