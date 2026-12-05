@@ -5,7 +5,7 @@ import '../global.css'
 
 import { useLinkingURL } from 'expo-linking'
 import { Stack, usePathname, useRouter } from 'expo-router'
-import { MessageSquare, Settings, X } from 'lucide-react-native'
+import { MessageSquare, Settings, ShieldAlert, X } from 'lucide-react-native'
 import * as SystemUI from 'expo-system-ui'
 import { StatusBar } from 'expo-status-bar'
 import { Activity, useEffect } from 'react'
@@ -15,6 +15,7 @@ import { KeyboardProvider } from 'react-native-keyboard-controller'
 import { useCSSVariable } from 'uniwind'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
+import { recoveryCopy } from '@vibeface/client/identity/copy.ts'
 import { factoryReset } from '@/lib/factory-reset'
 import { NavigationTabs } from '@/components/arc/navigation'
 import { Badge, Toaster } from '@/components/kit'
@@ -22,8 +23,7 @@ import { Button } from '@/components/arc/button'
 import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useWorkspace } from '@/data/context'
-import { LiveWorkspace, useLive, useWaiting } from '@/data/live'
-import { waitingLabel } from '@vibeface/client/workspace/inbox.ts'
+import { LiveWorkspace, useLive, useSettingsAttention } from '@/data/live'
 import { NotificationBanner } from '@/features/home/notification-banner'
 import { IncomingShareEntry } from '@/features/share/incoming'
 import { HomeList } from '@/features/home/list'
@@ -69,7 +69,8 @@ function Screens() {
   const wide = useWide()
   const pathname = usePathname()
   const insets = useSafeAreaInsets()
-  const waiting = useWaiting()
+  const unreadTotal = Object.values(workspace.unread ?? {}).reduce((sum, count) => sum + count, 0)
+  const settingsAttention = useSettingsAttention()
   const tabbed = ready && !wide && tabs.some(([href]) => href === pathname)
   // Beside the sidebar, its own screens are roots: no back button or swipe to the empty placeholder.
   const root = wide ? { headerBackVisible: false, gestureEnabled: false } : {}
@@ -132,8 +133,12 @@ function Screens() {
         </Stack>
         {tabbed ? <NavigationTabs bottom={insets.bottom} left={insets.left} right={insets.right} items={tabs.map(([href, label, icon]) => ({
           href: { pathname: href, params: { tab: '1' } }, label, icon, selected: pathname === href,
-          accessibilityLabel: href === '/' && waiting ? `${label}，${waitingLabel(waiting)}` : label,
-          notice: href === '/' ? <Badge count={waiting} /> : undefined,
+          accessibilityLabel: href === '/'
+            ? unreadTotal ? `${label}，${unreadTotal} 条未读` : label
+            : settingsAttention.recovery ? `${label}，${recoveryCopy.pending}` : settingsAttention.count ? `${label}，${settingsAttention.count} 项待处理` : label,
+          notice: href === '/'
+            ? <Badge count={unreadTotal} />
+            : settingsAttention.recovery ? <Icon as={ShieldAlert} className="size-4 text-danger" /> : <Badge count={settingsAttention.count} />,
         }))} /> : null}
         {/* Keep background notifications clear of navigation and the composer. */}
         {ready && shared && workspace.networkId ? <NotificationBanner key={JSON.stringify([workspace.networkId, workspace.deviceId, shared.generation])} networkId={workspace.networkId} /> : null}

@@ -1,6 +1,6 @@
 import { PopoverPanel } from '@/components/arc/popover'
 import { useRouter } from 'expo-router'
-import { ArrowRightLeft, LoaderCircle, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
+import { ArrowRightLeft, Copy, LoaderCircle, Lock, Route, RotateCw, ShieldCheck, WifiOff, type LucideIcon } from 'lucide-react-native'
 import { useEffect, useRef, useState } from 'react'
 import { useReducedMotion } from 'react-native-reanimated'
 import { Modal, Pressable, useWindowDimensions, View, type HostInstance } from 'react-native'
@@ -12,6 +12,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { toneText, type Tone } from '@/components/kit'
 import { useWorkspace } from '@/data/context'
+import { useLive } from '@/data/live'
 import type { Connection } from '@/data/types'
 import { cn } from '@/lib/utils'
 
@@ -105,5 +106,21 @@ export function OfflineBar({ chat, className }: { chat?: boolean; className?: st
     <Icon as={WifiOff} className="size-4 text-muted" />
     <Text numberOfLines={2} className={cn('min-w-0 text-sm font-medium', chat ? 'shrink' : 'flex-1')}>{chat ? title : `${title}，${offlineCopy.hint}`}</Text>
     <Button variant="ghost" size="sm" onPress={device.retryNow}><Icon as={RotateCw} className="size-4" /><Text>{chat ? offlineCopy.retryConnect : offlineCopy.retry}</Text></Button>
+  </View>
+}
+
+/** Compact system status pill shown alongside OfflineBar when the node is read-only or has forked data conflicts. */
+export function WriteStateBar({ className }: { className?: string }) {
+  const shared = useLive()
+  const write = shared?.writeState
+  if (!write) return null
+  const label = write.state === 'read_only' ? '这个节点暂时只读'
+    : write.state === 'forked' ? '这个节点的数据被复制过'
+    : write.conflicts.length ? '有设备的数据被复制过'
+    : null
+  if (!label) return null
+  return <View role="status" className={cn('min-h-11 flex-row items-center gap-2 rounded-pill border border-border bg-surface px-3', className)}>
+    <Icon as={write.state === 'read_only' ? Lock : Copy} className="size-4 text-warning" />
+    <Text numberOfLines={2} className="min-w-0 flex-1 text-sm font-medium">{label}</Text>
   </View>
 }
