@@ -339,7 +339,6 @@ async fn watch(profile: &Profile, conversation: Option<&str>) -> Result<()> {
             &json!({"type":"resync_required","generation":reader.generation()}),
             true,
         )?;
-        reader.close();
         let mut attempt = 0u32;
         loop {
             attempt = attempt.saturating_add(1);
@@ -347,7 +346,7 @@ async fn watch(profile: &Profile, conversation: Option<&str>) -> Result<()> {
                 _ = tokio::time::sleep(reconnect_delay(attempt, false, 1.0)) => {},
                 result = tokio::signal::ctrl_c() => { result?; return Ok(()); }
             }
-            match profile.reader().await {
+            match reader.reconnect(profile.endpoint.clone()).await {
                 Ok(next) => {
                     reader = next;
                     break;

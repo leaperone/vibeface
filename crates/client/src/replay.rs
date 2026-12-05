@@ -1,5 +1,5 @@
 use serde_json::{Map, Value, json};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Highest event sequence observed from each author.
 pub type Vector = Map<String, Value>;
@@ -160,11 +160,18 @@ pub(crate) struct ReplayState {
     state: Mutex<ReplaySnapshot>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayAttempt {
+    pub generation: u64,
+    buffer: Arc<Mutex<Vec<Value>>>,
+}
+
 #[derive(Debug, Default)]
 struct ReplaySnapshot {
     vector: Vector,
     notices: Option<Notices>,
-    generation: u64,
+    active: u64,
+    reserved: u64,
     resync_pending: bool,
 }
 
@@ -174,50 +181,56 @@ impl ReplayState {
         subscribe_params(&state.vector, state.notices.as_ref())
     }
 
-    pub(crate) fn reserve_generation(&self) -> u64 {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.generation + 1
-    }
-
-    #[cfg(test)]
-    pub(crate) fn next_generation(&self) -> u64 {
-        let generation = self.reserve_generation();
-        self.commit_generation(generation);
-        generation
-    }
-
-    pub(crate) fn commit_generation(&self, generation: u64) {
+    pub(crate) fn reserve(&self) -> ReplayAttempt {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.generation = generation;
+        state.reserved = state.reserved.saturating_add(1);
+        ReplayAttempt {
+            generation: state.reserved,
+            buffer: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
-    pub(crate) fn absorb_push(&self, generation: u64, payload: &Value) {
+    pub(crate) fn push(&self, attempt: &ReplayAttempt, payload: &Value) {
         let payload = payload.get("payload").unwrap_or(payload);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.generation != generation {
-            return;
+        if state.active == attempt.generation {
+            absorb_push(&mut state.vector, payload);
+            state.notices = note_notices(
+                state.notices.as_ref(),
+                payload.get("notices").unwrap_or(&Value::Null),
+            );
+        } else if state.reserved == attempt.generation {
+            attempt
+                .buffer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(payload.clone());
         }
-        absorb_push(&mut state.vector, payload);
-        state.notices = note_notices(
-            state.notices.as_ref(),
-            payload.get("notices").unwrap_or(&Value::Null),
-        );
     }
 
-    pub(crate) fn settle(&self, generation: u64, replay: Replay, answer: &Value) {
+    pub(crate) fn commit(&self, attempt: &ReplayAttempt, replay: Replay, answer: &Value) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.generation != generation {
-            return;
+        if state.reserved != attempt.generation {
+            return false;
         }
+        state.active = attempt.generation;
         settle(&mut state.vector, replay, &answer["vector"]);
         state.notices = note_notices(state.notices.as_ref(), &answer["notices"]);
-    }
-
-    pub(crate) fn mark_resync(&self, generation: u64) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.generation == generation {
+        if matches!(replay, Replay::Missing) {
             state.resync_pending = true;
         }
+        let mut buffer = attempt
+            .buffer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for payload in buffer.drain(..) {
+            absorb_push(&mut state.vector, &payload);
+            state.notices = note_notices(
+                state.notices.as_ref(),
+                payload.get("notices").unwrap_or(&Value::Null),
+            );
+        }
+        true
     }
 
     pub(crate) fn take_resync(&self) -> bool {
@@ -347,19 +360,32 @@ mod tests {
     #[test]
     fn stale_generation_cannot_advance_vector_or_notices() {
         let state = ReplayState::default();
-        let old = state.next_generation();
-        let new = state.next_generation();
-        state.absorb_push(
-            old,
+        let old = state.reserve();
+        let new = state.reserve();
+        state.push(
+            &old,
             &json!({"payload":{"author":"a","seq":9,"notices":{"boot":"old","n":9}}}),
         );
-        state.absorb_push(
-            new,
+        assert!(state.commit(&new, Replay::None, &json!({"vector":{}})));
+        state.push(
+            &new,
             &json!({"payload":{"author":"a","seq":2,"notices":{"boot":"new","n":2}}}),
         );
         assert_eq!(
             state.params(),
             json!({"vector":{"a":2},"notices":{"boot":"new","n":2}})
         );
+    }
+
+    #[test]
+    fn latest_reservation_wins_and_precommit_pushes_are_absorbed_in_order() {
+        let state = ReplayState::default();
+        let first = state.reserve();
+        let second = state.reserve();
+        state.push(&second, &json!({"author":"a","seq":1}));
+        state.push(&second, &json!({"author":"a","seq":3}));
+        assert!(!state.commit(&first, Replay::None, &json!({"vector":{"a":9}})));
+        assert!(state.commit(&second, Replay::None, &json!({"vector":{"a":2}})));
+        assert_eq!(state.params(), json!({"vector":{"a":3}}));
     }
 }

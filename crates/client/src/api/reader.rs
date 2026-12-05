@@ -1,5 +1,6 @@
 use super::*;
 use crate::replay::ReplayState;
+use anyhow::bail;
 
 /// Authenticated reads and event subscriptions without a durable writer lease.
 #[derive(Clone)]
@@ -21,10 +22,13 @@ impl ClientReader {
         let connection = session.connection;
         let replay = Arc::new(ReplayState::default());
         let (events, receiver) = broadcast::channel(128);
-        let generation_id = replay.reserve_generation();
-        let (events, generation) =
-            subscribe_connection(&connection, &network, replay.clone(), events, generation_id)
-                .await?;
+        let attempt = replay.reserve();
+        let (events, generation, attempt, replay_kind, answer) =
+            subscribe_connection(&connection, &network, replay.clone(), events, attempt).await?;
+        ensure!(
+            replay.commit(&attempt, replay_kind, &answer),
+            "connection attempt was superseded"
+        );
         Ok(Self {
             key,
             connection,
@@ -75,15 +79,19 @@ impl ClientReader {
             Arc::new(ReplayState::default())
         };
         let (events, receiver) = broadcast::channel(128);
-        let generation_id = replay.reserve_generation();
-        let (events, generation) = subscribe_connection(
+        let attempt = replay.reserve();
+        let (events, generation, attempt, replay_kind, answer) = subscribe_connection(
             &session.connection,
             &next_network,
             replay.clone(),
             events,
-            generation_id,
+            attempt,
         )
         .await?;
+        if !replay.commit(&attempt, replay_kind, &answer) {
+            session.connection.close();
+            bail!("connection attempt was superseded");
+        }
         let next = Self {
             key: self.key.clone(),
             connection: session.connection,

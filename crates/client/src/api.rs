@@ -6,7 +6,7 @@ use crate::{
     wire::*,
     write_gate::{AtomicWriteGate, WriteGate, WriteGateGeneration, WriteGates},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -569,14 +569,21 @@ async fn subscribe_connection(
     network: &str,
     replay_state: Arc<ReplayState>,
     events: broadcast::Sender<ClientEvent>,
-    generation: u64,
-) -> Result<(broadcast::Sender<ClientEvent>, String)> {
+    attempt: crate::replay::ReplayAttempt,
+) -> Result<(
+    broadcast::Sender<ClientEvent>,
+    String,
+    crate::replay::ReplayAttempt,
+    Replay,
+    Value,
+)> {
     let generation_name = uuid::Uuid::new_v4().to_string();
     let mut pushes = connection.subscribe();
     let updates = events.clone();
     let token = generation_name.clone();
     let event_network = network.to_owned();
     let push_replay = replay_state.clone();
+    let push_attempt = attempt.clone();
     tokio::spawn(async move {
         loop {
             let payload = match pushes.recv().await {
@@ -591,7 +598,7 @@ async fn subscribe_connection(
                     break;
                 }
             };
-            push_replay.absorb_push(generation, &payload);
+            push_replay.push(&push_attempt, &payload);
             let disconnected = payload["type"] == "disconnected";
             let _ = updates.send(ClientEvent {
                 generation: token.clone(),
@@ -604,15 +611,8 @@ async fn subscribe_connection(
         }
     });
     let answer = connection.call("subscribe", replay_state.params()).await?;
-    let replay_metadata = answer.get("replay").and_then(Value::as_str);
     let replay = Replay::parse(&answer["replay"]);
-    replay_state.commit_generation(generation);
-    replay_state.settle(generation, replay, &answer);
-    // Compatibility marker is only needed when replay metadata is missing or unknown.
-    if replay_metadata.is_none_or(|value| !matches!(value, "events" | "none" | "resync")) {
-        replay_state.mark_resync(generation);
-    }
-    Ok((events, generation_name))
+    Ok((events, generation_name, attempt, replay, answer))
 }
 
 #[derive(Debug)]
@@ -1022,10 +1022,9 @@ impl Client {
         let network = proof.network_id.clone();
         let (events, receiver) = broadcast::channel(128);
         let state = replay_state.clone();
-        let generation_id = state.reserve_generation();
-        let (events, generation) =
-            subscribe_connection(&connection, &network, state.clone(), events, generation_id)
-                .await?;
+        let attempt = state.reserve();
+        let (events, generation, attempt, replay, answer) =
+            subscribe_connection(&connection, &network, state.clone(), events, attempt).await?;
         let write_state = connection.call("write_state", json!({})).await?;
         let gate = WriteGate::from_response(&write_state)?;
         let write_gate = generations.write_gates.for_target(&proof.target_node)?;
@@ -1034,6 +1033,10 @@ impl Client {
         let cache_gate = write_gate.clone();
         let job = ReadStorageJob::register(generations.read_storage.clone(), outbox.clone());
         tokio::task::spawn_blocking(move || job.cache_profile(&proof, &cache_gate)).await??;
+        if !state.commit(&attempt, replay, &answer) {
+            connection.close();
+            bail!("connection attempt was superseded");
+        }
         Ok(Self {
             key,
             connection,
