@@ -1675,7 +1675,7 @@ test("workspace preserves bot and message requests while routing native decision
         '@vibeface/client/workspace/context.tsx': { useWorkspace: () => shared }, '@vibeface/client/lib/node.ts': { entryAddress },
         '@vibeface/client/chat/protocol.ts': { heldByNetwork, quoteLine, quotePreview, inputIntents, inputIntentLabel, promptIntent, botReach, composerHint }, '@vibeface/client/chat/timeline.ts': { chatTimeline, firstUnread, messageTimes, taskMessage },
         '@vibeface/client/workspace/home.ts': { mainConversationAttention },
-        '@vibeface/client/workspace/bot-settings.ts': { botCopy }, '@vibeface/client/workspace/inbox.ts': { inboxItems }, '@vibeface/client/workspace/labels.ts': taskLabels,
+        '@vibeface/client/workspace/bot-settings.ts': { botCopy }, '@vibeface/client/workspace/inbox.ts': { openJoins: () => [] }, '@vibeface/client/workspace/labels.ts': taskLabels,
         '@vibeface/client/workspace/model.ts': workspaceModel, '@vibeface/client/workspace/questions.ts': { awaitsAnswer, foldAnswers }, '@vibeface/client/workspace/storage.ts': { storageOf },
         '@/platform/remote-notifications': { remoteNotifications: { sync: async () => {} } },
         'expo-notifications': { setBadgeCountAsync: async () => {}, addPushTokenListener: () => ({ remove() {} }) },
@@ -1721,8 +1721,8 @@ test("workspace preserves bot and message requests while routing native decision
       }, { requestAnimationFrame: (run: () => void) => run(), setInterval: () => 1, clearInterval() {} })
       const stack = { Screen: 'Screen', Protected: 'Protected' }
       const layout = componentHarness('../../../../../apps/mobile/app/_layout.tsx', {
-        'expo-router': { Stack: stack, useRouter: () => ({}), usePathname: () => '/' }, 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ bottom: 0 }) }, 'expo-linking': { useLinkingURL: () => null }, '@/data/live': { LiveWorkspace: 'LiveWorkspace', useLive: () => shared, useWaiting: () => 0 },
-        '@/data/context': { useWorkspace: () => ({ session: { phase: 'ready' } }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => device },
+        'expo-router': { Stack: stack, useRouter: () => ({}), usePathname: () => '/' }, 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ bottom: 0 }) }, 'expo-linking': { useLinkingURL: () => null }, '@/data/live': { LiveWorkspace: 'LiveWorkspace', useLive: () => shared, useSettingsAttention: () => ({ recovery: false, count: 0 }) },
+        '@/data/context': { useWorkspace: () => ({ session: { phase: 'ready' }, unread: {} }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => device },
         'uniwind': { useCSSVariable: () => ['white', 'black'] }, '@/lib/layout': { useWide: () => false }, 'react-native': { Platform: { OS: 'ios' }, View: 'View' },
       })
       try {
@@ -2285,7 +2285,7 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     if (specifier === '@vibeface/client/chat/first-cooperation.ts') return loadComponentModule(fileURLToPath(new URL('../../../../../packages/client/src/chat/first-cooperation.ts', import.meta.url)))
     if (specifier === '@vibeface/client/chat/companion-recap.ts') return companionRecap
     if (specifier === '@/features/workspace/inbox') return { useInbox: () => [], ...dependencies[specifier] as object }
-    if (specifier === '@/data/live') return { useInbox: () => [], useOpenNotificationConversation: () => () => {}, ...dependencies[specifier] as object }
+    if (specifier === '@/data/live') return { useSettingsAttention: () => ({ recovery: false, count: 0 }), useOpenNotificationConversation: () => () => {}, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/workspace/context.tsx' && path.endsWith('/chat/conversation-screen.tsx')) {
       const provided = workspaceModel.record(dependencies[specifier]), read = provided.useWorkspace
       assert.ok(typeof read === 'function')
@@ -4577,8 +4577,8 @@ test('native Stack focus restores non-chat views while the chat route owns its a
   const stack = { Screen: 'Screen', Protected: 'Protected' }
   const app = componentHarness('../../../../../apps/mobile/app/_layout.tsx', {
     'expo-router': { Stack: stack, useRouter: () => ({}), usePathname: () => '/' }, 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ bottom: 0 }) }, 'expo-linking': { useLinkingURL: () => null },
-    '@/data/live': { LiveWorkspace: 'LiveWorkspace', useLive: () => ({ setView: (view: string) => { views.push(view) } }), useWaiting: () => 0 },
-    '@/data/context': { useWorkspace: () => ({ session: { phase: 'ready' } }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({}) },
+    '@/data/live': { LiveWorkspace: 'LiveWorkspace', useLive: () => ({ setView: (view: string) => { views.push(view) } }), useSettingsAttention: () => ({ recovery: false, count: 0 }) },
+    '@/data/context': { useWorkspace: () => ({ session: { phase: 'ready' }, unread: {} }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({}) },
     'uniwind': { useCSSVariable: () => ['white', 'black'] }, '@/lib/layout': { useWide: () => false }, 'react-native': { Platform: { OS: 'ios' }, View: 'View' },
   })
   try {

@@ -282,20 +282,27 @@ export function RecoveryPendingCard() {
   </ActionCard>
 }
 
-/** Above the chat while a recovery waits, as on the web: a managing phone sees it without going home, and one tap leads to 待处理 there. */
-export function RecoveryAlert({ top }: { top: number }) {
+/** Compact inline alert banner on home while a recovery waits; one tap leads to 设置 to stop or confirm it. */
+export function RecoveryBanner({ className }: { className?: string }) {
   const device = useDevice()
   const pending = device.pendingRecovery
   if (!pending) return null
+  return <Link href="/settings" asChild>
+    <Pressable accessibilityRole="link" className={`min-h-11 flex-row items-center gap-2.5 rounded-panel border border-danger-border bg-surface py-1.5 ps-3 pe-2 active:bg-surface-muted ${className ?? ''}`}>
+      <Icon as={ShieldAlert} className="size-5 text-danger" />
+      <Text numberOfLines={1} className="min-w-0 flex-1 font-medium">{recoveryCopy.pending}</Text>
+      <Text className="text-sm text-danger" style={{ fontVariant: ['tabular-nums'] }}>{recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset)}</Text>
+      <Icon as={ChevronRight} className="size-4 text-muted" />
+    </Pressable>
+  </Link>
+}
+
+/** Above the chat while a recovery waits: a managing phone sees it without going to 设置, and one tap leads there. */
+export function RecoveryAlert({ top }: { top: number }) {
+  const device = useDevice()
+  if (!device.pendingRecovery) return null
   return <View pointerEvents="box-none" className="absolute inset-x-0 w-full max-w-3xl self-center px-4" style={{ top: top + 8 }}>
-    <Link href="/" asChild>
-      <Pressable accessibilityRole="link" className="min-h-11 flex-row items-center gap-2.5 rounded-panel border border-danger-border bg-surface py-1.5 ps-1.5 pe-3  active:bg-surface-muted">
-        <Icon as={ShieldAlert} className="size-5 text-danger" />
-        <Text numberOfLines={1} className="min-w-0 flex-1 font-medium">{recoveryCopy.pending}</Text>
-        <Text className="text-sm text-danger" style={{ fontVariant: ['tabular-nums'] }}>{recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset)}</Text>
-        <Icon as={ChevronRight} className="size-4 text-muted" />
-      </Pressable>
-    </Link>
+    <RecoveryBanner />
   </View>
 }
 

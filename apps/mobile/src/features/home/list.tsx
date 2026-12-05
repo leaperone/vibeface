@@ -7,8 +7,8 @@ import Animated, { LayoutAnimationConfig } from 'react-native-reanimated'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { withUniwind } from 'uniwind'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
-import { PendingSection } from './pending'
-import { ConnectionMenu, OfflineBar } from '@/components/connection-pill'
+import { ConnectionMenu, OfflineBar, WriteStateBar } from '@/components/connection-pill'
+import { RecoveryBanner } from '@/features/recovery/recovery'
 import { botMood, BotFace } from '@/components/bot-face'
 import { Badge, EmptyState, Skeleton } from '@/components/kit'
 import { Button } from '@/components/arc/button'
@@ -19,9 +19,8 @@ import { offlineCopy, recoveryCopy, waitingCopy } from '@vibeface/client/identit
 import type { Mood } from '@vibeface/client/avatar/face.ts'
 import { moodLabel } from '@vibeface/client/avatar/mood.ts'
 import { useWorkspace } from '@/data/context'
-import { useLive, useWaiting } from '@/data/live'
+import { useLive, useSettingsAttention } from '@/data/live'
 import { emptyHome } from '@vibeface/client/workspace/home.ts'
-import { waitingLabel } from '@vibeface/client/workspace/inbox.ts'
 import { storageOf } from '@vibeface/client/workspace/storage.ts'
 import { ErrorText } from '@/components/action'
 import { fadeIn, fadeOut, move } from '@/lib/motion'
@@ -52,7 +51,8 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
   useEffect(() => { void latest.current?.readWorkspaceState().catch(() => {}) }, [shared?.generation])
   // Until the first read lands an empty list is not yet known, so rows hold their place instead of 还没有 Bot.
   const empty = emptyHome({ synced: Boolean(shared?.synced), link: device.link })
-  const waiting = useWaiting()
+  const unreadTotal = Object.values(workspace.unread).reduce((sum, count) => sum + count, 0)
+  const settingsAttention = useSettingsAttention()
   const bots = [...workspace.bots].sort((a, b) => Number(workspace.primary === b.conversation_id) - Number(workspace.primary === a.conversation_id) || (b.last_message?.created_at_ms ?? -1) - (a.last_message?.created_at_ms ?? -1))
   const now = Date.now()
   const canCreate = Boolean(shared && (shared.writable || shared.pendingBot))
@@ -77,11 +77,12 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
         <ConnectionMenu connection={workspace.connection} /><NewBotButton />
       </View>
       <NavigationRail items={[
-        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: device.pendingRecovery ? <Icon as={ShieldAlert} className="size-5 text-danger" /> : <Badge count={waiting} />, accessibilityLabel: device.pendingRecovery ? `消息，${recoveryCopy.pending}` : waiting ? `消息，${waitingLabel(waiting)}` : undefined },
-        { href: '/settings', label: '设置', icon: Settings, selected: active('/settings') },
+        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: <Badge count={unreadTotal} />, accessibilityLabel: unreadTotal ? `消息，${unreadTotal} 条未读` : undefined },
+        { href: '/settings', label: '设置', icon: Settings, selected: active('/settings'), notice: settingsAttention.recovery ? <Icon as={ShieldAlert} className="size-5 text-danger" /> : <Badge count={settingsAttention.count} />, accessibilityLabel: settingsAttention.recovery ? `设置，${recoveryCopy.pending}` : settingsAttention.count ? `设置，${settingsAttention.count} 项待处理` : undefined },
       ]} />
-    </> : <View className="mb-2 mt-1"><PendingSection /></View>}
+    </> : <RecoveryBanner className="mx-1 mb-2 mt-1" />}
     {empty === 'unreachable' && !bots.length ? null : <OfflineBar className="mx-1 mb-2 mt-1" />}
+    <WriteStateBar className="mx-1 mb-2 mt-1" />
     {shared?.error ? <View className="mx-1 mb-2 gap-1">
       <ErrorText error={shared.error.text} />
       {shared.error.retry ? <Button variant="ghost" size="sm" className="self-start" onPress={shared.error.retry}><Icon as={RotateCw} /><Text>重试</Text></Button> : null}
