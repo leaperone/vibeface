@@ -64,10 +64,92 @@ struct WarmKey {
     env: BTreeMap<String, String>,
 }
 
+struct DrainTask(tokio::task::JoinHandle<Option<transport::Lines<BufReader<ChildStdout>>>>);
+
+impl Drop for DrainTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct WarmProcess {
     key: WarmKey,
-    process: Process,
+    child: PipedChild,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    guide: Option<Arc<Guide>>,
+    /// Signals the background stdout drainer to return `Lines` cleanly when taking the process.
+    wake_drain: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Continuously discards any trailing stdout lines while parked so the pipe never fills
+    /// and stale output never leaks into the next turn.
+    drain_task: DrainTask,
     parked_at: std::time::Instant,
+}
+
+impl WarmProcess {
+    fn park(key: WarmKey, process: Process) -> Self {
+        let Process {
+            child,
+            input: _,
+            stdin,
+            mut lines,
+            _guide: guide,
+        } = process;
+        let (wake_tx, mut wake_rx) = tokio::sync::oneshot::channel();
+        let drain_task = DrainTask(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut wake_rx => return Some(lines),
+                    line = lines.next_line() => match line {
+                        Ok(Some(_)) => continue,
+                        Ok(None) | Err(_) => return None,
+                    },
+                }
+            }
+        }));
+        Self {
+            key,
+            child,
+            stdin,
+            guide,
+            wake_drain: Some(wake_tx),
+            drain_task,
+            parked_at: std::time::Instant::now(),
+        }
+    }
+
+    async fn resume(mut self, processes: &Processes) -> Option<Process> {
+        if self.drain_task.0.is_finished() || !self.child.is_alive() {
+            self.end(processes).await;
+            return None;
+        }
+        if let Some(wake) = self.wake_drain.take() {
+            let _ = wake.send(());
+        }
+        let lines = match (&mut self.drain_task.0).await {
+            Ok(Some(lines)) if self.child.is_alive() => lines,
+            _ => {
+                self.end(processes).await;
+                return None;
+            }
+        };
+        Some(Process {
+            child: self.child,
+            input: None,
+            stdin: self.stdin,
+            lines,
+            _guide: self.guide,
+        })
+    }
+
+    async fn end(mut self, processes: &Processes) {
+        self.wake_drain.take();
+        self.drain_task.0.abort();
+        self.stdin.lock().await.take();
+        if self.child.finish(Duration::from_secs(5)).await {
+            processes.forget(self.child.token());
+        }
+    }
 }
 
 /// The process trees of running agent processes, by the program each one runs. The pidfile
@@ -218,14 +300,11 @@ impl Processes {
             }
             *warm = kept;
         }
-        for mut entry in stale {
-            entry.process.end(self).await;
+        for entry in stale {
+            entry.end(self).await;
         }
-        if let Some(mut entry) = matched {
-            if entry.process.child.is_alive() {
-                return Some(entry.process);
-            }
-            entry.process.end(self).await;
+        if let Some(entry) = matched {
+            return entry.resume(self).await;
         }
         None
     }
@@ -244,8 +323,8 @@ impl Processes {
             }
             *warm = kept;
         }
-        for mut entry in stale {
-            entry.process.end(self).await;
+        for entry in stale {
+            entry.end(self).await;
         }
     }
 
@@ -266,18 +345,14 @@ impl Processes {
                     kept.push(entry);
                 }
             }
-            kept.push(WarmProcess {
-                key,
-                process,
-                parked_at: std::time::Instant::now(),
-            });
+            kept.push(WarmProcess::park(key, process));
             while kept.len() > WARM_MAX {
                 evicted.push(kept.remove(0));
             }
             *warm = kept;
         }
-        for mut entry in evicted {
-            entry.process.end(self).await;
+        for entry in evicted {
+            entry.end(self).await;
         }
     }
 
@@ -333,8 +408,8 @@ impl Processes {
             let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *warm)
         };
-        for mut entry in parked {
-            entry.process.end(self).await;
+        for entry in parked {
+            entry.end(self).await;
         }
         for input in self
             .inputs
@@ -1673,9 +1748,6 @@ where
         return Err(error(ManagerFailure::Failed, native, failure));
     }
     let mut turn = Turn::default();
-    if reused {
-        turn.session = Some(session.clone());
-    }
     let mut ending = None;
     let mut results = 0;
     let mut drain = tokio::time::interval(Duration::from_millis(50));
@@ -1757,7 +1829,7 @@ where
                     own("Claude Code reported another session"),
                 ));
             }
-            if !reported_start && !matches!(&frame, Frame::Ended(_)) {
+            if !reported_start && (reused || !matches!(&frame, Frame::Ended(_))) {
                 report.enter(ProviderStage::Run);
                 report.set_start(manager::StartEvidence::Started);
                 if let Err(callback_error) = context.notify_started(&message).await {

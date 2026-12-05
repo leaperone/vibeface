@@ -993,17 +993,22 @@ impl Runtime {
                 "the conversation moved to another owner; its turn here stops"
             );
             self.publish_changed(&network, &scope, Changed::Job(&trigger));
-            let node = self.clone();
-            let attempt_id = attempt.clone();
-            if let Err(error) = self.background_tasks.spawn(async move {
-                if let Err(error) = node.fence_manager_attempt(&attempt_id).await {
-                    scheduler_item_pending(error.context(format!("moved turn {attempt_id}")));
+            match self.begin_fence_manager_attempt(&attempt).await {
+                Ok(Some(admission)) => {
+                    let node = self.clone();
+                    if let Err(error) = self.background_tasks.spawn(async move {
+                        let _drained = admission.write_owned().await;
+                        node.schedule_wakeup.notify_one();
+                    }) {
+                        scheduler_item_pending(
+                            error.context(format!("spawn drain for moved turn {attempt}")),
+                        );
+                    }
                 }
-                node.schedule_wakeup.notify_one();
-            }) {
-                scheduler_item_pending(
-                    error.context(format!("spawn fence for moved turn {attempt}")),
-                );
+                Ok(None) => {}
+                Err(error) => {
+                    scheduler_item_pending(error.context(format!("moved turn {attempt}")));
+                }
             }
         }
         let workers = self.schedule_workers.lock().await.clone();

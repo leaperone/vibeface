@@ -2110,41 +2110,41 @@ impl Antigravity {
 
         let tree = process.child.token().to_owned();
         drop(live);
-        let exited = if outcome.is_ok()
-            && !config.restricted
-            && !*cancel.borrow()
-            && process.is_warm_healthy()
-        {
-            self.park_warm(
-                WarmKey {
-                    bin: bin.to_owned(),
-                    cwd: config.workspace.clone(),
-                    session: session.clone(),
-                    model: config.model.clone(),
-                    effort: config.reasoning_effort.clone(),
-                    instructions_digest,
-                    env,
-                },
-                caps,
-                process,
-            )
-            .await;
-            false
-        } else {
-            process.finish_and_end().await.0
-        };
-
-        if let Some(key) = &receipt_key {
-            let receipt = match &outcome {
-                Ok(text) => TurnReceipt {
-                    session: session.clone(),
-                    turn_id: turn_id.clone(),
-                    tree,
-                    status: ReceiptStatus::Completed,
-                    text: report.redact_text(text.clone()),
-                    error: None,
-                },
-                Err(err) => {
+        match &outcome {
+            Ok(text) => {
+                if let Some(key) = &receipt_key {
+                    let receipt = TurnReceipt {
+                        session: session.clone(),
+                        turn_id: turn_id.clone(),
+                        tree,
+                        status: ReceiptStatus::Completed,
+                        text: report.redact_text(text.clone()),
+                        error: None,
+                    };
+                    let _ = self.write_receipt(key, &receipt);
+                }
+                if !config.restricted && !*cancel.borrow() && process.is_warm_healthy() {
+                    self.park_warm(
+                        WarmKey {
+                            bin: bin.to_owned(),
+                            cwd: config.workspace.clone(),
+                            session: session.clone(),
+                            model: config.model.clone(),
+                            effort: config.reasoning_effort.clone(),
+                            instructions_digest,
+                            env,
+                        },
+                        caps,
+                        process,
+                    )
+                    .await;
+                } else {
+                    let _ = process.finish_and_end().await;
+                }
+            }
+            Err(err) => {
+                let (exited, _tail) = process.finish_and_end().await;
+                if let Some(key) = &receipt_key {
                     let (status, failure) = match err.downcast_ref::<ManagerError>() {
                         Some(m) if m.uncertain() || !exited => {
                             (ReceiptStatus::Uncertain, Some(m.failure.clone()))
@@ -2158,17 +2158,17 @@ impl Antigravity {
                             Some(ExecFailure::new(FailureKind::Lost, err.to_string())),
                         ),
                     };
-                    TurnReceipt {
+                    let receipt = TurnReceipt {
                         session: session.clone(),
                         turn_id: turn_id.clone(),
                         tree,
                         status,
                         text: report.redact_text(seen.final_text()),
                         error: failure,
-                    }
+                    };
+                    let _ = self.write_receipt(key, &receipt);
                 }
-            };
-            let _ = self.write_receipt(key, &receipt);
+            }
         }
 
         Ok(AgentResult {

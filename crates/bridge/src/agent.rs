@@ -744,18 +744,11 @@ impl CursorAgent {
             .subscription_authentication(executable, workspace, root, env)
             .await?;
         let auth_key = (executable.to_path_buf(), root.to_path_buf(), env.clone());
-        if authentication == CursorAuthentication::Authenticated {
-            self.auth_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(auth_key, Instant::now() + CURSOR_AUTH_CACHE_TTL);
-        } else {
+        if authentication != CursorAuthentication::Authenticated {
             self.auth_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&auth_key);
-        }
-        if authentication != CursorAuthentication::Authenticated {
             return Ok(CursorObservation {
                 launchable: false,
                 authentication,
@@ -771,16 +764,29 @@ impl CursorAgent {
             // authenticate would start browser login when credentials are missing.
             rpc.send(json!({"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":workspace,"mcpServers":[]}})).await?;
             match rpc_response(&mut rpc, 3, None, false, &mut |_| async { Ok(()) }).await {
-                Ok(response) => Ok(CursorObservation {
-                    launchable: true,
-                    authentication: CursorAuthentication::Authenticated,
-                    catalog: cursor_models(&response, env),
-                }),
+                Ok(response) => {
+                    let now = Instant::now();
+                    let mut cache = self
+                        .auth_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cache.retain(|_, expires| now < *expires);
+                    cache.insert(auth_key.clone(), now + CURSOR_AUTH_CACHE_TTL);
+                    Ok(CursorObservation {
+                        launchable: true,
+                        authentication: CursorAuthentication::Authenticated,
+                        catalog: cursor_models(&response, env),
+                    })
+                }
                 Err(error)
                     if error
                         .downcast_ref::<AcpError>()
                         .is_some_and(|e| e.code == -32000) =>
                 {
+                    self.auth_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&auth_key);
                     Ok(CursorObservation {
                         launchable: true,
                         authentication: CursorAuthentication::SignInRequired,
@@ -892,10 +898,13 @@ impl CursorAgent {
                     auth == CursorAuthentication::Authenticated,
                     "Cursor CLI login is missing or unverified; run agent login explicitly"
                 );
-                self.auth_cache
+                let now = Instant::now();
+                let mut cache = self
+                    .auth_cache
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(auth_key.clone(), Instant::now() + CURSOR_AUTH_CACHE_TTL);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.retain(|_, expires| now < *expires);
+                cache.insert(auth_key.clone(), now + CURSOR_AUTH_CACHE_TTL);
             }
             stage = ProviderStage::Launch;
             let mut rpc = self

@@ -58,7 +58,7 @@ impl PipedChild {
     }
 
     pub(super) fn is_alive(&mut self) -> bool {
-        !self.reaped && matches!(self.child.try_wait(), Ok(None))
+        !self.reaped && matches!(tree::try_observe_exit(&mut self.child), Ok(None))
     }
 
     pub(super) fn take_pipes(&mut self) -> Option<(ChildStdin, ChildStdout)> {

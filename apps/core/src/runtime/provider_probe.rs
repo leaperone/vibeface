@@ -90,10 +90,55 @@ struct ClaudeLogin {
 
 impl Runtime {
     pub(crate) fn invalidate_claude_auth_cache(&self) {
+        self.claude_auth_cache_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *self
             .claude_auth_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn cached_claude_login_hit(
+        &self,
+        bin: &std::path::Path,
+        env: &BTreeMap<String, String>,
+    ) -> Option<BTreeMap<String, String>> {
+        let entry = self
+            .claude_auth_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        if entry.bin != bin
+            || entry.input_env != *env
+            || std::time::Instant::now() >= entry.expires_at
+        {
+            return None;
+        }
+        if entry.borrowed {
+            let roots = providers::ProviderRoots::new(&self.data_dir);
+            let mut local = providers::Local {
+                switches: Default::default(),
+                bins: BTreeMap::from([(Provider::Claude, entry.bin.clone())]),
+                env: Default::default(),
+            };
+            let _ = local.env.apply(
+                Provider::Claude,
+                entry
+                    .input_env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Some(v.clone())))
+                    .collect(),
+            );
+            let matches_current_borrow = roots
+                .borrowed_claude_environment(&local)
+                .ok()
+                .as_ref()
+                .is_some_and(|current| current == &entry.prepared_env);
+            if !matches_current_borrow || roots.imported_login_expired(Provider::Claude, &local) {
+                return None;
+            }
+        }
+        Some(entry.prepared_env)
     }
 
     pub(crate) async fn prepare_claude_login_cached(
@@ -101,52 +146,41 @@ impl Runtime {
         bin: &std::path::Path,
         env: BTreeMap<String, String>,
     ) -> anyhow::Result<BTreeMap<String, String>> {
-        let cached = self
-            .claude_auth_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(entry) = cached
-            && entry.bin == bin
-            && entry.input_env == env
-            && std::time::Instant::now() < entry.expires_at
-        {
-            let still_valid = if entry.borrowed {
-                let roots = providers::ProviderRoots::new(&self.data_dir);
-                let mut local = providers::Local {
-                    switches: Default::default(),
-                    bins: BTreeMap::from([(Provider::Claude, entry.bin.clone())]),
-                    env: Default::default(),
-                };
-                let _ = local.env.apply(
-                    Provider::Claude,
-                    entry
-                        .input_env
-                        .iter()
-                        .map(|(k, v)| (k.clone(), Some(v.clone())))
-                        .collect(),
-                );
-                !roots.imported_login_expired(Provider::Claude, &local)
-            } else {
-                true
-            };
-            if still_valid {
-                return Ok(entry.prepared_env);
-            }
+        if let Some(prepared) = self.cached_claude_login_hit(bin, &env) {
+            return Ok(prepared);
         }
+        let _guard = self
+            .provider_probe_locks
+            .get(&Provider::Claude)
+            .ok_or_else(|| anyhow::anyhow!("missing Claude provider probe lock"))?
+            .lock()
+            .await;
+        if let Some(prepared) = self.cached_claude_login_hit(bin, &env) {
+            return Ok(prepared);
+        }
+        let generation = self
+            .claude_auth_cache_gen
+            .load(std::sync::atomic::Ordering::Acquire);
         match self.prepare_claude_login(bin, env.clone()).await {
             Ok(prepared_env) => {
                 let borrowed = prepared_env != env;
-                *self
+                let mut cache = self
                     .claude_auth_cache
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedClaudeLogin {
-                    bin: bin.to_path_buf(),
-                    input_env: env,
-                    prepared_env: prepared_env.clone(),
-                    borrowed,
-                    expires_at: std::time::Instant::now() + CLAUDE_AUTH_CACHE_TTL,
-                });
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self
+                    .claude_auth_cache_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == generation
+                {
+                    *cache = Some(CachedClaudeLogin {
+                        bin: bin.to_path_buf(),
+                        input_env: env,
+                        prepared_env: prepared_env.clone(),
+                        borrowed,
+                        expires_at: std::time::Instant::now() + CLAUDE_AUTH_CACHE_TTL,
+                    });
+                }
                 Ok(prepared_env)
             }
             Err(error) => {
