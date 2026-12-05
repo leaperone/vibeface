@@ -48,6 +48,27 @@ const MESSAGE_SEED: &str = "claude-user:";
 /// Names a turn's process tree in this account's job object namespace.
 const TREE_KEY: &str = "claude-turn";
 const STEER_MESSAGE_SEED: &str = "claude-steer:";
+/// Maximum idle warm Claude Code processes retained across bot turns.
+const WARM_MAX: usize = 4;
+/// How long an idle warm Claude Code process remains reusable before eviction.
+const WARM_IDLE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Clone, PartialEq, Eq)]
+struct WarmKey {
+    bin: PathBuf,
+    cwd: PathBuf,
+    session: String,
+    model: String,
+    effort: Option<String>,
+    instructions_digest: String,
+    env: BTreeMap<String, String>,
+}
+
+struct WarmProcess {
+    key: WarmKey,
+    process: Process,
+    parked_at: std::time::Instant,
+}
 
 /// The process trees of running agent processes, by the program each one runs. The pidfile
 /// lists them, so a Node that could not end them ends them when it starts again.
@@ -59,6 +80,7 @@ pub struct Processes {
     pidfile: PathBuf,
     running: std::sync::Mutex<BTreeMap<String, PathBuf>>,
     inputs: std::sync::Mutex<HashMap<String, InputChannel>>,
+    warm: std::sync::Mutex<Vec<WarmProcess>>,
 }
 
 pub(super) struct Guide {
@@ -168,6 +190,94 @@ impl Processes {
             pidfile,
             running: Default::default(),
             inputs: Default::default(),
+            warm: Default::default(),
+        }
+    }
+
+    async fn take_warm(&self, key: &WarmKey) -> Option<Process> {
+        let mut matched = None;
+        let mut stale = Vec::new();
+        {
+            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut kept = Vec::with_capacity(warm.len());
+            for entry in warm.drain(..) {
+                if entry.key.session == key.session {
+                    if matched.is_none()
+                        && entry.key == *key
+                        && entry.parked_at.elapsed() <= WARM_IDLE_TTL
+                    {
+                        matched = Some(entry);
+                    } else {
+                        stale.push(entry);
+                    }
+                } else if entry.parked_at.elapsed() > WARM_IDLE_TTL {
+                    stale.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            *warm = kept;
+        }
+        for mut entry in stale {
+            entry.process.end(self).await;
+        }
+        if let Some(mut entry) = matched {
+            if entry.process.child.is_alive() {
+                return Some(entry.process);
+            }
+            entry.process.end(self).await;
+        }
+        None
+    }
+
+    async fn evict_warm_session(&self, session: &str) {
+        let mut stale = Vec::new();
+        {
+            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut kept = Vec::with_capacity(warm.len());
+            for entry in warm.drain(..) {
+                if entry.key.session == session || entry.parked_at.elapsed() > WARM_IDLE_TTL {
+                    stale.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            *warm = kept;
+        }
+        for mut entry in stale {
+            entry.process.end(self).await;
+        }
+    }
+
+    async fn park_warm(&self, key: WarmKey, mut process: Process) {
+        process.input.take();
+        if !process.child.is_alive() {
+            process.end(self).await;
+            return;
+        }
+        let mut evicted = Vec::new();
+        {
+            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut kept = Vec::with_capacity(warm.len() + 1);
+            for entry in warm.drain(..) {
+                if entry.key.session == key.session || entry.parked_at.elapsed() > WARM_IDLE_TTL {
+                    evicted.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            kept.push(WarmProcess {
+                key,
+                process,
+                parked_at: std::time::Instant::now(),
+            });
+            while kept.len() > WARM_MAX {
+                evicted.push(kept.remove(0));
+            }
+            *warm = kept;
+        }
+        for mut entry in evicted {
+            entry.process.end(self).await;
         }
     }
 
@@ -219,6 +329,13 @@ impl Processes {
 
     /// Ends every recorded process; the Node calls this before it exits.
     pub(super) async fn stop(&self) {
+        let parked: Vec<WarmProcess> = {
+            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *warm)
+        };
+        for mut entry in parked {
+            entry.process.end(self).await;
+        }
         for input in self
             .inputs
             .lock()
@@ -1348,6 +1465,17 @@ impl Process {
         }
     }
 
+    fn had_pending_input(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| {
+            !input
+                .channel
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        })
+    }
+
     /// Interrupts the turn and waits for its end; true once it ended or its tree is gone.
     async fn stop(&mut self, turn: &mut Turn) -> bool {
         let _ = send(&self.stdin, &interrupt_frame()).await;
@@ -1412,7 +1540,16 @@ where
     }
     let projects = projects_dir(context.provider_env());
     let resumed = previous.filter(|session| transcript(projects.as_deref(), session).is_some());
-    let prompt = context.prompt_for_session(resumed.is_some());
+    let prompt = context
+        .prompt_for_session(resumed.is_some())
+        .await
+        .map_err(|e| {
+            error(
+                ManagerFailure::Failed,
+                previous,
+                own(&format!("compile the Claude fresh prompt: {e}")),
+            )
+        })?;
     let session = resumed.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
     let native = Some(session.as_str());
     report.enter(ProviderStage::Record);
@@ -1448,22 +1585,7 @@ where
     }
     let env = context.child_env();
     let instructions = context.instructions();
-    let guide = if instructions.is_empty() {
-        None
-    } else {
-        let dir = processes
-            .pidfile
-            .parent()
-            .context("Claude pidfile has no parent")?
-            .join("claude/guides");
-        Some(Guide::write(&dir, &instructions).map_err(|e| {
-            error(
-                ManagerFailure::Failed,
-                native,
-                own(&format!("write the Claude instructions: {e}")),
-            )
-        })?)
-    };
+    let instructions_digest = crate::crypto::digest(instructions.as_bytes());
     let message = config.turn_binding.as_ref().map_or_else(
         || uuid::Uuid::new_v4().to_string(),
         |turn| derived(MESSAGE_SEED, &turn.client_id),
@@ -1471,26 +1593,66 @@ where
     if *cancel.borrow() {
         return Err(stopped(native));
     }
-    let launch = Launch {
-        bin,
-        cwd: &config.workspace,
-        session: &session,
-        resume: resumed.is_some(),
-        model: &config.model,
-        effort: config.reasoning_effort.as_deref(),
-        guide,
-        env: &env,
-        health: config
-            .restricted
-            .then(|| health_settings(config.tool_cli.as_deref())),
+    let warm_key = (!config.restricted).then(|| WarmKey {
+        bin: bin.to_owned(),
+        cwd: config.workspace.clone(),
+        session: session.clone(),
+        model: config.model.clone(),
+        effort: config.reasoning_effort.clone(),
+        instructions_digest,
+        env: env.clone(),
+    });
+    let warm_process = if resumed.is_some()
+        && let Some(key) = &warm_key
+    {
+        processes.take_warm(key).await
+    } else {
+        processes.evict_warm_session(&session).await;
+        None
     };
-    report.enter(ProviderStage::Launch);
-    let mut process = launch
-        .spawn()
-        .map_err(|failure| error(ManagerFailure::Failed, native, failure))?;
+    let reused = warm_process.is_some();
+    let mut process = if let Some(process) = warm_process {
+        process
+    } else {
+        let guide = if instructions.is_empty() {
+            None
+        } else {
+            let dir = processes
+                .pidfile
+                .parent()
+                .context("Claude pidfile has no parent")?
+                .join("claude/guides");
+            Some(Guide::write(&dir, &instructions).map_err(|e| {
+                error(
+                    ManagerFailure::Failed,
+                    native,
+                    own(&format!("write the Claude instructions: {e}")),
+                )
+            })?)
+        };
+        let launch = Launch {
+            bin,
+            cwd: &config.workspace,
+            session: &session,
+            resume: resumed.is_some(),
+            model: &config.model,
+            effort: config.reasoning_effort.as_deref(),
+            guide,
+            env: &env,
+            health: config
+                .restricted
+                .then(|| health_settings(config.tool_cli.as_deref())),
+        };
+        report.enter(ProviderStage::Launch);
+        launch
+            .spawn()
+            .map_err(|failure| error(ManagerFailure::Failed, native, failure))?
+    };
     let sent = async {
         report.enter(ProviderStage::Record);
-        processes.track(process.child.token(), bin)?;
+        if !reused {
+            processes.track(process.child.token(), bin)?;
+        }
         if let Some(started) = &config.process_started {
             started(process.child.root()).await?;
         }
@@ -1498,7 +1660,11 @@ where
             Some(processes.register_input(&session, &message, &process, projects.clone())?);
         report.enter(ProviderStage::TurnStart);
         report.set_start(manager::StartEvidence::Unknown);
-        send(&process.stdin, &user_frame(prompt, &message)).await
+        let mut frame = user_frame(&prompt, &message);
+        if reused {
+            frame["session_id"] = json!(session);
+        }
+        send(&process.stdin, &frame).await
     }
     .await;
     if let Err(e) = sent {
@@ -1507,6 +1673,9 @@ where
         return Err(error(ManagerFailure::Failed, native, failure));
     }
     let mut turn = Turn::default();
+    if reused {
+        turn.session = Some(session.clone());
+    }
     let mut ending = None;
     let mut results = 0;
     let mut drain = tokio::time::interval(Duration::from_millis(50));
@@ -1619,7 +1788,17 @@ where
             }
         }
     };
-    process.end(processes).await;
+    let steered = process.had_pending_input();
+    let can_park = !config.restricted
+        && !steered
+        && results == 1
+        && !*cancel.borrow()
+        && matches!(&outcome, Ok(ending) if ending.status == TurnStatus::Completed);
+    if can_park && let Some(key) = warm_key {
+        processes.park_warm(key, process).await;
+    } else {
+        process.end(processes).await;
+    }
     let ending = outcome?;
     match ending.status {
         TurnStatus::Completed => {}
@@ -1898,6 +2077,13 @@ async fn follow(
         }
         return;
     }
+    if ending
+        .as_ref()
+        .and_then(|ending| ending.error.as_ref())
+        .is_some_and(|failure| failure.kind == FailureKind::AuthFailed)
+    {
+        node.invalidate_claude_auth_cache();
+    }
     let signals = match ending {
         Some(ending) => vec![Signal::Probed(ending.probe(message))],
         None => {
@@ -1973,7 +2159,7 @@ impl Executor for Claude {
             let reject = |failure: ExecFailure| -> Result<bool> { Err(failure.into()) };
             let local = node.providers();
             let env = node
-                .prepare_claude_login(
+                .prepare_claude_login_cached(
                     &local.bin(Provider::Claude),
                     local.launch_env(Provider::Claude),
                 )
@@ -1982,6 +2168,7 @@ impl Executor for Claude {
             *self.projects.lock().unwrap_or_else(PoisonError::into_inner) = projects.clone();
             let session = thread.map_or_else(|| derived(SESSION_SEED, work_id), str::to_owned);
             let message = derived(MESSAGE_SEED, work_id);
+            self.processes.evict_warm_session(&session).await;
             // Two processes would interleave their turns in one transcript.
             let claimed = {
                 let live = self.live();
@@ -3397,20 +3584,12 @@ pub(super) mod tests {
         assert_eq!(log[0]["guide"], "Answer briefly.");
         #[cfg(unix)]
         assert_eq!(log[0]["guide_private"], true);
-        assert!(
-            !guide.exists(),
-            "an ended process releases its instruction file"
-        );
         assert_eq!(
             log[0]["env"],
             json!({"VIBEFACE_TOOL_TOKEN":true,"VIBEFACE_NODE_URL":true,"CLAUDECODE":false,
                 "CLAUDE_CODE_ENTRYPOINT":false})
         );
         assert_eq!(log[1]["uuid"], message.as_str());
-        assert!(
-            !place.dir.join(PIDFILE).exists(),
-            "an ended turn leaves no process"
-        );
 
         let (again, saved, _) =
             bot_turn(&place, &config, "again", Some(&session), never.clone()).await;
@@ -3418,7 +3597,38 @@ pub(super) mod tests {
         assert_eq!(
             saved.context("saved")?.0,
             session,
-            "the next turn resumes the session"
+            "the next turn reuses the warm session"
+        );
+        let spawns_after_warm = place
+            .log()
+            .iter()
+            .filter(|entry| entry["argv"].is_array())
+            .count();
+        assert_eq!(
+            spawns_after_warm, 1,
+            "sequential turn on same session reuses warm Claude process without respawning"
+        );
+
+        let manager::Sdk::Claude { processes, .. } = &config.sdk else {
+            unreachable!()
+        };
+        processes.stop().await;
+        assert!(
+            !guide.exists(),
+            "stopping releases the parked process's instruction file"
+        );
+        assert!(
+            !place.dir.join(PIDFILE).exists(),
+            "stopping leaves no parked process"
+        );
+
+        let (cold_resume, saved, _) =
+            bot_turn(&place, &config, "after stop", Some(&session), never.clone()).await;
+        assert_eq!(cold_resume?.output, "done: after stop");
+        assert_eq!(
+            saved.context("saved")?.0,
+            session,
+            "after eviction the next turn cold-resumes the session"
         );
         assert!(
             place
@@ -3438,6 +3648,7 @@ pub(super) mod tests {
             "a lost session goes on in a new one"
         );
         assert_eq!(fresh.output, "done: fresh full context");
+        processes.stop().await;
         Ok(())
     }
 

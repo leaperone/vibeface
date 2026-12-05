@@ -35,8 +35,8 @@ const SERVE_TREE_KEY: &str = "opencode-serve";
 const READY_WAIT: Duration = Duration::from_secs(30);
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// How often a turn reads whether its run ended; the event stream may miss the end.
-const TICK: Duration = Duration::from_secs(2);
-const WORK_TICK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
+const TICK: Duration = Duration::from_secs(1);
+const WORK_TICK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 500 });
 /// Our message shows, the session is idle and nothing answered it this long after the last send:
 /// the run ended without an answer, as with a model opencode does not have.
 const QUIET_MS: i64 = 10_000;
@@ -1133,7 +1133,9 @@ impl Opencode {
                 }
                 (
                     id.to_owned(),
-                    context.prompt_for_session(true),
+                    context.prompt_for_session(true).await.map_err(|e| {
+                        failed(previous, own(&format!("compile the opencode prompt: {e}")))
+                    })?,
                     context.turn_prefix(true),
                 )
             }
@@ -1142,7 +1144,12 @@ impl Opencode {
                     .map_err(|f| failed(previous, f))?;
                 (
                     id,
-                    context.prompt_for_session(false),
+                    context.prompt_for_session(false).await.map_err(|e| {
+                        failed(
+                            previous,
+                            own(&format!("compile the opencode fresh prompt: {e}")),
+                        )
+                    })?,
                     context.turn_prefix(false),
                 )
             }

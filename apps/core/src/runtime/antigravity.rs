@@ -36,6 +36,28 @@ const INTERNAL_RETRY_LINE: &str = "⚠ Model produced invalid output.";
 /// Effort suffixes that may appear on Antigravity model IDs when the server exposes base families.
 const MODEL_EFFORT_SUFFIXES: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+/// Maximum idle warm Antigravity ACP processes retained across bot turns.
+const WARM_MAX: usize = 4;
+/// How long an idle warm Antigravity ACP process remains reusable before eviction.
+const WARM_IDLE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Clone, PartialEq, Eq)]
+struct WarmKey {
+    bin: PathBuf,
+    cwd: PathBuf,
+    session: String,
+    model: String,
+    effort: Option<String>,
+    instructions_digest: String,
+    env: BTreeMap<String, String>,
+}
+
+struct WarmProcess {
+    key: WarmKey,
+    caps: Capabilities,
+    process: Process,
+    parked_at: std::time::Instant,
+}
 
 /// The Antigravity ACP turns of this Node: session directories, durable receipts, and live turns.
 pub struct Antigravity {
@@ -45,6 +67,8 @@ pub struct Antigravity {
     preparing: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
     /// Sessions a work resumes, from its start until its ACP process ends.
     resuming: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Idle warm ACP processes kept alive between sequential bot turns.
+    warm: std::sync::Mutex<Vec<WarmProcess>>,
 }
 
 struct Claim(Arc<Antigravity>, String);
@@ -917,6 +941,11 @@ impl Process {
             ));
         }
         let mut command = std::process::Command::new(&launch.bin);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("VIBEFACE_") {
+                command.env_remove(&name);
+            }
+        }
         command
             .args(["acp", "--dangerously-skip-permissions"])
             .current_dir(&launch.cwd)
@@ -963,6 +992,16 @@ impl Process {
         self.accept_events
             .store(true, std::sync::atomic::Ordering::Release);
         while self.events.try_recv().is_ok() {}
+    }
+
+    fn pause_turn_events(&mut self) {
+        self.accept_events
+            .store(false, std::sync::atomic::Ordering::Release);
+        while self.events.try_recv().is_ok() {}
+    }
+
+    fn is_warm_healthy(&mut self) -> bool {
+        self.child.is_alive() && !self.output.is_finished() && self.events.failure().is_none()
     }
 
     async fn finish_and_end(mut self) -> (bool, String) {
@@ -1361,10 +1400,106 @@ impl Antigravity {
             live: Default::default(),
             preparing: Default::default(),
             resuming: Default::default(),
+            warm: Default::default(),
+        }
+    }
+
+    async fn take_warm(&self, key: &WarmKey) -> Option<(Process, Capabilities)> {
+        let mut matched = None;
+        let mut stale = Vec::new();
+        {
+            let mut warm = lock(&self.warm);
+            let mut kept = Vec::with_capacity(warm.len());
+            for entry in warm.drain(..) {
+                if entry.key.session == key.session {
+                    if matched.is_none()
+                        && entry.key == *key
+                        && entry.parked_at.elapsed() <= WARM_IDLE_TTL
+                    {
+                        matched = Some(entry);
+                    } else {
+                        stale.push(entry);
+                    }
+                } else if entry.parked_at.elapsed() > WARM_IDLE_TTL {
+                    stale.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            *warm = kept;
+        }
+        for entry in stale {
+            entry.process.finish_and_end().await;
+        }
+        if let Some(mut entry) = matched {
+            if entry.process.is_warm_healthy() {
+                return Some((entry.process, entry.caps));
+            }
+            entry.process.finish_and_end().await;
+        }
+        None
+    }
+
+    async fn evict_warm_session(&self, session: &str) {
+        let mut stale = Vec::new();
+        {
+            let mut warm = lock(&self.warm);
+            let mut kept = Vec::with_capacity(warm.len());
+            for entry in warm.drain(..) {
+                if entry.key.session == session || entry.parked_at.elapsed() > WARM_IDLE_TTL {
+                    stale.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            *warm = kept;
+        }
+        for entry in stale {
+            entry.process.finish_and_end().await;
+        }
+    }
+
+    async fn park_warm(&self, key: WarmKey, caps: Capabilities, mut process: Process) {
+        process.pause_turn_events();
+        if !process.is_warm_healthy() {
+            process.finish_and_end().await;
+            return;
+        }
+        let mut evicted = Vec::new();
+        {
+            let mut warm = lock(&self.warm);
+            let mut kept = Vec::with_capacity(warm.len() + 1);
+            for entry in warm.drain(..) {
+                if entry.key.session == key.session || entry.parked_at.elapsed() > WARM_IDLE_TTL {
+                    evicted.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            kept.push(WarmProcess {
+                key,
+                caps,
+                process,
+                parked_at: std::time::Instant::now(),
+            });
+            while kept.len() > WARM_MAX {
+                evicted.push(kept.remove(0));
+            }
+            *warm = kept;
+        }
+        for entry in evicted {
+            entry.process.finish_and_end().await;
         }
     }
 
     pub(super) async fn stop(&self) {
+        let parked: Vec<WarmProcess> = {
+            let mut warm = lock(&self.warm);
+            std::mem::take(&mut *warm)
+        };
+        for entry in parked {
+            entry.process.finish_and_end().await;
+        }
         self.processes.stop().await;
     }
 
@@ -1536,67 +1671,111 @@ impl Antigravity {
             return Err(stopped(previous));
         }
 
-        let launch = Launch {
-            bin: bin.to_owned(),
-            cwd: config.workspace.clone(),
-            env: context.child_env(),
-        };
-        let mut process = Process::spawn(&launch, &self.processes).map_err(|failure| {
-            report.enter(ProviderStage::Launch);
-            error(ManagerFailure::Failed, previous, failure)
-        })?;
-
+        let env = context.child_env();
         let instructions = context.instructions();
-        let mode = match previous {
-            Some(id) => SessionOpen::Resume {
-                session: id.to_owned(),
-                cwd: config.workspace.clone(),
-            },
-            None => SessionOpen::Fresh,
+        let instructions_digest = crate::crypto::digest(instructions.as_bytes());
+        let warm_hit = match previous {
+            Some(id) if !config.restricted => {
+                let key = WarmKey {
+                    bin: bin.to_owned(),
+                    cwd: config.workspace.clone(),
+                    session: id.to_owned(),
+                    model: config.model.clone(),
+                    effort: config.reasoning_effort.clone(),
+                    instructions_digest: instructions_digest.clone(),
+                    env: env.clone(),
+                };
+                self.take_warm(&key)
+                    .await
+                    .map(|(process, caps)| (process, caps, id.to_owned()))
+            }
+            Some(id) => {
+                self.evict_warm_session(id).await;
+                None
+            }
+            None => None,
         };
 
-        let setup = async {
-            let caps = process.initialize().await?;
-            let (session_id, config_options, resumed) = open_session_rpc(
-                &process,
-                caps,
-                &mode,
-                &config.workspace,
-                &instructions,
-                true,
-            )
-            .await?;
-            process
-                .apply_model_and_effort(
-                    &session_id,
-                    &config_options,
-                    &config.model,
-                    config.reasoning_effort.as_deref(),
+        let (mut process, caps, session, resumed) = if let Some((process, caps, session)) = warm_hit
+        {
+            (process, caps, session, true)
+        } else {
+            let launch = Launch {
+                bin: bin.to_owned(),
+                cwd: config.workspace.clone(),
+                env: env.clone(),
+            };
+            let process = Process::spawn(&launch, &self.processes).map_err(|failure| {
+                report.enter(ProviderStage::Launch);
+                error(ManagerFailure::Failed, previous, failure)
+            })?;
+
+            let mode = match previous {
+                Some(id) => SessionOpen::Resume {
+                    session: id.to_owned(),
+                    cwd: config.workspace.clone(),
+                },
+                None => SessionOpen::Fresh,
+            };
+
+            let setup = async {
+                let caps = process.initialize().await?;
+                let (session_id, config_options, resumed) = open_session_rpc(
+                    &process,
+                    caps,
+                    &mode,
+                    &config.workspace,
+                    &instructions,
+                    true,
                 )
                 .await?;
-            Ok::<_, ExecFailure>((caps, session_id, resumed))
-        };
-        let setup_result = tokio::select! {
-            biased;
-            _ = agent::wait_for_cancel(&mut cancel) => Err(ExecFailure::new(
-                FailureKind::Rejected,
-                "stopped before Antigravity opened the session",
-            )),
-            result = setup => result,
-        };
-        let (caps, session, resumed) = match setup_result {
-            Ok(opened) => opened,
-            Err(failure) => {
-                let tail = process.end().await;
-                return Err(if *cancel.borrow() {
-                    stopped(previous)
-                } else {
-                    error(ManagerFailure::Failed, previous, with_tail(failure, &tail))
-                });
-            }
+                process
+                    .apply_model_and_effort(
+                        &session_id,
+                        &config_options,
+                        &config.model,
+                        config.reasoning_effort.as_deref(),
+                    )
+                    .await?;
+                Ok::<_, ExecFailure>((caps, session_id, resumed))
+            };
+            let setup_result = tokio::select! {
+                biased;
+                _ = agent::wait_for_cancel(&mut cancel) => Err(ExecFailure::new(
+                    FailureKind::Rejected,
+                    "stopped before Antigravity opened the session",
+                )),
+                result = setup => result,
+            };
+            let (caps, session, resumed) = match setup_result {
+                Ok(opened) => opened,
+                Err(failure) => {
+                    let tail = process.end().await;
+                    return Err(if *cancel.borrow() {
+                        stopped(previous)
+                    } else {
+                        error(ManagerFailure::Failed, previous, with_tail(failure, &tail))
+                    });
+                }
+            };
+            (process, caps, session, resumed)
         };
 
         let native = Some(session.as_str());
+        let mut prompt_text = match context.prompt_for_session(resumed).await {
+            Ok(prompt) => prompt.into_owned(),
+            Err(e) => {
+                process.end().await;
+                return Err(error(
+                    ManagerFailure::Failed,
+                    native,
+                    own(format!("compile the Antigravity fresh prompt: {e}")),
+                ));
+            }
+        };
+        if !resumed && !instructions.is_empty() && !caps.supports_system_prompt_append {
+            prompt_text = format!("{instructions}\n\n{prompt_text}");
+        }
         let turn_id = uuid::Uuid::new_v4().to_string();
         let receipt_key = config
             .turn_binding
@@ -1665,10 +1844,6 @@ impl Antigravity {
             return Err(stopped(native));
         }
 
-        let mut prompt_text = context.prompt_for_session(resumed).to_owned();
-        if !resumed && !instructions.is_empty() && !caps.supports_system_prompt_append {
-            prompt_text = format!("{instructions}\n\n{prompt_text}");
-        }
         let prompt_blocks = vec![json!({ "type": "text", "text": prompt_text })];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(config.timeout_secs);
 
@@ -1935,7 +2110,29 @@ impl Antigravity {
 
         let tree = process.child.token().to_owned();
         drop(live);
-        let (exited, _tail) = process.finish_and_end().await;
+        let exited = if outcome.is_ok()
+            && !config.restricted
+            && !*cancel.borrow()
+            && process.is_warm_healthy()
+        {
+            self.park_warm(
+                WarmKey {
+                    bin: bin.to_owned(),
+                    cwd: config.workspace.clone(),
+                    session: session.clone(),
+                    model: config.model.clone(),
+                    effort: config.reasoning_effort.clone(),
+                    instructions_digest,
+                    env,
+                },
+                caps,
+                process,
+            )
+            .await;
+            false
+        } else {
+            process.finish_and_end().await.0
+        };
 
         if let Some(key) = &receipt_key {
             let receipt = match &outcome {
@@ -2374,6 +2571,7 @@ impl Executor for Antigravity {
             let access = node.work_launch(&work.work_id);
             let origin = match (work.thread.as_deref(), thread) {
                 (Some(session), _) => {
+                    self.evict_warm_session(session).await;
                     let Pointer { cwd, tree } = self
                         .pointer(session)?
                         .context("the Antigravity session of this thread is gone")?;
@@ -2398,6 +2596,7 @@ impl Executor for Antigravity {
                     }
                 }
                 (None, Some(original)) => {
+                    self.evict_warm_session(original).await;
                     self.pointer(original)?.context(
                         "the Antigravity session of the work this one continues is gone",
                     )?;
@@ -2719,6 +2918,8 @@ for raw in sys.stdin:
                 ]
             }}
         }}
+    elif method == "session/resume":
+        resp = {{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32000, "message": "session not found"}}}}
     elif method == "session/set_config_option":
         resp = {{"jsonrpc": "2.0", "id": mid, "result": {{}}}}
     elif method == "session/prompt":
@@ -2821,6 +3022,93 @@ for raw in sys.stdin:
             log.contains("\"outcome\": \"cancelled\"") || log.contains("\"outcome\":\"cancelled\"")
         );
 
+        // Turn 2 on the same session must reuse the warm ACP process without re-initializing.
+        let mut config2 = config.clone();
+        config2.turn_binding.as_mut().unwrap().client_id = "client-agy-2".into();
+        let (_stop2, cancel2) = watch::channel(false);
+        let result2 = crate::manager::run_manager(
+            &config2,
+            "second turn on warm process",
+            Some("agy-session-1"),
+            |_| async { Ok(()) },
+            cancel2,
+            |_| async { Ok(()) },
+        )
+        .await?;
+        assert_eq!(result2.session_id.as_deref(), Some("agy-session-1"));
+        assert_eq!(result2.output, "Done from Antigravity");
+
+        let rpc_methods: Vec<String> = std::fs::read_to_string(&log_file)?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|msg| msg.get("method").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        assert_eq!(
+            rpc_methods
+                .iter()
+                .filter(|m| m.as_str() == "initialize")
+                .count(),
+            1,
+            "warm reuse skips spawning and initialize: {rpc_methods:?}"
+        );
+        assert_eq!(
+            rpc_methods
+                .iter()
+                .filter(|m| m.as_str() == "session/prompt")
+                .count(),
+            2,
+            "both turns sent session/prompt to the same warm process: {rpc_methods:?}"
+        );
+
+        // Changing model evicts the warm process and spawns a fresh one; lazy fresh_prompt runs
+        // before persist_session when a previous session is missing.
+        let fresh_called = Arc::new(AtomicBool::new(false));
+        let fresh_called_in_loader = fresh_called.clone();
+        let persist_saw_fresh = Arc::new(AtomicBool::new(false));
+        let persist_saw_fresh_flag = persist_saw_fresh.clone();
+        let fresh_check = fresh_called.clone();
+        let mut config3 = config.clone();
+        config3.model = "gemini-4-neon-low".into();
+        config3.turn_binding = Some(TurnBinding {
+            client_id: "client-agy-3".into(),
+            record: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            started: None,
+            fresh_prompt: Some(crate::manager::FreshPrompt::Lazy(Arc::new(move || {
+                let flag = fresh_called_in_loader.clone();
+                Box::pin(async move {
+                    flag.store(true, Relaxed);
+                    Ok("lazy fresh prompt".to_owned())
+                })
+            }))),
+        });
+        let (_stop3, cancel3) = watch::channel(false);
+        let result3 = crate::manager::run_manager(
+            &config3,
+            "delta only",
+            Some("missing-session"),
+            move |_| {
+                let saw = fresh_check.load(Relaxed);
+                let slot = persist_saw_fresh_flag.clone();
+                async move {
+                    slot.store(saw, Relaxed);
+                    Ok(())
+                }
+            },
+            cancel3,
+            |_| async { Ok(()) },
+        )
+        .await?;
+        assert_eq!(result3.session_id.as_deref(), Some("agy-session-1"));
+        assert!(
+            fresh_called.load(Relaxed),
+            "fallback invokes lazy fresh_prompt"
+        );
+        assert!(
+            persist_saw_fresh.load(Relaxed),
+            "lazy fresh_prompt resolves before persist_session runs"
+        );
+
+        agy.stop().await;
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

@@ -22,7 +22,7 @@ use std::{
         Arc, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -177,12 +177,17 @@ struct SessionOwner {
     workspace: PathBuf,
 }
 
+const CURSOR_AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type CursorAuthCacheKey = (PathBuf, PathBuf, BTreeMap<String, String>);
+
 pub struct CursorAgent {
     env: BTreeMap<String, String>,
     tool_origin: String,
     processes: Arc<Processes>,
     owners: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     active: std::sync::Mutex<BTreeMap<(PathBuf, String), watch::Sender<bool>>>,
+    auth_cache: std::sync::Mutex<BTreeMap<CursorAuthCacheKey, Instant>>,
     stopped: AtomicBool,
 }
 struct Processes {
@@ -390,8 +395,16 @@ impl CursorAgent {
             }),
             owners: Mutex::default(),
             active: Default::default(),
+            auth_cache: Default::default(),
             stopped: AtomicBool::new(false),
         })
+    }
+
+    pub fn invalidate_auth_cache(&self) {
+        self.auth_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
     pub fn kill_orphan(pidfile: &Path) {
         let Ok(bytes) = std::fs::read(pidfile) else {
@@ -730,6 +743,18 @@ impl CursorAgent {
         let authentication = self
             .subscription_authentication(executable, workspace, root, env)
             .await?;
+        let auth_key = (executable.to_path_buf(), root.to_path_buf(), env.clone());
+        if authentication == CursorAuthentication::Authenticated {
+            self.auth_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(auth_key, Instant::now() + CURSOR_AUTH_CACHE_TTL);
+        } else {
+            self.auth_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&auth_key);
+        }
         if authentication != CursorAuthentication::Authenticated {
             return Ok(CursorObservation {
                 launchable: false,
@@ -843,17 +868,35 @@ impl CursorAgent {
                 bail!("Cursor cancelled before prompt submission");
             }
             stage = ProviderStage::Authentication;
-            ensure!(
-                self.subscription_authentication(
-                    &turn.executable,
-                    &turn.workspace,
-                    &turn.local_store_root,
-                    &turn.env
-                )
-                .await?
-                    == CursorAuthentication::Authenticated,
-                "Cursor CLI login is missing or unverified; run agent login explicitly"
+            let auth_key = (
+                turn.executable.clone(),
+                turn.local_store_root.clone(),
+                turn.env.clone(),
             );
+            let cached_auth = self
+                .auth_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&auth_key)
+                .is_some_and(|expires| Instant::now() < *expires);
+            if !cached_auth {
+                let auth = self
+                    .subscription_authentication(
+                        &turn.executable,
+                        &turn.workspace,
+                        &turn.local_store_root,
+                        &turn.env,
+                    )
+                    .await?;
+                ensure!(
+                    auth == CursorAuthentication::Authenticated,
+                    "Cursor CLI login is missing or unverified; run agent login explicitly"
+                );
+                self.auth_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(auth_key.clone(), Instant::now() + CURSOR_AUTH_CACHE_TTL);
+            }
             stage = ProviderStage::Launch;
             let mut rpc = self
                 .spawn(
@@ -1035,6 +1078,14 @@ impl CursorAgent {
                 .downcast_ref::<AcpError>()
                 .is_some_and(|error| error.code == -32000)
         {
+            self.auth_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(
+                    turn.executable.clone(),
+                    turn.local_store_root.clone(),
+                    turn.env.clone(),
+                ));
             FailureKind::AuthFailed
         } else if problem
             .downcast_ref::<std::io::Error>()

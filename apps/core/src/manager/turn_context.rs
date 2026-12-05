@@ -122,16 +122,24 @@ impl<'a> TurnExecutionContext<'a> {
     }
 
     /// The adapter has checked whether the previous session is usable.
-    pub(crate) fn prompt_for_session(&self, resumed: bool) -> &'a str {
-        if !resumed && self.previous.is_some() {
-            return self
+    pub(crate) async fn prompt_for_session(
+        &self,
+        resumed: bool,
+    ) -> Result<std::borrow::Cow<'a, str>> {
+        if !resumed
+            && self.previous.is_some()
+            && let Some(fresh) = self
                 .config
                 .turn_binding
                 .as_ref()
-                .and_then(|turn| turn.fresh_prompt.as_deref())
-                .unwrap_or(self.prompt);
+                .and_then(|turn| turn.fresh_prompt.as_ref())
+        {
+            return match fresh {
+                super::FreshPrompt::Static(text) => Ok(std::borrow::Cow::Owned(text.clone())),
+                super::FreshPrompt::Lazy(load) => Ok(std::borrow::Cow::Owned(load().await?)),
+            };
         }
-        self.prompt
+        Ok(std::borrow::Cow::Borrowed(self.prompt))
     }
 
     pub(crate) async fn record_native_session(

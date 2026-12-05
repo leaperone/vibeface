@@ -939,7 +939,7 @@ pub(crate) fn turn_recorder(
     job: &SchedulerJob,
     server: &str,
     shown: Arc<Mutex<Shown>>,
-    fresh_prompt: Option<String>,
+    fresh_prompt: Option<manager::FreshPrompt>,
 ) -> manager::TurnBinding {
     let node = node.clone();
     let attempt = job
