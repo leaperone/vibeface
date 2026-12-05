@@ -111,9 +111,11 @@ pub struct Message {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
-    pub merged: Option<String>,
+    pub state: Option<String>,
     #[serde(default)]
     pub answers: Option<String>,
+    #[serde(default)]
+    pub merged: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Work {
@@ -157,6 +159,8 @@ pub struct Work {
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Question {
+    #[serde(default)]
+    pub created_at_ms: i64,
     #[serde(default)]
     pub about: Option<QuestionAbout>,
     #[serde(default)]
@@ -630,6 +634,8 @@ pub struct MemoryPreferenceDraft {
     pub memory_id: String,
     pub base: vibeface_client::MemoryBase,
     pub text: String,
+    pub pending_operation: Option<String>,
+    pub result: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposerOwner {

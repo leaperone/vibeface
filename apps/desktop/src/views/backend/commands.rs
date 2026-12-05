@@ -521,6 +521,7 @@ impl Backend {
                 base,
                 after,
             } => Box::pin(async move {
+                self.memory_context = Some((conversation_id.clone(), memory_id.clone()));
                 self.submit(Action::Memory {
                     conversation_id,
                     memory_id,

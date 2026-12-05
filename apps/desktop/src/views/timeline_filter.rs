@@ -110,6 +110,83 @@ pub fn timeline_questions<'a>(
         .collect()
 }
 
+/// Interleave question asides before the first strictly newer transcript message.
+pub fn timeline_rows(
+    messages: &[Message],
+    questions: &[Question],
+    conversation_id: &str,
+) -> Vec<Message> {
+    let scoped_questions = questions
+        .iter()
+        .filter(|question| question.conversation_id == conversation_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    let answer_ids = scoped_questions
+        .iter()
+        .map(|question| question.question_id.as_str())
+        .collect::<HashSet<_>>();
+    let transcript = messages
+        .iter()
+        .filter(|message| matches!(message.role.as_str(), "user" | "assistant" | "bot"))
+        .filter(|message| {
+            message
+                .answers
+                .as_deref()
+                .is_none_or(|answer| !answer_ids.contains(answer))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let ranked = by_rank(&transcript);
+    let joined = ranked
+        .iter()
+        .filter(|message| {
+            message.role == "user"
+                && (message.merged.is_some()
+                    || matches!(
+                        message.status.as_deref(),
+                        Some("merging" | "merged" | "steering")
+                    ))
+        })
+        .map(|message| message.message_id.clone())
+        .collect();
+    let messages = thread_replies(&ranked, &joined);
+    let mut questions = scoped_questions;
+    questions.sort_by_key(|question| question.created_at_ms);
+    let mut before = HashMap::<String, Vec<Message>>::new();
+    let mut rest = Vec::new();
+    let mut cursor = 0;
+    for question in questions {
+        let aside = Message {
+            message_id: format!("question:{}", question.question_id),
+            role: "question".into(),
+            created_at_ms: question.created_at_ms,
+            ..Default::default()
+        };
+        while cursor < ranked.len() && ranked[cursor].created_at_ms <= question.created_at_ms {
+            cursor += 1;
+        }
+        if let Some(next) = ranked.get(cursor) {
+            before
+                .entry(next.message_id.clone())
+                .or_default()
+                .push(aside);
+        } else {
+            rest.push(aside);
+        }
+    }
+    let mut rows = Vec::with_capacity(
+        messages.len() + before.values().map(Vec::len).sum::<usize>() + rest.len(),
+    );
+    for message in &messages {
+        if let Some(asides) = before.remove(&message.message_id) {
+            rows.extend(asides);
+        }
+        rows.push(message.clone());
+    }
+    rows.extend(rest);
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +244,32 @@ mod tests {
             },
         ];
         assert_eq!(timeline_questions(&rows, "chat").len(), 1);
+    }
+
+    #[test]
+    fn questions_are_interleaved_before_first_newer_ranked_message() {
+        let mut first = message("m1", "user", Some("1"), None);
+        first.created_at_ms = 10;
+        let mut second = message("m2", "user", Some("2"), None);
+        second.created_at_ms = 20;
+        let mut reply = message("r1", "assistant", Some("3"), Some("m1"));
+        reply.created_at_ms = 30;
+        let rows = timeline_rows(
+            &[first, second, reply],
+            &[Question {
+                question_id: "q".into(),
+                conversation_id: "chat".into(),
+                created_at_ms: 15,
+                ..Default::default()
+            }],
+            "chat",
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m1", "r1", "question:q", "m2"]
+        );
     }
 
     #[test]

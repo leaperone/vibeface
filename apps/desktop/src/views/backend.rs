@@ -254,6 +254,12 @@ pub enum Event {
     Host(HostSnapshot),
     LocalAutoConnected,
     Notice(String),
+    MemoryReceipt {
+        conversation_id: String,
+        memory_id: String,
+        operation_id: String,
+        state: vibeface_client::OperationState,
+    },
     Error(String),
     Detail(Vec<(String, String)>),
     Logs {
@@ -369,6 +375,7 @@ pub struct Backend {
     out: mpsc::Sender<Event>,
     snapshots: watch::Sender<Arc<Snapshot>>,
     attachments: BTreeMap<String, Vec<vibeface_protocol::workspace::Attachment>>,
+    memory_context: Option<(String, String)>,
 }
 pub type BackendChannels = (
     mpsc::Sender<Command>,
@@ -431,6 +438,7 @@ impl Backend {
                 out,
                 snapshots,
                 attachments: BTreeMap::new(),
+                memory_context: None,
             };
             backend.publish_host().await;
             #[cfg(test)]
@@ -513,6 +521,16 @@ impl Backend {
         }
         match completed.result {
             Ok(operation) => {
+                if let Some((conversation_id, memory_id)) = self.memory_context.take() {
+                    let _ = self
+                        .emit(Event::MemoryReceipt {
+                            conversation_id,
+                            memory_id,
+                            operation_id: operation.id.clone(),
+                            state: operation.state,
+                        })
+                        .await;
+                }
                 if operation.state == vibeface_client::OperationState::Accepted {
                     if let Err(error) = self.finish_accepted_draft(&operation.id).await {
                         let _ = self
@@ -997,6 +1015,28 @@ impl Command {
             Self::LoadHistory { .. } | Self::SendStaged(_) | Self::Reconcile(_)
         ) {
             return snapshot.online;
+        }
+        if matches!(self, Self::ReadMemory { .. }) {
+            return snapshot.online;
+        }
+        if matches!(self, Self::MemoryControl { .. } | Self::Workspace(_)) {
+            if let Self::Workspace(WorkspaceCommand::ControlTask { task_id, .. }) = self {
+                let Some(task) = snapshot.tasks.iter().find(|task| &task.task_id == task_id) else {
+                    return false;
+                };
+                return snapshot.online
+                    && snapshot.writable
+                    && (task.state.is_empty()
+                        || matches!(
+                            task.state.as_str(),
+                            "not_started"
+                                | "running"
+                                | "waiting_user"
+                                | "deferred"
+                                | "waiting_dependencies"
+                        ));
+            }
+            return snapshot.online && snapshot.writable;
         }
         if matches!(self, Self::StopReply(_) | Self::StopWork { .. }) {
             return snapshot.can_control;

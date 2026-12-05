@@ -300,23 +300,13 @@ impl Desktop {
                             let Some(event_hash) = work.source_events.last() else {
                                 return;
                             };
-                            let Ok(text) = crate::views::feedback::feedback_message(
-                                "work_result",
-                                &work.conversation_id,
-                                &work.work_id,
-                                None,
-                                event_hash,
-                                "请补充对这个结果的反馈。",
-                            ) else {
-                                return;
-                            };
                             this.fill_composer(
                                 work.conversation_id.clone(),
                                 InputTarget::Work {
                                     work_id: work.work_id.clone(),
                                 },
                                 None,
-                                text,
+                                format!("这是对已有成果的反馈，请先讨论反馈，不继续或重新执行原任务。\n反馈会话 {}\n引用范围 {}\n工作 {}\n结果事件 {}\n\n我的反馈：\n", work.conversation_id, work.conversation_id, work.work_id, event_hash),
                                 window,
                                 cx,
                             );

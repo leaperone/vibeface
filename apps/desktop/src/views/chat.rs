@@ -1,7 +1,7 @@
 use crate::{
     app::Desktop,
     ui::{Message, Route},
-    views::{backend::Command, forms::Editor, presence, prompt, timeline_filter},
+    views::{backend::Command, forms::Editor, presence, prompt},
 };
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
@@ -967,60 +967,6 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn question_cards(&self, cx: &mut Context<Self>) -> AnyElement {
-        let questions = timeline_filter::timeline_questions(
-            &self.snapshot.questions,
-            self.selected.as_deref().unwrap_or_default(),
-        );
-        let mut cards = div().flex().flex_col().gap_2().px_6().py_2();
-        for question in questions {
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .border_1()
-                .border_color(self.palette().border)
-                .child(if question.title.is_empty() {
-                    question.text.clone()
-                } else {
-                    question.title.clone()
-                });
-            if let Some(answer) = &question.answer {
-                card = card.child(
-                    div()
-                        .text_sm()
-                        .text_color(self.palette().muted)
-                        .child(format!("已回答 · {answer}")),
-                );
-            }
-            for choice in &question.choices {
-                let conversation_id = question.conversation_id.clone();
-                let question_id = question.question_id.clone();
-                let text = choice.label.clone();
-                card = card.child(
-                    Button::new(SharedString::from(format!(
-                        "answer-{}-{}",
-                        question_id, text
-                    )))
-                    .label(text.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.send(
-                            Command::Answer {
-                                conversation_id: conversation_id.clone(),
-                                question_id: question_id.clone(),
-                                text: text.clone(),
-                            },
-                            cx,
-                        )
-                    })),
-                );
-            }
-            cards = cards.child(card);
-        }
-        cards.into_any_element()
-    }
-
     pub(crate) fn ensure_presence_timer(&mut self, cx: &mut Context<Self>) {
         if self.presence_timer.is_some() {
             return;
@@ -1752,7 +1698,6 @@ impl Desktop {
             .child(self.history_coverage(vibeface_protocol::history::HistorySection::Messages, cx))
             .children(self.companion_recap())
             .child(timeline)
-            .child(self.question_cards(cx))
             .child(self.queued_inputs(cx))
             .child(self.deferred_input_status(cx))
             .child(self.handoff_strip(vibeface_protocol::now_ms() as i64, cx))
@@ -1784,6 +1729,15 @@ impl Desktop {
         }
     }
     pub(crate) fn timeline_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(message) = self.timeline.message(index)
+            && message.role == "question"
+            && let Some(question) =
+                self.snapshot.questions.iter().find(|question| {
+                    format!("question:{}", question.question_id) == message.message_id
+                })
+        {
+            return self.question_card(question, cx);
+        }
         let mut row = div()
             .flex()
             .flex_col()
@@ -1842,22 +1796,54 @@ impl Desktop {
                             .unwrap_or_else(|| "这个 Bot".into());
                         actions =
                             actions
-                                .child(format!("确认给 {bot_name} 的偏好：{}", message.text))
+                                .child(format!("确认给 {bot_name} 的偏好"))
+                                .child(
+                                    Textarea::new(&self.memory_editor)
+                                        .h(px(90.))
+                                        .aria_label("偏好内容"),
+                                )
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "memory-preference-confirm-{}",
                                         message.message_id
                                     )))
                                     .label("确认保存偏好")
-                                    .disabled(!self.snapshot.writable || self.sending)
+                                    .disabled(
+                                        !self.snapshot.writable
+                                            || self.sending
+                                            || self.memory_preference.as_ref().is_some_and(
+                                                |draft| draft.pending_operation.is_some(),
+                                            ),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(draft) = this.memory_preference.take() {
+                                        if this.memory_preference.is_some() {
+                                            let text =
+                                                this.memory_editor.read(cx).value().to_string();
+                                            if text.trim().is_empty() || text.chars().count() > 500
+                                            {
+                                                this.notice =
+                                                    Some("记忆须为 1 至 500 个字符。".into());
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let (conversation_id, memory_id, base) = {
+                                                let draft = this
+                                                    .memory_preference
+                                                    .as_mut()
+                                                    .expect("checked");
+                                                draft.text = text.clone();
+                                                (
+                                                    draft.conversation_id.clone(),
+                                                    draft.memory_id.clone(),
+                                                    draft.base.clone(),
+                                                )
+                                            };
                                             this.send(
                                                 Command::MemoryControl {
-                                                    conversation_id: draft.conversation_id,
-                                                    memory_id: draft.memory_id,
-                                                    base: draft.base,
-                                                    after: draft.text,
+                                                    conversation_id,
+                                                    memory_id,
+                                                    base,
+                                                    after: text,
                                                 },
                                                 cx,
                                             );
@@ -1886,7 +1872,7 @@ impl Desktop {
                             .label("记为这个 Bot 的偏好")
                             .disabled(!self.snapshot.writable)
                             .on_click(cx.listener(
-                                move |this, _, _, cx| {
+                                move |this, _, window, cx| {
                                     this.memory_preference =
                                         Some(crate::ui::MemoryPreferenceDraft {
                                             conversation_id: conversation_for_memory.clone(),
@@ -1897,7 +1883,12 @@ impl Desktop {
                                                 version: None,
                                             },
                                             text: memory_text.clone(),
+                                            pending_operation: None,
+                                            result: None,
                                         });
+                                    this.memory_editor.update(cx, |state, cx| {
+                                        state.set_value(memory_text.clone(), window, cx)
+                                    });
                                     cx.notify();
                                 },
                             )),
@@ -1940,6 +1931,67 @@ impl Desktop {
         row.into_any_element()
     }
 
+    fn question_card(&self, question: &crate::ui::Question, cx: &mut Context<Self>) -> AnyElement {
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_1()
+            .border_color(self.palette().border)
+            .child(if question.title.is_empty() {
+                question.text.clone()
+            } else {
+                question.title.clone()
+            });
+        if let Some(answer) = &question.answer {
+            let text = answer.as_str().unwrap_or_else(|| {
+                answer
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("已回答")
+            });
+            let (label, _) = crate::views::questions::settled_label(question, text);
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(label),
+            );
+        } else if question.closed.is_some() {
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("已失效"),
+            );
+        } else {
+            for choice in &question.choices {
+                let conversation_id = question.conversation_id.clone();
+                let question_id = question.question_id.clone();
+                let text = choice.label.clone();
+                card = card.child(
+                    Button::new(SharedString::from(format!(
+                        "answer-{}-{}",
+                        question_id, text
+                    )))
+                    .label(text.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(
+                            Command::Answer {
+                                conversation_id: conversation_id.clone(),
+                                question_id: question_id.clone(),
+                                text: text.clone(),
+                            },
+                            cx,
+                        )
+                    })),
+                );
+            }
+        }
+        card.into_any_element()
+    }
+
     fn can_remember_message(&self, message: &Message) -> bool {
         let Some(client_id) = self.snapshot.client_id.as_deref() else {
             return false;
@@ -1947,11 +1999,16 @@ impl Desktop {
         let bot_id = self.selected_bot().map(|bot| bot.bot_id.as_str());
         message.role == "user"
             && message.author.as_deref() == Some(client_id)
+            && message.state.is_none()
+            && message.answers.is_none()
             && !message.text.trim().is_empty()
             && !message.text.trim_start().starts_with('>')
             && message.attachments.is_empty()
             && message.event_hash.len() == 64
-            && message.event_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && message
+                .event_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             && message.target.as_ref().is_none_or(|target| {
                 matches!(target, InputTarget::BotMain { bot_id: target_bot } if Some(target_bot.as_str()) == bot_id)
             })

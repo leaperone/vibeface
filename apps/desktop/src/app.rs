@@ -64,6 +64,9 @@ pub struct Desktop {
     pub timeline: Timeline,
     pub history_list: crate::views::history_view::HistoryList,
     pub composer: Entity<TextareaState>,
+    pub memory_editor: Entity<TextareaState>,
+    pub bot_request_editor: Entity<TextareaState>,
+    pub bot_request_open: bool,
     composer_revision: u64,
     _composer_events: Subscription,
     pending_input: Option<InputAck>,
@@ -136,6 +139,9 @@ impl Desktop {
                 .placeholder("发消息")
                 .submit_on_enter(true)
         });
+        let memory_editor = cx.new(|cx| TextareaState::new(window, cx).placeholder("偏好内容"));
+        let bot_request_editor =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("修改请求草稿"));
         let composer_events = cx.subscribe(&composer, |this, _, event, cx| match event {
             InputEvent::Change => {
                 this.composer_revision = this.composer_revision.wrapping_add(1);
@@ -217,6 +223,9 @@ impl Desktop {
             timeline,
             history_list: crate::views::history_view::HistoryList::new(),
             composer,
+            memory_editor,
+            bot_request_editor,
+            bot_request_open: false,
             composer_revision: 0,
             _composer_events: composer_events,
             pending_input: None,
@@ -348,7 +357,16 @@ impl Desktop {
                     self.route = Route::Chat(conversation.conversation_id.clone());
                     self.attachment_scope = Some(conversation.conversation_id.clone());
                 }
-                let changed = !Arc::ptr_eq(&self.snapshot.conversation, &snapshot.conversation);
+                let questions_changed = self.snapshot.questions.len() != snapshot.questions.len()
+                    || self.snapshot.questions.iter().zip(&snapshot.questions).any(
+                        |(before, after)| {
+                            before.question_id != after.question_id
+                                || before.answer != after.answer
+                                || before.closed != after.closed
+                        },
+                    );
+                let changed = !Arc::ptr_eq(&self.snapshot.conversation, &snapshot.conversation)
+                    || questions_changed;
                 if changed {
                     let selected =
                         snapshot
@@ -360,8 +378,10 @@ impl Desktop {
                             });
                     self.timeline.replace(
                         if selected {
-                            crate::views::timeline_filter::timeline_messages(
+                            crate::views::timeline_filter::timeline_rows(
                                 &snapshot.conversation.messages,
+                                &snapshot.questions,
+                                self.selected.as_deref().unwrap_or_default(),
                             )
                         } else {
                             vec![]
@@ -482,6 +502,40 @@ impl Desktop {
                 self.pending_action = false;
                 self.notice = Some(notice);
                 self.notice_is_error = false;
+            }
+            Event::MemoryReceipt {
+                conversation_id,
+                memory_id,
+                operation_id,
+                state,
+            } => {
+                if let Some(draft) = self.memory_preference.as_mut()
+                    && draft.conversation_id == conversation_id
+                    && draft.memory_id == memory_id
+                {
+                    draft.pending_operation = Some(operation_id.clone());
+                    draft.result = Some(match state {
+                        vibeface_client::OperationState::Accepted => "记忆已保存。".into(),
+                        vibeface_client::OperationState::Rejected => {
+                            "这次修改已记录，但当前版本已发生变化。草稿已保留。".into()
+                        }
+                        vibeface_client::OperationState::Unknown => {
+                            "服务器结果未知，先查询原回执。草稿已保留。".into()
+                        }
+                        vibeface_client::OperationState::Prepared => {
+                            "操作已存本机，等待发送。草稿已保留。".into()
+                        }
+                        vibeface_client::OperationState::ClosedByUser => {
+                            "操作已关闭，服务器结果仍未知。草稿已保留。".into()
+                        }
+                    });
+                    if state == vibeface_client::OperationState::Accepted {
+                        self.memory_preference = None;
+                    }
+                }
+                self.pending_action = false;
+                self.notice_is_error = false;
+                cx.notify();
             }
             Event::Detail(rows) => self.detail = rows,
             Event::Logs { records, query } => {
@@ -912,8 +966,10 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|conversation| conversation.conversation_id == *id)
                 {
-                    crate::views::timeline_filter::timeline_messages(
+                    crate::views::timeline_filter::timeline_rows(
                         &self.snapshot.conversation.messages,
+                        &self.snapshot.questions,
+                        id,
                     )
                 } else {
                     vec![]

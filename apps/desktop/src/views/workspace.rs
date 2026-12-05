@@ -8,7 +8,10 @@ use crate::{
         task_actions::{task_controls, task_editor},
     },
 };
-use gpui_kit::{component::button::Button, *};
+use gpui_kit::{
+    component::{button::Button, input::Textarea},
+    *,
+};
 use std::collections::BTreeMap;
 use vibeface_protocol::workspace::InputTarget;
 
@@ -686,14 +689,8 @@ impl Desktop {
                 Button::new("bot-request")
                     .label("调整合作约定")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.selected = Some(bot_conversation_id.clone());
-                        this.selected_target = Some(InputTarget::BotMain {
-                            bot_id: bot_id.clone(),
-                        });
-                        this.target_kind = 0;
-                        this.target_revision = None;
-                        this.intent = vibeface_protocol::workspace::InputIntent::Continue;
-                        this.composer.update(cx, |state, cx| {
+                        this.bot_request_open = true;
+                        this.bot_request_editor.update(cx, |state, cx| {
                             state.set_value(
                                 format!(
                                     "请把这个 Bot 的职责与合作约定改为：\n\n{}",
@@ -703,8 +700,47 @@ impl Desktop {
                                 cx,
                             )
                         });
-                        this.navigate(Route::Chat(bot_conversation_id.clone()), cx);
+                        cx.notify();
                     })),
+            )
+            .children(self.bot_request_open.then(|| {
+                Textarea::new(&self.bot_request_editor)
+                    .h(px(100.))
+                    .aria_label("修改请求草稿")
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("bot-request-cancel")
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.bot_request_open = false;
+                                this.bot_request_editor
+                                    .update(cx, |state, cx| state.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.button(
+                        "bot-request-send",
+                        "发送给 Bot",
+                        Command::Input {
+                            conversation_id: bot_conversation_id.clone(),
+                            draft: ComposerDraft {
+                                target: InputTarget::BotMain {
+                                    bot_id: bot_id.clone(),
+                                },
+                                intent: vibeface_protocol::workspace::InputIntent::Continue,
+                                text: self.bot_request_editor.read(cx).value().to_string(),
+                                attachments: vec![],
+                                expected_revision: None,
+                                quotes: None,
+                            },
+                            owner: None,
+                        },
+                        cx,
+                    )),
             )
             .child(
                 self.open_editor(

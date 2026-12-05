@@ -1,12 +1,7 @@
 use crate::{
     app::Desktop,
     ui::Route,
-    views::{
-        backend::Command,
-        forms::Editor,
-        records::HistoryBody,
-        task_actions::{task_controls, task_editor},
-    },
+    views::{backend::Command, forms::Editor, records::HistoryBody, task_actions::task_controls},
 };
 use gpui_kit::{component::button::Button, *};
 use std::collections::BTreeMap;
@@ -39,8 +34,44 @@ impl Desktop {
             ))
             .child(self.row("任务交代", task.request.clone()))
             .child(self.row("预期结果", task.expected_result.clone()));
-        let (editor, values) = task_editor(task);
-        page = page.child(self.open_editor("task-revise", "纠正任务", editor, values, cx));
+        let correction_target = if let Some(channel_id) = &task.channel_id {
+            InputTarget::ChannelTask {
+                channel_id: channel_id.clone(),
+                task_id: task.task_id.clone(),
+                bot_id: task.owner_bot.clone(),
+            }
+        } else {
+            InputTarget::Task {
+                task_id: task.task_id.clone(),
+            }
+        };
+        if let Some(bot) = self
+            .snapshot
+            .bots
+            .iter()
+            .find(|bot| bot.bot_id == task.owner_bot)
+        {
+            let conversation_id = bot.conversation_id.clone();
+            let target = correction_target.clone();
+            let request = task.request.clone();
+            let revision = task.revision;
+            page = page.child(
+                Button::new("task-correct-inline")
+                    .label("纠正任务")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.fill_composer(
+                            conversation_id.clone(),
+                            target.clone(),
+                            Some(revision),
+                            request.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        let (editor, values) = crate::views::task_actions::task_editor(task);
+        page = page.child(self.open_editor("task-revise", "修改任务", editor, values, cx));
         if let Some(channel_id) = &task.channel_id {
             page = page.child(self.nav(
                 "task-channel",
@@ -241,21 +272,11 @@ impl Desktop {
                                                 task_id: task.task_id.clone(),
                                             }
                                         };
-                                        let Ok(text) = crate::views::feedback::feedback_message(
-                                            "task_result",
-                                            &scope_id,
-                                            &task.task_id,
-                                            Some(task.revision),
-                                            &event_hash,
-                                            "请补充对这个结果的反馈。",
-                                        ) else {
-                                            return;
-                                        };
                                         this.fill_composer(
                                             bot.conversation_id.clone(),
                                             target,
                                             Some(task.revision),
-                                            text,
+                                        format!("这是对已有成果的反馈，请先讨论反馈，不继续或重新执行原任务。\n反馈会话 {scope_id}\n引用范围 {scope_id}\n任务 {} · 第 {} 版\n结果事件 {event_hash}\n\n我的反馈：\n", task.task_id, task.revision),
                                             window,
                                             cx,
                                         );
