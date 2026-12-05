@@ -527,6 +527,7 @@ pub struct Mesh {
     /// The personal network's other Nodes.
     members: Mutex<Vec<String>>,
     neighbors: Mutex<HashSet<EndpointId>>,
+    pulling: Mutex<HashSet<EndpointId>>,
     buckets: Mutex<HashMap<EndpointId, Bucket>>,
     /// New records all gossip together may still add.
     gossip_bucket: Mutex<Bucket>,
@@ -587,6 +588,7 @@ impl Mesh {
             bootstrap: Mutex::new(config.bootstrap.clone()),
             members: Mutex::new(vec![]),
             neighbors: Mutex::new(HashSet::new()),
+            pulling: Mutex::new(HashSet::new()),
             buckets: Mutex::new(HashMap::new()),
             gossip_bucket: Mutex::new(Bucket::new()),
             wake: Notify::new(),
@@ -1083,11 +1085,15 @@ impl Mesh {
     }
 
     fn spawn_pull(self: &Arc<Self>, peer: EndpointId) {
+        if !self.pulling.lock().expect("mesh pulls").insert(peer) {
+            return;
+        }
         let mesh = self.clone();
         tokio::spawn(async move {
             if let Err(error) = mesh.pull(peer).await {
                 tracing::debug!(event = "mesh.pull_failed", peer = %peer.fmt_short(), %error);
             }
+            mesh.pulling.lock().expect("mesh pulls").remove(&peer);
         });
     }
 

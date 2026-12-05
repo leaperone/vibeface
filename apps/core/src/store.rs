@@ -929,6 +929,30 @@ impl Store {
         }
         Ok(messages)
     }
+    pub(crate) fn messages_desc_batch(
+        &self,
+        network_id: &str,
+        scope_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Message>> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} WHERE m.network_id=?1 AND m.conversation_id=?2 ORDER BY m.rank DESC LIMIT ?3 OFFSET ?4"
+        ))?;
+        statement
+            .query_map(params![network_id, scope_id, limit, offset], message_row)?
+            .map(|row| row?)
+            .collect()
+    }
+
+    pub(crate) fn message_is_main(
+        &self,
+        network_id: &str,
+        scope_id: &str,
+        message_id: &str,
+    ) -> Result<bool> {
+        scope_projection::message_is_main_from(&self.connection, network_id, scope_id, message_id)
+    }
     pub fn message(&self, network: &str, scope: &str, message_id: &str) -> Result<Option<Message>> {
         message_from(&self.connection, network, scope, message_id)
     }
@@ -937,6 +961,9 @@ impl Store {
     }
     pub(crate) fn work_ids(&self, network: &str, scope: &str) -> Result<Vec<String>> {
         reduce::work_ids_from(&self.connection, network, scope)
+    }
+    pub(crate) fn work_outcome(&self, network: &str, work_id: &str) -> Result<Option<WorkOutcome>> {
+        reduce::work_outcome_from(&self.connection, network, work_id)
     }
     pub fn work(&self, network: &str, work_id: &str) -> Result<Option<WorkProjection>> {
         reduce::work_from(&self.connection, network, work_id)

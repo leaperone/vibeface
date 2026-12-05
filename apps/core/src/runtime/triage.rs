@@ -51,6 +51,7 @@ const SCAN_WINDOW_MS: i64 = 24 * 3600 * 1000;
 const MAX_ROLLOUT_FILES: usize = 256;
 const MAX_ROLLOUT_READ_BYTES: u64 = 32 * 1024 * 1024;
 const SEEN_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
+const THREAD_MESSAGE_LIMIT: usize = 16 * 1024;
 /// The session of an App Server request that belongs to no thread.
 const NO_THREAD: &str = "app-server";
 /// How long a held App Server request waits for the coordination Agent before the fallback answer.
@@ -124,16 +125,21 @@ impl ThreadMetadata {
 
 fn trim_threads(threads: &mut HashMap<String, ThreadMetadata>) {
     while threads.len() > 1024 {
-        let Some(oldest) = threads
+        let oldest = threads
             .iter()
             .filter(|(_, entry)| {
                 entry.completed && entry.pending == 0 && entry.last_message.is_empty()
             })
             .min_by_key(|(_, entry)| entry.touched_ms)
             .map(|(id, _)| id.clone())
-        else {
-            break;
-        };
+            .or_else(|| {
+                threads
+                    .iter()
+                    .filter(|(_, entry)| entry.pending == 0)
+                    .min_by_key(|(_, entry)| entry.touched_ms)
+                    .map(|(id, _)| id.clone())
+            });
+        let Some(oldest) = oldest else { break };
         threads.remove(&oldest);
     }
 }
@@ -1723,7 +1729,12 @@ impl Runtime {
             }
             "turn/started" => entry.completed = false,
             "item/completed" if params["item"]["type"] == "agentMessage" => {
-                entry.last_message = params["item"]["text"].as_str().unwrap_or_default().into();
+                entry.last_message = params["item"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(THREAD_MESSAGE_LIMIT)
+                    .collect();
                 entry.completed = false;
             }
             "turn/completed" => {

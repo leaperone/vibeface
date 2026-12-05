@@ -8,6 +8,13 @@ const EXPO_ENDPOINT: &str = "https://exp.host/--/api/v2/push/send";
 const LEASE_MS: i64 = 30 * 24 * 60 * 60_000;
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const BATCH_LIMIT: usize = 50;
+const HANDLED_LIMIT: usize = 4096;
+
+fn bound_handled(handled: &mut BTreeSet<String>) {
+    while handled.len() > HANDLED_LIMIT {
+        handled.pop_first();
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct PushState {
@@ -217,6 +224,7 @@ impl Store {
                     subscription
                         .handled
                         .insert(notification.notification_id.clone());
+                    bound_handled(&mut subscription.handled);
                     subscription.retries.remove(&notification.notification_id);
                     changed = true;
                     continue;
@@ -329,6 +337,7 @@ impl Store {
                 subscription
                     .handled
                     .insert(job.notification.notification_id.clone());
+                bound_handled(&mut subscription.handled);
                 subscription
                     .retries
                     .remove(&job.notification.notification_id);
@@ -431,6 +440,7 @@ impl Runtime {
                         subscription
                             .handled
                             .insert(notification.notification_id.clone());
+                        bound_handled(&mut subscription.handled);
                         subscription.retries.remove(&notification.notification_id);
                     }
                 }
@@ -552,6 +562,18 @@ mod tests {
     use crate::identity::{GovernanceEvent, Member, Revocation};
     use std::collections::VecDeque;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[test]
+    fn handled_notification_ids_are_bounded() {
+        let mut handled = BTreeSet::new();
+        for id in 0..(HANDLED_LIMIT + 17) {
+            handled.insert(format!("{id:08}"));
+            bound_handled(&mut handled);
+        }
+        assert_eq!(handled.len(), HANDLED_LIMIT);
+        assert!(!handled.contains("00000000"));
+        assert!(handled.contains(&format!("{:08}", HANDLED_LIMIT + 16)));
+    }
 
     #[derive(Default)]
     struct FixtureTransport {

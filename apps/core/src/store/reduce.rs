@@ -598,6 +598,31 @@ pub(crate) fn work_ids_from(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+pub(crate) fn work_outcome_from(
+    connection: &Connection,
+    network: &str,
+    work_id: &str,
+) -> Result<Option<WorkOutcome>> {
+    let finish: Option<String> = connection
+        .query_row(
+            "SELECT finish FROM works WHERE network_id=? AND work_id=?",
+            params![network, work_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    finish
+        .map(|finish| {
+            let event: EventBody = serde_json::from_str(&finish)?;
+            match event {
+                EventBody::WorkFinished { outcome, .. } => Ok(Some(outcome)),
+                _ => Ok(None),
+            }
+        })
+        .transpose()
+        .map(|outcome| outcome.flatten())
+}
+
 /// One conversation's works, or every conversation's when `scope` is `None`, that want the user:
 /// those with no result yet or one only they can settle, and the newest ended work when it failed
 /// and nothing has followed it up. A later work ending, a completed bot reply after it, or the

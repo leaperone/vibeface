@@ -647,6 +647,7 @@ impl Store {
         task_id: Option<&str>,
         before: Option<&str>,
         max_items: usize,
+        query: Option<&str>,
     ) -> Result<Vec<(String, WorkspaceHistoryItem)>> {
         const BATCH: usize = 128;
         let graph = read_graph(&self.connection, network)?;
@@ -787,7 +788,19 @@ impl Store {
                             .is_some_and(|message| message.event_hash == item.event_hash),
                         _ => true,
                     };
-                    if visible {
+                    let matches_query = query.is_none_or(|query| {
+                        let text = match &item.body {
+                            EventBody::InputPosted { text, .. }
+                            | EventBody::MessagePosted { text, .. }
+                            | EventBody::WorkspaceCommanded {
+                                command: WorkspaceCommand::PostChannelMessage { text, .. },
+                                ..
+                            } => text,
+                            _ => return false,
+                        };
+                        text.to_lowercase().contains(query)
+                    });
+                    if visible && matches_query {
                         events.push((rank, item));
                         if events.len() >= max_items {
                             break 'batches;
