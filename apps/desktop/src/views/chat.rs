@@ -127,6 +127,38 @@ impl Desktop {
                         ),
                     ),
             );
+            let owner_offline = identity
+                .owner
+                .as_ref()
+                .and_then(|owner| {
+                    self.snapshot
+                        .nodes
+                        .iter()
+                        .find(|node| &node.device_id == owner)
+                })
+                .is_some_and(|node| !node.online);
+            if owner_offline
+                && self
+                    .snapshot
+                    .nodes
+                    .iter()
+                    .any(|node| node.local && node.online)
+                && let Some(conversation_id) = self.conversation_id()
+            {
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_sm().child("负责设备离线，对话在等它"))
+                        .child(self.button(
+                            "take-over-owner",
+                            "换到本机",
+                            Command::SetOwner { conversation_id },
+                            cx,
+                        )),
+                );
+            }
         } else {
             content = content.child(
                 div()
@@ -270,6 +302,18 @@ impl Desktop {
                 .flex_col()
                 .gap_2()
                 .child(div().text_sm().child("后台工作"));
+            rows = rows.child(
+                Button::new("toggle-background-details")
+                    .label(if self.activity_unfolded {
+                        "收起"
+                    } else {
+                        "展开"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.activity_unfolded = !this.activity_unfolded;
+                        cx.notify();
+                    })),
+            );
             for job in jobs {
                 let runtime = job
                     .runtime
@@ -342,11 +386,9 @@ impl Desktop {
                     .as_ref()
                     .map(|value| format!(" · 能力 {value}"))
                     .unwrap_or_default();
-                rows = rows.child(
-                    div()
-                        .text_sm()
-                        .text_color(self.palette().muted)
-                        .child(format!(
+                if self.activity_unfolded {
+                    rows = rows.child(div().text_sm().text_color(self.palette().muted).child(
+                        format!(
                             "{} · {}{}{}{}{}{}{}{}{}{}",
                             job.trigger,
                             job.state,
@@ -359,8 +401,9 @@ impl Desktop {
                             receipt,
                             context,
                             capabilities
-                        )),
-                );
+                        ),
+                    ));
+                }
             }
             content = content.child(rows);
         } else if conversation.scheduler.remote.is_some() || !conversation.scheduler.jobs.is_empty()
@@ -372,13 +415,112 @@ impl Desktop {
                     .child("后台工作状态暂未提供。"),
             );
         }
+        let (runs, loose) = crate::views::activity::request_runs(
+            &conversation.messages,
+            &conversation.works,
+            &conversation.sent,
+            &conversation.questions,
+            &conversation
+                .scheduler
+                .effective_jobs()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        if !runs.is_empty()
+            || !loose.works.is_empty()
+            || !loose.sent.is_empty()
+            || !loose.questions.is_empty()
+        {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child("请求记录"));
+            for run in runs {
+                let detail = format!(
+                    "{} · {} 个任务 · {} 条协作消息 · {} 个问题{}",
+                    run.text,
+                    run.works.len(),
+                    run.sent.len(),
+                    run.questions.len(),
+                    if run.active { " · 进行中" } else { "" }
+                );
+                let mut row = div().flex().flex_col().gap_1().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(self.palette().muted)
+                                .child(detail),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "toggle-request-{}",
+                                run.message_id
+                            )))
+                            .label(if self.activity_unfolded {
+                                "收起"
+                            } else {
+                                "展开"
+                            })
+                            .on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.activity_unfolded = !this.activity_unfolded;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                );
+                if self.activity_unfolded {
+                    for work in &run.works {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(self.palette().muted)
+                                .child(format!("任务 · {} · {}", work.title, work.state)),
+                        );
+                    }
+                    for sent in &run.sent {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(self.palette().muted)
+                                .child(format!("发给 {} · {}", sent.to, sent.text)),
+                        );
+                    }
+                    for question in &run.questions {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(self.palette().muted)
+                                .child(format!("问题 · {}", question.text)),
+                        );
+                    }
+                }
+                rows = rows.child(row);
+            }
+            if !loose.works.is_empty() {
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!("未归属任务 · {}", loose.works.len())),
+                );
+            }
+            content = content.child(rows);
+        }
         if !conversation.scheduler.unanswered.is_empty() {
             let mut rows = div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().child("未等到回复"));
-            for id in &conversation.scheduler.unanswered {
+            let ids = conversation.scheduler.unanswered.clone();
+            for id in &ids {
                 rows = rows.child(
                     div()
                         .text_sm()
@@ -386,6 +528,31 @@ impl Desktop {
                         .child(format!("消息未等到回复 · {id}")),
                 );
             }
+            let conversation_id = self.conversation_id().unwrap_or_default();
+            let actions = div()
+                .flex()
+                .gap_2()
+                .child(self.button(
+                    "dismiss-unanswered",
+                    "不回复",
+                    Command::Unanswered {
+                        conversation_id: conversation_id.clone(),
+                        message_ids: ids.clone(),
+                        action: vibeface_client::UnansweredAction::Dismiss,
+                    },
+                    cx,
+                ))
+                .child(self.button(
+                    "reply-unanswered",
+                    "现在回复",
+                    Command::Unanswered {
+                        conversation_id,
+                        message_ids: ids,
+                        action: vibeface_client::UnansweredAction::Reply,
+                    },
+                    cx,
+                ));
+            rows = rows.child(actions);
             content = content.child(rows);
         }
         if !conversation.deliveries.is_empty() {
@@ -544,8 +711,24 @@ impl Desktop {
                 div()
                     .text_sm()
                     .text_color(self.palette().muted)
-                    .child("活动记录尚未完整读取，可继续加载历史。"),
+                    .child("活动记录尚未完整读取"),
             );
+            for section in [
+                vibeface_protocol::history::HistorySection::Works,
+                vibeface_protocol::history::HistorySection::Checks,
+                vibeface_protocol::history::HistorySection::Deliveries,
+                vibeface_protocol::history::HistorySection::Unanswered,
+            ] {
+                let key = serde_json::to_string(&section)
+                    .unwrap()
+                    .trim_matches('"')
+                    .to_owned();
+                if let Some(coverage) = conversation.history.get(&key)
+                    && !coverage.complete
+                {
+                    content = content.child(self.history_coverage(section, cx));
+                }
+            }
         }
         if !conversation.sessions.is_empty() {
             let mut rows = div()

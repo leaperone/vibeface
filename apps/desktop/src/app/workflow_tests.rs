@@ -369,6 +369,25 @@ fn chat_always_submits_to_the_open_bot_without_target_selection(cx: &mut TestApp
     );
     assert_eq!(draft.intent, InputIntent::Continue);
 }
+
+#[gpui_kit::test]
+fn activity_unanswered_actions_use_signed_client_commands(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.conversation = Arc::new(Conversation {
+        scheduler: ui::Scheduler {
+            unanswered: vec!["message-1".into()],
+            ..Default::default()
+        },
+        ..(*snapshot.conversation).clone()
+    });
+    let mut h = open(cx, Route::Chat("chat-a".into()), snapshot);
+    click(&h, cx, "chat-activity");
+    click(&h, cx, "dismiss-unanswered");
+    let (_, command) = scoped(h.commands.try_recv().expect("dismiss unanswered command"));
+    assert!(
+        matches!(command, Command::Unanswered { conversation_id, message_ids, action: vibeface_client::UnansweredAction::Dismiss } if conversation_id == "chat-a" && message_ids == vec!["message-1"])
+    );
+}
 #[gpui_kit::test]
 fn offline_members_can_save_but_editor_clears_only_after_durable_ack(cx: &mut TestAppContext) {
     let mut snapshot = fixture();

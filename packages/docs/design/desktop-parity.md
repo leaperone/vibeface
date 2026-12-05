@@ -34,7 +34,7 @@
 
 | 来源 | 行为 | 状态 |
 | --- | --- | --- |
-| #788 | Bot 对话只保留消息和问题，任务、运行、交付、确认移到活动面板 | 部分：仍遗漏 Web `conversation-screen.tsx:140-155,248-266,325-333,463-489` 的按请求 requestRuns 分组、请求行展开/收起、请求内任务排序、负责设备离线接管卡、未回复消息的「不回复/现在回复」操作、普通发送中状态行和各 activity section 的独立分组，Web `collaboration-panel.tsx:86-112,115-127,194-195` 的后台工作详情折叠、未回复行跳转/操作，及 `conversation-screen.tsx:459-461` 按 history section 的活动加载入口。对应原始 conversation 数据由 `crates/client/src/api.rs:27-35,2741-2745` 接收，消息、工作、jobs、sent、unanswered、history coverage 已在桌面模型中接入；requestRuns 分组、折叠状态、接管/未回复写操作和活动区分页控制没有现成桌面模型或现成桌面命令映射。Web Job 的 `hold_reason/uncertain/receipt/context/lane/provider/model/capabilities` 来自 `packages/client/src/workspace/model.ts:490-502,718-733`，crates/client 以原始 JSON 接收，桌面现已显示可用字段，仍未实现 Web 的 Details 交互。 |
+| #788 | Bot 对话只保留消息和问题，任务、运行、交付、确认移到活动面板 | 部分：普通发送中状态组仍按批次 G 保留遗漏。requestRuns、运行折叠、未回复操作、后台 Details、Owner 接管和各活动分区继续加载已补。 |
 | #558 | 默认引导当前工作，以提示前缀开新任务，去掉显式目标与发送方式按钮 | 已补（#926） |
 | #809 | 任务对话的目标引导、补充/延后/新工作、通知来源与未知结果门控 | 待补 |
 | #826 | 首次与回访交互：陪伴回顾、记忆偏好、结果反馈、Bot 请求 | 部分：首次引导已补，记忆偏好/结果反馈/Bot 请求待批次 C-b |

@@ -197,6 +197,14 @@ pub enum Command {
     ReadTriage,
     Ack(Notification),
     ResolveCheck(CoordinationCheck),
+    SetOwner {
+        conversation_id: String,
+    },
+    Unanswered {
+        conversation_id: String,
+        message_ids: Vec<String>,
+        action: vibeface_client::UnansweredAction,
+    },
     ConfirmWritable,
     History {
         channel_id: Option<String>,

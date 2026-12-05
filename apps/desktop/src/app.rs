@@ -106,6 +106,7 @@ pub struct Desktop {
     draft_revision: u64,
     pub(crate) presence_timer: Option<gpui_kit::Task<()>>,
     pub(crate) activity_open: bool,
+    pub(crate) activity_unfolded: bool,
     pub(crate) first_cooperation_seen: bool,
 }
 impl Desktop {
@@ -258,6 +259,7 @@ impl Desktop {
             draft_revision: 0,
             presence_timer: None,
             activity_open: false,
+            activity_unfolded: false,
             first_cooperation_seen: false,
         }
     }
@@ -861,6 +863,7 @@ impl Desktop {
         match &route {
             Route::Chat(id) => {
                 self.activity_open = false;
+                self.activity_unfolded = false;
                 let rows = if self
                     .snapshot
                     .conversation

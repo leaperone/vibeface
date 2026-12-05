@@ -701,6 +701,42 @@ impl Backend {
                 .await?;
                 Ok(())
             }),
+            Command::SetOwner { conversation_id } => Box::pin(async move {
+                let scheduler_node = self
+                    .state
+                    .nodes
+                    .iter()
+                    .find(|node| node.local)
+                    .map(|node| node.device_id.clone())
+                    .context("本机设备尚未读取")?;
+                let epoch = self
+                    .state
+                    .conversation
+                    .conversation
+                    .as_ref()
+                    .map(|conversation| conversation.owner_epoch + 1)
+                    .unwrap_or(1);
+                self.submit(vibeface_client::Action::SetOwner {
+                    conversation_id,
+                    scheduler_node,
+                    epoch,
+                })
+                .await?;
+                Ok(())
+            }),
+            Command::Unanswered {
+                conversation_id,
+                message_ids,
+                action,
+            } => Box::pin(async move {
+                self.submit(vibeface_client::Action::Unanswered {
+                    conversation_id,
+                    message_ids,
+                    action,
+                })
+                .await?;
+                Ok(())
+            }),
             Command::ConfirmWritable => Box::pin(async move {
                 self.submit(Action::ConfirmWritable).await?;
                 Ok(())
