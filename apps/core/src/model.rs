@@ -163,12 +163,52 @@ pub struct AttentionRequest {
     pub device_id: Option<DeviceId>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChoiceRisk {
+    Low,
+    Medium,
+    High,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<QuestionAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recommended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<ChoiceRisk>,
+}
+
+impl Choice {
+    pub fn plain(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            action: None,
+            description: None,
+            recommended: false,
+            risk: None,
+        }
+    }
+
+    pub fn with_action(label: impl Into<String>, action: QuestionAction) -> Self {
+        Self {
+            label: label.into(),
+            action: Some(action),
+            description: None,
+            recommended: false,
+            risk: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1488,6 +1528,34 @@ pub enum WorkStatus {
     Interrupting,
     Finished,
     Unverified,
+}
+
+/// Execution-process liveness, strictly separated from business settlement (`Settled`).
+///
+/// Silence, timeouts, or user business settlement never prove that an underlying worker process
+/// exited; only a proven exit (`Destroyed`) allows releasing exclusive local resources or removing
+/// an isolated worktree.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessLiveness {
+    /// Process or turn is still queued, starting, running, or interrupting.
+    Live,
+    /// Session turn ended cleanly but remains dormant/resumable until destroyed.
+    Ended,
+    /// Process exit has been observed and confirmed; resources may be released safely.
+    Destroyed,
+    /// Liveness could not be proven (disconnect, timeout, missing handle, or unverified exit).
+    Unverified,
+}
+
+impl WorkOutcome {
+    /// Returns true only when this outcome proves the execution ended concretely, never for `Unverified`.
+    pub fn is_provably_destroyed(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Interrupted | Self::Rejected
+        )
+    }
 }
 
 impl WorkStatus {

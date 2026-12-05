@@ -31,8 +31,33 @@ test("questions parse from the list and the chat snapshot, and fail closed on sh
   assert.equal(chat.questions[0].answer?.text, "继续", "answered questions stay in the chat")
   assert.equal(chat.sessions[0].muted, true)
   assert.equal(chat.messages[0].answers, "q2")
-  for (const bad of [{ severity: "loud" }, { about: null }, { answer: { text: "继续" } }, { choices: [{}] }, { conversation_id: 1 }, { conversation_id: null }, { closed: "gone" }])
+  for (const bad of [
+    { severity: "loud" },
+    { about: null },
+    { answer: { text: "继续" } },
+    { choices: [{}] },
+    { choices: [{ label: "继续", risk: "extreme" }] },
+    { choices: [{ label: "继续", recommended: "yes" }] },
+    { choices: [{ label: "A", recommended: true }, { label: "B", recommended: true }] },
+    { attention: { kind: "approval", device_id: "worker" }, choices: [{ label: "允许本次", action: "allow_once", recommended: true }, { label: "拒绝", action: "deny" }] },
+    { choices: [{ label: "允许本次", action: "allow_once" }, { label: "说明", recommended: true }] },
+    { conversation_id: 1 },
+    { conversation_id: null },
+    { closed: "gone" },
+  ])
     assert.throws(() => parseQuestions({ questions: [row("q", 1, bad)] }), Error, JSON.stringify(bad))
+  const [structured] = parseQuestions({
+    questions: [row("q-struct", 5, {
+      choices: [
+        { label: "灰度发布", description: "先切 10% 流量观察", recommended: true, risk: "low" },
+        { label: "全量切流", description: "直接 100% 切换", risk: "high" },
+      ],
+    })],
+  })
+  assert.deepEqual(structured.choices, [
+    { label: "灰度发布", description: "先切 10% 流量观察", recommended: true, risk: "low" },
+    { label: "全量切流", description: "直接 100% 切换", risk: "high" },
+  ])
   assert.throws(() => parseConversation(snapshot({ sessions: [{ node: "worker" }] })))
 })
 

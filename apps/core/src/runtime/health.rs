@@ -372,17 +372,22 @@ impl HealthState {
         }
     }
 
+    /// Resets transient stall baselines when the unified power monitor detects host wake from sleep.
+    pub(super) fn on_system_wake(&mut self, now: i64) {
+        self.checked_ms = Some(now);
+        self.baseline_ms = now;
+        self.pending.clear();
+        self.running_since.clear();
+        self.tools.clear();
+        self.app_server_missed = None;
+    }
+
     /// After a gap of over `ASLEEP_MS` since the last round, as when the computer slept, moves
     /// the baseline to `now` and forgets what the last round found; that round judges nothing.
     fn woke(&mut self, now: i64) -> bool {
         let asleep = self.checked_ms.is_some_and(|last| now - last > ASLEEP_MS);
         if asleep {
-            self.checked_ms = Some(now);
-            self.baseline_ms = now;
-            self.pending.clear();
-            self.running_since.clear();
-            self.tools.clear();
-            self.app_server_missed = None;
+            self.on_system_wake(now);
         }
         asleep
     }

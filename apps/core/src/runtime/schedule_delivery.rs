@@ -630,18 +630,28 @@ impl Runtime {
         if self.manager().is_none() || !self.writable() {
             return Ok(());
         }
+        if let Err(reason) = self.power.can_start_scheduled_run().await {
+            tracing::debug!(
+                event = "schedule.deferred_power",
+                reason,
+                "deferring scheduled runs until host is in settled full wake"
+            );
+            return Ok(());
+        }
         let Some(network) = self.store.call("network", |store| store.network()).await? else {
             return Ok(());
         };
-        let admitted = self
+        let prechecks = self.config.schedule_prechecks.clone();
+        let precheck_ids: BTreeSet<String> = prechecks.keys().cloned().collect();
+        let due = self
             .store
-            .call("admit_due_schedules", {
+            .call("claim_due_schedules", {
                 let identity = self.identity.to_owned();
                 let network = network.to_owned();
-                move |store| store.admit_due_schedules(&identity, &network, now_ms())
+                move |store| store.claim_due_schedules(&identity, &network, now_ms(), &precheck_ids)
             })
             .await?;
-        for (scope, trigger) in admitted {
+        for (scope, trigger) in due.admitted {
             tracing::info!(
                 event = "schedule.fired",
                 conversation_id = scope,
@@ -650,6 +660,143 @@ impl Runtime {
             );
             self.publish_changed(&network, &scope, Changed::Job(&trigger));
             self.schedule_wakeup.notify_one();
+        }
+        for pending in due.pending_precheck {
+            let Some(spec) = prechecks.get(&pending.schedule_id).cloned() else {
+                continue;
+            };
+            let node = self.clone();
+            let network = network.clone();
+            if let Err(error) = self.background_tasks.spawn(async move {
+                let _awake = node.power.hold_awake();
+                let allowed_cwd = match spec
+                    .cwd
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("precheck cwd is not UTF-8"))
+                    .and_then(|raw| node.allowed_path(raw))
+                {
+                    Ok(path) => path,
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "schedule.precheck_skipped",
+                            conversation_id = pending.conversation_id,
+                            schedule_id = pending.schedule_id,
+                            trigger = pending.trigger,
+                            reason = "cwd_not_allowed",
+                            %error,
+                            "skipping scheduled run because precheck cwd is outside allowed roots"
+                        );
+                        return;
+                    }
+                };
+                match super::precheck::run_schedule_precheck(&allowed_cwd, &spec).await {
+                    super::precheck::PrecheckOutcome::Skipped {
+                        reason,
+                        exit_code,
+                        timed_out,
+                        duration_ms,
+                    } => {
+                        tracing::info!(
+                            event = "schedule.precheck_skipped",
+                            conversation_id = pending.conversation_id,
+                            schedule_id = pending.schedule_id,
+                            trigger = pending.trigger,
+                            exit_code,
+                            timed_out,
+                            duration_ms,
+                            reason,
+                            "schedule precheck did not pass; skipping LLM run with zero tokens"
+                        );
+                    }
+                    super::precheck::PrecheckOutcome::Passed {
+                        stdout,
+                        duration_ms,
+                    } => {
+                        let _work = node.maintenance.enter_when_open().await;
+                        if !node.writable() {
+                            tracing::info!(
+                                event = "schedule.precheck_skipped",
+                                conversation_id = pending.conversation_id,
+                                schedule_id = pending.schedule_id,
+                                trigger = pending.trigger,
+                                duration_ms,
+                                reason = "node_not_writable_after_precheck",
+                                "node became non-writable while precheck ran"
+                            );
+                            return;
+                        }
+                        let Ok(local_id) = node.identity.device_id() else {
+                            return;
+                        };
+                        // Store output BEFORE admitting the queued job so schedule_tick cannot race ahead.
+                        node.store_precheck_output(pending.trigger.clone(), stdout);
+                        let admitted = match node
+                            .store
+                            .call("admit_prechecked_schedule", {
+                                let network = network.clone();
+                                let conversation_id = pending.conversation_id.clone();
+                                let schedule_id = pending.schedule_id.clone();
+                                let slot_ms = pending.slot_ms;
+                                let trigger = pending.trigger.clone();
+                                move |store| {
+                                    store.admit_prechecked_schedule(
+                                        &network,
+                                        &conversation_id,
+                                        &schedule_id,
+                                        slot_ms,
+                                        &trigger,
+                                        &local_id,
+                                    )
+                                }
+                            })
+                            .await
+                        {
+                            Ok(admitted) => admitted,
+                            Err(error) => {
+                                let _ = node.take_precheck_output(&pending.trigger);
+                                tracing::warn!(
+                                    event = "schedule.precheck_admit_failed",
+                                    conversation_id = pending.conversation_id,
+                                    schedule_id = pending.schedule_id,
+                                    trigger = pending.trigger,
+                                    %error,
+                                    "failed to admit prechecked schedule"
+                                );
+                                return;
+                            }
+                        };
+                        if !admitted {
+                            let _ = node.take_precheck_output(&pending.trigger);
+                            tracing::info!(
+                                event = "schedule.precheck_skipped",
+                                conversation_id = pending.conversation_id,
+                                schedule_id = pending.schedule_id,
+                                trigger = pending.trigger,
+                                duration_ms,
+                                reason = "schedule_disabled_or_moved_during_precheck",
+                                "schedule was paused, deleted, or moved while precheck ran"
+                            );
+                            return;
+                        }
+                        tracing::info!(
+                            event = "schedule.fired",
+                            conversation_id = pending.conversation_id,
+                            schedule_id = pending.schedule_id,
+                            trigger = pending.trigger,
+                            precheck_duration_ms = duration_ms,
+                            "schedule precheck passed and its run is queued"
+                        );
+                        node.publish_changed(
+                            &network,
+                            &pending.conversation_id,
+                            Changed::Job(&pending.trigger),
+                        );
+                        node.schedule_wakeup.notify_one();
+                    }
+                }
+            }) {
+                tracing::debug!(%error, "schedule precheck task skipped while Node is shutting down");
+            }
         }
         Ok(())
     }
@@ -942,6 +1089,7 @@ impl Runtime {
                     None => return Err(error),
                 },
             }
+            let _awake = self.power.hold_awake();
             let Some(result) = crate::scheduler::run(
                 self.clone(),
                 network.into(),

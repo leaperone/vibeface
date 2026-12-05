@@ -149,6 +149,11 @@ impl DispatchState {
     pub fn ended(&self) -> bool {
         matches!(self, Self::Rejected { .. } | Self::Unverified { .. })
     }
+    /// True only when the target explicitly rejected the work before starting it.
+    /// `Unverified` never proves the remote process is not running.
+    pub fn is_provably_destroyed(&self) -> bool {
+        matches!(self, Self::Rejected { .. })
+    }
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Rejected { reason, .. } | Self::Unverified { reason } => Some(reason),
@@ -292,6 +297,24 @@ pub enum Probe {
 }
 
 impl WorkRecord {
+    /// Strict execution-process liveness for resource barriers and worktree removal preflight.
+    pub fn liveness(&self) -> ProcessLiveness {
+        match &self.state {
+            WorkState::Accepted
+            | WorkState::Starting { .. }
+            | WorkState::Running { .. }
+            | WorkState::Interrupting { .. } => ProcessLiveness::Live,
+            WorkState::Unverified { .. } => ProcessLiveness::Unverified,
+            WorkState::Finished { outcome } => {
+                if outcome.is_provably_destroyed() {
+                    ProcessLiveness::Destroyed
+                } else {
+                    ProcessLiveness::Unverified
+                }
+            }
+        }
+    }
+
     /// A work that never reached `Running` is settled by the Node only after the Agent's window.
     pub fn send_window_over(&self, at: i64) -> bool {
         at >= self.send_by_ms + RECONCILE_GRACE_MS

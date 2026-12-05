@@ -508,7 +508,16 @@ impl TurnAttempt {
         if let Some(fresh) = &mut fresh_history {
             fresh.pending_blobs = pending;
         }
-        let (works, dispatches, mut bot, memories, session_digests, schedule, pending_checks) = {
+        let (
+            works,
+            dispatches,
+            mut bot,
+            memories,
+            session_digests,
+            work_journal,
+            schedule,
+            pending_checks,
+        ) = {
             let network = network.clone();
             let conversation = conversation.clone();
             let job = job.clone();
@@ -558,9 +567,20 @@ impl TurnAttempt {
         }
         let memories: Vec<_> = store.memory_records(&network, &conversation)?
             .into_iter().filter(|record| record.essential)
-            .map(|record| MemoryContextEntry { memory_id: record.entry.memory_id,
-                text: record.entry.text, epoch: record.epoch, revision: record.revision })
+            .map(|record| MemoryContextEntry {
+                memory_id: record.entry.memory_id,
+                text: record.entry.text,
+                epoch: record.epoch,
+                revision: record.revision,
+                origin: Some(record.origin),
+                user_controlled: record.user_controlled,
+            })
             .collect();
+        let work_journal = store.work_journal(
+            &network,
+            &conversation,
+            crate::store::work_journal::DEFAULT_JOURNAL_LIMIT,
+        )?;
         let schedule = match job.kind {
             TriggerKind::Schedule => Some(
                 store
@@ -576,7 +596,7 @@ impl TurnAttempt {
             "detail":if crate::model::looks_secret(&check.detail) { "[redacted]" } else { prefix(&check.detail, 1_000) },
             "created_at_ms":check.created_at_ms}))
         .collect();
-        Ok((works, dispatches, bot, memories, session_digests, schedule, pending_checks))
+        Ok((works, dispatches, bot, memories, session_digests, work_journal, schedule, pending_checks))
     }).await?
         };
         bot["configured_bot"] = stable.bot.clone();
@@ -619,6 +639,11 @@ impl TurnAttempt {
                 dynamic_limit > 0,
                 "compiled stable instructions exceed the provider input limit"
             );
+            let precheck_output = if job.kind == TriggerKind::Schedule {
+                node.take_precheck_output(trigger)
+            } else {
+                None
+            };
             let render = |history: &TurnHistory, seen: Option<&Shown>| -> Result<_> {
                 let handoff = handoff_for(history)?;
                 let (dynamic, mut shown) = compile_dynamic_with_limit(
@@ -638,6 +663,8 @@ impl TurnAttempt {
                         rules_in_stable: true,
                         memories: Some(&memories),
                         session_digests: Some(&session_digests),
+                        work_journal: Some(&work_journal),
+                        precheck_output: precheck_output.as_deref(),
                     },
                 )?;
                 shown.dynamic = Some(dynamic.fingerprint.clone());

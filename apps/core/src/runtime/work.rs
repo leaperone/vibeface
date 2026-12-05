@@ -1668,10 +1668,11 @@ impl Runtime {
             .store
             .call("work.stop_ended", move |store| {
                 Ok(store.work(&call_network, &call_work)?.is_some_and(|work| {
-                    work.conversation_id == conversation && work.outcome.is_some()
+                    work.conversation_id == conversation
+                        && work.outcome.is_some_and(WorkOutcome::is_provably_destroyed)
                 }) || store
                     .dispatch(&call_work)?
-                    .is_some_and(|dispatch| dispatch.state.ended()))
+                    .is_some_and(|dispatch| dispatch.state.is_provably_destroyed()))
             })
             .await?;
         if !ended && !request.timed_out && now_ms() >= request.deadline_ms {

@@ -685,6 +685,15 @@ struct Triage {
     local: LocalNode,
 }
 
+fn parse_choice_json(raw: &str) -> Result<Value, String> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|error| format!("invalid --choice-json: {error}"))?;
+    if !value.is_object() {
+        return Err("--choice-json must be a JSON object with at least \"label\"".into());
+    }
+    Ok(value)
+}
+
 #[derive(Subcommand, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum TriageAction {
@@ -714,6 +723,14 @@ enum TriageAction {
         /// Answer choice. A plain question without --request-id takes two or three distinct choices; held approvals use the Node's own actions.
         #[arg(long = "choice")]
         choices: Vec<String>,
+        /// Structured answer choice as JSON: {"label":"...","description":"...","recommended":true,"risk":"low|medium|high"}.
+        #[arg(long = "choice-json", value_parser = parse_choice_json)]
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        choice_json: Vec<Value>,
+        /// Explicitly mark one choice as recommended by exact label or 1-based index (forbidden on approvals).
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recommended: Option<String>,
     },
     /// Dismiss a coordination event.
     Dismiss {
@@ -2605,6 +2622,35 @@ mod tests {
                 json!({"action":"raise","event_id":"event","severity":"attention","question":"Continue in this browser","request_id":"request","attention_kind":expected,"choices":["Continue"]})
             );
         }
+    }
+
+    #[test]
+    fn triage_structured_choices_and_recommended_serialize_cleanly() {
+        let args = [
+            "vibeface",
+            "triage",
+            "raise",
+            "--event-id",
+            "event",
+            "--severity",
+            "attention",
+            "--question",
+            "Pick rollout path",
+            "--choice-json",
+            r#"{"label":"Canary first","description":"Roll out to 10% traffic","recommended":true,"risk":"low"}"#,
+            "--choice-json",
+            r#"{"label":"Full rollout","description":"Immediate 100% cutover","risk":"high"}"#,
+            "--recommended",
+            "1",
+        ];
+        let Some(Action::Triage(options)) = Cli::try_parse_from(args).unwrap().command else {
+            panic!("expected triage")
+        };
+        let body = serde_json::to_value(options.action).unwrap();
+        assert_eq!(body["recommended"], json!("1"));
+        assert_eq!(body["choice_json"].as_array().unwrap().len(), 2);
+        assert_eq!(body["choice_json"][0]["recommended"], json!(true));
+        assert_eq!(body["choice_json"][1]["risk"], json!("high"));
     }
 
     #[test]

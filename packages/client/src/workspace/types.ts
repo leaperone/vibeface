@@ -445,7 +445,14 @@ export type PendingBot = CreateBotRequest & {
 export type Severity = "info" | "attention" | "urgent"
 /** The device, project and session a question is about. `agent` is null when the question is about the device's own settings. */
 export type QuestionSubject = { node: string; agent: ProviderId | null; session_id: string; cwd: string; summary: string; request_id?: string }
-export type QuestionChoice = { label: string; action?: 'allow_once' | 'deny' }
+export type ChoiceRisk = 'low' | 'medium' | 'high'
+export type QuestionChoice = {
+  label: string
+  action?: 'allow_once' | 'deny'
+  description?: string
+  recommended?: boolean
+  risk?: ChoiceRisk
+}
 type QuestionAnswer = { message_id: string; text: string; author: string; created_at_ms: number }
 /** Why the device that asked closed a question unanswered: the App Server request it held is gone. */
 export type CloseReason = "request_lost"
