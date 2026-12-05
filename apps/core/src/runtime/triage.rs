@@ -125,7 +125,7 @@ impl ThreadMetadata {
 
 fn trim_threads(threads: &mut HashMap<String, ThreadMetadata>) {
     while threads.len() > 1024 {
-        let oldest = threads
+        let Some(oldest) = threads
             .iter()
             .filter(|(_, entry)| {
                 entry.completed && entry.pending == 0 && entry.last_message.is_empty()
@@ -135,11 +135,13 @@ fn trim_threads(threads: &mut HashMap<String, ThreadMetadata>) {
             .or_else(|| {
                 threads
                     .iter()
-                    .filter(|(_, entry)| entry.pending == 0)
+                    .filter(|(_, entry)| entry.pending == 0 && entry.last_message.is_empty())
                     .min_by_key(|(_, entry)| entry.touched_ms)
                     .map(|(id, _)| id.clone())
-            });
-        let Some(oldest) = oldest else { break };
+            })
+        else {
+            break;
+        };
         threads.remove(&oldest);
     }
 }
