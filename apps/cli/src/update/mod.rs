@@ -55,6 +55,9 @@ enum Action {
         /// Run as a scheduled user-service update.
         #[arg(long, hide = true)]
         automatic: bool,
+        /// Skip backups, bypass idle admission, and reset local state data while preserving identity and configuration.
+        #[arg(long, conflicts_with = "automatic")]
+        force: bool,
         #[command(flatten)]
         data: Data,
     },
@@ -95,10 +98,36 @@ struct Journal {
     previous: PathBuf,
     candidate: PathBuf,
     device_id: String,
-    backup: PathBuf,
+    backup: Option<PathBuf>,
     /// Whether reconciliation may start the service. A stopped update never does.
     resume_service: bool,
+    /// Forced activation skips backups and resets local state data while preserving identity and config.
+    force: bool,
+    /// Whether `reset_state_data` has actually been started/applied for this journal.
+    state_reset: bool,
 }
+
+const PRESERVED_DATA_ENTRIES: &[&str] = &[
+    "identity.json",
+    "config.json",
+    "tls-cert.pem",
+    "tls-key.pem",
+    "update.json",
+    "update.lock",
+    "update-pending.json",
+    "node.lock",
+    "delivery-settings.json",
+    "delivery-wallet.json",
+    "triage-webhook.key",
+    "decision-tokens.json",
+    "providers",
+    "codex-app-server.pid",
+    "cursor-agent.pid",
+    "service.stdout.log",
+    "service.stderr.log",
+    "update.stdout.log",
+    "update.stderr.log",
+];
 
 const BACKUP_RETENTION: usize = 2;
 
@@ -373,7 +402,9 @@ async fn act(options: Update, data: PathBuf) -> Result<()> {
             );
             Ok(())
         }
-        Action::Apply { automatic, .. } => {
+        Action::Apply {
+            automatic, force, ..
+        } => {
             let policy = policy(&data)?;
             let native = managed_registration(&policy, &data).await?;
             if automatic && !native.installed {
@@ -384,19 +415,45 @@ async fn act(options: Update, data: PathBuf) -> Result<()> {
                 native.installed,
                 "installed managed Node service is required"
             );
-            recover(&policy, &data).await?;
+            let pending_prepared = if force {
+                if let Some(pending) = read_pending_journal(&data.join("update-pending.json"))? {
+                    if pending.phase == Phase::Confirmed {
+                        recover(&policy, &data).await?;
+                        None
+                    } else {
+                        Some(pending)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                recover(&policy, &data).await?;
+                None
+            };
             if automatic && !native.running {
                 println!(
                     "The scheduled update will check for releases when the managed Node is running again."
                 );
                 return Ok(());
             }
-            let previous = installed(&policy.install_root)?;
+            let root = fs::canonicalize(&policy.install_root)?;
+            ensure!(
+                !root.starts_with(&data),
+                "install-root must not be inside the node data directory"
+            );
+            let previous = if let Some(pending) = &pending_prepared {
+                validate_journal_package(&pending.previous, &root)?
+            } else {
+                installed(&policy.install_root)?
+            };
             let current = manifest(&previous)?.version;
             let Some(latest) = release::check(policy.channel)
                 .await?
                 .filter(|r| r.version > current)
             else {
+                if pending_prepared.is_some() {
+                    recover(&policy, &data).await?;
+                }
                 report(
                     &data,
                     "info",
@@ -415,50 +472,62 @@ async fn act(options: Update, data: PathBuf) -> Result<()> {
                 "staged version changed"
             );
             let inspected = inspect(&data, &core_binary()?).await?;
+            if let Some(pending) = &pending_prepared {
+                ensure!(
+                    pending.device_id == inspected.device_id,
+                    "update journal belongs to another node"
+                );
+            }
             prepare_firewall(&inspected, &policy.install_root, &candidate).await?;
             let service = Service::load(&data).await?;
-            let lease = match maintenance::acquire(&inspected.maintenance_socket).await {
-                Ok(lease) => lease,
-                Err(error) if error.downcast_ref::<maintenance::Busy>().is_some() => {
-                    report(
-                        &data,
-                        "info",
-                        "update.deferred",
-                        "update deferred until the Node is idle",
-                        serde_json::json!({"current_version":current,
-                            "available_version":latest.version,"reason":format!("{error:#}")}),
-                    )
-                    .await;
-                    println!("Update deferred; the node could not become idle: {error:#}");
-                    return Ok(());
-                }
-                Err(error) => return Err(error.context("request node maintenance")),
+            let (lease, device_id, backup_path) = if force {
+                (None, inspected.device_id.clone(), None)
+            } else {
+                let lease = match maintenance::acquire(&inspected.maintenance_socket).await {
+                    Ok(lease) => lease,
+                    Err(error) if error.downcast_ref::<maintenance::Busy>().is_some() => {
+                        report(
+                            &data,
+                            "info",
+                            "update.deferred",
+                            "update deferred until the Node is idle",
+                            serde_json::json!({"current_version":current,
+                                "available_version":latest.version,"reason":format!("{error:#}")}),
+                        )
+                        .await;
+                        println!("Update deferred; the node could not become idle: {error:#}");
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.context("request node maintenance")),
+                };
+                let health = MaintenanceHealth {
+                    device_id: lease.health.device_id.clone(),
+                    version: lease.health.version.clone(),
+                };
+                ensure!(
+                    health.version == manifest(&previous)?.core_version.to_string(),
+                    "running node does not match current package"
+                );
+                ensure!(
+                    health.device_id == inspected.device_id,
+                    "running node identity changed"
+                );
+                let backups = backup_directory(&root)?;
+                (
+                    Some(lease),
+                    health.device_id,
+                    Some(backups.join(uuid::Uuid::new_v4().to_string())),
+                )
             };
-            let health = MaintenanceHealth {
-                device_id: lease.health.device_id.clone(),
-                version: lease.health.version.clone(),
-            };
-            ensure!(
-                health.version == manifest(&previous)?.core_version.to_string(),
-                "running node does not match current package"
-            );
-            ensure!(
-                health.device_id == inspected.device_id,
-                "running node identity changed"
-            );
-            let root = fs::canonicalize(&policy.install_root)?;
-            ensure!(
-                !root.starts_with(&data),
-                "install-root must not be inside the node data directory"
-            );
-            let backups = backup_directory(&root)?;
             let mut journal = Journal {
                 phase: Phase::Prepared,
                 previous,
                 candidate,
-                device_id: health.device_id.clone(),
-                backup: backups.join(uuid::Uuid::new_v4().to_string()),
+                device_id,
+                backup: backup_path,
                 resume_service: true,
+                force,
+                state_reset: pending_prepared.as_ref().is_some_and(|p| p.state_reset),
             };
             persist(&data.join("update-pending.json"), &journal)?;
             // The open lease closes admission until the service has actually stopped.
@@ -471,6 +540,11 @@ async fn act(options: Update, data: PathBuf) -> Result<()> {
                             .await
                             .context("confirmed update must reopen admission")?;
                         healthy(&data, &journal.candidate, &journal.device_id).await?;
+                    }
+                    Ok(()) if journal.state_reset => {
+                        bail!(
+                            "update failed; previous program restored, local state data was reset (no backup): {error:#}"
+                        )
                     }
                     Ok(()) => {
                         bail!("update failed; previous program restored, data was kept: {error:#}")
@@ -485,14 +559,21 @@ async fn act(options: Update, data: PathBuf) -> Result<()> {
                 "info",
                 "update.applied",
                 "update applied",
-                serde_json::json!({"previous_version":current,"version":latest.version}),
+                serde_json::json!({"previous_version":current,"version":latest.version,"force":force}),
             )
             .await;
-            println!(
-                "Updated to {}. Backup: {}",
-                latest.version,
-                journal.backup.display()
-            );
+            if let Some(backup_dir) = &journal.backup {
+                println!(
+                    "Updated to {}. Backup: {}",
+                    latest.version,
+                    backup_dir.display()
+                );
+            } else {
+                println!(
+                    "Force-updated to {} without backup; local state data was reset.",
+                    latest.version
+                );
+            }
             Ok(())
         }
     }
@@ -794,11 +875,21 @@ async fn handoff(
     policy: &Policy,
     data: &Path,
     service: &impl ServiceControl,
-    journal: &Journal,
+    journal: &mut Journal,
 ) -> Result<()> {
     service.stop().await?;
     let lock = wait_for_node_lock(data).await?;
-    backup(data, &journal.backup)?;
+    if journal.force {
+        journal.state_reset = true;
+        persist(&data.join("update-pending.json"), journal)?;
+        reset_state_data(data)?;
+    } else {
+        let backup_dir = journal
+            .backup
+            .as_deref()
+            .context("non-forced update journal requires a backup path")?;
+        backup(data, backup_dir)?;
+    }
     switch(&policy.install_root, &journal.candidate)?;
     drop(lock);
     service.start().await?;
@@ -877,6 +968,18 @@ pub(crate) fn record_stop_requested(data: &Path, expected_device_id: &str) -> Re
     Ok(())
 }
 
+fn validate_journal_package(package: &Path, root: &Path) -> Result<PathBuf> {
+    ensure!(
+        package.is_absolute()
+            && fs::canonicalize(package)? == *package
+            && package.starts_with(root)
+            && package != root,
+        "journal package path is outside installation"
+    );
+    manifest(package)?;
+    Ok(package.to_path_buf())
+}
+
 async fn recover_with_service(
     policy: &Policy,
     data: &Path,
@@ -888,23 +991,20 @@ async fn recover_with_service(
         return Ok(());
     };
     let root = fs::canonicalize(&policy.install_root)?;
-    ensure!(
-        journal.backup.parent() == Some(root.join("backups").as_path())
-            && journal
-                .backup
-                .file_name()
-                .is_some_and(|name| !name.is_empty()),
-        "journal backup path is outside installation"
-    );
-    for package in [&journal.previous, &journal.candidate] {
+    if let Some(backup_dir) = &journal.backup {
         ensure!(
-            package.is_absolute()
-                && fs::canonicalize(package)? == *package
-                && package.starts_with(&root)
-                && package != &root,
-            "journal package path is outside installation"
+            backup_dir.parent() == Some(root.join("backups").as_path())
+                && backup_dir.file_name().is_some_and(|name| !name.is_empty()),
+            "journal backup path is outside installation"
         );
-        manifest(package)?;
+    } else {
+        ensure!(
+            journal.force,
+            "non-forced update journal requires a backup path"
+        );
+    }
+    for package in [&journal.previous, &journal.candidate] {
+        validate_journal_package(package, &root)?;
     }
     ensure!(
         journal.device_id == service.device_id(data).await?,
@@ -920,6 +1020,9 @@ async fn recover_with_service(
     if keep_stopped {
         let _node_lock =
             lock_data_dir(data).context("stop the Node before recovering a stopped update")?;
+        if !confirmed && journal.state_reset {
+            reset_state_data(data)?;
+        }
         if installed(&root)? != wanted {
             switch(&root, &wanted)?;
         }
@@ -933,8 +1036,13 @@ async fn recover_with_service(
             retain_committed_releases(policy, data, &journal);
         }
         eprintln!(
-            "Recovered {} program; business data was kept.",
-            if confirmed { "confirmed" } else { "previous" }
+            "Recovered {} program; {}.",
+            if confirmed { "confirmed" } else { "previous" },
+            if journal.state_reset {
+                "local state data was reset (no backup)"
+            } else {
+                "business data was kept"
+            }
         );
         return Ok(());
     }
@@ -951,6 +1059,10 @@ async fn recover_with_service(
     }
     service.stop().await?;
     let lock = wait_for_node_lock(data).await?;
+    if !confirmed && journal.state_reset {
+        // Clear any schema/state written by the failed candidate before starting `previous`.
+        reset_state_data(data)?;
+    }
     switch(&root, &wanted)?;
     drop(lock);
     service.start().await?;
@@ -963,8 +1075,13 @@ async fn recover_with_service(
         retain_committed_artifacts(policy, data, &journal);
     }
     eprintln!(
-        "Recovered {} program; business data was kept.",
-        if confirmed { "confirmed" } else { "previous" }
+        "Recovered {} program; {}.",
+        if confirmed { "confirmed" } else { "previous" },
+        if journal.state_reset {
+            "local state data was reset (no backup)"
+        } else {
+            "business data was kept"
+        }
     );
     Ok(())
 }
@@ -1065,9 +1182,19 @@ fn prepare_backup_dir(backups: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn switch_stopped(policy: &Policy, data: &Path, journal: &Journal) -> Result<File> {
+async fn switch_stopped(policy: &Policy, data: &Path, journal: &mut Journal) -> Result<File> {
     let lock = lock_data_dir(data).context("stop the Node before updating")?;
-    backup(data, &journal.backup)?;
+    if journal.force {
+        journal.state_reset = true;
+        persist(&data.join("update-pending.json"), journal)?;
+        reset_state_data(data)?;
+    } else {
+        let backup_dir = journal
+            .backup
+            .as_deref()
+            .context("non-forced update journal requires a backup path")?;
+        backup(data, backup_dir)?;
+    }
     switch(&policy.install_root, &journal.candidate)?;
     Ok(lock)
 }
@@ -1160,8 +1287,10 @@ where
         previous: release.previous.clone(),
         candidate: release.candidate.clone(),
         device_id: release.device_id.clone(),
-        backup: backups.join(uuid::Uuid::new_v4().to_string()),
+        backup: Some(backups.join(uuid::Uuid::new_v4().to_string())),
         resume_service: release.resume_service,
+        force: false,
+        state_reset: false,
     };
     if release.resume_service {
         let inspected = inspect(data, &release.previous.join(PROGRAMS[1])).await?;
@@ -1209,7 +1338,7 @@ where
         };
         let handed = match tokio::time::timeout(
             DESKTOP_ACTIVATION_BUDGET,
-            handoff(&policy, data, &service, &journal),
+            handoff(&policy, data, &service, &mut journal),
         )
         .await
         {
@@ -1233,7 +1362,7 @@ where
     }
     prepare_backup_dir(&backups)?;
     persist_after_admission(data, &journal, Admission::Idle)?;
-    let _node_lock = match switch_stopped(&policy, data, &journal).await {
+    let _node_lock = match switch_stopped(&policy, data, &mut journal).await {
         Ok(lock) => lock,
         Err(error) => {
             discard_unswitched_prepare(data, &root, &journal.previous)?;
@@ -1414,7 +1543,9 @@ fn retain_committed_artifacts(policy: &Policy, data: &Path, journal: &Journal) {
         return;
     }
     retain_committed_releases(policy, data, journal);
-    if let Err(error) = prune_committed_backups(policy, data, journal) {
+    if journal.backup.is_some()
+        && let Err(error) = prune_committed_backups(policy, data, journal)
+    {
         eprintln!("Update committed; backup retention could not finish: {error:#}");
     }
 }
@@ -1435,6 +1566,9 @@ fn retain_committed_releases(policy: &Policy, data: &Path, journal: &Journal) {
 }
 
 fn prune_committed_backups(policy: &Policy, data: &Path, journal: &Journal) -> Result<()> {
+    let Some(backup_dir) = &journal.backup else {
+        return Ok(());
+    };
     // A failed or interrupted activation keeps its whole snapshot and diagnostic journal.
     match fs::symlink_metadata(data.join("update-pending.json")) {
         Ok(_) => bail!("an activation journal still references this Node's backups"),
@@ -1442,9 +1576,9 @@ fn prune_committed_backups(policy: &Policy, data: &Path, journal: &Journal) -> R
         Err(error) => return Err(error.into()),
     }
     let backups = backup_directory(&policy.install_root)?;
-    let receipt = backup_receipt(&backups, &journal.backup)?;
-    owned_directory(&journal.backup)?;
-    privatefs::ensure_private(&journal.backup, "the completed updater snapshot")?;
+    let receipt = backup_receipt(&backups, backup_dir)?;
+    owned_directory(backup_dir)?;
+    privatefs::ensure_private(backup_dir, "the completed updater snapshot")?;
     let mut completed = Vec::new();
     for entry in fs::read_dir(&backups)? {
         let entry = entry?;
@@ -1474,7 +1608,7 @@ fn prune_committed_backups(policy: &Policy, data: &Path, journal: &Journal) -> R
             completed.push((snapshot, entry.path(), record.sequence));
         }
     }
-    if !completed.iter().any(|(path, _, _)| path == &journal.backup) {
+    if !completed.iter().any(|(path, _, _)| path == backup_dir) {
         let sequence = completed
             .iter()
             .map(|(_, _, sequence)| *sequence)
@@ -1488,10 +1622,9 @@ fn prune_committed_backups(policy: &Policy, data: &Path, journal: &Journal) -> R
             sequence,
         };
         privatefs::create_durable(&receipt, &serde_json::to_vec(&record)?)?;
-        completed.push((journal.backup.clone(), receipt, sequence));
+        completed.push((backup_dir.clone(), receipt, sequence));
     }
-    completed
-        .sort_by_key(|(path, _, sequence)| (path != &journal.backup, std::cmp::Reverse(*sequence)));
+    completed.sort_by_key(|(path, _, sequence)| (path != backup_dir, std::cmp::Reverse(*sequence)));
     for (snapshot, receipt, _) in completed.into_iter().skip(BACKUP_RETENTION) {
         owned_directory(&snapshot)?;
         privatefs::ensure_private(&snapshot, "the old updater snapshot")?;
@@ -1500,6 +1633,54 @@ fn prune_committed_backups(policy: &Policy, data: &Path, journal: &Journal) -> R
         privatefs::sync_dir(&backups)?;
     }
     Ok(())
+}
+
+/// Remove all local state data in `data` while preserving identity, configuration, TLS, keys, and locks.
+fn reset_state_data(data: &Path) -> Result<()> {
+    owned_directory(data)?;
+    privatefs::ensure_private(data, "the node data directory")?;
+    for entry in fs::read_dir(data)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| PRESERVED_DATA_ENTRIES.contains(&name))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            remove_symlink(&path, &metadata)?;
+        } else if metadata.file_type().is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    let epoch = format!(r#"{{"data_epoch":{}}}"#, vibeface_control::DATA_EPOCH);
+    private_write(&data.join("data-epoch.json"), epoch.as_bytes())?;
+    privatefs::sync_dir(data)
+}
+
+fn remove_symlink(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = metadata;
+        fs::remove_file(path)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            fs::remove_dir(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
 }
 
 fn backup(source: &Path, destination: &Path) -> Result<()> {
@@ -1670,11 +1851,15 @@ mod tests {
 
     #[test]
     fn device_id_journal_uses_only_the_current_field() -> Result<()> {
-        let wire = r#"{"phase":"prepared","previous":"old","candidate":"new","device_id":"device","backup":"backup","resume_service":true}"#;
+        let wire = r#"{"phase":"prepared","previous":"old","candidate":"new","device_id":"device","backup":"backup","resume_service":true,"force":false,"state_reset":false}"#;
         let journal: Journal = serde_json::from_str(wire)?;
         assert_eq!(journal.device_id, "device");
         assert_eq!(serde_json::to_string(&journal)?, wire);
         assert!(serde_json::from_str::<Journal>(&wire.replace("device_id", "node_id")).is_err());
+        let forced_wire = r#"{"phase":"prepared","previous":"old","candidate":"new","device_id":"device","backup":null,"resume_service":true,"force":true,"state_reset":true}"#;
+        let forced: Journal = serde_json::from_str(forced_wire)?;
+        assert!(forced.force && forced.state_reset && forced.backup.is_none());
+        assert_eq!(serde_json::to_string(&forced)?, forced_wire);
         Ok(())
     }
 
@@ -2024,6 +2209,7 @@ mod tests {
             run(Update {
                 action: Action::Apply {
                     automatic: true,
+                    force: false,
                     data: Data {
                         data_dir: data.clone(),
                     },
@@ -2343,8 +2529,10 @@ mod tests {
             previous,
             candidate,
             device_id: "device".into(),
-            backup: root.join("backups").join(uuid::Uuid::new_v4().to_string()),
+            backup: Some(root.join("backups").join(uuid::Uuid::new_v4().to_string())),
             resume_service: true,
+            force: false,
+            state_reset: false,
         };
         persist(&data.join("update-pending.json"), &journal).unwrap();
         (
@@ -2373,7 +2561,7 @@ mod tests {
                 .map(|name| fs::read(data.join(name)).unwrap())
                 .collect();
             if failure == "backup" {
-                fs::create_dir(&journal.backup).unwrap();
+                fs::create_dir(journal.backup.as_ref().unwrap()).unwrap();
             }
             let service = FakeService {
                 candidate: journal.candidate.clone(),
@@ -2395,9 +2583,12 @@ mod tests {
             assert_eq!(installed(&policy.install_root).unwrap(), journal.previous);
             assert!(!data.join("update-pending.json").exists());
             assert!(
-                !backup_receipt(&policy.install_root.join("backups"), &journal.backup)
-                    .unwrap()
-                    .exists(),
+                !backup_receipt(
+                    &policy.install_root.join("backups"),
+                    journal.backup.as_ref().unwrap(),
+                )
+                .unwrap()
+                .exists(),
                 "a restored failure keeps its snapshot as diagnostics"
             );
             for (name, bytes) in filenames.iter().zip(before) {
@@ -2511,12 +2702,13 @@ mod tests {
             .unwrap();
         assert_eq!(installed(&policy.install_root).unwrap(), journal.candidate);
         assert!(!data.join("update-pending.json").exists());
+        let initial_backup = journal.backup.clone().unwrap();
         assert_eq!(
-            fs::read(journal.backup.join("node.sqlite3-wal")).unwrap(),
+            fs::read(initial_backup.join("node.sqlite3-wal")).unwrap(),
             b"uncheckpointed-events"
         );
         assert_eq!(
-            fs::read(journal.backup.join("identity.json")).unwrap(),
+            fs::read(initial_backup.join("identity.json")).unwrap(),
             fs::read(data.join("identity.json")).unwrap()
         );
         fs::write(data.join("node.sqlite3"), b"new-user-writes-must-survive").unwrap();
@@ -2531,11 +2723,11 @@ mod tests {
             b"new-user-writes-must-survive"
         );
         let backups = policy.install_root.join("backups");
-        let receipt = backup_receipt(&backups, &journal.backup).unwrap();
+        let receipt = backup_receipt(&backups, &initial_backup).unwrap();
         let record: CommittedBackup = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
         assert_eq!(record.data_dir, data);
         assert_eq!(record.device_id, journal.device_id);
-        let mut successful = vec![journal.backup.clone()];
+        let mut successful = vec![initial_backup];
         let unknown = backups.join(uuid::Uuid::new_v4().to_string());
         private_dir(&unknown).unwrap();
         fs::write(unknown.join("keep"), b"unknown snapshot").unwrap();
@@ -2574,7 +2766,7 @@ mod tests {
         journal.previous = journal.candidate.clone();
         journal.candidate = package(&policy.install_root, "1.2.0");
         journal.phase = Phase::Prepared;
-        journal.backup = backups.join(uuid::Uuid::new_v4().to_string());
+        journal.backup = Some(backups.join(uuid::Uuid::new_v4().to_string()));
         persist(&data.join("update-pending.json"), &journal).unwrap();
         let failing = FakeService {
             candidate: journal.candidate.clone(),
@@ -2590,7 +2782,7 @@ mod tests {
         recover_with_service(&policy, &data, &failing, RecoveryMode::ResumeJournal)
             .await
             .unwrap();
-        let failed = journal.backup.clone();
+        let failed = journal.backup.clone().unwrap();
         journal.candidate = journal.previous.clone();
         journal.phase = Phase::Confirmed;
         persist(&data.join("update-pending.json"), &journal).unwrap();
@@ -2603,14 +2795,15 @@ mod tests {
             journal.previous = installed(&policy.install_root).unwrap();
             journal.candidate = package(&policy.install_root, version);
             journal.phase = Phase::Prepared;
-            journal.backup = backups.join(uuid::Uuid::new_v4().to_string());
+            let current_backup = backups.join(uuid::Uuid::new_v4().to_string());
+            journal.backup = Some(current_backup.clone());
             persist(&data.join("update-pending.json"), &journal).unwrap();
             activate(&policy, &data, &service, &mut journal)
                 .await
                 .unwrap();
-            successful.push(journal.backup.clone());
+            successful.push(current_backup.clone());
             assert_eq!(
-                fs::read(journal.backup.join("new-private-snapshot")).unwrap(),
+                fs::read(current_backup.join("new-private-snapshot")).unwrap(),
                 b"must be copied whole"
             );
             assert_eq!(
@@ -2634,8 +2827,10 @@ mod tests {
             previous: journal.previous.clone(),
             candidate: journal.candidate.clone(),
             device_id: journal.device_id.clone(),
-            backup: referenced.clone(),
+            backup: Some(referenced.clone()),
             resume_service: true,
+            force: false,
+            state_reset: false,
         };
         persist(&data.join("update-pending.json"), &pending).unwrap();
         assert!(prune_committed_backups(&policy, &data, &journal).is_err());
@@ -2861,7 +3056,9 @@ mod tests {
             starts: std::sync::atomic::AtomicUsize::new(0),
             stops: std::sync::atomic::AtomicUsize::new(0),
         };
-        handoff(&policy, &data, &service, &journal).await.unwrap();
+        handoff(&policy, &data, &service, &mut journal)
+            .await
+            .unwrap();
         assert!(data.join("update-pending.json").exists());
         let stored: Journal =
             serde_json::from_slice(&fs::read(data.join("update-pending.json")).unwrap()).unwrap();
@@ -2885,7 +3082,7 @@ mod tests {
     #[tokio::test]
     async fn uncertain_stop_switch_start_and_health_keep_the_journal() {
         for failure in ["stop", "switch", "start", "health"] {
-            let (policy, data, journal) = activation_fixture();
+            let (policy, data, mut journal) = activation_fixture();
             fs::write(data.join("providers.json"), b"provider-material").unwrap();
             let update_policy = br#"{"channel":"stable","automatic":false}"#;
             fs::write(data.join("update.json"), update_policy).unwrap();
@@ -2899,7 +3096,9 @@ mod tests {
                 stops: std::sync::atomic::AtomicUsize::new(0),
             };
             assert!(
-                handoff(&policy, &data, &service, &journal).await.is_err(),
+                handoff(&policy, &data, &service, &mut journal)
+                    .await
+                    .is_err(),
                 "{failure}"
             );
             assert!(data.join("update-pending.json").exists(), "{failure}");
@@ -3125,5 +3324,330 @@ mod tests {
         assert!(!data.join("update-pending.json").exists());
         assert_eq!(installed(&policy.install_root).unwrap(), journal.previous);
         fs::remove_dir_all(policy.install_root).unwrap();
+    }
+
+    #[test]
+    fn reset_state_data_preserves_identity_and_config_while_clearing_state() {
+        let root = sandbox();
+        let data = root.join("data");
+        private_dir(&data).unwrap();
+        let outside = root.join("outside-target");
+        private_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"must survive").unwrap();
+
+        fs::write(data.join("identity.json"), b"id-bytes").unwrap();
+        fs::write(data.join("config.json"), b"cfg-bytes").unwrap();
+        // Corrupted data-epoch.json directory is cleaned and replaced by a valid marker file.
+        fs::create_dir_all(data.join("data-epoch.json")).unwrap();
+        fs::write(data.join("tls-cert.pem"), b"cert").unwrap();
+        fs::write(data.join("tls-key.pem"), b"key").unwrap();
+        fs::write(data.join("update.json"), b"policy").unwrap();
+        fs::write(data.join("update.lock"), b"").unwrap();
+        fs::write(data.join("update-pending.json"), b"pending").unwrap();
+        fs::write(data.join("node.lock"), b"").unwrap();
+        fs::write(data.join("delivery-settings.json"), b"settings").unwrap();
+        fs::write(data.join("delivery-wallet.json"), b"wallet").unwrap();
+        fs::write(data.join("triage-webhook.key"), b"webhook").unwrap();
+        fs::write(data.join("decision-tokens.json"), b"tokens").unwrap();
+        fs::create_dir_all(data.join("providers/codex")).unwrap();
+        fs::write(data.join("providers/codex/local-login.json"), b"login").unwrap();
+        fs::write(data.join("codex-app-server.pid"), b"1234").unwrap();
+        fs::write(data.join("cursor-agent.pid"), b"5678").unwrap();
+        fs::write(data.join("service.stderr.log"), b"stderr").unwrap();
+
+        fs::write(data.join("node.sqlite3"), b"old-db").unwrap();
+        fs::write(data.join("node.sqlite3-wal"), b"old-wal").unwrap();
+        fs::write(data.join("node.sqlite3-shm"), b"old-shm").unwrap();
+        fs::write(data.join("mesh.sqlite3"), b"old-mesh").unwrap();
+        fs::write(data.join("bootstrap.json"), b"stale-bootstrap").unwrap();
+        fs::write(data.join("local-access.json"), b"stale-access").unwrap();
+        fs::write(data.join("node.log"), b"old-log").unwrap();
+        fs::create_dir_all(data.join("blobs/sha256")).unwrap();
+        fs::write(data.join("blobs/sha256/blob"), b"bytes").unwrap();
+        fs::create_dir_all(data.join("hook-spool")).unwrap();
+        fs::write(data.join("hook-spool/legacy.json"), b"hook").unwrap();
+        fs::create_dir_all(data.join("delivery/private")).unwrap();
+        fs::write(data.join("delivery/service.sqlite3"), b"orders").unwrap();
+        privatefs::link_dir(&outside, &data.join("linked-state")).unwrap();
+
+        reset_state_data(&data).unwrap();
+
+        assert_eq!(fs::read(data.join("identity.json")).unwrap(), b"id-bytes");
+        assert_eq!(fs::read(data.join("config.json")).unwrap(), b"cfg-bytes");
+        assert_eq!(
+            fs::read_to_string(data.join("data-epoch.json")).unwrap(),
+            format!(r#"{{"data_epoch":{}}}"#, vibeface_control::DATA_EPOCH)
+        );
+        assert_eq!(fs::read(data.join("tls-cert.pem")).unwrap(), b"cert");
+        assert_eq!(fs::read(data.join("tls-key.pem")).unwrap(), b"key");
+        assert_eq!(fs::read(data.join("update.json")).unwrap(), b"policy");
+        assert!(data.join("update.lock").exists());
+        assert!(data.join("update-pending.json").exists());
+        assert!(data.join("node.lock").exists());
+        assert_eq!(
+            fs::read(data.join("delivery-settings.json")).unwrap(),
+            b"settings"
+        );
+        assert_eq!(
+            fs::read(data.join("delivery-wallet.json")).unwrap(),
+            b"wallet"
+        );
+        assert_eq!(
+            fs::read(data.join("triage-webhook.key")).unwrap(),
+            b"webhook"
+        );
+        assert_eq!(
+            fs::read(data.join("decision-tokens.json")).unwrap(),
+            b"tokens"
+        );
+        assert_eq!(
+            fs::read(data.join("providers/codex/local-login.json")).unwrap(),
+            b"login"
+        );
+        assert_eq!(
+            fs::read(data.join("codex-app-server.pid")).unwrap(),
+            b"1234"
+        );
+        assert_eq!(fs::read(data.join("cursor-agent.pid")).unwrap(), b"5678");
+        assert_eq!(
+            fs::read(data.join("service.stderr.log")).unwrap(),
+            b"stderr"
+        );
+
+        // Missing data-epoch.json is also recreated cleanly.
+        fs::remove_file(data.join("data-epoch.json")).unwrap();
+        reset_state_data(&data).unwrap();
+        assert_eq!(
+            fs::read_to_string(data.join("data-epoch.json")).unwrap(),
+            format!(r#"{{"data_epoch":{}}}"#, vibeface_control::DATA_EPOCH)
+        );
+
+        for removed in [
+            "node.sqlite3",
+            "node.sqlite3-wal",
+            "node.sqlite3-shm",
+            "mesh.sqlite3",
+            "bootstrap.json",
+            "local-access.json",
+            "node.log",
+            "blobs",
+            "hook-spool",
+            "delivery",
+            "linked-state",
+        ] {
+            assert!(
+                fs::symlink_metadata(data.join(removed)).is_err(),
+                "{removed} should have been cleared"
+            );
+        }
+        assert_eq!(
+            fs::read(outside.join("keep")).unwrap(),
+            b"must survive",
+            "reset must never traverse symlinks into external directories"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_activation_skips_backup_resets_state_and_commits() {
+        let root = sandbox();
+        let data = root.join("data");
+        private_dir(&data).unwrap();
+        fs::write(data.join("identity.json"), b"id-bytes").unwrap();
+        fs::write(data.join("config.json"), b"cfg-bytes").unwrap();
+        fs::write(data.join("node.sqlite3"), b"incompatible-old-db").unwrap();
+        fs::write(data.join("bootstrap.json"), b"stale-bootstrap").unwrap();
+        let previous = package(&root, "1.0.0");
+        let candidate = package(&root, "1.1.0");
+        privatefs::link_dir(&previous, &root.join("current")).unwrap();
+        // Existing unrelated backup snapshots are untouched by a forced update.
+        let existing_backup = root.join("backups").join(uuid::Uuid::new_v4().to_string());
+        private_dir(&root.join("backups")).unwrap();
+        private_dir(&existing_backup).unwrap();
+        fs::write(existing_backup.join("keep"), b"prior-snapshot").unwrap();
+        let policy = Policy {
+            install_root: root.clone(),
+            channel: Channel::Hourly,
+            automatic: false,
+        };
+        let mut journal = Journal {
+            phase: Phase::Prepared,
+            previous,
+            candidate: candidate.clone(),
+            device_id: "device".into(),
+            backup: None,
+            resume_service: true,
+            force: true,
+            state_reset: false,
+        };
+        persist(&data.join("update-pending.json"), &journal).unwrap();
+        let service = FakeService {
+            candidate: candidate.clone(),
+            failure: "none",
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            stops: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        activate(&policy, &data, &service, &mut journal)
+            .await
+            .unwrap();
+
+        assert!(journal.state_reset);
+        assert_eq!(installed(&root).unwrap(), candidate);
+        assert!(!data.join("update-pending.json").exists());
+        assert_eq!(
+            fs::read_dir(root.join("backups")).unwrap().count(),
+            1,
+            "forced update must neither create nor delete prior backup snapshots"
+        );
+        assert_eq!(
+            fs::read(existing_backup.join("keep")).unwrap(),
+            b"prior-snapshot"
+        );
+        assert_eq!(fs::read(data.join("identity.json")).unwrap(), b"id-bytes");
+        assert_eq!(fs::read(data.join("config.json")).unwrap(), b"cfg-bytes");
+        assert!(!data.join("node.sqlite3").exists());
+        assert!(!data.join("bootstrap.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_activation_failure_and_backup_guards_behave_safely() {
+        let root = sandbox();
+        let data = root.join("data");
+        private_dir(&data).unwrap();
+        fs::write(data.join("identity.json"), b"id-bytes").unwrap();
+        fs::write(data.join("config.json"), b"cfg-bytes").unwrap();
+        fs::write(data.join("node.sqlite3"), b"old-db").unwrap();
+        let previous = package(&root, "1.0.0");
+        let candidate = package(&root, "1.1.0");
+        privatefs::link_dir(&previous, &root.join("current")).unwrap();
+        let policy = Policy {
+            install_root: root.clone(),
+            channel: Channel::Hourly,
+            automatic: false,
+        };
+
+        // Failure before reset (at stop) keeps state_reset == false and preserves old data.
+        let mut stop_journal = Journal {
+            phase: Phase::Prepared,
+            previous: previous.clone(),
+            candidate: candidate.clone(),
+            device_id: "device".into(),
+            backup: None,
+            resume_service: true,
+            force: true,
+            state_reset: false,
+        };
+        persist(&data.join("update-pending.json"), &stop_journal).unwrap();
+        let stop_failing = FakeService {
+            candidate: candidate.clone(),
+            failure: "stop",
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            stops: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert!(
+            activate(&policy, &data, &stop_failing, &mut stop_journal)
+                .await
+                .is_err()
+        );
+        assert!(!stop_journal.state_reset);
+        assert_eq!(fs::read(data.join("node.sqlite3")).unwrap(), b"old-db");
+        fs::remove_file(data.join("update-pending.json")).unwrap();
+
+        // Failure after reset (at health) sets state_reset == true and clears candidate-written DB
+        // during recovery before restarting `previous`.
+        let mut journal = Journal {
+            phase: Phase::Prepared,
+            previous: previous.clone(),
+            candidate: candidate.clone(),
+            device_id: "device".into(),
+            backup: None,
+            resume_service: true,
+            force: true,
+            state_reset: false,
+        };
+        persist(&data.join("update-pending.json"), &journal).unwrap();
+        let failing = FakeService {
+            candidate: candidate.clone(),
+            failure: "health",
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            stops: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert!(
+            activate(&policy, &data, &failing, &mut journal)
+                .await
+                .is_err()
+        );
+        assert!(journal.state_reset);
+        // Simulate candidate writing a new-schema DB before failing health check.
+        fs::write(data.join("node.sqlite3"), b"candidate-new-schema-db").unwrap();
+        recover_with_service(&policy, &data, &failing, RecoveryMode::ResumeJournal)
+            .await
+            .unwrap();
+        assert_eq!(installed(&root).unwrap(), previous);
+        assert!(!data.join("update-pending.json").exists());
+        assert!(!root.join("backups").exists());
+        assert!(
+            !data.join("node.sqlite3").exists(),
+            "rollback of a reset forced update must clear candidate DB before restarting previous"
+        );
+        assert_eq!(fs::read(data.join("identity.json")).unwrap(), b"id-bytes");
+
+        // Non-forced journal without backup is rejected fail-closed by both handoff and recovery.
+        let mut invalid = Journal {
+            phase: Phase::Prepared,
+            previous: previous.clone(),
+            candidate: candidate.clone(),
+            device_id: "device".into(),
+            backup: None,
+            resume_service: true,
+            force: false,
+            state_reset: false,
+        };
+        persist(&data.join("update-pending.json"), &invalid).unwrap();
+        let ok_service = FakeService {
+            candidate,
+            failure: "none",
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            stops: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert!(
+            handoff(&policy, &data, &ok_service, &mut invalid)
+                .await
+                .is_err()
+        );
+        assert!(
+            recover_with_service(&policy, &data, &ok_service, RecoveryMode::ResumeJournal)
+                .await
+                .is_err()
+        );
+        assert!(validate_journal_package(&root.join("outside"), &root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_apply_force_flag_conflicts_with_automatic() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser)]
+        struct Harness {
+            #[command(flatten)]
+            update: Update,
+        }
+
+        let parsed = Harness::try_parse_from(["vibeface", "apply", "--force"]).unwrap();
+        assert!(matches!(
+            parsed.update.action,
+            Action::Apply {
+                automatic: false,
+                force: true,
+                ..
+            }
+        ));
+        assert!(
+            Harness::try_parse_from(["vibeface", "apply", "--force", "--automatic"]).is_err(),
+            "scheduled automatic updates must never accept --force"
+        );
     }
 }

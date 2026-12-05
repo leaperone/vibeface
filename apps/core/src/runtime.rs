@@ -504,7 +504,9 @@ impl Runtime {
         let forwards = crate::client::Forwards::new(&config.forwarding);
         let identity = config::identity(dir)?;
         let have_wakeup = Arc::new(tokio::sync::Notify::new());
-        let mut store = StoreActor::open(dir.join("node.sqlite3"), process_lock, |store| {
+        let bootstrap_path = dir.join("bootstrap.json");
+        let mut store = StoreActor::open(dir.join("node.sqlite3"), process_lock, move |store| {
+            store.ensure_bootstrap_capability_file(&bootstrap_path)?;
             store.recover_triage()?;
             Ok(())
         })
@@ -1792,5 +1794,80 @@ impl Runtime {
             .context("execution path does not exist")?;
         path.authorize_work(&self.data_dir, &self.settings_snapshot().roots)
             .map_err(anyhow::Error::from)
+    }
+}
+
+#[cfg(test)]
+mod reset_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runtime_open_recreates_matching_bootstrap_capability_after_state_reset() -> Result<()>
+    {
+        let dir =
+            std::env::temp_dir().join(format!("vibeface-runtime-reset-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let identity = crate::crypto::LocalIdentity::generate();
+        let expected_device = identity.device_id()?;
+        crate::config::private_write(
+            &dir.join("identity.json"),
+            &serde_json::to_vec_pretty(&identity)?,
+        )?;
+        crate::config::private_write(
+            &dir.join("config.json"),
+            &serde_json::to_vec_pretty(&Config::local("127.0.0.1:0".parse()?, vec![], false))?,
+        )?;
+        crate::config::private_write(
+            &dir.join("data-epoch.json"),
+            &crate::config::data_epoch_marker(),
+        )?;
+
+        let runtime = Runtime::open(&dir).await?;
+        assert_eq!(runtime.identity.device_id()?, expected_device);
+        let bytes = vibeface_bridge::platform::privatefs::read_private_bounded(
+            &dir.join("bootstrap.json"),
+            4096,
+            "the bootstrap capability",
+        )?;
+        let capability: crate::identity::local::BootstrapCapability =
+            serde_json::from_slice(&bytes)?;
+        let verified = capability.capability.clone();
+        runtime
+            .store
+            .call("verify_recreated_bootstrap", move |store| {
+                store.verify_bootstrap_capability(&verified)
+            })
+            .await?;
+        drop(runtime);
+
+        // Reopening is idempotent and keeps the exact same bootstrap.json.
+        let second = Runtime::open(&dir).await?;
+        assert_eq!(std::fs::read(dir.join("bootstrap.json"))?, bytes);
+        drop(second);
+
+        // Deleting bootstrap.json after capability issuance must never re-issue a second capability.
+        std::fs::remove_file(dir.join("bootstrap.json"))?;
+        let third = Runtime::open(&dir).await?;
+        assert!(!dir.join("bootstrap.json").exists());
+        drop(third);
+
+        // A dangling symlink at bootstrap.json fails closed without writing a capability hash.
+        std::fs::remove_file(dir.join("node.sqlite3"))?;
+        let _ = std::fs::remove_file(dir.join("node.sqlite3-wal"));
+        let _ = std::fs::remove_file(dir.join("node.sqlite3-shm"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("bootstrap.json"))?;
+            let error = Runtime::open(&dir).await.err().context("expected error")?;
+            assert!(error.to_string().contains("must not be a symlink"));
+            std::fs::remove_file(dir.join("bootstrap.json"))?;
+            // Because the symlink failure aborted before committing a hash, removing it recovers cleanly.
+            let recovered = Runtime::open(&dir).await?;
+            assert!(dir.join("bootstrap.json").is_file());
+            drop(recovered);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
