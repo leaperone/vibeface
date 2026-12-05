@@ -1,5 +1,11 @@
 import type { PendingMessage } from "../chat/types.ts"
-import type { ContextProjection, InputReceipt, WorkspaceTask, WorkspaceTaskAction } from "./types.ts"
+import { providerNames, type ProviderId } from "../lib/node.ts"
+import type { ContextProjection, InputReceipt, WorkspaceAssignment, WorkspaceTask, WorkspaceTaskAction } from "./types.ts"
+
+export function providerDisplayName(provider?: string): string | undefined {
+  if (!provider) return undefined
+  return provider in providerNames ? providerNames[provider as ProviderId] : provider
+}
 
 type ContextSourceKind = ContextProjection["sources"][number]["kind"]
 
@@ -64,6 +70,78 @@ export const taskNeedsPerson = (task: Pick<WorkspaceTask, "state">) => task.stat
 export function byTaskUrgency<T extends Pick<WorkspaceTask, "state" | "updated_at_ms">>(tasks: readonly T[]): T[] {
   const rank = (task: T) => taskNeedsPerson(task) ? 0 : task.state === "completed" || task.state === "cancelled" ? 2 : 1
   return [...tasks].sort((a, b) => rank(a) - rank(b) || b.updated_at_ms - a.updated_at_ms)
+}
+
+export type WorkspaceTaskDagNode = {
+  task: WorkspaceTask
+  depth: number
+  assignment?: WorkspaceAssignment
+  dependencyTitles: string[]
+  children: WorkspaceTaskDagNode[]
+}
+
+export type WorkspaceTaskDagSummary = {
+  roots: WorkspaceTaskDagNode[]
+  flat: WorkspaceTaskDagNode[]
+  total: number
+  completed: number
+  running: number
+  waitingDependencies: number
+  waitingUser: number
+  percent: number
+}
+
+/** Project workspace tasks and assignments into an ordered hierarchy with dependency titles and progress counts. */
+export function buildTaskDag(
+  tasks: readonly WorkspaceTask[],
+  assignments: readonly WorkspaceAssignment[],
+  rootTaskId?: string,
+): WorkspaceTaskDagSummary {
+  const scoped = rootTaskId ? tasks.filter((task) => task.root_task_id === rootTaskId) : [...tasks]
+  const allById = new Map(tasks.map((task) => [task.task_id, task]))
+  const byId = new Map(scoped.map((task) => [task.task_id, task]))
+  const assignmentById = new Map(assignments.map((item) => [item.assignment_id, item]))
+  const childrenByParent = new Map<string, WorkspaceTask[]>()
+  const rootTasks: WorkspaceTask[] = []
+
+  const ordered = [...scoped].sort((a, b) => a.created_at_ms - b.created_at_ms || a.task_id.localeCompare(b.task_id))
+  for (const task of ordered) {
+    if (task.parent_task_id && byId.has(task.parent_task_id)) {
+      const list = childrenByParent.get(task.parent_task_id) ?? []
+      list.push(task)
+      childrenByParent.set(task.parent_task_id, list)
+    } else {
+      rootTasks.push(task)
+    }
+  }
+
+  const visited = new Set<string>()
+  const flat: WorkspaceTaskDagNode[] = []
+  const buildNode = (task: WorkspaceTask, depth: number): WorkspaceTaskDagNode => {
+    visited.add(task.task_id)
+    const assignment = task.current_assignment ? assignmentById.get(task.current_assignment) : undefined
+    const dependencyTitles = task.dependencies.map((id) => allById.get(id)?.title ?? id)
+    const node: WorkspaceTaskDagNode = { task, depth, assignment, dependencyTitles, children: [] }
+    flat.push(node)
+    for (const child of childrenByParent.get(task.task_id) ?? []) {
+      if (!visited.has(child.task_id)) node.children.push(buildNode(child, depth + 1))
+    }
+    return node
+  }
+
+  const roots = rootTasks.filter((task) => !visited.has(task.task_id)).map((task) => buildNode(task, 0))
+  for (const task of ordered) {
+    if (!visited.has(task.task_id)) roots.push(buildNode(task, 0))
+  }
+
+  const total = scoped.length
+  const completed = scoped.filter((task) => task.state === "completed").length
+  const running = scoped.filter((task) => task.state === "running" || task.state === "update_pending").length
+  const waitingDependencies = scoped.filter((task) => task.state === "waiting_dependencies").length
+  const waitingUser = scoped.filter((task) => task.state === "waiting_user" || task.state === "needs_reconciliation").length
+  const percent = total > 0 ? Math.round((completed / total) * 100) : 0
+
+  return { roots, flat, total, completed, running, waitingDependencies, waitingUser, percent }
 }
 
 type InputStatusDescriptor = {

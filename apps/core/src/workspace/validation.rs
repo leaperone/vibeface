@@ -319,6 +319,9 @@ pub(crate) fn validate_command(command: &WorkspaceCommand) -> Result<()> {
             expected_result,
             source_events,
             dependencies,
+            provider,
+            model,
+            cwd,
             ..
         } => {
             valid_id(task_id)?;
@@ -334,6 +337,17 @@ pub(crate) fn validate_command(command: &WorkspaceCommand) -> Result<()> {
                 valid_hash(hash)?;
             }
             validate_dependencies(dependencies)?;
+            if let Some(provider) = provider {
+                let parsed: Result<crate::providers::Provider, _> =
+                    serde_json::from_value(serde_json::Value::String(provider.clone()));
+                ensure!(parsed.is_ok(), "unsupported task provider");
+            }
+            if let Some(model) = model {
+                valid_text(model, 256, "task model")?;
+            }
+            if let Some(cwd) = cwd {
+                valid_text(cwd, 4096, "task working directory")?;
+            }
         }
         WorkspaceCommand::ReviseTask {
             task_id,
@@ -355,6 +369,28 @@ pub(crate) fn validate_command(command: &WorkspaceCommand) -> Result<()> {
         } => {
             valid_id(task_id)?;
             ensure!(*expected_revision > 0, "invalid task revision");
+        }
+        WorkspaceCommand::SetTaskGate {
+            task_id,
+            expected_revision,
+            question_id,
+            reason,
+            resolution_event,
+        } => {
+            valid_id(task_id)?;
+            ensure!(*expected_revision > 0, "invalid task revision");
+            if let Some(question_id) = question_id {
+                valid_id(question_id)?;
+                ensure!(
+                    resolution_event.is_none(),
+                    "opening a task gate cannot carry a resolution event"
+                );
+            } else if let Some(resolution_event) = resolution_event {
+                valid_hash(resolution_event)?;
+            }
+            if let Some(reason) = reason {
+                valid_text(reason, 512, "task gate reason")?;
+            }
         }
         WorkspaceCommand::AssignTask {
             task_id,

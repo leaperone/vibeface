@@ -190,7 +190,7 @@ impl Runtime {
             .await
     }
 
-    fn workspace_execution_roots(snapshot: NodeSettings) -> Result<Vec<String>> {
+    pub(super) fn workspace_execution_roots(snapshot: NodeSettings) -> Result<Vec<String>> {
         let mut paths = snapshot.roots;
         if let Some(manager) = snapshot.manager {
             paths.push(manager.workspace);
@@ -341,6 +341,9 @@ impl Runtime {
                 );
             }
         }
+        if let Err(error) = self.reconcile_workspace_tasks(network, &local).await {
+            scheduler_item_pending(error.context("workspace task DAG progression"));
+        }
         if self
             .store
             .call("version_vector", {
@@ -352,6 +355,158 @@ impl Runtime {
         {
             self.publish_changed(network, crate::workspace::WORKSPACE_SCOPE, Changed::Reload);
             self.schedule_wakeup.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn reconcile_workspace_tasks(self: &Arc<Self>, network: &str, local: &str) -> Result<()> {
+        let candidates = self
+            .store
+            .call("workspace_orchestration_candidates", {
+                let network = network.to_owned();
+                let local = local.to_owned();
+                move |store| store.workspace_orchestration_candidates(&network, &local)
+            })
+            .await?;
+        let mut cleared_any = false;
+        for task_id in candidates.gated_tasks {
+            let identity = self.identity.clone();
+            let network = network.to_owned();
+            match self
+                .store
+                .call("clear_resolved_task_gate", move |store| {
+                    store.clear_resolved_task_gate(&identity, &network, &task_id, now_ms())
+                })
+                .await
+            {
+                Ok(true) => cleared_any = true,
+                Ok(false) => {}
+                Err(error) => {
+                    scheduler_item_pending(error.context("clear resolved task gate"));
+                }
+            }
+        }
+        // Re-read ready candidates only when at least one gate was cleared so newly unblocked
+        // tasks start in the same tick without rescanning on idle ticks.
+        let ready_tasks = if cleared_any {
+            self.store
+                .call("workspace_ready_tasks_after_gate", {
+                    let network = network.to_owned();
+                    let local = local.to_owned();
+                    move |store| {
+                        Ok(store
+                            .workspace_orchestration_candidates(&network, &local)?
+                            .ready_tasks)
+                    }
+                })
+                .await?
+        } else {
+            candidates.ready_tasks
+        };
+        if !ready_tasks.is_empty() {
+            let roots = Self::workspace_execution_roots(self.settings_snapshot())?;
+            for task_id in ready_tasks {
+                let identity = self.identity.clone();
+                let network = network.to_owned();
+                let roots = roots.clone();
+                if let Err(error) = self
+                    .store
+                    .call("ensure_ready_task_assignment", move |store| {
+                        store.ensure_ready_task_assignment(
+                            &identity,
+                            &network,
+                            &task_id,
+                            &roots,
+                            now_ms(),
+                        )
+                    })
+                    .await
+                {
+                    scheduler_item_pending(error.context("auto-assign ready workspace task"));
+                }
+            }
+        }
+        for (parent_id, digest, summary) in candidates.deadlocked_parents {
+            let identity = self.identity.clone();
+            let network_owned = network.to_owned();
+            let local_owned = local.to_owned();
+            let asked = self
+                .store
+                .call("ask_deadlocked_workspace_parent", move |store| {
+                    let Some(task) = store.workspace_task(&network_owned, &parent_id)? else {
+                        return Ok(None);
+                    };
+                    let Some(bot) = store
+                        .bots(&network_owned)?
+                        .into_iter()
+                        .find(|bot| bot.bot_id == task.owner_bot)
+                    else {
+                        return Ok(None);
+                    };
+                    let target = match &task.channel_id {
+                        Some(channel_id) if task.current_assignment.is_some() => {
+                            crate::workspace::InputTarget::ChannelTask {
+                                channel_id: channel_id.clone(),
+                                task_id: task.task_id.clone(),
+                                bot_id: task.owner_bot.clone(),
+                            }
+                        }
+                        Some(channel_id) => crate::workspace::InputTarget::ChannelMember {
+                            channel_id: channel_id.clone(),
+                            bot_id: task.owner_bot.clone(),
+                        },
+                        None if task.current_assignment.is_some() => {
+                            crate::workspace::InputTarget::Task {
+                                task_id: task.task_id.clone(),
+                            }
+                        }
+                        None => crate::workspace::InputTarget::BotMain {
+                            bot_id: task.owner_bot.clone(),
+                        },
+                    };
+                    let question_id = format!(
+                        "q-{}",
+                        &crate::crypto::digest(
+                            format!("dag-blocked:{}:{digest}", task.task_id).as_bytes()
+                        )[..32]
+                    );
+                    let body = crate::model::EventBody::QuestionAsked {
+                        question_id,
+                        target: Some(target),
+                        attention: crate::model::AttentionRequest {
+                            kind: crate::model::AttentionKind::Question,
+                            device_id: Some(local_owned.clone()),
+                        },
+                        severity: crate::model::Severity::Attention,
+                        text: format!(
+                            "任务「{}」的子任务已阻塞（{}），请选择后续处理方式。",
+                            task.title, summary
+                        ),
+                        choices: ["重试阻塞子任务", "跳过阻塞项并继续", "取消任务"]
+                            .map(crate::model::Choice::plain)
+                            .into(),
+                        about: crate::model::Subject {
+                            node: local_owned,
+                            agent: None,
+                            session_id: format!("task-gate-{}", task.task_id),
+                            cwd: String::new(),
+                            summary: task.title,
+                            request_id: None,
+                        },
+                    };
+                    let (_, written) = store.ask(
+                        &identity,
+                        &network_owned,
+                        &bot.conversation_id,
+                        body,
+                        now_ms(),
+                    )?;
+                    Ok(written.map(|event| (bot.conversation_id, event.hash)))
+                })
+                .await;
+            if let Ok(Some((scope, hash))) = asked {
+                self.publish_changed(network, &scope, Changed::Event(&hash));
+            }
         }
         Ok(())
     }
@@ -2048,6 +2203,7 @@ mod tests {
                 task_id:"task".into(), channel_id:None, parent_task_id:None, owner_bot:"task-bot".into(),
                 title:"task".into(), request:"perform task".into(), expected_result:"result".into(),
                 source_events:vec![], dependencies:vec![], reply_only:false,
+                provider:None, model:None, cwd:None,
             };
             let signed = admin.attest(&network, WORKSPACE_SCOPE, EventBody::WorkspaceCommanded {
                 command_id:"create-task".into(), command:command.clone(), attestation:None, acting_assignment:None, cause:None,
@@ -2549,6 +2705,7 @@ mod tests {
                         task_id:"task".into(), channel_id:None, parent_task_id:None, owner_bot:bot_id,
                         title:"task".into(), request:"perform task".into(), expected_result:"result".into(),
                         source_events:vec![], dependencies:vec![], reply_only:false,
+                        provider:None, model:None, cwd:None,
                     })?;
                     let first = input(store, "original", 1)?;
                     let assignment = store.ensure_workspace_assignment(&identity, &network, "task", &roots, now_ms())?.context("assignment")?;

@@ -364,6 +364,9 @@ async fn synced_assignments_run_only_after_explicit_delivery_and_are_admitted_on
                                 source_events: vec![],
                                 dependencies: vec![],
                                 reply_only: false,
+                                provider: None,
+                                model: None,
+                                cwd: None,
                             },
                         ),
                         (

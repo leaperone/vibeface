@@ -974,6 +974,9 @@ pub(super) fn workspace_task_command(
         source_events: vec![],
         dependencies: vec![],
         reply_only: false,
+        provider: None,
+        model: None,
+        cwd: None,
     }
 }
 

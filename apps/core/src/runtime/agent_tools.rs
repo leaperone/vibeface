@@ -309,6 +309,9 @@ impl Runtime {
             Tool::WorkspaceState | Tool::WorkspaceHistory | Tool::WorkspaceCommand => {
                 return self.agent_workspace(&access, &scope, tool, &args).await;
             }
+            Tool::PlanTasks => return self.agent_plan_tasks(&access, &scope, &args).await,
+            Tool::DelegateTask => return self.agent_delegate_task(&access, &scope, &args).await,
+            Tool::TaskGate => return self.agent_task_gate(&access, &scope, &args).await,
             Tool::Search => Tool::search(args, kind, health_turn),
             Tool::Describe => Tool::describe(args, kind, health_turn),
             Tool::Call => unreachable!("discovery calls are resolved before admission"),
@@ -1094,6 +1097,781 @@ impl Runtime {
             self.schedule_wakeup.notify_one();
             self.outbox_wakeup.notify_one();
         }
+        Ok(outcome)
+    }
+
+    async fn agent_plan_tasks(
+        &self,
+        access: &AgentAccess,
+        scope: &str,
+        args: &Value,
+    ) -> Result<ToolOutcome> {
+        #[derive(serde::Deserialize)]
+        struct PlanNode {
+            key: String,
+            title: String,
+            request: String,
+            #[serde(default)]
+            expected_result: Option<String>,
+            #[serde(default)]
+            depends_on: Vec<String>,
+            #[serde(default)]
+            owner_bot: Option<String>,
+            #[serde(default)]
+            provider: Option<String>,
+            #[serde(default)]
+            model: Option<String>,
+            #[serde(default)]
+            cwd: Option<String>,
+        }
+        let network = access.network_id().to_owned();
+        let manager = access
+            .invocation()
+            .context("plan_tasks requires a current Bot turn")?
+            .clone();
+        let call_ref = field(args, "call_ref")?.to_owned();
+        let nodes: Vec<PlanNode> = serde_json::from_value(args["tasks"].clone())
+            .context("plan_tasks requires a non-empty tasks array")?;
+        ensure!(
+            !nodes.is_empty() && nodes.len() <= 12,
+            "plan_tasks accepts 1 to 12 tasks"
+        );
+        let mut by_key = std::collections::BTreeMap::new();
+        for (idx, node) in nodes.iter().enumerate() {
+            ensure!(!node.key.trim().is_empty(), "task key must be non-empty");
+            ensure!(
+                by_key.insert(node.key.clone(), idx).is_none(),
+                "duplicate task key '{}'",
+                node.key
+            );
+        }
+        // Topological sort among newly planned sibling nodes.
+        let mut indegree = vec![0usize; nodes.len()];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for (idx, node) in nodes.iter().enumerate() {
+            for dep in &node.depends_on {
+                if let Some(&dep_idx) = by_key.get(dep) {
+                    ensure!(
+                        dep_idx != idx,
+                        "task '{}' cannot depend on itself",
+                        node.key
+                    );
+                    indegree[idx] += 1;
+                    dependents[dep_idx].push(idx);
+                }
+            }
+        }
+        let mut queue: std::collections::VecDeque<usize> = indegree
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (d == 0).then_some(i))
+            .collect();
+        let mut order = Vec::with_capacity(nodes.len());
+        while let Some(idx) = queue.pop_front() {
+            order.push(idx);
+            for &next in &dependents[idx] {
+                indegree[next] -= 1;
+                if indegree[next] == 0 {
+                    queue.push_back(next);
+                }
+            }
+        }
+        ensure!(
+            order.len() == nodes.len(),
+            "plan_tasks dependencies contain a cycle"
+        );
+
+        let roots = Self::workspace_execution_roots(self.settings_snapshot())?;
+        let identity = self.identity.clone();
+        let conversation = scope.to_owned();
+        let base_command_id = workspace_call_id(&network, scope, manager.trigger(), &call_ref)?;
+        let title_opt = args["title"].as_str().map(str::to_owned);
+        let request_opt = args["request"].as_str().map(str::to_owned);
+        let expected_opt = args["expected_result"].as_str().map(str::to_owned);
+        let channel_opt = args["channel_id"].as_str().map(str::to_owned);
+        let parent_opt = args["parent_task_id"].as_str().map(str::to_owned);
+
+        let result = self
+            .store
+            .tool_transaction("agent_tools.plan_tasks", {
+                let network = network.clone();
+                move |store| {
+                    let derived_cmd_id = |tag: &str| {
+                        format!(
+                            "ws-{}",
+                            &crate::crypto::digest(format!("{base_command_id}\0{tag}").as_bytes())
+                                [..32]
+                        )
+                    };
+                    let job = store
+                        .scheduler_job(&conversation, manager.trigger())?
+                        .context("this turn is not running here")?;
+                    let bot = store
+                        .bot_for_conversation(&network, &conversation)?
+                        .context("Bot not found")?;
+                    let at = now_ms();
+                    let source_event = match job.session_scope() {
+                        crate::scheduling::SessionScope::WorkspaceTask { ref task_id } => {
+                            let task = store
+                                .workspace_task(&network, task_id)?
+                                .context("current task not found")?;
+                            task.current_assignment
+                                .as_deref()
+                                .and_then(|id| {
+                                    store.workspace_assignment(&network, id).ok().flatten()
+                                })
+                                .and_then(|a| a.source_event)
+                                .or_else(|| task.source_events.first().cloned())
+                                .context("current task has no signed input source")?
+                        }
+                        _ => {
+                            store
+                                .workspace_input(&network, &job.reply_to)?
+                                .context("plan_tasks requires a user signed input")?
+                                .source_event
+                        }
+                    };
+
+                    let (parent_id, root_id, channel_id, created_root) = match job.session_scope() {
+                        crate::scheduling::SessionScope::WorkspaceTask { task_id } => {
+                            let current = store
+                                .workspace_task(&network, &task_id)?
+                                .context("current task not found")?;
+                            if let Some(explicit_parent) = parent_opt.as_deref() {
+                                ensure!(
+                                    explicit_parent == task_id,
+                                    "a task turn can only plan children under its own task"
+                                );
+                            }
+                            (
+                                current.task_id.clone(),
+                                current.root_task_id.clone(),
+                                current.channel_id.clone(),
+                                false,
+                            )
+                        }
+                        _ => {
+                            if let Some(explicit_parent) = parent_opt.as_deref() {
+                                let parent = store
+                                    .workspace_task(&network, explicit_parent)?
+                                    .context("parent_task_id not found")?;
+                                ensure!(
+                                    !parent.reply_only,
+                                    "a reply-only task cannot have planned children"
+                                );
+                                ensure!(
+                                    channel_opt.is_none() || parent.channel_id == channel_opt,
+                                    "parent_task_id belongs to a different channel"
+                                );
+                                (
+                                    parent.task_id.clone(),
+                                    parent.root_task_id.clone(),
+                                    parent.channel_id.clone(),
+                                    false,
+                                )
+                            } else {
+                                let root_id = format!(
+                                    "task-{}",
+                                    &crate::crypto::digest(
+                                        format!("root:{base_command_id}").as_bytes()
+                                    )[..20]
+                                );
+                                let root_title =
+                                    title_opt.clone().unwrap_or_else(|| nodes[0].title.clone());
+                                let root_request = request_opt
+                                    .clone()
+                                    .unwrap_or_else(|| format!("Coordinate plan: {root_title}"));
+                                let root_expected = expected_opt.clone().unwrap_or_else(|| {
+                                    "All subtasks completed and verified".into()
+                                });
+                                store.workspace_agent_command(
+                                    &identity,
+                                    &network,
+                                    &job,
+                                    &base_command_id,
+                                    crate::workspace::WorkspaceCommand::CreateTask {
+                                        task_id: root_id.clone(),
+                                        channel_id: channel_opt.clone(),
+                                        parent_task_id: None,
+                                        owner_bot: bot.bot_id.clone(),
+                                        title: root_title,
+                                        request: root_request,
+                                        expected_result: root_expected,
+                                        source_events: vec![source_event.clone()],
+                                        dependencies: Vec::new(),
+                                        reply_only: false,
+                                        provider: None,
+                                        model: None,
+                                        cwd: None,
+                                    },
+                                    at,
+                                )?;
+                                (root_id.clone(), root_id, channel_opt.clone(), true)
+                            }
+                        }
+                    };
+
+                    let mut key_to_id = std::collections::BTreeMap::new();
+                    for node in &nodes {
+                        let task_id = format!(
+                            "task-{}",
+                            &crate::crypto::digest(
+                                format!("node:{base_command_id}:{}", node.key).as_bytes()
+                            )[..20]
+                        );
+                        key_to_id.insert(node.key.clone(), task_id);
+                    }
+
+                    let mut created_ids = Vec::new();
+                    let mut entries = Vec::new();
+                    for (pos, idx) in order.iter().enumerate() {
+                        let node = &nodes[*idx];
+                        let task_id = key_to_id[&node.key].clone();
+                        let owner_bot =
+                            node.owner_bot.clone().unwrap_or_else(|| bot.bot_id.clone());
+                        let deps: Vec<String> = node
+                            .depends_on
+                            .iter()
+                            .map(|dep| key_to_id.get(dep).cloned().unwrap_or_else(|| dep.clone()))
+                            .collect();
+                        let cmd_id = if !created_root && pos == 0 {
+                            base_command_id.clone()
+                        } else {
+                            derived_cmd_id(&format!("node:{}", node.key))
+                        };
+                        store.workspace_agent_command(
+                            &identity,
+                            &network,
+                            &job,
+                            &cmd_id,
+                            crate::workspace::WorkspaceCommand::CreateTask {
+                                task_id: task_id.clone(),
+                                channel_id: channel_id.clone(),
+                                parent_task_id: Some(parent_id.clone()),
+                                owner_bot: owner_bot.clone(),
+                                title: node.title.clone(),
+                                request: node.request.clone(),
+                                expected_result: node
+                                    .expected_result
+                                    .clone()
+                                    .unwrap_or_else(|| "Completed subtask outcome".into()),
+                                source_events: vec![source_event.clone()],
+                                dependencies: deps.clone(),
+                                reply_only: false,
+                                provider: node.provider.clone(),
+                                model: node.model.clone(),
+                                cwd: node.cwd.clone(),
+                            },
+                            at,
+                        )?;
+                        created_ids.push((node.key.clone(), task_id, owner_bot, deps));
+                    }
+
+                    // Wire leaf tasks onto newly created root so root stays WaitingDependencies until
+                    // all leaves complete and then auto-wakes its coordinator Bot.
+                    if created_root {
+                        let leaf_ids: Vec<String> = nodes
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| dependents[*idx].is_empty())
+                            .map(|(_, node)| key_to_id[&node.key].clone())
+                            .collect();
+                        let revise_cmd_id = derived_cmd_id("root-deps");
+                        if !leaf_ids.is_empty()
+                            && !store.workspace_command_recorded(&network, &revise_cmd_id)?
+                            && let Some(root_task) = store.workspace_task(&network, &root_id)?
+                            && root_task.revision == 1
+                        {
+                            store.workspace_agent_command(
+                                &identity,
+                                &network,
+                                &job,
+                                &revise_cmd_id,
+                                crate::workspace::WorkspaceCommand::ReviseTask {
+                                    task_id: root_id.clone(),
+                                    expected_revision: 1,
+                                    request: root_task.request,
+                                    expected_result: root_task.expected_result,
+                                    dependencies: leaf_ids,
+                                },
+                                at,
+                            )?;
+                        }
+                    }
+
+                    // Kick off ready zero-dependency subtasks owned locally right away.
+                    for (key, task_id, owner_bot, deps) in created_ids {
+                        let assignment = store
+                            .ensure_ready_task_assignment(&identity, &network, &task_id, &roots, at)
+                            .ok()
+                            .flatten();
+                        let task = store.workspace_task(&network, &task_id)?;
+                        entries.push(json!({
+                            "key": key,
+                            "task_id": task_id,
+                            "owner_bot": owner_bot,
+                            "provider": task.as_ref().and_then(|t| t.provider.clone()),
+                            "state": task.as_ref().map(|t| t.state),
+                            "dependencies": deps,
+                            "assignment_id": assignment.map(|a| a.assignment_id),
+                        }));
+                    }
+
+                    Ok(Execution::Applied.result(json!({
+                        "root_task_id": root_id,
+                        "parent_task_id": parent_id,
+                        "channel_id": channel_id,
+                        "tasks": entries,
+                    })))
+                }
+            })
+            .await?;
+
+        self.publish_changed(&network, crate::workspace::WORKSPACE_SCOPE, Changed::Reload);
+        self.schedule_wakeup.notify_one();
+        self.outbox_wakeup.notify_one();
+        Ok(result)
+    }
+
+    async fn agent_delegate_task(
+        &self,
+        access: &AgentAccess,
+        scope: &str,
+        args: &Value,
+    ) -> Result<ToolOutcome> {
+        let network = access.network_id().to_owned();
+        let manager = access
+            .invocation()
+            .context("delegate_task requires a current Bot turn")?
+            .clone();
+        let call_ref = field(args, "call_ref")?.to_owned();
+        let target_bot_id = field(args, "target_bot_id")?.to_owned();
+        let title = field(args, "title")?.to_owned();
+        let request = field(args, "request")?.to_owned();
+        let expected_result = args["expected_result"]
+            .as_str()
+            .unwrap_or("Completed delegated task result")
+            .to_owned();
+        let depends_on: Vec<String> = args["depends_on"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let channel_opt = args["channel_id"].as_str().map(str::to_owned);
+        let parent_opt = args["parent_task_id"].as_str().map(str::to_owned);
+        let provider = args["provider"].as_str().map(str::to_owned);
+        let model = args["model"].as_str().map(str::to_owned);
+        let cwd = args["cwd"].as_str().map(str::to_owned);
+        let notify_channel = args["notify_channel"].as_bool().unwrap_or(true);
+
+        let roots = Self::workspace_execution_roots(self.settings_snapshot())?;
+        let identity = self.identity.clone();
+        let conversation = scope.to_owned();
+        let base_command_id = workspace_call_id(&network, scope, manager.trigger(), &call_ref)?;
+
+        let result = self
+            .store
+            .tool_transaction("agent_tools.delegate_task", {
+                let network = network.clone();
+                move |store| {
+                    let derived_cmd_id = |tag: &str| {
+                        format!(
+                            "ws-{}",
+                            &crate::crypto::digest(format!("{base_command_id}\0{tag}").as_bytes())
+                                [..32]
+                        )
+                    };
+                    let job = store
+                        .scheduler_job(&conversation, manager.trigger())?
+                        .context("this turn is not running here")?;
+                    let bot = store
+                        .bot_for_conversation(&network, &conversation)?
+                        .context("Bot not found")?;
+                    ensure!(
+                        store
+                            .bots(&network)?
+                            .iter()
+                            .any(|b| b.bot_id == target_bot_id),
+                        "target_bot_id not found in this network"
+                    );
+                    let at = now_ms();
+                    let source_event = match job.session_scope() {
+                        crate::scheduling::SessionScope::WorkspaceTask { ref task_id } => {
+                            let task = store
+                                .workspace_task(&network, task_id)?
+                                .context("current task not found")?;
+                            task.current_assignment
+                                .as_deref()
+                                .and_then(|id| {
+                                    store.workspace_assignment(&network, id).ok().flatten()
+                                })
+                                .and_then(|a| a.source_event)
+                                .or_else(|| task.source_events.first().cloned())
+                                .context("current task has no signed input source")?
+                        }
+                        _ => {
+                            store
+                                .workspace_input(&network, &job.reply_to)?
+                                .context("delegate_task requires a user signed input")?
+                                .source_event
+                        }
+                    };
+
+                    let (parent_id, root_id, channel_id, created_root) = match job.session_scope() {
+                        crate::scheduling::SessionScope::WorkspaceTask { task_id } => {
+                            let current = store
+                                .workspace_task(&network, &task_id)?
+                                .context("current task not found")?;
+                            if let Some(explicit_parent) = parent_opt.as_deref() {
+                                ensure!(
+                                    explicit_parent == task_id,
+                                    "a task turn can only delegate under its own task"
+                                );
+                            }
+                            (
+                                current.task_id.clone(),
+                                current.root_task_id.clone(),
+                                current.channel_id.clone(),
+                                false,
+                            )
+                        }
+                        _ => {
+                            if let Some(explicit_parent) = parent_opt.as_deref() {
+                                let parent = store
+                                    .workspace_task(&network, explicit_parent)?
+                                    .context("parent_task_id not found")?;
+                                ensure!(
+                                    !parent.reply_only,
+                                    "a reply-only task cannot have delegated children"
+                                );
+                                ensure!(
+                                    channel_opt.is_none() || parent.channel_id == channel_opt,
+                                    "parent_task_id belongs to a different channel"
+                                );
+                                (
+                                    parent.task_id.clone(),
+                                    parent.root_task_id.clone(),
+                                    parent.channel_id.clone(),
+                                    false,
+                                )
+                            } else {
+                                let root_id = format!(
+                                    "task-{}",
+                                    &crate::crypto::digest(
+                                        format!("droot:{base_command_id}").as_bytes()
+                                    )[..20]
+                                );
+                                let root_cmd_id = derived_cmd_id("droot");
+                                store.workspace_agent_command(
+                                    &identity,
+                                    &network,
+                                    &job,
+                                    &root_cmd_id,
+                                    crate::workspace::WorkspaceCommand::CreateTask {
+                                        task_id: root_id.clone(),
+                                        channel_id: channel_opt.clone(),
+                                        parent_task_id: None,
+                                        owner_bot: bot.bot_id.clone(),
+                                        title: title.clone(),
+                                        request: request.clone(),
+                                        expected_result: expected_result.clone(),
+                                        source_events: vec![source_event.clone()],
+                                        dependencies: Vec::new(),
+                                        reply_only: false,
+                                        provider: None,
+                                        model: None,
+                                        cwd: None,
+                                    },
+                                    at,
+                                )?;
+                                (root_id.clone(), root_id, channel_opt.clone(), true)
+                            }
+                        }
+                    };
+
+                    let task_id = format!(
+                        "task-{}",
+                        &crate::crypto::digest(format!("delegate:{base_command_id}").as_bytes())
+                            [..20]
+                    );
+                    store.workspace_agent_command(
+                        &identity,
+                        &network,
+                        &job,
+                        &base_command_id,
+                        crate::workspace::WorkspaceCommand::CreateTask {
+                            task_id: task_id.clone(),
+                            channel_id: channel_id.clone(),
+                            parent_task_id: Some(parent_id.clone()),
+                            owner_bot: target_bot_id.clone(),
+                            title: title.clone(),
+                            request: request.clone(),
+                            expected_result: expected_result.clone(),
+                            source_events: vec![source_event],
+                            dependencies: depends_on.clone(),
+                            reply_only: false,
+                            provider,
+                            model,
+                            cwd,
+                        },
+                        at,
+                    )?;
+
+                    let revise_cmd_id = derived_cmd_id("root-deps");
+                    if created_root
+                        && !store.workspace_command_recorded(&network, &revise_cmd_id)?
+                        && let Some(root_task) = store.workspace_task(&network, &root_id)?
+                        && root_task.revision == 1
+                    {
+                        store.workspace_agent_command(
+                            &identity,
+                            &network,
+                            &job,
+                            &revise_cmd_id,
+                            crate::workspace::WorkspaceCommand::ReviseTask {
+                                task_id: root_id.clone(),
+                                expected_revision: 1,
+                                request: root_task.request,
+                                expected_result: root_task.expected_result,
+                                dependencies: vec![task_id.clone()],
+                            },
+                            at,
+                        )?;
+                    }
+
+                    if notify_channel && let Some(ch) = &channel_id {
+                        let msg_cmd_id = derived_cmd_id("channel-msg");
+                        let msg_id = format!(
+                            "msg-{}",
+                            &crate::crypto::digest(msg_cmd_id.as_bytes())[..20]
+                        );
+                        if !store.workspace_command_recorded(&network, &msg_cmd_id)? {
+                            let _ = store.workspace_agent_command(
+                                &identity,
+                                &network,
+                                &job,
+                                &msg_cmd_id,
+                                crate::workspace::WorkspaceCommand::PostChannelMessage {
+                                    channel_id: ch.clone(),
+                                    message_id: msg_id,
+                                    text: format!("已分派子任务「{title}」：{request}"),
+                                    attachments: Vec::new(),
+                                    recipient_bot: Some(target_bot_id.clone()),
+                                    task_id: Some(task_id.clone()),
+                                    reply_to: None,
+                                },
+                                at,
+                            );
+                        }
+                    }
+
+                    let assignment = store
+                        .ensure_ready_task_assignment(&identity, &network, &task_id, &roots, at)
+                        .ok()
+                        .flatten();
+                    let task = store.workspace_task(&network, &task_id)?;
+                    Ok(Execution::Applied.result(json!({
+                        "root_task_id": root_id,
+                        "parent_task_id": parent_id,
+                        "task_id": task_id,
+                        "owner_bot": target_bot_id,
+                        "channel_id": channel_id,
+                        "state": task.as_ref().map(|t| t.state),
+                        "assignment_id": assignment.map(|a| a.assignment_id),
+                    })))
+                }
+            })
+            .await?;
+
+        self.publish_changed(&network, crate::workspace::WORKSPACE_SCOPE, Changed::Reload);
+        self.schedule_wakeup.notify_one();
+        self.outbox_wakeup.notify_one();
+        Ok(result)
+    }
+
+    async fn agent_task_gate(
+        &self,
+        access: &AgentAccess,
+        scope: &str,
+        args: &Value,
+    ) -> Result<ToolOutcome> {
+        let network = access.network_id().to_owned();
+        let manager = access
+            .invocation()
+            .context("task_gate requires a current Bot turn")?
+            .clone();
+        let call_ref = field(args, "call_ref")?.to_owned();
+        let question = field(args, "question")?.to_owned();
+        let choices: Vec<crate::model::Choice> = args["choices"]
+            .as_array()
+            .context("task_gate requires choices")?
+            .iter()
+            .filter_map(|v| v.as_str().map(crate::model::Choice::plain))
+            .collect();
+        ensure!(
+            !choices.is_empty(),
+            "task_gate requires at least one choice"
+        );
+        let reason = args["reason"].as_str().map(str::to_owned);
+        let severity = match args["severity"].as_str() {
+            Some("info") => crate::model::Severity::Info,
+            Some("urgent") => crate::model::Severity::Urgent,
+            _ => crate::model::Severity::Attention,
+        };
+        let requested_task = args["task_id"].as_str().map(str::to_owned);
+        let identity = self.identity.clone();
+        let local = self.identity.device_id()?;
+        let conversation = scope.to_owned();
+        let base_command_id = workspace_call_id(&network, scope, manager.trigger(), &call_ref)?;
+
+        let (outcome, question_event, workspace_event) = self
+            .store
+            .tool_transaction("agent_tools.task_gate", {
+                let network = network.clone();
+                move |store| {
+                    let job = store
+                        .scheduler_job(&conversation, manager.trigger())?
+                        .context("this turn is not running here")?;
+                    let bot = store
+                        .bot_for_conversation(&network, &conversation)?
+                        .context("Bot not found")?;
+                    let task_id = match (&requested_task, job.session_scope()) {
+                        (Some(id), _) => id.clone(),
+                        (None, crate::scheduling::SessionScope::WorkspaceTask { task_id }) => {
+                            task_id
+                        }
+                        (None, _) => {
+                            anyhow::bail!("task_gate requires task_id outside a task turn")
+                        }
+                    };
+                    let task = store
+                        .workspace_task(&network, &task_id)?
+                        .context("task not found")?;
+                    ensure!(
+                        task.action != crate::workspace::TaskAction::Cancel,
+                        "cancelled tasks cannot be gated"
+                    );
+                    match job.session_scope() {
+                        crate::scheduling::SessionScope::WorkspaceTask {
+                            task_id: ref own_id,
+                        } => {
+                            let own = store
+                                .workspace_task(&network, own_id)?
+                                .context("current task not found")?;
+                            ensure!(
+                                !own.reply_only,
+                                "reply-only turns cannot issue workspace commands"
+                            );
+                            ensure!(
+                                task.task_id == *own_id
+                                    || task.parent_task_id.as_deref() == Some(own_id.as_str()),
+                                "task_gate target is outside this task"
+                            );
+                        }
+                        _ => {
+                            ensure!(
+                                task.owner_bot == bot.bot_id,
+                                "task_gate target belongs to another Bot"
+                            );
+                        }
+                    }
+                    if store.workspace_command_recorded(&network, &base_command_id)? {
+                        return Ok((
+                            Execution::Applied.result(json!({
+                                "task_id": task.task_id,
+                                "question_id": task.gate_question_id,
+                                "state": task.state,
+                                "waiting_reason": task.waiting_reason,
+                            })),
+                            None,
+                            None,
+                        ));
+                    }
+                    let question_id = format!(
+                        "q-{}",
+                        &crate::crypto::digest(format!("gate:{base_command_id}").as_bytes())[..32]
+                    );
+                    let target = match &task.channel_id {
+                        Some(channel_id) => crate::workspace::InputTarget::ChannelTask {
+                            channel_id: channel_id.clone(),
+                            task_id: task.task_id.clone(),
+                            bot_id: task.owner_bot.clone(),
+                        },
+                        None => crate::workspace::InputTarget::Task {
+                            task_id: task.task_id.clone(),
+                        },
+                    };
+                    let at = now_ms();
+                    let body = crate::model::EventBody::QuestionAsked {
+                        question_id: question_id.clone(),
+                        target: Some(target),
+                        attention: crate::model::AttentionRequest {
+                            kind: crate::model::AttentionKind::Question,
+                            device_id: Some(local.clone()),
+                        },
+                        severity,
+                        text: question,
+                        choices,
+                        about: crate::model::Subject {
+                            node: local,
+                            agent: None,
+                            session_id: format!("task-gate-{}", task.task_id),
+                            cwd: String::new(),
+                            summary: task.title.clone(),
+                            request_id: None,
+                        },
+                    };
+                    let (asked, q_written) =
+                        store.ask(&identity, &network, &conversation, body, at)?;
+                    let effective_qid = asked
+                        .get("question_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&question_id)
+                        .to_owned();
+                    let receipt = store.workspace_agent_command(
+                        &identity,
+                        &network,
+                        &job,
+                        &base_command_id,
+                        crate::workspace::WorkspaceCommand::SetTaskGate {
+                            task_id: task.task_id.clone(),
+                            expected_revision: task.revision,
+                            question_id: Some(effective_qid.clone()),
+                            reason,
+                            resolution_event: None,
+                        },
+                        at,
+                    )?;
+                    Ok((
+                        Execution::Applied.result(json!({
+                            "task_id": task.task_id,
+                            "question_id": effective_qid,
+                            "state": "waiting_user",
+                            "waiting_reason": "user_decision",
+                        })),
+                        q_written.map(|e| e.hash),
+                        Some(receipt.event_hash),
+                    ))
+                }
+            })
+            .await?;
+
+        if let Some(hash) = question_event {
+            self.publish_changed(&network, scope, Changed::Event(&hash));
+        }
+        if let Some(hash) = workspace_event {
+            self.publish_changed(
+                &network,
+                crate::workspace::WORKSPACE_SCOPE,
+                Changed::Event(&hash),
+            );
+        }
+        self.schedule_wakeup.notify_one();
+        self.outbox_wakeup.notify_one();
         Ok(outcome)
     }
 
@@ -2568,6 +3346,29 @@ mod tests {
         call(Tool::WorkspaceCommand, json!({"command":{"kind":"create_task","task_id":"receipt-task",
             "owner_bot":"c","title":"Collect notes","request":"Collect the notes.","expected_result":"A list",
             "source_events":[],"dependencies":[],"reply_only":false}}), "applied", "confirmed").await?;
+        call(Tool::PlanTasks, json!({"title":"Ship flow","tasks":[
+            {"key":"step/one","title":"Step one","request":"Do step one","provider":"codex"},
+            {"key":"step two","title":"Step two","request":"Do step two","depends_on":["step/one"],"provider":"antigravity"}
+        ]}), "applied", "confirmed").await?;
+        call(
+            Tool::DelegateTask,
+            json!({
+                "target_bot_id":"c","title":"Review notes","request":"Review collected notes",
+                "parent_task_id":"receipt-task"
+            }),
+            "applied",
+            "confirmed",
+        )
+        .await?;
+        call(
+            Tool::TaskGate,
+            json!({
+                "task_id":"receipt-task","question":"Approve notes?","choices":["Yes","No"]
+            }),
+            "applied",
+            "confirmed",
+        )
+        .await?;
         call(
             Tool::CreateBot,
             json!({"name":"Archive"}),

@@ -499,6 +499,9 @@ mod tests {
             source_events: vec![],
             dependencies: vec![],
             reply_only: false,
+            provider: None,
+            model: None,
+            cwd: None,
         };
         let (store, network, client, signed) = fixture(
             EventBody::WorkspaceCommanded {

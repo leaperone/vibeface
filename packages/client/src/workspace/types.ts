@@ -49,6 +49,7 @@ export type WorkspaceTask = {
   action: WorkspaceTaskAction; request_event: string; event_hash: string; created_at_ms: number; updated_at_ms: number
   state: 'not_started' | 'running' | 'waiting_dependencies' | 'waiting_user' | 'update_pending' | 'stop_pending' | 'needs_reconciliation' | 'completed' | 'cancelled' | 'deferred'
   waiting_reason?: string; current_assignment?: string
+  provider?: string; model?: string; cwd?: string; gate_question_id?: string
 }
 export type WorkspaceAssignment = {
   assignment_id: string; task_id: string; started_revision: number; bot_id: string; execution_node: string
@@ -67,9 +68,10 @@ export type WorkspaceCommand =
   | { kind: 'create_channel'; channel_id: string; title: string; purpose: string; members: string[]; coordinator_bot: string; coordinator_node: string }
   | { kind: 'configure_channel'; channel_id: string; expected_revision: number; title: string; purpose: string; members: string[]; coordinator_bot: string; coordinator_node: string; owner_epoch: number }
   | { kind: 'post_channel_message'; channel_id: string; message_id: string; text: string; attachments: Attachment[]; recipient_bot?: string; task_id?: string; reply_to?: string }
-  | { kind: 'create_task'; task_id: string; channel_id?: string; parent_task_id?: string; owner_bot: string; title: string; request: string; expected_result: string; source_events: string[]; dependencies: string[]; reply_only: boolean }
+  | { kind: 'create_task'; task_id: string; channel_id?: string; parent_task_id?: string; owner_bot: string; title: string; request: string; expected_result: string; source_events: string[]; dependencies: string[]; reply_only: boolean; provider?: string; model?: string; cwd?: string }
   | { kind: 'revise_task'; task_id: string; expected_revision: number; request: string; expected_result: string; dependencies: string[] }
   | { kind: 'control_task'; task_id: string; expected_revision: number; action: WorkspaceTaskAction }
+  | { kind: 'set_task_gate'; task_id: string; expected_revision: number; question_id?: string; reason?: string; resolution_event?: string }
   | { kind: 'assign_task'; task_id: string; expected_revision: number; assignment_id: string; bot_id: string; execution_node: string; bot_owner_epoch: number; channel_owner_epoch?: number; work_id?: string; resource_roots: string[]; automatic: boolean }
   | { kind: 'assignment_progress'; assignment_id: string; revision: number; state: WorkspaceAssignment['state']; input_event?: string; evidence_event?: string; execution?: TurnRuntime['execution']; result?: string }
   | { kind: 'control_input'; message_id: string; expected_event: string; action: InputControlAction }
