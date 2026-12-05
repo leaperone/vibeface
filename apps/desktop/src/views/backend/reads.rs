@@ -734,6 +734,16 @@ impl Backend {
             .collect();
         next.inputs = reply.workspace.inputs;
         next.questions = decode_list(&reply.questions, "questions")?;
+        next.dismissed_questions = reply.questions["dismissed_questions"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         next.notifications = decode_list(&reply.notifications, "notifications")?;
         let mut fresh = true;
         if let Some((ticket, value)) = reply.conversation {

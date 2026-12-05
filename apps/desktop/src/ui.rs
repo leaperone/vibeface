@@ -136,6 +136,8 @@ pub struct Question {
     #[serde(default)]
     pub about: Option<QuestionAbout>,
     #[serde(default)]
+    pub attention: Option<QuestionAttention>,
+    #[serde(default)]
     pub target: Option<InputTarget>,
     #[serde(default)]
     pub closed: Option<String>,
@@ -152,8 +154,15 @@ pub struct Question {
     pub answer: Option<serde_json::Value>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct QuestionAttention {
+    #[serde(default)]
+    pub kind: String,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Choice {
     pub label: String,
+    #[serde(default)]
+    pub action: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Task {
@@ -505,6 +514,7 @@ pub struct Snapshot {
     pub identity_plan: Option<IdentityPlanView>,
     pub drafts: Vec<NativeDraftSummary>,
     pub questions: Vec<Question>,
+    pub dismissed_questions: Vec<String>,
     pub notifications: Vec<Notification>,
     pub history_loading: Option<vibeface_protocol::history::HistorySection>,
     pub history_error: Option<String>,
@@ -526,6 +536,8 @@ pub struct ComposerDraft {
     pub text: String,
     pub attachments: Vec<Attachment>,
     pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub quotes: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposerOwner {
@@ -1047,6 +1059,8 @@ pub struct Notification {
     pub conversation_id: String,
     #[serde(default)]
     pub target: Option<InputTarget>,
+    #[serde(default)]
+    pub focus: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

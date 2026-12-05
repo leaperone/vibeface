@@ -84,10 +84,11 @@ impl Desktop {
             targets = targets.child(
                 Button::new(SharedString::from(format!("target-{index}")))
                     .label(*label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.target_kind = index;
                         this.selected_target = None;
                         this.target_revision = None;
+                        this.restore_loaded_draft(window, cx);
                         cx.notify();
                     })),
             );
@@ -115,10 +116,59 @@ impl Desktop {
             .child(targets)
             .child(self.target_picker(cx))
             .child(intents)
+            .children(self.quoting.as_ref().map(|message| {
+                let speaker = if message.role == "user" {
+                    "你".to_owned()
+                } else if message.role == "bot" {
+                    message
+                        .sender
+                        .as_ref()
+                        .map(|sender| sender.name.clone())
+                        .unwrap_or_else(|| "另一个 Bot".into())
+                } else {
+                    self.selected_bot()
+                        .map(|bot| bot.name.clone())
+                        .unwrap_or_else(|| "Bot".into())
+                };
+                let preview = if message.text.trim().is_empty() {
+                    "附件".to_owned()
+                } else {
+                    message
+                        .text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                div()
+                    .flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(div().max_w(relative(0.4)).truncate().child(speaker))
+                    .child(div().max_w(relative(0.4)).truncate().child(preview))
+                    .child(
+                        Button::new("cancel-quote")
+                            .label("取消引用")
+                            .tooltip("取消引用（Esc）")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quoting = None;
+                                cx.notify();
+                            })),
+                    )
+            }))
             .child(
-                Textarea::new(&self.composer)
-                    .h(px(110.))
-                    .aria_label("消息内容"),
+                div()
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.quoting = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        Textarea::new(&self.composer)
+                            .h(px(110.))
+                            .aria_label("消息内容"),
+                    ),
             )
             .child(
                 div()
@@ -147,9 +197,7 @@ impl Desktop {
                                     || !self.snapshot.can_stage_input()
                                     || !self.selected_conversation_loaded(),
                             )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.send_message(window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| this.send_message(cx))),
                     ),
             )
             .child(div().text_xs().child(format!(
@@ -194,6 +242,21 @@ impl Desktop {
                     .on_click(move |_, _, cx| crate::host::platform::copy_text(cx, text.clone())),
             );
             if let Some(conversation_id) = self.conversation_id() {
+                if !matches!(
+                    message.status.as_deref(),
+                    Some("sending" | "streaming" | "interrupted")
+                ) && !message.message_id.starts_with("live:")
+                {
+                    let quoted = message.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("quote-{}", message.message_id)))
+                            .label("引用")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.quoting = Some(quoted.clone());
+                                cx.notify();
+                            })),
+                    );
+                }
                 if message.role == "user"
                     && self
                         .snapshot
@@ -452,9 +515,10 @@ impl Desktop {
                     } else {
                         label
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected_target = Some(target.clone());
                         this.target_revision = revision;
+                        this.restore_loaded_draft(window, cx);
                         cx.notify();
                     })),
             );

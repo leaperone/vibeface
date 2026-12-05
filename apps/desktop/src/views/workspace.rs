@@ -4,6 +4,7 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
+        questions::approval_note,
         task_actions::{task_controls, task_editor},
     },
 };
@@ -440,7 +441,17 @@ impl Desktop {
             .snapshot
             .questions
             .iter()
-            .filter(|q| q.answer.is_none() && q.closed.is_none())
+            .filter(|q| {
+                q.answer.is_none()
+                    && q.closed.is_none()
+                    && !self.snapshot.dismissed_questions.iter().any(|key| {
+                        key == &serde_json::to_string(&[
+                            q.conversation_id.as_str(),
+                            q.question_id.as_str(),
+                        ])
+                        .unwrap_or_default()
+                    })
+            })
             .collect();
         if self.snapshot.conversation.checks.is_empty()
             && self.snapshot.notifications.is_empty()
@@ -457,6 +468,88 @@ impl Desktop {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("待处理"),
         );
+        let dismissible: Vec<_> = questions
+            .iter()
+            .filter(|question| crate::views::questions::question_inbox_dismissible(question))
+            .map(|question| {
+                (
+                    question.conversation_id.clone(),
+                    question.question_id.clone(),
+                )
+            })
+            .collect();
+        if !questions.is_empty() {
+            let labels = crate::views::questions::bulk_ignore_labels(
+                &questions.iter().cloned().cloned().collect::<Vec<_>>(),
+            );
+            let mut actions = div().flex().flex_wrap().gap_2().child(
+                self.ask(
+                    "pending-ignore-questions",
+                    labels.ask,
+                    Command::IgnoreQuestions(
+                        questions
+                            .iter()
+                            .map(|question| {
+                                (
+                                    question.conversation_id.clone(),
+                                    question.question_id.clone(),
+                                )
+                            })
+                            .collect(),
+                    ),
+                    cx,
+                ),
+            );
+            if !dismissible.is_empty() {
+                actions = actions.child(self.button(
+                    "pending-dismiss-questions",
+                    format!("移出待处理（{}）", dismissible.len()),
+                    Command::DismissQuestions(dismissible.clone()),
+                    cx,
+                ));
+            }
+            page = page.child(actions);
+        }
+        let unread_notifications: Vec<_> = self
+            .snapshot
+            .notifications
+            .iter()
+            .map(|notification| {
+                (
+                    notification.conversation_id.clone(),
+                    notification.notification_id.clone(),
+                )
+            })
+            .chain(
+                crate::views::questions::question_notice_ids(
+                    &self.snapshot.notifications,
+                    &questions.iter().cloned().cloned().collect::<Vec<_>>(),
+                )
+                .into_iter()
+                .filter_map(|id| {
+                    self.snapshot
+                        .notifications
+                        .iter()
+                        .find(|notification| notification.notification_id == id)
+                        .map(|notification| {
+                            (
+                                notification.conversation_id.clone(),
+                                notification.notification_id.clone(),
+                            )
+                        })
+                }),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if !unread_notifications.is_empty() {
+            page = page.child(self.button(
+                "pending-mark-read",
+                "全部已读",
+                Command::AckNotifications(unread_notifications),
+                cx,
+            ));
+        }
         for check in &self.snapshot.conversation.checks {
             page = page.child(
                 self.row("进程状态待确认", check.detail.clone())
@@ -495,7 +588,7 @@ impl Desktop {
         for question in questions {
             let mut row = self.row(
                 question.text.clone(),
-                "等待你的回复。重复确认使用同一问题标识。",
+                approval_note(question).unwrap_or("等待你的回复。重复确认使用同一问题标识。"),
             );
             for choice in &question.choices {
                 row = row.child(self.button(

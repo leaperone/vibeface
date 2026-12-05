@@ -1,10 +1,13 @@
 pub mod backend;
 pub mod channels;
 pub mod chat;
+pub(crate) mod composer_drafts;
+pub(crate) mod composer_keys;
 pub mod forms;
 pub mod history;
 pub mod history_view;
 pub mod offline;
+pub mod questions;
 pub mod records;
 pub mod settings;
 mod task_actions;
