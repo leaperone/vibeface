@@ -70,6 +70,7 @@ impl Backend {
         self.attachments.clear();
         self.reconnect = None;
         self.retry_attempt = 0;
+        self.retry_immediate = false;
         self.retry_at = tokio::time::Instant::now();
         self.state = Snapshot {
             generation: self.state.generation + 1,
@@ -144,6 +145,28 @@ impl Backend {
         self.flush_prepared().await
     }
     pub(super) async fn maintain(&mut self) -> Result<()> {
+        let now_mono = tokio::time::Instant::now();
+        let now_wall = std::time::SystemTime::now();
+        let wall_elapsed = now_wall
+            .duration_since(self.last_wall_clock)
+            .or_else(|_| self.last_wall_clock.duration_since(now_wall))
+            .unwrap_or_default();
+        let mono_elapsed = now_mono.duration_since(self.last_monotonic);
+        self.last_wall_clock = now_wall;
+        self.last_monotonic = now_mono;
+        if wall_elapsed.abs_diff(mono_elapsed) > Duration::from_secs(10) {
+            if let Some(client) = self.client.clone() {
+                if matches!(client.probe().await, vibeface_client::ProbeOutcome::Dead) {
+                    self.state.online = false;
+                    self.retry_immediate = true;
+                    self.retry_at = tokio::time::Instant::now();
+                    self.publish();
+                }
+            } else {
+                self.retry_immediate = true;
+                self.retry_at = tokio::time::Instant::now();
+            }
+        }
         if self.host.poll_owned()? {
             let _ = self.host.discover().await;
             self.publish_host().await;
@@ -191,9 +214,18 @@ impl Backend {
             return Ok(());
         };
         let target = self.reconnect.clone().context("没有可重新验证的接入入口")?;
-        self.retry_attempt = self.retry_attempt.saturating_add(1);
+        let immediate = std::mem::take(&mut self.retry_immediate);
+        if !immediate {
+            self.retry_attempt = self.retry_attempt.saturating_add(1);
+        }
+        let attempt = self.retry_attempt.max(1);
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.subsec_nanos())
+            .unwrap_or_default();
+        let jitter = 0.7 + (f64::from(seed % 600_000) / 1_000_000.0);
         self.retry_at = tokio::time::Instant::now()
-            + Duration::from_secs((1u64 << self.retry_attempt.min(5)).min(30));
+            + vibeface_client::reconnect_delay(attempt, immediate, jitter);
         self.cancel_reads().await?;
         self.state.generation += 1;
         self.history_state = None;

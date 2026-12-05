@@ -277,7 +277,9 @@ async fn fixture_with_unanswered(
                     json!({"network_id":state.genesis.network_id,"principal":{"source":"membership","device_id":client,"can_manage":true}})
                 }
                 Some("directory") => json!({"state":state,"now_ms":vibeface_protocol::now_ms()}),
-                Some("subscribe") => json!({}),
+                Some("subscribe") => {
+                    json!({"subscribed":true,"vector":{},"replay":"none","notices":{"boot":"fixture","n":0}})
+                }
                 Some("write_state") => json!({"state":"writable"}),
                 Some("configure_node") => json!({"settings":request["params"]}),
                 Some("rpc")

@@ -21,7 +21,12 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::sync::{broadcast, mpsc, watch};
 use vibeface_client::{
     Action, Client, ClientKey, DeliveryRead, Endpoint, Entry, MemoryBase, MemoryVersion, Provider,
@@ -337,6 +342,9 @@ pub struct Backend {
     reconnect: Option<ReconnectTarget>,
     retry_at: tokio::time::Instant,
     retry_attempt: u32,
+    retry_immediate: bool,
+    last_wall_clock: SystemTime,
+    last_monotonic: tokio::time::Instant,
     identity_plan: Option<(ClientKey, vibeface_client::IdentityPlan)>,
     active_entry: Option<Entry>,
     key: Option<Arc<ClientKey>>,
@@ -399,6 +407,9 @@ impl Backend {
                 reconnect: None,
                 retry_at: tokio::time::Instant::now(),
                 retry_attempt: 0,
+                retry_immediate: false,
+                last_wall_clock: SystemTime::now(),
+                last_monotonic: tokio::time::Instant::now(),
                 identity_plan: None,
                 active_entry: None,
                 key: None,
@@ -427,7 +438,7 @@ impl Backend {
             let startup_scan = backend.host.scan();
             tokio::pin!(startup_scan);
             let mut startup_scanning = true;
-            let mut timer = tokio::time::interval(Duration::from_secs(2));
+            let mut timer = tokio::time::interval(Duration::from_secs(5));
             'commands: loop {
                 if let Err(error) = backend.cancel_stale_reads().await {
                     let _ = backend.emit(Event::Error(error.to_string())).await;

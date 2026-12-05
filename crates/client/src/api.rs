@@ -1,4 +1,5 @@
 pub use crate::outbox::{OperationSnapshot, OperationState};
+use crate::replay::{Replay, ReplayState};
 use crate::{
     ClientKey, Connection, Endpoint,
     outbox::{Operation, Outbox, Reconciliation},
@@ -566,13 +567,16 @@ fn decode_workspace_state(value: Value) -> Result<vibeface_protocol::workspace::
 async fn subscribe_connection(
     connection: &Connection,
     network: &str,
+    replay_state: Arc<ReplayState>,
+    events: broadcast::Sender<ClientEvent>,
+    generation: u64,
 ) -> Result<(broadcast::Sender<ClientEvent>, String)> {
-    let (events, _) = broadcast::channel(128);
-    let generation = uuid::Uuid::new_v4().to_string();
+    let generation_name = uuid::Uuid::new_v4().to_string();
     let mut pushes = connection.subscribe();
     let updates = events.clone();
-    let token = generation.clone();
+    let token = generation_name.clone();
     let event_network = network.to_owned();
+    let push_replay = replay_state.clone();
     tokio::spawn(async move {
         loop {
             let payload = match pushes.recv().await {
@@ -587,6 +591,7 @@ async fn subscribe_connection(
                     break;
                 }
             };
+            push_replay.absorb_push(generation, &payload);
             let disconnected = payload["type"] == "disconnected";
             let _ = updates.send(ClientEvent {
                 generation: token.clone(),
@@ -598,8 +603,14 @@ async fn subscribe_connection(
             }
         }
     });
-    connection.call("subscribe", json!({})).await?;
-    Ok((events, generation))
+    let answer = connection.call("subscribe", replay_state.params()).await?;
+    let replay = Replay::parse(&answer["replay"]);
+    replay_state.settle(generation, replay, &answer);
+    // Missing or unknown replay metadata requires a full resync for older Nodes.
+    if replay == Replay::Resync {
+        replay_state.mark_resync(generation);
+    }
+    Ok((events, generation_name))
 }
 
 #[derive(Debug)]
@@ -703,6 +714,7 @@ pub struct Client {
     outbox: Arc<Mutex<Outbox>>,
     generations: Arc<ClientGenerations>,
     events: broadcast::Sender<ClientEvent>,
+    initial_events: Arc<Mutex<Option<broadcast::Receiver<ClientEvent>>>>,
     generation: String,
     writes: Arc<Semaphore>,
     decision_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
@@ -836,7 +848,7 @@ impl Client {
         } else {
             authority
         };
-        let (events, _) = broadcast::channel(128);
+        let (events, receiver) = broadcast::channel(128);
         Ok(Self {
             key,
             connection: Connection::disconnected(),
@@ -848,6 +860,7 @@ impl Client {
             outbox,
             generations,
             events,
+            initial_events: Arc::new(Mutex::new(Some(receiver))),
             generation: uuid::Uuid::new_v4().to_string(),
             writes,
             decision_tokens,
@@ -883,6 +896,12 @@ impl Client {
     }
     pub fn is_online(&self) -> bool {
         self.active.load(Ordering::Acquire) && self.connection.is_open()
+    }
+    pub async fn probe(&self) -> crate::connection::ProbeOutcome {
+        if !self.is_online() {
+            return crate::connection::ProbeOutcome::Dead;
+        }
+        self.connection.probe().await
     }
     pub fn target_node(&self) -> &str {
         &self.target
@@ -994,7 +1013,11 @@ impl Client {
             mut proof,
         } = session;
         let network = proof.network_id.clone();
-        let (events, generation) = subscribe_connection(&connection, &network).await?;
+        let (events, receiver) = broadcast::channel(128);
+        let state = Arc::new(ReplayState::default());
+        let generation_id = state.next_generation();
+        let (events, generation) =
+            subscribe_connection(&connection, &network, state, events, generation_id).await?;
         let write_state = connection.call("write_state", json!({})).await?;
         let gate = WriteGate::from_response(&write_state)?;
         let write_gate = generations.write_gates.for_target(&proof.target_node)?;
@@ -1014,6 +1037,7 @@ impl Client {
             outbox,
             generations,
             events,
+            initial_events: Arc::new(Mutex::new(Some(receiver))),
             generation,
             writes,
             decision_tokens,
@@ -1145,7 +1169,11 @@ impl Client {
         self.key.device_id()
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ClientEvent> {
-        self.events.subscribe()
+        self.initial_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .unwrap_or_else(|| self.events.subscribe())
     }
     async fn stored<T: Send + 'static>(
         &self,
@@ -2952,7 +2980,9 @@ mod tests {
                         Some("authenticate") => {
                             json!({"network_id":fixture_state.genesis.network_id,"principal":{"source":"membership","device_id":fixture_client_id,"can_manage":true}})
                         }
-                        Some("subscribe") => json!({}),
+                        Some("subscribe") => {
+                            json!({"subscribed":true,"vector":{},"replay":"none","notices":{"boot":"fixture","n":0}})
+                        }
                         Some("write_state") => json!({"state":"writable"}),
                         Some("directory") => {
                             json!({"state":fixture_state,"now_ms":vibeface_protocol::now_ms()})
@@ -3829,7 +3859,9 @@ mod offline_tests {
                     Some("directory") => {
                         json!({"state":state,"now_ms":vibeface_protocol::now_ms()})
                     }
-                    Some("subscribe") => json!({}),
+                    Some("subscribe") => {
+                        json!({"subscribed":true,"vector":{},"replay":"none","notices":{"boot":"fixture","n":0}})
+                    }
                     Some("write_state") => {
                         json!({"state":evidence.lock().expect("fixture evidence").write_state})
                     }
@@ -5057,7 +5089,9 @@ mod prepaid_tests {
                     Some("directory") => {
                         json!({"state":state,"now_ms":vibeface_protocol::now_ms()})
                     }
-                    Some("subscribe") => json!({}),
+                    Some("subscribe") => {
+                        json!({"subscribed":true,"vector":{},"replay":"none","notices":{"boot":"fixture","n":0}})
+                    }
                     Some("write_state") => json!({"state":"writable"}),
                     Some("delivery") => {
                         let params = &request["params"];

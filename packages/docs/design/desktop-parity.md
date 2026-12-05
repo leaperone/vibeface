@@ -58,7 +58,7 @@
 
 | 来源 | 行为 | 状态 |
 | --- | --- | --- |
-| #845 | 网络变化后快速恢复：心跳与断线判定、网络变化立即探测、候选线路错开竞速与抖动退避、订阅续传（vector/notices，replay events/resync/none）。Web/Mobile 在 TS 客户端实现，Rust 客户端尚无 | 待补 |
+| #845 | 网络变化后快速恢复：心跳与断线判定、网络变化立即探测、候选线路错开竞速与抖动退避、订阅续传（vector/notices，replay events/resync/none）。Web/Mobile 在 TS 客户端实现，Rust 客户端尚无 | 已补（#926）；桌面网络变化信号仅检测睡眠唤醒，其余变化由心跳在 45 秒内发现 |
 
 ### 不适用
 
