@@ -123,7 +123,7 @@ Node 执行 `codex app-server --listen unix://<socket>`。在 Unix 上，专用 
 | `decision-tokens.json` | decision token 的摘要、`token_id`、标签和创建时间，0600，最多 16 个；明文 token 只在创建时显示一次，撤销即从文件删除 |
 | `triage-webhook.key` | webhook 的 HMAC 密钥，0600；清空 webhook 密钥时删除 |
 | `update.json` | 更新策略（渠道、是否自动、安装根目录），0600，不进入共享记录 |
-| `update-pending.json` | 一次更新激活的 journal（前后版本、快照路径、阶段）；确认成功后删除，失败时保留并要求再次 `update apply`，它存在时不清理任何快照 |
+| `update-pending.json` | 一次更新激活的 journal（前后版本、可选快照路径、阶段与是否强制重置）；确认成功后删除，失败时保留并要求再次 `update apply`，它存在时不清理任何快照 |
 | `delivery-settings.json` | 可选文件交付设置，与 `config.json` 分开 |
 | `delivery-wallet.json` | 独立加密 EVM 钱包，0600，不包含接收密钥 |
 | `delivery/service.sqlite3` | 订单、接收密钥、证明任务、续传偏移、nonce 和签名交易账本；`user_version=1`，只初始化空库，不进入共享 DAG |

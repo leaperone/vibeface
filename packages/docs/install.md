@@ -208,7 +208,13 @@ vibeface update check
 vibeface update apply
 ```
 
-手动应用更新需已安装并运行用户服务，更新器才可取得维护租约并确认重启健康状态。需要选择渠道时，传入实际安装根目录：
+手动应用更新需已安装并运行用户服务，更新器才可取得维护租约并确认重启健康状态。首个正式版前若旧状态数据与新版不兼容、或需要跳过空闲检查与备份直接升级，可运行：
+
+```sh
+vibeface update apply --force
+```
+
+`--force` 不创建快照备份、不等待空闲租约，会在停服后清空本地状态数据（数据库、队列、缓存与日志等），同时保留 `identity.json`、`config.json`、TLS 证书、钱包/密钥、Provider 目录与更新配置；新版 Core 启动时会重建空数据库及匹配的 `bootstrap.json`。`--force` 不能与自动定时更新一起使用。需要选择渠道时，传入实际安装根目录：
 
 ```sh
 vibeface update configure --channel hourly --install-root "$VIBEFACE_INSTALL_ROOT"

@@ -504,7 +504,16 @@ impl Runtime {
         let forwards = crate::client::Forwards::new(&config.forwarding);
         let identity = config::identity(dir)?;
         let have_wakeup = Arc::new(tokio::sync::Notify::new());
-        let mut store = StoreActor::open(dir.join("node.sqlite3"), process_lock, |store| {
+        let fresh_db = !dir.join("node.sqlite3").exists();
+        let bootstrap_path = dir.join("bootstrap.json");
+        let mut store = StoreActor::open(dir.join("node.sqlite3"), process_lock, move |store| {
+            if fresh_db && !bootstrap_path.exists() && !store.has_network()? {
+                let capability = store.bootstrap_capability()?;
+                vibeface_bridge::platform::privatefs::create_durable(
+                    &bootstrap_path,
+                    &serde_json::to_vec(&capability)?,
+                )?;
+            }
             store.recover_triage()?;
             Ok(())
         })
@@ -1792,5 +1801,53 @@ impl Runtime {
             .context("execution path does not exist")?;
         path.authorize_work(&self.data_dir, &self.settings_snapshot().roots)
             .map_err(anyhow::Error::from)
+    }
+}
+
+#[cfg(test)]
+mod reset_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runtime_open_recreates_matching_bootstrap_capability_after_state_reset() -> Result<()>
+    {
+        let dir =
+            std::env::temp_dir().join(format!("vibeface-runtime-reset-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let identity = crate::crypto::LocalIdentity::generate();
+        let expected_device = identity.device_id()?;
+        crate::config::private_write(
+            &dir.join("identity.json"),
+            &serde_json::to_vec_pretty(&identity)?,
+        )?;
+        crate::config::private_write(
+            &dir.join("config.json"),
+            &serde_json::to_vec_pretty(&Config::local("127.0.0.1:0".parse()?, vec![], false))?,
+        )?;
+        crate::config::private_write(
+            &dir.join("data-epoch.json"),
+            &crate::config::data_epoch_marker(),
+        )?;
+
+        let runtime = Runtime::open(&dir).await?;
+        assert_eq!(runtime.identity.device_id()?, expected_device);
+        let bytes = vibeface_bridge::platform::privatefs::read_private_bounded(
+            &dir.join("bootstrap.json"),
+            4096,
+            "the bootstrap capability",
+        )?;
+        let capability: crate::identity::local::BootstrapCapability =
+            serde_json::from_slice(&bytes)?;
+        let verified = capability.capability.clone();
+        runtime
+            .store
+            .call("verify_recreated_bootstrap", move |store| {
+                store.verify_bootstrap_capability(&verified)
+            })
+            .await?;
+
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
