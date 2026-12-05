@@ -483,9 +483,9 @@ impl Drop for AbortWriter {
 const TEXT_LIMIT: usize = 16_384;
 const VALUE_LIMIT: usize = 16_384;
 const ITEM_LIMIT: usize = 200;
-const EVENT_LIMIT: usize = 64;
-const THREAD_LIMIT: usize = 256;
+const HIDDEN_LIMIT: usize = ITEM_LIMIT;
 const RING_LIMIT: usize = 20;
+const THREAD_CACHE_LIMIT: usize = 1024;
 
 /// Large payloads (audio, long output) are kept as a marker so the state stays small.
 fn bounded(value: &Value) -> Value {
@@ -531,8 +531,6 @@ struct ThreadState {
     events: BTreeMap<String, Value>,
     hidden: BTreeMap<String, Value>,
     updated_at_ms: u64,
-    #[serde(skip)]
-    touch_seq: u64,
 }
 
 impl Default for ThreadState {
@@ -555,7 +553,6 @@ impl Default for ThreadState {
             events: BTreeMap::new(),
             hidden: BTreeMap::new(),
             updated_at_ms: now_ms(),
-            touch_seq: 0,
         }
     }
 }
@@ -584,39 +581,15 @@ impl ThreadState {
         self.hidden.clear();
     }
 
-    fn clear_turn_payloads(&mut self) {
-        self.reasoning.clear();
-        self.items.clear();
-        self.hidden.clear();
-        self.events.clear();
-    }
-
-    fn hidden_slot(&mut self, key: &str) -> &mut Value {
-        if !self.hidden.contains_key(key) && self.hidden.len() >= ITEM_LIMIT {
-            if let Some(victim) = self
-                .hidden
-                .keys()
-                .find(|existing| existing.as_str() != "diff")
-                .cloned()
-            {
-                self.hidden.remove(&victim);
-            } else {
-                self.hidden.pop_first();
-            }
-        }
-        self.hidden.entry(key.into()).or_default()
-    }
-
-    fn record_event(&mut self, method: &str, value: Value) {
-        if !self.events.contains_key(method) && self.events.len() >= EVENT_LIMIT {
-            self.events.pop_first();
-        }
-        self.events.insert(method.into(), value);
-    }
-
     fn item(&mut self, id: &str) -> &mut Value {
         if !self.items.contains_key(id) && self.items.len() >= ITEM_LIMIT {
-            return self.hidden_slot("dropped_item");
+            if !self.hidden.contains_key("dropped_item")
+                && self.hidden.len() >= HIDDEN_LIMIT
+                && let Some(key) = self.hidden.keys().next().cloned()
+            {
+                self.hidden.remove(&key);
+            }
+            return self.hidden.entry("dropped_item".into()).or_default();
         }
         self.items
             .entry(id.into())
@@ -628,7 +601,6 @@ impl ThreadState {
 struct Cache {
     connection: Value,
     threads: BTreeMap<String, ThreadState>,
-    next_touch_seq: u64,
     requests: HashMap<RpcId, Value>,
     account: Value,
     rate_limits: Value,
@@ -648,7 +620,6 @@ impl Default for Cache {
         Self {
             connection: json!({"state":"disconnected"}),
             threads: BTreeMap::new(),
-            next_touch_seq: 0,
             requests: HashMap::new(),
             account: Value::Null,
             rate_limits: Value::Null,
@@ -665,38 +636,24 @@ impl Default for Cache {
 }
 
 impl Cache {
-    fn touch_thread(&mut self, id: &str) -> &mut ThreadState {
-        self.next_touch_seq = self.next_touch_seq.wrapping_add(1);
-        let seq = self.next_touch_seq;
-        if !self.threads.contains_key(id) && self.threads.len() >= THREAD_LIMIT {
-            self.trim_threads(Some(id), THREAD_LIMIT.saturating_sub(1));
-        }
-        let state = self.threads.entry(id.into()).or_default();
-        state.updated_at_ms = now_ms();
-        state.touch_seq = seq;
-        state
-    }
-
-    fn trim_threads(&mut self, keep: Option<&str>, max_len: usize) {
-        while self.threads.len() > max_len {
-            let victim = self
+    fn trim_threads(&mut self) {
+        while self.threads.len() > THREAD_CACHE_LIMIT {
+            let Some(oldest) = self
                 .threads
                 .iter()
-                .filter(|(id, _)| Some(id.as_str()) != keep)
-                .min_by_key(|(_, state)| {
-                    let priority =
-                        match (state.active_turn.is_none(), state.status["type"].as_str()) {
-                            (true, Some("notLoaded" | "unknown")) => 0u8,
-                            (true, status) if status != Some("active") => 1u8,
-                            _ => 2u8,
-                        };
-                    (priority, state.touch_seq, state.updated_at_ms)
+                .filter(|(_, state)| state.status["type"] != "active")
+                .min_by_key(|(_, state)| state.updated_at_ms)
+                .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    self.threads
+                        .iter()
+                        .min_by_key(|(_, state)| state.updated_at_ms)
+                        .map(|(id, _)| id.clone())
                 })
-                .map(|(id, _)| id.clone());
-            let Some(victim) = victim else {
+            else {
                 break;
             };
-            self.threads.remove(&victim);
+            self.threads.remove(&oldest);
         }
     }
 
@@ -714,17 +671,14 @@ impl Cache {
         self.requests.clear();
         for state in self.threads.values_mut() {
             state.status = json!({"type":"unknown"});
-            state.active_turn = None;
-            state.clear_turn_payloads();
         }
-        self.trim_threads(None, THREAD_LIMIT);
     }
 
     fn observe_thread(&mut self, thread: &Value) {
         let Some(id) = thread["id"].as_str() else {
             return;
         };
-        let state = self.touch_thread(id);
+        let state = self.threads.entry(id.into()).or_default();
         state.status = thread
             .get("status")
             .cloned()
@@ -738,11 +692,13 @@ impl Cache {
         if let Some(cwd) = thread["cwd"].as_str() {
             state.cwd = Some(cwd.into());
         }
+        state.updated_at_ms = now_ms();
         if let Some(turns) = thread["turns"].as_array() {
             for turn in turns {
                 observe_turn(state, turn);
             }
         }
+        self.trim_threads();
     }
 
     /// A read without a thread is global state worth keeping: models, config, account, skills.
@@ -797,10 +753,12 @@ impl Cache {
                 );
             }
             (Some(Category::Output), None) => {
-                self.hidden.insert(method.into(), bounded(params));
+                if self.hidden.len() < HIDDEN_LIMIT || self.hidden.contains_key(method) {
+                    self.hidden.insert(method.into(), bounded(params));
+                }
             }
             (_, None) if method == "thread/started" => {}
-            (_, None) => {
+            (_, None) if self.events.len() < HIDDEN_LIMIT || self.events.contains_key(method) => {
                 self.events.insert(method.into(), bounded(params));
             }
             _ => {}
@@ -811,11 +769,8 @@ impl Cache {
         let Some(id) = thread else {
             return;
         };
-        if method == "thread/deleted" {
-            self.threads.remove(id);
-            return;
-        }
-        let state = self.touch_thread(id);
+        let state = self.threads.entry(id.into()).or_default();
+        state.updated_at_ms = now_ms();
         let item_id = params["itemId"].as_str();
         match method {
             "thread/status/changed" if params["status"]["type"] == "notLoaded" => {
@@ -825,7 +780,7 @@ impl Cache {
             "thread/name/updated" => state.name = params["threadName"].as_str().map(str::to_owned),
             "thread/archived" => state.archived = true,
             "thread/unarchived" => state.archived = false,
-            "thread/closed" => state.compact_not_loaded(),
+            "thread/closed" | "thread/deleted" => state.compact_not_loaded(),
             "thread/settings/updated" => state.settings = bounded(&params["threadSettings"]),
             "thread/goal/updated" => state.goal = bounded(&params["goal"]),
             "thread/goal/cleared" => state.goal = Value::Null,
@@ -874,14 +829,18 @@ impl Cache {
                 }
             }
             "turn/diff/updated" => {
-                *state.hidden_slot("diff") = bounded(&params["diff"]);
+                if state.hidden.len() < HIDDEN_LIMIT || state.hidden.contains_key("diff") {
+                    state.hidden.insert("diff".into(), bounded(&params["diff"]));
+                }
             }
             method if methods::category(method) == Some(Category::Output) => {
                 if let (Some(id), Some(delta)) = (item_id, params["delta"].as_str()) {
                     let key = format!("output:{id}");
-                    append(state.hidden_slot(&key), delta);
-                } else {
-                    *state.hidden_slot(method) = bounded(params);
+                    if state.hidden.contains_key(&key) || state.hidden.len() < HIDDEN_LIMIT {
+                        append(state.hidden.entry(key).or_default(), delta);
+                    }
+                } else if state.hidden.len() < HIDDEN_LIMIT || state.hidden.contains_key(method) {
+                    state.hidden.insert(method.into(), bounded(params));
                 }
             }
             method
@@ -913,9 +872,10 @@ impl Cache {
             }
             "thread/started" | "serverRequest/resolved" => {}
             method => {
-                state.record_event(method, bounded(params));
+                state.events.insert(method.into(), bounded(params));
             }
         }
+        self.trim_threads();
     }
 }
 
@@ -1056,6 +1016,10 @@ impl Session {
         writer: &transport::Sender<Write>,
         threads: &BTreeSet<String>,
     ) -> Result<(), String> {
+        self.subscribed.retain(|id| threads.contains(id));
+        self.snapshotted.retain(|id| threads.contains(id));
+        self.resuming.retain(|id| threads.contains(id));
+        self.polled.retain(|id| threads.contains(id));
         if !self.ready {
             return Ok(());
         }
@@ -1357,13 +1321,9 @@ where
                         break reason;
                     }
                     drop(observed_cache);
-                    if (message["method"] == "thread/closed"
-                        || message["method"] == "thread/deleted"
-                        || message["method"] == "thread/unsubscribed"
-                        || (message["method"] == "thread/status/changed"
-                            && message["params"]["status"]["type"] == "notLoaded"))
-                        && let Some(id) = message["params"]["threadId"].as_str()
-                    {
+                    if (message["method"] == "thread/closed" || message["method"] == "thread/unsubscribed"
+                        || (message["method"] == "thread/status/changed" && message["params"]["status"]["type"] == "notLoaded"))
+                        && let Some(id) = message["params"]["threadId"].as_str() {
                             state.subscribed.remove(id);
                             state.snapshotted.remove(id);
                             state.polled.remove(id);
@@ -1405,7 +1365,7 @@ where
                     }
                     PendingKind::ObserveTurns(thread_id) => {
                         let mut cache = cache.write().await;
-                        let thread = cache.touch_thread(&thread_id);
+                        let thread = cache.threads.entry(thread_id.clone()).or_default();
                         let snapshotted = if let Some(turns) = result["data"].as_array() {
                             for turn in turns.iter().rev() { observe_turn(thread, turn); }
                             true
@@ -1417,6 +1377,7 @@ where
                         } else {
                             state.retry_observation_at.insert(thread_id, Instant::now() + Duration::from_secs(5));
                         }
+                        cache.trim_threads();
                     }
                     PendingKind::Request(execute) => {
                         let mut observed_cache = cache.write().await;
@@ -1758,6 +1719,7 @@ impl DirectSession {
     /// Never `StartReport::Thread`: the thread exists already.
     pub async fn send(&mut self, outgoing: &Outgoing) -> StartReport {
         let rejected = |error: CodexError| StartReport::Rejected(error.failure());
+        let started_here = self.started.contains(&outgoing.thread_id);
         // A thread without a rollout has no turns: nothing to find or steer.
         let resumed = if self.started.contains(&outgoing.thread_id) {
             json!({})
@@ -1787,6 +1749,9 @@ impl DirectSession {
             }
         };
         if let Some(turn_id) = delivered(&resumed["thread"], &outgoing.client_id) {
+            if started_here {
+                self.started.remove(&outgoing.thread_id);
+            }
             return report_turn(turn_id);
         }
         let active = (!outgoing.start_only && resumed["thread"]["status"]["type"] == "active")
@@ -1808,6 +1773,9 @@ impl DirectSession {
                 })
             });
             if !present {
+                if started_here {
+                    self.started.remove(&outgoing.thread_id);
+                }
                 return StartReport::Rejected(ExecFailure::new(
                     FailureKind::WriterBusy,
                     "the reserved native turn is no longer active",
@@ -1849,6 +1817,9 @@ impl DirectSession {
                 self.request("turn/start", params).await
             }
         };
+        if started_here {
+            self.started.remove(&outgoing.thread_id);
+        }
         let sent = match result {
             Ok(reply) => reply["turn"]["id"]
                 .as_str()
@@ -2517,6 +2488,32 @@ mod tests {
     }
 
     #[test]
+    fn observation_bookkeeping_drops_threads_that_are_no_longer_observed() {
+        let (writer, _requests) = writer_channel();
+        let mut state = Session {
+            ready: true,
+            ..Default::default()
+        };
+        for set in [
+            &mut state.subscribed,
+            &mut state.snapshotted,
+            &mut state.resuming,
+            &mut state.polled,
+        ] {
+            set.insert("stale".into());
+        }
+        state
+            .retry_observation_at
+            .insert("stale".into(), Instant::now());
+        state.observe_threads(&writer, &BTreeSet::new()).unwrap();
+        assert!(state.subscribed.is_empty());
+        assert!(state.snapshotted.is_empty());
+        assert!(state.resuming.is_empty());
+        assert!(state.polled.is_empty());
+        assert!(state.retry_observation_at.is_empty());
+    }
+
+    #[test]
     fn native_calls_validate_only_the_transport_boundary() {
         assert!(
             validate_request("future/nativeMethod", &json!({"unmodified":[1,true,null]})).is_ok()
@@ -2559,14 +2556,14 @@ mod tests {
     #[test]
     fn terminal_thread_cache_entries_are_compacted_and_bounded() {
         let mut cache = Cache::default();
-        for index in 0..=THREAD_LIMIT {
+        for index in 0..=THREAD_CACHE_LIMIT {
             let id = format!("thread-{index}");
             cache.observe_event(&json!({
                 "method":"thread/status/changed",
                 "params":{"threadId":id,"status":{"type":"idle"}}
             }));
         }
-        assert!(cache.threads.len() <= THREAD_LIMIT);
+        assert!(cache.threads.len() <= THREAD_CACHE_LIMIT);
         cache.observe_event(&json!({
             "method":"item/completed",
             "params":{"threadId":"thread-final","item":{"id":"item","type":"commandExecution","output":"x"}}
@@ -2824,6 +2821,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn command_output_cache_has_a_key_bound() {
+        let mut cache = Cache::default();
+        for index in 0..(HIDDEN_LIMIT + 50) {
+            cache.observe_event(&json!({
+                "method":"item/commandExecution/outputDelta",
+                "params":{"threadId":"t","itemId":format!("item-{index}"),"delta":"x"}
+            }));
+        }
+        assert!(cache.threads["t"].hidden.len() <= HIDDEN_LIMIT);
+        assert_eq!(cache.threads["t"].hidden["output:item-0"], "x");
+        assert!(!cache.threads["t"].hidden.contains_key("output:item-249"));
+        for index in 0..=ITEM_LIMIT {
+            cache.observe_event(&json!({
+                "method":"item/started",
+                "params":{"threadId":"t","item":{"id":format!("item-extra-{index}"),"type":"commandExecution"}}
+            }));
+        }
+        assert!(cache.threads["t"].hidden.len() <= HIDDEN_LIMIT);
+    }
+
+    #[test]
+    fn active_thread_cache_has_a_hard_bound() {
+        let mut cache = Cache::default();
+        for index in 0..(THREAD_CACHE_LIMIT + 50) {
+            cache.observe_event(&json!({
+                "method":"thread/status/changed",
+                "params":{"threadId":format!("active-{index}"),"status":{"type":"active"}}
+            }));
+        }
+        assert_eq!(cache.threads.len(), THREAD_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn unknown_global_events_have_a_key_bound() {
+        let mut cache = Cache::default();
+        for index in 0..(HIDDEN_LIMIT + 50) {
+            cache.observe_event(&json!({
+                "method":format!("future/event/{index}"),
+                "params":{"value":"x"}
+            }));
+        }
+        assert_eq!(cache.events.len(), HIDDEN_LIMIT);
+    }
+
     async fn next(server: &mut WebSocketStream<LocalStream>) -> Value {
         serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
     }
@@ -2988,6 +3030,18 @@ mod tests {
             let outgoing = Outgoing { thread_id: thread, text: "do the work".into(), client_id: "w1".into(), start_only: true, full_access: true, ..Default::default() };
             assert_eq!(session.send(&outgoing).await, StartReport::Turn { turn_id: "turn-fresh-0".into() },
                 "the thread this session started gets its first turn");
+            assert!(session.started.is_empty(), "the first turn releases the temporary thread marker");
+            let started = session.request("thread/start", json!({"cwd":"/project"})).await.unwrap();
+            let thread = started["thread"]["id"].as_str().unwrap().to_owned();
+            let rejected = session.send(&Outgoing {
+                thread_id: thread,
+                expected_turn_id: Some("expired".into()),
+                client_id: "expired-permit".into(),
+                text: "do not start".into(),
+                ..Default::default()
+            }).await;
+            assert!(matches!(rejected, StartReport::Rejected(_)));
+            assert!(session.started.is_empty(), "a rejected permit releases the temporary thread marker");
             session.close().await;
 
             let mut session = DirectSession::connect(socket.path()).await.unwrap();
@@ -3001,91 +3055,5 @@ mod tests {
             server.abort();
             drop(socket);
         }).await.expect("send must finish");
-    }
-
-    #[test]
-    fn thread_hidden_stays_bounded_and_preserves_diff() {
-        let mut cache = Cache::default();
-        cache.observe_event(&json!({
-            "method": "turn/diff/updated",
-            "params": {"threadId": "t", "diff": "+hello"}
-        }));
-        for i in 0..(ITEM_LIMIT + 50) {
-            cache.observe_event(&json!({
-                "method": "item/commandExecution/outputDelta",
-                "params": {"threadId": "t", "itemId": format!("cmd-{i:04}"), "delta": "chunk"}
-            }));
-        }
-        let thread = &cache.threads["t"];
-        assert!(
-            thread.hidden.len() <= ITEM_LIMIT,
-            "hidden map must not exceed ITEM_LIMIT ({}), got {}",
-            ITEM_LIMIT,
-            thread.hidden.len()
-        );
-        assert_eq!(thread.hidden.get("diff"), Some(&json!("+hello")));
-    }
-
-    #[test]
-    fn closed_deleted_and_excess_threads_are_reclaimed() {
-        let mut cache = Cache::default();
-        cache.observe_event(&json!({
-            "method": "turn/started",
-            "params": {"threadId": "closing", "turn": {"id": "r1", "status": "inProgress", "items": []}}
-        }));
-        cache.observe_event(&json!({
-            "method": "item/started",
-            "params": {"threadId": "closing", "item": {"id": "i1", "type": "commandExecution"}}
-        }));
-        cache.observe_event(&json!({
-            "method": "item/commandExecution/outputDelta",
-            "params": {"threadId": "closing", "itemId": "i1", "delta": "big-output"}
-        }));
-        cache.observe_event(&json!({
-            "method": "item/reasoning/summaryTextDelta",
-            "params": {"threadId": "closing", "summaryIndex": 0, "delta": "thought"}
-        }));
-        cache.observe_event(&json!({
-            "method": "thread/realtime/started",
-            "params": {"threadId": "closing"}
-        }));
-        cache.observe_event(&json!({
-            "method": "thread/closed",
-            "params": {"threadId": "closing"}
-        }));
-        let closed = &cache.threads["closing"];
-        assert_eq!(closed.status["type"], "notLoaded");
-        assert!(closed.active_turn.is_none());
-        assert!(closed.items.is_empty());
-        assert!(closed.hidden.is_empty());
-        assert!(closed.reasoning.is_empty());
-        assert!(closed.events.is_empty());
-
-        cache.observe_event(&json!({
-            "method": "thread/deleted",
-            "params": {"threadId": "closing"}
-        }));
-        assert!(!cache.threads.contains_key("closing"));
-
-        // Active thread should survive eviction of older idle/closed threads when exceeding THREAD_LIMIT.
-        cache.observe_event(&json!({
-            "method": "turn/started",
-            "params": {"threadId": "active-pinned", "turn": {"id": "r-active", "status": "inProgress", "items": []}}
-        }));
-        for i in 0..(THREAD_LIMIT + 32) {
-            let id = format!("idle-{i:04}");
-            cache.observe_event(&json!({
-                "method": "turn/completed",
-                "params": {"threadId": id, "turn": {"id": "r", "status": "completed", "items": []}}
-            }));
-        }
-        assert!(
-            cache.threads.len() <= THREAD_LIMIT,
-            "cache.threads must stay bounded at THREAD_LIMIT ({}), got {}",
-            THREAD_LIMIT,
-            cache.threads.len()
-        );
-        assert!(cache.threads.contains_key("active-pinned"));
-        assert!(!cache.threads.contains_key("idle-0000"));
     }
 }
