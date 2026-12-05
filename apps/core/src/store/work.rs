@@ -742,6 +742,33 @@ impl Store {
             .flatten())
     }
 
+    /// Returns true when the work's winning `WorkFinished` DAG record carries a user settlement
+    /// attestation (business `Settled` rather than an execution-node exit proof `Destroyed`).
+    pub fn work_finish_is_attested(&self, network: &str, work_id: &str) -> Result<bool> {
+        let finish: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT finish FROM works WHERE network_id=?1 AND work_id=?2",
+                params![network, work_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(finish_json) = finish else {
+            return Ok(false);
+        };
+        let Ok(body) = serde_json::from_str::<EventBody>(&finish_json) else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            body,
+            EventBody::WorkFinished {
+                attestation: Some(_),
+                ..
+            }
+        ))
+    }
+
     /// Shifts persisted wall-clock deadlines and idle-wait anchors forward after host sleep so
     /// lid-close pauses do not trigger false timeouts on the first post-wake reconciliation tick.
     pub fn shift_active_deadlines_after_sleep(

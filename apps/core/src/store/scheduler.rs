@@ -4899,13 +4899,16 @@ impl Store {
     }
 
     /// Admits a previously claimed schedule slot after its local precheck passed, re-verifying
-    /// that the schedule was not paused or removed while the precheck command was running.
+    /// that the schedule is still active, this Node still owns the conversation, and this Node
+    /// holds the schedule claim for `(conversation, schedule_id, slot_ms)`.
     pub fn admit_prechecked_schedule(
         &mut self,
         network: &str,
         conversation: &str,
         schedule_id: &str,
+        slot_ms: i64,
         trigger: &str,
+        local_id: &str,
     ) -> Result<bool> {
         let tx = self
             .connection
@@ -4914,7 +4917,16 @@ impl Store {
             .into_iter()
             .find(|entry| entry.schedule_id == schedule_id)
             .is_some_and(|entry| entry.schedule.enabled);
-        if !active {
+        let still_owner = conversation_from(&tx, network, conversation)?
+            .is_some_and(|c| c.owner.as_deref() == Some(local_id));
+        let claim_author: Option<String> = tx
+            .query_row(
+                "SELECT author FROM schedule_claims WHERE network_id=? AND conversation_id=? AND schedule_id=? AND slot_ms=?",
+                params![network, conversation, schedule_id, slot_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if !active || !still_owner || claim_author.as_deref() != Some(local_id) {
             tx.commit()?;
             return Ok(false);
         }

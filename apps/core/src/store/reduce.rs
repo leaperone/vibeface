@@ -135,16 +135,8 @@ pub(crate) fn apply(
                 params![network, scope, bot_id, name, instructions, project.as_ref().map(serde_json::to_string).transpose()?, hash, rank, cause.as_ref().map(serde_json::to_string).transpose()?],
             )?;
         }
-        EventBody::WorkspaceCommanded { command, .. } => {
+        EventBody::WorkspaceCommanded { .. } => {
             super::workspace::apply_projection(connection, network, hash, event, rank)?;
-            super::work_journal::record_workspace_command(
-                connection,
-                network,
-                scope,
-                command,
-                rank,
-                event.created_at_ms,
-            )?;
         }
         EventBody::InputPosted {
             message_id,
@@ -223,11 +215,18 @@ pub(crate) fn apply(
                 super::workspace::refresh_reply_targets(connection, network, scope, &previous)?;
             }
         }
-        EventBody::WorkDispatched { work_id, .. } => {
+        EventBody::WorkDispatched {
+            work_id, isolation, ..
+        } => {
             connection.execute(
                 "INSERT INTO works(network_id,work_id,conversation_id,target_node,dispatch,dispatch_rank) VALUES(?,?,?,?,?,?) ON CONFLICT(network_id,work_id) DO UPDATE SET target_node=excluded.target_node,dispatch=excluded.dispatch,dispatch_rank=excluded.dispatch_rank WHERE dispatch_rank IS NULL OR excluded.dispatch_rank<dispatch_rank",
                 params![network, work_id, scope, event.author, serde_json::to_string(&event.body)?, rank],
             )?;
+            if let Some(WorkIsolation::Worktree { branch, .. }) = isolation {
+                super::work_journal::attach_work_branch(
+                    connection, network, scope, work_id, branch,
+                )?;
+            }
         }
         EventBody::WorkProgress {
             subagent: Some(_), ..
@@ -288,13 +287,15 @@ pub(crate) fn apply(
             )?;
             super::work_journal::record_work_finished(
                 connection,
-                network,
-                scope,
-                work_id,
-                *outcome,
-                result_text,
-                &finish_rank,
-                event.created_at_ms,
+                super::work_journal::WorkFinishedJournal {
+                    network,
+                    conversation_id: scope,
+                    work_id,
+                    outcome: *outcome,
+                    result_text,
+                    finish_rank: &finish_rank,
+                    recorded_at_ms: event.created_at_ms,
+                },
             )?;
             notify(
                 connection,

@@ -640,7 +640,7 @@ impl TurnAttempt {
                 "compiled stable instructions exceed the provider input limit"
             );
             let precheck_output = if job.kind == TriggerKind::Schedule {
-                node.take_precheck_output(&trigger)
+                node.take_precheck_output(trigger)
             } else {
                 None
             };

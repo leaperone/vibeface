@@ -804,6 +804,7 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
                 "browser takeover requires its running device"
             );
             ensure!(choices.len() <= 8, "at most 8 choices");
+            let has_action = choices.iter().any(|c| c.action.is_some());
             let mut recommended_count = 0usize;
             for (index, choice) in choices.iter().enumerate() {
                 ensure!(
@@ -821,8 +822,7 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
                 if choice.recommended {
                     recommended_count += 1;
                     ensure!(
-                        attention.kind != crate::model::AttentionKind::Approval
-                            && choice.action.is_none(),
+                        attention.kind != crate::model::AttentionKind::Approval && !has_action,
                         "approval cards cannot mark a recommended choice"
                     );
                 }

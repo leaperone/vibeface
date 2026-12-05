@@ -87,15 +87,65 @@ async fn is_git_ignored(repository: &Path, relative_path: &str) -> bool {
     )
 }
 
-fn canonical_inside_repo(repo_canonical: &Path, candidate: &Path) -> Option<PathBuf> {
-    let resolved = candidate.canonicalize().ok()?;
-    resolved.starts_with(repo_canonical).then_some(resolved)
+/// Validates that `rel` inside `repository` is not a symlink (nor traverses any symlink
+/// ancestor), resolves strictly inside `repo_canonical` (not equal to repo root), and never
+/// touches any `.git` segment after canonicalization.
+fn safe_source_inside_repo(repository: &Path, repo_canonical: &Path, rel: &str) -> Option<PathBuf> {
+    let mut current = repository.to_path_buf();
+    for segment in rel.split('/') {
+        current.push(segment);
+        let meta = std::fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let resolved = current.canonicalize().ok()?;
+    if !resolved.starts_with(repo_canonical) || resolved == repo_canonical {
+        return None;
+    }
+    let rel_resolved = resolved.strip_prefix(repo_canonical).ok()?;
+    for comp in rel_resolved.components() {
+        if comp
+            .as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        {
+            return None;
+        }
+    }
+    Some(resolved)
+}
+
+/// Ensures every parent directory between `worktree` and `rel` is a real directory (no symlink
+/// traversal outside `worktree_canonical`), creating missing intermediate directories as needed.
+fn ensure_safe_worktree_target_parent(
+    worktree: &Path,
+    worktree_canonical: &Path,
+    rel: &str,
+) -> Option<PathBuf> {
+    let segments: Vec<&str> = rel.split('/').collect();
+    let mut current = worktree.to_path_buf();
+    for &segment in &segments[..segments.len().saturating_sub(1)] {
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(_) => {
+                std::fs::create_dir(&current).ok()?;
+            }
+        }
+    }
+    let parent_canonical = current.canonicalize().ok()?;
+    if !parent_canonical.starts_with(worktree_canonical) {
+        return None;
+    }
+    Some(worktree.join(rel))
 }
 
 fn create_dir_link(src: &Path, dst: &Path) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(src, dst)?;
@@ -104,6 +154,22 @@ fn create_dir_link(src: &Path, dst: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         std::os::windows::fs::symlink_dir(src, dst)?;
+        Ok(())
+    }
+}
+
+fn remove_managed_symlink(link_path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if std::fs::remove_dir(link_path).is_ok() {
+            return Ok(());
+        }
+        std::fs::remove_file(link_path)?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(link_path)?;
         Ok(())
     }
 }
@@ -323,7 +389,9 @@ async fn materialize_worktree_dependencies(
     work_id: &str,
     settings: &config::WorktreeConfig,
 ) {
-    let Ok(repo_canonical) = repository.canonicalize() else {
+    let (Ok(repo_canonical), Ok(worktree_canonical)) =
+        (repository.canonicalize(), worktree.canonicalize())
+    else {
         return;
     };
     let mut managed_links = BTreeSet::new();
@@ -337,12 +405,14 @@ async fn materialize_worktree_dependencies(
         if !materialized.insert(rel.clone()) {
             continue;
         }
-        let src = repository.join(&rel);
-        let dst = worktree.join(&rel);
+        let Some(dst) = ensure_safe_worktree_target_parent(worktree, &worktree_canonical, &rel)
+        else {
+            continue;
+        };
         if std::fs::symlink_metadata(&dst).is_ok() {
             continue;
         }
-        let Some(canonical_src) = canonical_inside_repo(&repo_canonical, &src) else {
+        let Some(canonical_src) = safe_source_inside_repo(repository, &repo_canonical, &rel) else {
             continue;
         };
         if !canonical_src.is_dir() || !is_git_ignored(repository, &rel).await {
@@ -384,12 +454,14 @@ async fn materialize_worktree_dependencies(
         if !materialized.insert(rel.clone()) {
             continue;
         }
-        let src = repository.join(&rel);
-        let dst = worktree.join(&rel);
+        let Some(dst) = ensure_safe_worktree_target_parent(worktree, &worktree_canonical, &rel)
+        else {
+            continue;
+        };
         if std::fs::symlink_metadata(&dst).is_ok() {
             continue;
         }
-        let Some(canonical_src) = canonical_inside_repo(&repo_canonical, &src) else {
+        let Some(canonical_src) = safe_source_inside_repo(repository, &repo_canonical, &rel) else {
             continue;
         };
         if !is_git_ignored(repository, &rel).await {
@@ -427,17 +499,43 @@ fn load_managed_links(data_dir: &Path, work_id: &str) -> Vec<String> {
 
 fn is_verified_managed_symlink(
     repo_canonical: &Path,
+    worktree_canonical: &Path,
     worktree: &Path,
     rel: &str,
 ) -> Option<PathBuf> {
     let valid = config::validate_relative_worktree_path(rel).ok()?;
+    let segments: Vec<&str> = valid.split('/').collect();
+    let mut parent = worktree.to_path_buf();
+    for &segment in &segments[..segments.len().saturating_sub(1)] {
+        parent.push(segment);
+        let meta = std::fs::symlink_metadata(&parent).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    if !parent.canonicalize().ok()?.starts_with(worktree_canonical) {
+        return None;
+    }
     let target_path = worktree.join(&valid);
     let meta = std::fs::symlink_metadata(&target_path).ok()?;
     if !meta.file_type().is_symlink() {
         return None;
     }
     let resolved = target_path.canonicalize().ok()?;
-    resolved.starts_with(repo_canonical).then_some(target_path)
+    if !resolved.starts_with(repo_canonical) || resolved == repo_canonical {
+        return None;
+    }
+    let rel_resolved = resolved.strip_prefix(repo_canonical).ok()?;
+    for comp in rel_resolved.components() {
+        if comp
+            .as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        {
+            return None;
+        }
+    }
+    Some(target_path)
 }
 
 async fn git_dirty_entries(
@@ -644,16 +742,25 @@ impl Runtime {
                 .trim(),
         );
         let repo_canonical = repo_root.canonicalize()?;
+        let worktree_canonical = worktree.canonicalize()?;
 
         let net = network.to_owned();
         let wid = work_id.to_owned();
         let liveness = self
             .store
             .call("worktree.liveness", move |store| {
+                let attested_settlement = store.work_finish_is_attested(&net, &wid)?;
                 if let Some(run) = store.work_record(&wid)? {
+                    // User business settlement (Settled) never proves the underlying process exited (Destroyed).
+                    if attested_settlement {
+                        return Ok(ProcessLiveness::Unverified);
+                    }
                     return Ok(run.liveness());
                 }
                 if let Some(work) = store.work(&net, &wid)? {
+                    if attested_settlement {
+                        return Ok(ProcessLiveness::Unverified);
+                    }
                     return Ok(match work.outcome {
                         Some(outcome) if outcome.is_provably_destroyed() => {
                             ProcessLiveness::Destroyed
@@ -675,7 +782,10 @@ impl Runtime {
         }
         let managed_links: Vec<String> = load_managed_links(&self.data_dir, work_id)
             .into_iter()
-            .filter(|rel| is_verified_managed_symlink(&repo_canonical, &worktree, rel).is_some())
+            .filter(|rel| {
+                is_verified_managed_symlink(&repo_canonical, &worktree_canonical, &worktree, rel)
+                    .is_some()
+            })
             .collect();
         let ignored_set: BTreeSet<String> = managed_links.iter().cloned().collect();
         let dirty_entries = git_dirty_entries(&worktree, &ignored_set).await?;
@@ -728,13 +838,21 @@ impl Runtime {
                 .trim(),
         );
         let repo_canonical = repo_root.canonicalize()?;
+        let worktree_canonical = preflight.worktree.canonicalize()?;
 
         // Unlink only verified managed symlinks before removing the worktree checkout.
         for rel in &preflight.managed_links {
-            if let Some(link_path) =
-                is_verified_managed_symlink(&repo_canonical, &preflight.worktree, rel)
-            {
-                let _ = std::fs::remove_file(&link_path);
+            if let Some(link_path) = is_verified_managed_symlink(
+                &repo_canonical,
+                &worktree_canonical,
+                &preflight.worktree,
+                rel,
+            ) {
+                remove_managed_symlink(&link_path).with_context(|| {
+                    format!(
+                        "failed to unlink managed shared directory {rel:?} before worktree removal"
+                    )
+                })?;
             }
         }
         let wt_str = preflight

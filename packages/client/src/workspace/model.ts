@@ -926,11 +926,18 @@ function parseAttention(value: unknown): NonNullable<Question['attention']> {
 function question(value: unknown): Question {
   const data = record(value)
   const bot = data.bot == null ? null : record(data.bot), answer = data.answer == null ? null : record(data.answer)
+  const attention = data.attention == null ? undefined : parseAttention(data.attention)
+  const choices = list(data.choices ?? []).map(questionChoice)
+  const recommendedCount = choices.filter((choice) => choice.recommended).length
+  if (recommendedCount > 1) throw new Error('问题选项最多只能有一项推荐。')
+  if (recommendedCount > 0 && (attention?.kind === 'approval' || choices.some((choice) => choice.action != null))) {
+    throw new Error('审批卡片不能标记推荐选项。')
+  }
   return {
     question_id: text(data.question_id), conversation_id: text(data.conversation_id), ...(data.target == null ? {} : { target: parseInputTarget(data.target) }),
     bot: bot && { bot_id: text(bot.bot_id), name: text(bot.name) },
-    severity: severity(data.severity), attention: data.attention == null ? undefined : parseAttention(data.attention), text: text(data.text),
-    choices: list(data.choices ?? []).map(questionChoice),
+    severity: severity(data.severity), attention, text: text(data.text),
+    choices,
     about: subject(data.about), author: text(data.author), created_at_ms: number(data.created_at_ms),
     answer: answer && { message_id: text(answer.message_id), text: text(answer.text), author: text(answer.author), created_at_ms: number(answer.created_at_ms) },
     closed: data.closed == null ? null : closeReason(data.closed),
@@ -945,7 +952,10 @@ function questionChoice(value: unknown): QuestionChoice {
   }
   const description = optionalText(data.description)
   if (description) choice.description = description
-  if (data.recommended === true) choice.recommended = true
+  if (data.recommended != null) {
+    if (typeof data.recommended !== 'boolean') throw new Error('问题选项的推荐标记无法识别。')
+    if (data.recommended) choice.recommended = true
+  }
   if (data.risk != null) {
     if (data.risk !== 'low' && data.risk !== 'medium' && data.risk !== 'high') throw new Error('问题选项的风险等级无法识别。')
     choice.risk = data.risk
