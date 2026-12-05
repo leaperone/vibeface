@@ -84,7 +84,14 @@ impl Desktop {
                         .selected_bot()
                         .map(|bot| bot.bot_id.as_str())
                         .unwrap_or_default()
-                    && (task.waiting_reason.is_some() || task.state == "waiting_user")
+                    && matches!(
+                        task.state.as_str(),
+                        "waiting_user"
+                            | "needs_reconciliation"
+                            | "failed"
+                            | "rejected"
+                            | "dispatch_rejected"
+                    )
             })
             .count();
         let marked = self
@@ -103,9 +110,7 @@ impl Desktop {
                 })
                 .count()
             + task_attention;
-        let marked = marked
-            + self.snapshot.conversation.checks.len()
-            + self.snapshot.conversation.scheduler.unanswered.len();
+        let marked = marked + self.snapshot.conversation.checks.len();
         let running = self
             .snapshot
             .conversation
@@ -149,7 +154,7 @@ impl Desktop {
                     ),
             );
         let mut content = div().flex().flex_col().gap_4().p_4();
-        if !self.snapshot.online || !self.snapshot.synced {
+        if self.snapshot.online && !self.snapshot.synced {
             content = content.child(
                 div()
                     .text_sm()
@@ -165,14 +170,19 @@ impl Desktop {
                     .flex_col()
                     .gap_1()
                     .child(div().text_sm().child("负责设备"))
-                    .child(
-                        div().text_sm().text_color(self.palette().muted).child(
-                            identity
-                                .owner
-                                .clone()
-                                .unwrap_or_else(|| "负责设备未知".into()),
-                        ),
-                    ),
+                    .child(div().text_sm().text_color(self.palette().muted).child(
+                        match identity.owner.as_deref().and_then(|owner| {
+                            self.snapshot
+                                .nodes
+                                .iter()
+                                .find(|node| node.device_id == owner)
+                        }) {
+                            Some(node) if node.local => "由本机负责".into(),
+                            Some(node) if node.online => format!("{} · 负责设备可达", node.name),
+                            Some(node) => format!("{} · 负责设备不可达，状态未知", node.name),
+                            None => "负责设备未知".into(),
+                        },
+                    )),
             );
             let owner_offline = identity
                 .owner
@@ -185,11 +195,18 @@ impl Desktop {
                 })
                 .is_some_and(|node| !node.online);
             if owner_offline
+                && identity.owner.as_deref()
+                    != self
+                        .snapshot
+                        .nodes
+                        .iter()
+                        .find(|node| node.local)
+                        .map(|node| node.device_id.as_str())
                 && self
                     .snapshot
                     .nodes
                     .iter()
-                    .any(|node| node.local && node.online)
+                    .any(|node| node.local && node.online && !node.revoked)
                 && let Some(conversation_id) = self.conversation_id()
             {
                 content = content.child(
@@ -327,6 +344,28 @@ impl Desktop {
             }
             content = content.child(rows);
         }
+        if !conversation.changes.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child("最近改动"));
+            for change in &conversation.changes {
+                let label = match &change.change {
+                    crate::views::history::BotChange::Profile { .. } => "Bot 配置变更",
+                    crate::views::history::BotChange::Skill { .. } => "技能变更",
+                    crate::views::history::BotChange::Schedule { .. } => "计划变更",
+                    crate::views::history::BotChange::Memory { .. } => "记忆变更",
+                };
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!("{label} · {}", change.created_at_ms)),
+                );
+            }
+            content = content.child(rows);
+        }
         if running > 0 {
             content = content.child(
                 div()
@@ -351,13 +390,15 @@ impl Desktop {
                 .child(div().text_sm().child("后台工作"));
             rows = rows.child(
                 Button::new("toggle-background-details")
-                    .label(if self.activity_unfolded {
+                    .label(if self.activity_unfolded.contains("__jobs__") {
                         "收起"
                     } else {
                         "展开"
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.activity_unfolded = !this.activity_unfolded;
+                        if !this.activity_unfolded.remove("__jobs__") {
+                            this.activity_unfolded.insert("__jobs__".into());
+                        }
                         cx.notify();
                     })),
             );
@@ -433,7 +474,7 @@ impl Desktop {
                     .as_ref()
                     .map(|value| format!(" · 能力 {value}"))
                     .unwrap_or_default();
-                if self.activity_unfolded {
+                if self.activity_unfolded.contains("__jobs__") {
                     rows = rows.child(div().text_sm().text_color(self.palette().muted).child(
                         format!(
                             "{} · {}{}{}{}{}{}{}{}{}{}",
@@ -509,20 +550,23 @@ impl Desktop {
                                 "toggle-request-{}",
                                 run.message_id
                             )))
-                            .label(if self.activity_unfolded {
+                            .label(if self.activity_unfolded.contains(&run.message_id) {
                                 "收起"
                             } else {
                                 "展开"
                             })
-                            .on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.activity_unfolded = !this.activity_unfolded;
+                            .on_click({
+                                let run_id = run.message_id.clone();
+                                cx.listener(move |this, _, _, cx| {
+                                    if !this.activity_unfolded.remove(&run_id) {
+                                        this.activity_unfolded.insert(run_id.clone());
+                                    }
                                     cx.notify();
-                                },
-                            )),
+                                })
+                            }),
                         ),
                 );
-                if self.activity_unfolded {
+                if self.activity_unfolded.contains(&run.message_id) {
                     for work in &run.works {
                         row = row.child(
                             div()
@@ -568,11 +612,17 @@ impl Desktop {
                 .child(div().text_sm().child("未等到回复"));
             let ids = conversation.scheduler.unanswered.clone();
             for id in &ids {
+                let text = conversation
+                    .messages
+                    .iter()
+                    .find(|message| &message.message_id == id)
+                    .map(|message| message.text.as_str())
+                    .unwrap_or(id.as_str());
                 rows = rows.child(
                     div()
                         .text_sm()
                         .text_color(self.palette().muted)
-                        .child(format!("消息未等到回复 · {id}")),
+                        .child(format!("消息未等到回复 · {text}")),
                 );
             }
             let conversation_id = self.conversation_id().unwrap_or_default();
@@ -924,9 +974,6 @@ impl Desktop {
         );
         let mut cards = div().flex().flex_col().gap_2().px_6().py_2();
         for question in questions {
-            if !crate::views::questions::question_open(question) {
-                continue;
-            }
             let mut card = div()
                 .flex()
                 .flex_col()
@@ -939,6 +986,14 @@ impl Desktop {
                 } else {
                     question.title.clone()
                 });
+            if let Some(answer) = &question.answer {
+                card = card.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!("已回答 · {answer}")),
+                );
+            }
             for choice in &question.choices {
                 let conversation_id = question.conversation_id.clone();
                 let question_id = question.question_id.clone();
@@ -1467,10 +1522,11 @@ impl Desktop {
                 .and_then(|bot| bot.project.as_ref())
                 .is_some(),
             !self.attachments.is_empty(),
-            self.snapshot.online,
+            prompt::bot_can_send(&self.snapshot.nodes),
         );
         let empty = self.composer.read(cx).value().trim().is_empty() && self.attachments.is_empty();
-        let first_use = empty && self.timeline.message(0).is_none() && !self.first_cooperation_seen;
+        let first_use =
+            empty && self.timeline.message(0).is_none() && self.first_cooperation_visible;
         let composer = div()
             .flex()
             .flex_col()

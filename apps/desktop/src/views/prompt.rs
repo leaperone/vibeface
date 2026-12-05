@@ -20,12 +20,15 @@ pub fn prompt_intent(text: &str) -> InputIntent {
                 .next()
                 .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '：' | ':' | '，' | ','))
     });
-    let english = lower.strip_prefix("new task").is_some_and(|rest| {
-        rest.is_empty()
-            || rest
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '：' | ':' | '，' | ','))
+    let english = lower.strip_prefix("new").is_some_and(|rest| {
+        let suffix = rest.trim_start();
+        suffix.strip_prefix("task").is_some_and(|tail| {
+            tail.is_empty()
+                || tail
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '：' | ':' | '，' | ','))
+        })
     });
     if chinese || english {
         InputIntent::NewTask
@@ -62,6 +65,10 @@ pub fn starter_examples(project: bool, attachments: bool, can_run: bool) -> Vec<
     values
 }
 
+pub fn bot_can_send(nodes: &[crate::ui::Node]) -> bool {
+    nodes.iter().any(|node| !node.revoked && node.online)
+}
+
 pub fn can_choose_starter(text: &str, attachments: bool) -> bool {
     text.trim().is_empty() && !attachments
 }
@@ -84,6 +91,7 @@ mod tests {
     fn prompt_prefix_matches_web() {
         assert_eq!(prompt_intent(" 新任务：整理"), InputIntent::NewTask);
         assert_eq!(prompt_intent("new task, write it"), InputIntent::NewTask);
+        assert_eq!(prompt_intent("new   task:整理"), InputIntent::NewTask);
         assert_eq!(prompt_intent("新任务名词"), InputIntent::Continue);
         assert_eq!(prompt_intent("继续整理"), InputIntent::Continue);
     }

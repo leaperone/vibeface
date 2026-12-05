@@ -112,6 +112,8 @@ pub struct Message {
     pub status: Option<String>,
     #[serde(default)]
     pub merged: Option<String>,
+    #[serde(default)]
+    pub answers: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Work {
@@ -119,6 +121,8 @@ pub struct Work {
     pub source_events: Vec<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    #[serde(default)]
+    pub thread: Option<String>,
     #[serde(default)]
     pub turn_id: Option<String>,
     #[serde(default)]

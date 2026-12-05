@@ -106,8 +106,9 @@ pub struct Desktop {
     draft_revision: u64,
     pub(crate) presence_timer: Option<gpui_kit::Task<()>>,
     pub(crate) activity_open: bool,
-    pub(crate) activity_unfolded: bool,
+    pub(crate) activity_unfolded: std::collections::HashSet<String>,
     pub(crate) first_cooperation_seen: bool,
+    pub(crate) first_cooperation_visible: bool,
     pub(crate) memory_preference: Option<MemoryPreferenceDraft>,
 }
 impl Desktop {
@@ -260,8 +261,9 @@ impl Desktop {
             draft_revision: 0,
             presence_timer: None,
             activity_open: false,
-            activity_unfolded: false,
+            activity_unfolded: std::collections::HashSet::new(),
             first_cooperation_seen: false,
+            first_cooperation_visible: false,
             memory_preference: None,
         }
     }
@@ -372,6 +374,8 @@ impl Desktop {
                 let history_scope_changed = self.snapshot.generation != snapshot.generation;
                 self.snapshot = snapshot;
                 self.first_cooperation_seen = self.current_first_cooperation_seen();
+                self.first_cooperation_visible = self.first_cooperation_eligible();
+                self.persist_first_cooperation_visibility();
                 self.restore_loaded_draft(window, cx);
                 if changed || history_scope_changed {
                     self.prepare_history_list();
@@ -432,6 +436,8 @@ impl Desktop {
                             this.update(cx, |this, cx| {
                                 this.draft_store = store;
                                 this.first_cooperation_seen = this.current_first_cooperation_seen();
+                                this.first_cooperation_visible = this.first_cooperation_eligible();
+                                this.persist_first_cooperation_visibility();
                                 if this.composer_revision == 0
                                     && this.composer.read(cx).value().is_empty()
                                     && let Some(key) = this.draft_key()
@@ -638,6 +644,39 @@ impl Desktop {
     fn current_first_cooperation_seen(&self) -> bool {
         self.first_cooperation_key()
             .is_some_and(|key| self.draft_store.first_cooperation_seen(&key))
+    }
+
+    fn first_cooperation_eligible(&self) -> bool {
+        self.selected_conversation_loaded()
+            && self.snapshot.conversation.messages.is_empty()
+            && self.snapshot.conversation.questions.is_empty()
+            && self
+                .snapshot
+                .conversation
+                .history
+                .get("messages")
+                .is_none_or(|coverage| coverage.complete)
+            && self.selected_target.is_none()
+    }
+
+    fn persist_first_cooperation_visibility(&mut self) {
+        if !self.first_cooperation_eligible() || self.first_cooperation_seen {
+            return;
+        }
+        let Some(key) = self.first_cooperation_key() else {
+            return;
+        };
+        if self.draft_store.mark_first_cooperation_seen(key) {
+            self.first_cooperation_seen = true;
+            if let Some(directory) = self.draft_dir.clone() {
+                let store = self.draft_store.clone();
+                let _ = std::thread::Builder::new()
+                    .name("desktop-cooperation-visible-save".into())
+                    .spawn(move || {
+                        let _ = store.save(&directory);
+                    });
+            }
+        }
     }
 
     pub(crate) fn dismiss_first_cooperation(&mut self, cx: &mut Context<Self>) {
@@ -865,7 +904,7 @@ impl Desktop {
         match &route {
             Route::Chat(id) => {
                 self.activity_open = false;
-                self.activity_unfolded = false;
+                self.activity_unfolded.clear();
                 let rows = if self
                     .snapshot
                     .conversation
@@ -882,6 +921,8 @@ impl Desktop {
                 self.timeline.replace(rows, cx);
                 self.selected = Some(id.clone());
                 self.first_cooperation_seen = self.current_first_cooperation_seen();
+                self.first_cooperation_visible = self.first_cooperation_eligible();
+                self.persist_first_cooperation_visibility();
                 self.attachment_scope = Some(id.clone());
                 self.attachments.clear();
                 self.send(Command::SelectAttachmentScope(id.clone()), cx);
