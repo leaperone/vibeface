@@ -68,7 +68,6 @@ struct WorkFirstInput {
     network: String,
     work: WorkSpec,
     session: String,
-    thread: Option<String>,
 }
 
 /// A turn running in this process, keyed by its ACP session ID.
@@ -112,6 +111,7 @@ enum ReceiptStatus {
     Completed,
     Failed,
     Interrupted,
+    Uncertain,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -165,6 +165,9 @@ struct Process {
     child: PipedChild,
     processes: Arc<Processes>,
     rpc: Arc<AcpRpc>,
+    /// Gates forwarding notifications into `events` so `session/load` history replay is discarded
+    /// during setup without overflowing the bounded queue or polluting the next turn.
+    accept_events: Arc<AtomicBool>,
     /// Notifications (`session/update`) and server-to-client requests (`session/request_permission`).
     events: transport::JsonReceiver,
     output: tokio::task::JoinHandle<()>,
@@ -275,13 +278,13 @@ fn is_session_missing_error(message: &str) -> bool {
     lower.contains("session not found") || lower.contains("failed to rebuild agent")
 }
 
-/// Detects mid-turn fatal or quota notices that Antigravity prints as `agent_message_chunk`
-/// text before closing the turn with `stopReason: "end_turn"`.
+/// Detects standalone mid-turn fatal or quota notice lines that Antigravity prints as
+/// `agent_message_chunk` text before closing the turn with `stopReason: "end_turn"`.
 pub(crate) fn fatal_notice(text: &str) -> Option<ExecFailure> {
-    let patterns = [
+    let prefixes = [
         ("⚠ UNAUTHENTICATED", FailureKind::AuthFailed),
-        ("API key not valid", FailureKind::AuthFailed),
         ("⚠ agent executor error:", FailureKind::Unknown),
+        ("API key not valid", FailureKind::AuthFailed),
         ("Agent execution error:", FailureKind::Unknown),
         ("Failed to rebuild agent:", FailureKind::Unknown),
         ("Individual quota reached", FailureKind::Quota),
@@ -289,9 +292,13 @@ pub(crate) fn fatal_notice(text: &str) -> Option<ExecFailure> {
         ("You have exhausted your capacity", FailureKind::Quota),
         ("RESOURCE_EXHAUSTED", FailureKind::Quota),
     ];
-    for (needle, kind) in patterns {
-        if text.contains(needle) {
-            return Some(failure(text.trim(), kind));
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let unprefixed = trimmed.strip_prefix("⚠ ").unwrap_or(trimmed);
+        for (prefix, kind) in prefixes {
+            if trimmed.starts_with(prefix) || unprefixed.starts_with(prefix) {
+                return Some(failure(bounded(trimmed, 512), kind));
+            }
         }
     }
     None
@@ -746,16 +753,17 @@ impl AcpRpc {
         }
     }
 
-    /// Sends `session/prompt` and returns the oneshot receiver for its final JSON-RPC response.
-    /// The caller holds `PendingReply` alive until the response arrives or the turn is abandoned.
+    /// Sends `session/prompt` and returns the guard and oneshot receiver for its final JSON-RPC
+    /// response. Holding `PendingReply` from insertion ensures a dropped future never leaks a
+    /// waiting slot.
     async fn start_prompt(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         prompt_blocks: Vec<Value>,
         cancel: &watch::Receiver<bool>,
         first_input: Option<&WorkFirstInput>,
         prompt_written: &AtomicBool,
-    ) -> Result<(String, oneshot::Receiver<transport::HeldJson>), RpcReply> {
+    ) -> Result<(PendingReply, oneshot::Receiver<transport::HeldJson>), RpcReply> {
         let id = self.next.fetch_add(1, Relaxed);
         let id_key = id.to_string();
         let frame = json!({
@@ -787,11 +795,12 @@ impl AcpRpc {
             }
             None => return Err(RpcReply::Unsent),
         }
+        let pending = PendingReply {
+            rpc: self.clone(),
+            id: id_key,
+        };
         let mut stdin = self.stdin.lock().await;
         let mut bytes = transport::json(&held.value, transport::FRAME_BYTES).map_err(|error| {
-            if let Some(waiting) = lock(&self.waiting).as_mut() {
-                waiting.remove(&id_key);
-            }
             RpcReply::Error {
                 code: None,
                 message: error.to_string(),
@@ -799,66 +808,42 @@ impl AcpRpc {
         })?;
         bytes.push(b'\n');
         if *cancel.borrow() {
-            if let Some(waiting) = lock(&self.waiting).as_mut() {
-                waiting.remove(&id_key);
-            }
             return Err(RpcReply::Error {
                 code: None,
                 message: "stopped before Antigravity took the prompt".into(),
             });
         }
         if stdin.is_none() {
-            if let Some(waiting) = lock(&self.waiting).as_mut() {
-                waiting.remove(&id_key);
-            }
             return Err(RpcReply::Unsent);
         }
         let _lease = match first_input {
             Some(work) => Some(
                 work.node
-                    .work_first_input_lease(
-                        &work.network,
-                        &work.work,
-                        work.thread.as_deref().unwrap_or(&work.session),
-                    )
+                    .work_first_input_lease(&work.network, &work.work, &work.session)
                     .await
-                    .map_err(|error| {
-                        if let Some(waiting) = lock(&self.waiting).as_mut() {
-                            waiting.remove(&id_key);
-                        }
-                        RpcReply::Error {
-                            code: None,
-                            message: format!("{error:#}"),
-                        }
+                    .map_err(|error| RpcReply::Error {
+                        code: None,
+                        message: format!("{error:#}"),
                     })?,
             ),
             None => None,
         };
         if *cancel.borrow() {
-            if let Some(waiting) = lock(&self.waiting).as_mut() {
-                waiting.remove(&id_key);
-            }
             return Err(RpcReply::Error {
                 code: None,
                 message: "stopped before Antigravity took the prompt".into(),
             });
         }
         let write_started = AtomicBool::new(false);
-        if let Err(err) = write_frame(
+        write_frame(
             &mut stdin,
             &self.waiting,
             &bytes,
             &write_started,
             Some(prompt_written),
         )
-        .await
-        {
-            if let Some(waiting) = lock(&self.waiting).as_mut() {
-                waiting.remove(&id_key);
-            }
-            return Err(err);
-        }
-        Ok((id_key, answer))
+        .await?;
+        Ok((pending, answer))
     }
 
     async fn notify(&self, method: &str, params: Value) -> bool {
@@ -886,6 +871,7 @@ impl AcpRpc {
 async fn read_output(
     stdout: impl tokio::io::AsyncRead + Unpin,
     rpc: Arc<AcpRpc>,
+    accept_events: Arc<AtomicBool>,
     events: transport::JsonSender,
 ) {
     let mut lines =
@@ -905,6 +891,9 @@ async fn read_output(
                 if let Some(waiting) = waiting {
                     let _ = waiting.send(rpc.responses.try_hold(message)?);
                 }
+                continue;
+            }
+            if !accept_events.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
             events.try_send(message)?;
@@ -951,24 +940,43 @@ impl Process {
             commands: transport::JsonBudget::new(transport::QUEUE_BYTES),
             next: AtomicU64::new(1),
         });
+        let accept_events = Arc::new(AtomicBool::new(false));
         let (sender, events) =
             transport::json_channel(transport::QUEUE_ITEMS, transport::QUEUE_BYTES);
-        let output = tokio::spawn(read_output(stdout, rpc.clone(), sender));
+        let output = tokio::spawn(read_output(
+            stdout,
+            rpc.clone(),
+            accept_events.clone(),
+            sender,
+        ));
         Ok(Self {
             child,
             processes: processes.clone(),
             rpc,
+            accept_events,
             events,
             output,
         })
     }
 
-    async fn end(mut self) -> String {
+    fn begin_turn_events(&mut self) {
+        self.accept_events
+            .store(true, std::sync::atomic::Ordering::Release);
+        while self.events.try_recv().is_ok() {}
+    }
+
+    async fn finish_and_end(mut self) -> (bool, String) {
         self.rpc.stdin.lock().await.take();
-        if self.child.finish(Duration::from_secs(5)).await {
+        let exited = self.child.finish(Duration::from_secs(5)).await;
+        if exited {
             self.processes.forget(self.child.token());
         }
-        self.child.stderr(Duration::from_secs(1)).await
+        let tail = self.child.stderr(Duration::from_secs(1)).await;
+        (exited, tail)
+    }
+
+    async fn end(self) -> String {
+        self.finish_and_end().await.1
     }
 
     async fn initialize(&self) -> Result<Capabilities, ExecFailure> {
@@ -1438,11 +1446,14 @@ impl Antigravity {
         if native_turn.is_some_and(|turn| turn != receipt.turn_id) {
             return Ok(Probe::Missing);
         }
-        Ok(self.probe_from_receipt(&receipt))
+        match receipt.status {
+            ReceiptStatus::Sending | ReceiptStatus::Uncertain => Ok(Probe::Missing),
+            _ => self.probe_from_receipt(&receipt),
+        }
     }
 
-    fn probe_from_receipt(&self, receipt: &TurnReceipt) -> Probe {
-        match receipt.status {
+    fn probe_from_receipt(&self, receipt: &TurnReceipt) -> Result<Probe> {
+        Ok(match receipt.status {
             ReceiptStatus::Completed => Probe::Terminal {
                 turn_id: receipt.turn_id.clone(),
                 status: TurnStatus::Completed,
@@ -1461,14 +1472,15 @@ impl Antigravity {
                 text: receipt.text.clone(),
                 error: receipt.error.clone(),
             },
+            ReceiptStatus::Uncertain => Probe::Missing,
             ReceiptStatus::Sending => {
-                if self.live_turn(&receipt.session, &receipt.turn_id).is_some()
-                    || self.processes.tracked(&receipt.tree)
-                {
+                if self.live_turn(&receipt.session, &receipt.turn_id).is_some() {
                     Probe::Running {
                         turn_id: receipt.turn_id.clone(),
                         epoch: 0,
                     }
+                } else if self.processes.tracked(&receipt.tree) {
+                    bail!("Antigravity may still take the prompt");
                 } else {
                     Probe::NotStarted
                 }
@@ -1493,7 +1505,7 @@ impl Antigravity {
                     }
                 }
             }
-        }
+        })
     }
 
     /// One Bot coordination turn on Antigravity ACP.
@@ -1662,12 +1674,40 @@ impl Antigravity {
 
         report.enter(ProviderStage::TurnStart);
         report.set_start(StartEvidence::Unknown);
+        process.begin_turn_events();
         let prompt_written = AtomicBool::new(false);
-        let started = process
-            .rpc
-            .start_prompt(&session, prompt_blocks, &cancel, None, &prompt_written)
-            .await;
-        let (prompt_id, mut prompt_answer) = match started {
+        let write_cancel = cancel.clone();
+        let started = tokio::select! {
+            biased;
+            _ = agent::wait_for_cancel(&mut cancel) => {
+                if prompt_written.load(Relaxed) {
+                    Err(RpcReply::Lost)
+                } else {
+                    Err(RpcReply::Error {
+                        code: None,
+                        message: "stopped before Antigravity took the prompt".into(),
+                    })
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                if prompt_written.load(Relaxed) {
+                    Err(RpcReply::Lost)
+                } else {
+                    Err(RpcReply::Error {
+                        code: None,
+                        message: "Antigravity management timed out before taking the prompt".into(),
+                    })
+                }
+            }
+            result = process.rpc.start_prompt(
+                &session,
+                prompt_blocks,
+                &write_cancel,
+                None,
+                &prompt_written,
+            ) => result,
+        };
+        let (_pending_prompt, mut prompt_answer) = match started {
             Ok(started) => started,
             Err(RpcReply::Error { message, .. }) => {
                 report.set_start(StartEvidence::NotStarted);
@@ -1711,10 +1751,6 @@ impl Antigravity {
                     ),
                 ));
             }
-        };
-        let _pending_prompt = PendingReply {
-            rpc: process.rpc.clone(),
-            id: prompt_id,
         };
         report.set_start(StartEvidence::Started);
 
@@ -1897,33 +1933,38 @@ impl Antigravity {
             }
         };
 
+        let tree = process.child.token().to_owned();
+        drop(live);
+        let (exited, _tail) = process.finish_and_end().await;
+
         if let Some(key) = &receipt_key {
             let receipt = match &outcome {
                 Ok(text) => TurnReceipt {
                     session: session.clone(),
                     turn_id: turn_id.clone(),
-                    tree: process.child.token().to_owned(),
+                    tree,
                     status: ReceiptStatus::Completed,
                     text: report.redact_text(text.clone()),
                     error: None,
                 },
                 Err(err) => {
                     let (status, failure) = match err.downcast_ref::<ManagerError>() {
+                        Some(m) if m.uncertain() || !exited => {
+                            (ReceiptStatus::Uncertain, Some(m.failure.clone()))
+                        }
                         Some(m) if m.cancelled() => {
                             (ReceiptStatus::Interrupted, Some(m.failure.clone()))
                         }
-                        Some(m) if !m.uncertain() => {
-                            (ReceiptStatus::Failed, Some(m.failure.clone()))
-                        }
-                        _ => (
-                            ReceiptStatus::Interrupted,
+                        Some(m) => (ReceiptStatus::Failed, Some(m.failure.clone())),
+                        None => (
+                            ReceiptStatus::Uncertain,
                             Some(ExecFailure::new(FailureKind::Lost, err.to_string())),
                         ),
                     };
                     TurnReceipt {
                         session: session.clone(),
                         turn_id: turn_id.clone(),
-                        tree: process.child.token().to_owned(),
+                        tree,
                         status,
                         text: report.redact_text(seen.final_text()),
                         error: failure,
@@ -1933,8 +1974,6 @@ impl Antigravity {
             let _ = self.write_receipt(key, &receipt);
         }
 
-        drop(live);
-        process.end().await;
         Ok(AgentResult {
             session_id: Some(session),
             output: report.redact_text(outcome?),
@@ -2019,22 +2058,21 @@ impl Antigravity {
             .await;
         }
 
-        if !matches!(origin, SessionOpen::Resume { .. }) {
-            if let Err(error) = node
+        if !matches!(origin, SessionOpen::Resume { .. })
+            && let Err(error) = node
                 .signal_work(
                     &network,
                     &work.work_id,
                     Signal::ThreadCreated(session.clone()),
                 )
                 .await
-            {
-                process.end().await;
-                return send(Report::Signal(Signal::StartRejected(ExecFailure::new(
-                    FailureKind::Unknown,
-                    format!("record Antigravity thread: {error:#}"),
-                ))))
-                .await;
-            }
+        {
+            process.end().await;
+            return send(Report::Signal(Signal::StartRejected(ExecFailure::new(
+                FailureKind::Unknown,
+                format!("record Antigravity thread: {error:#}"),
+            ))))
+            .await;
         }
 
         let turn_id = uuid::Uuid::new_v4().to_string();
@@ -2061,24 +2099,31 @@ impl Antigravity {
             network: network.clone(),
             work: work.clone(),
             session: session.clone(),
-            thread: match &origin {
-                SessionOpen::Resume { session, .. } => Some(session.clone()),
-                SessionOpen::Fork { from } => Some(from.clone()),
-                SessionOpen::Fresh => None,
-            },
         };
+        process.begin_turn_events();
         let prompt_written = AtomicBool::new(false);
-        let started = process
-            .rpc
-            .start_prompt(
+        let write_cancel = cancel.clone();
+        let started = tokio::select! {
+            biased;
+            _ = agent::wait_for_cancel(&mut cancel) => {
+                if prompt_written.load(Relaxed) {
+                    Err(RpcReply::Lost)
+                } else {
+                    Err(RpcReply::Error {
+                        code: None,
+                        message: "stopped before Antigravity took the prompt".into(),
+                    })
+                }
+            }
+            result = process.rpc.start_prompt(
                 &session,
                 prompt_blocks,
-                &cancel,
+                &write_cancel,
                 Some(&first_input),
                 &prompt_written,
-            )
-            .await;
-        let (prompt_id, mut prompt_answer) = match started {
+            ) => result,
+        };
+        let (_pending_prompt, mut prompt_answer) = match started {
             Ok(started) => started,
             Err(RpcReply::Error { message, .. }) => {
                 let tail = process.end().await;
@@ -2103,10 +2148,6 @@ impl Antigravity {
                 process.end().await;
                 return send(Report::Probe).await;
             }
-        };
-        let _pending_prompt = PendingReply {
-            rpc: process.rpc.clone(),
-            id: prompt_id,
         };
 
         let _ = self.write_receipt(
@@ -2457,7 +2498,7 @@ impl Executor for Antigravity {
             let Some(receipt) = self.read_receipt(&format!("work:{}", work.work_id))? else {
                 return Ok(Probe::NotStarted);
             };
-            Ok(self.probe_from_receipt(&receipt))
+            self.probe_from_receipt(&receipt)
         })
     }
 
@@ -2507,9 +2548,12 @@ impl Executor for Antigravity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::manager::{ManagerConfig, Sdk, TurnBinding};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     fn temp_dir(name: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../.artifacts")
@@ -2518,6 +2562,7 @@ mod tests {
         dir.canonicalize().unwrap()
     }
 
+    #[cfg(unix)]
     fn write_fake_agy(dir: &Path, body: &str) -> PathBuf {
         let bin = dir.join("fake-agy");
         std::fs::write(&bin, format!("#!/usr/bin/env python3\n{body}\n")).unwrap();
@@ -2573,6 +2618,10 @@ mod tests {
         }));
         assert_eq!(seen.final_text(), "Hello world");
         assert!(seen.fatal_error.is_none());
+        assert!(
+            fatal_notice("In gRPC, status code RESOURCE_EXHAUSTED means rate limited.").is_none(),
+            "prose mentioning RESOURCE_EXHAUSTED mid-line must not trip fatal_notice"
+        );
 
         let mut quota_seen = Seen::default();
         quota_seen.apply(&json!({
@@ -2627,6 +2676,7 @@ mod tests {
         assert!(note.is_none());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn bot_turn_initializes_applies_model_and_effort_and_reconciles_receipt() -> Result<()> {
         let dir = temp_dir("bot-turn");
