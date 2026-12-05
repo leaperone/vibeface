@@ -26,6 +26,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use vibeface_protocol::valid_business_id;
 
 pub(crate) mod agent_tools;
+pub mod antigravity;
 mod bots;
 mod chat_controls;
 mod child_pipes;
@@ -431,6 +432,7 @@ pub struct Runtime {
     pub(crate) claude: claude::Claude,
     pub(crate) pi: Arc<pi::Pi>,
     pub(crate) opencode: Arc<opencode::Opencode>,
+    pub(crate) antigravity: Arc<antigravity::Antigravity>,
     progress_sequence: std::sync::atomic::AtomicU64,
     /// Attempts made and the next one's time for each held stop. Only pacing lives here: the
     /// stop and its deadline are stored, so a restart retries at once.
@@ -554,7 +556,12 @@ impl Runtime {
         } else {
             None
         };
-        for provider in [Provider::Codex, Provider::Claude, Provider::Cursor] {
+        for provider in [
+            Provider::Codex,
+            Provider::Claude,
+            Provider::Cursor,
+            Provider::Antigravity,
+        ] {
             let enabled = if provider == Provider::Codex {
                 local.switches.app_server_used(codex_agent)
             } else {
@@ -717,6 +724,7 @@ impl Runtime {
             claude,
             pi: Arc::new(pi::Pi::new(dir).await),
             opencode,
+            antigravity: Arc::new(antigravity::Antigravity::new(dir).await),
             progress_sequence: std::sync::atomic::AtomicU64::new(0),
             stop_retries: std::sync::Mutex::new(HashMap::new()),
             live_probe_at: std::sync::atomic::AtomicI64::new(now_ms()),
@@ -1123,6 +1131,7 @@ impl Runtime {
         self.claude.stop().await;
         self.pi.stop().await;
         self.opencode.stop().await;
+        self.antigravity.stop().await;
         if let Some(bridge) = self.cursor.get() {
             bridge.stop().await;
         }

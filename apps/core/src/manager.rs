@@ -145,6 +145,12 @@ pub enum Sdk {
         bin: PathBuf,
         launch: Option<Arc<crate::runtime::opencode::OpencodeLease>>,
     },
+    /// Each turn runs its own `agy acp --dangerously-skip-permissions` stdio process; see
+    /// `runtime::antigravity`.
+    Antigravity {
+        bin: PathBuf,
+        antigravity: Arc<crate::runtime::antigravity::Antigravity>,
+    },
 }
 
 impl Sdk {
@@ -155,6 +161,7 @@ impl Sdk {
             Sdk::Claude { .. } => crate::providers::Provider::Claude,
             Sdk::Pi { .. } => crate::providers::Provider::Pi,
             Sdk::Opencode { .. } => crate::providers::Provider::Opencode,
+            Sdk::Antigravity { .. } => crate::providers::Provider::Antigravity,
         }
     }
 }
@@ -226,7 +233,9 @@ impl ManagerConfig {
                     _ => json!({"mode":"direct","socket":socket}),
                 }
             }
-            Sdk::Claude { bin, .. } | Sdk::Pi { bin, .. } => json!({"bin":bin}),
+            Sdk::Claude { bin, .. } | Sdk::Pi { bin, .. } | Sdk::Antigravity { bin, .. } => {
+                json!({"bin":bin})
+            }
             Sdk::Opencode { bin, .. } => json!({"bin":bin}),
         };
         let environment_digest = crate::crypto::digest(&serde_json::to_vec(&self.provider_env)?);
@@ -456,6 +465,11 @@ where
         Sdk::Opencode { server, .. } => {
             server
                 .run_turn(&context, persist_session, cancel, progress)
+                .await
+        }
+        Sdk::Antigravity { bin, antigravity } => {
+            antigravity
+                .run_bot(&context, bin, persist_session, cancel, progress)
                 .await
         }
     }

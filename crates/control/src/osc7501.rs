@@ -224,6 +224,12 @@ pub fn infer_provider(app: Option<&str>) -> Provider {
         Provider::Opencode
     } else if normalized == "cursor" || normalized.starts_with("cursor-") || normalized == "agent" {
         Provider::Cursor
+    } else if normalized == "antigravity"
+        || normalized.starts_with("antigravity-")
+        || normalized.starts_with("antigravity_")
+        || normalized == "agy"
+    {
+        Provider::Antigravity
     } else {
         Provider::Codex
     }

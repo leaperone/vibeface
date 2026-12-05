@@ -365,6 +365,19 @@ impl Runtime {
                         }
                     }
                 }
+                Provider::Antigravity => match antigravity_probe(&input, &self.data_dir).await {
+                    Ok(observation) => {
+                        if observation.launchable {
+                            probe.launch = LaunchCheck::Launchable;
+                        }
+                        probe.authentication = observation.authentication;
+                        probe.catalog = observation.catalog;
+                        if observation.version.is_some() {
+                            probe.version = observation.version;
+                        }
+                    }
+                    Err(issue) => probe.launch = LaunchCheck::Failed { issue },
+                },
                 _ => {}
             }
         }
@@ -661,6 +674,207 @@ fn pi_model_catalog(data: &Value) -> Option<ModelCatalog> {
             })
         })
         .collect();
+    Some(ModelCatalog::Available {
+        models,
+        coverage: CatalogCoverage::Complete,
+    })
+}
+
+struct AntigravityObservation {
+    launchable: bool,
+    authentication: Authentication,
+    catalog: ModelCatalog,
+    version: Option<String>,
+}
+
+async fn antigravity_probe(
+    input: &ProbeInput,
+    fallback: &std::path::Path,
+) -> Result<AntigravityObservation, ProbeIssue> {
+    let mut agy_input = input.clone();
+    agy_input
+        .env
+        .entry("AGY_CLI_DISABLE_AUTO_UPDATE".into())
+        .or_insert_with(|| "true".into());
+    let cwd = agy_input
+        .manager
+        .as_ref()
+        .map_or(fallback, |manager| manager.workspace.as_path())
+        .to_string_lossy()
+        .into_owned();
+    let mut process = spawn_probe(
+        &agy_input,
+        fallback,
+        &["acp", "--dangerously-skip-permissions"],
+    )?;
+    let stderr = stderr_task(process.child.stderr.take());
+    let (Some(mut stdin), Some(stdout)) = (process.child.stdin.take(), process.child.stdout.take())
+    else {
+        drop(process);
+        let _ = finish_stderr(stderr).await;
+        return Err(ProbeIssue::new(ProbeStage::Launch, ProbeCode::LaunchFailed));
+    };
+    let stdout = stdout.take(OUTPUT_LIMIT + 1);
+    let mut stdout = BufReader::new(stdout);
+    let mut pending = false;
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false
+            },
+            "clientInfo": { "name": "zed", "version": "0.0.0" }
+        }
+    });
+    let list_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/list",
+        "params": { "cwd": cwd }
+    });
+    let mut total = 0usize;
+    let read_response =
+        async |stdout: &mut BufReader<tokio::io::Take<tokio::process::ChildStdout>>,
+               total: &mut usize,
+               want_id: u64|
+               -> Option<Value> {
+            loop {
+                let mut line = String::new();
+                let read = stdout.read_line(&mut line).await.ok()?;
+                *total += read;
+                if read == 0 || *total > OUTPUT_LIMIT as usize {
+                    return None;
+                }
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if msg.get("method").is_none() && msg["id"].as_u64() == Some(want_id) {
+                    return Some(msg);
+                }
+            }
+        };
+    let rpc_result = tokio::time::timeout(PROBE_LIMIT, async {
+        let mut init_bytes = serde_json::to_vec(&init_req).ok()?;
+        init_bytes.push(b'\n');
+        stdin.write_all(&init_bytes).await.ok()?;
+        stdin.flush().await.ok()?;
+        pending = true;
+        let init_resp = read_response(&mut stdout, &mut total, 1).await?;
+        if init_resp.get("error").is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        let version = init_resp["result"]["agentInfo"]["version"]
+            .as_str()
+            .filter(|v| safe_model_text(v))
+            .map(str::to_owned);
+        let mut list_bytes = serde_json::to_vec(&list_req).ok()?;
+        list_bytes.push(b'\n');
+        stdin.write_all(&list_bytes).await.ok()?;
+        stdin.flush().await.ok()?;
+        let list_resp = read_response(&mut stdout, &mut total, 2).await;
+        let authentication = match list_resp {
+            Some(resp) if resp.get("error").is_none_or(Value::is_null) => {
+                Authentication::Authenticated
+            }
+            Some(resp) => {
+                let code = resp["error"]["code"].as_i64();
+                let message = resp["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                if code == Some(-32000)
+                    || message.contains("unauthenticated")
+                    || message.contains("not logged in")
+                    || message.contains("login")
+                    || message.contains("sign in")
+                    || message.contains("api key")
+                {
+                    Authentication::SignInRequired
+                } else {
+                    Authentication::Unverified
+                }
+            }
+            None => Authentication::Unverified,
+        };
+        Some((authentication, version))
+    })
+    .await
+    .ok()
+    .flatten();
+    drop(stdin);
+    let _ = process.child.try_wait();
+    drop(process);
+    let tail = finish_stderr(stderr).await;
+    let Some((authentication, version)) = rpc_result else {
+        return Err(probe_issue(
+            ProbeStage::Launch,
+            ProbeCode::LaunchFailed,
+            &tail,
+            pending,
+        ));
+    };
+    let catalog = antigravity_catalog(&agy_input, fallback)
+        .await
+        .unwrap_or_default();
+    Ok(AntigravityObservation {
+        launchable: true,
+        authentication,
+        catalog,
+        version,
+    })
+}
+
+async fn antigravity_catalog(
+    input: &ProbeInput,
+    fallback: &std::path::Path,
+) -> Option<ModelCatalog> {
+    let mut process = spawn_probe(input, fallback, &["models"]).ok()?;
+    process.child.stdin.take();
+    let stderr = stderr_task(process.child.stderr.take());
+    let Some(stdout) = process.child.stdout.take() else {
+        drop(process);
+        let _ = finish_stderr(stderr).await;
+        return None;
+    };
+    let mut stdout = stdout.take(OUTPUT_LIMIT + 1);
+    let mut bytes = Vec::new();
+    let status = tokio::time::timeout(PROBE_LIMIT, async {
+        stdout.read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() > OUTPUT_LIMIT as usize {
+            return None;
+        }
+        process.child.wait().await.ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    drop(process);
+    let _ = finish_stderr(stderr).await;
+    if !status.is_some_and(|status| status.success()) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let models: Vec<ModelChoice> = super::antigravity::parse_models_output(&text)
+        .into_iter()
+        .filter(|(id, name)| safe_model_text(id) && safe_model_text(name))
+        .map(|(id, name)| ModelChoice {
+            id,
+            name,
+            default: false,
+            effort: EffortOptions::Unknown,
+        })
+        .collect();
+    if models.is_empty() {
+        return None;
+    }
     Some(ModelCatalog::Available {
         models,
         coverage: CatalogCoverage::Complete,
