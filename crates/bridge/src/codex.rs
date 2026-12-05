@@ -484,6 +484,7 @@ const TEXT_LIMIT: usize = 16_384;
 const VALUE_LIMIT: usize = 16_384;
 const ITEM_LIMIT: usize = 200;
 const RING_LIMIT: usize = 20;
+const THREAD_CACHE_LIMIT: usize = 1024;
 
 /// Large payloads (audio, long output) are kept as a marker so the state stays small.
 fn bounded(value: &Value) -> Value {
@@ -556,6 +557,19 @@ impl Default for ThreadState {
 }
 
 impl ThreadState {
+    fn compact_not_loaded(&mut self) {
+        self.status = json!({"type":"notLoaded"});
+        self.settings = Value::Null;
+        self.goal = Value::Null;
+        self.active_turn = None;
+        self.plan = Value::Null;
+        self.reasoning.clear();
+        self.token_usage = Value::Null;
+        self.items.clear();
+        self.events.clear();
+        self.hidden.clear();
+    }
+
     fn begin_turn(&mut self, turn: &Value) {
         self.active_turn = turn["id"].as_str().map(str::to_owned);
         self.last_assistant = None;
@@ -615,6 +629,21 @@ impl Default for Cache {
 }
 
 impl Cache {
+    fn trim_threads(&mut self) {
+        while self.threads.len() > THREAD_CACHE_LIMIT {
+            let Some(oldest) = self
+                .threads
+                .iter()
+                .filter(|(_, state)| state.status["type"] != "active")
+                .min_by_key(|(_, state)| state.updated_at_ms)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.threads.remove(&oldest);
+        }
+    }
+
     fn snapshot(&self) -> Value {
         let mut requests: Vec<_> = self.requests.values().collect();
         requests.sort_by_key(|request| request["id"].to_string());
@@ -641,6 +670,9 @@ impl Cache {
             .get("status")
             .cloned()
             .unwrap_or(json!({"type":"unknown"}));
+        if state.status["type"] == "notLoaded" {
+            state.compact_not_loaded();
+        }
         if let Some(name) = thread["name"].as_str() {
             state.name = Some(name.into());
         }
@@ -653,6 +685,7 @@ impl Cache {
                 observe_turn(state, turn);
             }
         }
+        self.trim_threads();
     }
 
     /// A read without a thread is global state worth keeping: models, config, account, skills.
@@ -725,11 +758,14 @@ impl Cache {
         state.updated_at_ms = now_ms();
         let item_id = params["itemId"].as_str();
         match method {
+            "thread/status/changed" if params["status"]["type"] == "notLoaded" => {
+                state.compact_not_loaded()
+            }
             "thread/status/changed" => state.status = params["status"].clone(),
             "thread/name/updated" => state.name = params["threadName"].as_str().map(str::to_owned),
             "thread/archived" => state.archived = true,
             "thread/unarchived" => state.archived = false,
-            "thread/closed" | "thread/deleted" => state.status = json!({"type":"notLoaded"}),
+            "thread/closed" | "thread/deleted" => state.compact_not_loaded(),
             "thread/settings/updated" => state.settings = bounded(&params["threadSettings"]),
             "thread/goal/updated" => state.goal = bounded(&params["goal"]),
             "thread/goal/cleared" => state.goal = Value::Null,
@@ -822,6 +858,7 @@ impl Cache {
                 state.events.insert(method.into(), bounded(params));
             }
         }
+        self.trim_threads();
     }
 }
 
@@ -1319,6 +1356,7 @@ where
                         } else {
                             state.retry_observation_at.insert(thread_id, Instant::now() + Duration::from_secs(5));
                         }
+                        cache.trim_threads();
                     }
                     PendingKind::Request(execute) => {
                         let mut observed_cache = cache.write().await;
@@ -2456,6 +2494,51 @@ mod tests {
         assert!(!cache.requests.contains_key(&RpcId::Number(7)));
         assert!(cache.requests.contains_key(&RpcId::String("7".into())));
         assert!(request_id(&json!({"id":7,"result":{}})).is_none());
+    }
+
+    #[test]
+    fn terminal_thread_cache_entries_are_compacted_and_bounded() {
+        let mut cache = Cache::default();
+        for index in 0..=THREAD_CACHE_LIMIT {
+            let id = format!("thread-{index}");
+            cache.observe_event(&json!({
+                "method":"thread/status/changed",
+                "params":{"threadId":id,"status":{"type":"idle"}}
+            }));
+        }
+        assert!(cache.threads.len() <= THREAD_CACHE_LIMIT);
+        cache.observe_event(&json!({
+            "method":"item/completed",
+            "params":{"threadId":"thread-final","item":{"id":"item","type":"commandExecution","output":"x"}}
+        }));
+        assert!(!cache.threads["thread-final"].items.is_empty());
+        cache.observe_event(&json!({
+            "method":"thread/closed",
+            "params":{"threadId":"thread-final"}
+        }));
+        let state = &cache.threads["thread-final"];
+        assert_eq!(state.status["type"], "notLoaded");
+        assert!(state.items.is_empty());
+        assert!(state.hidden.is_empty());
+        cache.observe_event(&json!({
+            "method":"thread/status/changed",
+            "params":{"threadId":"thread-final","status":{"type":"active"}}
+        }));
+        cache.observe_event(&json!({
+            "method":"item/completed",
+            "params":{"threadId":"thread-final","item":{"id":"item-2","type":"commandExecution","output":"x"}}
+        }));
+        cache.observe_thread(&json!({
+            "id":"thread-final",
+            "status":{"type":"notLoaded"}
+        }));
+        assert!(cache.threads["thread-final"].items.is_empty());
+
+        cache.observe_event(&json!({
+            "method":"thread/status/changed",
+            "params":{"threadId":"active-thread","status":{"type":"active"}}
+        }));
+        assert!(cache.threads.contains_key("active-thread"));
     }
 
     #[test]
