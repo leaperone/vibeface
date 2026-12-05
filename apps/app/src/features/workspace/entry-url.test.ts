@@ -1545,15 +1545,18 @@ test("workspace preserves bot and message requests while routing native decision
       } finally { current.rpc = originalRpc; knownBots = [bot]; await render().refresh() }
     })
 
-    await t.test('readWorkspaceState deduplicates concurrent identical filters, preserves distinct filters, and fences writes', async () => {
-      const current = activeConnection, originalRpc = current.rpc
+    await t.test('readWorkspaceState deduplicates concurrent identical filters, blocks stale rollbacks, invalidates on pushes/writes, and recovers on failure or reconnect', async () => {
+      const originalConnection = activeConnection
+      const originalRpc = originalConnection.rpc
       const calls: WorkspaceFilter[] = []
       const pending = new Map<string, ReturnType<typeof deferred>>()
       const keyOf = (filter: WorkspaceFilter) => JSON.stringify([filter.channel_id ?? null, filter.task_id ?? null, filter.limit ?? null])
       const channelA = { channel_id: 'ch-dedupe', title: '频道 A', purpose: '协作', members: [bot.bot_id], coordinator_bot: bot.bot_id, coordinator_node: 'node-1', owner_epoch: 1, revision: 1, event_hash: 'e'.repeat(64), created_at_ms: 1 }
-      const taskA = { task_id: 'task-dedupe', root_task_id: 'task-dedupe', owner_bot: bot.bot_id, title: '任务 A', request: '检查状态', expected_result: '完成', source_events: [], dependencies: [], reply_only: false, revision: 1, action: 'continue' as const, request_event: 'f'.repeat(64), event_hash: 'f'.repeat(64), created_at_ms: 1, updated_at_ms: 1, state: 'running' as const }
-      const taskUpdated = { ...taskA, title: '任务 A（更新）', revision: 2, event_hash: '1'.repeat(64) }
-      current.rpc = async (method, body = {}) => {
+      const taskRunning = { task_id: 'task-dedupe', root_task_id: 'task-dedupe', owner_bot: bot.bot_id, title: '任务 A', request: '检查状态', expected_result: '完成', source_events: [], dependencies: [], reply_only: false, revision: 1, action: 'continue' as const, request_event: 'f'.repeat(64), event_hash: 'f'.repeat(64), created_at_ms: 1, updated_at_ms: 1, state: 'running' as const }
+      const taskCompletedSameRev = { ...taskRunning, state: 'completed' as const }
+      const taskStoppedSameRev = { ...taskRunning, action: 'stop' as const, state: 'stop_pending' as const }
+      const taskFinishedSameRev = { ...taskRunning, action: 'stop' as const, state: 'cancelled' as const }
+      const interceptRpc = (base: ReadyConnection['rpc']): ReadyConnection['rpc'] => async (method, body = {}) => {
         if (method === 'workspace_state') {
           const filter = JSON.parse(JSON.stringify(body)) as WorkspaceFilter
           calls.push(filter)
@@ -1564,7 +1567,7 @@ test("workspace preserves bot and message requests while routing native decision
         if (method === 'workspace_command') {
           return {
             channels: [channelA],
-            tasks: [taskUpdated],
+            tasks: [taskStoppedSameRev],
             assignments: [],
             inputs: [],
             command_id: body.command_id,
@@ -1572,43 +1575,85 @@ test("workspace preserves bot and message requests while routing native decision
             duplicate: false,
           }
         }
-        return originalRpc(method, body)
+        return base(method, body)
       }
+      originalConnection.rpc = interceptRpc(originalRpc)
       try {
-        // 1. Concurrent identical calls share one in-flight RPC; distinct filters run independently without discarding each other.
+        // 1. Concurrent identical calls share one in-flight RPC; a newer distinct filter blocks an older out-of-order snapshot from rolling back same-revision state.
         const fullA = render().readWorkspaceState()
         const fullB = render().readWorkspaceState({})
-        const scopedTask = render().readWorkspaceState({ task_id: taskA.task_id })
+        const scopedTask = render().readWorkspaceState({ task_id: taskRunning.task_id })
         assert.equal(calls.length, 2, 'two concurrent identical full reads share one RPC while a distinct task filter runs separately')
-        assert.deepEqual(calls, [{}, { task_id: taskA.task_id }])
+        assert.deepEqual(calls, [{}, { task_id: taskRunning.task_id }])
 
-        // Resolve scoped read BEFORE full read; both must merge into workspaceState without dropping either.
-        pending.get(`${keyOf({ task_id: taskA.task_id })}#2`)!.resolve({ channels: [], tasks: [taskA], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
+        pending.get(`${keyOf({ task_id: taskRunning.task_id })}#2`)!.resolve({ channels: [], tasks: [taskCompletedSameRev], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
         await scopedTask
-        assert.ok(render().workspaceState?.tasks.some((item) => item.task_id === taskA.task_id))
+        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskRunning.task_id)?.state, 'completed')
 
-        pending.get(`${keyOf({})}#1`)!.resolve({ channels: [channelA], tasks: [], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
+        pending.get(`${keyOf({})}#1`)!.resolve({ channels: [channelA], tasks: [taskRunning], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
         const [resA, resB] = await Promise.all([fullA, fullB])
         assert.deepEqual(resA, resB)
-        assert.ok(render().workspaceState?.channels.some((item) => item.channel_id === channelA.channel_id))
-        assert.ok(render().workspaceState?.tasks.some((item) => item.task_id === taskA.task_id), 'later full read preserves task merged from distinct scoped read')
+        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskRunning.task_id)?.state, 'completed', 'older out-of-order full read cannot roll back same-revision task state')
 
-        // 2. A completed workspaceCommand invalidates in-flight pre-write reads so they neither overwrite the receipt nor get reused after the write.
-        const preWrite = render().readWorkspaceState({ task_id: taskA.task_id })
+        // 2. A completed workspaceCommand fences an in-flight pre-write read BEFORE any post-write read starts (even at the same revision), and post-write reads never reuse the pre-write promise.
+        const preWrite = render().readWorkspaceState({ task_id: taskRunning.task_id })
         assert.equal(calls.length, 3)
-        await render().workspaceCommand({ kind: 'control_task', task_id: taskA.task_id, expected_revision: 1, action: 'stop' })
-        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskA.task_id)?.revision, 2)
+        await render().workspaceCommand({ kind: 'control_task', task_id: taskRunning.task_id, expected_revision: 1, action: 'stop' })
+        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskRunning.task_id)?.state, 'stop_pending')
 
-        const postWrite = render().readWorkspaceState({ task_id: taskA.task_id })
-        assert.equal(calls.length, 4, 'a read started after a write must not reuse a pre-write in-flight read')
-        pending.get(`${keyOf({ task_id: taskA.task_id })}#3`)!.resolve({ channels: [], tasks: [taskA], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
+        pending.get(`${keyOf({ task_id: taskRunning.task_id })}#3`)!.resolve({ channels: [], tasks: [taskRunning], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
         await preWrite
-        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskA.task_id)?.revision, 2, 'stale pre-write read cannot revert a newer write receipt')
+        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskRunning.task_id)?.state, 'stop_pending', 'stale pre-write read cannot revert a same-revision write receipt')
 
-        pending.get(`${keyOf({ task_id: taskA.task_id })}#4`)!.resolve({ channels: [], tasks: [taskUpdated], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
+        const postWrite = render().readWorkspaceState({ task_id: taskRunning.task_id })
+        assert.equal(calls.length, 4)
+        pending.get(`${keyOf({ task_id: taskRunning.task_id })}#4`)!.resolve({ channels: [], tasks: [taskFinishedSameRev], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
         await postWrite
-        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskA.task_id)?.revision, 2)
-      } finally { current.rpc = originalRpc; await render().refresh() }
+        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskRunning.task_id)?.state, 'cancelled', 'post-write read updates workspaceState with newer state')
+
+        // 3. An invalidate push clears in-flight workspaceReads so a subsequent read issues a fresh RPC instead of reusing the pre-push request.
+        const beforePush = render().readWorkspaceState()
+        assert.equal(calls.length, 5)
+        push({ type: 'invalidate' })
+        const afterPush = render().readWorkspaceState()
+        assert.equal(calls.length, 6, 'invalidate push invalidates in-flight workspaceReads')
+        pending.get(`${keyOf({})}#6`)!.resolve({ channels: [channelA], tasks: [taskCompletedSameRev], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
+        await afterPush
+        pending.get(`${keyOf({})}#5`)!.resolve({ channels: [channelA], tasks: [taskRunning], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
+        await beforePush
+        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskRunning.task_id)?.state, 'completed', 'pre-invalidate read cannot roll back post-invalidate read')
+
+        // 4. A failed read clears its in-flight entry so the next call retries cleanly.
+        const failing = render().readWorkspaceState({ channel_id: channelA.channel_id })
+        assert.equal(calls.length, 7)
+        pending.get(`${keyOf({ channel_id: channelA.channel_id })}#7`)!.reject(new Error('temporary read failure'))
+        await assert.rejects(failing, /temporary read failure/)
+        const retried = render().readWorkspaceState({ channel_id: channelA.channel_id })
+        assert.equal(calls.length, 8, 'a rejected read does not stick in workspaceReads')
+        pending.get(`${keyOf({ channel_id: channelA.channel_id })}#8`)!.resolve({ channels: [channelA], tasks: [], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
+        await retried
+
+        // 5. Reconnecting to a new generation never reuses an in-flight read from the old generation.
+        const oldGenRead = render().readWorkspaceState()
+        const oldGenCall = calls.length
+        const nextConnection: ReadyConnection = { ...originalConnection, rpc: interceptRpc(originalRpc), generation: originalConnection.generation + 1, isCurrent: () => activeConnection === nextConnection }
+        activeConnection = nextConnection
+        render()
+        const newGenRead = render().readWorkspaceState()
+        assert.equal(calls.length, oldGenCall + 1, 'new connection generation starts a fresh workspace_state RPC')
+        pending.get(`${keyOf({})}#${oldGenCall}`)!.resolve({ channels: [], tasks: [taskRunning], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
+        await assert.rejects(oldGenRead, /已切换|已断开|连接/)
+        pending.get(`${keyOf({})}#${oldGenCall + 1}`)!.resolve({ channels: [channelA], tasks: [taskCompletedSameRev], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } })
+        await newGenRead
+        assert.equal(render().workspaceState?.tasks.find((item) => item.task_id === taskRunning.task_id)?.state, 'completed')
+      } finally {
+        originalConnection.rpc = originalRpc
+        const restored: ReadyConnection = { ...originalConnection, rpc: originalRpc, generation: activeConnection.generation + 1, isCurrent: () => activeConnection === restored }
+        activeConnection = restored
+        render()
+        await drainOutbox()
+        await render().refresh()
+      }
     })
 
     await t.test('retained native chat focus restores its route through the real live bridge without acknowledging the previously selected Bot', async () => {
