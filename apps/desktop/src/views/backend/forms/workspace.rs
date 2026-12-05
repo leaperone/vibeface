@@ -102,7 +102,8 @@ impl Backend {
                         vibeface_client::OperationState::Unknown => {
                             "任务修订结果未知，先查询原修订回执；补充尚未发送。"
                         }
-                        vibeface_client::OperationState::Prepared => {
+                        vibeface_client::OperationState::Prepared
+                        | vibeface_client::OperationState::Sending => {
                             "任务修订已存本机，等待发送；补充尚未发送。"
                         }
                         vibeface_client::OperationState::Rejected => {

@@ -106,7 +106,7 @@ pub struct Desktop {
     pub confirmation: Option<Command>,
     pub quoting: Option<Message>,
     bulk_ignore_armed_at: Option<Instant>,
-    pending_action: bool,
+    pub(crate) pending_action: bool,
     draft_store: crate::views::composer_drafts::DraftStore,
     draft_dir: Option<PathBuf>,
     draft_revision: u64,
@@ -587,7 +587,8 @@ impl Desktop {
                         vibeface_client::OperationState::Unknown => {
                             "服务器结果未知，先查询原回执。草稿已保留。".into()
                         }
-                        vibeface_client::OperationState::Prepared => {
+                        vibeface_client::OperationState::Prepared
+                        | vibeface_client::OperationState::Sending => {
                             "操作已存本机，等待发送。草稿已保留。".into()
                         }
                         vibeface_client::OperationState::ClosedByUser => {
@@ -965,6 +966,9 @@ impl Desktop {
             Command::IgnoreQuestions(_)
                 | Command::DismissQuestions(_)
                 | Command::AckNotifications(_)
+                | Command::QueryInput(_)
+                | Command::RetryInput(_)
+                | Command::ReleaseInput(_)
         ) {
             self.pending_action = true;
         }

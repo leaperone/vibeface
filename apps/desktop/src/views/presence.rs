@@ -136,10 +136,13 @@ pub enum PendingDelivery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptStage {
+    EntryAccepted,
+    OwnerAccepted,
+    Submitting,
+    ProviderAccepted,
+    Associated,
     Refused,
     Unknown,
-    OwnerAccepted,
-    EntryAccepted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

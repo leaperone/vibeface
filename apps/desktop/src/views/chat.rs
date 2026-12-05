@@ -13,6 +13,7 @@ use gpui_kit::{
     *,
 };
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use vibeface_protocol::workspace::{InputControl, InputTarget, WorkspaceCommand};
 
 impl Desktop {
@@ -1050,26 +1051,93 @@ impl Desktop {
                     .find(|node| &node.device_id == owner)
             })
             .map(|node| node.online);
-        let pending = conversation
-            .messages
+        let mut pending = self
+            .snapshot
+            .pending_inputs
             .iter()
-            .filter(|message| message.role == "user")
-            .filter_map(|message| {
-                let delivery = match message.status.as_deref()? {
-                    "sending" => presence::PendingDelivery::Saved,
-                    "queued" | "merging" => presence::PendingDelivery::Submitting,
-                    "unknown" => presence::PendingDelivery::Unknown,
-                    _ => return None,
-                };
-                Some(presence::PresencePending {
-                    message_id: message.message_id.clone(),
-                    created_at_ms: message.created_at_ms,
-                    delivery,
-                    rejected: None,
-                    receipt: None,
-                })
+            .filter(|item| item.conversation_id == self.selected.as_deref().unwrap_or_default())
+            .map(|item| {
+                let created_at_ms = conversation
+                    .messages
+                    .iter()
+                    .find(|message| message.message_id == item.message_id)
+                    .map(|message| message.created_at_ms)
+                    .unwrap_or(now_ms);
+                let receipt = item
+                    .receipt
+                    .as_ref()
+                    .map(|receipt| presence::PendingReceipt {
+                        stage: match receipt.stage {
+                            vibeface_client::InputReceiptStage::EntryAccepted => {
+                                presence::ReceiptStage::EntryAccepted
+                            }
+                            vibeface_client::InputReceiptStage::OwnerAccepted => {
+                                presence::ReceiptStage::OwnerAccepted
+                            }
+                            vibeface_client::InputReceiptStage::Submitting => {
+                                presence::ReceiptStage::Submitting
+                            }
+                            vibeface_client::InputReceiptStage::ProviderAccepted => {
+                                presence::ReceiptStage::ProviderAccepted
+                            }
+                            vibeface_client::InputReceiptStage::Associated => {
+                                presence::ReceiptStage::Associated
+                            }
+                            vibeface_client::InputReceiptStage::Refused => {
+                                presence::ReceiptStage::Refused
+                            }
+                            vibeface_client::InputReceiptStage::Unknown => {
+                                presence::ReceiptStage::Unknown
+                            }
+                        },
+                    });
+                presence::PresencePending {
+                    message_id: item.message_id.clone(),
+                    created_at_ms,
+                    delivery: match item.delivery {
+                        vibeface_client::InputDelivery::Saved => presence::PendingDelivery::Saved,
+                        vibeface_client::InputDelivery::Submitting => {
+                            presence::PendingDelivery::Submitting
+                        }
+                        vibeface_client::InputDelivery::Accepted => {
+                            presence::PendingDelivery::Accepted
+                        }
+                        vibeface_client::InputDelivery::Unknown => {
+                            presence::PendingDelivery::Unknown
+                        }
+                    },
+                    rejected: item.rejected.clone(),
+                    receipt,
+                }
             })
             .collect::<Vec<_>>();
+        let known = pending
+            .iter()
+            .map(|item| item.message_id.as_str())
+            .collect::<HashSet<_>>();
+        pending.extend(
+            conversation
+                .messages
+                .iter()
+                .filter(|message| message.role == "user")
+                .filter(|message| !known.contains(message.message_id.as_str()))
+                .filter_map(|message| {
+                    let delivery = match message.status.as_deref()? {
+                        "sending" => presence::PendingDelivery::Saved,
+                        "queued" | "merging" => presence::PendingDelivery::Submitting,
+                        "unknown" => presence::PendingDelivery::Unknown,
+                        _ => return None,
+                    };
+                    Some(presence::PresencePending {
+                        message_id: message.message_id.clone(),
+                        created_at_ms: message.created_at_ms,
+                        delivery,
+                        rejected: None,
+                        receipt: None,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
         let jobs = conversation
             .scheduler
             .effective_jobs()
@@ -1389,15 +1457,70 @@ impl Desktop {
         strip.into_any_element()
     }
 
-    fn deferred_input_status(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn pending_input_status(
+        &self,
+        conversation_id: &str,
+        target: Option<&InputTarget>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut cards = div().flex().flex_col().gap_2().px_6().py_2();
-        for pending in self
-            .snapshot
-            .pending
-            .iter()
-            .filter(|pending| pending.state.contains("未知") || pending.state.contains("核对"))
-        {
-            let id = pending.id.clone();
+        let target = target.and_then(|target| serde_json::to_value(target).ok());
+        for pending in self.snapshot.pending_inputs.iter().filter(|pending| {
+            pending.conversation_id == conversation_id
+                && target
+                    .as_ref()
+                    .is_none_or(|target| &pending.target == target)
+        }) {
+            let id = pending.operation_id.clone();
+            let input_missing =
+                pending.rejection_code == Some(vibeface_client::InputRejectionCode::InputMissing);
+            let release_pending =
+                pending.release_expected_event.is_some() || pending.release_command_id.is_some();
+            let receipt_matches = pending.receipt.as_ref().is_some_and(|receipt| {
+                receipt.message_id == pending.message_id
+                    && serde_json::to_value(&receipt.target).ok().as_ref() == Some(&pending.target)
+            });
+            let queued_blocked = self.snapshot.inputs.iter().any(|queued| {
+                queued.conversation_id == pending.conversation_id
+                    && queued.input.message_id == pending.message_id
+                    && (queued.cancelled || queued.deferred)
+            });
+            let can_close = !input_missing
+                && pending.delivery == vibeface_client::InputDelivery::Accepted
+                && pending.receipt.as_ref().is_some_and(|receipt| {
+                    receipt.stage == vibeface_client::InputReceiptStage::Refused
+                })
+                && pending.rejection_code
+                    != Some(vibeface_client::InputRejectionCode::InputConflict)
+                && !release_pending
+                && receipt_matches;
+            let can_discard = !input_missing
+                && pending.delivery == vibeface_client::InputDelivery::Saved
+                && pending.receipt.is_none()
+                && pending.rejection_code
+                    != Some(vibeface_client::InputRejectionCode::InputConflict)
+                && !release_pending;
+            let can_retry = !input_missing
+                && self.snapshot.writable
+                && !release_pending
+                && !queued_blocked
+                && ((pending.delivery == vibeface_client::InputDelivery::Saved
+                    && pending.rejection_code
+                        == Some(vibeface_client::InputRejectionCode::InputNotSaved)
+                    && pending.receipt.is_none())
+                    || pending.delivery == vibeface_client::InputDelivery::Accepted
+                        && pending.receipt.as_ref().is_some_and(|receipt| {
+                            receipt.stage == vibeface_client::InputReceiptStage::Refused
+                                && receipt.retry_safe
+                                && receipt
+                                    .control_event
+                                    .as_ref()
+                                    .is_some_and(|event| !event.trim().is_empty())
+                        })
+                        && pending.rejection_code
+                            != Some(vibeface_client::InputRejectionCode::InputConflict)
+                        && receipt_matches);
+            let label = vibeface_client::pending_input_label(pending);
             let mut card = div()
                 .flex()
                 .flex_col()
@@ -1405,42 +1528,81 @@ impl Desktop {
                 .p_3()
                 .border_1()
                 .border_color(self.palette().border)
-                .child("这次回复的结果待确认")
                 .child(
                     div()
                         .text_sm()
-                        .text_color(self.palette().muted)
-                        .child("可能已经执行过，先查看结果，再决定是否重试。"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(self.palette().muted)
-                        .child("再查一次只会更新记录，不会重新执行。"),
-                )
-                .child(
-                    div().flex().flex_wrap().gap_2().child(
-                        Button::new(SharedString::from(format!("query-result-{id}")))
-                            .label("查询结果")
-                            .on_click(cx.listener({
-                                let id = id.clone();
-                                move |this, _, _, cx| this.send(Command::Reconcile(id.clone()), cx)
-                            })),
-                    ),
+                        .text_color(
+                            if pending.rejected.is_some()
+                                || pending.delivery == vibeface_client::InputDelivery::Unknown
+                                || pending.receipt.as_ref().is_some_and(|receipt| {
+                                    receipt.stage == vibeface_client::InputReceiptStage::Unknown
+                                })
+                            {
+                                self.palette().danger
+                            } else {
+                                self.palette().muted
+                            },
+                        )
+                        .child(label),
                 );
-            if pending.state.contains("已存本机") {
+            if let Some(reason) = pending
+                .receipt
+                .as_ref()
+                .and_then(|receipt| receipt.reason.as_deref())
+            {
                 card = card.child(
-                    Button::new(SharedString::from(format!("retry-input-{id}")))
-                        .label("重试原输入")
-                        .on_click(cx.listener({
-                            let id = id.clone();
-                            move |this, _, _, cx| this.send(Command::SendStaged(id.clone()), cx)
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(reason.to_owned()),
+                );
+            }
+            let mut actions = div().flex().flex_wrap().gap_2();
+            if !input_missing {
+                let query_id = id.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("query-result-{id}")))
+                        .label("查询结果")
+                        .disabled(self.pending_action)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(Command::QueryInput(query_id.clone()), cx)
                         })),
                 );
             }
+            if can_retry {
+                let retry_id = id.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("retry-input-{id}")))
+                        .label("重试原输入")
+                        .disabled(self.pending_action)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(Command::RetryInput(retry_id.clone()), cx)
+                        })),
+                );
+            }
+            if can_close || can_discard {
+                let release_id = id.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("release-input-{id}")))
+                        .label(if can_close {
+                            "关闭提醒"
+                        } else {
+                            "不再发送"
+                        })
+                        .disabled(self.pending_action)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(Command::ReleaseInput(release_id.clone()), cx)
+                        })),
+                );
+            }
+            card = card.child(actions);
             cards = cards.child(card);
         }
         cards.into_any_element()
+    }
+
+    fn deferred_input_status(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.pending_input_status(self.selected.as_deref().unwrap_or_default(), None, cx)
     }
 
     pub(crate) fn chat(&self, cx: &mut Context<Self>) -> AnyElement {
