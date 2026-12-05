@@ -379,6 +379,16 @@ pub struct Job {
     pub reply_message_id: Option<String>,
     #[serde(default)]
     pub runtime: Option<JobRuntime>,
+    #[serde(default)]
+    pub uncertain: bool,
+    #[serde(default)]
+    pub receipt: Option<serde_json::Value>,
+    #[serde(default)]
+    pub context: Option<serde_json::Value>,
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -389,6 +399,14 @@ pub struct JobRuntime {
     pub stage: String,
     #[serde(default)]
     pub attempted_at_ms: i64,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub switched_from: Option<String>,
+    #[serde(default)]
+    pub switch_reason: Option<String>,
 }
 impl Job {
     pub fn is_active(&self) -> bool {
@@ -484,7 +502,31 @@ pub struct Conversation {
     #[serde(default)]
     pub questions: Vec<Question>,
     #[serde(default)]
+    pub sent: Vec<SentBotMessage>,
+    #[serde(default)]
+    pub sent_coverage: SentCoverage,
+    #[serde(default)]
     pub bot_settings: BotSettings,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SentBotMessage {
+    pub message_id: String,
+    pub to: String,
+    pub text: String,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub replied_by: Option<String>,
+    #[serde(default)]
+    pub trigger: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SentCoverage {
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub omitted: usize,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct BotSettings {

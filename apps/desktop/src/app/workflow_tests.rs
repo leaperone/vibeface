@@ -313,22 +313,9 @@ fn task_list_and_detail_edit_prefill_and_save_only_supported_fields(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn explicit_task_selection_routes_to_its_owner_not_the_open_bot(cx: &mut TestAppContext) {
-    let mut snapshot = fixture();
-    snapshot.tasks = vec![ui::Task {
-        task_id: "task-b".into(),
-        owner_bot: "bot-b".into(),
-        title: "Beta task".into(),
-        revision: 9,
-        ..Default::default()
-    }];
-    let mut h = open(cx, Route::Chat("chat-a".into()), snapshot);
-    h.view.update(cx, |view, cx| {
-        view.target_kind = 1;
-        cx.notify();
-    });
-    enter_message(&h, cx, "针对 Beta 的补充");
-    click(&h, cx, "target-choice-0");
+fn chat_uses_fixed_bot_target_and_prompt_derived_new_task(cx: &mut TestAppContext) {
+    let mut h = open(cx, Route::Chat("chat-a".into()), fixture());
+    enter_message(&h, cx, "新任务：针对 Beta 的补充");
     click(&h, cx, "send");
     let (generation, command) = scoped(h.commands.try_recv().expect("input command"));
     assert_eq!(generation, 7);
@@ -339,43 +326,48 @@ fn explicit_task_selection_routes_to_its_owner_not_the_open_bot(cx: &mut TestApp
             owner,
         } => {
             assert!(owner.is_some(), "a composer must carry its UI owner");
-            assert_eq!(conversation_id, "chat-b");
+            assert_eq!(conversation_id, "chat-a");
             assert_eq!(
                 draft.target,
-                InputTarget::Task {
-                    task_id: "task-b".into()
+                InputTarget::BotMain {
+                    bot_id: "bot-a".into()
                 }
             );
-            assert_eq!(draft.expected_revision, Some(9));
-            assert_eq!(draft.intent, InputIntent::Continue);
-            assert_eq!(draft.text, "针对 Beta 的补充");
+            assert_eq!(draft.expected_revision, None);
+            assert_eq!(draft.intent, InputIntent::NewTask);
+            assert_eq!(draft.text, "新任务：针对 Beta 的补充");
         }
         _ => panic!("wrong native action"),
     }
     assert_eq!(
         h.view
             .read_with(cx, |view, cx| view.composer.read(cx).value().to_string()),
-        "针对 Beta 的补充",
+        "新任务：针对 Beta 的补充",
         "editor must retain input until durable storage acknowledges it"
     );
 }
 #[gpui_kit::test]
-fn an_unselected_non_main_target_does_not_submit(cx: &mut TestAppContext) {
+fn chat_always_submits_to_the_open_bot_without_target_selection(cx: &mut TestAppContext) {
     let mut h = open(cx, Route::Chat("chat-a".into()), fixture());
-    h.view.update(cx, |view, cx| {
-        view.target_kind = 1;
-        view.selected_target = None;
-        cx.notify();
-    });
-    enter_message(&h, cx, "不要发给第一个任务");
+    enter_message(&h, cx, "补充当前工作");
     click(&h, cx, "send");
-    assert!(h.commands.try_recv().is_err());
+    let (_, command) = scoped(h.commands.try_recv().expect("fixed target input"));
+    let Command::Input {
+        conversation_id,
+        draft,
+        ..
+    } = command
+    else {
+        panic!("wrong command")
+    };
+    assert_eq!(conversation_id, "chat-a");
     assert_eq!(
-        h.view
-            .read_with(cx, |view, _| view.notice.clone())
-            .as_deref(),
-        Some("请明确选择消息目标。")
+        draft.target,
+        InputTarget::BotMain {
+            bot_id: "bot-a".into()
+        }
     );
+    assert_eq!(draft.intent, InputIntent::Continue);
 }
 #[gpui_kit::test]
 fn offline_members_can_save_but_editor_clears_only_after_durable_ack(cx: &mut TestAppContext) {
@@ -976,32 +968,24 @@ fn assert_text(h: &Harness, cx: &TestAppContext, expected: &str) {
 }
 
 #[gpui_kit::test]
-fn stored_input_keeps_text_when_target_changes_or_text_changes_back(cx: &mut TestAppContext) {
-    let mut snapshot = fixture();
-    snapshot.tasks = vec![ui::Task {
-        task_id: "task-b".into(),
-        owner_bot: "bot-b".into(),
-        title: "Beta task".into(),
-        revision: 9,
-        ..Default::default()
-    }];
-    let mut h = open(cx, Route::Chat("chat-a".into()), snapshot);
+fn stored_input_keeps_text_when_prompt_intent_changes_or_text_changes_back(
+    cx: &mut TestAppContext,
+) {
+    let mut h = open(cx, Route::Chat("chat-a".into()), fixture());
     enter_message(&h, cx, "original text");
     click(&h, cx, "send");
     let ack = next_composer_ack(&mut h);
-    click(&h, cx, "target-1");
-    click(&h, cx, "target-choice-0");
     acknowledge(&h, cx, ack);
-    assert_text(&h, cx, "original text");
+    assert_text(&h, cx, "");
     assert!(!h.view.read_with(cx, |view, _| view.sending));
-    enter_message(&h, cx, "same text");
+    enter_message(&h, cx, "新任务：same text");
     click(&h, cx, "send");
     let ack = next_composer_ack(&mut h);
-    assert_eq!(ack.conversation_id, "chat-b");
-    edit_message(&h, cx, "edited text");
-    edit_message(&h, cx, "same text");
+    assert_eq!(ack.conversation_id, "chat-a");
+    edit_message(&h, cx, "新任务：edited text");
+    edit_message(&h, cx, "新任务：same text");
     acknowledge(&h, cx, ack);
-    assert_text(&h, cx, "same text");
+    assert_text(&h, cx, "新任务：same text");
 }
 
 #[gpui_kit::test]

@@ -23,6 +23,8 @@ pub(crate) struct DraftEntry {
 pub(crate) struct DraftStore {
     pub version: u8,
     pub drafts: BTreeMap<String, DraftEntry>,
+    #[serde(default)]
+    pub first_cooperation: BTreeMap<String, bool>,
 }
 
 impl Default for DraftStore {
@@ -30,6 +32,7 @@ impl Default for DraftStore {
         Self {
             version: 1,
             drafts: BTreeMap::new(),
+            first_cooperation: BTreeMap::new(),
         }
     }
 }
@@ -59,6 +62,19 @@ impl DraftStore {
 
     pub(crate) fn get(&self, key: &str) -> Option<&DraftEntry> {
         self.drafts.get(key)
+    }
+
+    pub(crate) fn first_cooperation_seen(&self, key: &str) -> bool {
+        self.first_cooperation.get(key).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn mark_first_cooperation_seen(&mut self, key: impl Into<String>) -> bool {
+        let key = key.into();
+        if self.first_cooperation_seen(&key) {
+            return false;
+        }
+        self.first_cooperation.insert(key, true);
+        true
     }
 
     /// Set a draft, or remove it when the text is empty. Returns whether the
@@ -144,5 +160,14 @@ mod tests {
         assert_eq!(store.drafts.len(), MAX_DRAFTS);
         assert!(store.get("conversation-0").is_none());
         assert!(store.get("conversation-1").is_some());
+    }
+
+    #[test]
+    fn first_cooperation_gate_persists_once_per_scope() {
+        let mut store = DraftStore::default();
+        assert!(!store.first_cooperation_seen("first-cooperation.device.bot.network"));
+        assert!(store.mark_first_cooperation_seen("first-cooperation.device.bot.network"));
+        assert!(store.first_cooperation_seen("first-cooperation.device.bot.network"));
+        assert!(!store.mark_first_cooperation_seen("first-cooperation.device.bot.network"));
     }
 }

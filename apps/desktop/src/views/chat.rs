@@ -1,8 +1,9 @@
 use crate::{
     app::Desktop,
     ui::Route,
-    views::{backend::Command, forms::Editor, presence},
+    views::{backend::Command, forms::Editor, presence, prompt, timeline_filter},
 };
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     component::{
         Disableable,
@@ -12,9 +13,729 @@ use gpui_kit::{
     *,
 };
 use std::collections::BTreeMap;
-use vibeface_protocol::workspace::{InputControl, InputIntent, InputTarget, WorkspaceCommand};
+use vibeface_protocol::workspace::{InputControl, InputTarget, WorkspaceCommand};
 
 impl Desktop {
+    fn chat_target_label(&self) -> String {
+        match self.selected_target.as_ref() {
+            Some(InputTarget::Routine { trigger, .. }) => format!("例行任务 · {trigger}"),
+            _ => self
+                .selected_bot()
+                .map(|bot| bot.name.clone())
+                .unwrap_or_else(|| "Bot".into()),
+        }
+    }
+
+    fn activity_counts(&self) -> (usize, usize) {
+        let task_attention = self
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.owner_bot
+                    == self
+                        .selected_bot()
+                        .map(|bot| bot.bot_id.as_str())
+                        .unwrap_or_default()
+                    && (task.waiting_reason.is_some() || task.state == "waiting_user")
+            })
+            .count();
+        let marked = self
+            .snapshot
+            .pending
+            .iter()
+            .filter(|pending| pending.state.contains("未知") || pending.state.contains("核对"))
+            .count()
+            + self
+                .snapshot
+                .questions
+                .iter()
+                .filter(|question| {
+                    question.conversation_id == self.selected.as_deref().unwrap_or_default()
+                        && crate::views::questions::question_open(question)
+                })
+                .count()
+            + task_attention;
+        let marked = marked
+            + self.snapshot.conversation.checks.len()
+            + self.snapshot.conversation.scheduler.unanswered.len();
+        let running = self
+            .snapshot
+            .conversation
+            .scheduler
+            .effective_jobs()
+            .into_iter()
+            .filter(|job| matches!(job.state.as_str(), "running" | "starting" | "replying"))
+            .count();
+        (marked, running)
+    }
+
+    fn activity_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (marked, running) = self.activity_counts();
+        let label = prompt::activity_label(marked, running);
+        let panel = div()
+            .id("chat-activity-panel")
+            .w(px(360.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(self.palette().border)
+            .bg(self.palette().sidebar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(self.palette().border)
+                    .child(div().text_lg().child(label))
+                    .child(
+                        Button::new("close-activity")
+                            .label("关闭")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.activity_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        let mut content = div().flex().flex_col().gap_4().p_4();
+        if !self.snapshot.online || !self.snapshot.synced {
+            content = content.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("同步中"),
+            );
+        }
+        let conversation = &self.snapshot.conversation;
+        if let Some(identity) = &conversation.conversation {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().child("负责设备"))
+                    .child(
+                        div().text_sm().text_color(self.palette().muted).child(
+                            identity
+                                .owner
+                                .clone()
+                                .unwrap_or_else(|| "负责设备未知".into()),
+                        ),
+                    ),
+            );
+        } else {
+            content = content.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("负责设备未知"),
+            );
+        }
+        if let Some(remote) = &conversation.scheduler.remote {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().child("远端调度器"))
+                    .child(div().text_sm().text_color(self.palette().muted).child(
+                        if remote.reachable {
+                            "远端可达"
+                        } else {
+                            "远端不可达，状态未知"
+                        },
+                    )),
+            );
+        }
+        if marked > 0 {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().child("要处理"))
+                    .child(self.deferred_input_status(cx)),
+            );
+        }
+        let tasks = self.snapshot.conversation.works.iter().collect::<Vec<_>>();
+        if !tasks.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child("任务"));
+            for work in tasks {
+                let route = Route::Work {
+                    conversation_id: self.conversation_id().unwrap_or_default(),
+                    work_id: work.work_id.clone(),
+                };
+                rows = rows.child(
+                    Button::new(SharedString::from(format!(
+                        "activity-work-{}",
+                        work.work_id
+                    )))
+                    .label(format!(
+                        "{} · {} · {}{}",
+                        if work.title.is_empty() {
+                            "任务"
+                        } else {
+                            &work.title
+                        },
+                        work.state,
+                        work.target_node,
+                        work.dispatched_at_ms
+                            .map(|at| format!(" · {at}"))
+                            .unwrap_or_default()
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx))),
+                );
+            }
+            content = content.child(rows);
+        }
+        let task_conversations = self
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.owner_bot
+                    == self
+                        .selected_bot()
+                        .map(|bot| bot.bot_id.as_str())
+                        .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        if !task_conversations.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child("任务对话"));
+            for task in task_conversations {
+                rows = rows.child(
+                    Button::new(SharedString::from(format!(
+                        "activity-task-{}",
+                        task.task_id
+                    )))
+                    .label(format!(
+                        "{}{} · {}",
+                        task.title,
+                        task.waiting_reason
+                            .as_deref()
+                            .map(|reason| format!(" · {reason}"))
+                            .unwrap_or_default(),
+                        task.state
+                    ))
+                    .on_click(cx.listener({
+                        let id = task.task_id.clone();
+                        move |this, _, _, cx| this.navigate(Route::Task(id.clone()), cx)
+                    })),
+                );
+            }
+            content = content.child(rows);
+        }
+        if !self.detail.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child("最近改动"));
+            for (name, value) in &self.detail {
+                rows = rows.child(self.row(name.clone(), value.clone()));
+            }
+            content = content.child(rows);
+        }
+        if running > 0 {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().child("运行信息"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(self.palette().muted)
+                            .child(format!("{running} 项进行中")),
+                    ),
+            );
+        }
+        let jobs = conversation.scheduler.effective_jobs();
+        if !jobs.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child("后台工作"));
+            for job in jobs {
+                let runtime = job
+                    .runtime
+                    .as_ref()
+                    .map(|runtime| {
+                        format!(
+                            " · {} · {}{}{}{}{}",
+                            runtime.provider,
+                            runtime.stage,
+                            runtime
+                                .model
+                                .as_deref()
+                                .map(|model| format!(" · {model}"))
+                                .unwrap_or_default(),
+                            runtime
+                                .reasoning_effort
+                                .as_deref()
+                                .map(|effort| format!(" · {effort}"))
+                                .unwrap_or_default(),
+                            runtime
+                                .switched_from
+                                .as_deref()
+                                .map(|provider| format!(" · 切换自 {provider}"))
+                                .unwrap_or_default(),
+                            runtime
+                                .switch_reason
+                                .as_deref()
+                                .map(|reason| format!(" · {reason}"))
+                                .unwrap_or_default()
+                        )
+                    })
+                    .unwrap_or_default();
+                let hold = job
+                    .hold_reason
+                    .as_deref()
+                    .map(|reason| format!(" · {reason}"))
+                    .unwrap_or_default();
+                let failure = job
+                    .failure
+                    .as_ref()
+                    .map(|failure| format!(" · {}", failure.detail))
+                    .unwrap_or_default();
+                let outcome = job
+                    .reply_message_id
+                    .as_deref()
+                    .map(|id| format!(" · 回复 {id}"))
+                    .unwrap_or_default();
+                let lane = job
+                    .lane
+                    .as_deref()
+                    .map(|value| format!(" · {value}"))
+                    .unwrap_or_default();
+                let uncertain = if job.uncertain {
+                    " · 状态未知"
+                } else {
+                    ""
+                };
+                let receipt = job
+                    .receipt
+                    .as_ref()
+                    .map(|value| format!(" · 回执 {value}"))
+                    .unwrap_or_default();
+                let context = job
+                    .context
+                    .as_ref()
+                    .map(|value| format!(" · 上下文 {value}"))
+                    .unwrap_or_default();
+                let capabilities = job
+                    .capabilities
+                    .as_ref()
+                    .map(|value| format!(" · 能力 {value}"))
+                    .unwrap_or_default();
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!(
+                            "{} · {}{}{}{}{}{}{}{}{}{}",
+                            job.trigger,
+                            job.state,
+                            runtime,
+                            hold,
+                            failure,
+                            outcome,
+                            lane,
+                            uncertain,
+                            receipt,
+                            context,
+                            capabilities
+                        )),
+                );
+            }
+            content = content.child(rows);
+        } else if conversation.scheduler.remote.is_some() || !conversation.scheduler.jobs.is_empty()
+        {
+            content = content.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("后台工作状态暂未提供。"),
+            );
+        }
+        if !conversation.scheduler.unanswered.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child("未等到回复"));
+            for id in &conversation.scheduler.unanswered {
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!("消息未等到回复 · {id}")),
+                );
+            }
+            content = content.child(rows);
+        }
+        if !conversation.deliveries.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child("交付"));
+            for delivery in &conversation.deliveries {
+                let text = match delivery {
+                    crate::ui::DeliveryControl::StopWaiting {
+                        work_id,
+                        target_node,
+                    } => format!("停止等待 · {work_id} · {target_node}"),
+                    crate::ui::DeliveryControl::StopTimedOut {
+                        work_id,
+                        target_node,
+                    } => format!("停止超时 · {work_id} · {target_node}"),
+                    crate::ui::DeliveryControl::DispatchWaiting {
+                        work_id,
+                        target_node,
+                        cwd,
+                        trigger,
+                        title,
+                        reason,
+                        ..
+                    } => format!(
+                        "等待交付 · {work_id} · {target_node} · {cwd} · {}{}{}",
+                        title.as_deref().unwrap_or("任务"),
+                        trigger
+                            .as_deref()
+                            .map(|value| format!(" · {value}"))
+                            .unwrap_or_default(),
+                        reason
+                            .as_deref()
+                            .map(|value| format!(" · {value}"))
+                            .unwrap_or_default()
+                    ),
+                    crate::ui::DeliveryControl::DispatchRejected {
+                        work_id,
+                        target_node,
+                        cwd,
+                        trigger,
+                        title,
+                        reason,
+                        ..
+                    } => format!(
+                        "交付被拒绝 · {work_id} · {target_node} · {cwd} · {}{}{}",
+                        title.as_deref().unwrap_or("任务"),
+                        trigger
+                            .as_deref()
+                            .map(|value| format!(" · {value}"))
+                            .unwrap_or_default(),
+                        reason
+                            .as_deref()
+                            .map(|value| format!(" · {value}"))
+                            .unwrap_or_default()
+                    ),
+                    crate::ui::DeliveryControl::DispatchUnverified {
+                        work_id,
+                        target_node,
+                        cwd,
+                        trigger,
+                        title,
+                        reason,
+                        ..
+                    } => format!(
+                        "交付待确认 · {work_id} · {target_node} · {cwd} · {}{}{}",
+                        title.as_deref().unwrap_or("任务"),
+                        trigger
+                            .as_deref()
+                            .map(|value| format!(" · {value}"))
+                            .unwrap_or_default(),
+                        reason
+                            .as_deref()
+                            .map(|value| format!(" · {value}"))
+                            .unwrap_or_default()
+                    ),
+                };
+                rows = rows.child(div().text_sm().text_color(self.palette().muted).child(text));
+            }
+            content = content.child(rows);
+        }
+        let scope_jobs = conversation.scheduler.effective_scope_jobs();
+        if !scope_jobs.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child("任务/例行状态"));
+            for job in scope_jobs {
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!(
+                            "{} · {} · {}",
+                            job.trigger,
+                            job.state,
+                            match &job.scope {
+                                crate::ui::Scope::Routine { .. } => "例行任务",
+                                crate::ui::Scope::Task { .. } => "任务",
+                                crate::ui::Scope::WorkspaceTask { .. } => "任务对话",
+                                crate::ui::Scope::Main => "主对话",
+                            }
+                        )),
+                );
+            }
+            content = content.child(rows);
+        }
+        if let Some(conflicts) = conversation
+            .scheduler
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.memory_conflicts.as_ref())
+            && !conflicts.is_empty()
+        {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child("负责设备的记忆冲突"));
+            for conflict in conflicts {
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!(
+                            "{} · {} · {} · {}",
+                            conflict.memory_id,
+                            conflict.expected_revision,
+                            conflict.actual_revision,
+                            conflict.reason
+                        )),
+                );
+            }
+            content = content.child(rows);
+        }
+        if let Some(owner) = &conversation.conversation
+            && owner.owner_epoch > 0
+        {
+            content = content.child(
+                div()
+                    .text_xs()
+                    .text_color(self.palette().muted)
+                    .child(format!("负责设备任期：{}", owner.owner_epoch)),
+            );
+        }
+        let incomplete = conversation
+            .history
+            .values()
+            .filter(|coverage| !coverage.complete)
+            .count();
+        if incomplete > 0 {
+            content = content.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("活动记录尚未完整读取，可继续加载历史。"),
+            );
+        }
+        if !conversation.sessions.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child("Bot 关注的外部会话"));
+            for session in &conversation.sessions {
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!(
+                            "{:?} · {} · {} · {} · {} · {}",
+                            session.agent,
+                            if session.muted {
+                                "已静音"
+                            } else {
+                                "关注中"
+                            },
+                            session.node,
+                            session.cwd,
+                            session.summary,
+                            session.created_at_ms
+                        )),
+                );
+            }
+            content = content.child(rows);
+        } else {
+            content = content.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("Bot 关注的外部会话 · 尚无外部会话归属记录"),
+            );
+        }
+        if !conversation.checks.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child("确认"));
+            for check in &conversation.checks {
+                let check = check.clone();
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(self.palette().muted)
+                                .child(format!("{} · {}", check.detail, check.attempt_id)),
+                        )
+                        .child(self.button(
+                            SharedString::from(format!("resolve-check-{}", check.check_id)),
+                            "确认",
+                            Command::ResolveCheck(check),
+                            cx,
+                        )),
+                );
+            }
+            content = content.child(rows);
+        }
+        if !conversation.sent.is_empty() || conversation.sent_coverage.omitted > 0 {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child("Bot 协作消息"));
+            for sent in &conversation.sent {
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!(
+                            "发给 {} · {} · {}{}",
+                            sent.to,
+                            sent.text,
+                            sent.created_at_ms,
+                            sent.replied_by
+                                .as_deref()
+                                .map(|id| format!(" · 回复 {id}"))
+                                .unwrap_or_default()
+                        )),
+                );
+            }
+            if conversation.sent_coverage.omitted > 0 {
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!(
+                            "另有 {} 条发往其他 Bot 的消息未列出",
+                            conversation.sent_coverage.omitted
+                        )),
+                );
+            }
+            content = content.child(rows);
+        }
+        let incoming = conversation
+            .messages
+            .iter()
+            .filter(|message| message.role == "bot" && message.sender.is_some())
+            .collect::<Vec<_>>();
+        if !incoming.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child("Bot 协作消息"));
+            for message in incoming {
+                rows = rows.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(format!(
+                            "{} · {} · {}",
+                            message
+                                .sender
+                                .as_ref()
+                                .map(|sender| sender.name.as_str())
+                                .unwrap_or("另一个 Bot"),
+                            message.text,
+                            message.created_at_ms
+                        )),
+                );
+            }
+            content = content.child(rows);
+        }
+        panel
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn question_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+        let questions = timeline_filter::timeline_questions(
+            &self.snapshot.questions,
+            self.selected.as_deref().unwrap_or_default(),
+        );
+        let mut cards = div().flex().flex_col().gap_2().px_6().py_2();
+        for question in questions {
+            if !crate::views::questions::question_open(question) {
+                continue;
+            }
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .border_1()
+                .border_color(self.palette().border)
+                .child(if question.title.is_empty() {
+                    question.text.clone()
+                } else {
+                    question.title.clone()
+                });
+            for choice in &question.choices {
+                let conversation_id = question.conversation_id.clone();
+                let question_id = question.question_id.clone();
+                let text = choice.label.clone();
+                card = card.child(
+                    Button::new(SharedString::from(format!(
+                        "answer-{}-{}",
+                        question_id, text
+                    )))
+                    .label(text.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(
+                            Command::Answer {
+                                conversation_id: conversation_id.clone(),
+                                question_id: question_id.clone(),
+                                text: text.clone(),
+                            },
+                            cx,
+                        )
+                    })),
+                );
+            }
+            cards = cards.child(card);
+        }
+        cards.into_any_element()
+    }
+
     pub(crate) fn ensure_presence_timer(&mut self, cx: &mut Context<Self>) {
         if self.presence_timer.is_some() {
             return;
@@ -467,13 +1188,21 @@ impl Desktop {
             .py_3()
             .border_b_1()
             .border_color(self.palette().border)
-            .child(self.nav("bot-settings", "Bot 设置", Route::Bot, cx))
-            .child(self.nav(
-                "conversation-history",
-                "历史与变更",
-                Route::History(vibeface_protocol::history::HistorySection::Works),
-                cx,
-            ));
+            .child(self.nav("bot-settings", "Bot 设置", Route::Bot, cx));
+        let (marked, running) = self.activity_counts();
+        let activity_label = prompt::activity_label(marked, running);
+        header = header.child(Button::new("chat-activity").label(activity_label).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.activity_open = !this.activity_open;
+                cx.notify();
+            }),
+        ));
+        header = header.child(self.nav(
+            "conversation-history",
+            "历史与变更",
+            Route::History(vibeface_protocol::history::HistorySection::Works),
+            cx,
+        ));
         if let Some(id) = self.conversation_id() {
             header = header
                 .child(self.button("stop-reply", "停止回复", Command::StopReply(id.clone()), cx))
@@ -501,43 +1230,17 @@ impl Desktop {
         )
         .flex_1()
         .w_full();
-        let mut targets = div().flex().flex_wrap().gap_2();
-        for (index, label) in [
-            "Bot 主对话",
-            "任务",
-            "工作补充",
-            "例行计划",
-            "频道成员",
-            "频道任务",
-        ]
-        .iter()
-        .enumerate()
-        {
-            targets = targets.child(
-                Button::new(SharedString::from(format!("target-{index}")))
-                    .label(*label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.target_kind = index;
-                        this.selected_target = None;
-                        this.target_revision = None;
-                        this.restore_loaded_draft(window, cx);
-                        cx.notify();
-                    })),
-            );
-        }
-        let mut intents = div().flex().gap_2();
-        for (label, intent) in [
-            ("继续", InputIntent::Continue),
-            ("新任务", InputIntent::NewTask),
-            ("延后", InputIntent::Defer),
-        ] {
-            intents = intents.child(Button::new(label).label(label).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.intent = intent;
-                    cx.notify();
-                },
-            )));
-        }
+        let intent = prompt::prompt_intent(self.composer.read(cx).value().as_str());
+        let running_target = self.activity_counts().1 > 0;
+        let starters = prompt::starter_examples(
+            self.selected_bot()
+                .and_then(|bot| bot.project.as_ref())
+                .is_some(),
+            !self.attachments.is_empty(),
+            self.snapshot.online,
+        );
+        let empty = self.composer.read(cx).value().trim().is_empty() && self.attachments.is_empty();
+        let first_use = empty && self.timeline.message(0).is_none() && !self.first_cooperation_seen;
         let composer = div()
             .flex()
             .flex_col()
@@ -545,9 +1248,126 @@ impl Desktop {
             .p_4()
             .border_t_1()
             .border_color(self.palette().border)
-            .child(targets)
-            .child(self.target_picker(cx))
-            .child(intents)
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(format!("发给 {}", self.chat_target_label())),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(prompt::input_intent_label(intent, running_target)),
+            )
+            .children((empty && !first_use).then(|| {
+                let mut row = div().flex().flex_wrap().gap_2();
+                for (index, example) in starters.iter().enumerate() {
+                    let value = (*example).to_string();
+                    row = row.child(
+                        Button::new(SharedString::from(format!("starter-{index}")))
+                            .label(value.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !prompt::can_choose_starter(
+                                    this.composer.read(cx).value().as_str(),
+                                    !this.attachments.is_empty(),
+                                ) {
+                                    return;
+                                }
+                                this.composer.update(cx, |state, cx| {
+                                    state.set_value(value.clone(), window, cx)
+                                });
+                                this.schedule_draft_save(cx);
+                                this.composer
+                                    .update(cx, |state, cx| state.focus(window, cx));
+                                cx.notify();
+                            })),
+                    );
+                }
+                row
+            }))
+            .children(first_use.then(|| {
+                let mut guide = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(self.palette().muted)
+                            .child(format!(
+                                "Bot 已创建 · {} · 首条回复尚未收到",
+                                if self.snapshot.online && self.snapshot.writable {
+                                    "执行设备已就绪"
+                                } else {
+                                    "执行设备待就绪"
+                                }
+                            )),
+                    )
+                    .child(div().text_lg().child("先帮我做一件事"));
+                for (index, example) in starters.iter().enumerate() {
+                    let value = (*example).to_string();
+                    guide = guide.child(
+                        Button::new(SharedString::from(format!("first-starter-{index}")))
+                            .label(value.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !this.composer.read(cx).value().trim().is_empty()
+                                    || !this.attachments.is_empty()
+                                {
+                                    return;
+                                }
+                                this.composer.update(cx, |state, cx| {
+                                    state.set_value(value.clone(), window, cx)
+                                });
+                                this.dismiss_first_cooperation(cx);
+                                this.composer
+                                    .update(cx, |state, cx| state.focus(window, cx));
+                            })),
+                    );
+                }
+                guide = guide.child(
+                    div().text_lg().child("合作约定").child(
+                        div()
+                            .text_sm()
+                            .text_color(self.palette().muted)
+                            .child("可选"),
+                    ),
+                );
+                for (index, (label, text)) in prompt::COOPERATION_EXAMPLES.iter().enumerate() {
+                    let value = format!("请把下面内容保存为这个 Bot 的职责与合作约定：\n\n{text}");
+                    guide = guide.child(
+                        Button::new(SharedString::from(format!("cooperation-{index}")))
+                            .label(*label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !this.composer.read(cx).value().trim().is_empty()
+                                    || !this.attachments.is_empty()
+                                {
+                                    return;
+                                }
+                                this.composer.update(cx, |state, cx| {
+                                    state.set_value(value.clone(), window, cx)
+                                });
+                                this.dismiss_first_cooperation(cx);
+                                this.composer
+                                    .update(cx, |state, cx| state.focus(window, cx));
+                            })),
+                    );
+                }
+                guide
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(self.palette().muted)
+                            .child("选择只填入可编辑草稿，由你发送；不会启动任务或增加权限。"),
+                    )
+                    .child(
+                        Button::new("skip-cooperation")
+                            .label("跳过，直接聊天")
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.dismiss_first_cooperation(cx)),
+                            ),
+                    )
+            }))
             .children(self.quoting.as_ref().map(|message| {
                 let speaker = if message.role == "user" {
                     "你".to_owned()
@@ -632,37 +1452,49 @@ impl Desktop {
                             .on_click(cx.listener(|this, _, _, cx| this.send_message(cx))),
                     ),
             )
-            .child(div().text_xs().child(format!(
-                "目标：{} · 意图：{:?} · {} 个附件",
-                [
-                    "Bot 主对话",
-                    "任务",
-                    "工作补充",
-                    "例行计划",
-                    "频道成员",
-                    "频道任务"
-                ][self.target_kind],
-                self.intent,
-                self.attachments.len()
-            )));
-        div()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(self.palette().muted)
+                    .child(format!("{} 个附件", self.attachments.len())),
+            );
+        let body = div()
             .flex()
             .flex_col()
-            .size_full()
-            .child(header)
+            .flex_1()
+            .min_h_0()
             .child(self.history_coverage(vibeface_protocol::history::HistorySection::Messages, cx))
             .child(timeline)
-            .children(
-                self.detail
-                    .iter()
-                    .map(|(name, value)| self.row(name.clone(), value.clone())),
-            )
+            .child(self.question_cards(cx))
             .child(self.queued_inputs(cx))
             .child(self.deferred_input_status(cx))
             .child(self.handoff_strip(vibeface_protocol::now_ms() as i64, cx))
             .child(self.presence_line(vibeface_protocol::now_ms() as i64, cx))
-            .child(composer)
-            .into_any_element()
+            .child(composer);
+        if self.activity_open {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(header)
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(body)
+                        .child(self.activity_panel(cx)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(header)
+                .child(body)
+                .into_any_element()
+        }
     }
     pub(crate) fn timeline_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let mut row = div()
@@ -857,109 +1689,6 @@ impl Desktop {
         rows.into_any_element()
     }
 
-    pub(crate) fn target_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut choices: Vec<(String, InputTarget, Option<u64>)> = vec![];
-        match self.target_kind {
-            1 => {
-                for task in &self.snapshot.tasks {
-                    choices.push((
-                        task.title.clone(),
-                        InputTarget::Task {
-                            task_id: task.task_id.clone(),
-                        },
-                        Some(task.revision),
-                    ));
-                }
-            }
-            2 => {
-                for work in &self.snapshot.conversation.works {
-                    choices.push((
-                        work.title.clone(),
-                        InputTarget::Work {
-                            work_id: work.work_id.clone(),
-                        },
-                        None,
-                    ));
-                }
-            }
-            3 => {
-                if let Some(bot) = self.selected_bot() {
-                    for job in self.snapshot.conversation.scheduler.effective_scope_jobs() {
-                        if let crate::ui::Scope::Routine { trigger } = &job.scope {
-                            choices.push((
-                                format!("例行任务 {trigger}"),
-                                InputTarget::Routine {
-                                    bot_id: bot.bot_id.clone(),
-                                    trigger: trigger.clone(),
-                                },
-                                None,
-                            ));
-                        }
-                    }
-                }
-            }
-            4 => {
-                for channel in &self.snapshot.channels {
-                    for member in &channel.members {
-                        let name = self
-                            .snapshot
-                            .bots
-                            .iter()
-                            .find(|b| &b.bot_id == member)
-                            .map(|b| b.name.as_str())
-                            .unwrap_or(member);
-                        choices.push((
-                            format!("{} / {}", channel.title, name),
-                            InputTarget::ChannelMember {
-                                channel_id: channel.channel_id.clone(),
-                                bot_id: member.clone(),
-                            },
-                            None,
-                        ));
-                    }
-                }
-            }
-            5 => {
-                for channel in &self.snapshot.channels {
-                    for task in &self.snapshot.tasks {
-                        if task.channel_id.as_ref() == Some(&channel.channel_id)
-                            && channel.members.contains(&task.owner_bot)
-                        {
-                            choices.push((
-                                format!("{} / {}", channel.title, task.title),
-                                InputTarget::ChannelTask {
-                                    channel_id: channel.channel_id.clone(),
-                                    task_id: task.task_id.clone(),
-                                    bot_id: task.owner_bot.clone(),
-                                },
-                                Some(task.revision),
-                            ));
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let mut picker = div().flex().flex_wrap().gap_2();
-        for (index, (label, target, revision)) in choices.into_iter().enumerate() {
-            let selected = self.selected_target.as_ref() == Some(&target);
-            picker = picker.child(
-                Button::new(SharedString::from(format!("target-choice-{index}")))
-                    .label(if selected {
-                        format!("已选：{label}")
-                    } else {
-                        label
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.selected_target = Some(target.clone());
-                        this.target_revision = revision;
-                        this.restore_loaded_draft(window, cx);
-                        cx.notify();
-                    })),
-            );
-        }
-        picker.into_any_element()
-    }
     pub(crate) fn pick_attachment(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(scope) = self
             .attachment_scope
