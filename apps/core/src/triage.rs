@@ -314,6 +314,124 @@ pub(crate) fn from_terminal_status(
     })
 }
 
+pub const MAX_ROLLOUT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_ROLLOUT_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reads a single `\n`-terminated line from `reader` without retaining more than `max_line_bytes`
+/// in memory. Returns `(bytes_consumed, ended_with_newline, Some(line_bytes) if within limit)`.
+fn read_bounded_line(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> std::io::Result<(u64, bool, bool)> {
+    buf.clear();
+    let mut consumed = 0u64;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok((consumed, false, !truncated));
+        }
+        let (take, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !truncated {
+            if buf.len().saturating_add(take) <= max_line_bytes {
+                buf.extend_from_slice(&available[..take]);
+            } else {
+                buf.clear();
+                truncated = true;
+            }
+        }
+        reader.consume(take);
+        consumed = consumed.saturating_add(take as u64);
+        if found_nl {
+            return Ok((consumed, true, !truncated));
+        }
+    }
+}
+
+fn parse_rollout_line(meta: &Value, line: &str) -> Option<AgentObservation> {
+    let line = serde_json::from_str::<Value>(line).ok()?;
+    let payload = &line["payload"];
+    if line["type"] != "event_msg" {
+        return None;
+    }
+    let (status, message) = match payload["type"].as_str() {
+        Some("task_complete") => ("completed", s(payload, "last_agent_message")),
+        Some("turn_aborted") => ("interrupted", s(payload, "reason")),
+        _ => return None,
+    };
+    Some(AgentObservation {
+        source: Source::SessionScan,
+        agent: Provider::Codex.into(),
+        event: Kind::TurnEnd,
+        status: Some(status.into()),
+        session_id: s(meta, "id"),
+        turn_id: s(payload, "turn_id"),
+        cwd: s(meta, "cwd"),
+        git_branch: meta["git"]["branch"].as_str().map(String::from),
+        git_head: meta["git"]["commit_hash"].as_str().map(String::from),
+        last_message: message,
+        ..Default::default()
+    })
+}
+
+/// Turn ends in the complete lines of a Codex rollout file after `offset`, reading only the header
+/// and bounded tail chunks rather than loading the entire file into RAM.
+pub fn scan_rollout_file(path: &Path, offset: u64) -> Result<(Vec<AgentObservation>, u64)> {
+    scan_rollout_file_with_limits(path, offset, MAX_ROLLOUT_SCAN_BYTES, MAX_ROLLOUT_LINE_BYTES)
+}
+
+fn scan_rollout_file_with_limits(
+    path: &Path,
+    offset: u64,
+    max_scan_bytes: u64,
+    max_line_bytes: usize,
+) -> Result<(Vec<AgentObservation>, u64)> {
+    use std::io::{BufReader, Seek as _, SeekFrom};
+
+    let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let (_, _, header_ok) = read_bounded_line(&mut reader, &mut buf, max_line_bytes)?;
+    let header = if header_ok {
+        std::str::from_utf8(&buf).unwrap_or_default()
+    } else {
+        ""
+    };
+    let meta = rollout_meta(header.trim_end_matches(['\r', '\n']));
+    if !interactive_codex(&meta["source"], meta["originator"].as_str()) {
+        return Ok((Vec::new(), file_len));
+    }
+    let start = if offset > file_len { 0 } else { offset };
+    if start >= file_len {
+        return Ok((Vec::new(), start));
+    }
+    reader.seek(SeekFrom::Start(start))?;
+    let mut events = Vec::new();
+    let mut pos = start;
+    let mut scanned = 0u64;
+    while scanned < max_scan_bytes {
+        let (consumed, ended, within_limit) =
+            read_bounded_line(&mut reader, &mut buf, max_line_bytes)?;
+        if consumed == 0 || !ended {
+            break;
+        }
+        pos = pos.saturating_add(consumed);
+        scanned = scanned.saturating_add(consumed);
+        if within_limit
+            && let Ok(line) = std::str::from_utf8(&buf)
+            && let Some(event) = parse_rollout_line(&meta, line.trim_end_matches(['\r', '\n']))
+        {
+            events.push(event);
+        }
+    }
+    Ok((events, pos))
+}
+
 /// Turn ends in the complete lines of a Codex rollout after `offset`, none for a session the
 /// user does not drive. Returns the events and the offset after the last complete line.
 pub fn scan_rollout(text: &str, offset: usize) -> (Vec<AgentObservation>, usize) {
@@ -330,31 +448,9 @@ pub fn scan_rollout(text: &str, offset: usize) -> (Vec<AgentObservation>, usize)
         return (events, end);
     }
     for line in tail.lines() {
-        let Ok(line) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let payload = &line["payload"];
-        if line["type"] != "event_msg" {
-            continue;
+        if let Some(event) = parse_rollout_line(&meta, line) {
+            events.push(event);
         }
-        let (status, message) = match payload["type"].as_str() {
-            Some("task_complete") => ("completed", s(payload, "last_agent_message")),
-            Some("turn_aborted") => ("interrupted", s(payload, "reason")),
-            _ => continue,
-        };
-        events.push(AgentObservation {
-            source: Source::SessionScan,
-            agent: Provider::Codex.into(),
-            event: Kind::TurnEnd,
-            status: Some(status.into()),
-            session_id: s(&meta, "id"),
-            turn_id: s(payload, "turn_id"),
-            cwd: s(&meta, "cwd"),
-            git_branch: meta["git"]["branch"].as_str().map(String::from),
-            git_head: meta["git"]["commit_hash"].as_str().map(String::from),
-            last_message: message,
-            ..Default::default()
-        });
     }
     (events, end)
 }
@@ -920,5 +1016,54 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn scan_rollout_file_streams_from_offset_and_skips_oversized_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibeface-rollout-scan-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-test.jsonl");
+        let header = json!({
+            "type": "session_meta",
+            "payload": {"id": "sess-1", "cwd": "/repo", "source": "cli", "originator": "codex_cli_rs"}
+        })
+        .to_string();
+        let huge = format!(
+            "{{\"type\":\"response_item\",\"payload\":\"{}\"}}",
+            "x".repeat(4096)
+        );
+        let done1 = json!({
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "t1", "last_agent_message": "first"}
+        })
+        .to_string();
+        let done2 = json!({
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "t2", "last_agent_message": "second"}
+        })
+        .to_string();
+        let content = format!("{header}\n{huge}\n{done1}\n{done2}\npartial-without-newline");
+        std::fs::write(&path, &content).unwrap();
+
+        // First bounded scan caps scanned bytes and skips the oversized line without losing progress.
+        let (events1, end1) = scan_rollout_file_with_limits(&path, 0, 512, 512).unwrap();
+        assert!(end1 > header.len() as u64);
+        let (events2, end2) = scan_rollout_file_with_limits(&path, end1, 64 * 1024, 512).unwrap();
+        let all: Vec<_> = events1.into_iter().chain(events2).collect();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].turn_id, "t1");
+        assert_eq!(all[1].turn_id, "t2");
+        assert_eq!(
+            end2 as usize,
+            content.rfind('\n').unwrap() + 1,
+            "incomplete trailing line must not advance offset"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

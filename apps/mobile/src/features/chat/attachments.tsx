@@ -8,7 +8,7 @@ import { Button } from '@/components/arc/button'
 import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { attachmentSize, validAttachment, type ReadAttachment } from '@/platform/chat-attachments'
-import { localAttachment, shareAttachment, type LocalAttachment } from '@/platform/native-chat-attachments'
+import { localAttachment, peekLocalAttachment, shareAttachment, type LocalAttachment } from '@/platform/native-chat-attachments'
 import { ResultFeedback } from './result-feedback'
 
 export type { ReadAttachment } from '@/platform/chat-attachments'
@@ -25,7 +25,7 @@ function MessageAttachment({ file, scope, read, conversationId }: { file: Attach
     active.current = true
     const current = ++generation.current
     setLocal(null); setPreview(false); setState({ kind: 'idle' }); busy.current = false
-    if (scope && validAttachment(file)) void sha256Hex(new TextEncoder().encode(scope)).then(key => localAttachment(key, file)).then(value => {
+    if (scope && validAttachment(file)) void sha256Hex(new TextEncoder().encode(scope)).then(key => peekLocalAttachment(key, file)).then(value => {
       if (generation.current === current) setLocal(value)
     }).catch(() => {})
     return () => { active.current = false; generation.current++ }

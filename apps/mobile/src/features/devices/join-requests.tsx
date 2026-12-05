@@ -29,6 +29,10 @@ export const useOpenJoins = (): JoinRequest[] => openJoins(useDevice())
 export function JoinRequests({ inviteId, onAllowed }: { inviteId?: string; onAllowed?: OnAllowed }) {
   const device = useDevice()
   const joins = useOpenJoins()
+  useEffect(() => {
+    const openIds = new Set(joins.map((request) => request.join_id))
+    for (const id of started) if (!openIds.has(id)) started.delete(id)
+  }, [joins])
   // The code appears once the new device reveals its nonce; poll until every open request shows one.
   const waiting = joins.some((request) => !request.code)
   useEffect(() => {
@@ -41,7 +45,16 @@ export function JoinRequests({ inviteId, onAllowed }: { inviteId?: string; onAll
 }
 
 // The same request can show on several screens at once; start it only once.
+const MAX_STARTED_JOINS = 100
 const started = new Set<string>()
+function markStarted(joinId: string) {
+  started.delete(joinId)
+  if (started.size >= MAX_STARTED_JOINS) {
+    const oldest = started.values().next().value
+    if (oldest !== undefined) started.delete(oldest)
+  }
+  started.add(joinId)
+}
 
 /** Starting the comparison claims the request for this admin, so only the screen that issued the link does it on its own. */
 function JoinCard({ request, auto, onAllowed }: { request: JoinRequest; auto: boolean; onAllowed?: OnAllowed }) {
@@ -49,7 +62,7 @@ function JoinCard({ request, auto, onAllowed }: { request: JoinRequest; auto: bo
   const { busy, error, run } = useRun()
   const asking = request.status === 'pending'
   const start = () => {
-    started.add(request.join_id)
+    markStarted(request.join_id)
     void run('start', () => device.startApproval(request.join_id))
   }
   useEffect(() => {
@@ -59,10 +72,10 @@ function JoinCard({ request, auto, onAllowed }: { request: JoinRequest; auto: bo
   const elsewhere = Boolean(request.admin_id && request.admin_id !== device.identity?.deviceId)
   // As on the web: one 一致，允许 after the codes match, with 设为管理设备 as a switch beside the request.
   const [manage, setManage] = useState(false)
-  const allow = () => run('allow', async () => { const asManager = request.kind === 'client' && manage; await device.approveJoin(request.join_id, asManager); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); onAllowed?.({ id: request.device_id, kind: request.kind, name: request.name || '新设备', manage: asManager }, request.invite_id) })
+  const allow = () => run('allow', async () => { const asManager = request.kind === 'client' && manage; await device.approveJoin(request.join_id, asManager); started.delete(request.join_id); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); onAllowed?.({ id: request.device_id, kind: request.kind, name: request.name || '新设备', manage: asManager }, request.invite_id) })
   return <ActionCard kind="approval" icon={deviceIcon({ kind: request.kind, name: request.name, current: false })} tone="info" title={`${request.name || '新设备'} 想加入`}
     meta={formName[deviceForm(request.kind, request.name)]} actions={<>
-    <Button variant="ghost" disabled={busy !== null} onPress={() => void run('reject', () => device.rejectJoin(request.join_id))}><Text>拒绝</Text></Button>
+    <Button variant="ghost" disabled={busy !== null} onPress={() => void run('reject', async () => { await device.rejectJoin(request.join_id); started.delete(request.join_id) })}><Text>拒绝</Text></Button>
     {asking ? <Button disabled={busy !== null || elsewhere} onPress={start}><Text>{busy === 'start' ? '处理中' : '显示安全码'}</Text></Button> : <>
       <Button disabled={!request.code || busy !== null || elsewhere} onPress={() => void allow()}><Text>{busy === 'allow' ? '处理中' : '一致，允许'}</Text></Button>
     </>}

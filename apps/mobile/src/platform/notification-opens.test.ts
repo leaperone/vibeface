@@ -135,3 +135,61 @@ test('foreground banners skip existing history, combine bursts and exclude the s
   assert.equal(notificationOnScreen(chat, '/b/bot', undefined, 'bot'), true)
   assert.equal(notificationOnScreen(chat, '/b/bot/about', undefined, 'bot'), false)
 })
+
+test('pending openings enforce maxPending cap and pendingTtlMs expiration across receive, flush, and cold reload', async () => {
+  const saved = new Map<string, string>()
+  const storage = { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => { saved.set(key, value) } }
+  let clock = 1000
+  const queue = notificationOpenings(storage, { maxPending: 3, pendingTtlMs: 5000, now: () => clock })
+  queue.watch(async () => false)
+  for (let i = 1; i <= 5; i++) {
+    clock += 100
+    queue.receive(`tap-${i}`, { ...target, notification_id: `note-${i}` })
+  }
+  await tick()
+  const afterCap = JSON.parse(storage.getItem('notification-openings') ?? '{}') as { pending: { key: string }[] }
+  assert.deepEqual(afterCap.pending.map(item => item.key), ['tap-3', 'tap-4', 'tap-5'])
+
+  // Advance clock so tap-3 (1300) and tap-4 (1400) expire (> 5000ms old) while tap-5 (1500) stays valid
+  clock = 6450
+  await queue.flush()
+  const afterFlush = JSON.parse(storage.getItem('notification-openings') ?? '{}') as { pending: { key: string }[] }
+  assert.deepEqual(afterFlush.pending.map(item => item.key), ['tap-5'])
+
+  // Cold reload after tap-5 also expires prunes it from storage
+  clock = 7000
+  const reloaded = notificationOpenings(storage, { maxPending: 3, pendingTtlMs: 5000, now: () => clock })
+  const seen: string[] = []
+  reloaded.watch(async dest => { seen.push(dest.notification_id); return true })
+  await tick()
+  assert.deepEqual(seen, [])
+  assert.deepEqual(JSON.parse(storage.getItem('notification-openings') ?? '{}').pending, [])
+})
+
+test('startup prune preserves persisted completed keys and defaults legacy pending entries missing receivedAt', async () => {
+  const saved = new Map<string, string>()
+  const storage = { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => { saved.set(key, value) } }
+  storage.setItem('notification-openings', JSON.stringify({
+    pending: [
+      { key: 'expired', destination: { ...target, notification_id: 'expired' }, receivedAt: 100 },
+      { key: 'legacy', destination: { ...target, notification_id: 'legacy' } },
+      { key: 'bad-ts', destination: { ...target, notification_id: 'bad' }, receivedAt: 'invalid' },
+    ],
+    completed: ['already-done-1', 'already-done-2'],
+  }))
+  const clock = 10_000
+  const queue = notificationOpenings(storage, { maxPending: 10, pendingTtlMs: 5000, now: () => clock })
+  const persisted = JSON.parse(storage.getItem('notification-openings') ?? '{}') as {
+    pending: { key: string; receivedAt: number }[]
+    completed: string[]
+  }
+  assert.deepEqual(persisted.completed, ['already-done-1', 'already-done-2'])
+  assert.deepEqual(persisted.pending.map(item => ({ key: item.key, receivedAt: item.receivedAt })), [{ key: 'legacy', receivedAt: clock }])
+
+  // Previously completed key must not replay even after startup prune
+  const opened: string[] = []
+  queue.watch(async dest => { opened.push(dest.notification_id); return true })
+  queue.receive('already-done-1', { ...target, notification_id: 'replay' })
+  await tick()
+  assert.deepEqual(opened, ['legacy'])
+})

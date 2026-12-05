@@ -1,7 +1,12 @@
 //! Native outbound transport used by the Rust client and the mobile FFI adapter: direct
 //! addresses and, when given, the Node's relay, with iroh choosing the path.
 
-use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    sync::Arc,
+    time::Duration,
+};
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
@@ -66,13 +71,55 @@ pub struct RelayHint<'a> {
     pub token: Option<&'a str>,
 }
 
+/// Maximum distinct relays retained on a long-lived `LanEndpoint`.
+const MAX_RELAYS: usize = 32;
+
+#[derive(Default)]
+struct RelayCache {
+    entries: HashMap<RelayUrl, Option<String>>,
+    order: VecDeque<RelayUrl>,
+}
+
+impl RelayCache {
+    fn get(&self, url: &RelayUrl) -> Option<&Option<String>> {
+        self.entries.get(url)
+    }
+
+    fn touch(&mut self, url: &RelayUrl) {
+        if self.entries.contains_key(url) {
+            self.order.retain(|existing| existing != url);
+            self.order.push_back(url.clone());
+        }
+    }
+
+    fn upsert(&mut self, url: RelayUrl, token: Option<String>, max_relays: usize) -> Vec<RelayUrl> {
+        self.order.retain(|existing| existing != &url);
+        self.entries.insert(url.clone(), token);
+        self.order.push_back(url.clone());
+        let mut evicted = Vec::new();
+        while self.entries.len() > max_relays {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if oldest == url {
+                self.order.push_back(oldest);
+                break;
+            }
+            if self.entries.remove(&oldest).is_some() {
+                evicted.push(oldest);
+            }
+        }
+        evicted
+    }
+}
+
 /// One endpoint for every dial, so iroh can move live connections to a new path when the
 /// phone changes networks.
 #[derive(Clone)]
 pub struct LanEndpoint {
     endpoint: Endpoint,
     /// The credential each relay in the map was given; iroh reads it when it first connects.
-    relays: Arc<std::sync::Mutex<HashMap<RelayUrl, Option<String>>>>,
+    relays: Arc<Mutex<RelayCache>>,
 }
 
 impl LanEndpoint {
@@ -123,14 +170,8 @@ impl LanEndpoint {
                 .iter()
                 .any(|status| status.url() == &url && status.auth_denied_reason().is_some())
         };
-        let change = {
-            let mut relays = self.relays.lock().expect("relay credentials");
-            let change = relay_change(relays.get(&url), &token, denied, now_ms());
-            if change.is_some() {
-                relays.insert(url.clone(), token.clone());
-            }
-            change
-        };
+        let mut relays = self.relays.lock().await;
+        let change = relay_change(relays.get(&url), &token, denied, now_ms());
         if let Some(change) = change {
             if let Some(reason) = change.reason() {
                 // A relay connection keeps the credential it opened with, so a new one
@@ -139,13 +180,19 @@ impl LanEndpoint {
                 self.endpoint.remove_relay(&url).await;
             }
             let config = RelayConfig::new(url.clone(), None);
-            let config = match token {
+            let config = match token.clone() {
                 Some(token) => config.with_auth_token(token),
                 None => config,
             };
             self.endpoint
                 .insert_relay(url.clone(), Arc::new(config))
                 .await;
+            let evicted = relays.upsert(url.clone(), token, MAX_RELAYS);
+            for old in evicted {
+                self.endpoint.remove_relay(&old).await;
+            }
+        } else {
+            relays.touch(&url);
         }
         Ok(url)
     }
@@ -523,6 +570,56 @@ mod tests {
         assert_eq!(change(grant(now), false), Some(Expired));
         assert_eq!(change(None, false), None, "a relay that admits without one");
         assert_eq!(Added.reason(), None, "nothing to disconnect");
+    }
+
+    #[test]
+    fn relay_cache_evicts_least_recently_used_relays() {
+        let mut cache = RelayCache::default();
+        let url = |i: usize| {
+            format!("https://relay-{i}.example")
+                .parse::<RelayUrl>()
+                .unwrap()
+        };
+        assert!(cache.upsert(url(0), Some("t0".into()), 3).is_empty());
+        assert!(cache.upsert(url(1), Some("t1".into()), 3).is_empty());
+        assert!(cache.upsert(url(2), Some("t2".into()), 3).is_empty());
+        // Touch relay 0 so relay 1 becomes least recently used.
+        cache.touch(&url(0));
+        let evicted = cache.upsert(url(3), Some("t3".into()), 3);
+        assert_eq!(evicted, vec![url(1)]);
+        assert_eq!(cache.entries.len(), 3);
+        assert!(cache.get(&url(0)).is_some());
+        assert!(cache.get(&url(1)).is_none());
+        assert!(cache.get(&url(2)).is_some());
+        assert!(cache.get(&url(3)).is_some());
+    }
+
+    #[tokio::test]
+    async fn use_relay_caps_relay_map_and_removes_evicted_relays_from_endpoint() {
+        let lan = LanEndpoint::bind().await.unwrap();
+        let url = |i: usize| format!("https://relay-{i}.example");
+        for i in 0..(MAX_RELAYS + 5) {
+            lan.use_relay(RelayHint {
+                url: &url(i),
+                token: None,
+            })
+            .await
+            .unwrap();
+        }
+        {
+            let relays = lan.relays.lock().await;
+            assert_eq!(relays.entries.len(), MAX_RELAYS);
+            assert_eq!(relays.order.len(), MAX_RELAYS);
+            for i in 0..5 {
+                let old: RelayUrl = url(i).parse().unwrap();
+                assert!(relays.get(&old).is_none());
+            }
+        }
+        // Evicted relays were already removed from iroh's RelayMap; retained relays are still present.
+        let evicted_url: RelayUrl = url(0).parse().unwrap();
+        let kept_url: RelayUrl = url(MAX_RELAYS + 4).parse().unwrap();
+        assert!(lan.endpoint.remove_relay(&evicted_url).await.is_none());
+        assert!(lan.endpoint.remove_relay(&kept_url).await.is_some());
     }
 
     use super::*;

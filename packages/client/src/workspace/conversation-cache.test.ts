@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { conversationCacheStorageKey, conversationSlotKey, createConversationCache } from './conversation-cache.ts'
-import { ConversationReadOwner, markVisibleMessagesRead, readConversationSnapshot } from './conversation-read.ts'
+import { clearConversationCacheMemory, conversationCacheStorageKey, conversationSlotKey, createConversationCache } from './conversation-cache.ts'
+import { ConversationReadOwner, markVisibleMessagesRead, observedMessagesLimit, readConversationSnapshot } from './conversation-read.ts'
 import { completeHistory } from './history-fixture.ts'
 import { mergeHistoryPage } from './history.ts'
 import { parseConversation, parseHistoryPage } from './model.ts'
@@ -318,4 +318,38 @@ test('a foreground or route change during an acknowledgment stops the remaining 
   let foreground = true
   await markVisibleMessagesRead({ owner, messageIds: messages.map((item) => item.message_id), messages, notifications: messages.map((item) => ({ notification_id: item.event_hash, conversation_id: 'A', kind: 'manager_response', text: '' })), conversationId: 'A', current: () => foreground, acknowledge: async (item) => { acked.push(item.notification_id); foreground = false } })
   assert.deepEqual(acked, ['event-first'])
+})
+
+test('reset and clearConversationCacheMemory release cached parsed slots without breaking shared storage instances', () => {
+  const local = storage(), reads: string[] = []
+  const tracked = { getItem: (name: string) => { reads.push(name); return local.getItem(name) }, setItem: local.setItem }
+  const first = createConversationCache({ storage: tracked })
+  const second = createConversationCache({ storage: tracked })
+  first.save({ ...key('A'), payload: snapshot('A', { messages: [message('A-body')] }) })
+  reads.length = 0
+  assert.equal(second.read(key('A'))?.payload.messages[0]?.message_id, 'A-body')
+  assert.deepEqual(reads, [conversationCacheStorageKey], 'before clearing memory, sibling reuses parsed slot')
+
+  clearConversationCacheMemory(tracked)
+  reads.length = 0
+  assert.equal(second.read(key('A'))?.payload.messages[0]?.message_id, 'A-body')
+  assert.deepEqual(reads, [conversationCacheStorageKey, conversationSlotKey(0)], 'clearing memory forces re-reading from storage')
+
+  first.reset()
+  local.values.clear()
+  assert.equal(first.read(key('A')), null)
+  assert.deepEqual(first.all(scope), [])
+  assert.deepEqual(second.all(scope), [])
+})
+
+test('ConversationReadOwner bounds observed messages with LRU eviction', () => {
+  const owner = new ConversationReadOwner()
+  const batch = Array.from({ length: observedMessagesLimit }, (_, index) => message(`m-${index}`, index + 1))
+  owner.confirm(batch)
+  assert.equal(owner.observedMessage(batch[0]!), true)
+  // Re-confirming m-0 refreshes its LRU position so m-1 is evicted instead
+  owner.confirm([batch[0]!, message('m-extra', observedMessagesLimit + 1)])
+  assert.equal(owner.observedMessage(batch[0]!), true)
+  assert.equal(owner.observedMessage(batch[1]!), false)
+  assert.equal(owner.observedMessage(message('m-extra', observedMessagesLimit + 1)), true)
 })

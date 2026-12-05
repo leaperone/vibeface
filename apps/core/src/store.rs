@@ -995,14 +995,34 @@ impl Store {
         network_id: &str,
         client_id: &str,
     ) -> Result<Vec<Notification>> {
-        let mut statement = self.connection.prepare("SELECT n.notification_id,n.conversation_id,n.kind,n.text FROM notifications n WHERE n.network_id=? AND NOT EXISTS(SELECT 1 FROM notification_acks a WHERE a.network_id=n.network_id AND a.notification_id=n.notification_id AND a.client_id=?) ORDER BY n.rank")?;
+        Ok(self
+            .pending_notifications_ranked(network_id, client_id)?
+            .into_iter()
+            .map(|(_, notification)| notification)
+            .collect())
+    }
+
+    pub(crate) fn pending_notifications_ranked(
+        &self,
+        network_id: &str,
+        client_id: &str,
+    ) -> Result<Vec<(String, Notification)>> {
+        let mut statement = self.connection.prepare("SELECT n.rank,n.notification_id,n.conversation_id,n.kind,n.text FROM notifications n WHERE n.network_id=? AND NOT EXISTS(SELECT 1 FROM notification_acks a WHERE a.network_id=n.network_id AND a.notification_id=n.notification_id AND a.client_id=?) ORDER BY n.rank")?;
         let rows = statement
             .query_map(params![network_id, client_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ),
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
-            .map(|row| self.notification_record(network_id, row))
+            .map(|(rank, row)| Ok((rank, self.notification_record(network_id, row)?)))
             .collect()
     }
 

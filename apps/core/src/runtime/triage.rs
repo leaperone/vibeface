@@ -123,10 +123,17 @@ fn trim_threads(threads: &mut HashMap<String, ThreadMetadata>) {
     while threads.len() > 1024 {
         let Some(oldest) = threads
             .iter()
-            .filter(|(_, entry)| {
-                entry.completed && entry.pending == 0 && entry.last_message.is_empty()
+            .min_by_key(|(_, entry)| {
+                let priority =
+                    if entry.completed && entry.pending == 0 && entry.last_message.is_empty() {
+                        0u8
+                    } else if entry.pending == 0 {
+                        1u8
+                    } else {
+                        2u8
+                    };
+                (priority, entry.touched_ms)
             })
-            .min_by_key(|(_, entry)| entry.touched_ms)
             .map(|(id, _)| id.clone())
         else {
             break;
@@ -1658,6 +1665,16 @@ impl Runtime {
             }
             lost
         };
+        {
+            let mut threads = lock(&self.triage.threads);
+            for entry in threads.values_mut() {
+                if entry.pending == 0 {
+                    entry.completed = true;
+                    entry.last_message.clear();
+                }
+            }
+            trim_threads(&mut threads);
+        }
         self.store.call("triage.drop_requests", move |store| {
             for id in lost {
                 tracing::info!(event = "request.lost", request = %id, "App Server request lost with its connection");
@@ -1720,8 +1737,17 @@ impl Runtime {
             }
             "turn/started" => entry.completed = false,
             "item/completed" if params["item"]["type"] == "agentMessage" => {
-                entry.last_message = params["item"]["text"].as_str().unwrap_or_default().into();
+                entry.last_message = params["item"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(triage::MAX_MESSAGE)
+                    .collect();
                 entry.completed = false;
+            }
+            "thread/closed" | "thread/deleted" => {
+                entry.completed = true;
+                entry.last_message.clear();
             }
             "turn/completed" => {
                 let ended = vibeface_bridge::turn::turn_snapshot(&params["turn"]);
@@ -1770,7 +1796,7 @@ impl Runtime {
                     }
                     let mut threads = lock(&node.triage.threads);
                     if let Some(metadata) = threads.get_mut(&session_id) {
-                        metadata.pending -= 1;
+                        metadata.pending = metadata.pending.saturating_sub(1);
                     }
                     trim_threads(&mut threads);
                 }) {
@@ -1781,8 +1807,15 @@ impl Runtime {
             _ => {}
         }
         let digest_cwd = entry.cwd.clone();
+        let closed_thread = matches!(
+            event["method"].as_str(),
+            Some("thread/closed" | "thread/deleted")
+        );
         trim_threads(&mut threads);
         drop(threads);
+        if closed_thread {
+            self.unbind_work_shell(&thread);
+        }
         self.record_app_server_digest(event, &digest_cwd);
     }
 
@@ -2490,8 +2523,12 @@ impl Runtime {
             .as_ref()
             .context("codex_sessions is required")?;
         for path in rollouts(root, now_ms() - SCAN_WINDOW_MS) {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let file_len = meta.len();
             let rollout = crate::crypto::digest(path.to_string_lossy().as_bytes());
-            let mark: Option<usize> = {
+            let mark: Option<u64> = {
                 let rollout = rollout.clone();
                 self.store
                     .call("triage.scan_mark", move |store| {
@@ -2500,37 +2537,38 @@ impl Runtime {
                             .query_row(
                                 "SELECT scanned_to FROM triage_scans WHERE rollout=?",
                                 [&rollout],
-                                |r| r.get(0),
+                                |r| r.get::<_, i64>(0),
                             )
-                            .optional()?)
+                            .optional()?
+                            .and_then(|v| u64::try_from(v).ok()))
                     })
                     .await?
             };
-            if let Some(mark) = mark
-                && std::fs::metadata(&path).is_ok_and(|meta| meta.len() == mark as u64)
-            {
+            if mark == Some(file_len) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
+            let (events, end) = match mark {
+                None if modified_ms(&path) < self.triage.started_ms => (Vec::new(), file_len),
+                _ => {
+                    let offset = mark.unwrap_or(0);
+                    let Ok(scanned) = triage::scan_rollout_file(&path, offset) else {
+                        continue;
+                    };
+                    scanned
+                }
             };
-            let offset = match mark {
-                Some(mark) => mark,
-                None if modified_ms(&path) < self.triage.started_ms => text.len(),
-                None => 0,
-            };
-            let (events, end) = triage::scan_rollout(&text, offset);
             for event in events {
                 if let Err(error) = self.ingest_agent_event(event).await {
                     tracing::debug!(%error, "scanned turn was not triaged");
                 }
             }
+            let end_i64 = i64::try_from(end).unwrap_or(i64::MAX);
             self.store
                 .call("triage.record_scan", move |store| {
                     store.connection.execute(
                         "INSERT INTO triage_scans(rollout,scanned_to) VALUES(?,?)
                      ON CONFLICT(rollout) DO UPDATE SET scanned_to=excluded.scanned_to",
-                        params![rollout, end],
+                        params![rollout, end_i64],
                     )?;
                     Ok(())
                 })
@@ -3022,6 +3060,54 @@ fn rollouts(root: &Path, since_ms: i64) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod trim_thread_tests {
+    use super::*;
+
+    #[test]
+    fn trim_threads_enforces_cap_for_incomplete_and_stale_threads() {
+        let mut threads = HashMap::new();
+        // Completed empty entry (priority 0) should be evicted before incomplete entries.
+        threads.insert(
+            "completed-old".into(),
+            ThreadMetadata {
+                completed: true,
+                pending: 0,
+                touched_ms: 1,
+                ..Default::default()
+            },
+        );
+        // Active pending entry (priority 2) should survive eviction of idle entries.
+        threads.insert(
+            "pending-active".into(),
+            ThreadMetadata {
+                completed: false,
+                pending: 1,
+                touched_ms: 2,
+                ..Default::default()
+            },
+        );
+        for i in 0..1040 {
+            threads.insert(
+                format!("incomplete-{i:04}"),
+                ThreadMetadata {
+                    completed: false,
+                    pending: 0,
+                    last_message: "stuck message".into(),
+                    touched_ms: 10 + i as i64,
+                    ..Default::default()
+                },
+            );
+        }
+        trim_threads(&mut threads);
+        assert_eq!(threads.len(), 1024);
+        assert!(!threads.contains_key("completed-old"));
+        assert!(!threads.contains_key("incomplete-0000"));
+        assert!(threads.contains_key("pending-active"));
+        assert!(threads.contains_key("incomplete-1039"));
+    }
 }
 
 #[cfg(test)]

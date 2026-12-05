@@ -1,5 +1,6 @@
 import { byRank } from '../chat/timeline.ts'
 import { mergeOwnerJobs, parseHistoryPage, withDeliveries } from './model.ts'
+import { capRows, conversationSectionLimit } from './records.ts'
 import type { ConversationPayload, DeliveryRecord, HistoryPage, HistorySection, ManagerJob, ConversationMemoryConflict } from './types.ts'
 
 /** A retained row wins over a late page. A refresh may replace only rows unchanged since that read began. */
@@ -24,52 +25,104 @@ const overwrittenKey = (item: ConversationPayload['overwritten'][number]) => JSO
 const sessionKey = (item: ConversationPayload['sessions'][number]) => JSON.stringify([item.node, item.session_id])
 const scopeKey = (item: ConversationPayload['scopeJobs'][number]) => JSON.stringify([item.source_node, item.trigger])
 
+function appendOlder<T>(current: T[], incoming: T[], key: (item: T) => string, order?: (items: T[]) => T[]): T[] | null {
+  const merged = mergeRows(current, incoming, key, true)
+  const limit = Math.max(conversationSectionLimit, incoming.length)
+  if (merged.length > limit) return null
+  return order ? order(merged) : merged
+}
+
 export function mergeHistoryPage(shown: ConversationPayload, page: HistoryPage): ConversationPayload {
   if (shown.conversation?.conversation_id !== page.conversation_id) throw new Error('历史记录属于其他对话。')
   if (shown.history_authority !== page.history_authority) throw new Error('history changed; refresh the conversation')
   if (!shown.scheduler && (page.section === 'jobs' || page.section === 'scope_jobs' || page.section === 'unanswered' || page.section === 'owner_jobs' || page.section === 'owner_scope_jobs' || page.section === 'owner_memory_conflicts')) throw new Error('history changed; refresh the conversation')
   const next = { ...shown, history: { ...shown.history, [page.section]: { next_cursor: page.next_cursor, complete: page.complete } } }
   switch (page.section) {
-    case 'messages': return { ...next, messages: byRank(mergeRows(shown.messages, page.items, (item) => item.message_id, true)) }
-    case 'works': return { ...next, works: withDeliveries(mergeRows(shown.works.filter((item) => !item.state.startsWith('dispatch_')), page.items, (item) => item.work_id, true), shown.deliveries) }
-    case 'changes': return { ...next, changes: mergeRows(shown.changes, page.items, (item) => item.change_id, true) }
-    case 'questions': return { ...next, questions: mergeRows(shown.questions, page.items, (item) => item.question_id, true) }
-    case 'sessions': return { ...next, sessions: byRank(mergeRows(shown.sessions, page.items, sessionKey, true)) }
-    case 'checks': return { ...next, checks: mergeRows(shown.checks, page.items, (item) => item.check_id, true) }
+    case 'messages': {
+      const messages = appendOlder(shown.messages, page.items, (item) => item.message_id, byRank)
+      return messages ? { ...next, messages } : shown
+    }
+    case 'works': {
+      const works = appendOlder(shown.works.filter((item) => !item.state.startsWith('dispatch_')), page.items, (item) => item.work_id)
+      return works ? { ...next, works: withDeliveries(works, shown.deliveries) } : shown
+    }
+    case 'changes': {
+      const changes = appendOlder(shown.changes, page.items, (item) => item.change_id)
+      return changes ? { ...next, changes } : shown
+    }
+    case 'questions': {
+      const questions = appendOlder(shown.questions, page.items, (item) => item.question_id)
+      return questions ? { ...next, questions } : shown
+    }
+    case 'sessions': {
+      const sessions = appendOlder(shown.sessions, page.items, sessionKey, byRank)
+      return sessions ? { ...next, sessions } : shown
+    }
+    case 'checks': {
+      const checks = appendOlder(shown.checks, page.items, (item) => item.check_id)
+      return checks ? { ...next, checks } : shown
+    }
     case 'scope_jobs': {
-      const local = mergeRows(shown.scheduler?.scope_jobs ?? [], page.items, scopeKey, true)
+      const local = appendOlder(shown.scheduler?.scope_jobs ?? [], page.items, scopeKey)
+      if (!local) return shown
       return { ...next, scopeJobs: mergeOwnerJobs(local, shown.scheduler?.remote?.scope_jobs ?? [], shown.scheduler?.remote?.reachable === true), scheduler: shown.scheduler && { ...shown.scheduler, scope_jobs: local } }
     }
     case 'jobs': {
-      const local = mergeRows(shown.scheduler?.local_jobs ?? [], page.items, jobKey, true)
+      const local = appendOlder(shown.scheduler?.local_jobs ?? [], page.items, jobKey)
+      if (!local) return shown
       return { ...next, scheduler: shown.scheduler && { ...shown.scheduler, local_jobs: local, jobs: mergeOwnerJobs(local, shown.scheduler.remote?.jobs ?? [], shown.scheduler.remote?.reachable === true) } }
     }
     case 'owner_jobs': {
       const remote = shown.scheduler?.remote
       if (!shown.scheduler || !remote) throw new Error('会话负责设备已变化，请刷新。')
-      const jobs = mergeRows(remote.jobs, page.items, jobKey, true)
+      const jobs = appendOlder(remote.jobs, page.items, jobKey)
+      if (!jobs) return shown
       return { ...next, scheduler: { ...shown.scheduler, remote: { ...remote, jobs }, jobs: mergeOwnerJobs(shown.scheduler.local_jobs, jobs, remote.reachable) } }
     }
     case 'owner_scope_jobs': {
       const remote = shown.scheduler?.remote
       if (!shown.scheduler || !remote) throw new Error('会话负责设备已变化，请刷新。')
-      const jobs = mergeRows(remote.scope_jobs, page.items, scopeKey, true)
+      const jobs = appendOlder(remote.scope_jobs, page.items, scopeKey)
+      if (!jobs) return shown
       return { ...next, scopeJobs: mergeOwnerJobs(shown.scheduler.scope_jobs, jobs, remote.reachable), scheduler: { ...shown.scheduler, remote: { ...remote, scope_jobs: jobs } } }
     }
     case 'owner_memory_conflicts': {
       const remote = shown.scheduler?.remote
       if (!shown.scheduler || !remote) throw new Error('会话负责设备已变化，请刷新。')
-      return { ...next, scheduler: { ...shown.scheduler, remote: { ...remote, memory_conflicts: mergeRows(remote.memory_conflicts ?? [], page.items, conflictKey, true) } } }
+      const conflicts = appendOlder(remote.memory_conflicts ?? [], page.items, conflictKey)
+      return conflicts ? { ...next, scheduler: { ...shown.scheduler, remote: { ...remote, memory_conflicts: conflicts } } } : shown
     }
-    case 'skills': return { ...next, bot_settings: { ...shown.bot_settings, skills: byName(mergeRows(shown.bot_settings.skills, page.items, (item) => item.skill_id, true), (item) => item.skill_id) } }
-    case 'schedules': return { ...next, bot_settings: { ...shown.bot_settings, schedules: byName(mergeRows(shown.bot_settings.schedules, page.items, (item) => item.schedule_id, true), (item) => item.schedule_id) } }
-    case 'memory': return { ...next, bot_settings: { ...shown.bot_settings, memory: mergeRows(shown.bot_settings.memory, page.items, (item) => item.memory_id, true) } }
-    case 'memory_conflicts': return { ...next, bot_settings: { ...shown.bot_settings, memory_conflicts: mergeRows(shown.bot_settings.memory_conflicts ?? [], page.items, conflictKey, true) } }
-    case 'memory_sync_conflicts': return { ...next, bot_settings: { ...shown.bot_settings, memory_sync_conflicts: { items: mergeRows(shown.bot_settings.memory_sync_conflicts.items, page.items, syncConflictKey, true), has_more: !page.complete } } }
-    case 'overwritten': return { ...next, overwritten: mergeRows(shown.overwritten, page.items, overwrittenKey, true) }
-    case 'unanswered': return { ...next, scheduler: shown.scheduler && { ...shown.scheduler, unanswered: mergeRows(shown.scheduler.unanswered, page.items, (item) => item, true) } }
+    case 'skills': {
+      const skills = appendOlder(shown.bot_settings.skills, page.items, (item) => item.skill_id, (items) => byName(items, (item) => item.skill_id))
+      return skills ? { ...next, bot_settings: { ...shown.bot_settings, skills } } : shown
+    }
+    case 'schedules': {
+      const schedules = appendOlder(shown.bot_settings.schedules, page.items, (item) => item.schedule_id, (items) => byName(items, (item) => item.schedule_id))
+      return schedules ? { ...next, bot_settings: { ...shown.bot_settings, schedules } } : shown
+    }
+    case 'memory': {
+      const memory = appendOlder(shown.bot_settings.memory, page.items, (item) => item.memory_id)
+      return memory ? { ...next, bot_settings: { ...shown.bot_settings, memory } } : shown
+    }
+    case 'memory_conflicts': {
+      const conflicts = appendOlder(shown.bot_settings.memory_conflicts ?? [], page.items, conflictKey)
+      return conflicts ? { ...next, bot_settings: { ...shown.bot_settings, memory_conflicts: conflicts } } : shown
+    }
+    case 'memory_sync_conflicts': {
+      const items = appendOlder(shown.bot_settings.memory_sync_conflicts.items, page.items, syncConflictKey)
+      return items ? { ...next, bot_settings: { ...shown.bot_settings, memory_sync_conflicts: { items, has_more: !page.complete } } } : shown
+    }
+    case 'overwritten': {
+      const overwritten = appendOlder(shown.overwritten, page.items, overwrittenKey)
+      return overwritten ? { ...next, overwritten } : shown
+    }
+    case 'unanswered': {
+      const unanswered = appendOlder(shown.scheduler?.unanswered ?? [], page.items, (item) => item)
+      return unanswered ? { ...next, scheduler: shown.scheduler && { ...shown.scheduler, unanswered } } : shown
+    }
     case 'deliveries': {
-      const deliveries = mergeRows(shown.deliveries, page.items, deliveryKey, true)
+      const deliveries = appendOlder(shown.deliveries, page.items, deliveryKey)
+      if (!deliveries) return shown
       return { ...next, deliveries, works: withDeliveries(shown.works.filter((item) => !item.state.startsWith('dispatch_')), deliveries) }
     }
     default: { const exhaustive: never = page; return exhaustive }
@@ -80,11 +133,20 @@ export function mergeConversationSnapshot(shown: ConversationPayload | null, inc
   if (!shown || shown.conversation?.conversation_id !== incoming.conversation?.conversation_id || shown.history_authority !== incoming.history_authority) return incoming
   const retained = shown
   const history = { ...incoming.history }
-  function rows<T>(section: HistorySection, current: T[], items: T[], key: (item: T) => string, before?: T[]): T[] {
+  function rows<T>(section: HistorySection, current: T[], items: T[], key: (item: T) => string, before?: T[], order?: (values: T[]) => T[]): T[] {
     // A disjoint newest window can leave a gap above loaded history. Resume from that new window in that case.
     const loaded = new Set(current.map(key))
+    const invalidated = !retained.history[section].complete && retained.history[section].next_cursor === null
+    const merged = mergeRows(current, items, key, false, before, incoming.history[section].complete)
+    const ordered = order ? order(merged) : merged
+    const limit = Math.max(conversationSectionLimit, items.length)
+    if (invalidated || ordered.length > limit) {
+      const reset = mergeRows(current, items, key, false, before, true)
+      const orderedReset = order ? order(reset) : reset
+      return capRows(orderedReset, items, key, conversationSectionLimit)
+    }
     if (!incoming.history[section].complete && items.some((item) => loaded.has(key(item)))) history[section] = retained.history[section]
-    return mergeRows(current, items, key, false, before, incoming.history[section].complete)
+    return ordered
   }
   const deliveries = rows('deliveries', shown.deliveries, incoming.deliveries, deliveryKey, baseline?.deliveries)
   const localScopes = rows('scope_jobs', shown.scheduler?.scope_jobs ?? [], incoming.scheduler?.scope_jobs ?? [], scopeKey, baseline?.scheduler?.scope_jobs)
@@ -95,11 +157,11 @@ export function mergeConversationSnapshot(shown: ConversationPayload | null, inc
   const ownerConflicts = rows('owner_memory_conflicts', shown.scheduler?.remote?.memory_conflicts ?? [], remote?.memory_conflicts ?? [], conflictKey, baseline?.scheduler?.remote?.memory_conflicts ?? undefined)
   return {
     ...incoming, history, deliveries, scopeJobs: mergeOwnerJobs(localScopes, ownerScopes, remote?.reachable === true),
-    messages: byRank(rows('messages', shown.messages, incoming.messages, (item) => item.message_id, baseline?.messages)),
-    works: withDeliveries(rows('works', shown.works, incoming.works, (item) => item.work_id, baseline?.works).filter((item) => !item.state.startsWith('dispatch_')), deliveries),
+    messages: rows('messages', shown.messages, incoming.messages, (item) => item.message_id, baseline?.messages, byRank),
+    works: withDeliveries(rows('works', shown.works.filter((item) => !item.state.startsWith('dispatch_')), incoming.works.filter((item) => !item.state.startsWith('dispatch_')), (item) => item.work_id, baseline?.works.filter((item) => !item.state.startsWith('dispatch_'))), deliveries),
     changes: rows('changes', shown.changes, incoming.changes, (item) => item.change_id, baseline?.changes),
     questions: rows('questions', shown.questions, incoming.questions, (item) => item.question_id, baseline?.questions),
-    sessions: byRank(rows('sessions', shown.sessions, incoming.sessions, sessionKey, baseline?.sessions)),
+    sessions: rows('sessions', shown.sessions, incoming.sessions, sessionKey, baseline?.sessions, byRank),
     checks: rows('checks', shown.checks, incoming.checks, (item) => item.check_id, baseline?.checks),
     overwritten: rows('overwritten', shown.overwritten, incoming.overwritten, overwrittenKey, baseline?.overwritten),
     bot_settings: { ...incoming.bot_settings,

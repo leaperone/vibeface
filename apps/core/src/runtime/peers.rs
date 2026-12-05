@@ -1842,19 +1842,18 @@ impl Runtime {
             ..Default::default()
         };
         let dir = self.data_dir.clone();
-        let records =
-            tokio::task::spawn_blocking(move || crate::logging::read(&dir, &filter)).await??;
         let secrets: Vec<String> = self.relay_tokens().cloned().collect();
-        let stderr: Vec<String> = std::fs::read_to_string(self.data_dir.join("service.stderr.log"))
-            .unwrap_or_default()
-            .lines()
-            .rev()
-            .take(50)
-            .map(|line| crate::logging::redact(line, &secrets))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let (records, stderr) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let records = crate::logging::read(&dir, &filter)?;
+            let stderr = read_tail_lines(
+                &dir.join("service.stderr.log"),
+                MAX_STDERR_TAIL_BYTES,
+                50,
+                &secrets,
+            );
+            Ok((records, stderr))
+        })
+        .await??;
         let settings = self.settings_snapshot();
         let peers: Vec<Value> = self.peer_health().await.into_iter().map(|peer| {
             json!({"device_id":peer.device_id,"reachable":peer.reachable,"synced_ms":peer.synced_ms,
@@ -2137,8 +2136,12 @@ impl Runtime {
     pub(super) async fn forget_revoked(&self, view: &AuthorizationView) {
         for revoked in &view.revoked {
             if let Ok(net) = self.net() {
-                net.forget(&revoked.device_id);
+                net.forget(&revoked.device_id).await;
             }
+            self.sync_peers
+                .lock()
+                .expect("sync peers")
+                .remove(&revoked.device_id);
             let _ = {
                 let arg0 = (revoked.device_id).to_owned();
                 self.store
@@ -2741,6 +2744,57 @@ impl Runtime {
     }
 }
 
+const MAX_STDERR_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Reads at most the final `max_bytes` of `path` and returns up to `max_lines` redacted tail lines
+/// in chronological order, avoiding loading an unrotated stderr log into RAM.
+fn read_tail_lines(
+    path: &Path,
+    max_bytes: u64,
+    max_lines: usize,
+    secrets: &[String],
+) -> Vec<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if max_bytes == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Vec::new();
+    }
+    let start = file_len.saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::with_capacity((file_len - start) as usize);
+    if file.take(max_bytes).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let slice = if start > 0 {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(nl) => &bytes[nl + 1..],
+            None => &bytes[..],
+        }
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    text.lines()
+        .rev()
+        .take(max_lines)
+        .map(|line| crate::logging::redact(line, secrets))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
 /// Refuses a new download once 64 objects or 256 MiB are already staged.
 pub(super) fn staging_room_for(dir: &Path, size: u64, new_object: bool) -> Result<()> {
     let mut objects = 0;
@@ -2755,6 +2809,38 @@ pub(super) fn staging_room_for(dir: &Path, size: u64, new_object: bool) -> Resul
         "attachment staging is full"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod stderr_tail_tests {
+    use super::*;
+
+    #[test]
+    fn read_tail_lines_reads_only_bounded_tail_and_redacts_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibeface-stderr-tail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("service.stderr.log");
+        let mut content = String::new();
+        for i in 0..200 {
+            content.push_str(&format!("line-{i:03} token=supersecret123456\n"));
+        }
+        std::fs::write(&path, &content).unwrap();
+
+        let lines = read_tail_lines(&path, 512, 5, &["supersecret123456".into()]);
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("line-195 "));
+        assert!(lines[4].starts_with("line-199 "));
+        assert!(lines.iter().all(|line| !line.contains("supersecret123456")));
+
+        assert!(read_tail_lines(&dir.join("missing.log"), 512, 5, &[]).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
