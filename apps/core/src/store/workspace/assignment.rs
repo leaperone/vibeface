@@ -41,6 +41,7 @@ impl Store {
             .workspace_task(network, task_id)?
             .context("task not found")?;
         if task.action != TaskAction::Continue
+            || task.gate_question_id.is_some()
             || task.dependencies.iter().any(|id| {
                 self.workspace_task(network, id)
                     .ok()
@@ -1360,7 +1361,8 @@ pub(super) fn workspace_assignment_for_job_with_graph<'a>(
             |input| crate::scheduling::message_trigger(input),
         );
         let native: Option<String> = connection.query_row("SELECT t.thread_id FROM manager_turns t JOIN scheduler_jobs j ON j.attempt_id=t.attempt_id WHERE j.conversation_id=? AND j.trigger=?", params![job.conversation_id,trigger], |row| row.get(0)).optional()?;
-        if native.is_some_and(|thread| thread != about.session_id) {
+        let is_task_gate = about.agent.is_none() && about.session_id.starts_with("task-gate-");
+        if !is_task_gate && native.is_some_and(|thread| thread != about.session_id) {
             return Ok(None);
         }
         return Ok(graph
@@ -1392,4 +1394,395 @@ pub(super) fn workspace_assignment_for_job_with_graph<'a>(
             && bot_scope(connection, network, &assignment.bot_id)
                 .is_ok_and(|scope| scope == job.conversation_id)
     }))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceOrchestrationCandidates {
+    pub gated_tasks: Vec<String>,
+    pub ready_tasks: Vec<String>,
+    pub deadlocked_parents: Vec<(String, String, String)>,
+}
+
+impl Store {
+    pub fn workspace_orchestration_candidates(
+        &self,
+        network: &str,
+        local: &str,
+    ) -> Result<WorkspaceOrchestrationCandidates> {
+        let graph = read_graph(&self.connection, network)?;
+        let mut out = WorkspaceOrchestrationCandidates::default();
+        let mut owned_bots = BTreeSet::new();
+        for bot in self.bots(network)? {
+            if let Some(conv) = conversation_from(&self.connection, network, &bot.conversation_id)?
+                && conv.owner.as_deref() == Some(local)
+            {
+                owned_bots.insert(bot.bot_id);
+            }
+        }
+        if owned_bots.is_empty() {
+            return Ok(out);
+        }
+
+        for task in graph.tasks.values() {
+            if !owned_bots.contains(&task.owner_bot) {
+                continue;
+            }
+            if task.gate_question_id.is_some() && task.action == TaskAction::Continue {
+                out.gated_tasks.push(task.task_id.clone());
+            }
+            let has_active_or_current_done = task
+                .current_assignment
+                .as_ref()
+                .and_then(|id| graph.assignments.get(id))
+                .is_some_and(|assignment| {
+                    !matches!(
+                        assignment.state,
+                        AssignmentState::Completed | AssignmentState::Stopped
+                    ) || (assignment.state == AssignmentState::Completed
+                        && assignment.completed_revision == Some(task.revision))
+                        || (assignment.state == AssignmentState::Stopped
+                            && assignment.started_revision == task.revision)
+                });
+            let is_orchestrated_task = task.parent_task_id.is_some()
+                || graph
+                    .tasks
+                    .values()
+                    .any(|other| other.parent_task_id.as_deref() == Some(task.task_id.as_str()));
+            if is_orchestrated_task
+                && task.state == TaskState::NotStarted
+                && task.action == TaskAction::Continue
+                && task.gate_question_id.is_none()
+                && !task.reply_only
+                && !has_active_or_current_done
+                && task.dependencies.iter().all(|dep| {
+                    graph
+                        .tasks
+                        .get(dep)
+                        .is_some_and(|t| t.state == TaskState::Completed)
+                })
+            {
+                out.ready_tasks.push(task.task_id.clone());
+            }
+
+            // Deadlock detection: parent task waiting on dependencies where at least one
+            // descendant in the same root is permanently blocked/cancelled/deferred and no
+            // sibling in this root is still making progress.
+            if task.state == TaskState::WaitingDependencies
+                && task.action == TaskAction::Continue
+                && !task.dependencies.is_empty()
+            {
+                let children: Vec<_> = graph
+                    .tasks
+                    .values()
+                    .filter(|other| {
+                        other.root_task_id == task.root_task_id && other.task_id != task.task_id
+                    })
+                    .collect();
+                let any_active = children.iter().any(|child| {
+                    matches!(
+                        child.state,
+                        TaskState::Running
+                            | TaskState::NotStarted
+                            | TaskState::UpdatePending
+                            | TaskState::StopPending
+                            | TaskState::WaitingUser
+                    )
+                });
+                let blockers: Vec<_> = children
+                    .iter()
+                    .filter(|child| {
+                        matches!(
+                            child.state,
+                            TaskState::Cancelled
+                                | TaskState::Deferred
+                                | TaskState::NeedsReconciliation
+                        ) || (child.state == TaskState::NotStarted
+                            && child.action == TaskAction::Stop)
+                    })
+                    .collect();
+                if !any_active && !blockers.is_empty() {
+                    let digest_src = blockers
+                        .iter()
+                        .map(|b| format!("{}:{:?}:{}", b.task_id, b.state, b.revision))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let digest = crate::crypto::digest(digest_src.as_bytes());
+                    let summary = blockers
+                        .iter()
+                        .map(|b| format!("{} ({:?})", b.title, b.state))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    out.deadlocked_parents.push((
+                        task.task_id.clone(),
+                        digest[..16].to_owned(),
+                        summary,
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_resolved_task_gate(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        task_id: &str,
+        at: i64,
+    ) -> Result<bool> {
+        let Some(task) = self.workspace_task(network, task_id)? else {
+            return Ok(false);
+        };
+        let Some(gate_qid) = task.gate_question_id.as_deref() else {
+            return Ok(false);
+        };
+        let local = identity.device_id()?;
+        let scope = bot_scope(&self.connection, network, &task.owner_bot)?;
+        let Some(conv) = conversation_from(&self.connection, network, &scope)? else {
+            return Ok(false);
+        };
+        if conv.owner.as_deref() != Some(local.as_str()) {
+            return Ok(false);
+        }
+        let mut resolution: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT event_hash FROM messages
+                 WHERE network_id=?1 AND answers=?2
+                 ORDER BY created_at_ms DESC, event_hash DESC
+                 LIMIT 1",
+                params![network, gate_qid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if resolution.is_none() {
+            let mut stmt = self.connection.prepare(
+                "SELECT hash, envelope FROM events
+                 WHERE network_id=?1 AND effective=1 AND kind='question_closed'
+                 ORDER BY lamport DESC, created_at_ms DESC, hash DESC",
+            )?;
+            let rows = stmt.query_map(params![network], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (hash, raw) = row?;
+                if let Ok(event) = serde_json::from_str::<Event>(&raw)
+                    && matches!(
+                        &event.body,
+                        EventBody::QuestionClosed { question_id, .. } if question_id == gate_qid
+                    )
+                {
+                    resolution = Some(hash);
+                    break;
+                }
+            }
+        }
+        let Some(resolution_event) = resolution else {
+            return Ok(false);
+        };
+        let command_id = format!(
+            "clear-gate-{}",
+            &crate::crypto::digest(
+                format!("{task_id}:{}:{resolution_event}", task.revision).as_bytes()
+            )[..32]
+        );
+        if self.workspace_command_recorded(network, &command_id)? {
+            return Ok(false);
+        }
+        self.apply_workspace_command(
+            identity,
+            network,
+            &command_id,
+            WorkspaceCommand::SetTaskGate {
+                task_id: task.task_id,
+                expected_revision: task.revision,
+                question_id: None,
+                reason: None,
+                resolution_event: Some(resolution_event),
+            },
+            None,
+            None,
+            None,
+            at,
+        )?;
+        Ok(true)
+    }
+
+    pub fn ensure_ready_task_assignment(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        task_id: &str,
+        roots: &[String],
+        at: i64,
+    ) -> Result<Option<Assignment>> {
+        let Some(task) = self.workspace_task(network, task_id)? else {
+            return Ok(None);
+        };
+        if task.action != TaskAction::Continue
+            || task.gate_question_id.is_some()
+            || task.reply_only
+            || task.dependencies.iter().any(|id| {
+                self.workspace_task(network, id)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|t| t.state != TaskState::Completed)
+            })
+        {
+            return Ok(None);
+        }
+        if let Some(existing) = task
+            .current_assignment
+            .as_ref()
+            .map(|id| self.workspace_assignment(network, id))
+            .transpose()?
+            .flatten()
+            && (!matches!(
+                existing.state,
+                AssignmentState::Completed | AssignmentState::Stopped
+            ) || (existing.state == AssignmentState::Completed
+                && existing.completed_revision == Some(task.revision))
+                || (existing.state == AssignmentState::Stopped
+                    && existing.started_revision == task.revision))
+        {
+            return Ok(Some(existing));
+        }
+
+        let graph = read_graph(&self.connection, network)?;
+        let local = identity.device_id()?;
+        let scope = bot_scope(&self.connection, network, &task.owner_bot)?;
+        let Some(conv) = conversation_from(&self.connection, network, &scope)? else {
+            return Ok(None);
+        };
+        if conv.owner.as_deref() != Some(local.as_str()) {
+            return Ok(None);
+        }
+        membership_from(&self.connection, network)?.node(&local)?;
+        let channel_owner_epoch = match &task.channel_id {
+            Some(channel_id) => {
+                let channel = graph.channel(channel_id)?;
+                if !channel.members.contains(&task.owner_bot) {
+                    return Ok(None);
+                }
+                Some(channel.owner_epoch)
+            }
+            None => None,
+        };
+
+        // Find the signed user InputPosted event from task.source_events or ancestor tasks.
+        let mut cause_source: Option<(EventHash, Cause)> = None;
+        let mut cursor = Some(task.task_id.as_str());
+        let mut hops = 0;
+        while cause_source.is_none() && hops <= crate::workspace::MAX_TASK_DEPTH + 1 {
+            let Some(current_id) = cursor else { break };
+            let Some(current) = graph.tasks.get(current_id) else {
+                break;
+            };
+            for hash in &current.source_events {
+                if let Some(event) = log::event_from(&self.connection, network, hash)?
+                    && let EventBody::InputPosted {
+                        message_id,
+                        attestation: Some(_),
+                        ..
+                    } = event.body
+                {
+                    cause_source = Some((
+                        hash.clone(),
+                        Cause {
+                            conversation_id: event.scope_id,
+                            message_id,
+                        },
+                    ));
+                    break;
+                }
+            }
+            cursor = current.parent_task_id.as_deref();
+            hops += 1;
+        }
+        let Some((cause_hash, cause)) = cause_source else {
+            return Ok(None);
+        };
+
+        // Narrow resource_roots to task.cwd if it lies inside the node's execution roots so
+        // sibling tasks targeting distinct directories can execute concurrently.
+        let effective_roots: Vec<String> = if let Some(cwd) = &task.cwd {
+            let canonical_cwd = std::fs::canonicalize(cwd)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| cwd.clone());
+            if roots.is_empty()
+                || roots
+                    .iter()
+                    .any(|root| crate::workspace::validation::overlap(&canonical_cwd, root))
+            {
+                vec![canonical_cwd]
+            } else {
+                roots.to_vec()
+            }
+        } else {
+            roots.to_vec()
+        };
+        valid_roots(&effective_roots)?;
+        if !effective_roots.is_empty()
+            && !resource_conflicts_from(
+                &self.connection,
+                network,
+                &local,
+                &effective_roots,
+                None,
+                &graph,
+                ResourceQuery::Assignment(None),
+            )?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+
+        let auto_count = graph
+            .assignments
+            .values()
+            .filter(|a| {
+                a.automatic
+                    && graph
+                        .tasks
+                        .get(&a.task_id)
+                        .is_some_and(|t| t.root_task_id == task.root_task_id)
+            })
+            .count();
+        if auto_count >= crate::workspace::MAX_AUTOMATIC_ASSIGNMENTS {
+            return Ok(None);
+        }
+
+        let assignment_id = format!(
+            "assignment-{}",
+            crate::crypto::digest(
+                format!("auto:{task_id}:{}:{cause_hash}", task.revision).as_bytes()
+            )
+        );
+        if let Some(existing) = self.workspace_assignment(network, &assignment_id)? {
+            return Ok(Some(existing));
+        }
+        let command = WorkspaceCommand::AssignTask {
+            task_id: task_id.into(),
+            expected_revision: task.revision,
+            assignment_id: assignment_id.clone(),
+            bot_id: task.owner_bot,
+            execution_node: local,
+            bot_owner_epoch: conv.owner_epoch,
+            channel_owner_epoch,
+            work_id: None,
+            resource_roots: effective_roots,
+            automatic: true,
+        };
+        self.apply_workspace_command(
+            identity,
+            network,
+            &assignment_id,
+            command,
+            None,
+            Some(cause),
+            None,
+            at,
+        )?;
+        self.workspace_assignment(network, &assignment_id)
+    }
 }

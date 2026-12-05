@@ -357,6 +357,15 @@ fn validate_attestation(event: &Event) -> Result<()> {
             command: crate::workspace::WorkspaceCommand::AssignmentProgress { .. },
             ..
         }
+        | EventBody::WorkspaceCommanded {
+            command:
+                crate::workspace::WorkspaceCommand::SetTaskGate {
+                    question_id: None,
+                    resolution_event: Some(_),
+                    ..
+                },
+            ..
+        }
         | EventBody::WorkspaceCommanded { cause: Some(_), .. } => UserSignature::Forbidden,
         EventBody::WorkspaceCommanded { .. } => UserSignature::Required,
         // The web signs an answer; one that comes through a decision token is the Node's own.

@@ -39,7 +39,7 @@ macro_rules! tools {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Tool { $($variant),+ }
         impl Tool {
-            pub const ALL: [Self; 42] = [$(Self::$variant),+];
+            pub const ALL: [Self; 45] = [$(Self::$variant),+];
             pub fn name(self) -> &'static str {
                 match self { $(Self::$variant => $name),+ }
             }
@@ -149,7 +149,14 @@ impl Tool {
         self.discovery()
             || matches!(
                 self,
-                Tool::Context | Tool::ReadSkill | Tool::CallLookup | Tool::DispatchWork
+                Tool::Context
+                    | Tool::ReadSkill
+                    | Tool::CallLookup
+                    | Tool::DispatchWork
+                    | Tool::WorkspaceState
+                    | Tool::PlanTasks
+                    | Tool::DelegateTask
+                    | Tool::TaskGate
             )
     }
 
@@ -280,8 +287,33 @@ impl Tool {
             ),
             Tool::WorkspaceCommand => (
                 "Create or revise a task, assign its work, reply in its channel, or explicitly adopt an accepted correction. The Node supplies this turn's signed cause and enforces its root, revision, dependencies and dispatch budget. Reuse call_ref to read back the same command after an uncertain result. Only the user configures channels or controls unsent inputs.",
-                json!({"call_ref":string(),"command":{"type":"object","properties":{"kind":{"type":"string","enum":["post_channel_message","create_task","revise_task","control_task","assign_task","assignment_progress"]}},"required":["kind"],"additionalProperties":true}}),
+                json!({"call_ref":string(),"command":{"type":"object","properties":{"kind":{"type":"string","enum":["post_channel_message","create_task","revise_task","control_task","set_task_gate","assign_task","assignment_progress"]}},"required":["kind"],"additionalProperties":true}}),
                 &["call_ref", "command"],
+            ),
+            Tool::PlanTasks => (
+                "Create a dependency DAG of workspace tasks for multi-step, parallel, or multi-Bot work; each node may name depends_on keys, owner_bot, provider, model and cwd, and the Node automatically advances unlocked nodes.",
+                json!({"call_ref":string(),"title":string(),"request":string(),"expected_result":string(),"channel_id":string(),"parent_task_id":string(),
+                "tasks":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","additionalProperties":false,
+                "required":["key","title","request"],
+                "properties":{"key":string(),"title":string(),"request":string(),"expected_result":string(),
+                "depends_on":{"type":"array","items":string(),"maxItems":12,"uniqueItems":true},
+                "owner_bot":string(),"provider":{"type":"string","enum":executors()},"model":string(),"cwd":string()}}}}),
+                &["call_ref", "tasks"],
+            ),
+            Tool::DelegateTask => (
+                "Create and hand off a workspace subtask to a specialist peer Bot (optionally depending on existing task IDs or specifying provider, model, cwd and channel notification).",
+                json!({"call_ref":string(),"target_bot_id":string(),"title":string(),"request":string(),"expected_result":string(),
+                "depends_on":{"type":"array","items":string(),"maxItems":12,"uniqueItems":true},
+                "channel_id":string(),"parent_task_id":string(),
+                "provider":{"type":"string","enum":executors()},"model":string(),"cwd":string(),"notify_channel":{"type":"boolean"}}),
+                &["call_ref", "target_bot_id", "title", "request"],
+            ),
+            Tool::TaskGate => (
+                "Block a workspace task in waiting_user with a structured decision card for the human; when the human answers, the Node automatically clears the gate and resumes downstream work.",
+                json!({"call_ref":string(),"task_id":string(),"question":string(),
+                "choices":{"type":"array","items":string(),"minItems":1,"maxItems":6},
+                "reason":string(),"severity":{"type":"string","enum":["info","attention","urgent"]}}),
+                &["call_ref", "question", "choices"],
             ),
             Tool::Search => (
                 "Search the tools this turn may use by name or description. An empty query lists them; next is the offset for another page. Describe a result before calling it.",

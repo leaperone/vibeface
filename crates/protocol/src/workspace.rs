@@ -271,6 +271,12 @@ pub enum WorkspaceCommand {
         source_events: Vec<EventHash>,
         dependencies: Vec<String>,
         reply_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     ReviseTask {
         task_id: String,
@@ -283,6 +289,16 @@ pub enum WorkspaceCommand {
         task_id: String,
         expected_revision: u64,
         action: TaskAction,
+    },
+    SetTaskGate {
+        task_id: String,
+        expected_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution_event: Option<EventHash>,
     },
     AssignTask {
         task_id: String,
@@ -364,6 +380,14 @@ pub struct WorkspaceTask {
     pub state: TaskState,
     pub waiting_reason: Option<String>,
     pub current_assignment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_question_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -449,6 +473,7 @@ impl WorkspaceCommand {
             Self::CreateTask { task_id, .. }
             | Self::ReviseTask { task_id, .. }
             | Self::ControlTask { task_id, .. }
+            | Self::SetTaskGate { task_id, .. }
             | Self::AssignTask { task_id, .. } => Some(task_id),
             Self::PostChannelMessage { task_id, .. } => task_id.as_deref(),
             _ => None,

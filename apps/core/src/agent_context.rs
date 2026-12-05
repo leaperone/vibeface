@@ -131,6 +131,12 @@ pub struct DynamicContext {
     #[serde(default)]
     pub work_journal: Value,
     #[serde(default)]
+    pub peer_bots: Value,
+    #[serde(default)]
+    pub execution_capabilities: Value,
+    #[serde(default)]
+    pub task_graph: Value,
+    #[serde(default)]
     pub session_generation: u64,
     #[serde(default)]
     pub redacted_values: usize,
@@ -626,6 +632,15 @@ impl DynamicContext {
                 .expect("context object")
                 .remove("work_journal");
         }
+        if !self.peer_bots.is_null() && self.peer_bots != json!([]) {
+            data["peer_bots"] = self.peer_bots.clone();
+        }
+        if !self.execution_capabilities.is_null() && self.execution_capabilities != json!([]) {
+            data["execution_capabilities"] = self.execution_capabilities.clone();
+        }
+        if !self.task_graph.is_null() && self.task_graph != json!([]) {
+            data["task_graph"] = self.task_graph.clone();
+        }
         let mut instructions = json!(self.instructions);
         self.redacted_values = redact_content(&mut data) + redact_content(&mut instructions);
         self.rendered = format!("{}\n\n{data}", instructions.as_str().expect("instructions"));
@@ -916,6 +931,9 @@ mod tests {
             memory: Value::Null,
             session_digests: Value::Null,
             work_journal: Value::Null,
+            peer_bots: Value::Null,
+            execution_capabilities: Value::Null,
+            task_graph: Value::Null,
             session_generation: 0,
             redacted_values: 0,
         };

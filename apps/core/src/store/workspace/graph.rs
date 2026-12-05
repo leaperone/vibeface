@@ -71,6 +71,7 @@ impl Graph {
     }
     pub(super) fn work_ready(&self, assignment: &Assignment, task: &WorkspaceTask) -> bool {
         task.action == TaskAction::Continue
+            && task.gate_question_id.is_none()
             && !task.reply_only
             && matches!(
                 assignment.state,
@@ -223,6 +224,16 @@ impl Graph {
                 }
                 _ => TaskState::NotStarted,
             };
+            if task.gate_question_id.is_some()
+                && task.action == TaskAction::Continue
+                && !matches!(
+                    task.state,
+                    TaskState::Completed | TaskState::Cancelled | TaskState::Deferred
+                )
+            {
+                task.state = TaskState::WaitingUser;
+                task.waiting_reason = Some("user_decision".into());
+            }
             if task.state == TaskState::NotStarted
                 && assignment.is_some_and(|assignment| {
                     assignment.work_id.is_some()
@@ -446,6 +457,9 @@ impl Graph {
                 source_events,
                 dependencies,
                 reply_only,
+                provider,
+                model,
+                cwd,
             } => {
                 ensure!(!self.tasks.contains_key(task_id), "task ID already exists");
                 if let Some(channel) = channel_id {
@@ -514,6 +528,10 @@ impl Graph {
                         state: TaskState::NotStarted,
                         waiting_reason: None,
                         current_assignment: None,
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        cwd: cwd.clone(),
+                        gate_question_id: None,
                     },
                 );
                 if *reply_only {
@@ -567,6 +585,22 @@ impl Graph {
                 task.event_hash = hash.into();
                 task.updated_at_ms = event.created_at_ms;
             }
+            WorkspaceCommand::SetTaskGate {
+                task_id,
+                expected_revision,
+                question_id,
+                ..
+            } => {
+                self.task(task_id, *expected_revision)?;
+                let task = self.tasks.get_mut(task_id).expect("validated task");
+                ensure!(
+                    task.action != TaskAction::Cancel,
+                    "cancelled tasks cannot change gate state"
+                );
+                task.gate_question_id = question_id.clone();
+                task.event_hash = hash.into();
+                task.updated_at_ms = event.created_at_ms;
+            }
             WorkspaceCommand::AssignTask {
                 task_id,
                 expected_revision,
@@ -581,7 +615,7 @@ impl Graph {
             } => {
                 let task = self.task(task_id, *expected_revision)?;
                 ensure!(
-                    task.action == TaskAction::Continue,
+                    task.action == TaskAction::Continue && task.gate_question_id.is_none(),
                     "task is not ready to run"
                 );
                 ensure!(

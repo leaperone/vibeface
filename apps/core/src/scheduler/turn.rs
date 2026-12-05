@@ -517,11 +517,15 @@ impl TurnAttempt {
             work_journal,
             schedule,
             pending_checks,
+            peer_bots,
+            task_graph,
+            local_node_name,
         ) = {
             let network = network.clone();
             let conversation = conversation.clone();
             let job = job.clone();
             let trigger = trigger.clone();
+            let local_id = node.identity.device_id()?;
             node.store.call("scheduler.context_snapshot", move |store| {
         let works = store.works(&network, &conversation)?.into_iter().filter_map(|work| match store.scheduler_work_in_scope(&network,&job,&work.work_id) {
             Ok(true) => Some(Ok(work)), Ok(false) => None, Err(error) => Some(Err(error)),
@@ -596,8 +600,152 @@ impl TurnAttempt {
             "detail":if crate::model::looks_secret(&check.detail) { "[redacted]" } else { prefix(&check.detail, 1_000) },
             "created_at_ms":check.created_at_ms}))
         .collect();
-        Ok((works, dispatches, bot, memories, session_digests, work_journal, schedule, pending_checks))
+        let current_bot = store.bot_for_conversation(&network, &conversation)?;
+        let peer_rows: Vec<Value> = store
+            .bots(&network)?
+            .into_iter()
+            .filter(|other| {
+                current_bot
+                    .as_ref()
+                    .is_none_or(|mine| other.bot_id != mine.bot_id)
+            })
+            .map(|other| {
+                let owner_node = store
+                    .conversation(&network, &other.conversation_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.owner);
+                let specialty = other
+                    .instructions
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(|line| prefix(line, 140))
+                    .unwrap_or_default();
+                let project = other.project.as_ref().map(|p| {
+                    json!({
+                        "node": p.target_node,
+                        "cwd": p.cwd,
+                    })
+                });
+                json!({
+                    "bot_id": other.bot_id,
+                    "name": other.name,
+                    "specialty": specialty,
+                    "project": project,
+                    "owner_node": owner_node,
+                })
+            })
+            .collect();
+        let (peer_entries, _) = within(peer_rows.into_iter(), 1_536);
+        let peer_bots = if peer_entries.is_empty() {
+            Value::Null
+        } else {
+            json!(peer_entries)
+        };
+        let task_graph = {
+            let own_task_id = match &job.scope {
+                SessionScope::WorkspaceTask { task_id } => Some(task_id.as_str()),
+                _ => None,
+            };
+            let state = store.workspace_state(&network, None, own_task_id, 64)?;
+            let bot_id = current_bot.as_ref().map(|b| b.bot_id.as_str());
+            let mut root_ids = std::collections::BTreeSet::new();
+            if let Some(tid) = own_task_id {
+                if let Some(t) = state.tasks.iter().find(|t| t.task_id == tid) {
+                    root_ids.insert(t.root_task_id.clone());
+                }
+            } else if let Some(bid) = bot_id {
+                for t in &state.tasks {
+                    if t.owner_bot == bid
+                        && !matches!(
+                            t.state,
+                            crate::workspace::TaskState::Completed
+                                | crate::workspace::TaskState::Cancelled
+                        )
+                    {
+                        root_ids.insert(t.root_task_id.clone());
+                    }
+                }
+            }
+            let assignment_map: std::collections::BTreeMap<&str, &crate::workspace::Assignment> =
+                state
+                    .assignments
+                    .iter()
+                    .map(|a| (a.assignment_id.as_str(), a))
+                    .collect();
+            let graph_rows: Vec<Value> = state
+                .tasks
+                .iter()
+                .filter(|t| root_ids.contains(&t.root_task_id))
+                .map(|t| {
+                    let result_summary = t
+                        .current_assignment
+                        .as_deref()
+                        .and_then(|id| assignment_map.get(id))
+                        .and_then(|a| a.result.as_deref())
+                        .map(|text| prefix(text, 180));
+                    json!({
+                        "task_id": t.task_id,
+                        "root_task_id": t.root_task_id,
+                        "parent_task_id": t.parent_task_id,
+                        "title": prefix(&t.title, 100),
+                        "owner_bot": t.owner_bot,
+                        "provider": t.provider,
+                        "state": t.state,
+                        "waiting_reason": t.waiting_reason,
+                        "dependencies": t.dependencies,
+                        "gate_question_id": t.gate_question_id,
+                        "result": result_summary,
+                    })
+                })
+                .collect();
+            let (graph_entries, _) = within(graph_rows.into_iter(), 2_048);
+            if graph_entries.is_empty() {
+                Value::Null
+            } else {
+                json!(graph_entries)
+            }
+        };
+        let local_node_name = store
+            .trust_bundle(&network)?
+            .and_then(|bundle| bundle.project().ok())
+            .and_then(|view| {
+                view.members
+                    .into_iter()
+                    .find(|m| m.device_id == local_id)
+                    .map(|m| m.name)
+            })
+            .unwrap_or_else(|| local_id.clone());
+        Ok((
+            works,
+            dispatches,
+            bot,
+            memories,
+            session_digests,
+            work_journal,
+            schedule,
+            pending_checks,
+            peer_bots,
+            task_graph,
+            local_node_name,
+        ))
     }).await?
+        };
+        let execution_capabilities = {
+            let local_id = node.identity.device_id()?;
+            let providers = node.providers().switches.execution;
+            let providers_list: Vec<&'static str> = crate::providers::Provider::ALL
+                .into_iter()
+                .filter(|p| providers.contains(p))
+                .map(crate::providers::Provider::name)
+                .collect();
+            json!([{
+                "node_id": local_id,
+                "name": local_node_name,
+                "local": true,
+                "providers": providers_list,
+            }])
         };
         bot["configured_bot"] = stable.bot.clone();
         bot["skills"] = json!(stable.skills);
@@ -665,6 +813,9 @@ impl TurnAttempt {
                         session_digests: Some(&session_digests),
                         work_journal: Some(&work_journal),
                         precheck_output: precheck_output.as_deref(),
+                        peer_bots: Some(&peer_bots),
+                        execution_capabilities: Some(&execution_capabilities),
+                        task_graph: Some(&task_graph),
                     },
                 )?;
                 shown.dynamic = Some(dynamic.fingerprint.clone());
