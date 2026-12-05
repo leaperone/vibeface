@@ -1105,7 +1105,10 @@ impl Pi {
             (Some(_), Some(id)) => id.to_owned(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
-        let prompt = context.prompt_for_session(resumed.is_some());
+        let prompt = context
+            .prompt_for_session(resumed.is_some())
+            .await
+            .map_err(|error| ManagerError::not_started_at(ProviderStage::Record, error))?;
         let mut args = match &resumed {
             Some(pointer) => vec!["--session".into(), pointer.file.display().to_string()],
             None => vec!["--session-id".into(), session.clone()],
@@ -1149,7 +1152,7 @@ impl Pi {
         let native = Some(session.as_str());
         report.enter(ProviderStage::Record);
         if let Some(turn) = &config.turn_binding
-            && let Err(e) = self.record_reply(&session, &turn.client_id, prompt)
+            && let Err(e) = self.record_reply(&session, &turn.client_id, &prompt)
         {
             process.end().await;
             return Err(error(

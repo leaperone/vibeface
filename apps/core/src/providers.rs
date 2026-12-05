@@ -603,7 +603,10 @@ impl ProviderDescriptor {
                 SandboxMode::ProviderControlled
             },
             steer: !matches!(provider, Provider::Cursor | Provider::Antigravity),
-            concurrency: if provider == Provider::Codex {
+            concurrency: if matches!(
+                provider,
+                Provider::Codex | Provider::Claude | Provider::Antigravity
+            ) {
                 ConcurrencyMode::Parallel
             } else {
                 ConcurrencyMode::Serial

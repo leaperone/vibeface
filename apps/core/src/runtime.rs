@@ -384,6 +384,8 @@ pub struct Runtime {
     /// Provider paths a bot proposed, by the question that asks the user; kept until restart.
     pub(crate) provider_proposals: Mutex<HashMap<String, settings::Proposal>>,
     provider_probes: std::sync::Mutex<BTreeMap<Provider, provider_probe::CachedProviderProbe>>,
+    claude_auth_cache: std::sync::Mutex<Option<provider_probe::CachedClaudeLogin>>,
+    claude_auth_cache_gen: std::sync::atomic::AtomicU64,
     provider_probe_locks: BTreeMap<Provider, Mutex<()>>,
     pub(crate) pending_provider_launches: std::sync::atomic::AtomicBool,
     pub(crate) config_save: Mutex<()>,
@@ -678,6 +680,8 @@ impl Runtime {
             host,
             provider_proposals: Mutex::new(HashMap::new()),
             provider_probes: std::sync::Mutex::new(BTreeMap::new()),
+            claude_auth_cache: std::sync::Mutex::new(None),
+            claude_auth_cache_gen: std::sync::atomic::AtomicU64::new(0),
             provider_probe_locks: Provider::ALL
                 .into_iter()
                 .map(|provider| (provider, Mutex::new(())))

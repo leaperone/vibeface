@@ -442,7 +442,7 @@ impl Runtime {
     pub(crate) async fn prepare_manager_login(&self, config: &mut ManagerConfig) -> Result<()> {
         if let Sdk::Claude { bin, .. } = &config.sdk {
             config.provider_env = self
-                .prepare_claude_login(bin, std::mem::take(&mut config.provider_env))
+                .prepare_claude_login_cached(bin, std::mem::take(&mut config.provider_env))
                 .await?;
         }
         Ok(())
@@ -899,6 +899,10 @@ impl Runtime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
+                self.invalidate_claude_auth_cache();
+                if let Some(cursor) = self.cursor.get() {
+                    cursor.invalidate_auth_cache();
+                }
                 self.pending_provider_launches
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -1082,6 +1086,10 @@ impl Runtime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
+                self.invalidate_claude_auth_cache();
+                if let Some(cursor) = self.cursor.get() {
+                    cursor.invalidate_auth_cache();
+                }
                 self.pending_provider_launches
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }

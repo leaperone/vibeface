@@ -173,6 +173,28 @@ pub type TurnRecorder = Arc<
         + Sync,
 >;
 
+/// Builds the full prompt for a replacement session only if the previous session cannot be resumed.
+pub type FreshPromptLoader =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<String>> + Send>> + Send + Sync>;
+
+#[derive(Clone)]
+pub enum FreshPrompt {
+    Static(String),
+    Lazy(FreshPromptLoader),
+}
+
+impl From<String> for FreshPrompt {
+    fn from(text: String) -> Self {
+        Self::Static(text)
+    }
+}
+
+impl From<&str> for FreshPrompt {
+    fn from(text: &str) -> Self {
+        Self::Static(text.to_owned())
+    }
+}
+
 /// Binds delivery and start recording to a provider's native turn. `client_id` identifies
 /// the attempt, and `record` persists its native session and turn IDs.
 #[derive(Clone)]
@@ -183,7 +205,7 @@ pub struct TurnBinding {
     /// The prompt for a new session, sent when the previous session is gone: the turn's
     /// own prompt leaves out context that only the previous session had seen. Set only when
     /// that session has confirmed seeing an earlier turn.
-    pub fresh_prompt: Option<String>,
+    pub fresh_prompt: Option<FreshPrompt>,
 }
 
 #[derive(Clone)]
@@ -760,7 +782,15 @@ where
         }
         None => None,
     };
-    let prompt = context.prompt_for_session(resumed.is_some());
+    let prompt = context
+        .prompt_for_session(resumed.is_some())
+        .await
+        .map_err(|e| {
+            failed(
+                previous,
+                own(format!("compile the Codex fresh prompt: {e}")),
+            )
+        })?;
     let thread = match resumed {
         Some(id) => id,
         None => {
@@ -2268,8 +2298,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn tool_credentials_are_redacted() -> Result<()> {
+    #[tokio::test]
+    async fn tool_credentials_are_redacted() -> Result<()> {
         let config = ManagerConfig {
             tool_env: BTreeMap::from([
                 ("TOKEN".into(), "other-secret".into()),
@@ -2304,10 +2334,36 @@ pub(crate) mod tests {
         assert!(!context.tool_env().contains_key("API_KEY"));
         assert_eq!(context.child_env()["TOKEN"], "other-secret");
         assert_eq!(context.child_env()["API_KEY"], "other-secret-provider");
-        assert_eq!(context.prompt_for_session(true), "delta");
-        assert_eq!(context.prompt_for_session(false), "whole prompt");
+        assert_eq!(context.prompt_for_session(true).await?, "delta");
+        assert_eq!(context.prompt_for_session(false).await?, "whole prompt");
         let context = TurnExecutionContext::new(&config, "delta", None, &never)?;
-        assert_eq!(context.prompt_for_session(false), "delta");
+        assert_eq!(context.prompt_for_session(false).await?, "delta");
+
+        let lazy_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lazy_counter = lazy_calls.clone();
+        let lazy_config = ManagerConfig {
+            turn_binding: Some(TurnBinding {
+                client_id: "attempt-lazy".into(),
+                started: None,
+                record: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+                fresh_prompt: Some(FreshPrompt::Lazy(Arc::new(move || {
+                    let lazy_counter = lazy_counter.clone();
+                    Box::pin(async move {
+                        lazy_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok("lazy whole prompt".to_owned())
+                    })
+                }))),
+            }),
+            ..config
+        };
+        let lazy_ctx = TurnExecutionContext::new(&lazy_config, "delta", Some("previous"), &never)?;
+        assert_eq!(lazy_ctx.prompt_for_session(true).await?, "delta");
+        assert_eq!(lazy_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            lazy_ctx.prompt_for_session(false).await?,
+            "lazy whole prompt"
+        );
+        assert_eq!(lazy_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         Ok(())
     }
 }

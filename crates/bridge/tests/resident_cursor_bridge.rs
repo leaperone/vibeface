@@ -665,3 +665,69 @@ async fn orphan_recovery_checks_the_recorded_process_before_ending_its_tree() ->
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn cursor_auth_cache_reuses_recent_status_and_respects_invalidation() -> Result<()> {
+    let root = root()?;
+    let agent = agent(&root)?;
+    let status_log = root.join("status.jsonl");
+    let make_turn = |client: &str| {
+        let mut t = turn(&root, client);
+        t.env
+            .insert("FAKE_STATUS_LOG".into(), status_log.display().to_string());
+        t
+    };
+
+    let first = make_turn("cache-1");
+    let _ = agent
+        .run(
+            &first,
+            "first turn",
+            None,
+            |_| async { Ok(()) },
+            watch::channel(false).1,
+            |_| async { Ok(()) },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let second = make_turn("cache-2");
+    let _ = agent
+        .run(
+            &second,
+            "second turn",
+            None,
+            |_| async { Ok(()) },
+            watch::channel(false).1,
+            |_| async { Ok(()) },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(
+        lines(&status_log).len(),
+        1,
+        "second turn within TTL reuses cached Cursor auth status"
+    );
+
+    agent.invalidate_auth_cache();
+    let third = make_turn("cache-3");
+    let _ = agent
+        .run(
+            &third,
+            "third turn",
+            None,
+            |_| async { Ok(()) },
+            watch::channel(false).1,
+            |_| async { Ok(()) },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert_eq!(
+        lines(&status_log).len(),
+        2,
+        "invalidation forces a fresh Cursor auth status probe"
+    );
+
+    agent.stop().await;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

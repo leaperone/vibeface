@@ -313,10 +313,42 @@ impl Runtime {
     }
 
     pub async fn fence_manager_attempt(&self, attempt_id: &str) -> Result<()> {
-        if let Some(active) = self.manager_controls.lock().await.get(attempt_id).cloned() {
-            let _ = active.cancel.send(true);
+        if let Some(admission) = self.begin_fence_manager_attempt(attempt_id).await? {
+            let _drained = admission.write_owned().await;
         }
-        self.seal_manager_tools(attempt_id).await
+        Ok(())
+    }
+
+    /// Immediately cancels an active manager attempt, revokes its tool token, and fences its
+    /// persisted permission version without waiting for in-flight tool calls to drain. Returns
+    /// the admission lock so callers may wait for drain inline or in the background.
+    pub(crate) async fn begin_fence_manager_attempt(
+        &self,
+        attempt_id: &str,
+    ) -> Result<Option<Arc<tokio::sync::RwLock<()>>>> {
+        let active = self.manager_controls.lock().await.get(attempt_id).cloned();
+        let Some(active) = active else {
+            return Ok(None);
+        };
+        let _ = active.cancel.send(true);
+        active.fenced.store(true, Ordering::Release);
+        self.revoke_tool_token(&active.token).await;
+        let manager = &active.access;
+        {
+            let arg0 = (active.access.conversation_id()).to_owned();
+            let arg1 = (manager.trigger).to_owned();
+            let arg2 = (manager.attempt_id).to_owned();
+            let arg3 = manager.permission_version;
+            self.store
+                .call(
+                    "manager_control.fence_manager_permission_with_version",
+                    move |store| {
+                        store.fence_manager_permission_with_version(&arg0, &arg1, &arg2, arg3)
+                    },
+                )
+                .await
+        }?;
+        Ok(Some(active.admission.clone()))
     }
 
     pub(crate) async fn seal_manager_tools(&self, attempt_id: &str) -> Result<()> {

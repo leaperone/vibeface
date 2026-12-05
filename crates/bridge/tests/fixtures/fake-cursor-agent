@@ -50,6 +50,7 @@ def complete():
     pending = None
 
 if sys.argv[1:4] == ["status", "--format", "json"]:
+    log("FAKE_STATUS_LOG", {"argv": sys.argv[1:]})
     if os.environ.get("FAKE_BRIDGE_EXIT_BEFORE_READY"):
         sys.exit(2)
     signed_in = os.environ.get("FAKE_BRIDGE_ME") != "401" and not os.environ.get("FAKE_STATUS_SIGNED_OUT") and not os.environ.get("FAKE_STATUS_PARTIAL")

@@ -992,10 +992,24 @@ impl Runtime {
                 attempt,
                 "the conversation moved to another owner; its turn here stops"
             );
-            if let Err(error) = self.fence_manager_attempt(&attempt).await {
-                scheduler_item_pending(error.context(format!("moved turn {attempt}")));
-            }
             self.publish_changed(&network, &scope, Changed::Job(&trigger));
+            match self.begin_fence_manager_attempt(&attempt).await {
+                Ok(Some(admission)) => {
+                    let node = self.clone();
+                    if let Err(error) = self.background_tasks.spawn(async move {
+                        let _drained = admission.write_owned().await;
+                        node.schedule_wakeup.notify_one();
+                    }) {
+                        scheduler_item_pending(
+                            error.context(format!("spawn drain for moved turn {attempt}")),
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    scheduler_item_pending(error.context(format!("moved turn {attempt}")));
+                }
+            }
         }
         let workers = self.schedule_workers.lock().await.clone();
         // A consumer that ended without a terminal outcome leaves its job claimed; settle it.
