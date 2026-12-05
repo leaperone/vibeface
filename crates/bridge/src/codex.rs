@@ -1719,6 +1719,7 @@ impl DirectSession {
     /// Never `StartReport::Thread`: the thread exists already.
     pub async fn send(&mut self, outgoing: &Outgoing) -> StartReport {
         let rejected = |error: CodexError| StartReport::Rejected(error.failure());
+        let started_here = self.started.contains(&outgoing.thread_id);
         // A thread without a rollout has no turns: nothing to find or steer.
         let resumed = if self.started.contains(&outgoing.thread_id) {
             json!({})
@@ -1748,6 +1749,9 @@ impl DirectSession {
             }
         };
         if let Some(turn_id) = delivered(&resumed["thread"], &outgoing.client_id) {
+            if started_here {
+                self.started.remove(&outgoing.thread_id);
+            }
             return report_turn(turn_id);
         }
         let active = (!outgoing.start_only && resumed["thread"]["status"]["type"] == "active")
@@ -1769,6 +1773,9 @@ impl DirectSession {
                 })
             });
             if !present {
+                if started_here {
+                    self.started.remove(&outgoing.thread_id);
+                }
                 return StartReport::Rejected(ExecFailure::new(
                     FailureKind::WriterBusy,
                     "the reserved native turn is no longer active",
@@ -1810,6 +1817,9 @@ impl DirectSession {
                 self.request("turn/start", params).await
             }
         };
+        if started_here {
+            self.started.remove(&outgoing.thread_id);
+        }
         let sent = match result {
             Ok(reply) => reply["turn"]["id"]
                 .as_str()
@@ -3020,6 +3030,18 @@ mod tests {
             let outgoing = Outgoing { thread_id: thread, text: "do the work".into(), client_id: "w1".into(), start_only: true, full_access: true, ..Default::default() };
             assert_eq!(session.send(&outgoing).await, StartReport::Turn { turn_id: "turn-fresh-0".into() },
                 "the thread this session started gets its first turn");
+            assert!(session.started.is_empty(), "the first turn releases the temporary thread marker");
+            let started = session.request("thread/start", json!({"cwd":"/project"})).await.unwrap();
+            let thread = started["thread"]["id"].as_str().unwrap().to_owned();
+            let rejected = session.send(&Outgoing {
+                thread_id: thread,
+                expected_turn_id: Some("expired".into()),
+                client_id: "expired-permit".into(),
+                text: "do not start".into(),
+                ..Default::default()
+            }).await;
+            assert!(matches!(rejected, StartReport::Rejected(_)));
+            assert!(session.started.is_empty(), "a rejected permit releases the temporary thread marker");
             session.close().await;
 
             let mut session = DirectSession::connect(socket.path()).await.unwrap();
