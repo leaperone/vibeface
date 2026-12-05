@@ -447,7 +447,7 @@ export type PendingBot = CreateBotRequest & {
 export type Severity = "info" | "attention" | "urgent"
 /** The device, project and session a question is about. `agent` is null when the question is about the device's own settings. */
 export type QuestionSubject = { node: string; agent: ProviderId | null; session_id: string; cwd: string; summary: string; request_id?: string }
-export type ChoiceRisk = 'low' | 'medium' | 'high'
+type ChoiceRisk = 'low' | 'medium' | 'high'
 export type QuestionChoice = {
   label: string
   action?: 'allow_once' | 'deny'

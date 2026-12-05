@@ -98,6 +98,24 @@ test('jobStates and WorkspaceTaskRow stay file-local', () => {
   const workspace = readFileSync(join(root, 'apps/mobile/src/features/workspace/workspace.tsx'), 'utf8')
   assert.equal(/^export const jobStates\b/m.test(types), false)
   assert.match(types, /^const jobStates = \{/m)
+  assert.equal(/^export type ChoiceRisk\b/m.test(types), false)
+  assert.match(types, /^type ChoiceRisk = /m)
   assert.equal(/^export function WorkspaceTaskRow\b/m.test(workspace), false)
   assert.match(workspace, /^function WorkspaceTaskRow\(/m)
+})
+
+test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
+  const root = fileURLToPath(new URL('../../../../', import.meta.url))
+  const canonical = [
+    { files: ['apps/app/src/features/workspace/task-dag-panel.tsx', 'apps/mobile/src/features/workspace/task-dag.tsx'], rule: 'DAG progress comes from taskDagProgressSummary', pattern: /已完成 \$\{dag\.completed\}/ },
+    { files: ['apps/app/src/features/workspace/task-dag-panel.tsx', 'apps/mobile/src/features/workspace/task-dag.tsx'], rule: 'DAG node subtitle comes from taskDagNodeSubtitle', pattern: /所属 Bot 未加载/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx', 'apps/app/src/features/workspace/workspace-chat.tsx'], rule: 'missing question copy comes from questionFocus helpers', pattern: /原问题已不在这个工作|最近记录尚未同步完，原问题状态待确认|原问题已不在当前/ },
+    { files: ['apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/app/external-chat.tsx'], rule: 'triage status copy comes from labels', pattern: /分诊今日已用/ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'next-run copy comes from scheduleNextRunCaption', pattern: /下次时刻待确认|下次 \$\{formatWhen/ },
+    { files: ['apps/app/src/features/chat/elements/result-feedback.tsx', 'apps/mobile/src/features/chat/result-feedback.tsx'], rule: 'feedback status comes from feedbackSavedStatus', pattern: /反馈尚未保存，草稿已保留|反馈已保存在/ },
+    { files: ['apps/app/src/features/workspace/workspace-chat.tsx', 'apps/app/src/features/workspace/channels.tsx'], rule: 'channel coordinator copy comes from presentation helpers', pattern: /默认协调 \$\{/ },
+  ]
+  const offenders = canonical.flatMap(({ files, rule, pattern }) =>
+    files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))
+  assert.deepEqual(offenders, [], 'workspace screens import the shared copy instead of keeping their own')
 })

@@ -31,6 +31,21 @@ export const contextCoverageLabels: Record<string, string> = {
   messages_omitted: '消息', works_omitted: '工作', dispatches_omitted: '派发', questions_omitted: '问题',
   attachments_omitted: '附件', memory_omitted: '记忆', checkpoint_omitted: '历史检查点', handoff_omitted: '交接摘要', pending_checks_omitted: '结果待确认',
 }
+
+export function triageBudgetUsageLine(budget: { used: number; limit: number }): string {
+  return `分诊今日已用 ${budget.used} / ${budget.limit} 次`
+}
+
+export function triageBudgetResetLine(budget: { paused_reason: string | null; retry_at_ms: number }): string {
+  const when = new Date(budget.retry_at_ms).toLocaleString("zh-CN")
+  return budget.paused_reason ? `今日额度已用完，分诊暂停，${when}后恢复。` : `额度重置时间：${when}。`
+}
+
+export function triageEventQueueLine(status: { pending_events: number; inflight_events: number; unknown_events: number }): string {
+  return `待审阅 ${status.pending_events} · 审阅中 ${status.inflight_events} · 待确认 ${status.unknown_events}`
+}
+
+export const triageUnknownEventsNote = "结果待确认的事件不会自动重试。"
 export const contextIndexLabels: Record<string, string> = { skills: 'Skill', schedules: '定时任务', memory: '记忆索引', sessions: '外部会话', sent: '发出的消息', bots: 'Bot' }
 export const memoryOrigins: Record<NonNullable<MemoryEntry['metadata']>['origin'], string> = { agent: 'Bot 记录', user: '你记录' }
 export const memoryConflictLabel = (reason: string) => reason === 'user_controlled' ? '受用户保护，未自动覆盖' : reason === 'epoch_changed' ? '数据版本已变化，未覆盖现有记忆' : reason === 'revision_changed' ? '记忆已被更新，未覆盖新值' : reason === 'capacity_exceeded' ? '记忆数量已达上限，未提交这条新增记忆' : '提交冲突，未覆盖现有记忆'

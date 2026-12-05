@@ -5,6 +5,7 @@ import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { waitingCopy } from '@vibeface/client/identity/copy.ts'
 import { webhookTestResult } from '@vibeface/client/lib/errors.ts'
+import { triageBudgetResetLine, triageBudgetUsageLine, triageEventQueueLine, triageUnknownEventsNote } from '@vibeface/client/workspace/labels.ts'
 import type { Outlet } from '@vibeface/client/workspace/types.ts'
 import { ErrorText } from '@/components/action'
 import { Details, EmptyState, Skeleton } from '@/components/kit'
@@ -83,10 +84,10 @@ function Triage() {
   </>
   return <View className="gap-6">
     <View accessibilityLabel="分诊状态" className="gap-1">
-      <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>分诊今日已用 {settings.status.budget.used} / {settings.status.budget.limit} 次</Text>
-      <Text className="text-sm text-muted">{settings.status.budget.paused_reason ? '今日额度已用完，分诊暂停，' : '额度重置时间：'}{new Date(settings.status.budget.retry_at_ms).toLocaleString('zh-CN')}{settings.status.budget.paused_reason ? '后恢复。' : '。'}</Text>
-      <Text className="text-sm text-muted">待审阅 {settings.status.pending_events} · 审阅中 {settings.status.inflight_events} · 待确认 {settings.status.unknown_events}</Text>
-      {settings.status.unknown_events ? <Text className="text-sm text-muted">结果待确认的事件不会自动重试。</Text> : null}
+      <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{triageBudgetUsageLine(settings.status.budget)}</Text>
+      <Text className="text-sm text-muted">{triageBudgetResetLine(settings.status.budget)}</Text>
+      <Text className="text-sm text-muted">{triageEventQueueLine(settings.status)}</Text>
+      {settings.status.unknown_events ? <Text className="text-sm text-muted">{triageUnknownEventsNote}</Text> : null}
     </View>
     {connected ? <Field label="默认去向"><Segmented options={outlets.map(([value, label, icon]) => ({ value, label, icon }))} value={config.default_outlet} disabled={busy !== ''}
       onChange={(value) => void save('default', { default_outlet: value })} /></Field> : null}

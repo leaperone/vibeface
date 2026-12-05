@@ -1,7 +1,7 @@
 import { Progress } from '@vibeface/uiarc/progress/progress.tsx'
 import { Link } from '@tanstack/react-router'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { buildTaskDag, providerDisplayName, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
+import { buildTaskDag, taskDagNodeSubtitle, taskDagProgressSummary, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
 import type { WorkspaceTask } from '@vibeface/client/workspace/types.ts'
 import { ChevronRight } from 'lucide-react'
 import { WorkspaceTaskPill } from './workspace-tasks.tsx'
@@ -26,9 +26,7 @@ function DagNodeRow({ node, activeTaskId }: { node: WorkspaceTaskDagNode; active
       <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" />
     </span>
     <span className="text-xs text-secondary">
-      {bot?.name ?? '所属 Bot 未加载'}
-      {device ? ` · ${device.name}` : ''}
-      {node.task.provider ? ` · ${providerDisplayName(node.task.provider)}` : ''}
+      {taskDagNodeSubtitle({ botName: bot?.name, deviceName: device?.name, provider: node.task.provider })}
     </span>
     {node.dependencyTitles.length > 0 ? (
       <span className="text-xs text-muted">依赖：{node.dependencyTitles.join('、')}</span>
@@ -53,17 +51,11 @@ export function TaskDagPanel({
   const workspace = useWorkspace()
   const dag = buildTaskDag(tasks, workspace.workspaceState?.assignments ?? [], rootTaskId)
   if (!dag.total) return null
-  const summaryParts = [
-    `已完成 ${dag.completed}/${dag.total}`,
-    dag.running > 0 ? `执行中 ${dag.running}` : null,
-    dag.waitingDependencies > 0 ? `等待依赖 ${dag.waitingDependencies}` : null,
-    dag.waitingUser > 0 ? `待确认 ${dag.waitingUser}` : null,
-  ].filter(Boolean)
   return <section className="grid gap-3 rounded-panel border border-border bg-surface p-3" aria-label={title}>
     <Progress
       value={dag.completed}
       max={dag.total}
-      label={`${title} · ${summaryParts.join(' · ')}`}
+      label={`${title} · ${taskDagProgressSummary(dag)}`}
       showValue
     />
     <div className="grid gap-2">

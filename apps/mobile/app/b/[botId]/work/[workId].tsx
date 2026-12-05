@@ -9,7 +9,7 @@ import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { outcomeUnknown, rawError, workFailure } from '@vibeface/client/lib/errors.ts'
 import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpCopy, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
-import { projectName, workApproval } from '@vibeface/client/workspace/questions.ts'
+import { projectName, questionFocusGoneInWork, questionFocusSyncPending, workApproval } from '@vibeface/client/workspace/questions.ts'
 import { workChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
 import { ActionButton, ErrorText } from '@/components/action'
 import { CopyableId, Details, EmptyState, providerIcons, toneText, type Tone } from '@/components/kit'
@@ -162,7 +162,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
     {asked.summary ? <Section title="交代的事"><Text selectable>{asked.summary}</Text></Section> : null}
     {result && !active ? <Section title={!failed && (work.result_text || state === 'completed') ? '结果' : '原因'}><Text selectable className={cn(failed && 'text-danger')}>{result}</Text></Section> : null}
     {check ? <ConfirmCard check={check} /> : null}
-    {question || focusQuestion ? <View onLayout={focusQuestion ? ({ nativeEvent }) => { if (located.current !== focusQuestion) { located.current = focusQuestion; const y = Math.max(0, nativeEvent.layout.y - 16); requestAnimationFrame(() => scroll.current?.scrollTo({ y, animated: false })) } } : undefined}>{question ? <QuestionCard key={question.question_id} question={question} inTask /> : <Text role="status" className="text-sm text-muted">{!shared.synced ? '最近记录尚未同步完，原问题状态待确认。' : '原问题已不在这个工作的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。'}</Text>}</View> : null}
+    {question || focusQuestion ? <View onLayout={focusQuestion ? ({ nativeEvent }) => { if (located.current !== focusQuestion) { located.current = focusQuestion; const y = Math.max(0, nativeEvent.layout.y - 16); requestAnimationFrame(() => scroll.current?.scrollTo({ y, animated: false })) } } : undefined}>{question ? <QuestionCard key={question.question_id} question={question} inTask /> : <Text role="status" className="text-sm text-muted">{!shared.synced ? questionFocusSyncPending : questionFocusGoneInWork}</Text>}</View> : null}
     {canStop && sharing.length ? <Section title="会一起停止">
       {sharing.map((item) => <View key={item.work_id} className="flex-row items-center gap-2">
         <Icon as={Link2} className="size-4 text-muted" /><Text numberOfLines={1} className="shrink">{item.title || '任务'}</Text>

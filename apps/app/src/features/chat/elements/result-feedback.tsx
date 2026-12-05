@@ -1,7 +1,7 @@
 import { Details,InlineError,useAction } from '@/components/arc/product-kit'
 import { Link } from '@tanstack/react-router'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { feedbackLabel,feedbackMessage,feedbackReference,validFeedbackSource,type FeedbackSource } from '@vibeface/client/workspace/feedback.ts'
+import { feedbackDraftKeptError,feedbackLabel,feedbackMessage,feedbackReference,feedbackSavedStatus,validFeedbackSource,type FeedbackSource } from '@vibeface/client/workspace/feedback.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Textarea } from '@vibeface/uiarc/textarea/textarea.tsx'
 import { useRef,useState } from 'react'
@@ -25,7 +25,7 @@ export function ResultFeedback({ source, conversationId }: { source: FeedbackSou
       try {
         let messageId: string | null = null
         const recorded = await workspace.sendMessage(feedbackMessage(draft.source, draft.conversationId, draft.text), [], undefined, { target: { kind: 'bot_main', bot_id: draft.botId }, intent: 'continue', conversation_id: draft.conversationId, onSaved: input => { if (input.conversation_id === draft.conversationId && input.target.kind === 'bot_main' && input.target.bot_id === draft.botId && input.message_id) messageId = input.message_id } })
-        if (!recorded) throw new Error('反馈尚未保存，草稿已保留。')
+        if (!recorded) throw new Error(feedbackDraftKeptError)
         setSaved({ ...draft, messageId }); setDraft(null)
       } finally { sending.current = false }
     })
@@ -40,6 +40,6 @@ export function ResultFeedback({ source, conversationId }: { source: FeedbackSou
       <div className="flex flex-wrap gap-2"><Button type="button" disabled={!workspace.canSaveMessages || action.busy !== null || changed || !draft.text.trim()} onClick={save}>{action.busy ? '正在保存反馈…' : '发送反馈到主聊天'}</Button><Button type="button" variant="ghost" disabled={action.busy !== null} onClick={() => { setDraft(null); action.clear() }}>取消反馈</Button></div>
     </div>}
     <InlineError error={action.error} />
-    {saved ? <div role="status" className="grid gap-1 text-sm text-secondary"><p>{saved.messageId ? `反馈已保存在 ${saved.botName} 的主聊天，送达状态请查看原消息。` : `反馈已保存，但未取得消息位置；请打开 ${saved.botName} 的主聊天查看是否送达。`}</p><Link to="/b/$botId" params={{ botId: saved.botId }} search={saved.messageId ? { message: saved.messageId } : {}} className="inline-flex min-h-11 w-fit items-center underline underline-offset-4">{saved.messageId ? '查看反馈消息' : '打开主聊天'}</Link>{saved.source.kind === 'task_result' ? <Link to="/tasks/$taskId" params={{ taskId: saved.source.task_id }} className="inline-flex min-h-11 w-fit items-center underline underline-offset-4">返回原任务</Link> : null}</div> : null}
+    {saved ? <div role="status" className="grid gap-1 text-sm text-secondary"><p>{feedbackSavedStatus(saved.botName, saved.messageId)}</p><Link to="/b/$botId" params={{ botId: saved.botId }} search={saved.messageId ? { message: saved.messageId } : {}} className="inline-flex min-h-11 w-fit items-center underline underline-offset-4">{saved.messageId ? '查看反馈消息' : '打开主聊天'}</Link>{saved.source.kind === 'task_result' ? <Link to="/tasks/$taskId" params={{ taskId: saved.source.task_id }} className="inline-flex min-h-11 w-fit items-center underline underline-offset-4">返回原任务</Link> : null}</div> : null}
   </div>
 }

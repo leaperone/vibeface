@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { buildTaskDag, contextSourceSummary, inputDeliveryDescriptor, inputReceiptDescriptor, pendingInputLabel, workspaceTaskStateDescriptor } from "./presentation.ts"
+import { buildTaskDag, channelBotCountLine, channelCoordinatorRoster, contextSourceSummary, inputDeliveryDescriptor, inputReceiptDescriptor, pendingInputLabel, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor } from "./presentation.ts"
 import type { PendingMessage } from "../chat/types.ts"
 import type { InputReceipt, WorkspaceAssignment, WorkspaceTask } from "./types.ts"
 
@@ -69,4 +69,11 @@ test("buildTaskDag builds hierarchy, dependency titles, and progress counts", ()
   assert.equal(dag.roots[0]?.children.length, 2)
   assert.deepEqual(dag.roots[0]?.children[1]?.dependencyTitles, ["后端接口"])
   assert.equal(dag.roots[0]?.children[0]?.assignment?.execution_node, "node-1")
+  assert.equal(taskDagProgressSummary(dag), "已完成 1/3 · 执行中 1 · 等待依赖 1")
+  assert.equal(taskDagProgressSummary({ completed: 2, total: 2, running: 0, waitingDependencies: 0, waitingUser: 1 }), "已完成 2/2 · 待确认 1")
+  assert.equal(taskDagNodeSubtitle({}), "所属 Bot 未加载")
+  assert.equal(taskDagNodeSubtitle({ botName: "后端", deviceName: "Mac", provider: "antigravity" }), "后端 · Mac · Antigravity")
+  const bots = [{ bot_id: "coord", name: "协调" }, { bot_id: "backend", name: "后端" }]
+  assert.equal(channelCoordinatorRoster(["backend", "coord"], "coord", bots), "后端、协调 · 默认协调 协调")
+  assert.equal(channelBotCountLine(2, "missing", bots), "2 个 Bot · 默认协调 Bot 未加载")
 })

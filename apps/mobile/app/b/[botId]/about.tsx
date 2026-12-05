@@ -5,7 +5,7 @@ import { AlarmClock, BookOpen, Bot, CalendarClock, Check, CirclePause, Cpu, Fold
 import { useEffect, useState, type ReactNode } from 'react'
 import { Alert, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
-import { botCopy, botModelRows, folderLabels, formatIn, formatWhen, projectChoices, projectKey, projectPlace, scheduleDetail, scheduleFrequency, sortSchedules } from '@vibeface/client/workspace/bot-settings.ts'
+import { botCopy, botModelRows, folderLabels, projectChoices, projectKey, projectPlace, scheduleDetail, scheduleFrequency, scheduleNextRunCaption, scheduleNextRunPending, sortSchedules } from '@vibeface/client/workspace/bot-settings.ts'
 import { contactCopy, quietScheduleRequest } from '@vibeface/client/chat/contact.ts'
 import { asProvider, messageOf, providerNames } from '@vibeface/client/lib/node.ts'
 import type { BotProject, BotRecord } from '@vibeface/client/workspace/types.ts'
@@ -103,7 +103,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
           <Text className="font-medium">{schedule.name}</Text>
           <View className="flex-row flex-wrap items-center gap-x-2">
             {!schedule.enabled ? <View className="flex-row items-center gap-1"><Icon as={CirclePause} className="size-4 text-muted" /><Text className="text-sm text-muted">已暂停</Text></View>
-              : schedule.next_run_at_ms !== null ? <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>下次 {formatWhen(schedule.next_run_at_ms)} · {formatIn(schedule.next_run_at_ms)}</Text> : <Text className="text-sm text-muted">下次时刻待确认</Text>}
+              : schedule.next_run_at_ms !== null ? <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{scheduleNextRunCaption(schedule.next_run_at_ms)}</Text> : <Text className="text-sm text-muted">{scheduleNextRunPending}</Text>}
             <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{scheduleFrequency(schedule)}</Text>
           </View>
           <Text numberOfLines={2} className="text-sm text-muted">{scheduleDetail(schedule) || schedule.prompt}</Text>
