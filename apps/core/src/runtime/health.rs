@@ -327,6 +327,13 @@ impl HealthState {
 
     /// Whether this is the first idle stall of `hash` since it last moved on.
     pub(crate) fn blob_stalled(&mut self, hash: &str) -> bool {
+        const MAX_STALLED_BLOBS: usize = 256;
+        if self.stalled_blobs.contains(hash) {
+            return false;
+        }
+        while self.stalled_blobs.len() >= MAX_STALLED_BLOBS {
+            self.stalled_blobs.pop_first();
+        }
         self.stalled_blobs.insert(hash.to_owned())
     }
 
@@ -2372,5 +2379,17 @@ mod tests {
             serde_json::from_value::<Vec<Problem>>(wire).unwrap()[0].check,
             Check::JobStalled
         );
+    }
+
+    #[test]
+    fn stalled_blobs_set_stays_bounded() {
+        let mut state = HealthState::new(0);
+        for i in 0..300 {
+            assert!(state.blob_stalled(&format!("blob-{i:04}")));
+        }
+        assert!(state.stalled_blobs.len() <= 256);
+        assert!(!state.blob_stalled("blob-0299"));
+        state.blob_progressed("peer", "blob-0299", 10);
+        assert!(state.blob_stalled("blob-0299"));
     }
 }

@@ -820,6 +820,24 @@ pub fn parse_conversation(
         .retain(|q| matches!(q.target, Some(InputTarget::BotMain { .. })));
     Ok(conversation)
 }
+pub const MAX_LIVE_STREAMS: usize = 64;
+pub const MAX_LIVE_ITEMS: usize = 128;
+pub const MAX_LIVE_TEXT_BYTES: usize = 256 * 1024;
+const MAX_UNMATCHED_LIVE_PRUNES: u8 = 3;
+const TERMINAL_WORK_STATES: &[&str] =
+    &["finished", "completed", "failed", "interrupted", "rejected"];
+const TERMINAL_JOB_STATES: &[&str] = &[
+    "finished",
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "stopped",
+    "answered",
+    "steered",
+    "rejected",
+];
+
 #[derive(Clone, Debug, Default)]
 pub struct LiveProgress {
     pub key: String,
@@ -833,7 +851,43 @@ pub struct LiveProgress {
     pub items: Vec<(String, String)>,
     pub tools: Vec<ToolProgress>,
     pub tools_omitted: usize,
+    #[doc(hidden)]
+    pub unmatched_prunes: u8,
 }
+
+fn live_items_bytes(items: &[(String, String)]) -> usize {
+    let text_bytes: usize = items.iter().map(|(_, text)| text.len()).sum();
+    let sep_bytes = items.len().saturating_sub(1) * 2;
+    text_bytes + sep_bytes
+}
+
+fn trim_tail_bytes(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.drain(..start);
+}
+
+fn bound_live_items(items: &mut Vec<(String, String)>) {
+    if items.len() > MAX_LIVE_ITEMS {
+        items.drain(..items.len() - MAX_LIVE_ITEMS);
+    }
+    while live_items_bytes(items) > MAX_LIVE_TEXT_BYTES {
+        if items.len() > 1 {
+            items.remove(0);
+        } else if let Some((_, only)) = items.first_mut() {
+            trim_tail_bytes(only, MAX_LIVE_TEXT_BYTES);
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
 pub fn apply_progress(
     streams: &mut Vec<LiveProgress>,
     event: &serde_json::Value,
@@ -874,6 +928,10 @@ pub fn apply_progress(
             conversation_id: conversation.into(),
             ..Default::default()
         });
+        if streams.len() > MAX_LIVE_STREAMS {
+            let excess = streams.len() - MAX_LIVE_STREAMS;
+            streams.drain(..excess);
+        }
     }
     let current = streams
         .iter_mut()
@@ -909,10 +967,15 @@ pub fn apply_progress(
                 .find(|(id, _)| id == item_id)
                 .expect("inserted item");
             if progress["type"] == "text_snapshot" {
-                item.1 = text.into()
+                item.1 = text.into();
             } else if !gap {
-                item.1.push_str(text)
+                if text.len() >= MAX_LIVE_TEXT_BYTES {
+                    item.1 = text.into();
+                } else {
+                    item.1.push_str(text);
+                }
             }
+            bound_live_items(&mut current.items);
             current.text = current
                 .items
                 .iter()
@@ -955,6 +1018,7 @@ pub fn apply_progress(
         _ => anyhow::bail!("进度内容无效"),
     };
     current.sequence = sequence;
+    current.unmatched_prunes = 0;
     Ok(gap)
 }
 
@@ -1067,45 +1131,72 @@ pub struct IdentityPlanView {
 }
 
 pub fn prune_terminal_progress(streams: &mut Vec<LiveProgress>, conversation: &Conversation) {
-    streams.retain(|progress| {
+    let active_conversation = conversation
+        .conversation
+        .as_ref()
+        .map(|identity| identity.conversation_id.as_str())
+        .filter(|id| !id.is_empty());
+    let jobs = conversation.scheduler.effective_jobs();
+    let scope_jobs = conversation.scheduler.effective_scope_jobs();
+    streams.retain_mut(|progress| {
+        if let Some(expected_id) = active_conversation
+            && !progress.conversation_id.is_empty()
+            && progress.conversation_id != expected_id
+        {
+            return false;
+        }
+        let mut matched_active = false;
         if let Some(work_id) = &progress.work_id
             && let Some(work) = conversation
                 .works
                 .iter()
                 .find(|work| &work.work_id == work_id)
         {
-            return !["finished", "completed", "failed", "interrupted", "rejected"]
-                .contains(&work.state.as_str());
+            if TERMINAL_WORK_STATES.contains(&work.state.as_str()) {
+                return false;
+            }
+            matched_active = true;
         }
         if let Some(trigger) = &progress.trigger {
+            let bare_trigger = trigger.strip_prefix("message:").unwrap_or(trigger.as_str());
             if conversation.messages.iter().any(|message| {
                 message.role == "assistant"
-                    && message.in_reply_to.as_ref() == Some(trigger)
                     && message.status.is_some()
+                    && message
+                        .in_reply_to
+                        .as_deref()
+                        .is_some_and(|reply| reply == trigger.as_str() || reply == bare_trigger)
             }) {
                 return false;
             }
-            if let Some(job) = conversation
-                .scheduler
-                .effective_jobs()
-                .into_iter()
-                .find(|job| &job.trigger == trigger)
-            {
-                return ![
-                    "finished",
-                    "completed",
-                    "failed",
-                    "cancelled",
-                    "interrupted",
-                    "stopped",
-                    "answered",
-                    "steered",
-                ]
-                .contains(&job.state.as_str());
+            if let Some(job) = jobs.iter().find(|job| &job.trigger == trigger) {
+                if TERMINAL_JOB_STATES.contains(&job.state.as_str()) {
+                    return false;
+                }
+                matched_active = true;
+            }
+            if let Some(job) = scope_jobs.iter().find(|job| &job.trigger == trigger) {
+                if TERMINAL_JOB_STATES.contains(&job.state.as_str()) {
+                    return false;
+                }
+                matched_active = true;
             }
         }
-        true
+        if matched_active {
+            progress.unmatched_prunes = 0;
+            true
+        } else {
+            progress.unmatched_prunes = progress.unmatched_prunes.saturating_add(1);
+            progress.unmatched_prunes < MAX_UNMATCHED_LIVE_PRUNES
+        }
     });
+    while streams.len() > MAX_LIVE_STREAMS {
+        let evict = streams
+            .iter()
+            .position(|progress| progress.unmatched_prunes > 0)
+            .unwrap_or(0);
+        streams.remove(evict);
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

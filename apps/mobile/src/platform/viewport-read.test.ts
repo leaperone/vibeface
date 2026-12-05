@@ -81,3 +81,37 @@ test('failed automatic acknowledgments retry only after visibility or notificati
   reader.observe({ ...base, notifications: [] }); reader.observe({ ...base, notifications: [note('a')] }); at(1200); await reader.flush()
   assert.equal(calls, 3)
 })
+
+test('invalidate clears finished set and ignores late post-invalidation completions', async () => {
+  const { reader, at } = harness(), calls: string[] = []
+  let release = () => {}
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const base = { scope: 'scope', current: () => true, acknowledge: async (item: NotificationRecord) => { calls.push(item.notification_id); if (calls.length === 1) await gate } }
+  reader.observe({ ...base, notifications: [note('a')] }); at(600)
+  const first = reader.flush()
+  reader.invalidate()
+  release()
+  await first
+  assert.deepEqual(calls, ['a'])
+  reader.observe({ ...base, notifications: [note('a')] }); at(1200)
+  await reader.flush()
+  assert.deepEqual(calls, ['a', 'a'])
+})
+
+test('finished set evicts oldest entries when maxFinished is exceeded', async () => {
+  let time = 0
+  const reader = createViewportRead({ maxFinished: 2, now: () => time, schedule: () => () => {} })
+  const calls: string[] = []
+  const base = { scope: 'scope', current: () => true, acknowledge: async (item: NotificationRecord) => { calls.push(item.notification_id) } }
+  for (const id of ['a', 'b', 'c']) {
+    reader.observe({ ...base, notifications: [note(id)] })
+    time += 600
+    await reader.flush()
+  }
+  assert.deepEqual(calls, ['a', 'b', 'c'])
+  // 'a' was evicted when 'c' was added (maxFinished: 2 keeps 'b' and 'c')
+  reader.observe({ ...base, notifications: [note('a'), note('c')] })
+  time += 600
+  await reader.flush()
+  assert.deepEqual(calls, ['a', 'b', 'c', 'a'])
+})

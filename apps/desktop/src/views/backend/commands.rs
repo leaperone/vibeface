@@ -41,6 +41,7 @@ impl Backend {
                             .send(Completed {
                                 generation,
                                 input: None,
+                                sent_attachments: None,
                                 form_id: None,
                                 copy_token: false,
                                 delivery: false,
@@ -227,8 +228,18 @@ impl Backend {
             } => Box::pin(async move {
                 let result = async {
                     draft.validate().map_err(anyhow::Error::msg)?;
-                    self.send_draft(conversation_id, draft, None, owner.clone())
-                        .await
+                    let clear_scope = owner
+                        .as_ref()
+                        .and_then(|owner| owner.attachment_scope.clone())
+                        .unwrap_or_else(|| conversation_id.clone());
+                    self.send_draft(
+                        conversation_id,
+                        draft,
+                        None,
+                        owner.clone(),
+                        Some(clear_scope),
+                    )
+                    .await
                 }
                 .await;
                 if let Err(error) = result {
@@ -309,6 +320,7 @@ impl Backend {
                         },
                         None,
                         None,
+                        None,
                     )
                     .await?;
                 };
@@ -328,6 +340,7 @@ impl Backend {
                             expected_revision: saved.input.route.expected_revision,
                         },
                         Some(saved),
+                        None,
                         None,
                     )
                     .await?;
@@ -1069,6 +1082,9 @@ impl Backend {
                 {
                     if let Some(files) = self.attachments.get_mut(&conversation_id) {
                         files.retain(|file| file.hash != hash);
+                        if files.is_empty() {
+                            self.attachments.remove(&conversation_id);
+                        }
                     }
                     let attachments = self
                         .attachments

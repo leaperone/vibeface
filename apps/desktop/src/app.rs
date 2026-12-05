@@ -77,7 +77,7 @@ pub struct Desktop {
     pub sending: bool,
     pub form_pending: bool,
     pub notifications: std::rc::Rc<std::cell::RefCell<crate::host::platform::Notifications>>,
-    notification_seen: std::collections::HashSet<String>,
+    notification_seen: NotificationSeen,
     identity_context: Option<(String, String)>,
     record_cache: std::collections::HashMap<String, (String, crate::widgets::markdown::Markdown)>,
     _appearance: Subscription,
@@ -204,7 +204,7 @@ impl Desktop {
             notifications: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::host::platform::Notifications::default(),
             )),
-            notification_seen: std::collections::HashSet::new(),
+            notification_seen: NotificationSeen::default(),
             identity_context: None,
             record_cache: std::collections::HashMap::new(),
             _appearance: appearance,
@@ -270,7 +270,7 @@ impl Desktop {
                     self.notification_seen.clear();
                 }
                 for note in &snapshot.notifications {
-                    if self.notification_seen.insert(note.notification_id.clone())
+                    if self.notification_seen.record(&note.notification_id)
                         && self.snapshot.synced
                         && self.snapshot.network == snapshot.network
                         && !window.is_window_active()
@@ -290,6 +290,10 @@ impl Desktop {
                             self.notice = Some(format!("系统通知未提交：{error}"));
                         }
                     }
+                }
+                if snapshot.online && snapshot.synced {
+                    self.notification_seen
+                        .prune_against(&snapshot.notifications);
                 }
                 self.prepare_record_cache(&snapshot, cx);
                 if self.selected.is_none()
@@ -1884,6 +1888,80 @@ impl Render for Desktop {
             .child(self.shell_sidebar(cx))
             .child(main)
             .into_any_element()
+    }
+}
+
+const MAX_NOTIFICATION_SEEN: usize = 512;
+
+#[derive(Default)]
+struct NotificationSeen {
+    ids: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl NotificationSeen {
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.order.clear();
+    }
+
+    fn record(&mut self, id: &str) -> bool {
+        if !self.ids.insert(id.to_owned()) {
+            return false;
+        }
+        self.order.push_back(id.to_owned());
+        while self.ids.len() > MAX_NOTIFICATION_SEEN {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.ids.remove(&oldest);
+        }
+        true
+    }
+
+    fn prune_against(&mut self, notifications: &[Notification]) {
+        let active: std::collections::HashSet<&str> = notifications
+            .iter()
+            .map(|note| note.notification_id.as_str())
+            .collect();
+        self.ids.retain(|id| active.contains(id.as_str()));
+        self.order.retain(|id| self.ids.contains(id));
+    }
+}
+
+#[cfg(test)]
+mod notification_seen_tests {
+    use super::{MAX_NOTIFICATION_SEEN, Notification, NotificationSeen};
+
+    fn note(id: &str) -> Notification {
+        Notification {
+            notification_id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn notification_seen_prunes_dismissed_and_caps_growth() {
+        let mut seen = NotificationSeen::default();
+        assert!(seen.record("n1"));
+        assert!(!seen.record("n1"));
+        assert!(seen.record("n2"));
+
+        seen.prune_against(&[note("n2")]);
+        assert_eq!(seen.ids.len(), 1);
+        assert!(seen.ids.contains("n2"));
+        assert!(!seen.ids.contains("n1"));
+
+        for i in 0..(MAX_NOTIFICATION_SEEN + 100) {
+            seen.record(&format!("bulk-{i}"));
+        }
+        assert_eq!(seen.ids.len(), MAX_NOTIFICATION_SEEN);
+        assert_eq!(seen.order.len(), MAX_NOTIFICATION_SEEN);
+        assert!(!seen.ids.contains("bulk-0"));
+        assert!(
+            seen.ids
+                .contains(&format!("bulk-{}", MAX_NOTIFICATION_SEEN + 99))
+        );
     }
 }
 

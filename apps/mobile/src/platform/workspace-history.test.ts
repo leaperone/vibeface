@@ -90,3 +90,45 @@ test('search locations match actual message identity, including channel posts, w
   const work = { ...event, kind: 'work_finished', body: { type: 'work_finished', work_id: 'work', outcome: 'completed', result_text: 'result' } } satisfies WorkspaceHistory['events'][number]
   assert.equal(workspaceHistoryMatchesMessage(work, 'work'), false)
 })
+
+test('prependWorkspaceHistory caps events to maxEvents by evicting newest tail events while keeping older cursor', () => {
+  const current = page(['d', 'e', 'f'], 'older-cursor')
+  const older = page(['a', 'b', 'c'], 'even-older')
+  const merged = prependWorkspaceHistory(current, older, 4)
+  assert.deepEqual(ids(merged), ['a', 'b', 'c', 'd'])
+  assert.equal(merged.next_cursor, 'even-older')
+  assert.equal(merged.complete, false)
+  assert.equal(merged.coverage.truncated, true)
+})
+
+test('refreshWorkspaceHistory caps merged events and stops gap bridging once maxEvents is reached', async () => {
+  const current = page(['a', 'b', 'c'], 'old-cursor')
+  const merged = await refreshWorkspaceHistory({
+    current,
+    first: page(['c', 'd', 'e'], 'first-cursor'),
+    readOlder: async () => { throw new Error('unexpected') },
+    isCurrent: () => true,
+    maxEvents: 4,
+  })
+  assert.deepEqual(ids(merged), ['b', 'c', 'd', 'e'])
+  assert.equal(merged?.next_cursor, null)
+  assert.equal(merged?.complete, false)
+  assert.equal(merged?.coverage.truncated, true)
+
+  const cursors: string[] = []
+  const bridged = await refreshWorkspaceHistory({
+    current: page(['ancient'], 'ancient-cursor'),
+    first: page(['e', 'f'], 'cursor-2'),
+    readOlder: async cursor => {
+      cursors.push(cursor)
+      if (cursor === 'cursor-2') return page(['c', 'd'], 'cursor-1')
+      throw new Error('must stop bridging once maxEvents reached')
+    },
+    isCurrent: () => true,
+    maxEvents: 4,
+  })
+  assert.deepEqual(cursors, ['cursor-2'])
+  assert.deepEqual(ids(bridged), ['c', 'd', 'e', 'f'])
+  assert.equal(bridged?.next_cursor, 'cursor-1')
+  assert.equal(bridged?.complete, false)
+})

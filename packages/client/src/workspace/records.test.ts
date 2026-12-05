@@ -7,7 +7,7 @@ import { parsePrincipal, text } from "../lib/node.ts"
 import { confirmText, taskAgent } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
-import { mergeConversation, mergeWorkspaceState } from "./records.ts"
+import { answeredLimit, knownWorksLimit, mergeConversation, mergeWorkspaceState, pruneAnswered, pruneDismissedQuestions, pruneSettledAnswered, recordAnswered, rememberBounded, workspaceStateLimits } from "./records.ts"
 import { mergeConversationSnapshot } from "./history.ts"
 import type { NodeInfo } from "./types.ts"
 
@@ -78,7 +78,7 @@ test('scoped workspace reads retain sibling tasks without claiming complete glob
   assert.equal(stale.coverage.truncated, true)
 })
 
-test('channel and task merges compare against all loaded revisions and preserve duplicate positions', () => {
+test('scoped channel and task merges compare against all loaded revisions and preserve duplicate positions', () => {
   const snapshot = (rows: { id: string; revision: number; title: string }[]) => parseWorkspaceState({
     channels: rows.map(({ id, revision, title }) => ({ channel_id: id, revision, title, purpose: '', members: [], coordinator_bot: 'bot', coordinator_node: 'node', owner_epoch: 1, event_hash: title, created_at_ms: 1 })),
     tasks: rows.map(({ id, revision, title }) => ({ task_id: id, revision, title, root_task_id: id, owner_bot: 'bot', request: '', expected_result: '', source_events: [], dependencies: [], reply_only: false, action: 'continue', request_event: 'request', event_hash: title, created_at_ms: 1, updated_at_ms: 1, state: 'cancelled' })),
@@ -99,7 +99,7 @@ test('channel and task merges compare against all loaded revisions and preserve 
     { id: 'new', revision: 1, title: 'new-second' },
     { id: 'stale', revision: 6, title: 'also-rejected' },
   ])
-  const merged = mergeWorkspaceState(current, changed)
+  const merged = mergeWorkspaceState(current, changed, true)
   const expected = [
     ['keep', 2, 'untouched'], ['duplicate', 5, 'first-accepted'], ['duplicate', 5, 'first-accepted'],
     ['stale', 2, 'stale-low'], ['stale', 7, 'stale-high'], ['new', 9, 'new-first'], ['new', 1, 'new-second'],
@@ -107,11 +107,11 @@ test('channel and task merges compare against all loaded revisions and preserve 
   assert.deepEqual(merged.channels.map((item) => [item.channel_id, item.revision, item.title]), expected)
   assert.deepEqual(merged.tasks.map((item) => [item.task_id, item.revision, item.title]), expected)
   assert.deepEqual(current.tasks.map((item) => item.title), ['untouched', 'old-high', 'old-low', 'stale-low', 'stale-high'])
-  assert.deepEqual(mergeWorkspaceState(merged, snapshot([])), merged, 'omitted rows, including cancelled tasks, are retained')
+  assert.deepEqual(mergeWorkspaceState(merged, snapshot([]), true), merged, 'omitted rows, including cancelled tasks, are retained on scoped reads')
   assert.deepEqual(mergeWorkspaceState(null, changed).channels.map((item) => item.title), ['rejected', 'first-accepted', 'later-accepted', 'new-first', 'new-second', 'also-rejected'])
 })
 
-test('assignments and queued inputs replace every existing duplicate with the first incoming row', () => {
+test('scoped assignments and queued inputs replace every existing duplicate with the first incoming row', () => {
   const snapshot = (rows: { id: string; label: string; cancelled: boolean }[]) => parseWorkspaceState({
     channels: [], tasks: [], coverage: { limit: 20, truncated: false },
     assignments: rows.map(({ id, label }) => ({ assignment_id: id, task_id: 'task', started_revision: 1, bot_id: 'bot', execution_node: 'node', bot_owner_epoch: 1, basis: {}, resource_roots: [], automatic: false, state: 'stopped', event_hash: label, created_at_ms: 1 })),
@@ -119,14 +119,126 @@ test('assignments and queued inputs replace every existing duplicate with the fi
   })
   const current = snapshot([{ id: 'same', label: 'old-first', cancelled: false }, { id: 'keep', label: 'untouched', cancelled: false }, { id: 'same', label: 'old-last', cancelled: false }])
   const changed = snapshot([{ id: 'new', label: 'new-first', cancelled: false }, { id: 'same', label: 'first-update', cancelled: true }, { id: 'new', label: 'new-last', cancelled: true }, { id: 'same', label: 'ignored-update', cancelled: false }])
-  const merged = mergeWorkspaceState(current, changed)
+  const merged = mergeWorkspaceState(current, changed, true)
   assert.deepEqual(merged.assignments.map((item) => [item.assignment_id, item.event_hash]), [
     ['same', 'first-update'], ['keep', 'untouched'], ['same', 'first-update'], ['new', 'new-first'], ['new', 'new-last'],
   ])
   assert.deepEqual(merged.inputs.map((item) => [item.input.message_id, item.input.text, item.cancelled]), [
     ['same', 'first-update', true], ['keep', 'untouched', false], ['same', 'first-update', true], ['new', 'new-first', false], ['new', 'new-last', true],
   ])
-  assert.deepEqual(mergeWorkspaceState(merged, snapshot([])), merged)
+  assert.deepEqual(mergeWorkspaceState(merged, snapshot([]), true), merged)
+})
+
+test('unscoped full workspace snapshots prune omitted items while protecting higher revisions', () => {
+  const channel = (channel_id: string, revision = 1, title = channel_id) => ({ channel_id, revision, title, purpose: '', members: [], coordinator_bot: 'bot', coordinator_node: 'node', owner_epoch: 1, event_hash: title, created_at_ms: 1 })
+  const task = (task_id: string, revision = 1, title = task_id) => ({ task_id, root_task_id: task_id, owner_bot: 'bot', title, request: '请求', expected_result: '', source_events: [], dependencies: [], reply_only: false, revision, action: 'continue', request_event: 'request', event_hash: title, created_at_ms: 1, updated_at_ms: revision, state: 'not_started' })
+  const assignment = (assignment_id: string, task_id: string) => ({ assignment_id, task_id, started_revision: 1, bot_id: 'bot', execution_node: 'node', bot_owner_epoch: 1, basis: {}, resource_roots: [], automatic: false, state: 'stopped', event_hash: assignment_id, created_at_ms: 1 })
+  const input = (message_id: string, task_id?: string) => ({ input: { message_id, target: task_id ? { kind: 'task', task_id } : { kind: 'bot_main', bot_id: 'bot' }, intent: 'continue', sequence: 1, text: message_id, report_results: true }, conversation_id: 'chat', source_event: message_id, control_event: message_id, effective_order: 1, deferred: false, cancelled: false })
+  const current = parseWorkspaceState({
+    channels: [channel('c-old', 1), channel('c-keep', 5, 'local-newer')],
+    tasks: [task('t-old', 1), task('t-keep', 4, 'local-newer')],
+    assignments: [assignment('a-old', 't-old'), assignment('a-keep', 't-keep')],
+    inputs: [input('i-old', 't-old'), input('i-keep', 't-keep'), input('i-main')],
+    coverage: { limit: 128, truncated: false },
+  })
+  const next = parseWorkspaceState({
+    channels: [channel('c-keep', 3, 'server-stale'), channel('c-new', 1)],
+    tasks: [task('t-keep', 2, 'server-stale'), task('t-new', 1)],
+    assignments: [assignment('a-new', 't-new')],
+    inputs: [input('i-new', 't-new')],
+    coverage: { limit: 128, truncated: false },
+  })
+  const replaced = mergeWorkspaceState(current, next, false)
+  assert.deepEqual(replaced.channels.map((item) => [item.channel_id, item.revision, item.title]), [['c-keep', 5, 'local-newer'], ['c-new', 1, 'c-new']])
+  assert.deepEqual(replaced.tasks.map((item) => [item.task_id, item.revision, item.title]), [['t-keep', 4, 'local-newer'], ['t-new', 1, 't-new']])
+  assert.deepEqual(replaced.assignments.map((item) => item.assignment_id), ['a-new'])
+  assert.deepEqual(replaced.inputs.map((item) => item.input.message_id), ['i-new'])
+  const empty = mergeWorkspaceState(replaced, parseWorkspaceState({ channels: [], tasks: [], assignments: [], inputs: [], coverage: { limit: 128, truncated: false } }), false)
+  assert.deepEqual(empty.channels, [])
+  assert.deepEqual(empty.tasks, [])
+  assert.deepEqual(empty.assignments, [])
+  assert.deepEqual(empty.inputs, [])
+})
+
+test('truncated unscoped and scoped workspace merges bound collections and prune covered stale rows', () => {
+  const channel = (channel_id: string) => ({ channel_id, revision: 1, title: channel_id, purpose: '', members: [], coordinator_bot: 'bot', coordinator_node: 'node', owner_epoch: 1, event_hash: channel_id, created_at_ms: 1 })
+  const task = (task_id: string, updated_at_ms = 1) => ({ task_id, root_task_id: task_id, owner_bot: 'bot', title: task_id, request: '请求', expected_result: '', source_events: [], dependencies: [], reply_only: false, revision: 1, action: 'continue', request_event: 'request', event_hash: task_id, created_at_ms: 1, updated_at_ms, state: 'not_started' })
+  const assignment = (assignment_id: string, task_id: string) => ({ assignment_id, task_id, started_revision: 1, bot_id: 'bot', execution_node: 'node', bot_owner_epoch: 1, basis: {}, resource_roots: [], automatic: false, state: 'stopped', event_hash: assignment_id, created_at_ms: 1 })
+  const input = (message_id: string, task_id?: string) => ({ input: { message_id, target: task_id ? { kind: 'task', task_id } : { kind: 'bot_main', bot_id: 'bot' }, intent: 'continue', sequence: 1, text: message_id, report_results: true }, conversation_id: 'chat', source_event: message_id, control_event: message_id, effective_order: 1, deferred: false, cancelled: false })
+  const base = parseWorkspaceState({
+    channels: Array.from({ length: workspaceStateLimits.channels }, (_, index) => channel(`c-${index}`)),
+    tasks: Array.from({ length: workspaceStateLimits.tasks }, (_, index) => task(`t-${index}`, index)),
+    assignments: [assignment('a-0', 't-0'), assignment('a-covered-stale', 't-5'), assignment('a-sibling', 't-10')],
+    inputs: [input('i-0', 't-0'), input('i-covered-stale', 't-5'), input('i-main-stale'), input('i-sibling', 't-10')],
+    coverage: { limit: 100, truncated: true },
+  })
+  const truncated = mergeWorkspaceState(base, parseWorkspaceState({
+    channels: [channel('c-extra-1'), channel('c-extra-2')],
+    tasks: [task('t-5', 999), task('t-extra-1', 1000)],
+    assignments: [assignment('a-covered-fresh', 't-5')],
+    inputs: [input('i-covered-fresh', 't-5')],
+    coverage: { limit: 2, truncated: true },
+  }), false)
+  assert.equal(truncated.channels.length, workspaceStateLimits.channels)
+  assert.equal(truncated.tasks.length, workspaceStateLimits.tasks)
+  assert.ok(truncated.channels.some((item) => item.channel_id === 'c-extra-1'))
+  assert.ok(truncated.tasks.some((item) => item.task_id === 't-extra-1'))
+  assert.ok(!truncated.tasks.some((item) => item.task_id === 't-0'), 'oldest untouched task is evicted')
+  assert.ok(!truncated.assignments.some((item) => item.assignment_id === 'a-0'), 'assignments for evicted tasks are pruned')
+  assert.ok(!truncated.assignments.some((item) => item.assignment_id === 'a-covered-stale'), 'stale assignments for tasks covered by the snapshot are pruned')
+  assert.ok(truncated.assignments.some((item) => item.assignment_id === 'a-sibling'), 'sibling task assignments stay retained')
+  assert.ok(!truncated.inputs.some((item) => item.input.message_id === 'i-0' || item.input.message_id === 'i-covered-stale' || item.input.message_id === 'i-main-stale'))
+  assert.ok(truncated.inputs.some((item) => item.input.message_id === 'i-sibling'))
+  assert.ok(truncated.inputs.some((item) => item.input.message_id === 'i-covered-fresh'))
+
+  const scopedOverflow = mergeWorkspaceState(truncated, parseWorkspaceState({
+    channels: [],
+    tasks: [task('t-scoped-new', 2000)],
+    assignments: Array.from({ length: workspaceStateLimits.assignments + 5 }, (_, index) => assignment(`a-bulk-${index}`, 't-scoped-new')),
+    inputs: Array.from({ length: workspaceStateLimits.inputs + 5 }, (_, index) => input(`i-bulk-${index}`, 't-scoped-new')),
+    coverage: { limit: 10, truncated: false },
+  }), true)
+  assert.equal(scopedOverflow.tasks.length, workspaceStateLimits.tasks)
+  assert.ok(scopedOverflow.tasks.some((item) => item.task_id === 't-scoped-new'))
+  assert.equal(scopedOverflow.assignments.length, workspaceStateLimits.assignments + 5, 'incoming rows are never dropped below their own count')
+  assert.equal(scopedOverflow.inputs.length, workspaceStateLimits.inputs + 5)
+})
+
+test('bounded knownWorks, answered and dismissedQuestions helpers evict and prune stale entries', () => {
+  const works = new Map<string, number>()
+  for (let index = 0; index < knownWorksLimit + 5; index += 1) rememberBounded(works, `w-${index}`, index, knownWorksLimit)
+  assert.equal(works.size, knownWorksLimit)
+  assert.equal(works.has('w-0'), false)
+  assert.equal(works.has('w-4'), false)
+  assert.equal(works.has('w-5'), true)
+  rememberBounded(works, 'w-5', 500, knownWorksLimit)
+  rememberBounded(works, 'w-extra', 999, knownWorksLimit)
+  assert.equal(works.has('w-5'), true, 're-inserting refreshes LRU recency')
+  assert.equal(works.has('w-6'), false, 'least recently used entry is evicted')
+
+  let answered: Readonly<Record<string, string>> = {}
+  for (let index = 0; index < answeredLimit + 3; index += 1) answered = recordAnswered(answered, `q-${index}`, `answer-${index}`)
+  assert.equal(Object.keys(answered).length, answeredLimit)
+  assert.equal('q-0' in answered, false)
+  assert.equal(answered[`q-${answeredLimit + 2}`], `answer-${answeredLimit + 2}`)
+  const openIds = new Set([`q-${answeredLimit + 2}`])
+  const pruned = pruneAnswered(answered, openIds)
+  assert.deepEqual(pruned, { [`q-${answeredLimit + 2}`]: `answer-${answeredLimit + 2}` })
+  assert.equal(pruneAnswered(pruned, openIds), pruned, 'no-op prune preserves object identity')
+
+  const openQ = parseQuestions({ questions: [question('q-open', 'chat')] })[0]
+  const settledQ = parseQuestions({ questions: [question('q-settled', 'chat', { message_id: 'a-q-settled', text: '好的', author: 'client', created_at_ms: 2 })] })[0]
+  const withBoth = { 'q-open': '继续', 'q-settled': '好的' }
+  assert.deepEqual(pruneSettledAnswered(withBoth, [openQ, settledQ]), { 'q-open': '继续' })
+  const onlyOpen = { 'q-open': '继续' }
+  assert.equal(pruneSettledAnswered(onlyOpen, [openQ]), onlyOpen)
+
+  const dismissed = pruneDismissedQuestions(
+    new Set([JSON.stringify(['chat', 'q-closed']), JSON.stringify(['chat', 'q-open'])]),
+    new Set([JSON.stringify(['chat', 'q-server-closed']), JSON.stringify(['chat', 'q-open-2'])]),
+    parseQuestions({ questions: [question('q-open', 'chat'), question('q-open-2', 'chat'), question('q-closed', 'chat', { message_id: 'a-q-closed', text: '已答', author: 'client', created_at_ms: 2 })] }),
+  )
+  assert.deepEqual([...dismissed].sort(), [JSON.stringify(['chat', 'q-open']), JSON.stringify(['chat', 'q-open-2'])])
 })
 
 test('an Assignment result declaration does not become a verified completed result', () => {

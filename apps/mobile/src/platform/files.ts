@@ -12,6 +12,7 @@ const cachePrefix = `${Paths.cache.uri.replace(/\/$/, '')}/`
 const selectionPrefix = `${selections.uri.replace(/\/$/, '')}/`
 const recoveryPrefix = `${recovery.uri.replace(/\/$/, '')}/`
 const pending = new Set<Promise<unknown>>()
+const eraseListeners = new Set<() => void>()
 let erasing = false
 let epoch = 0
 
@@ -155,6 +156,7 @@ async function erase(clear: () => Promise<void>) {
     for (const directory of [recovery, transfers, selections, drafts, attachments]) if (directory.exists) directory.delete()
     index.clearAll()
     await clear()
+    for (const listener of eraseListeners) listener()
   } finally { erasing = false }
 }
 
@@ -165,5 +167,6 @@ const draftStorage = {
   all: () => index.getAllKeys().filter(key => key.startsWith('draft:')).map(key => index.getString(key) ?? ''),
 }
 
+function onErase(listener: () => void) { eraseListeners.add(listener); return () => { eraseListeners.delete(listener) } }
 function lease() { const version = epoch; return () => !erasing && version === epoch }
-export const privateFiles = { draftStorage, drafts, attachments, run, lease, retain, ownedFile, release, releasePicker, recoveryStorage, erase, recovery, transfers }
+export const privateFiles = { draftStorage, drafts, attachments, run, lease, onErase, retain, ownedFile, release, releasePicker, recoveryStorage, erase, recovery, transfers }
