@@ -1233,6 +1233,7 @@ fn form_password_controls_stay_masked_single_line(cx: &mut TestAppContext) {
                 (Editor::CreateNetwork, vec!["unlock_password", "password"]),
                 (Editor::Recovery, vec!["unlock_password", "password"]),
                 (Editor::Provider, vec!["env"]),
+                (Editor::OpencodeEndpoint, vec!["api_key"]),
                 (Editor::Triage, vec!["webhook_secret"]),
             ] {
                 let initial = keys
@@ -2074,4 +2075,202 @@ fn critical_events_are_drained_after_snapshot_sender_closes(cx: &mut TestAppCont
         assert!(!view.sending);
         assert_eq!(view.composer.read(cx).value().as_str(), "");
     });
+}
+
+#[gpui_kit::test]
+fn opencode_custom_endpoint_form_matches_web_and_clears_secret_on_submit(cx: &mut TestAppContext) {
+    use views::backend::SettingsKind;
+    use views::forms::{Editor, FieldControl};
+
+    let mut snap = fixture();
+    snap.can_configure = true;
+    let mut h = open(cx, Route::Devices, snap);
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "provider-opencode-endpoint");
+    let (_, command) = scoped(h.commands.try_recv().expect("open opencode endpoint"));
+    assert!(matches!(
+        command,
+        Command::EditSettings(SettingsKind::OpencodeEndpoint)
+    ));
+
+    h.events
+        .try_send(Event::Scoped {
+            generation: 7,
+            profile_id: None,
+            event: Box::new(Event::EditForm {
+                editor: Editor::OpencodeEndpoint,
+                values: std::collections::BTreeMap::from([
+                    ("device_id", "node-a".into()),
+                    ("_endpoint_configured", "true".into()),
+                    ("_endpoint_has_api_key", "true".into()),
+                    ("protocol", "openai_compatible".into()),
+                    ("base_url", "http://127.0.0.1:11434/v1".into()),
+                    ("models", "qwen3\nllama3".into()),
+                ]),
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    h.window
+        .update(cx, |_, window, cx| {
+            let token_state = h.view.read_with(cx, |view, cx| {
+                let form = view.form.as_ref().expect("opencode endpoint form");
+                let labels: Vec<&str> = form.fields.iter().map(|field| field.label).collect();
+                assert_eq!(labels, vec!["Base URL", "API Token", "模型"]);
+                let token_field = form
+                    .fields
+                    .iter()
+                    .find(|field| field.key == "api_key")
+                    .unwrap();
+                let FieldControl::SingleLine(state) = &token_field.control else {
+                    panic!("api_key must be single-line masked");
+                };
+                assert!(state.read(cx).presentation().is_masked());
+                assert_eq!(state.read(cx).value(), "");
+                state.clone()
+            });
+            token_state.update(cx, |state, cx| {
+                state.set_value("sk-ephemeral-secret", window, cx);
+            });
+        })
+        .unwrap();
+
+    click(&h, cx, "opencode-protocol-anthropic");
+    click(&h, cx, "save-form");
+    let (_, save_cmd) = scoped(h.commands.try_recv().expect("save opencode endpoint"));
+    match save_cmd {
+        Command::Save {
+            editor: Editor::OpencodeEndpoint,
+            values,
+            ..
+        } => {
+            assert_eq!(values["protocol"], "anthropic");
+            assert_eq!(values["base_url"], "http://127.0.0.1:11434/v1");
+            assert_eq!(values["api_key"], "sk-ephemeral-secret");
+            assert_eq!(values["models"], "qwen3\nllama3");
+        }
+        _ => panic!("expected OpencodeEndpoint save command"),
+    }
+    h.view.read_with(cx, |view, cx| {
+        let form = view.form.as_ref().unwrap();
+        assert_eq!(
+            form.values(cx)["api_key"],
+            "",
+            "token input must clear immediately after submit"
+        );
+    });
+
+    // Simulate backend clearing pending and test two-step delete confirmation.
+    h.view.update(cx, |view, cx| {
+        view.form_pending = false;
+        cx.notify();
+    });
+    click(&h, cx, "opencode-endpoint-delete");
+    click(&h, cx, "opencode-endpoint-delete-confirm");
+    let (_, delete_cmd) = scoped(h.commands.try_recv().expect("delete opencode endpoint"));
+    match delete_cmd {
+        Command::Save {
+            editor: Editor::OpencodeEndpoint,
+            values,
+            ..
+        } => {
+            assert_eq!(
+                values.get("_delete_endpoint").map(String::as_str),
+                Some("true")
+            );
+            assert!(!values.contains_key("api_key"));
+        }
+        _ => panic!("expected OpencodeEndpoint delete command"),
+    }
+}
+
+#[gpui_kit::test]
+fn logs_route_renders_web_titles_filters_repeat_counts_and_raw_rpc_cause(cx: &mut TestAppContext) {
+    use views::log_entries::{LogLevel, LogQuery, LogRecord, LogSource};
+
+    let mut snap = fixture();
+    snap.can_configure = true;
+    let mut h = open(cx, Route::Logs, snap);
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(1800.)),
+    );
+
+    click(&h, cx, "log-level-error");
+    let (_, cmd) = scoped(h.commands.try_recv().expect("level filter read"));
+    match cmd {
+        Command::ReadLogs { query } => assert_eq!(query.level, Some(LogLevel::Error)),
+        _ => panic!("expected ReadLogs command"),
+    }
+
+    click(&h, cx, "log-source-desktop");
+    let (_, cmd) = scoped(h.commands.try_recv().expect("source filter read"));
+    match cmd {
+        Command::ReadLogs { query } => assert_eq!(query.sources, vec![LogSource::Desktop]),
+        _ => panic!("expected ReadLogs command"),
+    }
+
+    let mut rpc_fields = serde_json::Map::new();
+    rpc_fields.insert("code".into(), serde_json::json!("not_found"));
+    rpc_fields.insert("cause".into(), serde_json::json!("work not found"));
+    let mut repeated_fields = serde_json::Map::new();
+    repeated_fields.insert("repeated".into(), serde_json::json!(4));
+
+    h.events
+        .try_send(Event::Scoped {
+            generation: 7,
+            profile_id: None,
+            event: Box::new(Event::Logs {
+                records: vec![
+                    LogRecord {
+                        ts_ms: 1_794_564_309_000,
+                        level: LogLevel::Warn,
+                        source: LogSource::Web,
+                        event: "web.rpc_failed".into(),
+                        message: "找不到这个任务，可能还在同步。".into(),
+                        conversation_id: Some("chat-a".into()),
+                        work_id: None,
+                        thread_id: None,
+                        fields: Some(rpc_fields),
+                    },
+                    LogRecord {
+                        ts_ms: 1_794_564_300_000,
+                        level: LogLevel::Warn,
+                        source: LogSource::Node,
+                        event: "net.accept_failed".into(),
+                        message: "eof".into(),
+                        conversation_id: None,
+                        work_id: None,
+                        thread_id: None,
+                        fields: Some(repeated_fields),
+                    },
+                ],
+                query: LogQuery::default(),
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    click(&h, cx, "log-toggle-0");
+    click(&h, cx, "log-tech-toggle-0");
+    click(&h, cx, "log-copy-0");
+    h.view.read_with(cx, |view, _| {
+        assert_eq!(view.log_view.open, Some(0));
+        assert_eq!(view.log_view.technical_open, Some(0));
+        assert_eq!(view.notice.as_deref(), Some("已复制这条记录"));
+    });
+
+    click(&h, cx, "log-copy-chat-0");
+    let (_, copy_cmd) = scoped(h.commands.try_recv().expect("copy chat logs"));
+    match copy_cmd {
+        Command::CopyLogs { query, what } => {
+            assert_eq!(query.conversation_id.as_deref(), Some("chat-a"));
+            assert_eq!(what, "对话");
+        }
+        _ => panic!("expected CopyLogs command"),
+    }
 }

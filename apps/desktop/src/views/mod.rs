@@ -4,6 +4,7 @@ pub mod chat;
 pub mod forms;
 pub mod history;
 pub mod history_view;
+pub mod log_entries;
 pub mod offline;
 pub mod records;
 pub mod settings;

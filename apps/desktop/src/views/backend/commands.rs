@@ -906,28 +906,37 @@ impl Backend {
                 };
                 Ok(())
             }),
-            Command::ReadLogs { search } => Box::pin(async move {
+            Command::ReadLogs { query } => Box::pin(async move {
                 {
-                    let value = self.read_node(ReadRequest::Logs).await?;
-                    let rows = value["records"]
-                        .as_array()
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|entry| {
-                                    let message = entry["message"].as_str()?;
-                                    if !search.is_empty() && !message.contains(&search) {
-                                        return None;
-                                    }
-                                    Some((
-                                        entry["level"].as_str().unwrap_or("info").into(),
-                                        message.into(),
-                                    ))
-                                })
-                                .collect()
+                    let value = self
+                        .read_node(ReadRequest::LogsFiltered(query.to_client_filter()))
+                        .await?;
+                    let records = crate::views::log_entries::prepare_records(
+                        crate::views::log_entries::parse_logs(&value)?,
+                        &query,
+                    );
+                    let _ = self.emit(Event::Logs { records, query }).await;
+                };
+                Ok(())
+            }),
+            Command::CopyLogs { query, what } => Box::pin(async move {
+                {
+                    let value = self
+                        .read_node(ReadRequest::LogsFiltered(query.to_client_filter()))
+                        .await?;
+                    let records = crate::views::log_entries::parse_logs(&value)?;
+                    let count = records.len();
+                    let text = records
+                        .iter()
+                        .map(serde_json::to_string)
+                        .collect::<std::result::Result<Vec<_>, _>>()?
+                        .join("\n");
+                    let _ = self
+                        .emit(Event::CopyText {
+                            text,
+                            notice: format!("已复制 {count} 条{what}日志"),
                         })
-                        .unwrap_or_default();
-                    let _ = self.emit(Event::Detail(rows)).await;
+                        .await;
                 };
                 Ok(())
             }),
