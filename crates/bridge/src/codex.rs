@@ -670,6 +670,9 @@ impl Cache {
             .get("status")
             .cloned()
             .unwrap_or(json!({"type":"unknown"}));
+        if state.status["type"] == "notLoaded" {
+            state.compact_not_loaded();
+        }
         if let Some(name) = thread["name"].as_str() {
             state.name = Some(name.into());
         }
@@ -1353,6 +1356,7 @@ where
                         } else {
                             state.retry_observation_at.insert(thread_id, Instant::now() + Duration::from_secs(5));
                         }
+                        cache.trim_threads();
                     }
                     PendingKind::Request(execute) => {
                         let mut observed_cache = cache.write().await;
@@ -2504,9 +2508,10 @@ mod tests {
         }
         assert!(cache.threads.len() <= THREAD_CACHE_LIMIT);
         cache.observe_event(&json!({
-            "method":"thread/item/completed",
+            "method":"item/completed",
             "params":{"threadId":"thread-final","item":{"id":"item","type":"commandExecution","output":"x"}}
         }));
+        assert!(!cache.threads["thread-final"].items.is_empty());
         cache.observe_event(&json!({
             "method":"thread/closed",
             "params":{"threadId":"thread-final"}
@@ -2515,6 +2520,25 @@ mod tests {
         assert_eq!(state.status["type"], "notLoaded");
         assert!(state.items.is_empty());
         assert!(state.hidden.is_empty());
+        cache.observe_event(&json!({
+            "method":"thread/status/changed",
+            "params":{"threadId":"thread-final","status":{"type":"active"}}
+        }));
+        cache.observe_event(&json!({
+            "method":"item/completed",
+            "params":{"threadId":"thread-final","item":{"id":"item-2","type":"commandExecution","output":"x"}}
+        }));
+        cache.observe_thread(&json!({
+            "id":"thread-final",
+            "status":{"type":"notLoaded"}
+        }));
+        assert!(cache.threads["thread-final"].items.is_empty());
+
+        cache.observe_event(&json!({
+            "method":"thread/status/changed",
+            "params":{"threadId":"active-thread","status":{"type":"active"}}
+        }));
+        assert!(cache.threads.contains_key("active-thread"));
     }
 
     #[test]
