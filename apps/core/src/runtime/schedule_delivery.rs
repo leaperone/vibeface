@@ -630,6 +630,14 @@ impl Runtime {
         if self.manager().is_none() || !self.writable() {
             return Ok(());
         }
+        if let Err(reason) = self.power.can_start_scheduled_run().await {
+            tracing::debug!(
+                event = "schedule.deferred_power",
+                reason,
+                "deferring scheduled runs until host is in settled full wake"
+            );
+            return Ok(());
+        }
         let Some(network) = self.store.call("network", |store| store.network()).await? else {
             return Ok(());
         };
@@ -942,6 +950,7 @@ impl Runtime {
                     None => return Err(error),
                 },
             }
+            let _awake = self.power.hold_awake();
             let Some(result) = crate::scheduler::run(
                 self.clone(),
                 network.into(),

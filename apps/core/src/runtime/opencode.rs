@@ -872,6 +872,15 @@ impl Opencode {
         }
     }
 
+    pub(crate) fn shift_after_sleep(&self, sleep_ms: i64) {
+        if sleep_ms <= 0 {
+            return;
+        }
+        for turn in self.live.lock().expect("live").values_mut() {
+            turn.last_post_ms = turn.last_post_ms.saturating_add(sleep_ms);
+        }
+    }
+
     /// Closes the turn in `session` to steers; the last message it sent.
     fn close(&self, session: &str) -> String {
         let mut live = self.live.lock().expect("live");

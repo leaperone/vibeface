@@ -741,6 +741,76 @@ impl Store {
             .optional()?
             .flatten())
     }
+
+    /// Shifts persisted wall-clock deadlines and idle-wait anchors forward after host sleep so
+    /// lid-close pauses do not trigger false timeouts on the first post-wake reconciliation tick.
+    pub fn shift_active_deadlines_after_sleep(
+        &mut self,
+        sleep_ms: i64,
+    ) -> Result<(usize, usize, usize)> {
+        if sleep_ms <= 0 {
+            return Ok((0, 0, 0));
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let work_runs = tx.execute(
+            "UPDATE work_runs SET send_by_ms = send_by_ms + ?1
+             WHERE state IN ('accepted', 'starting')",
+            params![sleep_ms],
+        )?;
+        let work_stops = tx.execute(
+            "UPDATE work_stops SET deadline_ms = deadline_ms + ?1
+             WHERE timed_out = 0",
+            params![sleep_ms],
+        )?;
+        let mut scheduler_jobs = tx.execute(
+            "UPDATE scheduler_jobs SET accepted_at_ms = accepted_at_ms + ?1
+             WHERE state = 'queued' AND accepted_at_ms > 0",
+            params![sleep_ms],
+        )?;
+        let steering_rows: Vec<(String, String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT conversation_id, trigger, detail FROM scheduler_jobs WHERE state = 'steering'",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (conversation_id, trigger, detail) in steering_rows {
+            let Some(detail_text) = detail else {
+                continue;
+            };
+            let Ok(mut state) = serde_json::from_str::<crate::scheduling::JobState>(&detail_text)
+            else {
+                continue;
+            };
+            if let crate::scheduling::JobState::Steering {
+                unread_since_ms,
+                running_since_ms,
+                ..
+            } = &mut state
+            {
+                let mut changed = false;
+                if let Some(ts) = unread_since_ms {
+                    *ts = ts.saturating_add(sleep_ms);
+                    changed = true;
+                }
+                if let Some(ts) = running_since_ms {
+                    *ts = ts.saturating_add(sleep_ms);
+                    changed = true;
+                }
+                if changed {
+                    let encoded = serde_json::to_string(&state)?;
+                    scheduler_jobs += tx.execute(
+                        "UPDATE scheduler_jobs SET detail = ?1 WHERE conversation_id = ?2 AND trigger = ?3",
+                        params![encoded, conversation_id, trigger],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((work_runs, work_stops, scheduler_jobs))
+    }
 }
 
 /// A run that has not started stays unstarted once the user settled it; a running one keeps
@@ -1427,6 +1497,100 @@ mod db_row_codec_tests {
                 outcome: WorkOutcome::Completed
             }))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shift_active_deadlines_after_sleep_updates_active_rows_only() -> Result<()> {
+        let mut store = Store::open(":memory:")?;
+        let mut accepted = record(WorkState::Accepted);
+        accepted.work_id = "w-accepted".into();
+        accepted.send_by_ms = 1_000;
+        save_run(&store.connection, &accepted)?;
+
+        let mut finished = record(WorkState::Finished {
+            outcome: WorkOutcome::Completed,
+        });
+        finished.work_id = "w-finished".into();
+        finished.send_by_ms = 2_000;
+        save_run(&store.connection, &finished)?;
+
+        store.connection.execute(
+            "INSERT INTO work_stops(work_id,conversation_id,target_node,requested_at_ms,deadline_ms,timed_out)
+             VALUES('s-active','c','n',100,5000,0),('s-done','c','n',100,5000,1)",
+            [],
+        )?;
+
+        let steering_detail = serde_json::to_string(&crate::scheduling::JobState::Steering {
+            into: crate::scheduling::SteerTarget {
+                attempt_id: "a1".into(),
+                provider: crate::providers::Provider::Codex,
+                thread_id: "t1".into(),
+                turn_id: "turn-1".into(),
+            },
+            receipt: None,
+            uncertain: false,
+            unread_since_ms: Some(3_000),
+            running_since_ms: Some(4_000),
+        })?;
+        store.connection.execute(
+            "INSERT INTO scheduler_jobs(scope,conversation_id,trigger,kind,sequence,basis,reply_to,message_id,state,detail,tool_calls,accepted_at_ms)
+             VALUES
+               ('main','c','t-q','human',1,'','r1','m1','queued',NULL,0,7000),
+               ('main','c','t-s','human',2,'','r2','m2','steering',?1,0,8000)",
+            params![steering_detail],
+        )?;
+
+        let (runs, stops, jobs) = store.shift_active_deadlines_after_sleep(60_000)?;
+        assert_eq!((runs, stops, jobs), (1, 1, 2));
+
+        assert_eq!(
+            load_run(&store.connection, "w-accepted")?
+                .unwrap()
+                .send_by_ms,
+            61_000
+        );
+        assert_eq!(
+            load_run(&store.connection, "w-finished")?
+                .unwrap()
+                .send_by_ms,
+            2_000
+        );
+
+        let active_stop: i64 = store.connection.query_row(
+            "SELECT deadline_ms FROM work_stops WHERE work_id='s-active'",
+            [],
+            |r| r.get(0),
+        )?;
+        let done_stop: i64 = store.connection.query_row(
+            "SELECT deadline_ms FROM work_stops WHERE work_id='s-done'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(active_stop, 65_000);
+        assert_eq!(done_stop, 5_000);
+
+        let queued_accepted: i64 = store.connection.query_row(
+            "SELECT accepted_at_ms FROM scheduler_jobs WHERE trigger='t-q'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(queued_accepted, 67_000);
+
+        let updated_detail: String = store.connection.query_row(
+            "SELECT detail FROM scheduler_jobs WHERE trigger='t-s'",
+            [],
+            |r| r.get(0),
+        )?;
+        let decoded: crate::scheduling::JobState = serde_json::from_str(&updated_detail)?;
+        assert!(matches!(
+            decoded,
+            crate::scheduling::JobState::Steering {
+                unread_since_ms: Some(63_000),
+                running_since_ms: Some(64_000),
+                ..
+            }
+        ));
         Ok(())
     }
 }

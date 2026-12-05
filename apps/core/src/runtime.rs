@@ -450,6 +450,7 @@ pub struct Runtime {
     /// Budget of records browsers and local processes may add to the log.
     pub(crate) log_intake: crate::logging::RateLimit,
     health: std::sync::Mutex<health::HealthState>,
+    pub(crate) power: Arc<crate::power::PowerMonitor>,
 }
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     let s = v[key]
@@ -728,6 +729,7 @@ impl Runtime {
             rejoin: tokio::sync::Notify::new(),
             log_intake: Default::default(),
             health: std::sync::Mutex::new(health::HealthState::new(now_ms())),
+            power: Arc::new(crate::power::PowerMonitor::new()),
         };
         node.start_authority_projection_timer()?;
         for token in node.relay_tokens() {
@@ -1005,11 +1007,67 @@ impl Runtime {
     /// Work, scheduling and observation append to the log, so they wait for `writable`.
     /// Later authority loss fences execution while readers and stop delivery remain alive.
     fn start_writers(self: &Arc<Self>, events: vibeface_bridge::codex::EventReceiver) {
+        self.start_power_monitor();
         self.start_codex(events);
         self.start_schedule_delivery();
         self.start_observation_worker();
         self.start_triage();
         self.start_health();
+    }
+
+    fn start_power_monitor(self: &Arc<Self>) {
+        let node = self.clone();
+        if let Err(error) = self.background_tasks.spawn(async move {
+            let mut tick = tokio::time::interval(crate::power::HEARTBEAT_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Some(wake) = node.power.sample_now() {
+                    node.handle_system_wake(wake).await;
+                }
+            }
+        }) {
+            tracing::debug!(%error, "power monitor skipped while the Node is shutting down");
+        }
+    }
+
+    pub(crate) async fn handle_system_wake(&self, wake: crate::power::WakeEvent) {
+        let now = now_ms();
+        self.health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_system_wake(now);
+        let held_shifted = self.triage.shift_held_requests_after_sleep(wake.sleep_ms);
+        self.opencode.shift_after_sleep(wake.sleep_ms);
+        match self
+            .store
+            .call("power.shift_deadlines", move |store| {
+                store.shift_active_deadlines_after_sleep(wake.sleep_ms)
+            })
+            .await
+        {
+            Ok((work_runs, work_stops, scheduler_jobs)) => {
+                tracing::info!(
+                    event = "power.system_wake",
+                    wake_epoch = wake.epoch,
+                    sleep_ms = wake.sleep_ms,
+                    work_runs,
+                    work_stops,
+                    scheduler_jobs,
+                    held_requests = held_shifted,
+                    "host woke from sleep; active deadlines shifted by slept duration"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "power.shift_deadlines_failed",
+                    wake_epoch = wake.epoch,
+                    sleep_ms = wake.sleep_ms,
+                    %error,
+                    "failed to shift persisted deadlines after host sleep"
+                );
+            }
+        }
     }
     pub(crate) async fn maintenance_idle(&self) -> Result<()> {
         self.store
@@ -1030,6 +1088,7 @@ impl Runtime {
     /// Stops the managed App Server, the Claude Code, pi and opencode processes and the Cursor
     /// bridge; the Node calls this on SIGTERM before exiting.
     pub async fn shutdown(&self) {
+        self.power.shutdown();
         self.delivery.shutdown().await;
         self.background_tasks.shutdown().await;
         self.stop_network().await;

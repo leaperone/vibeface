@@ -94,6 +94,22 @@ pub(crate) struct TriageState {
     mutations: tokio::sync::Mutex<()>,
 }
 
+impl TriageState {
+    pub(crate) fn shift_held_requests_after_sleep(&self, sleep_ms: i64) -> usize {
+        if sleep_ms <= 0 {
+            return 0;
+        }
+        let mut count = 0;
+        for held in lock(&self.requests).values_mut() {
+            if let Some(by) = &mut held.answer_by_ms {
+                *by = by.saturating_add(sleep_ms);
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
 #[derive(Default)]
 struct ThreadMetadata {
     cwd: String,
