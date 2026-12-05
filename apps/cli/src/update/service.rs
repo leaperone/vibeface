@@ -250,6 +250,7 @@ impl ServiceControl for Service {
                     "stop node service",
                 )
                 .await?;
+                wait_for_launchd_removal(&label).await?;
             }
             Ok(())
         }
@@ -293,21 +294,38 @@ impl ServiceControl for Service {
                 .args(["print", &label])
                 .output()
                 .await?;
-            if loaded.status.success() {
-                super::checked(
-                    Command::new("/bin/launchctl").args(["kickstart", &label]),
-                    "start node service",
-                )
-                .await
-            } else {
-                super::checked(
-                    Command::new("/bin/launchctl")
-                        .args(["bootstrap", &self.domain])
-                        .arg(&self.plist),
-                    "start node service",
-                )
-                .await
+            if !loaded.status.success() {
+                let mut last_error = None;
+                for attempt in 0..5 {
+                    match super::checked(
+                        Command::new("/bin/launchctl")
+                            .args(["bootstrap", &self.domain])
+                            .arg(&self.plist),
+                        "start node service",
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            last_error = None;
+                            break;
+                        }
+                        Err(error) => {
+                            last_error = Some(error);
+                            if attempt < 4 {
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = last_error {
+                    return Err(error);
+                }
             }
+            super::checked(
+                Command::new("/bin/launchctl").args(["kickstart", &label]),
+                "start node service",
+            )
+            .await
         }
         #[cfg(target_os = "linux")]
         {
@@ -356,6 +374,30 @@ async fn task_is_running() -> Result<bool> {
         .context("invalid scheduled task state")?;
     ensure!(state <= 4, "unknown scheduled task state");
     Ok(state == 4)
+}
+
+#[cfg(target_os = "macos")]
+async fn wait_for_launchd_removal(label: &str) -> Result<()> {
+    for _ in 0..150 {
+        let output = Command::new("/bin/launchctl")
+            .args(["print", label])
+            .output()
+            .await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if stderr.contains("Could not find service") || stdout.contains("Could not find service")
+            {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "could not confirm node service removal: {}",
+                stderr.trim()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("timed out waiting for node service removal")
 }
 
 #[cfg(any(target_os = "macos", test))]

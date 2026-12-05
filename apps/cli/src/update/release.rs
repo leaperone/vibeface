@@ -8,12 +8,12 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, SeekFrom},
     path::{Component, Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use vibeface_bridge::{platform::privatefs, transport};
 use vibeface_control::{DATA_EPOCH, UPDATE_PROTOCOL};
 
@@ -23,6 +23,12 @@ const MAX_JSON: usize = 4 * 1024 * 1024;
 const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
+const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const METADATA_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+const METADATA_MAX_ATTEMPTS: usize = 4;
+const ARCHIVE_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const ARCHIVE_TOTAL_BUDGET: Duration = Duration::from_secs(20 * 60);
+const ARCHIVE_MAX_ATTEMPTS: usize = 8;
 
 /// The programs a package carries, named the way this platform names a program.
 pub(crate) const PROGRAMS: [&str; 2] = if cfg!(windows) {
@@ -93,15 +99,15 @@ struct TagRef {
 
 /// Find a newer official release in the selected channel without running providers.
 pub async fn check(channel: Channel) -> Result<Option<Release>> {
-    let client = client()?;
+    let transport = UpdateTransport::new().await?;
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let refs: Vec<TagRef> =
-        get_json(&client, &format!("{API}/git/matching-refs/tags/cli-v")).await?;
+        get_json(&transport, &format!("{API}/git/matching-refs/tags/cli-v")).await?;
     let candidates = candidate_tags(&refs, channel, &current);
     let bounded = candidates.len() > MAX_CANDIDATES;
     for (version, tag) in candidates.into_iter().take(MAX_CANDIDATES) {
         let Some(release) =
-            get_optional_json::<GithubRelease>(&client, &format!("{API}/releases/tags/{tag}"))
+            get_optional_json::<GithubRelease>(&transport, &format!("{API}/releases/tags/{tag}"))
                 .await?
         else {
             continue;
@@ -113,7 +119,7 @@ pub async fn check(channel: Channel) -> Result<Option<Release>> {
         if release.draft || release.prerelease != (channel == Channel::Hourly) {
             continue;
         }
-        if let Some(release) = resolve_release(&client, release, version).await? {
+        if let Some(release) = resolve_release(&transport, release, version).await? {
             return Ok(Some(release));
         }
     }
@@ -196,7 +202,7 @@ fn host_target() -> Result<&'static str> {
 }
 
 async fn resolve_release(
-    client: &Client,
+    client: &UpdateTransport,
     release: GithubRelease,
     version: Version,
 ) -> Result<Option<Release>> {
@@ -429,7 +435,7 @@ fn valid_commit(commit: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-async fn tag_commit(client: &Client, tag: &str) -> Result<String> {
+async fn tag_commit(client: &UpdateTransport, tag: &str) -> Result<String> {
     let response: ObjectResponse = get_json(client, &format!("{API}/git/ref/tags/{tag}")).await?;
     let mut object = response.object;
     for _ in 0..8 {
@@ -464,11 +470,242 @@ fn trusted_url(url: &Url) -> bool {
         )
 }
 
-fn client() -> Result<Client> {
-    Client::builder()
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SystemProxy {
+    url: String,
+    no_proxy: Option<String>,
+}
+
+struct UpdateTransport {
+    metadata: Client,
+    archive: Client,
+    direct_metadata: Option<Client>,
+    direct_archive: Option<Client>,
+    route: &'static str,
+    #[cfg(test)]
+    allow_loopback: bool,
+}
+
+impl UpdateTransport {
+    async fn new() -> Result<Self> {
+        if has_env_proxy() {
+            return Ok(Self {
+                metadata: build_client(Some(METADATA_TOTAL_TIMEOUT), METADATA_READ_TIMEOUT, None, false)?,
+                archive: build_client(None, ARCHIVE_READ_TIMEOUT, None, false)?,
+                direct_metadata: None,
+                direct_archive: None,
+                route: "env-proxy",
+                #[cfg(test)]
+                allow_loopback: false,
+            });
+        }
+        if let Some(proxy) = local_system_proxy().await
+            && let (Ok(metadata), Ok(archive)) = (
+                build_client(
+                    Some(METADATA_TOTAL_TIMEOUT),
+                    METADATA_READ_TIMEOUT,
+                    Some(&proxy),
+                    false,
+                ),
+                build_client(None, ARCHIVE_READ_TIMEOUT, Some(&proxy), false),
+            )
+        {
+            return Ok(Self {
+                metadata,
+                archive,
+                direct_metadata: Some(build_client(
+                    Some(METADATA_TOTAL_TIMEOUT),
+                    METADATA_READ_TIMEOUT,
+                    None,
+                    true,
+                )?),
+                direct_archive: Some(build_client(None, ARCHIVE_READ_TIMEOUT, None, true)?),
+                route: "macos-system-proxy",
+                #[cfg(test)]
+                allow_loopback: false,
+            });
+        }
+        Ok(Self {
+            metadata: build_client(Some(METADATA_TOTAL_TIMEOUT), METADATA_READ_TIMEOUT, None, false)?,
+            archive: build_client(None, ARCHIVE_READ_TIMEOUT, None, false)?,
+            direct_metadata: None,
+            direct_archive: None,
+            route: "direct",
+            #[cfg(test)]
+            allow_loopback: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn for_loopback_test(read_timeout: Duration) -> Result<Self> {
+        let client = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(read_timeout)
+            .build()?;
+        Ok(Self {
+            metadata: client.clone(),
+            archive: client,
+            direct_metadata: None,
+            direct_archive: None,
+            route: "test-loopback",
+            allow_loopback: true,
+        })
+    }
+
+    fn url_allowed(&self, url: &Url) -> bool {
+        #[cfg(test)]
+        if self.allow_loopback
+            && url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        {
+            return true;
+        }
+        trusted_url(url)
+    }
+}
+
+fn has_env_proxy() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+async fn local_system_proxy() -> Option<SystemProxy> {
+    #[cfg(target_os = "macos")]
+    {
+        static PROXY: tokio::sync::OnceCell<Option<SystemProxy>> =
+            tokio::sync::OnceCell::const_new();
+        PROXY
+            .get_or_init(|| async {
+                scutil_system_proxy(Path::new("/usr/sbin/scutil"), Duration::from_secs(2)).await
+            })
+            .await
+            .clone()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_scutil_proxy(output: &str) -> Option<SystemProxy> {
+    let mut https_enable = false;
+    let mut https_host = None;
+    let mut https_port = None;
+    let mut http_enable = false;
+    let mut http_host = None;
+    let mut http_port = None;
+    let mut in_exceptions = false;
+    let mut exceptions = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        if in_exceptions {
+            if line == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, value)) = line.split_once(':') {
+                let value = value.trim();
+                if !value.is_empty() {
+                    exceptions.push(value.to_owned());
+                }
+            }
+            continue;
+        }
+        if line.starts_with("ExceptionsList") && line.contains('{') {
+            in_exceptions = true;
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "HTTPSEnable" => https_enable = value == "1",
+            "HTTPSProxy" if !value.is_empty() => https_host = Some(value.to_owned()),
+            "HTTPSPort" => https_port = value.parse::<u16>().ok().filter(|port| *port > 0),
+            "HTTPEnable" => http_enable = value == "1",
+            "HTTPProxy" if !value.is_empty() => http_host = Some(value.to_owned()),
+            "HTTPPort" => http_port = value.parse::<u16>().ok().filter(|port| *port > 0),
+            _ => {}
+        }
+    }
+    let (host, port) = if https_enable {
+        (https_host?, https_port?)
+    } else if http_enable {
+        (http_host?, http_port?)
+    } else {
+        return None;
+    };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let no_proxy = if exceptions.is_empty() {
+        None
+    } else {
+        Some(exceptions.join(","))
+    };
+    Some(SystemProxy {
+        url: format!("http://{host}:{port}"),
+        no_proxy,
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn scutil_system_proxy(program: &Path, timeout: Duration) -> Option<SystemProxy> {
+    tokio::time::timeout(timeout, async {
+        let mut child = tokio::process::Command::new(program)
+            .arg("--proxy")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()?
+            .take(64 * 1024)
+            .read_to_end(&mut output)
+            .await
+            .ok()?;
+        if !child.wait().await.ok()?.success() {
+            return None;
+        }
+        parse_scutil_proxy(std::str::from_utf8(&output).ok()?)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn build_client(
+    total_timeout: Option<Duration>,
+    read_timeout: Duration,
+    proxy: Option<&SystemProxy>,
+    no_proxy: bool,
+) -> Result<Client> {
+    let mut builder = Client::builder()
         .user_agent(concat!("vibeface/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
+        .read_timeout(read_timeout)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt
                 .previous()
@@ -481,54 +718,162 @@ fn client() -> Result<Client> {
             } else {
                 attempt.follow()
             }
-        }))
-        .build()
-        .context("create release download client")
+        }));
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
+    if no_proxy {
+        builder = builder.no_proxy();
+    } else if let Some(system) = proxy {
+        let mut req_proxy = reqwest::Proxy::https(&system.url)
+            .with_context(|| format!("configure macOS system proxy {}", system.url))?;
+        if let Some(no_proxy_list) = &system.no_proxy {
+            req_proxy = req_proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy_list));
+        }
+        builder = builder.no_proxy().proxy(req_proxy);
+    }
+    builder.build().context("create release download client")
 }
 
-async fn get_json<T: serde::de::DeserializeOwned>(client: &Client, url: &str) -> Result<T> {
-    serde_json::from_slice(&get_bytes(client, url, MAX_JSON).await?)
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::REQUEST_TIMEOUT
+            | reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn retry_delay(attempt: usize, response: Option<&reqwest::Response>, base_ms: u64) -> Duration {
+    if let Some(seconds) = response
+        .and_then(|res| res.headers().get(reqwest::header::RETRY_AFTER))
+        .and_then(|val| val.to_str().ok())
+        .and_then(|val| val.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(seconds.clamp(1, 10));
+    }
+    let shift = attempt.min(4) as u32;
+    Duration::from_millis((base_ms.saturating_mul(1_u64 << shift)).min(10_000))
+}
+
+async fn get_json<T: serde::de::DeserializeOwned>(
+    transport: &UpdateTransport,
+    url: &str,
+) -> Result<T> {
+    serde_json::from_slice(&get_bytes(transport, url, MAX_JSON).await?)
         .context("decode GitHub release response")
 }
 
 async fn get_optional_json<T: serde::de::DeserializeOwned>(
-    client: &Client,
+    transport: &UpdateTransport,
     url: &str,
 ) -> Result<Option<T>> {
-    get_optional_bytes(client, url, MAX_JSON)
+    get_optional_bytes(transport, url, MAX_JSON)
         .await?
         .map(|body| serde_json::from_slice(&body).context("decode GitHub release response"))
         .transpose()
 }
 
-async fn response(client: &Client, url: &str) -> Result<reqwest::Response> {
-    release_response(client, url)
-        .await?
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)
-        .context("fetch official release")
+async fn send_once(
+    client: &Client,
+    url: &Url,
+    token: Option<&str>,
+    implicit: bool,
+    range: Option<String>,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let mut builder = request(client, url.clone(), token);
+    if let Some(range_header) = &range {
+        builder = builder.header(reqwest::header::RANGE, range_header);
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    if retry_anonymously(url, implicit && token.is_some(), response.status()) {
+        drop(response);
+        let mut anon = request(client, url.clone(), None);
+        if let Some(range_header) = &range {
+            anon = anon.header(reqwest::header::RANGE, range_header);
+        }
+        return anon.send().await.map_err(reqwest::Error::without_url);
+    }
+    Ok(response)
 }
 
-async fn release_response(client: &Client, url: &str) -> Result<reqwest::Response> {
+async fn release_response_with_retry(
+    transport: &UpdateTransport,
+    url: &str,
+    allow_not_found: bool,
+    retry_base_ms: u64,
+) -> Result<reqwest::Response> {
     let url = Url::parse(url)?;
-    ensure!(trusted_url(&url), "update URL is not approved");
+    ensure!(transport.url_allowed(&url), "update URL is not approved");
+    let host = url.host_str().unwrap_or("unknown");
     let explicit = std::env::var("GITHUB_TOKEN").ok();
     let implicit = explicit
         .as_ref()
         .is_none_or(|token| token.trim().is_empty());
     let token = github_token(&url, explicit, local_github_token()).await;
-    let response = request(client, url.clone(), token.as_deref())
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
-    if retry_anonymously(&url, implicit && token.is_some(), response.status()) {
-        drop(response);
-        return Ok(request(client, url, None)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?);
+    let mut use_direct = false;
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 0..METADATA_MAX_ATTEMPTS {
+        let client = if use_direct {
+            transport
+                .direct_metadata
+                .as_ref()
+                .unwrap_or(&transport.metadata)
+        } else {
+            &transport.metadata
+        };
+        let route = if use_direct { "direct" } else { transport.route };
+        match send_once(client, &url, token.as_deref(), implicit, None).await {
+            Ok(response) => {
+                let status = response.status();
+                if allow_not_found && status == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(response);
+                }
+                if status.is_success() {
+                    return Ok(response);
+                }
+                if retryable_status(status) && attempt + 1 < METADATA_MAX_ATTEMPTS {
+                    let delay = retry_delay(attempt, Some(&response), retry_base_ms);
+                    last_error = Some(anyhow::anyhow!(
+                        "fetch official release from {host} via {route} returned HTTP {status}"
+                    ));
+                    drop(response);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return response
+                    .error_for_status()
+                    .map_err(reqwest::Error::without_url)
+                    .with_context(|| {
+                        format!(
+                            "fetch official release from {host} via {route} (attempt {}/{})",
+                            attempt + 1,
+                            METADATA_MAX_ATTEMPTS
+                        )
+                    });
+            }
+            Err(error) => {
+                if !use_direct && transport.direct_metadata.is_some() && error.is_connect() {
+                    use_direct = true;
+                }
+                last_error = Some(anyhow::Error::from(error).context(format!(
+                    "fetch official release from {host} via {route} (attempt {}/{})",
+                    attempt + 1,
+                    METADATA_MAX_ATTEMPTS
+                )));
+                if attempt + 1 < METADATA_MAX_ATTEMPTS {
+                    tokio::time::sleep(retry_delay(attempt, None, retry_base_ms)).await;
+                }
+            }
+        }
     }
-    Ok(response)
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("fetch official release from {host} failed")))
 }
 
 fn retry_anonymously(url: &Url, implicit_token: bool, status: reqwest::StatusCode) -> bool {
@@ -641,9 +986,33 @@ fn request(client: &Client, url: Url, token: Option<&str>) -> reqwest::RequestBu
     }
 }
 
-async fn get_bytes(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>> {
-    let response = response(client, url).await?;
-    release_body(response, limit).await
+async fn get_bytes(transport: &UpdateTransport, url: &str, limit: usize) -> Result<Vec<u8>> {
+    get_bytes_with_backoff(transport, url, limit, 500).await
+}
+
+async fn get_bytes_with_backoff(
+    transport: &UpdateTransport,
+    url: &str,
+    limit: usize,
+    retry_base_ms: u64,
+) -> Result<Vec<u8>> {
+    let mut last_error = None;
+    for attempt in 0..METADATA_MAX_ATTEMPTS {
+        let response = release_response_with_retry(transport, url, false, retry_base_ms).await?;
+        match release_body(response, limit).await {
+            Ok(body) => return Ok(body),
+            Err(error) => {
+                if error.to_string().contains("exceeds limit")
+                    || attempt + 1 >= METADATA_MAX_ATTEMPTS
+                {
+                    return Err(error);
+                }
+                last_error = Some(error);
+                tokio::time::sleep(retry_delay(attempt, None, retry_base_ms)).await;
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("read release response failed")))
 }
 
 async fn release_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -657,31 +1026,44 @@ async fn release_body(response: reqwest::Response, limit: usize) -> Result<Vec<u
     Ok(body)
 }
 
-async fn get_optional_bytes(client: &Client, url: &str, limit: usize) -> Result<Option<Vec<u8>>> {
-    let response = release_response(client, url)
-        .await
-        .context("fetch official release")?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
+async fn get_optional_bytes(
+    transport: &UpdateTransport,
+    url: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut last_error = None;
+    for attempt in 0..METADATA_MAX_ATTEMPTS {
+        let response = release_response_with_retry(transport, url, true, 500).await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        match release_body(response, limit).await {
+            Ok(body) => return Ok(Some(body)),
+            Err(error) => {
+                if error.to_string().contains("exceeds limit")
+                    || attempt + 1 >= METADATA_MAX_ATTEMPTS
+                {
+                    return Err(error);
+                }
+                last_error = Some(error);
+                tokio::time::sleep(retry_delay(attempt, None, 500)).await;
+            }
+        }
     }
-    let response = response
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)
-        .context("fetch official release")?;
-    release_body(response, limit).await.map(Some)
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("read optional release response failed")))
 }
 
 /// Download and verify the complete package, then atomically publish its directory.
 pub async fn stage(release: &Release, install_root: &Path) -> Result<PathBuf> {
     validate_release(release)?;
-    let client = client()?;
+    let transport = UpdateTransport::new().await?;
     ensure!(
-        tag_commit(&client, &release.tag).await? == release.source_commit,
+        tag_commit(&transport, &release.tag).await? == release.source_commit,
         "release tag changed since update check"
     );
     let name = format!("vibeface-{}-{}", release.version, release.target);
     let archive_name = format!("{name}.tar.gz");
-    let checksum = get_bytes(&client, &release.checksum_url, 4096).await?;
+    let checksum = get_bytes(&transport, &release.checksum_url, 4096).await?;
     let digest = checksum_digest(&checksum, &archive_name)?;
     let releases = install_root.join("releases");
     fs::create_dir_all(&releases)?;
@@ -691,7 +1073,7 @@ pub async fn stage(release: &Release, install_root: &Path) -> Result<PathBuf> {
     );
     let scratch = Scratch::create(&releases)?;
     let archive_path = scratch.0.join("archive.tar.gz");
-    download_archive(&client, release, &archive_path, &digest).await?;
+    download_archive(&transport, release, &archive_path, &digest).await?;
     let unpack_root = scratch.0.clone();
     let expected_name = name.clone();
     let package =
@@ -786,40 +1168,245 @@ fn checksum_digest(body: &[u8], expected_name: &str) -> Result<Vec<u8>> {
     hex::decode(digest).context("decode archive SHA256")
 }
 
+fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
+    let rest = header.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    let total = total.trim().parse::<u64>().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
+}
+
 async fn download_archive(
-    client: &Client,
+    transport: &UpdateTransport,
     release: &Release,
     path: &Path,
     expected: &[u8],
 ) -> Result<()> {
-    let mut response = response(client, &release.archive_url).await?;
+    download_archive_with_policy(
+        transport,
+        &release.archive_url,
+        release.archive_size,
+        path,
+        expected,
+        ARCHIVE_MAX_ATTEMPTS,
+        ARCHIVE_TOTAL_BUDGET,
+        1_000,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_archive_with_policy(
+    transport: &UpdateTransport,
+    archive_url: &str,
+    archive_size: u64,
+    path: &Path,
+    expected: &[u8],
+    max_attempts: usize,
+    total_budget: Duration,
+    retry_base_ms: u64,
+) -> Result<()> {
+    let url = Url::parse(archive_url)?;
+    ensure!(transport.url_allowed(&url), "update URL is not approved");
     ensure!(
-        response
-            .content_length()
-            .is_none_or(|size| size == release.archive_size),
-        "release archive length changed"
+        (1..=MAX_ARCHIVE).contains(&archive_size),
+        "release archive size exceeds limit"
     );
+    let host = url.host_str().unwrap_or("unknown");
     let mut file = tokio::fs::File::from_std(privatefs::create_new(path)?);
-    let mut size = 0_u64;
-    let mut digest = Sha256::new();
-    while let Some(chunk) = response.chunk().await? {
-        size += chunk.len() as u64;
-        ensure!(
-            size <= release.archive_size && size <= MAX_ARCHIVE,
-            "release archive exceeds declared size"
-        );
-        digest.update(&chunk);
-        file.write_all(&chunk).await?;
+    let mut downloaded = 0_u64;
+    let started = Instant::now();
+    let deadline = started + total_budget;
+    let mut use_direct = false;
+    let mut last_error: Option<anyhow::Error> = None;
+
+    for attempt in 0..max_attempts {
+        if downloaded == archive_size {
+            break;
+        }
+        if Instant::now() >= deadline {
+            last_error = Some(anyhow::anyhow!(
+                "release archive download exceeded time budget ({:.0}s, {downloaded}/{archive_size} bytes)",
+                started.elapsed().as_secs_f32()
+            ));
+            break;
+        }
+        let client = if use_direct {
+            transport
+                .direct_archive
+                .as_ref()
+                .unwrap_or(&transport.archive)
+        } else {
+            &transport.archive
+        };
+        let route = if use_direct { "direct" } else { transport.route };
+        let range = (downloaded > 0).then(|| format!("bytes={downloaded}-"));
+        let mut response = match send_once(client, &url, None, false, range).await {
+            Ok(response) => response,
+            Err(error) => {
+                if !use_direct && transport.direct_archive.is_some() && error.is_connect() {
+                    use_direct = true;
+                }
+                last_error = Some(anyhow::Error::from(error).context(format!(
+                    "download release archive from {host} via {route} (attempt {}/{}, {downloaded}/{archive_size} bytes)",
+                    attempt + 1,
+                    max_attempts
+                )));
+                if attempt + 1 < max_attempts {
+                    tokio::time::sleep(retry_delay(attempt, None, retry_base_ms)).await;
+                }
+                continue;
+            }
+        };
+
+        let status = response.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && downloaded > 0 {
+            file.set_len(0).await?;
+            file.seek(SeekFrom::Start(0)).await?;
+            downloaded = 0;
+            last_error = Some(anyhow::anyhow!(
+                "archive server returned HTTP 416; restarting from byte 0"
+            ));
+            if attempt + 1 < max_attempts {
+                tokio::time::sleep(retry_delay(attempt, Some(&response), retry_base_ms)).await;
+            }
+            continue;
+        }
+        if retryable_status(status) {
+            last_error = Some(anyhow::anyhow!(
+                "download release archive from {host} via {route} returned HTTP {status} (attempt {}/{}, {downloaded}/{archive_size} bytes)",
+                attempt + 1,
+                max_attempts
+            ));
+            if attempt + 1 < max_attempts {
+                let delay = retry_delay(attempt, Some(&response), retry_base_ms);
+                drop(response);
+                tokio::time::sleep(delay).await;
+            }
+            continue;
+        }
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            ensure!(
+                downloaded > 0,
+                "release archive returned unexpected 206 Partial Content"
+            );
+            let content_range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range)
+                .context("release archive partial response is missing a valid Content-Range")?;
+            ensure!(
+                content_range.0 == downloaded
+                    && content_range.2 == archive_size
+                    && content_range.1 + 1 == archive_size,
+                "release archive Content-Range does not match expected offset or size"
+            );
+            let remaining = archive_size - downloaded;
+            ensure!(
+                response
+                    .content_length()
+                    .is_none_or(|len| len == remaining),
+                "release archive partial length changed"
+            );
+        } else if status == reqwest::StatusCode::OK {
+            if downloaded > 0 {
+                file.set_len(0).await?;
+                file.seek(SeekFrom::Start(0)).await?;
+                downloaded = 0;
+            }
+            ensure!(
+                response
+                    .content_length()
+                    .is_none_or(|size| size == archive_size),
+                "release archive length changed"
+            );
+        } else {
+            return response
+                .error_for_status()
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| {
+                    format!(
+                        "download release archive from {host} via {route} (attempt {}/{})",
+                        attempt + 1,
+                        max_attempts
+                    )
+                })
+                .map(|_| ());
+        }
+
+        let mut stream_failed = false;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let next = downloaded
+                        .checked_add(chunk.len() as u64)
+                        .context("release archive size overflow")?;
+                    ensure!(
+                        next <= archive_size && next <= MAX_ARCHIVE,
+                        "release archive exceeds declared size"
+                    );
+                    file.write_all(&chunk).await?;
+                    downloaded = next;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let error = error.without_url();
+                    last_error = Some(anyhow::Error::from(error).context(format!(
+                        "read release archive from {host} via {route} (attempt {}/{}, {downloaded}/{archive_size} bytes)",
+                        attempt + 1,
+                        max_attempts
+                    )));
+                    stream_failed = true;
+                    break;
+                }
+            }
+        }
+        file.flush().await?;
+        if downloaded == archive_size {
+            break;
+        }
+        if !stream_failed {
+            last_error = Some(anyhow::anyhow!(
+                "release archive stream ended early from {host} via {route} ({downloaded}/{archive_size} bytes)"
+            ));
+        }
+        if attempt + 1 < max_attempts {
+            tokio::time::sleep(retry_delay(attempt, None, retry_base_ms)).await;
+        }
     }
+
+    if downloaded != archive_size {
+        return Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!(
+                "release archive was truncated ({downloaded}/{archive_size} bytes)"
+            )
+        }));
+    }
+    file.sync_all().await?;
+    drop(file);
+
+    let hash_path = path.to_path_buf();
+    let actual_digest = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let mut reader = File::open(&hash_path)?;
+        let mut digest = Sha256::new();
+        let mut buf = [0_u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        Ok(digest.finalize().to_vec())
+    })
+    .await??;
     ensure!(
-        size == release.archive_size,
-        "release archive was truncated"
-    );
-    ensure!(
-        digest.finalize().as_slice() == expected,
+        actual_digest.as_slice() == expected,
         "release archive SHA256 mismatch"
     );
-    file.sync_all().await?;
     Ok(())
 }
 
@@ -1653,7 +2240,13 @@ mod tests {
 
     #[test]
     fn optional_github_token_is_only_attached_to_the_api() {
-        let client = client().unwrap();
+        let client = build_client(
+            Some(METADATA_TOTAL_TIMEOUT),
+            METADATA_READ_TIMEOUT,
+            None,
+            true,
+        )
+        .unwrap();
         let api = request(
             &client,
             Url::parse("https://api.github.com/repos/leaperone/vibeface/releases").unwrap(),
@@ -2038,5 +2631,194 @@ printf 'local-token\n'"#,
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn scutil_proxy_parser_extracts_https_http_and_exceptions() {
+        let https_sample = r#"
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : 169.254/16
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy(https_sample),
+            Some(SystemProxy {
+                url: "http://127.0.0.1:7891".into(),
+                no_proxy: Some("*.local,169.254/16".into()),
+            })
+        );
+
+        let http_fallback = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 8888
+  HTTPProxy : ::1
+  HTTPSEnable : 0
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy(http_fallback),
+            Some(SystemProxy {
+                url: "http://[::1]:8888".into(),
+                no_proxy: None,
+            })
+        );
+
+        let disabled = r#"
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+}
+"#;
+        assert_eq!(parse_scutil_proxy(disabled), None);
+    }
+
+    #[test]
+    fn parse_content_range_validates_bounds() {
+        assert_eq!(parse_content_range("bytes 10-99/100"), Some((10, 99, 100)));
+        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, 0, 1)));
+        assert_eq!(parse_content_range("bytes 100-99/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+        assert_eq!(parse_content_range("items 0-10/100"), None);
+    }
+
+    #[tokio::test]
+    async fn resumable_archive_download_recovers_after_mid_stream_drop() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let payload: Vec<u8> = (0..16_384).map(|i| (i % 251) as u8).collect();
+        let expected = Sha256::digest(&payload).to_vec();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_payload = payload.clone();
+        let server_attempts = attempts.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = [0_u8; 2048];
+                let n = stream.read(&mut req).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                let step = server_attempts.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    // Send first 5000 bytes with full Content-Length, then drop connection early.
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&server_payload[..5000]).await;
+                    let _ = stream.shutdown().await;
+                } else if step == 1 {
+                    // Transient 503 before resuming.
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    assert!(
+                        req_str
+                            .to_ascii_lowercase()
+                            .contains("range: bytes=5000-"),
+                        "expected Range resume header, got: {req_str}"
+                    );
+                    let rest = &server_payload[5000..];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5000-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_payload.len() - 1,
+                        server_payload.len(),
+                        rest.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(rest).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "vibeface-release-resume-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let scratch = Scratch::create(&root).unwrap();
+        let path = scratch.0.join("archive.tar.gz");
+        let transport = UpdateTransport::for_loopback_test(Duration::from_secs(5)).unwrap();
+        download_archive_with_policy(
+            &transport,
+            &format!("http://{addr}/release.tar.gz"),
+            payload.len() as u64,
+            &path,
+            &expected,
+            5,
+            Duration::from_secs(30),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), payload);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        server.await.unwrap();
+        drop(scratch);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn metadata_retry_recovers_from_transient_503() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = [0_u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let step = server_attempts.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let transport = UpdateTransport::for_loopback_test(Duration::from_secs(5)).unwrap();
+        let body = get_bytes_with_backoff(&transport, &format!("http://{addr}/meta"), 1024, 10)
+            .await
+            .unwrap();
+        assert_eq!(body, b"ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
     }
 }

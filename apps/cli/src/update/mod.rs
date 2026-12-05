@@ -580,20 +580,31 @@ async fn act(options: Update, data: PathBuf) -> Result<()> {
 }
 
 async fn maintenance_commit(data: &Path) -> Result<()> {
-    let inspected = inspect(data, &core_binary()?).await?;
-    let response = maintenance::request(
-        &inspected.maintenance_socket,
-        vibeface_control::maintenance::MaintenanceCommand::Commit,
-    )
-    .await?;
-    ensure!(
-        matches!(
-            response,
-            vibeface_control::maintenance::MaintenanceResponse::Committed(_)
-        ),
-        "node activation was not committed"
-    );
-    Ok(())
+    let core = core_binary()?;
+    let mut last = None;
+    for attempt in 0..15 {
+        match inspect(data, &core).await {
+            Ok(inspected) => {
+                match maintenance::request(
+                    &inspected.maintenance_socket,
+                    vibeface_control::maintenance::MaintenanceCommand::Commit,
+                )
+                .await
+                {
+                    Ok(vibeface_control::maintenance::MaintenanceResponse::Committed(_)) => {
+                        return Ok(());
+                    }
+                    Ok(_) => bail!("node activation was not committed"),
+                    Err(error) => last = Some(error),
+                }
+            }
+            Err(error) => last = Some(error),
+        }
+        if attempt < 14 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("node activation was not committed")))
 }
 
 pub fn update_lock(data: &Path) -> Result<File> {
@@ -1404,7 +1415,11 @@ async fn healthy(data: &Path, package: &Path, device_id: &str) -> Result<()> {
         .timeout(Duration::from_secs(1))
         .build()?;
     let mut last = String::new();
-    for _ in 0..150 {
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_secs(45);
+    let mut attempts = 0_u32;
+    while attempts < 150 && std::time::Instant::now() < deadline {
+        attempts += 1;
         match inspect(data, &package.join(PROGRAMS[1])).await {
             Ok(inspected) => {
                 if inspected.status != NodeStatus::Running {
@@ -1493,7 +1508,10 @@ async fn healthy(data: &Path, package: &Path, device_id: &str) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    bail!("node failed its private health check: {last}")
+    bail!(
+        "node failed its private health check after {attempts} attempts ({:.1}s): {last}",
+        started.elapsed().as_secs_f32()
+    )
 }
 
 fn owned_directory(path: &Path) -> Result<()> {
