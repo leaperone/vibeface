@@ -147,6 +147,121 @@ impl SchedulePrecheck {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_worktree_copy_budget_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
+}
+
+fn default_worktree_copy_budget_entries() -> usize {
+    50_000
+}
+
+/// Validates a relative path used for worktree materialization (`shared_directories`, `copy_paths`,
+/// or `.worktreeinclude`). Rejects absolute paths, drive prefixes, traversal, `.git`, and globs.
+pub fn validate_relative_worktree_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "worktree path must not be empty");
+    ensure!(
+        trimmed.len() <= 512,
+        "worktree path exceeds maximum length (512 bytes)"
+    );
+    ensure!(
+        !trimmed.starts_with('/') && !trimmed.starts_with('\\'),
+        "worktree path must be relative: {trimmed:?}"
+    );
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        anyhow::bail!("worktree path must not include a Windows drive prefix: {trimmed:?}");
+    }
+    ensure!(
+        !trimmed.contains(['*', '?', '!', '[', ']']) && !trimmed.contains('\0'),
+        "worktree path must be a literal path without glob characters: {trimmed:?}"
+    );
+    let normalized = trimmed.replace('\\', "/");
+    let normalized = normalized.trim_end_matches('/');
+    ensure!(
+        !normalized.is_empty(),
+        "worktree path must not resolve to repository root"
+    );
+    for segment in normalized.split('/') {
+        ensure!(
+            !segment.is_empty() && segment != "." && segment != "..",
+            "worktree path contains invalid segment: {trimmed:?}"
+        );
+        ensure!(
+            !segment.eq_ignore_ascii_case(".git"),
+            "worktree path must not reference .git: {trimmed:?}"
+        );
+    }
+    Ok(normalized.to_owned())
+}
+
+/// Local worktree materialization settings for `isolation: "worktree"` dispatches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeConfig {
+    /// Gitignored directories shared into worktrees via symlink (Unix) / junction (Windows).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_directories: Vec<String>,
+    /// Additional gitignored literal relative paths CoW-cloned or copied into each worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_paths: Vec<String>,
+    /// Prefer zero-copy CoW clone (macOS same-volume APFS / Linux reflink) before budgeted copy.
+    #[serde(default = "default_true")]
+    pub cow_clone: bool,
+    /// Maximum bytes copied during non-CoW fallback materialization.
+    #[serde(default = "default_worktree_copy_budget_bytes")]
+    pub copy_budget_bytes: u64,
+    /// Maximum filesystem entries materialized per worktree.
+    #[serde(default = "default_worktree_copy_budget_entries")]
+    pub copy_budget_entries: usize,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            shared_directories: Vec::new(),
+            copy_paths: Vec::new(),
+            cow_clone: true,
+            copy_budget_bytes: default_worktree_copy_budget_bytes(),
+            copy_budget_entries: default_worktree_copy_budget_entries(),
+        }
+    }
+}
+
+impl WorktreeConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.shared_directories.len() <= 100,
+            "worktree.shared_directories supports at most 100 entries"
+        );
+        ensure!(
+            self.copy_paths.len() <= 1000,
+            "worktree.copy_paths supports at most 1000 entries"
+        );
+        for path in &self.shared_directories {
+            validate_relative_worktree_path(path)?;
+        }
+        for path in &self.copy_paths {
+            validate_relative_worktree_path(path)?;
+        }
+        ensure!(
+            self.copy_budget_bytes <= 16 * 1024 * 1024 * 1024,
+            "worktree.copy_budget_bytes must be at most 16 GiB"
+        );
+        ensure!(
+            self.copy_budget_entries <= 500_000,
+            "worktree.copy_budget_entries must be at most 500000"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -179,6 +294,9 @@ pub struct Config {
     /// Local-only zero-token precheck commands keyed by schedule_id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub schedule_prechecks: std::collections::BTreeMap<String, SchedulePrecheck>,
+    /// Local worktree dependency sharing & CoW materialization settings.
+    #[serde(default)]
+    pub worktree: WorktreeConfig,
     /// Which local providers are on and the roles each serves.
     #[serde(default)]
     pub providers: crate::providers::Providers,
@@ -218,6 +336,7 @@ impl Config {
             scheduling: Default::default(),
             triage: Default::default(),
             schedule_prechecks: Default::default(),
+            worktree: Default::default(),
             providers: Default::default(),
             provider_env: Default::default(),
             codex_config: None,
@@ -298,6 +417,7 @@ impl Config {
             );
             precheck.validate()?;
         }
+        self.worktree.validate()?;
         self.providers.validate(
             self.manager
                 .as_ref()

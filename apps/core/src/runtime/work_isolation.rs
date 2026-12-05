@@ -7,6 +7,487 @@ use crate::store::admission::AdmissionRejected;
 
 /// A checkout of a large repository takes a while; past this the dispatch fails instead.
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
+const MAX_WORKTREE_INCLUDE_BYTES: u64 = 256 * 1024;
+const MAX_WORKTREE_INCLUDE_ENTRIES: usize = 1_000;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct WorktreeRemovalPreflight {
+    pub work_id: String,
+    pub worktree: PathBuf,
+    pub liveness: ProcessLiveness,
+    pub dirty_entries: Vec<String>,
+    pub managed_links: Vec<String>,
+    pub safe_to_remove: bool,
+    pub blockers: Vec<String>,
+}
+
+fn worktree_links_file(data_dir: &Path, work_id: &str) -> PathBuf {
+    worktrees_dir(data_dir).join(format!("{work_id}.links"))
+}
+
+fn read_worktree_include(repository: &Path) -> Vec<String> {
+    let path = repository.join(WORKTREE_INCLUDE_FILE);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_WORKTREE_INCLUDE_BYTES {
+        tracing::warn!(
+            event = "work.worktreeinclude_skipped",
+            len = meta.len(),
+            is_file = meta.file_type().is_file(),
+            "skipping .worktreeinclude because it is not a regular file within 256 KiB"
+        );
+        return Vec::new();
+    }
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if entries.len() >= MAX_WORKTREE_INCLUDE_ENTRIES {
+            tracing::warn!(
+                event = "work.worktreeinclude_truncated",
+                limit = MAX_WORKTREE_INCLUDE_ENTRIES,
+                ".worktreeinclude exceeded maximum entry limit"
+            );
+            break;
+        }
+        match config::validate_relative_worktree_path(trimmed) {
+            Ok(valid) => entries.push(valid),
+            Err(error) => tracing::warn!(
+                event = "work.worktreeinclude_invalid_entry",
+                entry = trimmed,
+                %error,
+                "skipping invalid .worktreeinclude entry"
+            ),
+        }
+    }
+    entries
+}
+
+async fn is_git_ignored(repository: &Path, relative_path: &str) -> bool {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(repository)
+        .args(["check-ignore", "--quiet", "--", relative_path])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+fn canonical_inside_repo(repo_canonical: &Path, candidate: &Path) -> Option<PathBuf> {
+    let resolved = candidate.canonicalize().ok()?;
+    resolved.starts_with(repo_canonical).then_some(resolved)
+}
+
+fn create_dir_link(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(src, dst)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn same_apfs_volume(src: &Path, dst_parent: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let (Ok(src_meta), Ok(dst_meta)) = (std::fs::metadata(src), std::fs::metadata(dst_parent))
+    else {
+        return false;
+    };
+    if src_meta.dev() != dst_meta.dev() {
+        return false;
+    }
+    static APFS_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, bool>>> =
+        std::sync::OnceLock::new();
+    let cache = APFS_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let dev = src_meta.dev();
+    if let Some(&cached) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&dev)
+    {
+        return cached;
+    }
+    let is_apfs = async {
+        let df_out = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new("/bin/df")
+                .args(["-P"])
+                .arg(src)
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !df_out.status.success() {
+            return Some(false);
+        }
+        let stdout = String::from_utf8_lossy(&df_out.stdout);
+        let device = stdout.lines().nth(1)?.split_whitespace().next()?;
+        let info_out = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new("/usr/sbin/diskutil")
+                .args(["info", device])
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !info_out.status.success() {
+            return Some(false);
+        }
+        let info = String::from_utf8_lossy(&info_out.stdout);
+        Some(info.lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            (lower.contains("type (bundle)") || lower.contains("file system personality"))
+                && lower.contains("apfs")
+        }))
+    }
+    .await
+    .unwrap_or(false);
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(dev, is_apfs);
+    is_apfs
+}
+
+#[cfg(target_os = "macos")]
+async fn try_cow_clone(src: &Path, dst: &Path, is_dir: bool) -> bool {
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() || !same_apfs_volume(src, parent).await {
+        return false;
+    }
+    if is_dir {
+        if std::fs::create_dir(dst).is_err() {
+            return false;
+        }
+        let mut src_dot = src.as_os_str().to_os_string();
+        src_dot.push("/.");
+        let ok = matches!(
+            tokio::time::timeout(
+                GIT_TIMEOUT,
+                tokio::process::Command::new("/bin/cp")
+                    .args(["-n", "-c", "-R"])
+                    .arg(&src_dot)
+                    .arg(dst)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await,
+            Ok(Ok(status)) if status.success()
+        );
+        if !ok {
+            let _ = std::fs::remove_dir(dst);
+        }
+        ok
+    } else {
+        let temp = parent.join(format!(".vibeface-clone-{}", uuid::Uuid::new_v4().simple()));
+        let copied = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                tokio::process::Command::new("/bin/cp")
+                    .arg("-c")
+                    .arg(src)
+                    .arg(&temp)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await,
+            Ok(Ok(status)) if status.success()
+        );
+        let linked = copied && std::fs::hard_link(&temp, dst).is_ok();
+        let _ = std::fs::remove_file(&temp);
+        linked
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn try_cow_clone(src: &Path, dst: &Path, _is_dir: bool) -> bool {
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(
+            GIT_TIMEOUT,
+            tokio::process::Command::new("cp")
+                .args(["--reflink=always", "-R", "--no-clobber"])
+                .arg(src)
+                .arg(dst)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+async fn try_cow_clone(_src: &Path, _dst: &Path, _is_dir: bool) -> bool {
+    false
+}
+
+struct CopyBudget {
+    remaining_bytes: u64,
+    remaining_entries: usize,
+}
+
+fn budgeted_copy_entry(src: &Path, dst: &Path, budget: &mut CopyBudget) -> Result<()> {
+    ensure!(
+        budget.remaining_entries > 0,
+        "worktree materialization entry budget exceeded"
+    );
+    budget.remaining_entries -= 1;
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(src)?;
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, dst)?;
+        #[cfg(windows)]
+        {
+            if src.is_dir() {
+                std::os::windows::fs::symlink_dir(target, dst)?;
+            } else {
+                std::os::windows::fs::symlink_file(target, dst)?;
+            }
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            budgeted_copy_entry(&entry.path(), &dst.join(entry.file_name()), budget)?;
+        }
+        return Ok(());
+    }
+    let len = meta.len();
+    ensure!(
+        len <= budget.remaining_bytes,
+        "worktree materialization byte budget exceeded"
+    );
+    budget.remaining_bytes -= len;
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
+
+/// Materializes configured shared gitignored directories (symlinks) and `.worktreeinclude` /
+/// `copy_paths` (verified CoW clone or budgeted copy) into a newly created worktree.
+async fn materialize_worktree_dependencies(
+    repository: &Path,
+    worktree: &Path,
+    data_dir: &Path,
+    work_id: &str,
+    settings: &config::WorktreeConfig,
+) {
+    let Ok(repo_canonical) = repository.canonicalize() else {
+        return;
+    };
+    let mut managed_links = BTreeSet::new();
+    let mut materialized = BTreeSet::new();
+
+    // Layer 1: shared_directories — symlink / junction only, strictly gitignored directories.
+    for raw in &settings.shared_directories {
+        let Ok(rel) = config::validate_relative_worktree_path(raw) else {
+            continue;
+        };
+        if !materialized.insert(rel.clone()) {
+            continue;
+        }
+        let src = repository.join(&rel);
+        let dst = worktree.join(&rel);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        let Some(canonical_src) = canonical_inside_repo(&repo_canonical, &src) else {
+            continue;
+        };
+        if !canonical_src.is_dir() || !is_git_ignored(repository, &rel).await {
+            continue;
+        }
+        match create_dir_link(&canonical_src, &dst) {
+            Ok(()) => {
+                managed_links.insert(rel);
+            }
+            Err(error) => tracing::warn!(
+                event = "work.worktree_share_failed",
+                work_id,
+                path = rel,
+                %error,
+                "failed to link shared directory into worktree"
+            ),
+        }
+    }
+
+    if !managed_links.is_empty() {
+        let links_vec: Vec<String> = managed_links.into_iter().collect();
+        if let Ok(encoded) = serde_json::to_vec(&links_vec) {
+            let _ = config::private_write(&worktree_links_file(data_dir, work_id), &encoded);
+        }
+    }
+
+    // Layer 2: .worktreeinclude + config.worktree.copy_paths — verified CoW clone or budgeted copy.
+    let mut copy_candidates = read_worktree_include(repository);
+    for raw in &settings.copy_paths {
+        if let Ok(rel) = config::validate_relative_worktree_path(raw) {
+            copy_candidates.push(rel);
+        }
+    }
+    let mut budget = CopyBudget {
+        remaining_bytes: settings.copy_budget_bytes,
+        remaining_entries: settings.copy_budget_entries,
+    };
+    for rel in copy_candidates {
+        if !materialized.insert(rel.clone()) {
+            continue;
+        }
+        let src = repository.join(&rel);
+        let dst = worktree.join(&rel);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        let Some(canonical_src) = canonical_inside_repo(&repo_canonical, &src) else {
+            continue;
+        };
+        if !is_git_ignored(repository, &rel).await {
+            tracing::debug!(
+                event = "work.worktree_copy_not_ignored",
+                work_id,
+                path = rel,
+                "skipping non-gitignored path during worktree materialization"
+            );
+            continue;
+        }
+        let is_dir = canonical_src.is_dir();
+        if settings.cow_clone && try_cow_clone(&canonical_src, &dst, is_dir).await {
+            continue;
+        }
+        if let Err(error) = budgeted_copy_entry(&canonical_src, &dst, &mut budget) {
+            tracing::warn!(
+                event = "work.worktree_copy_failed",
+                work_id,
+                path = rel,
+                %error,
+                "failed to copy path into worktree"
+            );
+        }
+    }
+}
+
+fn load_managed_links(data_dir: &Path, work_id: &str) -> Vec<String> {
+    let path = worktree_links_file(data_dir, work_id);
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn is_verified_managed_symlink(
+    repo_canonical: &Path,
+    worktree: &Path,
+    rel: &str,
+) -> Option<PathBuf> {
+    let valid = config::validate_relative_worktree_path(rel).ok()?;
+    let target_path = worktree.join(&valid);
+    let meta = std::fs::symlink_metadata(&target_path).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    let resolved = target_path.canonicalize().ok()?;
+    resolved.starts_with(repo_canonical).then_some(target_path)
+}
+
+async fn git_dirty_entries(
+    worktree: &Path,
+    ignored_links: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(worktree)
+        .args([
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+        .await
+        .context("git status timed out during worktree preflight")?
+        .context("git status failed during worktree preflight")?;
+    ensure!(
+        output.status.success(),
+        "git status failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let mut dirty = Vec::new();
+    let mut records = output.stdout.split(|b| *b == 0);
+    while let Some(raw) = records.next() {
+        if raw.len() < 4 {
+            continue;
+        }
+        let status = &raw[..2];
+        let path = String::from_utf8_lossy(&raw[3..])
+            .trim_end_matches('/')
+            .to_owned();
+        // Renames/copies emit an extra NUL-terminated path record.
+        if status.contains(&b'R') || status.contains(&b'C') {
+            let _ = records.next();
+        }
+        if ignored_links.contains(&path) {
+            continue;
+        }
+        dirty.push(path);
+    }
+    Ok(dirty)
+}
 
 /// Runs `git -C dir args` and returns its standard output, or what git said went wrong.
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -114,6 +595,14 @@ impl Runtime {
                 "made a worktree for the work"
             );
         }
+        materialize_worktree_dependencies(
+            &repository,
+            &worktree,
+            &self.data_dir,
+            work_id,
+            &self.config.worktree,
+        )
+        .await;
         let cwd = worktree.join(prefix);
         // A directory with nothing committed in it is not in the new checkout.
         std::fs::create_dir_all(&cwd)?;
@@ -132,6 +621,134 @@ impl Runtime {
                 branch,
             },
         ))
+    }
+
+    /// Evaluates whether an isolated worktree can be safely removed:
+    /// 1. The associated work MUST have provably exited (`ProcessLiveness::Destroyed`); silence,
+    ///    timeouts, `Unverified`, or a business settlement while a local process is live all block.
+    /// 2. Checks `git status --porcelain -z --untracked-files=all --ignore-submodules=none`,
+    ///    excluding verified Node-managed shared symlinks.
+    pub async fn worktree_removal_preflight(
+        &self,
+        network: &str,
+        work_id: &str,
+    ) -> Result<WorktreeRemovalPreflight> {
+        let worktree = worktrees_dir(&self.data_dir).join(work_id);
+        let source_file = worktree_source_file(&self.data_dir, work_id);
+        ensure!(worktree.exists(), "worktree for {work_id} does not exist");
+        let source_text = std::fs::read_to_string(&source_file)
+            .with_context(|| format!("missing worktree source metadata for {work_id}"))?;
+        let repo_root = PathBuf::from(
+            git(Path::new(&source_text), &["rev-parse", "--show-toplevel"])
+                .await?
+                .trim(),
+        );
+        let repo_canonical = repo_root.canonicalize()?;
+
+        let net = network.to_owned();
+        let wid = work_id.to_owned();
+        let liveness = self
+            .store
+            .call("worktree.liveness", move |store| {
+                if let Some(run) = store.work_record(&wid)? {
+                    return Ok(run.liveness());
+                }
+                if let Some(work) = store.work(&net, &wid)? {
+                    return Ok(match work.outcome {
+                        Some(outcome) if outcome.is_provably_destroyed() => {
+                            ProcessLiveness::Destroyed
+                        }
+                        Some(WorkOutcome::Unverified) => ProcessLiveness::Unverified,
+                        None => ProcessLiveness::Live,
+                        _ => ProcessLiveness::Unverified,
+                    });
+                }
+                Ok(ProcessLiveness::Unverified)
+            })
+            .await?;
+
+        let mut blockers = Vec::new();
+        if liveness != ProcessLiveness::Destroyed {
+            blockers.push(format!(
+                "work {work_id} is not provably destroyed (liveness={liveness:?})"
+            ));
+        }
+        let managed_links: Vec<String> = load_managed_links(&self.data_dir, work_id)
+            .into_iter()
+            .filter(|rel| is_verified_managed_symlink(&repo_canonical, &worktree, rel).is_some())
+            .collect();
+        let ignored_set: BTreeSet<String> = managed_links.iter().cloned().collect();
+        let dirty_entries = git_dirty_entries(&worktree, &ignored_set).await?;
+        if !dirty_entries.is_empty() {
+            blockers.push(format!(
+                "worktree has {} uncommitted or untracked path(s)",
+                dirty_entries.len()
+            ));
+        }
+        let safe_to_remove = blockers.is_empty();
+        Ok(WorktreeRemovalPreflight {
+            work_id: work_id.to_owned(),
+            worktree,
+            liveness,
+            dirty_entries,
+            managed_links,
+            safe_to_remove,
+            blockers,
+        })
+    }
+
+    /// Removes an isolated worktree after passing destruction and cleanliness preflight.
+    /// Never removes a worktree whose work is not provably `Destroyed`, even if `force_dirty` is true.
+    pub async fn remove_worktree(
+        &self,
+        network: &str,
+        work_id: &str,
+        force_dirty: bool,
+    ) -> Result<WorktreeRemovalPreflight> {
+        let _lock = self
+            .peer_delivery_locks
+            .lock(&format!("worktree:{work_id}"))
+            .await;
+        let preflight = self.worktree_removal_preflight(network, work_id).await?;
+        ensure!(
+            preflight.liveness == ProcessLiveness::Destroyed,
+            "refusing to remove worktree for {work_id}: process is not provably destroyed ({:?})",
+            preflight.liveness
+        );
+        ensure!(
+            preflight.dirty_entries.is_empty() || force_dirty,
+            "refusing to remove dirty worktree for {work_id}: {}",
+            preflight.dirty_entries.join(", ")
+        );
+        let source_file = worktree_source_file(&self.data_dir, work_id);
+        let source_text = std::fs::read_to_string(&source_file)?;
+        let repo_root = PathBuf::from(
+            git(Path::new(&source_text), &["rev-parse", "--show-toplevel"])
+                .await?
+                .trim(),
+        );
+        let repo_canonical = repo_root.canonicalize()?;
+
+        // Unlink only verified managed symlinks before removing the worktree checkout.
+        for rel in &preflight.managed_links {
+            if let Some(link_path) =
+                is_verified_managed_symlink(&repo_canonical, &preflight.worktree, rel)
+            {
+                let _ = std::fs::remove_file(&link_path);
+            }
+        }
+        let wt_str = preflight
+            .worktree
+            .to_str()
+            .context("worktree path is not UTF-8")?;
+        if force_dirty {
+            git(&repo_root, &["worktree", "remove", "--force", wt_str]).await?;
+        } else {
+            git(&repo_root, &["worktree", "remove", wt_str]).await?;
+        }
+        let _ = std::fs::remove_file(&source_file);
+        let _ = std::fs::remove_file(worktree_links_file(&self.data_dir, work_id));
+        Ok(preflight)
     }
 }
 
@@ -367,6 +984,147 @@ mod tests {
             .await
             .expect_err("the work ID names another directory");
         assert!(format!("{other:#}").contains("changed: cwd"));
+        close(node, dir).await
+    }
+
+    #[tokio::test]
+    async fn worktree_materializes_shared_dirs_and_worktreeinclude_and_enforces_destroyed_removal()
+    -> Result<()> {
+        let (node, dir, repository, access, _trigger) = dispatching().await?;
+        let network = node
+            .store
+            .call("net", |store| store.network())
+            .await?
+            .unwrap();
+
+        // Set up .gitignore, shared ignored directory, .worktreeinclude ignored file, and a non-ignored file.
+        std::fs::write(repository.join(".gitignore"), "node_modules/\n.env.local\n")?;
+        std::fs::write(
+            repository.join(".worktreeinclude"),
+            "# local private env copy\n.env.local\ntracked.txt\n../escape\n.git/config\n",
+        )?;
+        std::fs::write(repository.join("tracked.txt"), "tracked")?;
+        fixture_git(
+            &repository,
+            &["add", ".gitignore", ".worktreeinclude", "tracked.txt"],
+        )?;
+        fixture_git(&repository, &["commit", "-m", "add ignore and include"])?;
+
+        std::fs::create_dir_all(repository.join("node_modules/pkg"))?;
+        std::fs::write(
+            repository.join("node_modules/pkg/index.js"),
+            "module.exports = 1;",
+        )?;
+        std::fs::write(repository.join(".env.local"), "LOCAL_FLAG=1\n")?;
+
+        // Configure shared_directories on the node's config via a fresh worktree call.
+        let mut custom_settings = node.config.worktree.clone();
+        custom_settings.shared_directories = vec!["node_modules".into()];
+
+        let result = node
+            .tool(
+                access.clone(),
+                "track_work",
+                json!({
+                    "cwd": repository,
+                    "isolation": "worktree",
+                    "call_ref": "mat-1",
+                    "title": "materialize",
+                    "prompt": "test"
+                }),
+            )
+            .await?;
+        let work_id = result["work_id"].as_str().context("work_id")?.to_owned();
+        let wt_path = PathBuf::from(
+            result["isolation"]["worktree"]
+                .as_str()
+                .context("worktree")?,
+        );
+
+        // Materialize shared_directories explicitly as well (testing Layer 1 + Layer 2 together).
+        materialize_worktree_dependencies(
+            &repository,
+            &wt_path,
+            &node.data_dir,
+            &work_id,
+            &custom_settings,
+        )
+        .await;
+
+        // .env.local was materialized via .worktreeinclude (independent copy/clone, not symlink).
+        let env_meta = std::fs::symlink_metadata(wt_path.join(".env.local"))?;
+        assert!(env_meta.is_file() && !env_meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(wt_path.join(".env.local"))?,
+            "LOCAL_FLAG=1\n"
+        );
+
+        // node_modules was materialized via shared_directories as a symlink.
+        let nm_meta = std::fs::symlink_metadata(wt_path.join("node_modules"))?;
+        assert!(nm_meta.file_type().is_symlink());
+
+        // Removal preflight MUST refuse while work is still Live (Accepted).
+        let live_preflight = node.worktree_removal_preflight(&network, &work_id).await?;
+        assert_eq!(live_preflight.liveness, ProcessLiveness::Live);
+        assert!(!live_preflight.safe_to_remove);
+        assert!(
+            node.remove_worktree(&network, &work_id, true)
+                .await
+                .is_err()
+        );
+
+        // Move work to Unverified -> MUST STILL refuse removal even with force_dirty=true!
+        node.signal_work(
+            &network,
+            &work_id,
+            crate::work::Signal::Concluded {
+                outcome: WorkOutcome::Unverified,
+                text: String::new(),
+                reason: Some("lost".into()),
+                failure: None,
+            },
+        )
+        .await?;
+        let unverified_preflight = node.worktree_removal_preflight(&network, &work_id).await?;
+        assert_eq!(unverified_preflight.liveness, ProcessLiveness::Unverified);
+        assert!(!unverified_preflight.safe_to_remove);
+        assert!(
+            node.remove_worktree(&network, &work_id, true)
+                .await
+                .is_err()
+        );
+
+        // Settle work cleanly as Completed (Destroyed) -> dirty worktree still blocked when force_dirty=false.
+        node.signal_work(
+            &network,
+            &work_id,
+            crate::work::Signal::Settled(WorkOutcome::Completed),
+        )
+        .await?;
+        std::fs::write(wt_path.join("untracked_edit.txt"), "dirty")?;
+        let dirty_preflight = node.worktree_removal_preflight(&network, &work_id).await?;
+        assert_eq!(dirty_preflight.liveness, ProcessLiveness::Destroyed);
+        assert!(
+            dirty_preflight
+                .dirty_entries
+                .contains(&"untracked_edit.txt".to_owned())
+        );
+        assert!(!dirty_preflight.safe_to_remove);
+        assert!(
+            node.remove_worktree(&network, &work_id, false)
+                .await
+                .is_err()
+        );
+
+        // Clean untracked file -> preflight passes even with managed node_modules symlink & .env.local present!
+        std::fs::remove_file(wt_path.join("untracked_edit.txt"))?;
+        let clean_preflight = node.worktree_removal_preflight(&network, &work_id).await?;
+        assert!(clean_preflight.safe_to_remove, "{clean_preflight:?}");
+        node.remove_worktree(&network, &work_id, false).await?;
+        assert!(!wt_path.exists());
+        // Main repo's shared node_modules directory MUST remain intact!
+        assert!(repository.join("node_modules/pkg/index.js").exists());
+
         close(node, dir).await
     }
 }

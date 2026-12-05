@@ -1490,6 +1490,34 @@ pub enum WorkStatus {
     Unverified,
 }
 
+/// Execution-process liveness, strictly separated from business settlement (`Settled`).
+///
+/// Silence, timeouts, or user business settlement never prove that an underlying worker process
+/// exited; only a proven exit (`Destroyed`) allows releasing exclusive local resources or removing
+/// an isolated worktree.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessLiveness {
+    /// Process or turn is still queued, starting, running, or interrupting.
+    Live,
+    /// Session turn ended cleanly but remains dormant/resumable until destroyed.
+    Ended,
+    /// Process exit has been observed and confirmed; resources may be released safely.
+    Destroyed,
+    /// Liveness could not be proven (disconnect, timeout, missing handle, or unverified exit).
+    Unverified,
+}
+
+impl WorkOutcome {
+    /// Returns true only when this outcome proves the execution ended concretely, never for `Unverified`.
+    pub fn is_provably_destroyed(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Interrupted | Self::Rejected
+        )
+    }
+}
+
 impl WorkStatus {
     pub fn of(kind: WorkKind, phase: Option<WorkPhase>, outcome: Option<WorkOutcome>) -> Self {
         match (outcome, phase) {
