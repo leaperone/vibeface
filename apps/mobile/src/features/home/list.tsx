@@ -80,7 +80,8 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
         { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: <Badge count={unreadTotal} />, accessibilityLabel: unreadTotal ? `消息，${unreadTotal} 条未读` : undefined },
         { href: '/settings', label: '设置', icon: Settings, selected: active('/settings'), notice: settingsAttention.recovery ? <Icon as={ShieldAlert} className="size-5 text-danger" /> : <Badge count={settingsAttention.count} />, accessibilityLabel: settingsAttention.recovery ? `设置，${recoveryCopy.pending}` : settingsAttention.count ? `设置，${settingsAttention.count} 项待处理` : undefined },
       ]} />
-    </> : <RecoveryBanner className="mx-1 mb-2 mt-1" />}
+    </> : null}
+    {!active('/settings') ? <RecoveryBanner className="mx-1 mb-2 mt-1" /> : null}
     {empty === 'unreachable' && !bots.length ? null : <OfflineBar className="mx-1 mb-2 mt-1" />}
     <WriteStateBar className="mx-1 mb-2 mt-1" />
     {shared?.error ? <View className="mx-1 mb-2 gap-1">

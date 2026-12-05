@@ -122,7 +122,7 @@ function CurrentRecoveryFile() {
 
 /** 安全 in one group, as on the web: management devices, a waiting recovery (also after 是我 hid it), the recovery file and password. */
 function SecurityStatus({ toDevices, toTop }: { toDevices(): void; toTop(): void }) {
-  const { directory, recoverySince, nodeClockOffset } = useDevice()
+  const { directory, pendingRecovery, recoverySince, nodeClockOffset } = useDevice()
   const managers = directory?.members.filter((member) => member.manage).length ?? 0
   const pending = directory?.pending
   const tabular = { fontVariant: ['tabular-nums' as const] }
@@ -135,7 +135,7 @@ function SecurityStatus({ toDevices, toTop }: { toDevices(): void; toTop(): void
         <Icon as={ChevronUp} className="text-muted" />
       </View>
     </SettingsRow>
-    {pending ? <SettingsRow onPress={toTop} icon={ShieldAlert} tone="danger" label={securityCopy.recovery}>
+    {pending ? <SettingsRow onPress={pendingRecovery ? toTop : undefined} icon={ShieldAlert} tone="danger" label={securityCopy.recovery}>
       <Text className="text-sm text-danger" style={tabular}>{securityCopy.recoveryIn(pending.effective_at_ms - nodeClockOffset)}</Text>
     </SettingsRow> : <SettingsRow icon={ShieldCheck} label={securityCopy.recovery}><Text className="text-sm text-muted">{securityCopy.noRecovery}</Text></SettingsRow>}</> : null}
     <CurrentRecoveryFile />
