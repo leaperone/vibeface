@@ -604,10 +604,12 @@ async fn subscribe_connection(
         }
     });
     let answer = connection.call("subscribe", replay_state.params()).await?;
+    let replay_metadata = answer.get("replay").and_then(Value::as_str);
     let replay = Replay::parse(&answer["replay"]);
+    replay_state.commit_generation(generation);
     replay_state.settle(generation, replay, &answer);
-    // Missing or unknown replay metadata requires a full resync for older Nodes.
-    if replay == Replay::Resync {
+    // Compatibility marker is only needed when replay metadata is missing or unknown.
+    if replay_metadata.is_none_or(|value| !matches!(value, "events" | "none" | "resync")) {
         replay_state.mark_resync(generation);
     }
     Ok((events, generation_name))
@@ -715,6 +717,7 @@ pub struct Client {
     generations: Arc<ClientGenerations>,
     events: broadcast::Sender<ClientEvent>,
     initial_events: Arc<Mutex<Option<broadcast::Receiver<ClientEvent>>>>,
+    replay: Arc<ReplayState>,
     generation: String,
     writes: Arc<Semaphore>,
     decision_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
@@ -753,6 +756,7 @@ impl Client {
             Arc::new(Semaphore::new(8)),
             Arc::new(Mutex::new(BTreeMap::new())),
             Arc::new(ClientGenerations::default()),
+            Arc::new(ReplayState::default()),
         )
         .await
     }
@@ -861,6 +865,7 @@ impl Client {
             generations,
             events,
             initial_events: Arc::new(Mutex::new(Some(receiver))),
+            replay: Arc::new(ReplayState::default()),
             generation: uuid::Uuid::new_v4().to_string(),
             writes,
             decision_tokens,
@@ -998,6 +1003,7 @@ impl Client {
             proof,
         })
     }
+    #[allow(clippy::too_many_arguments)]
     async fn attach(
         key: Arc<ClientKey>,
         endpoint: Endpoint,
@@ -1006,6 +1012,7 @@ impl Client {
         writes: Arc<Semaphore>,
         decision_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
         generations: Arc<ClientGenerations>,
+        replay_state: Arc<ReplayState>,
     ) -> Result<Self> {
         let AuthenticatedSession {
             connection,
@@ -1014,10 +1021,11 @@ impl Client {
         } = session;
         let network = proof.network_id.clone();
         let (events, receiver) = broadcast::channel(128);
-        let state = Arc::new(ReplayState::default());
-        let generation_id = state.next_generation();
+        let state = replay_state.clone();
+        let generation_id = state.reserve_generation();
         let (events, generation) =
-            subscribe_connection(&connection, &network, state, events, generation_id).await?;
+            subscribe_connection(&connection, &network, state.clone(), events, generation_id)
+                .await?;
         let write_state = connection.call("write_state", json!({})).await?;
         let gate = WriteGate::from_response(&write_state)?;
         let write_gate = generations.write_gates.for_target(&proof.target_node)?;
@@ -1038,6 +1046,7 @@ impl Client {
             generations,
             events,
             initial_events: Arc::new(Mutex::new(Some(receiver))),
+            replay: state,
             generation,
             writes,
             decision_tokens,
@@ -1071,6 +1080,11 @@ impl Client {
             session.proof.network_id == self.network,
             "reconnect cannot switch outbox networks"
         );
+        let replay_state = if session.proof.network_id == self.network {
+            self.replay.clone()
+        } else {
+            Arc::new(ReplayState::default())
+        };
         let next = Self::attach(
             self.key.clone(),
             endpoint,
@@ -1079,6 +1093,7 @@ impl Client {
             self.writes.clone(),
             self.decision_tokens.clone(),
             self.generations.clone(),
+            replay_state,
         )
         .await?;
         self.close();
@@ -1169,11 +1184,20 @@ impl Client {
         self.key.device_id()
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ClientEvent> {
-        self.initial_events
+        let receiver = self
+            .initial_events
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
-            .unwrap_or_else(|| self.events.subscribe())
+            .unwrap_or_else(|| self.events.subscribe());
+        if self.replay.take_resync() {
+            let _ = self.events.send(ClientEvent {
+                generation: self.generation.clone(),
+                network_id: self.network.clone(),
+                payload: json!({"type":"resync_required"}),
+            });
+        }
+        receiver
     }
     async fn stored<T: Send + 'static>(
         &self,

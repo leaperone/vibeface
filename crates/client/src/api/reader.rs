@@ -21,7 +21,7 @@ impl ClientReader {
         let connection = session.connection;
         let replay = Arc::new(ReplayState::default());
         let (events, receiver) = broadcast::channel(128);
-        let generation_id = replay.next_generation();
+        let generation_id = replay.reserve_generation();
         let (events, generation) =
             subscribe_connection(&connection, &network, replay.clone(), events, generation_id)
                 .await?;
@@ -75,7 +75,7 @@ impl ClientReader {
             Arc::new(ReplayState::default())
         };
         let (events, receiver) = broadcast::channel(128);
-        let generation_id = replay.next_generation();
+        let generation_id = replay.reserve_generation();
         let (events, generation) = subscribe_connection(
             &session.connection,
             &next_network,

@@ -1,8 +1,5 @@
 use serde_json::{Map, Value, json};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Mutex;
 
 /// Highest event sequence observed from each author.
 pub type Vector = Map<String, Value>;
@@ -14,6 +11,7 @@ pub enum Replay {
     Events,
     Resync,
     None,
+    Missing,
 }
 
 impl Replay {
@@ -23,7 +21,7 @@ impl Replay {
             Some("events") => Self::Events,
             Some("none") => Self::None,
             Some("resync") => Self::Resync,
-            _ => Self::Resync,
+            _ => Self::Missing,
         }
     }
 }
@@ -68,7 +66,7 @@ fn absorb(seen: &mut Vector, vector: &Value) {
 
 /// Apply the subscribe answer's vector unless events are being replayed.
 pub fn settle(seen: &mut Vector, replay: Replay, vector: &Value) {
-    if replay != Replay::Events {
+    if !matches!(replay, Replay::Events) {
         absorb(seen, vector);
     }
 }
@@ -159,77 +157,74 @@ pub fn read_finished(state: ReadState) -> bool {
 /// State shared by reader generations that stay on one personal network.
 #[derive(Debug, Default)]
 pub(crate) struct ReplayState {
-    vector: Mutex<Vector>,
-    notices: Mutex<Option<Notices>>,
-    resync_pending: AtomicBool,
-    generation: std::sync::atomic::AtomicU64,
+    state: Mutex<ReplaySnapshot>,
+}
+
+#[derive(Debug, Default)]
+struct ReplaySnapshot {
+    vector: Vector,
+    notices: Option<Notices>,
+    generation: u64,
+    resync_pending: bool,
 }
 
 impl ReplayState {
     pub(crate) fn params(&self) -> Value {
-        let vector = self
-            .vector
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let notices = self
-            .notices
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        subscribe_params(&vector, notices.as_ref())
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        subscribe_params(&state.vector, state.notices.as_ref())
     }
 
+    pub(crate) fn reserve_generation(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.generation + 1
+    }
+
+    #[cfg(test)]
     pub(crate) fn next_generation(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        let generation = self.reserve_generation();
+        self.commit_generation(generation);
+        generation
     }
 
-    fn current(&self, generation: u64) -> bool {
-        self.generation.load(Ordering::Acquire) == generation
+    pub(crate) fn commit_generation(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.generation = generation;
     }
 
     pub(crate) fn absorb_push(&self, generation: u64, payload: &Value) {
-        if !self.current(generation) {
+        let payload = payload.get("payload").unwrap_or(payload);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.generation != generation {
             return;
         }
-        let payload = payload.get("payload").unwrap_or(payload);
-        let mut vector = self
-            .vector
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        absorb_push(&mut vector, payload);
-        drop(vector);
-        self.note(payload.get("notices").unwrap_or(&Value::Null));
+        absorb_push(&mut state.vector, payload);
+        state.notices = note_notices(
+            state.notices.as_ref(),
+            payload.get("notices").unwrap_or(&Value::Null),
+        );
     }
 
     pub(crate) fn settle(&self, generation: u64, replay: Replay, answer: &Value) {
-        if !self.current(generation) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.generation != generation {
             return;
         }
-        let mut vector = self
-            .vector
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        settle(&mut vector, replay, &answer["vector"]);
-        drop(vector);
-        self.note(&answer["notices"]);
+        settle(&mut state.vector, replay, &answer["vector"]);
+        state.notices = note_notices(state.notices.as_ref(), &answer["notices"]);
     }
 
     pub(crate) fn mark_resync(&self, generation: u64) {
-        if !self.current(generation) {
-            return;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.generation == generation {
+            state.resync_pending = true;
         }
-        self.resync_pending.store(true, Ordering::Release);
     }
 
     pub(crate) fn take_resync(&self) -> bool {
-        self.resync_pending.swap(false, Ordering::AcqRel)
-    }
-
-    fn note(&self, value: &Value) {
-        let mut notices = self
-            .notices
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        *notices = note_notices(notices.as_ref(), value);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let pending = state.resync_pending;
+        state.resync_pending = false;
+        pending
     }
 }
 

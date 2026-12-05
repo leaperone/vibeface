@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -162,19 +162,25 @@ struct Pending {
 #[derive(Clone)]
 pub struct Connection {
     requests: mpsc::Sender<Request>,
+    probe_requests: mpsc::Sender<Request>,
     pending: Arc<AtomicUsize>,
+    probe_waiting: Arc<AtomicBool>,
     pushes: broadcast::Sender<Value>,
     shutdown: watch::Sender<bool>,
 }
 impl Connection {
     pub(crate) fn disconnected() -> Self {
         let (requests, receiver) = mpsc::channel(LIMIT);
+        let (probe_requests, probe_receiver) = mpsc::channel(1);
         drop(receiver);
+        drop(probe_receiver);
         let (pushes, _) = broadcast::channel(128);
         let (shutdown, _) = watch::channel(true);
         Self {
             requests,
+            probe_requests,
             pending: Arc::new(AtomicUsize::new(0)),
+            probe_waiting: Arc::new(AtomicBool::new(false)),
             pushes,
             shutdown,
         }
@@ -292,7 +298,9 @@ impl Connection {
     }
     fn spawn(transport: Transport, channel: Channel) -> Self {
         let (requests, incoming) = mpsc::channel(LIMIT);
+        let (probe_requests, probe_incoming) = mpsc::channel(1);
         let pending = Arc::new(AtomicUsize::new(0));
+        let probe_waiting = Arc::new(AtomicBool::new(false));
         let (pushes, _) = broadcast::channel(128);
         let (shutdown, stop) = watch::channel(false);
         let (frames_tx, frames) = mpsc::channel(16);
@@ -302,13 +310,27 @@ impl Connection {
         });
         let events = pushes.clone();
         let run_pending = pending.clone();
+        let run_probe_waiting = probe_waiting.clone();
         tokio::spawn(async move {
-            run(incoming, frames, writer, channel, events, stop, run_pending).await;
+            run(
+                incoming,
+                probe_incoming,
+                frames,
+                writer,
+                channel,
+                events,
+                stop,
+                run_pending,
+                run_probe_waiting,
+            )
+            .await;
             reader_task.abort();
         });
         Self {
             requests,
+            probe_requests,
             pending,
+            probe_waiting,
             pushes,
             shutdown,
         }
@@ -341,11 +363,16 @@ impl Connection {
             Ok(bytes) => bytes,
             Err(_) => return ProbeOutcome::Busy,
         };
-        if self.pending.load(Ordering::Acquire) >= LIMIT {
+        if self.pending.load(Ordering::Acquire) >= LIMIT
+            || self
+                .probe_waiting
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
             return ProbeOutcome::Busy;
         }
         let (reply, response) = oneshot::channel();
-        match self.requests.try_send(Request {
+        match self.probe_requests.try_send(Request {
             id: id.clone(),
             bytes,
             reply,
@@ -353,18 +380,32 @@ impl Connection {
             probe: true,
         }) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => return ProbeOutcome::Busy,
-            Err(mpsc::error::TrySendError::Closed(_)) => return ProbeOutcome::Dead,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.probe_waiting.store(false, Ordering::Release);
+                return ProbeOutcome::Busy;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.probe_waiting.store(false, Ordering::Release);
+                return ProbeOutcome::Dead;
+            }
         }
         match tokio::time::timeout(PROBE_TIMEOUT, response).await {
-            Ok(Ok(Ok(_))) => ProbeOutcome::Alive,
+            Ok(Ok(Ok(_))) => {
+                self.probe_waiting.store(false, Ordering::Release);
+                ProbeOutcome::Alive
+            }
             Ok(Ok(Err(error))) if transport_failure(&error) => {
                 self.close();
+                self.probe_waiting.store(false, Ordering::Release);
                 ProbeOutcome::Dead
             }
-            Ok(Ok(Err(_))) => ProbeOutcome::Busy,
+            Ok(Ok(Err(_))) => {
+                self.probe_waiting.store(false, Ordering::Release);
+                ProbeOutcome::Busy
+            }
             Ok(Err(_)) | Err(_) => {
                 self.close();
+                self.probe_waiting.store(false, Ordering::Release);
                 ProbeOutcome::Dead
             }
         }
@@ -408,14 +449,17 @@ impl Connection {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     mut requests: mpsc::Receiver<Request>,
+    mut probe_requests: mpsc::Receiver<Request>,
     mut frames: mpsc::Receiver<Result<Message>>,
     mut writer: Writer,
     mut channel: Channel,
     pushes: broadcast::Sender<Value>,
     mut shutdown: watch::Receiver<bool>,
     pending_count: Arc<AtomicUsize>,
+    probe_waiting: Arc<AtomicBool>,
 ) {
     let mut pending: HashMap<String, Pending> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -449,6 +493,23 @@ async fn run(
                     pending_count.fetch_add(1, Ordering::AcqRel);
                     for record in records { tokio::time::timeout(Duration::from_secs(10), writer.send(record)).await.context("write timed out; outcome unknown")??; }
                 }
+                request = probe_requests.recv() => {
+                    let Some(request) = request else { continue; };
+                    if request.reply.is_closed() { continue; }
+                    if pending.len() >= LIMIT {
+                        probe_waiting.store(false, Ordering::Release);
+                        let _ = request.reply.send(Err(anyhow::anyhow!("probe busy")));
+                        continue;
+                    }
+                    let records = channel.seal_message(&request.bytes)?;
+                    let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+                    pending.insert(request.id, Pending { reply: request.reply, deadline });
+                    pending_count.fetch_add(1, Ordering::AcqRel);
+                    for record in records {
+                        tokio::time::timeout(Duration::from_secs(10), writer.send(record))
+                            .await.context("write timed out; outcome unknown")??;
+                    }
+                }
                 frame = frames.recv() => {
                     let frame = frame.ok_or(Disconnected)??;
                     last_frame_at = tokio::time::Instant::now();
@@ -460,6 +521,7 @@ async fn run(
                             if let Some(id) = value["id"].as_str() {
                                 if probe_id.as_deref() == Some(id) {
                                     probe_id = None;
+                                    probe_waiting.store(false, Ordering::Release);
                                 }
                                 if let Some(request) = pending.remove(id) {
                                     pending_count.fetch_sub(1, Ordering::AcqRel);
@@ -491,6 +553,9 @@ async fn run(
                     if probe_id.is_none()
                         && now.duration_since(last_frame_at) >= HEARTBEAT_PROBE_IDLE
                         && pending.len() < LIMIT
+                        && probe_waiting
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
                     {
                         let id = uuid::Uuid::new_v4().to_string();
                         let bytes = serde_json::to_vec(&json!({"id":id,"method":"info","params":{}}))?;
@@ -754,7 +819,9 @@ mod admission_tests {
         let (shutdown, _) = watch::channel(false);
         let connection = Connection {
             requests: requests.clone(),
+            probe_requests: mpsc::channel(1).0,
             pending: Arc::new(AtomicUsize::new(0)),
+            probe_waiting: Arc::new(AtomicBool::new(false)),
             pushes,
             shutdown,
         };
@@ -800,6 +867,34 @@ mod admission_tests {
         );
         assert_eq!(starts.load(Ordering::SeqCst), 0);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_reports_busy_when_its_admission_queue_is_full() {
+        let (requests, _request_queue) = mpsc::channel(1);
+        let (probe_requests, _probe_queue) = mpsc::channel(1);
+        let (pushes, _) = broadcast::channel(1);
+        let (shutdown, _) = watch::channel(false);
+        let connection = Connection {
+            requests,
+            probe_requests: probe_requests.clone(),
+            pending: Arc::new(AtomicUsize::new(0)),
+            probe_waiting: Arc::new(AtomicBool::new(false)),
+            pushes,
+            shutdown,
+        };
+        let (reply, _) = oneshot::channel();
+        probe_requests
+            .send(Request {
+                id: "queued-probe".into(),
+                bytes: vec![],
+                reply,
+                before_write: None,
+                probe: true,
+            })
+            .await
+            .expect("probe queue accepts its first item");
+        assert_eq!(connection.probe().await, ProbeOutcome::Busy);
     }
     #[tokio::test]
     async fn refused_before_write_keeps_the_noise_stream_usable_without_sending_the_operation()
