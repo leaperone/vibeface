@@ -144,6 +144,43 @@ export function buildTaskDag(
   return { roots, flat, total, completed, running, waitingDependencies, waitingUser, percent }
 }
 
+/** Progress line for a task DAG, the same on web and mobile. */
+export function taskDagProgressSummary(dag: Pick<WorkspaceTaskDagSummary, "completed" | "total" | "running" | "waitingDependencies" | "waitingUser">): string {
+  return [
+    `已完成 ${dag.completed}/${dag.total}`,
+    dag.running > 0 ? `执行中 ${dag.running}` : null,
+    dag.waitingDependencies > 0 ? `等待依赖 ${dag.waitingDependencies}` : null,
+    dag.waitingUser > 0 ? `待确认 ${dag.waitingUser}` : null,
+  ].filter((part): part is string => part !== null).join(" · ")
+}
+
+/** Owner, device and provider under a DAG node title. Missing bot stays named, so a stale assignment still reads. */
+export function taskDagNodeSubtitle(input: { botName?: string; deviceName?: string; provider?: string }): string {
+  const parts = [input.botName ?? "所属 Bot 未加载"]
+  if (input.deviceName) parts.push(input.deviceName)
+  const provider = providerDisplayName(input.provider)
+  if (provider) parts.push(provider)
+  return parts.join(" · ")
+}
+
+type NamedBot = { bot_id: string; name: string }
+
+export function channelCoordinatorLine(coordinatorBotId: string, bots: readonly NamedBot[]): string {
+  return `默认协调 ${bots.find((bot) => bot.bot_id === coordinatorBotId)?.name ?? "Bot 未加载"}`
+}
+
+export function channelMemberRoster(members: readonly string[], bots: readonly NamedBot[]): string {
+  return members.map((id) => bots.find((bot) => bot.bot_id === id)?.name ?? id).join("、")
+}
+
+export function channelCoordinatorRoster(members: readonly string[], coordinatorBotId: string, bots: readonly NamedBot[]): string {
+  return `${channelMemberRoster(members, bots)} · ${channelCoordinatorLine(coordinatorBotId, bots)}`
+}
+
+export function channelBotCountLine(count: number, coordinatorBotId: string, bots: readonly NamedBot[]): string {
+  return `${count} 个 Bot · ${channelCoordinatorLine(coordinatorBotId, bots)}`
+}
+
 type InputStatusDescriptor = {
   label: string
   attention: boolean

@@ -35,6 +35,7 @@ import type { HistorySection, InputReceipt, InputOptions, InputTarget, ManagerJo
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
 import { botReadiness, inputText, parseArtifactPage, parseConversation, pendingChecks, parseNodes, parseCreateBot, parseBot, formatSize, attachmentName, signedOrder } from "@vibeface/client/workspace/model.ts"
 import { botCopy, folderLabels, folderSetup, placeChanges, projectChoices, projectKey, scheduleName, scheduleTrigger } from "@vibeface/client/workspace/bot-settings.ts"
+import * as botSettingsModule from "@vibeface/client/workspace/bot-settings.ts"
 import { awaitsAnswer, foldAnswers, ignoredAnswer, projectName, questionOpen, sharedProject, questionParts } from "@vibeface/client/workspace/questions.ts"
 import * as errors from "@vibeface/client/lib/errors.ts"
 import { joinDestination } from '@vibeface/client/identity/switch-network.ts'
@@ -2309,6 +2310,18 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     if (specifier === '@vibeface/client/workspace/model.ts') {
       const override = dependencies[specifier]
       return { ...workspaceModel, ...(typeof override === 'object' && override !== null ? override : {}) }
+    }
+    if (specifier === '@vibeface/client/workspace/questions.ts') {
+      const override = dependencies[specifier]
+      return { ...workspaceQuestions, ...(typeof override === 'object' && override !== null ? override : {}) }
+    }
+    if (specifier === '@vibeface/client/workspace/labels.ts') {
+      const override = dependencies[specifier]
+      return { ...taskLabels, ...(typeof override === 'object' && override !== null ? override : {}) }
+    }
+    if (specifier === '@vibeface/client/workspace/bot-settings.ts') {
+      const override = dependencies[specifier]
+      return { ...botSettingsModule, ...(typeof override === 'object' && override !== null ? override : {}) }
     }
     if (specifier === '@vibeface/client/workspace/presentation.ts') {
       const filename = fileURLToPath(new URL('../../../../../packages/client/src/workspace/presentation.ts', import.meta.url))

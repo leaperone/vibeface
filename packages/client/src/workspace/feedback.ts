@@ -25,3 +25,11 @@ export function feedbackMessage(source: FeedbackSource, conversationId: string, 
   if (!validFeedbackSource(source) || !text.trim()) throw new Error('请确认成果版本并填写反馈。')
   return `这是对已有成果的反馈，请先讨论反馈，不继续或重新执行原任务。\n反馈会话 ${conversationId}\n引用范围 ${source.scope_id}\n${feedbackReference(source)}\n\n我的反馈：\n${text.trim()}`
 }
+
+export const feedbackDraftKeptError = '反馈尚未保存，草稿已保留。'
+
+export function feedbackSavedStatus(botName: string, messageId: string | null): string {
+  return messageId
+    ? `反馈已保存在 ${botName} 的主聊天，送达状态请查看原消息。`
+    : `反馈已保存，但未取得消息位置；请打开 ${botName} 的主聊天查看是否送达。`
+}

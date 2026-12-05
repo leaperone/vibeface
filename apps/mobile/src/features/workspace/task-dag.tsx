@@ -1,6 +1,6 @@
 import { Link } from 'expo-router'
 import { Pressable, View } from 'react-native'
-import { buildTaskDag, providerDisplayName, workspaceTaskStateDescriptor, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
+import { buildTaskDag, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
 import type { WorkspaceTask } from '@vibeface/client/workspace/types.ts'
 import { Progress } from '@/components/arc/progress'
 import { Card } from '@/components/arc/surface'
@@ -26,9 +26,7 @@ function DagItemRow({ node, activeTaskId }: { node: WorkspaceTaskDagNode; active
         <Text className="text-xs text-secondary">{workspaceTaskStateDescriptor[node.task.state].label}</Text>
       </View>
       <Text className="text-xs text-muted">
-        {bot?.name ?? '所属 Bot 未加载'}
-        {device ? ` · ${device.name}` : ''}
-        {node.task.provider ? ` · ${providerDisplayName(node.task.provider)}` : ''}
+        {taskDagNodeSubtitle({ botName: bot?.name, deviceName: device?.name, provider: node.task.provider })}
       </Text>
       {node.dependencyTitles.length > 0 ? (
         <Text className="text-xs text-muted">依赖：{node.dependencyTitles.join('、')}</Text>
@@ -54,16 +52,10 @@ export function TaskDagSummary({
   const shared = useLive()
   const dag = buildTaskDag(tasks, shared?.workspaceState?.assignments ?? [], rootTaskId)
   if (!dag.total) return null
-  const summaryParts = [
-    `已完成 ${dag.completed}/${dag.total}`,
-    dag.running > 0 ? `执行中 ${dag.running}` : null,
-    dag.waitingDependencies > 0 ? `等待依赖 ${dag.waitingDependencies}` : null,
-    dag.waitingUser > 0 ? `待确认 ${dag.waitingUser}` : null,
-  ].filter(Boolean)
   return <Card className="gap-3">
     <View className="gap-1">
       <Progress value={dag.completed} max={dag.total} label={title} showValue />
-      <Text className="text-xs text-muted">{summaryParts.join(' · ')}</Text>
+      <Text className="text-xs text-muted">{taskDagProgressSummary(dag)}</Text>
     </View>
     <View className="gap-2">
       {dag.flat.map((node) => (

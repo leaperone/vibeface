@@ -2,7 +2,8 @@ import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseAnswer, parseConversation, parseOpenWorks, parsePrimary, parseQuestions, parseTriageSettings } from "./model.ts"
-import { answerBody, answerLabel, approvalNote, attentionLabel, awaitsAnswer, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionNoticeIds, declined, foldAnswers, heldApproval, openQuestions, placeByTime, projectName, questionInboxDismissible, questionInboxKey, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject, workApproval } from "./questions.ts"
+import { triageBudgetResetLine, triageBudgetUsageLine, triageEventQueueLine, triageUnknownEventsNote } from "./labels.ts"
+import { answerBody, answerLabel, approvalNote, attentionLabel, awaitsAnswer, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionFocusGoneInScope, questionFocusGoneInWork, questionFocusSyncPending, questionNoticeIds, declined, foldAnswers, heldApproval, openQuestions, placeByTime, projectName, questionInboxDismissible, questionInboxKey, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject, workApproval } from "./questions.ts"
 
 const about = { node: "worker", agent: "codex", session_id: "s", cwd: "/path/to/web/", summary: "改登录" }
 const row = (question_id: string, created_at_ms: number, extra: Record<string, unknown> = {}) => ({
@@ -157,6 +158,12 @@ test("questions go to the web, or to the web and Grok; nothing else", () => {
   assert.deepEqual(parseTriageSettings(settings("record")).status, status)
   assert.throws(() => parseTriageSettings({ ...settings("record"), status: { ...status, budget: { ...status.budget, paused_reason: "retry" } } }), /暂停原因无法识别/)
   assert.throws(() => parseTriageSettings({ ...settings("record"), status: { ...status, unknown_events: -1 } }), /数字不对/)
+  const parsed = parseTriageSettings(settings("record")).status
+  assert.equal(triageBudgetUsageLine(parsed.budget), "分诊今日已用 100 / 100 次")
+  assert.equal(triageBudgetResetLine(parsed.budget), `今日额度已用完，分诊暂停，${new Date(parsed.budget.retry_at_ms).toLocaleString("zh-CN")}后恢复。`)
+  assert.equal(triageBudgetResetLine({ ...parsed.budget, paused_reason: null }), `额度重置时间：${new Date(parsed.budget.retry_at_ms).toLocaleString("zh-CN")}。`)
+  assert.equal(triageEventQueueLine(parsed), "待审阅 2 · 审阅中 0 · 待确认 1")
+  assert.equal(triageUnknownEventsNote, "结果待确认的事件不会自动重试。")
 })
 
 test("an answer replaced by another side's says so instead of vanishing", () => {
@@ -266,6 +273,10 @@ test("ignoring many at once says first how many approvals it declines, then how 
   assert.equal(bulkIgnoreSummary({ ignored: 0, closed: 0, failed: 0 }), "没有需要忽略的问题。")
   assert.equal(browserTakeoverHint, "请在运行设备的浏览器中完成操作，确认结果后再回来回答。")
   assert.equal(bulkIgnoreConfirmAfterMs, 400)
+  assert.equal(questionFocusSyncPending, "最近记录尚未同步完，原问题状态待确认。")
+  assert.equal(questionFocusGoneInWork, "原问题已不在这个工作的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。")
+  assert.equal(questionFocusGoneInScope(true), "原问题已不在当前频道的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。")
+  assert.equal(questionFocusGoneInScope(false), "原问题已不在当前任务的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。")
   const notices = [
     { notification_id: "n1", kind: "question", focus: "question:q1" }, { notification_id: "n2", kind: "question", focus: "question:other" },
     { notification_id: "n3", kind: "manager_response", focus: "question:q1" }, { notification_id: "n4", kind: "question" },

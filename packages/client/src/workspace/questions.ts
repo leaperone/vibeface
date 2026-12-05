@@ -160,6 +160,13 @@ export function attentionLabel(question: Pick<Question, 'attention'>): string {
 /** Finish the takeover on the running device, then come back to the card. */
 export const browserTakeoverHint = '请在运行设备的浏览器中完成操作，确认结果后再回来回答。'
 
+/** Deep-link to a question that is not on screen yet: still catching up, or already gone from this work. */
+export const questionFocusSyncPending = "最近记录尚未同步完，原问题状态待确认。"
+export const questionFocusGoneInWork = "原问题已不在这个工作的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。"
+export function questionFocusGoneInScope(channel: boolean): string {
+  return `原问题已不在当前${channel ? "频道" : "任务"}的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。`
+}
+
 /**
  * The words around ignoring many questions at once: the button, its second press, and the consequence said beside it.
  * 忽略 declines an approval the Node still holds, so the person is told how many approvals are among them first.
