@@ -504,16 +504,9 @@ impl Runtime {
         let forwards = crate::client::Forwards::new(&config.forwarding);
         let identity = config::identity(dir)?;
         let have_wakeup = Arc::new(tokio::sync::Notify::new());
-        let fresh_db = !dir.join("node.sqlite3").exists();
         let bootstrap_path = dir.join("bootstrap.json");
         let mut store = StoreActor::open(dir.join("node.sqlite3"), process_lock, move |store| {
-            if fresh_db && !bootstrap_path.exists() && !store.has_network()? {
-                let capability = store.bootstrap_capability()?;
-                vibeface_bridge::platform::privatefs::create_durable(
-                    &bootstrap_path,
-                    &serde_json::to_vec(&capability)?,
-                )?;
-            }
+            store.ensure_bootstrap_capability_file(&bootstrap_path)?;
             store.recover_triage()?;
             Ok(())
         })
@@ -1845,8 +1838,35 @@ mod reset_state_tests {
                 store.verify_bootstrap_capability(&verified)
             })
             .await?;
-
         drop(runtime);
+
+        // Reopening is idempotent and keeps the exact same bootstrap.json.
+        let second = Runtime::open(&dir).await?;
+        assert_eq!(std::fs::read(dir.join("bootstrap.json"))?, bytes);
+        drop(second);
+
+        // Deleting bootstrap.json after capability issuance must never re-issue a second capability.
+        std::fs::remove_file(dir.join("bootstrap.json"))?;
+        let third = Runtime::open(&dir).await?;
+        assert!(!dir.join("bootstrap.json").exists());
+        drop(third);
+
+        // A dangling symlink at bootstrap.json fails closed without writing a capability hash.
+        std::fs::remove_file(dir.join("node.sqlite3"))?;
+        let _ = std::fs::remove_file(dir.join("node.sqlite3-wal"));
+        let _ = std::fs::remove_file(dir.join("node.sqlite3-shm"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("bootstrap.json"))?;
+            let error = Runtime::open(&dir).await.err().context("expected error")?;
+            assert!(error.to_string().contains("must not be a symlink"));
+            std::fs::remove_file(dir.join("bootstrap.json"))?;
+            // Because the symlink failure aborted before committing a hash, removing it recovers cleanly.
+            let recovered = Runtime::open(&dir).await?;
+            assert!(dir.join("bootstrap.json").is_file());
+            drop(recovered);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
