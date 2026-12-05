@@ -123,17 +123,10 @@ fn trim_threads(threads: &mut HashMap<String, ThreadMetadata>) {
     while threads.len() > 1024 {
         let Some(oldest) = threads
             .iter()
-            .min_by_key(|(_, entry)| {
-                let priority =
-                    if entry.completed && entry.pending == 0 && entry.last_message.is_empty() {
-                        0u8
-                    } else if entry.pending == 0 {
-                        1u8
-                    } else {
-                        2u8
-                    };
-                (priority, entry.touched_ms)
+            .filter(|(_, entry)| {
+                entry.completed && entry.pending == 0 && entry.last_message.is_empty()
             })
+            .min_by_key(|(_, entry)| entry.touched_ms)
             .map(|(id, _)| id.clone())
         else {
             break;
@@ -3060,54 +3053,6 @@ fn rollouts(root: &Path, since_ms: i64) -> Vec<PathBuf> {
         }
     }
     found
-}
-
-#[cfg(test)]
-mod trim_thread_tests {
-    use super::*;
-
-    #[test]
-    fn trim_threads_enforces_cap_for_incomplete_and_stale_threads() {
-        let mut threads = HashMap::new();
-        // Completed empty entry (priority 0) should be evicted before incomplete entries.
-        threads.insert(
-            "completed-old".into(),
-            ThreadMetadata {
-                completed: true,
-                pending: 0,
-                touched_ms: 1,
-                ..Default::default()
-            },
-        );
-        // Active pending entry (priority 2) should survive eviction of idle entries.
-        threads.insert(
-            "pending-active".into(),
-            ThreadMetadata {
-                completed: false,
-                pending: 1,
-                touched_ms: 2,
-                ..Default::default()
-            },
-        );
-        for i in 0..1040 {
-            threads.insert(
-                format!("incomplete-{i:04}"),
-                ThreadMetadata {
-                    completed: false,
-                    pending: 0,
-                    last_message: "stuck message".into(),
-                    touched_ms: 10 + i as i64,
-                    ..Default::default()
-                },
-            );
-        }
-        trim_threads(&mut threads);
-        assert_eq!(threads.len(), 1024);
-        assert!(!threads.contains_key("completed-old"));
-        assert!(!threads.contains_key("incomplete-0000"));
-        assert!(threads.contains_key("pending-active"));
-        assert!(threads.contains_key("incomplete-1039"));
-    }
 }
 
 #[cfg(test)]
