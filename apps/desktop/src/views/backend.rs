@@ -1039,6 +1039,7 @@ fn operation_label(state: vibeface_client::OperationState) -> &'static str {
     use vibeface_client::OperationState;
     match state {
         OperationState::Prepared => "已存本机，等待发送或前序回执",
+        OperationState::Sending => "正在发送，结果待确认",
         OperationState::Unknown => "服务器结果未知，先查询原回执",
         OperationState::Accepted => "入口已接收，不代表执行完成",
         OperationState::Rejected => "已明确拒绝",

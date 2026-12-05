@@ -1307,21 +1307,9 @@ impl Client {
                 "这条输入缺少原设备记录，已保留原内容。"
             );
             input::ensure_input_entry(&connected, &pending.entry_device_id)?;
-            let before_bytes = operation.bytes.clone();
             let id = operation_id.to_owned();
-            self.stored(move |db| {
-                let mut op = db.get(&id)?;
-                let extras = op.input.get_or_insert_with(InputExtras::default);
-                extras.rejected = None;
-                extras.rejection_code = None;
-                extras.receipt = None;
-                extras.submitting = false;
-                op.snapshot.state = OperationState::Prepared;
-                op.snapshot.result = None;
-                ensure!(op.bytes == before_bytes, "input bytes changed during retry");
-                db.persist(&op)
-            })
-            .await?;
+            self.stored(move |db| db.retry_saved_input(&id).map(|_| ()))
+                .await?;
             self.send_staged(operation_id).await?;
             return Ok(());
         }
@@ -1435,7 +1423,38 @@ impl Client {
             );
         }
         let id = operation_id.to_owned();
-        self.stored(move |db| db.delete_operation(&id)).await?;
+        if self
+            .stored({
+                let id = id.clone();
+                move |db| db.delete_unsubmitted_input(&id)
+            })
+            .await?
+        {
+            return Ok(());
+        }
+        // A concurrent claim crossed the local deletion boundary. Re-read and use the query-first path.
+        self.query_input(operation_id).await?;
+        let id = operation_id.to_owned();
+        self.stored(move |db| {
+            let op = db.get(&id)?;
+            ensure!(
+                op.snapshot.state != OperationState::Sending,
+                "输入正在发送，原记录已保留。请继续查询结果。"
+            );
+            ensure!(
+                op.snapshot.state == OperationState::Accepted,
+                "这条输入还不能关闭提醒，原内容已保留。请继续查询结果。"
+            );
+            ensure!(
+                op.input
+                    .as_ref()
+                    .and_then(|extras| extras.receipt.as_ref())
+                    .is_some(),
+                "这条输入还不能关闭提醒，原内容已保留。请继续查询结果。"
+            );
+            db.delete_operation(&id)
+        })
+        .await?;
         Ok(())
     }
     pub async fn review_settings(&self, id: &str) -> Result<crate::SettingsReview> {
@@ -1746,7 +1765,7 @@ impl Client {
     }
     async fn send_prepared(&self, id: String) -> Result<OperationSnapshot> {
         let lookup = id.clone();
-        let mut operation = self.stored(move |db| db.get(&lookup)).await?;
+        let operation = self.stored(move |db| db.get(&lookup)).await?;
         ensure!(
             operation.snapshot.target_node == self.target,
             "original operation cannot switch target"
@@ -1788,21 +1807,41 @@ impl Client {
                 false
             }
         };
-        let check = id.clone();
-        if !self.stored(move |db| db.can_begin(&check)).await? {
-            return self.stored(move |db| Ok(db.get(&id)?.snapshot)).await;
-        }
         let bind_target = self.target.clone();
         let bind_id = id.clone();
-        operation = self
+        let claimed = self
             .stored(move |db| {
-                let mut op = db.get(&bind_id)?;
+                if !db.can_begin(&bind_id)? {
+                    return Ok(None);
+                }
+                let mut op = db.claim(&bind_id)?;
                 input::record_message_submit_start(&mut op, &bind_target);
                 db.persist(&op)?;
-                Ok(op)
+                Ok(Some(op))
             })
             .await?;
-        operation = self.bind_delivery_effect(operation).await?;
+        let Some(mut operation) = claimed else {
+            return self.stored(move |db| Ok(db.get(&id)?.snapshot)).await;
+        };
+        operation = match self.bind_delivery_effect(operation).await {
+            Ok(operation) => operation,
+            Err(error) => {
+                let restore_id = id.clone();
+                let _ = self
+                    .stored(move |db| {
+                        let mut op = db.get(&restore_id)?;
+                        if op.snapshot.state == OperationState::Sending {
+                            op.snapshot.state = OperationState::Prepared;
+                            db.persist(&op)?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+                return Err(error);
+            }
+        };
+        let begin_id = id.clone();
+        self.stored(move |db| db.begin(&begin_id)).await?;
         let sent = async {
             if let Some(conversation_id) = &operation.upload_scope {
                 for attachment in &operation.attachments {
@@ -1829,7 +1868,12 @@ impl Client {
                                     && (!network_write || writable),
                                 "operation was not admitted under current authority"
                             );
-                            db.begin(&begin_id).map(|_| ())
+                            let op = db.get(&begin_id)?;
+                            ensure!(
+                                op.snapshot.state == OperationState::Unknown,
+                                "operation was not admitted for sending"
+                            );
+                            Ok(())
                         })
                         .await
                 })
@@ -1897,6 +1941,9 @@ impl Client {
                 self.stored(move |db| {
                     let mut op = db.get(&id)?;
                     input::record_message_transport_failure(&mut op);
+                    if op.snapshot.state == OperationState::Sending {
+                        op.snapshot.state = OperationState::Unknown;
+                    }
                     db.persist(&op)?;
                     Ok(op.snapshot)
                 })

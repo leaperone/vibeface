@@ -267,6 +267,7 @@ pub(crate) fn delivery_for(operation: &Operation) -> InputDelivery {
             }
         }
         OperationState::Prepared | OperationState::ClosedByUser => InputDelivery::Saved,
+        OperationState::Sending => InputDelivery::Submitting,
     }
 }
 
