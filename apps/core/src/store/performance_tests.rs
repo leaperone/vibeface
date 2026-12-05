@@ -126,37 +126,59 @@ fn insert_run(
 #[test]
 #[ignore = "manual memory comparison workload"]
 fn memory_bound_workload_measurement() -> Result<()> {
+    let path = std::env::var_os("VIBE_MEASURE_DB");
+    let generate = std::env::var_os("VIBE_MEASURE_GENERATE").is_some();
     let net = net()?;
-    let store = store(&net)?;
-    let prompt = "p".repeat(64 * 1024);
-    let result = "r".repeat(64 * 1024);
-    for index in 0..4000 {
-        let id = format!("measure-{index}");
-        let mut spec = work_spec(&net.a.device_id()?, "measure", &id, Provider::Codex);
-        spec.work_id = id.clone();
-        spec.prompt = prompt.clone();
-        let (_, dispatch) = crate::work::accept(spec, index as i64 + 1);
-        let finish = EventBody::WorkFinished {
-            work_id: id.clone(),
-            outcome: WorkOutcome::Completed,
-            result_text: result.clone(),
-            failure_reason: None,
-            attestation: None,
-            failure: None,
-        };
-        store.connection.execute(
-            "INSERT INTO works(network_id,work_id,conversation_id,target_node,dispatch,dispatch_rank,finish,finish_rank) VALUES(?,?,'c',?,?,?, ?,?)",
-            params![net.network, id, net.a.device_id()?, serde_json::to_string(&dispatch)?, format!("{index:020}:00000000000000000001:{id}"), serde_json::to_string(&finish)?, format!("{index:020}:00000000000000000002:{id}")],
-        )?;
+    let store = if let Some(path) = path.as_deref() {
+        let mut store = Store::open(path)?;
+        if generate {
+            store.install_trust_bundle(&net.network, &net.state)?;
+        }
+        store
+    } else {
+        store(&net)?
+    };
+    let network: String =
+        store
+            .connection
+            .query_row("SELECT network_id FROM networks LIMIT 1", [], |row| {
+                row.get(0)
+            })?;
+    if generate || path.is_none() {
+        let prompt = "p".repeat(64 * 1024);
+        let result = "r".repeat(64 * 1024);
+        for index in 0..4000 {
+            let id = format!("measure-{index}");
+            let mut spec = work_spec(&net.a.device_id()?, "measure", &id, Provider::Codex);
+            spec.work_id = id.clone();
+            spec.prompt = prompt.clone();
+            let (_, dispatch) = crate::work::accept(spec, index as i64 + 1);
+            let finish = EventBody::WorkFinished {
+                work_id: id.clone(),
+                outcome: WorkOutcome::Completed,
+                result_text: result.clone(),
+                failure_reason: None,
+                attestation: None,
+                failure: None,
+            };
+            store.connection.execute("INSERT INTO works(network_id,work_id,conversation_id,target_node,dispatch,dispatch_rank,finish,finish_rank) VALUES(?,?,'c',?,?,?, ?,?)", params![network, id, net.a.device_id()?, serde_json::to_string(&dispatch)?, format!("{index:020}:00000000000000000001:{id}"), serde_json::to_string(&finish)?, format!("{index:020}:00000000000000000002:{id}")])?;
+        }
+        if generate {
+            return Ok(());
+        }
     }
+    let scenario = std::env::var("VIBE_MEASURE_SCENARIO").unwrap_or_else(|_| "works".into());
     let before = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let _ = store.works(&net.network, "c")?;
-    let after_full = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let _ = store.work_ids(&net.network, "c")?;
-    let after_ids = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    println!(
-        "memory_measurement before={before:?} after_full={after_full:?} after_ids={after_ids:?}"
-    );
+    match scenario.as_str() {
+        "work_ids" | "bots_live" | "schedule_delivery" | "scheduler_context" => {
+            let _ = store.work_ids(&network, "c")?;
+        }
+        _ => {
+            let _ = store.works(&network, "c")?;
+        }
+    }
+    let after = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    println!("memory_measurement scenario={scenario} before={before:?} after={after:?}");
     Ok(())
 }
 
