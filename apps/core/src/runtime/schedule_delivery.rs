@@ -641,15 +641,17 @@ impl Runtime {
         let Some(network) = self.store.call("network", |store| store.network()).await? else {
             return Ok(());
         };
-        let admitted = self
+        let prechecks = self.config.schedule_prechecks.clone();
+        let precheck_ids: BTreeSet<String> = prechecks.keys().cloned().collect();
+        let due = self
             .store
-            .call("admit_due_schedules", {
+            .call("claim_due_schedules", {
                 let identity = self.identity.to_owned();
                 let network = network.to_owned();
-                move |store| store.admit_due_schedules(&identity, &network, now_ms())
+                move |store| store.claim_due_schedules(&identity, &network, now_ms(), &precheck_ids)
             })
             .await?;
-        for (scope, trigger) in admitted {
+        for (scope, trigger) in due.admitted {
             tracing::info!(
                 event = "schedule.fired",
                 conversation_id = scope,
@@ -658,6 +660,101 @@ impl Runtime {
             );
             self.publish_changed(&network, &scope, Changed::Job(&trigger));
             self.schedule_wakeup.notify_one();
+        }
+        for pending in due.pending_precheck {
+            let Some(spec) = prechecks.get(&pending.schedule_id).cloned() else {
+                continue;
+            };
+            let _awake = self.power.hold_awake();
+            let allowed_cwd = match spec
+                .cwd
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("precheck cwd is not UTF-8"))
+                .and_then(|raw| self.allowed_path(raw))
+            {
+                Ok(path) => path,
+                Err(error) => {
+                    tracing::warn!(
+                        event = "schedule.precheck_skipped",
+                        conversation_id = pending.conversation_id,
+                        schedule_id = pending.schedule_id,
+                        trigger = pending.trigger,
+                        reason = "cwd_not_allowed",
+                        %error,
+                        "skipping scheduled run because precheck cwd is outside allowed roots"
+                    );
+                    continue;
+                }
+            };
+            match super::precheck::run_schedule_precheck(&allowed_cwd, &spec).await {
+                super::precheck::PrecheckOutcome::Skipped {
+                    reason,
+                    exit_code,
+                    timed_out,
+                    duration_ms,
+                } => {
+                    tracing::info!(
+                        event = "schedule.precheck_skipped",
+                        conversation_id = pending.conversation_id,
+                        schedule_id = pending.schedule_id,
+                        trigger = pending.trigger,
+                        exit_code,
+                        timed_out,
+                        duration_ms,
+                        reason,
+                        "schedule precheck did not pass; skipping LLM run with zero tokens"
+                    );
+                }
+                super::precheck::PrecheckOutcome::Passed {
+                    stdout,
+                    duration_ms,
+                } => {
+                    let admitted = self
+                        .store
+                        .call("admit_prechecked_schedule", {
+                            let network = network.clone();
+                            let conversation_id = pending.conversation_id.clone();
+                            let schedule_id = pending.schedule_id.clone();
+                            let trigger = pending.trigger.clone();
+                            move |store| {
+                                store.admit_prechecked_schedule(
+                                    &network,
+                                    &conversation_id,
+                                    &schedule_id,
+                                    &trigger,
+                                )
+                            }
+                        })
+                        .await?;
+                    if !admitted {
+                        tracing::info!(
+                            event = "schedule.precheck_skipped",
+                            conversation_id = pending.conversation_id,
+                            schedule_id = pending.schedule_id,
+                            trigger = pending.trigger,
+                            duration_ms,
+                            reason = "schedule_disabled_during_precheck",
+                            "schedule was paused or deleted while precheck ran"
+                        );
+                        continue;
+                    }
+                    self.store_precheck_output(pending.trigger.clone(), stdout);
+                    tracing::info!(
+                        event = "schedule.fired",
+                        conversation_id = pending.conversation_id,
+                        schedule_id = pending.schedule_id,
+                        trigger = pending.trigger,
+                        precheck_duration_ms = duration_ms,
+                        "schedule precheck passed and its run is queued"
+                    );
+                    self.publish_changed(
+                        &network,
+                        &pending.conversation_id,
+                        Changed::Job(&pending.trigger),
+                    );
+                    self.schedule_wakeup.notify_one();
+                }
+            }
         }
         Ok(())
     }

@@ -639,6 +639,11 @@ impl TurnAttempt {
                 dynamic_limit > 0,
                 "compiled stable instructions exceed the provider input limit"
             );
+            let precheck_output = if job.kind == TriggerKind::Schedule {
+                node.take_precheck_output(&trigger)
+            } else {
+                None
+            };
             let render = |history: &TurnHistory, seen: Option<&Shown>| -> Result<_> {
                 let handoff = handoff_for(history)?;
                 let (dynamic, mut shown) = compile_dynamic_with_limit(
@@ -659,6 +664,7 @@ impl TurnAttempt {
                         memories: Some(&memories),
                         session_digests: Some(&session_digests),
                         work_journal: Some(&work_journal),
+                        precheck_output: precheck_output.as_deref(),
                     },
                 )?;
                 shown.dynamic = Some(dynamic.fingerprint.clone());

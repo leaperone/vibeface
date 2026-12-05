@@ -1767,6 +1767,7 @@ struct DynamicExtras<'a> {
     memories: Option<&'a [MemoryContextEntry]>,
     session_digests: Option<&'a [crate::session_digest::SessionDigest]>,
     work_journal: Option<&'a [crate::store::work_journal::WorkJournalEntry]>,
+    precheck_output: Option<&'a str>,
 }
 
 #[expect(
@@ -1788,8 +1789,15 @@ fn compile_dynamic_with_limit(
     let context = &history.recent;
     let pending = &history.pending_blobs;
     let running = schedule.map(|entry| {
-        json!({"schedule_id":entry.schedule_id,"name":entry.schedule.name,"prompt":prefix(&entry.schedule.prompt,MAX_SCHEDULE_PROMPT_BYTES),
-            "every_minutes":entry.schedule.every_minutes,"reminder":entry.schedule.depth > 0})
+        let mut row = json!({"schedule_id":entry.schedule_id,"name":entry.schedule.name,"prompt":prefix(&entry.schedule.prompt,MAX_SCHEDULE_PROMPT_BYTES),
+            "every_minutes":entry.schedule.every_minutes,"reminder":entry.schedule.depth > 0});
+        if let Some(output) = extras.precheck_output {
+            row["precheck"] = json!({
+                "notice": crate::runtime::precheck::PRECHECK_OUTPUT_NOTICE,
+                "output": output,
+            });
+        }
+        row
     });
     let trigger_event = running.or_else(|| history.trigger.as_ref().map(|event| {
         let blobs = &event.event.blobs;

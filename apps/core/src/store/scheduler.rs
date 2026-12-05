@@ -3961,15 +3961,32 @@ fn taken_over_at(
 /// a later time before it saw the handover can still deliver its claim.
 /// A schedule waits while its previous run is still queued. Returns `(conversation, trigger)`
 /// per job.
+/// A claimed schedule slot awaiting a local zero-token precheck before LLM admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSchedulePrecheck {
+    pub conversation_id: String,
+    pub schedule_id: String,
+    pub slot_ms: i64,
+    pub trigger: String,
+}
+
+/// Result of claiming due schedules on the owning Node.
+#[derive(Debug, Default)]
+pub struct DueSchedules {
+    pub admitted: Vec<(String, String)>,
+    pub pending_precheck: Vec<PendingSchedulePrecheck>,
+}
+
 fn admit_due_schedules_from(
     connection: &Connection,
     blob_dir: &Path,
     identity: &LocalIdentity,
     network: &str,
     now: i64,
-) -> Result<Vec<(String, String)>> {
+    precheck_ids: &std::collections::BTreeSet<String>,
+) -> Result<DueSchedules> {
     let local = identity.device_id()?;
-    let mut admitted = Vec::new();
+    let mut due = DueSchedules::default();
     for entry in super::bot_settings::schedules_from(connection, network, None)? {
         let conversation = entry.conversation_id.as_str();
         let Some(slot) = latest_slot(&entry.schedule, now)
@@ -4032,6 +4049,15 @@ fn admit_due_schedules_from(
             continue;
         }
         let trigger = schedule_trigger(&entry.schedule_id, slot);
+        if precheck_ids.contains(&entry.schedule_id) {
+            due.pending_precheck.push(PendingSchedulePrecheck {
+                conversation_id: conversation.to_owned(),
+                schedule_id: entry.schedule_id.clone(),
+                slot_ms: slot,
+                trigger,
+            });
+            continue;
+        }
         admit_from(
             connection,
             network,
@@ -4040,9 +4066,9 @@ fn admit_due_schedules_from(
             TriggerKind::Schedule,
             &trigger,
         )?;
-        admitted.push((conversation.to_owned(), trigger));
+        due.admitted.push((conversation.to_owned(), trigger));
     }
-    Ok(admitted)
+    Ok(due)
 }
 
 /// Whether this Node holds the claim of the schedule time a queued job runs.
@@ -4851,12 +4877,57 @@ impl Store {
         network: &str,
         now: i64,
     ) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .claim_due_schedules(identity, network, now, &std::collections::BTreeSet::new())?
+            .admitted)
+    }
+
+    pub fn claim_due_schedules(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        now: i64,
+        precheck_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<DueSchedules> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let admitted = admit_due_schedules_from(&tx, &self.blob_dir, identity, network, now)?;
+        let due =
+            admit_due_schedules_from(&tx, &self.blob_dir, identity, network, now, precheck_ids)?;
         tx.commit()?;
-        Ok(admitted)
+        Ok(due)
+    }
+
+    /// Admits a previously claimed schedule slot after its local precheck passed, re-verifying
+    /// that the schedule was not paused or removed while the precheck command was running.
+    pub fn admit_prechecked_schedule(
+        &mut self,
+        network: &str,
+        conversation: &str,
+        schedule_id: &str,
+        trigger: &str,
+    ) -> Result<bool> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active = super::bot_settings::schedules_from(&tx, network, Some(conversation))?
+            .into_iter()
+            .find(|entry| entry.schedule_id == schedule_id)
+            .is_some_and(|entry| entry.schedule.enabled);
+        if !active {
+            tx.commit()?;
+            return Ok(false);
+        }
+        admit_from(
+            &tx,
+            network,
+            conversation,
+            trigger,
+            TriggerKind::Schedule,
+            trigger,
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn scheduler_job(&self, conversation: &str, trigger: &str) -> Result<Option<SchedulerJob>> {

@@ -101,6 +101,52 @@ impl Forwarding {
     }
 }
 
+fn default_precheck_timeout_secs() -> u64 {
+    60
+}
+
+/// Local-only zero-token gate command for a scheduled routine.
+///
+/// Stored exclusively in `config.json` (never writable by Bots or replicated over DAG sync).
+/// Every run re-checks that `cwd` is still inside this Node's `roots` and executes `argv`
+/// directly without a shell; exit 0 admits the LLM turn and non-zero skips the slot cleanly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulePrecheck {
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    #[serde(default = "default_precheck_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl SchedulePrecheck {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.argv.is_empty() && self.argv.len() <= 64,
+            "schedule precheck argv must have 1 to 64 entries"
+        );
+        ensure!(
+            !self.argv[0].trim().is_empty(),
+            "schedule precheck program must not be empty"
+        );
+        for arg in &self.argv {
+            ensure!(
+                !crate::model::looks_secret(arg),
+                "schedule precheck args must not contain secrets"
+            );
+        }
+        ensure!(
+            self.cwd.is_absolute(),
+            "schedule precheck cwd must be an absolute path"
+        );
+        ensure!(
+            (1..=600).contains(&self.timeout_secs),
+            "schedule precheck timeout_secs must be between 1 and 600"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -130,6 +176,9 @@ pub struct Config {
     /// Where triaged local sessions go; the webhook secret is a separate private file.
     #[serde(default)]
     pub triage: crate::triage::TriageConfig,
+    /// Local-only zero-token precheck commands keyed by schedule_id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub schedule_prechecks: std::collections::BTreeMap<String, SchedulePrecheck>,
     /// Which local providers are on and the roles each serves.
     #[serde(default)]
     pub providers: crate::providers::Providers,
@@ -168,6 +217,7 @@ impl Config {
             daily_decision_limit: 20,
             scheduling: Default::default(),
             triage: Default::default(),
+            schedule_prechecks: Default::default(),
             providers: Default::default(),
             provider_env: Default::default(),
             codex_config: None,
@@ -201,6 +251,9 @@ impl Config {
         }
         for project in &self.triage.projects {
             crate::logging::add_private_path(Path::new(&project.prefix));
+        }
+        for precheck in self.schedule_prechecks.values() {
+            crate::logging::add_private_path(&precheck.cwd);
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -238,6 +291,13 @@ impl Config {
             ensure!(root.is_absolute(), "project root must be an absolute path");
         }
         self.triage.validate()?;
+        for (schedule_id, precheck) in &self.schedule_prechecks {
+            ensure!(
+                vibeface_protocol::valid_business_id(schedule_id),
+                "invalid schedule_prechecks key {schedule_id:?}"
+            );
+            precheck.validate()?;
+        }
         self.providers.validate(
             self.manager
                 .as_ref()

@@ -43,6 +43,7 @@ pub mod opencode;
 mod peers;
 mod permission_fences;
 pub mod pi;
+pub(crate) mod precheck;
 mod provider_adapter;
 mod provider_probe;
 mod push;
@@ -451,6 +452,7 @@ pub struct Runtime {
     pub(crate) log_intake: crate::logging::RateLimit,
     health: std::sync::Mutex<health::HealthState>,
     pub(crate) power: Arc<crate::power::PowerMonitor>,
+    precheck_outputs: std::sync::Mutex<HashMap<String, String>>,
 }
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     let s = v[key]
@@ -730,6 +732,7 @@ impl Runtime {
             log_intake: Default::default(),
             health: std::sync::Mutex::new(health::HealthState::new(now_ms())),
             power: Arc::new(crate::power::PowerMonitor::new()),
+            precheck_outputs: std::sync::Mutex::new(HashMap::new()),
         };
         node.start_authority_projection_timer()?;
         for token in node.relay_tokens() {
@@ -1081,6 +1084,27 @@ impl Runtime {
         task: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
         self.background_tasks.spawn(task)
+    }
+    pub(crate) fn store_precheck_output(&self, trigger: String, output: String) {
+        if output.is_empty() {
+            return;
+        }
+        let mut map = self
+            .precheck_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= 64
+            && let Some(oldest) = map.keys().next().cloned()
+        {
+            map.remove(&oldest);
+        }
+        map.insert(trigger, output);
+    }
+    pub(crate) fn take_precheck_output(&self, trigger: &str) -> Option<String> {
+        self.precheck_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(trigger)
     }
     pub async fn authorize_bearer(&self, token: &str) -> Option<AgentAccess> {
         self.agent_tokens.lock().await.get(token).cloned()
