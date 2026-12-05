@@ -636,15 +636,28 @@ impl Default for Cache {
 
 impl Cache {
     fn bounded_insert(map: &mut BTreeMap<String, Value>, key: String, value: Value) {
-        if !map.contains_key(&key) && map.len() >= HIDDEN_LIMIT { map.pop_first(); }
+        if !map.contains_key(&key) && map.len() >= HIDDEN_LIMIT {
+            map.pop_first();
+        }
         map.insert(key, value);
     }
     fn evict_threads(&mut self) {
         while self.threads.len() > THREAD_LIMIT {
-            let Some(id) = self.threads.iter().filter(|(_, state)| {
-                matches!(state.status["type"].as_str(), Some("notLoaded" | "idle" | "unknown")) && state.active_turn.is_none()
-            }).min_by_key(|(_, state)| state.updated_at_ms).map(|(id, _)| id.clone())
-            .or_else(|| self.threads.keys().next().cloned()) else { break };
+            let Some(id) = self
+                .threads
+                .iter()
+                .filter(|(_, state)| {
+                    matches!(
+                        state.status["type"].as_str(),
+                        Some("notLoaded" | "idle" | "unknown")
+                    ) && state.active_turn.is_none()
+                })
+                .min_by_key(|(_, state)| state.updated_at_ms)
+                .map(|(id, _)| id.clone())
+                .or_else(|| self.threads.keys().next().cloned())
+            else {
+                break;
+            };
             self.threads.remove(&id);
         }
     }
@@ -2570,7 +2583,11 @@ mod tests {
             cache.observe_event(&json!({"method":"thread/started","params":{"thread":{"id":format!("measure-{id}"),"status":{"type":"idle"}}}}));
         }
         let status: Vec<Value> = cache.threads.iter().map(|(id, thread)| json!({"thread_id":id,"name":thread.name,"status":thread.status,"cwd":thread.cwd,"plan":thread.plan,"reasoning":thread.reasoning,"token_usage":thread.token_usage})).collect();
-        println!("cache_measurement threads={} status_bytes={}", cache.threads.len(), serde_json::to_vec(&status).unwrap().len());
+        println!(
+            "cache_measurement threads={} status_bytes={}",
+            cache.threads.len(),
+            serde_json::to_vec(&status).unwrap().len()
+        );
         assert!(cache.threads.len() <= THREAD_LIMIT);
     }
 

@@ -1239,7 +1239,7 @@ async fn client_gateway(
         }
         _ => None,
     };
-    let Ok(permit) = crate::client::CLIENT_SOCKETS.clone().try_acquire_owned() else {
+    let Some(permit) = crate::client::try_client_slot(&crate::client::CLIENT_SOCKETS) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "too many client connections",

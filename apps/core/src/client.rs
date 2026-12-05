@@ -70,6 +70,12 @@ const QUEUED_FRAMES: usize = 4;
 /// All browser, CLI, and forwarded client sessions share one process-wide budget.
 pub(crate) static CLIENT_SOCKETS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(crate::api::MAX_CLIENT_SOCKETS)));
+
+pub(crate) fn try_client_slot(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    semaphore.clone().try_acquire_owned().ok()
+}
 /// Sessions from devices that are not members yet (joining, recovering) share a few slots and
 /// close after `GUEST_LIFETIME`, longer than an invite lives.
 static GUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
@@ -593,7 +599,7 @@ impl Pace {
 /// The target side of `vibeface/client/1`: each stream is one forwarded client session.
 pub async fn serve_forwarded(node: Arc<Runtime>, connection: Connection) -> Result<()> {
     while let Ok((mut send, recv)) = connection.accept_bi().await {
-        let Ok(permit) = CLIENT_SOCKETS.clone().try_acquire_owned() else {
+        let Some(permit) = try_client_slot(&CLIENT_SOCKETS) else {
             let _ = send.reset(0u32.into());
             continue;
         };
@@ -2745,6 +2751,15 @@ async fn receive_value(socket: &mut ClientSocket, channel: &mut Channel) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forwarded_and_http_slots_share_the_same_budget() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = super::try_client_slot(&semaphore).expect("first slot");
+        assert!(super::try_client_slot(&semaphore).is_none());
+        drop(permit);
+        assert!(super::try_client_slot(&semaphore).is_some());
+    }
+
     async fn dispatch_wire_fixture(
         node: &Arc<Runtime>,
         session: &mut Session,

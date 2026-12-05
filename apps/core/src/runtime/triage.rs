@@ -51,6 +51,27 @@ const SCAN_WINDOW_MS: i64 = 24 * 3600 * 1000;
 const MAX_ROLLOUT_FILES: usize = 256;
 const MAX_ROLLOUT_READ_BYTES: u64 = 32 * 1024 * 1024;
 const SEEN_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
+
+fn rollout_window(
+    path: &Path,
+    offset: Option<usize>,
+    started_ms: i64,
+) -> Result<Option<(String, usize)>> {
+    let metadata = std::fs::metadata(path)?;
+    let start = offset.unwrap_or(0);
+    if offset.is_none() && modified_ms(path) < started_ms {
+        return Ok(None);
+    }
+    if metadata.len().saturating_sub(start as u64) > MAX_ROLLOUT_READ_BYTES {
+        return Ok(Some((String::new(), start)));
+    }
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(start as u64))?;
+    let mut text = String::new();
+    file.take(MAX_ROLLOUT_READ_BYTES)
+        .read_to_string(&mut text)?;
+    Ok(Some((text, start)))
+}
 const THREAD_MESSAGE_LIMIT: usize = 16 * 1024;
 /// The session of an App Server request that belongs to no thread.
 const NO_THREAD: &str = "app-server";
@@ -2505,7 +2526,10 @@ impl Runtime {
             .codex_sessions
             .as_ref()
             .context("codex_sessions is required")?;
-        for path in rollouts(root, now_ms() - SCAN_WINDOW_MS).into_iter().take(MAX_ROLLOUT_FILES) {
+        for path in rollouts(root, now_ms() - SCAN_WINDOW_MS)
+            .into_iter()
+            .take(MAX_ROLLOUT_FILES)
+        {
             let rollout = crate::crypto::digest(path.to_string_lossy().as_bytes());
             let mark: Option<usize> = {
                 let rollout = rollout.clone();
@@ -2542,16 +2566,45 @@ impl Runtime {
                 }
                 None => 0,
             };
-            if metadata.len().saturating_sub(offset as u64) > MAX_ROLLOUT_READ_BYTES { continue; }
-            let Ok(mut file) = std::fs::File::open(&path) else { continue };
+            if rollout_window(&path, Some(offset), self.triage.started_ms)?
+                .is_some_and(|(text, _)| text.is_empty())
+            {
+                continue;
+            }
+            if metadata.len().saturating_sub(offset as u64) > MAX_ROLLOUT_READ_BYTES {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
             let mut metadata_bytes = Vec::new();
-            if file.by_ref().take(128 * 1024).read_to_end(&mut metadata_bytes).is_err() { continue; }
-            if file.seek(SeekFrom::Start(offset as u64)).is_err() { continue; }
+            if file
+                .by_ref()
+                .take(128 * 1024)
+                .read_to_end(&mut metadata_bytes)
+                .is_err()
+            {
+                continue;
+            }
+            if file.seek(SeekFrom::Start(offset as u64)).is_err() {
+                continue;
+            }
             let mut chunk = String::new();
-            if file.take(MAX_ROLLOUT_READ_BYTES).read_to_string(&mut chunk).is_err() { continue; }
-            let metadata_line = metadata_bytes.split(|byte| *byte == b'\n').next().unwrap_or_default();
+            if file
+                .take(MAX_ROLLOUT_READ_BYTES)
+                .read_to_string(&mut chunk)
+                .is_err()
+            {
+                continue;
+            }
+            let metadata_line = metadata_bytes
+                .split(|byte| *byte == b'\n')
+                .next()
+                .unwrap_or_default();
             let prefix = String::from_utf8_lossy(metadata_line);
-            let (text, local_offset) = if offset == 0 { (chunk, 0) } else {
+            let (text, local_offset) = if offset == 0 {
+                (chunk, 0)
+            } else {
                 let mut text = prefix.into_owned();
                 let local_offset = text.len();
                 text.push_str(&chunk);
