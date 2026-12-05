@@ -108,6 +108,7 @@ pub struct Desktop {
     pub(crate) activity_open: bool,
     pub(crate) activity_unfolded: bool,
     pub(crate) first_cooperation_seen: bool,
+    pub(crate) memory_preference: Option<MemoryPreferenceDraft>,
 }
 impl Desktop {
     pub fn new(
@@ -261,6 +262,7 @@ impl Desktop {
             activity_open: false,
             activity_unfolded: false,
             first_cooperation_seen: false,
+            memory_preference: None,
         }
     }
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -1551,6 +1553,31 @@ impl Desktop {
             return;
         }
         self.send_composer_input(id, draft, cx);
+    }
+
+    pub(crate) fn fill_composer(
+        &mut self,
+        conversation_id: String,
+        target: InputTarget,
+        revision: Option<u64>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some(conversation_id);
+        self.selected_target = Some(target);
+        self.target_revision = revision;
+        self.target_kind = 0;
+        self.intent = InputIntent::Continue;
+        self.attachments.clear();
+        self.quoting = None;
+        self.composer.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.focus(window, cx);
+        });
+        self.composer_revision = self.composer_revision.wrapping_add(1);
+        self.schedule_draft_save(cx);
+        cx.notify();
     }
     fn shell_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();

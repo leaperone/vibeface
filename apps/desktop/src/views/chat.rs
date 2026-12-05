@@ -1,6 +1,6 @@
 use crate::{
     app::Desktop,
-    ui::Route,
+    ui::{Message, Route},
     views::{backend::Command, forms::Editor, presence, prompt, timeline_filter},
 };
 use gpui_kit::component::scroll::ScrollableElement;
@@ -16,6 +16,53 @@ use std::collections::BTreeMap;
 use vibeface_protocol::workspace::{InputControl, InputTarget, WorkspaceCommand};
 
 impl Desktop {
+    fn companion_recap(&self) -> Option<AnyElement> {
+        let Some(InputTarget::Routine { trigger, .. }) = self.selected_target.as_ref() else {
+            return None;
+        };
+        let job = self
+            .snapshot
+            .conversation
+            .scheduler
+            .effective_scope_jobs()
+            .into_iter()
+            .rev()
+            .find(|job| job.trigger == *trigger)?;
+        let state = if !self.snapshot.online
+            || self
+                .snapshot
+                .conversation
+                .scheduler
+                .remote
+                .as_ref()
+                .is_some_and(|remote| !remote.reachable)
+            || matches!(job.state.as_str(), "unknown" | "unverified" | "reconciling")
+        {
+            "状态待确认"
+        } else if job.state == "completed" {
+            "本轮已结束"
+        } else if matches!(job.state.as_str(), "failed" | "rejected") {
+            "本轮未完成"
+        } else if matches!(job.state.as_str(), "cancelled" | "interrupted") {
+            "本轮已停止"
+        } else {
+            "尚未结束"
+        };
+        Some(
+            div()
+                .id("companion-recap")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_6()
+                .py_3()
+                .child("原例行记录")
+                .child(format!("{state} · 原例行执行记录"))
+                .child("尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。")
+                .into_any_element(),
+        )
+    }
+
     fn chat_target_label(&self) -> String {
         match self.selected_target.as_ref() {
             Some(InputTarget::Routine { trigger, .. }) => format!("例行任务 · {trigger}"),
@@ -1647,6 +1694,7 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .child(self.history_coverage(vibeface_protocol::history::HistorySection::Messages, cx))
+            .children(self.companion_recap())
             .child(timeline)
             .child(self.question_cards(cx))
             .child(self.queued_inputs(cx))
@@ -1725,6 +1773,81 @@ impl Desktop {
                         cx,
                     ));
                 }
+                if self.can_remember_message(message) {
+                    let message_id = message.message_id.clone();
+                    let active = self
+                        .memory_preference
+                        .as_ref()
+                        .is_some_and(|draft| draft.message_id == message_id);
+                    if active {
+                        let bot_name = self
+                            .selected_bot()
+                            .map(|bot| bot.name.clone())
+                            .unwrap_or_else(|| "这个 Bot".into());
+                        actions =
+                            actions
+                                .child(format!("确认给 {bot_name} 的偏好：{}", message.text))
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "memory-preference-confirm-{}",
+                                        message.message_id
+                                    )))
+                                    .label("确认保存偏好")
+                                    .disabled(!self.snapshot.writable || self.sending)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(draft) = this.memory_preference.take() {
+                                            this.send(
+                                                Command::MemoryControl {
+                                                    conversation_id: draft.conversation_id,
+                                                    memory_id: draft.memory_id,
+                                                    base: draft.base,
+                                                    after: draft.text,
+                                                },
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "memory-preference-cancel-{}",
+                                        message.message_id
+                                    )))
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.memory_preference = None;
+                                        cx.notify();
+                                    })),
+                                );
+                    } else {
+                        let conversation_for_memory = conversation_id.clone();
+                        let memory_text = message.text.clone();
+                        actions = actions.child(
+                            Button::new(SharedString::from(format!(
+                                "memory-preference-{}",
+                                message.message_id
+                            )))
+                            .label("记为这个 Bot 的偏好")
+                            .disabled(!self.snapshot.writable)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.memory_preference =
+                                        Some(crate::ui::MemoryPreferenceDraft {
+                                            conversation_id: conversation_for_memory.clone(),
+                                            message_id: message_id.clone(),
+                                            memory_id: uuid::Uuid::new_v4().to_string(),
+                                            base: vibeface_client::MemoryBase {
+                                                epoch: 1,
+                                                version: None,
+                                            },
+                                            text: memory_text.clone(),
+                                        });
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    }
+                }
                 for file in &message.attachments {
                     let save = file.clone();
                     let id = conversation_id.clone();
@@ -1759,6 +1882,23 @@ impl Desktop {
             row = row.child(actions);
         }
         row.into_any_element()
+    }
+
+    fn can_remember_message(&self, message: &Message) -> bool {
+        let Some(client_id) = self.snapshot.client_id.as_deref() else {
+            return false;
+        };
+        let bot_id = self.selected_bot().map(|bot| bot.bot_id.as_str());
+        message.role == "user"
+            && message.author.as_deref() == Some(client_id)
+            && !message.text.trim().is_empty()
+            && !message.text.trim_start().starts_with('>')
+            && message.attachments.is_empty()
+            && message.event_hash.len() == 64
+            && message.event_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && message.target.as_ref().is_none_or(|target| {
+                matches!(target, InputTarget::BotMain { bot_id: target_bot } if Some(target_bot.as_str()) == bot_id)
+            })
     }
     pub(crate) fn save_artifact(
         &mut self,

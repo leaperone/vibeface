@@ -10,6 +10,7 @@ use crate::{
 };
 use gpui_kit::{component::button::Button, *};
 use std::collections::BTreeMap;
+use vibeface_protocol::workspace::InputTarget;
 
 impl Desktop {
     pub(crate) fn bot_context_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -668,6 +669,9 @@ impl Desktop {
                 .child("先打开一个 Bot 的对话。 ")
                 .into_any_element();
         };
+        let bot_conversation_id = bot.conversation_id.clone();
+        let bot_id = bot.bot_id.clone();
+        let bot_instructions = bot.instructions.clone();
         let mut page = self
             .page()
             .child(self.nav(
@@ -678,6 +682,30 @@ impl Desktop {
             ))
             .child(self.history_coverage(vibeface_protocol::history::HistorySection::Skills, cx))
             .child(self.row(bot.name.clone(), bot.instructions.clone()))
+            .child(
+                Button::new("bot-request")
+                    .label("调整合作约定")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.selected = Some(bot_conversation_id.clone());
+                        this.selected_target = Some(InputTarget::BotMain {
+                            bot_id: bot_id.clone(),
+                        });
+                        this.target_kind = 0;
+                        this.target_revision = None;
+                        this.intent = vibeface_protocol::workspace::InputIntent::Continue;
+                        this.composer.update(cx, |state, cx| {
+                            state.set_value(
+                                format!(
+                                    "请把这个 Bot 的职责与合作约定改为：\n\n{}",
+                                    bot_instructions
+                                ),
+                                window,
+                                cx,
+                            )
+                        });
+                        this.navigate(Route::Chat(bot_conversation_id.clone()), cx);
+                    })),
+            )
             .child(
                 self.open_editor(
                     "edit-bot",

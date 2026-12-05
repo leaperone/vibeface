@@ -91,6 +91,8 @@ pub struct Message {
     #[serde(default)]
     pub sender: Option<MessageSender>,
     #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
     pub target: Option<InputTarget>,
     #[serde(default)]
     pub rank: Option<String>,
@@ -616,6 +618,14 @@ pub struct ComposerDraft {
     pub expected_revision: Option<u64>,
     #[serde(default)]
     pub quotes: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct MemoryPreferenceDraft {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub memory_id: String,
+    pub base: vibeface_client::MemoryBase,
+    pub text: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposerOwner {

@@ -98,6 +98,43 @@ impl Desktop {
                     "未提供"
                 }
             ));
+        if let Some(InputTarget::Task { task_id } | InputTarget::ChannelTask { task_id, .. }) =
+            &work.target
+            && let Some(task) = self
+                .snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id == *task_id)
+        {
+            let (editor, values) = crate::views::task_actions::task_editor(task);
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.open_editor("work-correct-task", "纠正任务", editor, values, cx))
+                    .children(
+                        task_actions_for_work(task)
+                            .into_iter()
+                            .map(|(label, action)| {
+                                self.button(
+                                    SharedString::from(format!("work-task-{task_id}-{label}")),
+                                    label,
+                                    action,
+                                    cx,
+                                )
+                            }),
+                    )
+                    .children(task.channel_id.as_ref().map(|channel_id| {
+                        self.nav(
+                            "work-channel-action",
+                            "打开频道",
+                            Route::Channel(channel_id.clone()),
+                            cx,
+                        )
+                    })),
+            );
+        }
         if !self.snapshot.online {
             page = page.child("当前显示缓存记录。连接中断期间的进度和停止结果尚未确认。");
         }
@@ -223,6 +260,17 @@ impl Desktop {
             page = page.child(self.row("执行说明", reason.clone()));
         }
         if !work.result_text.is_empty() {
+            let feedback_text = work.source_events.last().and_then(|event_hash| {
+                crate::views::feedback::feedback_message(
+                    "work_result",
+                    conversation_id,
+                    work_id,
+                    None,
+                    event_hash,
+                    "",
+                )
+                .err()
+            });
             page = page
                 .child(self.row(
                     if matches!(
@@ -239,6 +287,40 @@ impl Desktop {
                 ))
                 .child(
                     self.record_text(&format!("work:{}:result", work.work_id), &work.result_text),
+                )
+                .child(
+                    Button::new("work-result-feedback")
+                        .label("针对这个结果补充")
+                        .disabled(feedback_text.is_none())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let Some(detail) = this.snapshot.work_detail.as_ref() else {
+                                return;
+                            };
+                            let work = &detail.work;
+                            let Some(event_hash) = work.source_events.last() else {
+                                return;
+                            };
+                            let Ok(text) = crate::views::feedback::feedback_message(
+                                "work_result",
+                                &work.conversation_id,
+                                &work.work_id,
+                                None,
+                                event_hash,
+                                "请补充对这个结果的反馈。",
+                            ) else {
+                                return;
+                            };
+                            this.fill_composer(
+                                work.conversation_id.clone(),
+                                InputTarget::Work {
+                                    work_id: work.work_id.clone(),
+                                },
+                                None,
+                                text,
+                                window,
+                                cx,
+                            );
+                        })),
                 );
         } else if work.outcome.is_some() {
             page = page.child("此终态没有结果文本。");
@@ -541,6 +623,29 @@ fn work_state_label(state: WorkState) -> &'static str {
         WorkState::Finished => "已结束",
         WorkState::Unverified => "结果待核实",
     }
+}
+
+fn task_actions_for_work(task: &crate::ui::Task) -> Vec<(&'static str, Command)> {
+    [
+        ("稍后处理", vibeface_protocol::workspace::TaskAction::Defer),
+        (
+            "继续任务",
+            vibeface_protocol::workspace::TaskAction::Continue,
+        ),
+        ("取消任务", vibeface_protocol::workspace::TaskAction::Cancel),
+    ]
+    .into_iter()
+    .map(|(label, action)| {
+        (
+            label,
+            Command::Workspace(WorkspaceCommand::ControlTask {
+                task_id: task.task_id.clone(),
+                expected_revision: task.revision,
+                action,
+            }),
+        )
+    })
+    .collect()
 }
 fn subagent_status(status: vibeface_protocol::workspace::SubagentStatus) -> &'static str {
     use vibeface_protocol::workspace::SubagentStatus;

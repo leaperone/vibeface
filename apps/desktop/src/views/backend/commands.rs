@@ -515,6 +515,21 @@ impl Backend {
                 .await?;
                 Ok(())
             }),
+            Command::MemoryControl {
+                conversation_id,
+                memory_id,
+                base,
+                after,
+            } => Box::pin(async move {
+                self.submit(Action::Memory {
+                    conversation_id,
+                    memory_id,
+                    base,
+                    after: Some(after),
+                })
+                .await?;
+                Ok(())
+            }),
             Command::Schedule {
                 conversation_id,
                 schedule_id,

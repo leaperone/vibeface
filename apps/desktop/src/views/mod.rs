@@ -4,6 +4,7 @@ pub mod channels;
 pub mod chat;
 pub(crate) mod composer_drafts;
 pub(crate) mod composer_keys;
+pub(crate) mod feedback;
 pub mod forms;
 pub mod history;
 pub mod history_view;

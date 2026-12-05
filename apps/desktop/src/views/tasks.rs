@@ -39,6 +39,16 @@ impl Desktop {
             ))
             .child(self.row("任务交代", task.request.clone()))
             .child(self.row("预期结果", task.expected_result.clone()));
+        let (editor, values) = task_editor(task);
+        page = page.child(self.open_editor("task-revise", "纠正任务", editor, values, cx));
+        if let Some(channel_id) = &task.channel_id {
+            page = page.child(self.nav(
+                "task-channel",
+                "打开频道",
+                Route::Channel(channel_id.clone()),
+                cx,
+            ));
+        }
         if let Some(reason) = &task.waiting_reason {
             page = page.child(self.row("等待原因", reason.clone()));
         }
@@ -66,19 +76,16 @@ impl Desktop {
                 },
             );
         }
-        let (editor, values) = task_editor(task);
-        page = page
-            .child(self.open_editor("task-revise", "修改任务", editor, values, cx))
-            .child(self.open_editor(
-                "task-assign",
-                "分派执行",
-                Editor::AssignTask(task.task_id.clone(), task.revision),
-                BTreeMap::from([
-                    ("bot_id", task.owner_bot.clone()),
-                    ("automatic", "false".into()),
-                ]),
-                cx,
-            ));
+        page = page.child(self.open_editor(
+            "task-assign",
+            "分派执行",
+            Editor::AssignTask(task.task_id.clone(), task.revision),
+            BTreeMap::from([
+                ("bot_id", task.owner_bot.clone()),
+                ("automatic", "false".into()),
+            ]),
+            cx,
+        ));
         for (label, command) in task_controls(task) {
             page = page.child(self.button(label, label, command, cx));
         }
@@ -196,6 +203,65 @@ impl Desktop {
                                 result_text,
                             ))
                             .child(self.task_work_link(&event.scope_id, work_id, cx))
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "task-result-feedback-{}",
+                                    event.event_hash
+                                )))
+                                .label("针对这个结果补充")
+                                .on_click(cx.listener({
+                                    let task_id = task_id.clone();
+                                    let event_hash = event.event_hash.clone();
+                                    let scope_id = event.scope_id.clone();
+                                    move |this, _, window, cx| {
+                                        let Some(task) = this
+                                            .snapshot
+                                            .tasks
+                                            .iter()
+                                            .find(|task| task.task_id == task_id)
+                                        else {
+                                            return;
+                                        };
+                                        let Some(bot) = this
+                                            .snapshot
+                                            .bots
+                                            .iter()
+                                            .find(|bot| bot.bot_id == task.owner_bot)
+                                        else {
+                                            return;
+                                        };
+                                        let target = if let Some(channel_id) = &task.channel_id {
+                                            InputTarget::ChannelTask {
+                                                channel_id: channel_id.clone(),
+                                                task_id: task.task_id.clone(),
+                                                bot_id: task.owner_bot.clone(),
+                                            }
+                                        } else {
+                                            InputTarget::Task {
+                                                task_id: task.task_id.clone(),
+                                            }
+                                        };
+                                        let Ok(text) = crate::views::feedback::feedback_message(
+                                            "task_result",
+                                            &scope_id,
+                                            &task.task_id,
+                                            Some(task.revision),
+                                            &event_hash,
+                                            "请补充对这个结果的反馈。",
+                                        ) else {
+                                            return;
+                                        };
+                                        this.fill_composer(
+                                            bot.conversation_id.clone(),
+                                            target,
+                                            Some(task.revision),
+                                            text,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            )
                     }
                     HistoryBody::WorkspaceCommanded { command, .. } => {
                         row = row.child(match command {

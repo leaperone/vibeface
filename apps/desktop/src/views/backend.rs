@@ -144,6 +144,12 @@ pub enum Command {
         conversation_id: String,
         memory: Memory,
     },
+    MemoryControl {
+        conversation_id: String,
+        memory_id: String,
+        base: MemoryBase,
+        after: String,
+    },
     Schedule {
         conversation_id: String,
         schedule_id: String,
