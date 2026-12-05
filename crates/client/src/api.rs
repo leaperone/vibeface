@@ -96,6 +96,11 @@ pub enum ReadRequest {
     Questions,
     #[serde(deserialize_with = "empty_operation")]
     Notifications,
+    NotificationRecord {
+        notification_id: String,
+        conversation_id: String,
+        target: InputTarget,
+    },
     #[serde(deserialize_with = "empty_operation")]
     RelaySettings,
     #[serde(deserialize_with = "empty_operation")]
@@ -130,6 +135,114 @@ pub enum ReadRequest {
         offset: u64,
     },
     Delivery(DeliveryRead),
+}
+
+/// Validates the precise notification read returned by the Node.
+/// The response is kept as JSON so platform clients can decode their own record views.
+pub fn parse_notification_record(
+    value: Value,
+    expected_notification_id: &str,
+    expected_conversation_id: &str,
+    expected_target: &InputTarget,
+) -> Result<Value> {
+    let expected_target = serde_json::to_value(expected_target)?;
+    let notifications = value
+        .get("notifications")
+        .and_then(Value::as_array)
+        .context("notification response has no notifications")?;
+    let notification = notifications
+        .iter()
+        .find(|item| {
+            item.get("notification_id").and_then(Value::as_str) == Some(expected_notification_id)
+                && item.get("conversation_id").and_then(Value::as_str)
+                    == Some(expected_conversation_id)
+        })
+        .context("original notification is not available")?;
+    ensure!(
+        notification.get("target") == Some(&expected_target),
+        "original notification target changed"
+    );
+    let record = value
+        .get("record")
+        .context("notification record is missing")?;
+    match record.get("kind").and_then(Value::as_str) {
+        Some("question") => {
+            let question = record
+                .get("question")
+                .context("notification question is missing")?;
+            ensure!(
+                question.get("conversation_id").and_then(Value::as_str)
+                    == Some(expected_conversation_id),
+                "original question belongs to another conversation"
+            );
+            ensure!(
+                question.get("target") == Some(&expected_target),
+                "original question target changed"
+            );
+            let question_id = question
+                .get("question_id")
+                .and_then(Value::as_str)
+                .context("original question ID is missing")?;
+            ensure!(
+                question.get("text").and_then(Value::as_str).is_some(),
+                "original question text is missing"
+            );
+            ensure!(
+                question
+                    .get("created_at_ms")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|value| value >= 0),
+                "original question timestamp is invalid"
+            );
+            ensure!(
+                question.get("choices").and_then(Value::as_array).is_some(),
+                "original question choices are missing"
+            );
+            ensure!(
+                notification.get("focus").and_then(Value::as_str)
+                    == Some(&format!("question:{question_id}")),
+                "original question focus changed"
+            );
+        }
+        Some("message") => {
+            let message = record
+                .get("message")
+                .context("notification message is missing")?;
+            let message_id = message
+                .get("message_id")
+                .and_then(Value::as_str)
+                .context("original message ID is missing")?;
+            ensure!(
+                message.get("role").and_then(Value::as_str).is_some(),
+                "original message role is missing"
+            );
+            ensure!(
+                message.get("text").and_then(Value::as_str).is_some(),
+                "original message text is missing"
+            );
+            ensure!(
+                message.get("event_hash").and_then(Value::as_str).is_some(),
+                "original message event hash is missing"
+            );
+            ensure!(
+                message
+                    .get("created_at_ms")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|value| value >= 0),
+                "original message timestamp is invalid"
+            );
+            ensure!(
+                record.get("target") == Some(&expected_target),
+                "original message target changed"
+            );
+            ensure!(
+                notification.get("focus").and_then(Value::as_str) == Some(message_id),
+                "original message focus changed"
+            );
+        }
+        _ => bail!("original notification record is unavailable"),
+    }
+    Ok(record.clone())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1281,6 +1394,23 @@ impl Client {
             Ok(pending)
         })
         .await
+    }
+    pub async fn read_notification_record(
+        &self,
+        notification_id: String,
+        conversation_id: String,
+        target: InputTarget,
+    ) -> Result<Value> {
+        self.require_active()?;
+        let response = self
+            .read(ReadRequest::NotificationRecord {
+                notification_id: notification_id.clone(),
+                conversation_id: conversation_id.clone(),
+                target: target.clone(),
+            })
+            .await?;
+        self.require_active()?;
+        parse_notification_record(response, &notification_id, &conversation_id, &target)
     }
     pub async fn query_input(&self, operation_id: &str) -> Result<Value> {
         self.require_active()?;
@@ -3157,6 +3287,15 @@ impl ReadRequest {
             Self::TestCodexAppServer => (false, "test_codex_app_server", json!({})),
             Self::Questions => (true, "questions", json!({})),
             Self::Notifications => (true, "notifications", json!({})),
+            Self::NotificationRecord {
+                notification_id,
+                conversation_id,
+                ..
+            } => (
+                true,
+                "notifications",
+                json!({"notification_id":notification_id,"conversation_id":conversation_id}),
+            ),
             Self::RelaySettings => (false, "relay_settings", json!({})),
             Self::TriageSettings => (false, "triage_settings", json!({})),
             Self::ProviderModels { provider } => {

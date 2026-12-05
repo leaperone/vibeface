@@ -1139,6 +1139,23 @@ impl Desktop {
                 self.attachments.clear();
                 self.send(Command::SelectAttachmentScope(id.clone()), cx);
                 self.send(Command::Conversation(id.clone()), cx);
+                if let Some(target) = self
+                    .selected_target
+                    .clone()
+                    .filter(|target| matches!(target, InputTarget::Routine { .. }))
+                    && let Some(note) = self.snapshot.notifications.iter().find(|note| {
+                        note.conversation_id == *id && note.target.as_ref() == Some(&target)
+                    })
+                {
+                    self.send(
+                        Command::ReadNotificationRecord {
+                            notification_id: note.notification_id.clone(),
+                            conversation_id: id.clone(),
+                            target,
+                        },
+                        cx,
+                    );
+                }
             }
             Route::Task(task_id) => {
                 self.send(
@@ -1333,7 +1350,8 @@ impl Desktop {
             self.navigate(Route::Tasks, cx);
             return;
         };
-        self.navigate(Route::Chat(note.conversation_id.clone()), cx);
+        let conversation_id = note.conversation_id.clone();
+        self.navigate(Route::Chat(conversation_id.clone()), cx);
         if let Some(target) = note.target {
             self.target_kind = match target {
                 InputTarget::BotMain { .. } => 0,
@@ -1353,6 +1371,20 @@ impl Desktop {
                 _ => None,
             };
             self.selected_target = Some(target);
+            if let Some(target) = self
+                .selected_target
+                .clone()
+                .filter(|target| matches!(target, InputTarget::Routine { .. }))
+            {
+                self.send(
+                    Command::ReadNotificationRecord {
+                        notification_id: note.notification_id,
+                        conversation_id,
+                        target,
+                    },
+                    cx,
+                );
+            }
         }
         cx.notify();
     }

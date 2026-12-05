@@ -173,6 +173,33 @@ impl Backend {
                 };
                 Ok(())
             }),
+            Command::ReadNotificationRecord {
+                notification_id,
+                conversation_id,
+                target,
+            } => Box::pin(async move {
+                let key = serde_json::to_string(&(
+                    notification_id.clone(),
+                    conversation_id.clone(),
+                    &target,
+                ))?;
+                self.state.notification_record_key = Some(key);
+                self.state.notification_record = None;
+                self.state.notification_record_error = None;
+                self.state.notification_record_loading = true;
+                self.publish();
+                let result = self
+                    .client()?
+                    .read_notification_record(notification_id, conversation_id, target)
+                    .await;
+                self.state.notification_record_loading = false;
+                match result {
+                    Ok(record) => self.state.notification_record = Some(record),
+                    Err(error) => self.state.notification_record_error = Some(error.to_string()),
+                }
+                self.publish();
+                Ok(())
+            }),
             Command::Save {
                 editor,
                 values,

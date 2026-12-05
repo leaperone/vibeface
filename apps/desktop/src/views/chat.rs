@@ -1,6 +1,6 @@
 use crate::{
     app::Desktop,
-    ui::{Message, Route},
+    ui::{Message, Question, Route},
     views::{backend::Command, forms::Editor, presence, prompt},
 };
 use gpui_kit::component::scroll::ScrollableElement;
@@ -12,6 +12,7 @@ use gpui_kit::{
     },
     *,
 };
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use vibeface_protocol::workspace::{InputControl, InputTarget, WorkspaceCommand};
@@ -54,23 +55,18 @@ impl Desktop {
             note.conversation_id == conversation_id
                 && note.target.as_ref() == self.selected_target.as_ref()
         });
-        let record = note.and_then(|note| {
-            let focus = note.focus.as_deref()?;
-            if let Some(question_id) = focus.strip_prefix("question:") {
-                return self
-                    .snapshot
-                    .conversation
-                    .questions
-                    .iter()
-                    .find(|question| question.question_id == question_id)
-                    .map(|question| (None, Some(question)));
-            }
-            self.snapshot
-                .conversation
-                .messages
-                .iter()
-                .find(|message| message.message_id == focus)
-                .map(|message| (Some(message), None))
+        let key = note.and_then(|note| {
+            serde_json::to_string(&(
+                note.notification_id.clone(),
+                conversation_id.clone(),
+                self.selected_target.clone(),
+            ))
+            .ok()
+        });
+        let record = key.as_ref().and_then(|key| {
+            (self.snapshot.notification_record_key.as_ref() == Some(key))
+                .then(|| self.snapshot.notification_record.as_ref())
+                .flatten()
         });
         let mut body = div()
             .id("companion-recap")
@@ -81,7 +77,16 @@ impl Desktop {
             .py_3()
             .child("原例行记录")
             .child(format!("{state} · 原例行执行记录"));
-        if let Some((Some(message), None)) = record {
+        if let Some(record) =
+            record.filter(|record| record.get("kind").and_then(Value::as_str) == Some("message"))
+        {
+            let message: Message =
+                match serde_json::from_value(record.get("message").cloned().unwrap_or_default()) {
+                    Ok(message) => message,
+                    Err(_) => {
+                        return Some(body.child("这个提醒的原记录已不可用。").into_any_element());
+                    }
+                };
             body = body
                 .child(
                     div()
@@ -90,20 +95,49 @@ impl Desktop {
                         .child("本轮结果"),
                 )
                 .child(self.record_text(&format!("routine:{}", message.message_id), &message.text));
-        } else if let Some((None, Some(question))) = record {
-            body = body.child(self.question_card(question, cx));
+        } else if let Some(record) =
+            record.filter(|record| record.get("kind").and_then(Value::as_str) == Some("question"))
+        {
+            let question: Question =
+                match serde_json::from_value(record.get("question").cloned().unwrap_or_default()) {
+                    Ok(question) => question,
+                    Err(_) => {
+                        return Some(body.child("这个提醒的原记录已不可用。").into_any_element());
+                    }
+                };
+            body = body.child(self.question_card(&question, cx));
         } else {
-            body = body
-                .child("尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。")
-                .child(
+            let text = if self.snapshot.notification_record_loading {
+                "正在读取原例行记录…"
+            } else if self.snapshot.notification_record_error.is_some() {
+                self.snapshot
+                    .notification_record_error
+                    .as_deref()
+                    .unwrap_or("原例行记录读取失败")
+            } else if note.is_none() {
+                "这个例行记录没有原提醒标识，请从原通知重新打开。"
+            } else if !self.snapshot.online {
+                "原例行记录需要连接后读取；当前无法确认它的状态。"
+            } else {
+                "尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。"
+            };
+            body = body.child(text.to_owned());
+            if let Some(note) = note.filter(|note| note.target.is_some()) {
+                let target = note.target.clone().expect("filtered target");
+                body = body.child(
                     self.button(
                         "companion-recap-reread",
                         "重新读取原记录",
-                        Command::Conversation(conversation_id),
+                        Command::ReadNotificationRecord {
+                            notification_id: note.notification_id.clone(),
+                            conversation_id: conversation_id.clone(),
+                            target,
+                        },
                         cx,
                     )
-                    .disabled(!self.snapshot.online),
+                    .disabled(!self.snapshot.online || self.snapshot.notification_record_loading),
                 );
+            }
         }
         Some(body.into_any_element())
     }
@@ -301,6 +335,57 @@ impl Desktop {
                     .child(div().text_sm().child("要处理"))
                     .child(self.deferred_input_status(cx)),
             );
+        }
+        let sending_target = self.selected_bot().and_then(|bot| {
+            serde_json::to_value(InputTarget::BotMain {
+                bot_id: bot.bot_id.clone(),
+            })
+            .ok()
+        });
+        let sending = self
+            .snapshot
+            .pending_inputs
+            .iter()
+            .filter(|pending| {
+                pending.conversation_id == self.selected.as_deref().unwrap_or_default()
+                    && sending_target.as_ref() == Some(&pending.target)
+                    && pending.rejected.is_none()
+                    && pending.delivery != vibeface_client::InputDelivery::Unknown
+                    && pending.receipt.as_ref().is_none_or(|receipt| {
+                        receipt.stage != vibeface_client::InputReceiptStage::Unknown
+                    })
+            })
+            .collect::<Vec<_>>();
+        if !sending.is_empty() {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child("发送中"));
+            for pending in sending {
+                let text = conversation
+                    .messages
+                    .iter()
+                    .find(|message| message.message_id == pending.message_id)
+                    .map(|message| message.text.as_str())
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or(pending.message_id.as_str());
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_sm()
+                        .child(text.to_owned())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(self.palette().muted)
+                                .child(vibeface_client::pending_input_label(pending)),
+                        ),
+                );
+            }
+            content = content.child(rows);
         }
         let tasks = self.snapshot.conversation.works.iter().collect::<Vec<_>>();
         if !tasks.is_empty() {

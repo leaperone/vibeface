@@ -147,6 +147,11 @@ pub enum Command {
     /// Removes ordinary open questions from the pending inbox without answering them.
     DismissQuestions(Vec<(String, String)>),
     AckNotifications(Vec<(String, String)>),
+    ReadNotificationRecord {
+        notification_id: String,
+        conversation_id: String,
+        target: InputTarget,
+    },
     RetryReply {
         conversation_id: String,
         message_id: String,

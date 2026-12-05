@@ -119,6 +119,14 @@ fn every_unit_operation_accepts_only_its_discriminants() -> Result<()> {
         ReadRequest::TestCodexAppServer,
         ReadRequest::Questions,
         ReadRequest::Notifications,
+        ReadRequest::NotificationRecord {
+            notification_id: "notice".into(),
+            conversation_id: "chat".into(),
+            target: InputTarget::Routine {
+                bot_id: "bot".into(),
+                trigger: "schedule:check:1000".into(),
+            },
+        },
         ReadRequest::RelaySettings,
         ReadRequest::TriageSettings,
         ReadRequest::Delivery(DeliveryRead::Status),
@@ -223,6 +231,39 @@ fn missing_reads_use_the_web_methods_and_exact_time_window() {
         .wire(),
         (false, "diagnostics", json!({"since_ms":100,"until_ms":200}))
     );
+}
+
+#[test]
+fn notification_record_read_uses_exact_identity_and_wire_params() {
+    let target = InputTarget::Routine {
+        bot_id: "bot".into(),
+        trigger: "schedule:check:1000".into(),
+    };
+    assert_eq!(
+        ReadRequest::NotificationRecord {
+            notification_id: "notice".into(),
+            conversation_id: "chat".into(),
+            target: target.clone()
+        }
+        .wire(),
+        (
+            true,
+            "notifications",
+            json!({"notification_id":"notice","conversation_id":"chat"})
+        )
+    );
+    let response = json!({
+        "notifications": [{"notification_id":"notice","conversation_id":"chat","target":target,"focus":"result"}],
+        "record": {"kind":"message","target":target,"message":{"message_id":"result","role":"assistant","text":"result","event_hash":"event","created_at_ms":1}}
+    });
+    assert!(parse_notification_record(response.clone(), "notice", "chat", &target).is_ok());
+    assert!(parse_notification_record(response.clone(), "other", "chat", &target).is_err());
+    assert!(parse_notification_record(response.clone(), "notice", "other", &target).is_err());
+    let other = InputTarget::Routine {
+        bot_id: "bot".into(),
+        trigger: "schedule:other:1000".into(),
+    };
+    assert!(parse_notification_record(response, "notice", "chat", &other).is_err());
 }
 
 struct UnansweredEvidence {
