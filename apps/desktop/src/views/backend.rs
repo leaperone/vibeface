@@ -116,6 +116,16 @@ pub enum Command {
         draft: ComposerDraft,
         owner: Option<ComposerOwner>,
     },
+    Feedback {
+        conversation_id: String,
+        bot_id: String,
+        source: crate::views::feedback::FeedbackSource,
+        text: String,
+    },
+    BotRequest {
+        conversation_id: String,
+        draft: ComposerDraft,
+    },
     Workspace(WorkspaceCommand),
     StopReply(String),
     StopWork {
@@ -259,6 +269,13 @@ pub enum Event {
         memory_id: String,
         operation_id: String,
         state: vibeface_client::OperationState,
+        result: Option<serde_json::Value>,
+    },
+    MemoryRead {
+        conversation_id: String,
+        memory_id: String,
+        current: Option<crate::ui::MemoryReadState>,
+        receipt: Option<String>,
     },
     Error(String),
     Detail(Vec<(String, String)>),
@@ -279,6 +296,10 @@ pub enum Event {
         owner: ComposerOwner,
         error: String,
     },
+    FeedbackSaved,
+    FeedbackFailed(String),
+    BotRequestSaved,
+    BotRequestFailed(String),
     FormSaved(String),
     EditForm {
         editor: Editor,
@@ -376,6 +397,7 @@ pub struct Backend {
     snapshots: watch::Sender<Arc<Snapshot>>,
     attachments: BTreeMap<String, Vec<vibeface_protocol::workspace::Attachment>>,
     memory_context: Option<(String, String)>,
+    memory_operations: BTreeMap<String, (String, String)>,
 }
 pub type BackendChannels = (
     mpsc::Sender<Command>,
@@ -439,6 +461,7 @@ impl Backend {
                 snapshots,
                 attachments: BTreeMap::new(),
                 memory_context: None,
+                memory_operations: BTreeMap::new(),
             };
             backend.publish_host().await;
             #[cfg(test)]
@@ -522,14 +545,26 @@ impl Backend {
         match completed.result {
             Ok(operation) => {
                 if let Some((conversation_id, memory_id)) = self.memory_context.take() {
+                    self.memory_operations.insert(
+                        operation.id.clone(),
+                        (conversation_id.clone(), memory_id.clone()),
+                    );
                     let _ = self
                         .emit(Event::MemoryReceipt {
                             conversation_id,
                             memory_id,
                             operation_id: operation.id.clone(),
                             state: operation.state,
+                            result: operation.result.clone(),
                         })
                         .await;
+                    if matches!(
+                        operation.state,
+                        vibeface_client::OperationState::Accepted
+                            | vibeface_client::OperationState::Rejected
+                    ) {
+                        self.memory_operations.remove(&operation.id);
+                    }
                 }
                 if operation.state == vibeface_client::OperationState::Accepted {
                     if let Err(error) = self.finish_accepted_draft(&operation.id).await {
@@ -1018,6 +1053,9 @@ impl Command {
         }
         if matches!(self, Self::ReadMemory { .. }) {
             return snapshot.online;
+        }
+        if let Self::BotRequest { draft, .. } = self {
+            return snapshot.online && snapshot.writable && !draft.text.trim().is_empty();
         }
         if matches!(self, Self::MemoryControl { .. } | Self::Workspace(_)) {
             if let Self::Workspace(WorkspaceCommand::ControlTask { task_id, .. }) = self {

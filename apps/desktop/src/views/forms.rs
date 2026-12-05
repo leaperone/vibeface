@@ -158,6 +158,7 @@ pub enum Editor {
     CloseSettings(vibeface_client::SettingsReview),
     CreateTask,
     EditTask(String, u64),
+    CorrectTask(String, u64),
     CreateChannel,
     ChannelPost(String),
     Member(String),
@@ -324,7 +325,7 @@ impl Form {
                 ("expected_result", "预期结果", MultiLine),
                 ("dependencies", "依赖任务 ID，逗号分隔", SingleLine),
             ],
-            Editor::EditTask(..) => &[
+            Editor::EditTask(..) | Editor::CorrectTask(..) => &[
                 ("request", "任务要求", MultiLine),
                 ("expected_result", "预期结果", MultiLine),
                 ("dependencies", "依赖任务 ID，逗号分隔", SingleLine),

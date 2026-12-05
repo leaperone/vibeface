@@ -3,7 +3,10 @@ use crate::{
     ui::Route,
     views::{backend::Command, forms::Editor, records::HistoryBody, task_actions::task_controls},
 };
-use gpui_kit::{component::button::Button, *};
+use gpui_kit::{
+    component::{Disableable, button::Button},
+    *,
+};
 use std::collections::BTreeMap;
 use vibeface_protocol::workspace::{InputTarget, WorkspaceCommand};
 impl Desktop {
@@ -34,44 +37,41 @@ impl Desktop {
             ))
             .child(self.row("任务交代", task.request.clone()))
             .child(self.row("预期结果", task.expected_result.clone()));
-        let correction_target = if let Some(channel_id) = &task.channel_id {
-            InputTarget::ChannelTask {
-                channel_id: channel_id.clone(),
-                task_id: task.task_id.clone(),
-                bot_id: task.owner_bot.clone(),
-            }
-        } else {
-            InputTarget::Task {
-                task_id: task.task_id.clone(),
-            }
-        };
-        if let Some(bot) = self
-            .snapshot
-            .bots
-            .iter()
-            .find(|bot| bot.bot_id == task.owner_bot)
-        {
-            let conversation_id = bot.conversation_id.clone();
-            let target = correction_target.clone();
-            let request = task.request.clone();
-            let revision = task.revision;
+        let result_unknown = matches!(task.state.as_str(), "needs_reconciliation");
+        if result_unknown {
             page = page.child(
-                Button::new("task-correct-inline")
-                    .label("纠正任务")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.fill_composer(
-                            conversation_id.clone(),
-                            target.clone(),
-                            Some(revision),
-                            request.clone(),
-                            window,
-                            cx,
-                        );
-                    })),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .border_1()
+                    .border_color(self.palette().border)
+                    .child("任务结果待核实")
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(self.palette().muted)
+                            .child("可能已经产生改动。先查询任务记录，再决定是否继续或重试。"),
+                    )
+                    .child(self.button("task-query-result", "查询任务结果", Command::Refresh, cx)),
             );
         }
+        page = page.child(
+            self.open_editor(
+                "task-correct-inline",
+                "纠正任务并补充",
+                crate::views::forms::Editor::CorrectTask(task.task_id.clone(), task.revision),
+                BTreeMap::from([("request", task.request.clone())]),
+                cx,
+            )
+            .disabled(result_unknown),
+        );
         let (editor, values) = crate::views::task_actions::task_editor(task);
-        page = page.child(self.open_editor("task-revise", "修改任务", editor, values, cx));
+        page = page.child(
+            self.open_editor("task-revise", "修改任务", editor, values, cx)
+                .disabled(result_unknown),
+        );
         if let Some(channel_id) = &task.channel_id {
             page = page.child(self.nav(
                 "task-channel",
@@ -107,18 +107,24 @@ impl Desktop {
                 },
             );
         }
-        page = page.child(self.open_editor(
-            "task-assign",
-            "分派执行",
-            Editor::AssignTask(task.task_id.clone(), task.revision),
-            BTreeMap::from([
-                ("bot_id", task.owner_bot.clone()),
-                ("automatic", "false".into()),
-            ]),
-            cx,
-        ));
+        page = page.child(
+            self.open_editor(
+                "task-assign",
+                "分派执行",
+                Editor::AssignTask(task.task_id.clone(), task.revision),
+                BTreeMap::from([
+                    ("bot_id", task.owner_bot.clone()),
+                    ("automatic", "false".into()),
+                ]),
+                cx,
+            )
+            .disabled(result_unknown),
+        );
         for (label, command) in task_controls(task) {
-            page = page.child(self.button(label, label, command, cx));
+            page = page.child(
+                self.button(label, label, command, cx)
+                    .disabled(result_unknown),
+            );
         }
         for assignment in self
             .snapshot
@@ -233,56 +239,31 @@ impl Desktop {
                                 &format!("history:{}:body", event.event_hash),
                                 result_text,
                             ))
-                            .child(self.task_work_link(&event.scope_id, work_id, cx))
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "task-result-feedback-{}",
-                                    event.event_hash
-                                )))
-                                .label("针对这个结果补充")
-                                .on_click(cx.listener({
-                                    let task_id = task_id.clone();
-                                    let event_hash = event.event_hash.clone();
-                                    let scope_id = event.scope_id.clone();
-                                    move |this, _, window, cx| {
-                                        let Some(task) = this
-                                            .snapshot
-                                            .tasks
-                                            .iter()
-                                            .find(|task| task.task_id == task_id)
-                                        else {
-                                            return;
-                                        };
-                                        let Some(bot) = this
-                                            .snapshot
-                                            .bots
-                                            .iter()
-                                            .find(|bot| bot.bot_id == task.owner_bot)
-                                        else {
-                                            return;
-                                        };
-                                        let target = if let Some(channel_id) = &task.channel_id {
-                                            InputTarget::ChannelTask {
-                                                channel_id: channel_id.clone(),
-                                                task_id: task.task_id.clone(),
-                                                bot_id: task.owner_bot.clone(),
-                                            }
-                                        } else {
-                                            InputTarget::Task {
-                                                task_id: task.task_id.clone(),
-                                            }
-                                        };
-                                        this.fill_composer(
-                                            bot.conversation_id.clone(),
-                                            target,
-                                            Some(task.revision),
-                                        format!("这是对已有成果的反馈，请先讨论反馈，不继续或重新执行原任务。\n反馈会话 {scope_id}\n引用范围 {scope_id}\n任务 {} · 第 {} 版\n结果事件 {event_hash}\n\n我的反馈：\n", task.task_id, task.revision),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                })),
-                            )
+                            .child(self.task_work_link(&event.scope_id, work_id, cx));
+                        if let Some(task) = self
+                            .snapshot
+                            .tasks
+                            .iter()
+                            .find(|task| task.task_id == *task_id)
+                            && let Some(bot) = self
+                                .snapshot
+                                .bots
+                                .iter()
+                                .find(|bot| bot.bot_id == task.owner_bot)
+                        {
+                            row = row.child(self.feedback_panel(
+                                crate::views::feedback::FeedbackSource::TaskResult {
+                                    scope_id: event.scope_id.clone(),
+                                    task_id: task.task_id.clone(),
+                                    revision: task.revision,
+                                    event_hash: event.event_hash.clone(),
+                                },
+                                bot.conversation_id.clone(),
+                                bot.bot_id.clone(),
+                                bot.name.clone(),
+                                cx,
+                            ));
+                        }
                     }
                     HistoryBody::WorkspaceCommanded { command, .. } => {
                         row = row.child(match command {
@@ -305,6 +286,28 @@ impl Desktop {
                 if let Some(scope) = &event.attachment_conversation {
                     for file in event.body.attachments() {
                         row = row.child(self.record_attachment(&event.event_hash, scope, file, cx));
+                        if let Some(task) = self
+                            .snapshot
+                            .tasks
+                            .iter()
+                            .find(|task| task.task_id == *task_id)
+                            && let Some(bot) = self
+                                .snapshot
+                                .bots
+                                .iter()
+                                .find(|bot| bot.bot_id == task.owner_bot)
+                        {
+                            row = row.child(self.feedback_panel(
+                                crate::views::feedback::FeedbackSource::Attachment {
+                                    scope_id: scope.clone(),
+                                    attachment: file.clone(),
+                                },
+                                bot.conversation_id.clone(),
+                                bot.bot_id.clone(),
+                                bot.name.clone(),
+                                cx,
+                            ));
+                        }
                     }
                 }
                 page = page.child(row);
@@ -329,13 +332,17 @@ impl Desktop {
                     task_id: task_id.clone(),
                 }
             };
-            page = page.child(self.record_composer(
-                bot.conversation_id.clone(),
-                target,
-                Some(task.revision),
-                true,
-                cx,
-            ));
+            if result_unknown {
+                page = page.child("任务结果待核实期间不能发送补充。查询后再继续。");
+            } else {
+                page = page.child(self.record_composer(
+                    bot.conversation_id.clone(),
+                    target,
+                    Some(task.revision),
+                    true,
+                    cx,
+                ));
+            }
         }
         page.child(self.record_artifact_preview(cx))
             .into_any_element()

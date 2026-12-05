@@ -265,6 +265,25 @@ fn task_list_and_detail_controls_send_the_exact_task_revision(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn unknown_task_result_requires_query_before_actions_or_follow_up(cx: &mut TestAppContext) {
+    let mut snapshot = task_actions_fixture();
+    snapshot.tasks[1].state = "needs_reconciliation".into();
+    let mut h = open(cx, Route::Task("task-b".into()), snapshot);
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "task-query-result");
+    let command = h.commands.try_recv().expect("query task result");
+    assert!(matches!(command, Command::Refresh));
+    assert!(h.commands.try_recv().is_err());
+    for label in ["继续", "停止", "延后", "取消"] {
+        click(&h, cx, label);
+        assert!(h.commands.try_recv().is_err());
+    }
+}
+
+#[gpui_kit::test]
 fn task_list_and_detail_edit_prefill_and_save_only_supported_fields(cx: &mut TestAppContext) {
     use views::forms::Editor;
     for (route, editor_id) in [
@@ -310,6 +329,57 @@ fn task_list_and_detail_edit_prefill_and_save_only_supported_fields(cx: &mut Tes
         assert!(!values["_submission_id"].is_empty());
         assert!(h.commands.try_recv().is_err());
     }
+}
+
+#[gpui_kit::test]
+fn bot_request_keeps_local_draft_and_uses_main_bot_target(cx: &mut TestAppContext) {
+    let mut h = open(cx, Route::Bot, fixture());
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "bot-request");
+    h.window
+        .update(cx, |_, window, cx| {
+            h.view.update(cx, |view, cx| {
+                view.bot_request_editor.update(cx, |state, cx| {
+                    state.set_value("请更新合作约定", window, cx)
+                });
+            })
+        })
+        .unwrap();
+    click(&h, cx, "bot-request-send");
+    let (_, command) = scoped(h.commands.try_recv().expect("bot request"));
+    let Command::BotRequest {
+        conversation_id,
+        draft,
+    } = command
+    else {
+        panic!("bot request must use its local command");
+    };
+    assert_eq!(conversation_id, "chat-a");
+    assert_eq!(
+        draft.target,
+        InputTarget::BotMain {
+            bot_id: "bot-a".into()
+        }
+    );
+    assert_eq!(draft.text, "请更新合作约定");
+}
+
+#[gpui_kit::test]
+fn task_correction_opens_two_step_editor_with_expected_revision(cx: &mut TestAppContext) {
+    let h = open(cx, Route::Task("task-b".into()), task_actions_fixture());
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "task-correct-inline");
+    h.view.read_with(cx, |view, cx| {
+        let form = view.form.as_ref().expect("correction form");
+        assert!(matches!(&form.editor, views::forms::Editor::CorrectTask(id, 9) if id == "task-b"));
+        assert_eq!(form.values(cx)["request"], "首行\nBeta request");
+    });
 }
 
 #[gpui_kit::test]

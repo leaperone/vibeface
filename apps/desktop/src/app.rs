@@ -66,7 +66,10 @@ pub struct Desktop {
     pub composer: Entity<TextareaState>,
     pub memory_editor: Entity<TextareaState>,
     pub bot_request_editor: Entity<TextareaState>,
+    pub feedback_editor: Entity<TextareaState>,
     pub bot_request_open: bool,
+    pub bot_request_busy: bool,
+    pub bot_request_error: Option<String>,
     composer_revision: u64,
     _composer_events: Subscription,
     pending_input: Option<InputAck>,
@@ -113,6 +116,11 @@ pub struct Desktop {
     pub(crate) first_cooperation_seen: bool,
     pub(crate) first_cooperation_visible: bool,
     pub(crate) memory_preference: Option<MemoryPreferenceDraft>,
+    pub(crate) memory_saved: Option<SavedMemoryPreference>,
+    pub(crate) feedback_draft: Option<crate::views::feedback::FeedbackDraft>,
+    pub(crate) feedback_saved: Option<crate::views::feedback::FeedbackSaved>,
+    pub(crate) feedback_busy: bool,
+    pub(crate) feedback_error: Option<String>,
 }
 impl Desktop {
     pub fn new(
@@ -142,6 +150,7 @@ impl Desktop {
         let memory_editor = cx.new(|cx| TextareaState::new(window, cx).placeholder("偏好内容"));
         let bot_request_editor =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("修改请求草稿"));
+        let feedback_editor = cx.new(|cx| TextareaState::new(window, cx).placeholder("成果反馈"));
         let composer_events = cx.subscribe(&composer, |this, _, event, cx| match event {
             InputEvent::Change => {
                 this.composer_revision = this.composer_revision.wrapping_add(1);
@@ -225,7 +234,10 @@ impl Desktop {
             composer,
             memory_editor,
             bot_request_editor,
+            feedback_editor,
             bot_request_open: false,
+            bot_request_busy: false,
+            bot_request_error: None,
             composer_revision: 0,
             _composer_events: composer_events,
             pending_input: None,
@@ -274,6 +286,11 @@ impl Desktop {
             first_cooperation_seen: false,
             first_cooperation_visible: false,
             memory_preference: None,
+            memory_saved: None,
+            feedback_draft: None,
+            feedback_saved: None,
+            feedback_busy: false,
+            feedback_error: None,
         }
     }
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -508,13 +525,61 @@ impl Desktop {
                 memory_id,
                 operation_id,
                 state,
+                result,
             } => {
                 if let Some(draft) = self.memory_preference.as_mut()
                     && draft.conversation_id == conversation_id
                     && draft.memory_id == memory_id
                 {
                     draft.pending_operation = Some(operation_id.clone());
-                    draft.result = Some(match state {
+                    draft.unknown = state == vibeface_client::OperationState::Unknown;
+                    if matches!(
+                        state,
+                        vibeface_client::OperationState::Accepted
+                            | vibeface_client::OperationState::Rejected
+                    ) {
+                        draft.pending_operation = None;
+                    }
+                    if let Some(current) = result
+                        .as_ref()
+                        .and_then(|value| value.get("current"))
+                        .filter(|value| !value.is_null())
+                        && let (Some(text), Some(metadata)) = (
+                            current.get("text").and_then(|value| value.as_str()),
+                            current.get("metadata"),
+                        )
+                        && let (
+                            Some(epoch),
+                            Some(revision),
+                            Some(control_revision),
+                            Some(source_event_hash),
+                        ) = (
+                            metadata.get("epoch").and_then(|value| value.as_u64()),
+                            metadata.get("revision").and_then(|value| value.as_str()),
+                            metadata
+                                .get("control_revision")
+                                .and_then(|value| value.as_u64()),
+                            metadata
+                                .get("source_event_hash")
+                                .and_then(|value| value.as_str()),
+                        )
+                    {
+                        draft.result = Some(MemoryReadState {
+                            memory_id: memory_id.clone(),
+                            text: Some(text.to_owned()),
+                            metadata: MemoryMetadata {
+                                epoch,
+                                revision: revision.to_owned(),
+                                control_revision,
+                                source_event_hash: source_event_hash.to_owned(),
+                                user_controlled: metadata
+                                    .get("user_controlled")
+                                    .and_then(|value| value.as_bool())
+                                    .unwrap_or(false),
+                            },
+                        });
+                    }
+                    self.notice = Some(match state {
                         vibeface_client::OperationState::Accepted => "记忆已保存。".into(),
                         vibeface_client::OperationState::Rejected => {
                             "这次修改已记录，但当前版本已发生变化。草稿已保留。".into()
@@ -530,7 +595,55 @@ impl Desktop {
                         }
                     });
                     if state == vibeface_client::OperationState::Accepted {
+                        if let Some(result) = draft.result.clone() {
+                            self.memory_saved = Some(SavedMemoryPreference {
+                                conversation_id: conversation_id.clone(),
+                                message_id: draft.message_id.clone(),
+                                memory: result,
+                            });
+                        }
                         self.memory_preference = None;
+                    }
+                }
+                self.pending_action = false;
+                self.notice_is_error = false;
+                cx.notify();
+            }
+            Event::MemoryRead {
+                conversation_id,
+                memory_id,
+                current,
+                receipt,
+            } => {
+                if let Some(draft) = self.memory_preference.as_mut()
+                    && draft.conversation_id == conversation_id
+                    && draft.memory_id == memory_id
+                {
+                    draft.loaded = true;
+                    if let Some(current) = current {
+                        draft.base = Some(vibeface_client::MemoryBase {
+                            epoch: current.metadata.epoch.try_into().unwrap_or(1),
+                            version: Some(vibeface_client::MemoryVersion {
+                                revision: current.metadata.revision.clone(),
+                                control_revision: current
+                                    .metadata
+                                    .control_revision
+                                    .try_into()
+                                    .unwrap_or(u32::MAX),
+                                source_event_hash: current.metadata.source_event_hash.clone(),
+                            }),
+                        });
+                        if let Some(text) = current.text {
+                            draft.text = text;
+                        }
+                    } else {
+                        draft.base = Some(vibeface_client::MemoryBase {
+                            epoch: 1,
+                            version: None,
+                        });
+                    }
+                    if receipt.is_some() {
+                        draft.pending_operation = None;
                     }
                 }
                 self.pending_action = false;
@@ -616,6 +729,40 @@ impl Desktop {
                     self.notice = Some(error);
                     self.notice_is_error = true;
                 }
+            }
+            Event::BotRequestSaved => {
+                self.bot_request_busy = false;
+                self.bot_request_error = None;
+                self.bot_request_open = false;
+                self.bot_request_editor
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.notice = Some("修改请求已保存在主聊天，等待 Bot 确认。".into());
+                self.notice_is_error = false;
+            }
+            Event::BotRequestFailed(error) => {
+                self.bot_request_busy = false;
+                self.bot_request_error = Some(error);
+                self.notice_is_error = true;
+            }
+            Event::FeedbackSaved => {
+                self.feedback_busy = false;
+                self.feedback_error = None;
+                if let Some(draft) = self.feedback_draft.take() {
+                    self.feedback_saved = Some(crate::views::feedback::FeedbackSaved {
+                        conversation_id: draft.conversation_id,
+                        bot_name: draft.bot_name,
+                    });
+                }
+                self.feedback_editor
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.notice = Some("反馈已保存到主聊天，送达状态请查看原消息。".into());
+                self.notice_is_error = false;
+            }
+            Event::FeedbackFailed(error) => {
+                self.feedback_busy = false;
+                self.feedback_error = Some(error.clone());
+                self.notice = Some(error);
+                self.notice_is_error = true;
             }
             Event::ShutdownComplete => {
                 self.flush_draft();
@@ -825,6 +972,10 @@ impl Desktop {
             Command::Save { values, .. } => values.get("_submission_id").cloned(),
             _ => None,
         };
+        if matches!(command, Command::BotRequest { .. }) {
+            self.bot_request_busy = true;
+            self.bot_request_error = None;
+        }
         let command = if command.requires_session() {
             Command::Scoped {
                 generation: self.snapshot.generation,
@@ -835,6 +986,7 @@ impl Desktop {
         };
         if self.tx.try_send(command).is_err() {
             self.pending_action = false;
+            self.bot_request_busy = false;
             self.notice = Some("操作队列已满，请等待当前操作完成后重试。".into());
             if self
                 .form
@@ -1652,6 +1804,7 @@ impl Desktop {
         self.send_composer_input(id, draft, cx);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn fill_composer(
         &mut self,
         conversation_id: String,

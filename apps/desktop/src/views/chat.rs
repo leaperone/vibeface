@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use vibeface_protocol::workspace::{InputControl, InputTarget, WorkspaceCommand};
 
 impl Desktop {
-    fn companion_recap(&self) -> Option<AnyElement> {
+    fn companion_recap(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(InputTarget::Routine { trigger, .. }) = self.selected_target.as_ref() else {
             return None;
         };
@@ -48,19 +48,63 @@ impl Desktop {
         } else {
             "尚未结束"
         };
-        Some(
-            div()
-                .id("companion-recap")
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_6()
-                .py_3()
-                .child("原例行记录")
-                .child(format!("{state} · 原例行执行记录"))
+        let conversation_id = self.conversation_id().unwrap_or_default();
+        let note = self.snapshot.notifications.iter().find(|note| {
+            note.conversation_id == conversation_id
+                && note.target.as_ref() == self.selected_target.as_ref()
+        });
+        let record = note.and_then(|note| {
+            let focus = note.focus.as_deref()?;
+            if let Some(question_id) = focus.strip_prefix("question:") {
+                return self
+                    .snapshot
+                    .conversation
+                    .questions
+                    .iter()
+                    .find(|question| question.question_id == question_id)
+                    .map(|question| (None, Some(question)));
+            }
+            self.snapshot
+                .conversation
+                .messages
+                .iter()
+                .find(|message| message.message_id == focus)
+                .map(|message| (Some(message), None))
+        });
+        let mut body = div()
+            .id("companion-recap")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_6()
+            .py_3()
+            .child("原例行记录")
+            .child(format!("{state} · 原例行执行记录"));
+        if let Some((Some(message), None)) = record {
+            body = body
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child("本轮结果"),
+                )
+                .child(self.record_text(&format!("routine:{}", message.message_id), &message.text));
+        } else if let Some((None, Some(question))) = record {
+            body = body.child(self.question_card(question, cx));
+        } else {
+            body = body
                 .child("尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。")
-                .into_any_element(),
-        )
+                .child(
+                    self.button(
+                        "companion-recap-reread",
+                        "重新读取原记录",
+                        Command::Conversation(conversation_id),
+                        cx,
+                    )
+                    .disabled(!self.snapshot.online),
+                );
+        }
+        Some(body.into_any_element())
     }
 
     fn chat_target_label(&self) -> String {
@@ -1463,6 +1507,16 @@ impl Desktop {
         .w_full();
         let intent = prompt::prompt_intent(self.composer.read(cx).value().as_str());
         let running_target = self.activity_counts().1 > 0;
+        let unknown_target = self.snapshot.conversation.messages.iter().any(|message| {
+            message.role == "user"
+                && message.status.as_deref() == Some("unknown")
+                && match (&message.target, self.selected_target.as_ref()) {
+                    (Some(message_target), Some(target)) => message_target == target,
+                    (None, None) => true,
+                    (None, Some(InputTarget::BotMain { .. })) => true,
+                    _ => false,
+                }
+        });
         let starters = prompt::starter_examples(
             self.selected_bot()
                 .and_then(|bot| bot.project.as_ref())
@@ -1679,11 +1733,18 @@ impl Desktop {
                             .disabled(
                                 self.sending
                                     || !self.snapshot.can_stage_input()
+                                    || unknown_target
                                     || !self.selected_conversation_loaded(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.send_message(cx))),
                     ),
             )
+            .children(unknown_target.then(|| {
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("这条输入的结果待确认。先查询原操作，再继续发送。")
+            }))
             .child(
                 div()
                     .text_xs()
@@ -1696,7 +1757,7 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .child(self.history_coverage(vibeface_protocol::history::HistorySection::Messages, cx))
-            .children(self.companion_recap())
+            .children(self.companion_recap(cx))
             .child(timeline)
             .child(self.queued_inputs(cx))
             .child(self.deferred_input_status(cx))
@@ -1794,28 +1855,117 @@ impl Desktop {
                             .selected_bot()
                             .map(|bot| bot.name.clone())
                             .unwrap_or_else(|| "这个 Bot".into());
-                        actions =
-                            actions
-                                .child(format!("确认给 {bot_name} 的偏好"))
-                                .child(
-                                    Textarea::new(&self.memory_editor)
-                                        .h(px(90.))
-                                        .aria_label("偏好内容"),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "memory-preference-confirm-{}",
-                                        message.message_id
-                                    )))
-                                    .label("确认保存偏好")
-                                    .disabled(
-                                        !self.snapshot.writable
-                                            || self.sending
-                                            || self.memory_preference.as_ref().is_some_and(
-                                                |draft| draft.pending_operation.is_some(),
+                        actions = actions
+                            .child(format!("确认给 {bot_name} 的偏好"))
+                            .child(
+                                Textarea::new(&self.memory_editor)
+                                    .h(px(90.))
+                                    .aria_label("偏好内容"),
+                            )
+                            .children(self.memory_preference.as_ref().and_then(|draft| {
+                                draft.result.as_ref().map(|current| {
+                                    let message_id = message.message_id.clone();
+                                    let current_text = current.text.clone();
+                                    let base = vibeface_client::MemoryBase {
+                                        epoch: current.metadata.epoch.try_into().unwrap_or(1),
+                                        version: Some(vibeface_client::MemoryVersion {
+                                            revision: current.metadata.revision.clone(),
+                                            control_revision: current
+                                                .metadata
+                                                .control_revision
+                                                .try_into()
+                                                .unwrap_or(u32::MAX),
+                                            source_event_hash: current
+                                                .metadata
+                                                .source_event_hash
+                                                .clone(),
+                                        }),
+                                    };
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div().text_sm().text_color(self.palette().muted).child(
+                                                format!(
+                                                    "当前版本：{}",
+                                                    current_text
+                                                        .as_deref()
+                                                        .unwrap_or("已删除或尚无记录")
+                                                ),
                                             ),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "memory-preference-reedit-{message_id}"
+                                            )))
+                                            .label("按当前版本继续编辑")
+                                            .disabled(self.sending)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let Some(draft) = this.memory_preference.as_mut()
+                                                else {
+                                                    return;
+                                                };
+                                                draft.base = Some(base.clone());
+                                                draft.text =
+                                                    current_text.clone().unwrap_or_default();
+                                                draft.result = None;
+                                                draft.unknown = false;
+                                                draft.pending_operation = None;
+                                                this.memory_editor.update(cx, |state, cx| {
+                                                    state.set_value(draft.text.clone(), window, cx)
+                                                });
+                                                cx.notify();
+                                            })),
+                                        )
+                                })
+                            }))
+                            .children(self.memory_preference.as_ref().and_then(|draft| {
+                                draft
+                                    .pending_operation
+                                    .as_ref()
+                                    .filter(|_| draft.unknown)
+                                    .map(|operation_id| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child("服务器结果未知，先查询原回执。草稿已保留。")
+                                            .child(self.button(
+                                                SharedString::from(format!(
+                                                    "memory-reconcile-{}",
+                                                    message.message_id
+                                                )),
+                                                "查询原回执",
+                                                Command::Reconcile(operation_id.clone()),
+                                                cx,
+                                            ))
+                                    })
+                            }))
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "memory-preference-confirm-{}",
+                                    message.message_id
+                                )))
+                                .label("确认保存偏好")
+                                .disabled(
+                                    !self.snapshot.writable
+                                        || self.sending
+                                        || self
+                                            .memory_preference
+                                            .as_ref()
+                                            .is_some_and(|draft| !draft.loaded)
+                                        || self
+                                            .memory_preference
+                                            .as_ref()
+                                            .is_some_and(|draft| draft.pending_operation.is_some())
+                                        || self
+                                            .memory_preference
+                                            .as_ref()
+                                            .is_some_and(|draft| draft.result.is_some()),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         if this.memory_preference.is_some() {
                                             let text =
                                                 this.memory_editor.read(cx).value().to_string();
@@ -1835,7 +1985,12 @@ impl Desktop {
                                                 (
                                                     draft.conversation_id.clone(),
                                                     draft.memory_id.clone(),
-                                                    draft.base.clone(),
+                                                    draft.base.clone().unwrap_or(
+                                                        vibeface_client::MemoryBase {
+                                                            epoch: 1,
+                                                            version: None,
+                                                        },
+                                                    ),
                                                 )
                                             };
                                             this.send(
@@ -1848,19 +2003,22 @@ impl Desktop {
                                                 cx,
                                             );
                                         }
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "memory-preference-cancel-{}",
-                                        message.message_id
-                                    )))
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "memory-preference-cancel-{}",
+                                    message.message_id
+                                )))
+                                .label("取消")
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.memory_preference = None;
                                         cx.notify();
-                                    })),
-                                );
+                                    },
+                                )),
+                            );
                     } else {
                         let conversation_for_memory = conversation_id.clone();
                         let memory_text = message.text.clone();
@@ -1873,22 +2031,74 @@ impl Desktop {
                             .disabled(!self.snapshot.writable)
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
+                                    let saved = this.memory_saved.as_ref().filter(|saved| {
+                                        saved.conversation_id == conversation_for_memory
+                                            && saved.message_id == message_id
+                                    });
                                     this.memory_preference =
                                         Some(crate::ui::MemoryPreferenceDraft {
                                             conversation_id: conversation_for_memory.clone(),
                                             message_id: message_id.clone(),
-                                            memory_id: uuid::Uuid::new_v4().to_string(),
-                                            base: vibeface_client::MemoryBase {
-                                                epoch: 1,
-                                                version: None,
-                                            },
-                                            text: memory_text.clone(),
+                                            memory_id: saved
+                                                .map(|saved| saved.memory.memory_id.clone())
+                                                .unwrap_or_else(|| {
+                                                    uuid::Uuid::new_v4().to_string()
+                                                }),
+                                            base: saved.map(|saved| vibeface_client::MemoryBase {
+                                                epoch: saved
+                                                    .memory
+                                                    .metadata
+                                                    .epoch
+                                                    .try_into()
+                                                    .unwrap_or(1),
+                                                version: Some(vibeface_client::MemoryVersion {
+                                                    revision: saved
+                                                        .memory
+                                                        .metadata
+                                                        .revision
+                                                        .clone(),
+                                                    control_revision: saved
+                                                        .memory
+                                                        .metadata
+                                                        .control_revision
+                                                        .try_into()
+                                                        .unwrap_or(u32::MAX),
+                                                    source_event_hash: saved
+                                                        .memory
+                                                        .metadata
+                                                        .source_event_hash
+                                                        .clone(),
+                                                }),
+                                            }),
+                                            loaded: saved.is_some(),
+                                            text: saved
+                                                .and_then(|saved| saved.memory.text.clone())
+                                                .unwrap_or_else(|| memory_text.clone()),
                                             pending_operation: None,
+                                            unknown: false,
                                             result: None,
                                         });
+                                    let editor_text = this
+                                        .memory_preference
+                                        .as_ref()
+                                        .map(|draft| draft.text.clone())
+                                        .unwrap_or(memory_text.clone());
                                     this.memory_editor.update(cx, |state, cx| {
-                                        state.set_value(memory_text.clone(), window, cx)
+                                        state.set_value(editor_text, window, cx)
                                     });
+                                    if !saved.is_some() {
+                                        this.send(
+                                            Command::ReadMemory {
+                                                conversation_id: conversation_for_memory.clone(),
+                                                memory_id: this
+                                                    .memory_preference
+                                                    .as_ref()
+                                                    .map(|draft| draft.memory_id.clone())
+                                                    .unwrap_or_default(),
+                                            },
+                                            cx,
+                                        );
+                                    }
                                     cx.notify();
                                 },
                             )),

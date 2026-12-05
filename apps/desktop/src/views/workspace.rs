@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use gpui_kit::{
-    component::{button::Button, input::Textarea},
+    component::{Disableable, button::Button, input::Textarea},
     *,
 };
 use std::collections::BTreeMap;
@@ -690,6 +690,7 @@ impl Desktop {
                     .label("调整合作约定")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.bot_request_open = true;
+                        this.bot_request_error = None;
                         this.bot_request_editor.update(cx, |state, cx| {
                             state.set_value(
                                 format!(
@@ -707,41 +708,60 @@ impl Desktop {
                 Textarea::new(&self.bot_request_editor)
                     .h(px(100.))
                     .aria_label("修改请求草稿")
+                    .disabled(self.bot_request_busy)
             }))
-            .child(
+            .children(self.bot_request_open.then(|| {
+                let draft = ComposerDraft {
+                    target: InputTarget::BotMain {
+                        bot_id: bot_id.clone(),
+                    },
+                    intent: vibeface_protocol::workspace::InputIntent::Continue,
+                    text: self.bot_request_editor.read(cx).value().to_string(),
+                    attachments: vec![],
+                    expected_revision: None,
+                    quotes: None,
+                };
                 div()
                     .flex()
+                    .flex_col()
                     .gap_2()
-                    .child(
-                        Button::new("bot-request-cancel")
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.bot_request_open = false;
-                                this.bot_request_editor
-                                    .update(cx, |state, cx| state.set_value("", window, cx));
-                                cx.notify();
-                            })),
+                    .child("这只是可编辑的修改请求。由你发送后，再以 Bot 回复和保存的约定为准。")
+                    .children(
+                        self.bot_request_error.as_ref().map(|error| {
+                            div().text_color(self.palette().danger).child(error.clone())
+                        }),
                     )
-                    .child(self.button(
-                        "bot-request-send",
-                        "发送给 Bot",
-                        Command::Input {
-                            conversation_id: bot_conversation_id.clone(),
-                            draft: ComposerDraft {
-                                target: InputTarget::BotMain {
-                                    bot_id: bot_id.clone(),
-                                },
-                                intent: vibeface_protocol::workspace::InputIntent::Continue,
-                                text: self.bot_request_editor.read(cx).value().to_string(),
-                                attachments: vec![],
-                                expected_revision: None,
-                                quotes: None,
-                            },
-                            owner: None,
-                        },
-                        cx,
-                    )),
-            )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("bot-request-cancel")
+                                    .label("取消")
+                                    .disabled(self.bot_request_busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.bot_request_open = false;
+                                        this.bot_request_error = None;
+                                        this.bot_request_editor.update(cx, |state, cx| {
+                                            state.set_value("", window, cx)
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.button(
+                                    "bot-request-send",
+                                    "发送给 Bot",
+                                    Command::BotRequest {
+                                        conversation_id: bot_conversation_id.clone(),
+                                        draft,
+                                    },
+                                    cx,
+                                )
+                                .disabled(self.bot_request_busy),
+                            ),
+                    )
+            }))
             .child(
                 self.open_editor(
                     "edit-bot",

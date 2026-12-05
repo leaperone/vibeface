@@ -1,3 +1,251 @@
+use crate::app::Desktop;
+use gpui_kit::{
+    component::{Disableable, button::Button, input::Textarea},
+    *,
+};
+use vibeface_protocol::workspace::Attachment;
+
+#[derive(Clone, Debug)]
+pub(crate) struct FeedbackDraft {
+    pub source: FeedbackSource,
+    pub conversation_id: String,
+    pub bot_id: String,
+    pub bot_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FeedbackSaved {
+    pub conversation_id: String,
+    pub bot_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeedbackSource {
+    TaskResult {
+        scope_id: String,
+        task_id: String,
+        revision: u64,
+        event_hash: String,
+    },
+    WorkResult {
+        scope_id: String,
+        work_id: String,
+        event_hash: String,
+    },
+    Attachment {
+        scope_id: String,
+        attachment: Attachment,
+    },
+}
+
+pub(crate) fn valid_feedback_source(source: &FeedbackSource) -> bool {
+    let valid_hash = |hash: &str| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    };
+    match source {
+        FeedbackSource::TaskResult {
+            revision,
+            event_hash,
+            ..
+        } => *revision > 0 && valid_hash(event_hash),
+        FeedbackSource::WorkResult { event_hash, .. } => valid_hash(event_hash),
+        FeedbackSource::Attachment { attachment, .. } => valid_hash(&attachment.hash),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn feedback_label(source: &FeedbackSource) -> String {
+    match source {
+        FeedbackSource::TaskResult { revision, .. } => format!("第 {revision} 版任务结果"),
+        FeedbackSource::WorkResult { .. } => "这个工作结果".into(),
+        FeedbackSource::Attachment { attachment, .. } => format!("附件 {}", attachment.name),
+    }
+}
+
+pub(crate) fn feedback_reference(source: &FeedbackSource) -> String {
+    match source {
+        FeedbackSource::TaskResult {
+            task_id,
+            revision,
+            event_hash,
+            ..
+        } => format!("任务 {task_id} · 第 {revision} 版\n结果事件 {event_hash}"),
+        FeedbackSource::WorkResult {
+            work_id,
+            event_hash,
+            ..
+        } => format!("工作 {work_id}\n结果事件 {event_hash}"),
+        FeedbackSource::Attachment { attachment, .. } => format!(
+            "附件 {} · {} 字节\n文件指纹 {}",
+            attachment.name, attachment.size, attachment.hash
+        ),
+    }
+}
+
+pub(crate) fn feedback_message_for_source(
+    source: &FeedbackSource,
+    conversation_id: &str,
+    text: &str,
+) -> Result<String, String> {
+    if !valid_feedback_source(source) || text.trim().is_empty() {
+        return Err("请确认成果版本并填写反馈。".into());
+    }
+    Ok(format!(
+        "这是对已有成果的反馈，请先讨论反馈，不继续或重新执行原任务。\n反馈会话 {conversation_id}\n引用范围 {}\n{}\n\n我的反馈：\n{}",
+        source_scope_id(source),
+        feedback_reference(source),
+        text.trim()
+    ))
+}
+
+fn source_scope_id(source: &FeedbackSource) -> &str {
+    match source {
+        FeedbackSource::TaskResult { scope_id, .. }
+        | FeedbackSource::WorkResult { scope_id, .. }
+        | FeedbackSource::Attachment { scope_id, .. } => scope_id,
+    }
+}
+
+impl Desktop {
+    pub(crate) fn feedback_panel(
+        &self,
+        source: FeedbackSource,
+        conversation_id: String,
+        bot_id: String,
+        bot_name: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.feedback_draft.as_ref().is_some_and(|draft| {
+            draft.source == source && draft.conversation_id == conversation_id
+        });
+        if !active {
+            let saved = self
+                .feedback_saved
+                .as_ref()
+                .filter(|saved| saved.conversation_id == conversation_id);
+            let saved_conversation = saved.map(|saved| saved.conversation_id.clone());
+            let saved_bot = saved.map(|saved| saved.bot_name.clone());
+            let mut panel = div().flex().flex_col().gap_1().child(
+                Button::new(SharedString::from(format!(
+                    "feedback-open-{}",
+                    source_scope_id(&source)
+                )))
+                .label("针对这个结果补充")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.feedback_draft = Some(FeedbackDraft {
+                        source: source.clone(),
+                        conversation_id: conversation_id.clone(),
+                        bot_id: bot_id.clone(),
+                        bot_name: bot_name.clone(),
+                    });
+                    this.feedback_saved = None;
+                    this.feedback_editor
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    cx.notify();
+                })),
+            );
+            if let (Some(conversation), Some(bot)) = (saved_conversation, saved_bot) {
+                panel = panel
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(self.palette().muted)
+                            .child(format!(
+                                "反馈已保存到 {bot} 的主聊天，送达状态请查看原消息。"
+                            )),
+                    )
+                    .child(
+                        Button::new("feedback-open-chat")
+                            .label("打开主聊天")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(crate::ui::Route::Chat(conversation.clone()), cx);
+                            })),
+                    );
+            }
+            return panel.into_any_element();
+        }
+        let draft = self.feedback_draft.as_ref().expect("active feedback draft");
+        let reference = feedback_reference(&draft.source);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(format!(
+                "针对{}反馈给 {}",
+                feedback_label(&draft.source),
+                draft.bot_name
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("发到这个 Bot 的主聊天，原任务保持现状；是否继续工作由后续对话确认。"),
+            )
+            .child(div().text_sm().child(reference))
+            .children(self.feedback_error.as_ref().map(|error| {
+                div()
+                    .text_sm()
+                    .text_color(self.palette().danger)
+                    .child(error.clone())
+            }))
+            .child(
+                Textarea::new(&self.feedback_editor)
+                    .h(px(90.))
+                    .aria_label("成果反馈"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("feedback-send")
+                            .label(if self.feedback_busy {
+                                "正在保存反馈…"
+                            } else {
+                                "发送反馈到主聊天"
+                            })
+                            .disabled(
+                                self.feedback_busy
+                                    || self.feedback_editor.read(cx).value().trim().is_empty(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let Some(draft) = this.feedback_draft.clone() else {
+                                    return;
+                                };
+                                let text = this.feedback_editor.read(cx).value().to_string();
+                                this.feedback_busy = true;
+                                this.send(
+                                    crate::views::backend::Command::Feedback {
+                                        conversation_id: draft.conversation_id,
+                                        bot_id: draft.bot_id,
+                                        source: draft.source,
+                                        text,
+                                    },
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("feedback-cancel")
+                            .label("取消反馈")
+                            .disabled(self.feedback_busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.feedback_draft = None;
+                                this.feedback_saved = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn feedback_message(
     kind: &str,
     scope_id: &str,
@@ -6,30 +254,29 @@ pub(crate) fn feedback_message(
     event_hash: &str,
     text: &str,
 ) -> Result<String, String> {
-    if text.trim().is_empty()
-        || event_hash.len() != 64
-        || !event_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err("请确认成果版本并填写反馈。".into());
-    }
-    let reference = match kind {
-        "task_result" => format!(
-            "任务 {id} · 第 {} 版\n结果事件 {event_hash}",
-            revision.unwrap_or(0)
-        ),
-        "work_result" => format!("工作 {id}\n结果事件 {event_hash}"),
+    let source = match kind {
+        "task_result" => FeedbackSource::TaskResult {
+            scope_id: scope_id.into(),
+            task_id: id.into(),
+            revision: revision.unwrap_or_default(),
+            event_hash: event_hash.into(),
+        },
+        "work_result" => FeedbackSource::WorkResult {
+            scope_id: scope_id.into(),
+            work_id: id.into(),
+            event_hash: event_hash.into(),
+        },
         _ => return Err("不支持的成果引用。".into()),
     };
-    Ok(format!(
-        "这是对已有成果的反馈，请先讨论反馈，不继续或重新执行原任务。\n反馈会话 {scope_id}\n引用范围 {scope_id}\n{reference}\n\n我的反馈：\n{}",
-        text.trim()
-    ))
+    feedback_message_for_source(&source, scope_id, text)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::feedback_message;
-
+    use super::{
+        FeedbackSource, feedback_label, feedback_message, feedback_reference, valid_feedback_source,
+    };
+    use vibeface_protocol::workspace::Attachment;
     #[test]
     fn feedback_message_quotes_result_and_rejects_empty_text() {
         let hash = "a".repeat(64);
@@ -38,5 +285,19 @@ mod tests {
         assert!(message.contains("反馈会话 chat"));
         assert!(message.contains("任务 task · 第 2 版"));
         assert!(feedback_message("task_result", "chat", "task", Some(2), &hash, " ").is_err());
+    }
+    #[test]
+    fn attachment_source_includes_name_size_and_fingerprint() {
+        let source = FeedbackSource::Attachment {
+            scope_id: "scope".into(),
+            attachment: Attachment {
+                hash: "b".repeat(64),
+                size: 42,
+                name: "结果.txt".into(),
+            },
+        };
+        assert!(valid_feedback_source(&source));
+        assert_eq!(feedback_label(&source), "附件 结果.txt");
+        assert!(feedback_reference(&source).contains("42 字节"));
     }
 }

@@ -193,6 +193,7 @@ impl Backend {
                             | Editor::CloseSettings(_)
                             | Editor::Logs
                             | Editor::Member(_)
+                            | Editor::CorrectTask(..)
                     );
                     let identity_operation = matches!(
                         &editor,
@@ -244,6 +245,73 @@ impl Backend {
                     }
                 }
                 Ok(())
+            }),
+            Command::Feedback {
+                conversation_id,
+                bot_id,
+                source,
+                text,
+            } => Box::pin(async move {
+                let result = async {
+                    let message = crate::views::feedback::feedback_message_for_source(
+                        &source,
+                        &conversation_id,
+                        &text,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    self.send_draft(
+                        conversation_id,
+                        ComposerDraft {
+                            target: InputTarget::BotMain { bot_id },
+                            intent: InputIntent::Continue,
+                            text: message,
+                            attachments: vec![],
+                            expected_revision: None,
+                            quotes: None,
+                        },
+                        None,
+                        None,
+                    )
+                    .await
+                }
+                .await;
+                match result {
+                    Ok(()) => {
+                        let _ = self.emit(Event::FeedbackSaved).await;
+                    }
+                    Err(error) => {
+                        let _ = self
+                            .emit(Event::FeedbackFailed(format!(
+                                "反馈保存或确认未完成，草稿已保留：{error}"
+                            )))
+                            .await;
+                    }
+                }
+                Ok(())
+            }),
+            Command::BotRequest {
+                conversation_id,
+                draft,
+            } => Box::pin(async move {
+                let result = async {
+                    draft.validate().map_err(anyhow::Error::msg)?;
+                    self.send_draft(conversation_id, draft, None, None).await
+                }
+                .await;
+                match result {
+                    Ok(()) => {
+                        let _ = self.emit(Event::BotRequestSaved).await;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let _ = self
+                            .emit(Event::BotRequestFailed(format!(
+                                "修改请求保存或确认未完成，草稿已保留：{error}"
+                            )))
+                            .await;
+                        Ok(())
+                    }
+                }
             }),
             Command::RetryReply {
                 conversation_id,
@@ -470,6 +538,26 @@ impl Backend {
                         "此处只查询未知结果；尚未发送的操作须明确选择发送"
                     );
                     let result = self.client()?.reconcile(&id).await?;
+                    if let Some((conversation_id, memory_id)) =
+                        self.memory_operations.get(&id).cloned()
+                    {
+                        let _ = self
+                            .emit(Event::MemoryReceipt {
+                                conversation_id,
+                                memory_id,
+                                operation_id: id.clone(),
+                                state: result.state,
+                                result: result.result.clone(),
+                            })
+                            .await;
+                        if matches!(
+                            result.state,
+                            vibeface_client::OperationState::Accepted
+                                | vibeface_client::OperationState::Rejected
+                        ) {
+                            self.memory_operations.remove(&id);
+                        }
+                    }
                     if result.state != vibeface_client::OperationState::Unknown
                         && self
                             .state
@@ -918,7 +1006,7 @@ impl Backend {
                     let value = self
                         .client()?
                         .read(ReadRequest::Memory {
-                            conversation_id,
+                            conversation_id: conversation_id.clone(),
                             memory_id: memory_id.clone(),
                         })
                         .await?;
@@ -927,6 +1015,56 @@ impl Backend {
                         "记忆响应属于其他条目"
                     );
                     let current = &value["current"];
+                    let current_state =
+                        if current.is_null() {
+                            None
+                        } else {
+                            ensure!(current["memory_id"] == memory_id, "记忆响应属于其他条目");
+                            let metadata = &current["metadata"];
+                            let epoch = metadata["epoch"].as_u64().context("记忆版本缺少 epoch")?;
+                            ensure!(epoch == 1, "记忆数据版本不一致，请更新设备后再试");
+                            let revision = metadata["revision"]
+                                .as_str()
+                                .context("记忆版本缺少 revision")?;
+                            ensure!(
+                                revision.len() == 64
+                                    && revision.bytes().all(|byte| byte.is_ascii_hexdigit()
+                                        && !byte.is_ascii_uppercase()),
+                                "记忆版本格式无效"
+                            );
+                            let source_event_hash = metadata["source_event_hash"]
+                                .as_str()
+                                .context("记忆版本缺少 source_event_hash")?;
+                            ensure!(
+                                source_event_hash.len() == 64
+                                    && source_event_hash
+                                        .bytes()
+                                        .all(|byte| byte.is_ascii_hexdigit()
+                                            && !byte.is_ascii_uppercase()),
+                                "记忆来源事件格式无效"
+                            );
+                            let control_revision = metadata["control_revision"]
+                                .as_u64()
+                                .context("记忆版本缺少 control_revision")?;
+                            ensure!(control_revision <= u32::MAX as u64, "记忆版本编号无效");
+                            ensure!(
+                                current["text"].is_null() || current["text"].is_string(),
+                                "记忆内容格式无效"
+                            );
+                            Some(crate::ui::MemoryReadState {
+                                memory_id: memory_id.clone(),
+                                text: current["text"].as_str().map(ToOwned::to_owned),
+                                metadata: crate::ui::MemoryMetadata {
+                                    epoch,
+                                    revision: revision.to_owned(),
+                                    control_revision,
+                                    source_event_hash: source_event_hash.to_owned(),
+                                    user_controlled: metadata["user_controlled"]
+                                        .as_bool()
+                                        .unwrap_or(false),
+                                },
+                            })
+                        };
                     let rows = vec![
                         (
                             "当前记忆".into(),
@@ -947,6 +1085,14 @@ impl Backend {
                             value["receipt"].as_str().unwrap_or("未查询操作").into(),
                         ),
                     ];
+                    let _ = self
+                        .emit(Event::MemoryRead {
+                            conversation_id,
+                            memory_id,
+                            current: current_state,
+                            receipt: value["receipt"].as_str().map(ToOwned::to_owned),
+                        })
+                        .await;
                     let _ = self.emit(Event::Detail(rows)).await;
                 };
                 Ok(())

@@ -632,10 +632,24 @@ pub struct MemoryPreferenceDraft {
     pub conversation_id: String,
     pub message_id: String,
     pub memory_id: String,
-    pub base: vibeface_client::MemoryBase,
+    pub base: Option<vibeface_client::MemoryBase>,
+    pub loaded: bool,
     pub text: String,
     pub pending_operation: Option<String>,
-    pub result: Option<String>,
+    pub unknown: bool,
+    pub result: Option<MemoryReadState>,
+}
+#[derive(Clone, Debug)]
+pub struct MemoryReadState {
+    pub memory_id: String,
+    pub text: Option<String>,
+    pub metadata: MemoryMetadata,
+}
+#[derive(Clone, Debug)]
+pub struct SavedMemoryPreference {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub memory: MemoryReadState,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposerOwner {

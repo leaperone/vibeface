@@ -112,7 +112,10 @@ impl Desktop {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(self.open_editor("work-correct-task", "纠正任务", editor, values, cx))
+                    .child(
+                        self.open_editor("work-correct-task", "纠正任务", editor, values, cx)
+                            .disabled(uncertain),
+                    )
                     .children(
                         task_actions_for_work(task)
                             .into_iter()
@@ -123,6 +126,7 @@ impl Desktop {
                                     action,
                                     cx,
                                 )
+                                .disabled(uncertain)
                             }),
                     )
                     .children(task.channel_id.as_ref().map(|channel_id| {
@@ -260,17 +264,6 @@ impl Desktop {
             page = page.child(self.row("执行说明", reason.clone()));
         }
         if !work.result_text.is_empty() {
-            let feedback_text = work.source_events.last().and_then(|event_hash| {
-                crate::views::feedback::feedback_message(
-                    "work_result",
-                    conversation_id,
-                    work_id,
-                    None,
-                    event_hash,
-                    "",
-                )
-                .err()
-            });
             page = page
                 .child(self.row(
                     if matches!(
@@ -287,37 +280,44 @@ impl Desktop {
                 ))
                 .child(
                     self.record_text(&format!("work:{}:result", work.work_id), &work.result_text),
-                )
-                .child(
-                    Button::new("work-result-feedback")
-                        .label("针对这个结果补充")
-                        .disabled(feedback_text.is_none())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let Some(detail) = this.snapshot.work_detail.as_ref() else {
-                                return;
-                            };
-                            let work = &detail.work;
-                            let Some(event_hash) = work.source_events.last() else {
-                                return;
-                            };
-                            this.fill_composer(
-                                work.conversation_id.clone(),
-                                InputTarget::Work {
-                                    work_id: work.work_id.clone(),
-                                },
-                                None,
-                                format!("这是对已有成果的反馈，请先讨论反馈，不继续或重新执行原任务。\n反馈会话 {}\n引用范围 {}\n工作 {}\n结果事件 {}\n\n我的反馈：\n", work.conversation_id, work.conversation_id, work.work_id, event_hash),
-                                window,
-                                cx,
-                            );
-                        })),
                 );
+            if let Some(event_hash) = work.source_events.last()
+                && let Some(bot) = self
+                    .snapshot
+                    .bots
+                    .iter()
+                    .find(|bot| bot.conversation_id == work.conversation_id)
+            {
+                page = page.child(self.feedback_panel(
+                    crate::views::feedback::FeedbackSource::WorkResult {
+                        scope_id: work.conversation_id.clone(),
+                        work_id: work.work_id.clone(),
+                        event_hash: event_hash.clone(),
+                    },
+                    work.conversation_id.clone(),
+                    bot.bot_id.clone(),
+                    bot.name.clone(),
+                    cx,
+                ));
+            }
         } else if work.outcome.is_some() {
             page = page.child("此终态没有结果文本。");
         }
         if uncertain {
             page = page
                 .child("设备尚未证明实际结果。先查询原记录；重新执行可能重复产生副作用。")
+                .child(
+                    self.button(
+                        "work-query-result",
+                        "查询原记录",
+                        Command::WorkDetail {
+                            conversation_id: conversation_id.clone(),
+                            work_id: work_id.clone(),
+                        },
+                        cx,
+                    )
+                    .disabled(!self.snapshot.online),
+                )
                 .child(
                     self.ask(
                         "work-settle-completed",
@@ -569,17 +569,21 @@ impl Desktop {
                 cx,
             )));
         }
-        page.child(self.record_artifact_preview(cx))
-            .child(self.record_composer(
+        let mut tail = page.child(self.record_artifact_preview(cx));
+        if uncertain {
+            tail = tail.child("结果待核实期间不能发送补充。先查询原记录，再决定是否继续。");
+        } else {
+            tail = tail.child(self.record_composer(
                 conversation_id.clone(),
                 InputTarget::Work {
                     work_id: work_id.clone(),
                 },
                 None,
-                active && !uncertain && work.state != WorkState::Interrupting,
+                active && work.state != WorkState::Interrupting,
                 cx,
-            ))
-            .into_any_element()
+            ));
+        }
+        tail.into_any_element()
     }
 
     fn nav_work_link(
