@@ -235,6 +235,7 @@ impl Backend {
                 id: item.id,
                 state: operation_label(item.state).into(),
                 target_node: item.target_node,
+                result: item.result,
             })
             .collect();
         self.publish();

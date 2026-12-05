@@ -104,6 +104,7 @@ pub struct Desktop {
     draft_store: crate::views::composer_drafts::DraftStore,
     draft_dir: Option<PathBuf>,
     draft_revision: u64,
+    pub(crate) presence_timer: Option<gpui_kit::Task<()>>,
 }
 impl Desktop {
     pub fn new(
@@ -253,6 +254,7 @@ impl Desktop {
             draft_store: crate::views::composer_drafts::DraftStore::default(),
             draft_dir: None,
             draft_revision: 0,
+            presence_timer: None,
         }
     }
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -1702,6 +1704,9 @@ impl Desktop {
 }
 impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.route, Route::Chat(_)) {
+            self.ensure_presence_timer(cx);
+        }
         let p = self.palette();
         if let Some(fixture) = &self.fixture {
             return div()

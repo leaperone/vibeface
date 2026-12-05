@@ -777,6 +777,7 @@ impl Backend {
                 id: operation.id,
                 state: operation_label(operation.state).into(),
                 target_node: operation.target_node,
+                result: operation.result,
             })
             .collect();
         next.online = true;

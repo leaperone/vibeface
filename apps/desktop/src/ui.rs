@@ -108,6 +108,8 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub merged: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Work {
@@ -130,6 +132,22 @@ pub struct Work {
     pub result_text: String,
     #[serde(default)]
     pub target_node: String,
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub phase: Option<crate::views::records::WorkPhase>,
+    #[serde(default)]
+    pub stop: Option<String>,
+    #[serde(default)]
+    pub dispatched_at_ms: Option<i64>,
+    #[serde(default)]
+    pub finished_at_ms: Option<i64>,
+    #[serde(default)]
+    pub target: Option<InputTarget>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Question {
@@ -355,6 +373,22 @@ pub struct Job {
     pub message_id: Option<String>,
     #[serde(default)]
     pub failure: Option<vibeface_bridge::failure::ExecFailure>,
+    #[serde(default)]
+    pub hold_reason: Option<String>,
+    #[serde(default)]
+    pub reply_message_id: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<JobRuntime>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct JobRuntime {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub attempted_at_ms: i64,
 }
 impl Job {
     pub fn is_active(&self) -> bool {
@@ -528,6 +562,8 @@ pub struct Pending {
     pub id: String,
     pub state: String,
     pub target_node: String,
+    #[allow(dead_code)]
+    pub result: Option<serde_json::Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ComposerDraft {
@@ -845,6 +881,9 @@ pub struct LiveProgress {
     pub items: Vec<(String, String)>,
     pub tools: Vec<ToolProgress>,
     pub tools_omitted: usize,
+    pub at_ms: i64,
+    pub target_node: Option<String>,
+    pub kind: Option<String>,
 }
 pub fn apply_progress(
     streams: &mut Vec<LiveProgress>,
@@ -901,6 +940,11 @@ pub fn apply_progress(
     }
     current.trigger = event["trigger"].as_str().map(str::to_owned);
     current.work_id = event["work_id"].as_str().map(str::to_owned);
+    current.target_node = event["target_node"].as_str().map(str::to_owned);
+    current.kind = Some(kind.into());
+    current.at_ms = event["at_ms"]
+        .as_i64()
+        .unwrap_or_else(|| vibeface_protocol::now_ms() as i64);
     if sequence <= current.sequence {
         return Ok(false);
     }
