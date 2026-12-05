@@ -73,6 +73,7 @@ pub enum SettingsKind {
     Triage,
     Relay,
     Provider(Provider),
+    OpencodeEndpoint,
 }
 #[derive(Clone)]
 pub enum Command {
@@ -126,6 +127,11 @@ pub enum Command {
         question_id: String,
         text: String,
     },
+    /// Answers each open question with the fixed Web ignore answer in order.
+    IgnoreQuestions(Vec<(String, String)>),
+    /// Removes ordinary open questions from the pending inbox without answering them.
+    DismissQuestions(Vec<(String, String)>),
+    AckNotifications(Vec<(String, String)>),
     RetryReply {
         conversation_id: String,
         message_id: String,
@@ -207,7 +213,11 @@ pub enum Command {
     },
     NodeSettings(String),
     ReadLogs {
-        search: String,
+        query: crate::views::log_entries::LogQuery,
+    },
+    CopyLogs {
+        query: crate::views::log_entries::LogQuery,
+        what: String,
     },
     Transfers,
     SelectAttachmentScope(String),
@@ -232,6 +242,14 @@ pub enum Event {
     Notice(String),
     Error(String),
     Detail(Vec<(String, String)>),
+    Logs {
+        records: Vec<crate::views::log_entries::LogRecord>,
+        query: crate::views::log_entries::LogQuery,
+    },
+    CopyText {
+        text: String,
+        notice: String,
+    },
     Attachments {
         conversation_id: String,
         attachments: Vec<vibeface_protocol::workspace::Attachment>,
@@ -632,6 +650,7 @@ impl Backend {
                     text: input.text.clone(),
                     attachments: input.attachments.clone(),
                     expected_revision: input.route.expected_revision,
+                    quotes: None,
                 },
             })
         } else {
@@ -945,6 +964,7 @@ impl Command {
                 | Self::ReadTriage
                 | Self::NodeSettings(_)
                 | Self::ReadLogs { .. }
+                | Self::CopyLogs { .. }
                 | Self::DiagnosticsSave(_)
         )
     }

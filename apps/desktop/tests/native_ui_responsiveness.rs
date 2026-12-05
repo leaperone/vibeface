@@ -230,6 +230,7 @@ fn input(text: &str) -> Command {
             text: text.into(),
             attachments: vec![],
             expected_revision: None,
+            quotes: None,
         },
     }
 }

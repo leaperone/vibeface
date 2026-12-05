@@ -1,7 +1,7 @@
 use crate::{
     app::Desktop,
     ui::Route,
-    views::{backend::Command, forms::Editor},
+    views::{backend::Command, forms::Editor, presence},
 };
 use gpui_kit::{
     component::{
@@ -15,6 +15,438 @@ use std::collections::BTreeMap;
 use vibeface_protocol::workspace::{InputControl, InputIntent, InputTarget, WorkspaceCommand};
 
 impl Desktop {
+    pub(crate) fn ensure_presence_timer(&mut self, cx: &mut Context<Self>) {
+        if self.presence_timer.is_some() {
+            return;
+        }
+        self.presence_timer = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let stop = this
+                    .update(cx, |this, cx| {
+                        if !matches!(this.route, Route::Chat(_)) {
+                            this.presence_timer = None;
+                            return true;
+                        }
+                        cx.notify();
+                        false
+                    })
+                    .is_err();
+                if stop {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn chat_presence(&self, now_ms: i64) -> Option<presence::ReplyPresence> {
+        let conversation = &self.snapshot.conversation;
+        let owner_reachable = conversation
+            .conversation
+            .as_ref()
+            .and_then(|identity| identity.owner.as_ref())
+            .and_then(|owner| {
+                self.snapshot
+                    .nodes
+                    .iter()
+                    .find(|node| &node.device_id == owner)
+            })
+            .map(|node| node.online);
+        let pending = conversation
+            .messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .filter_map(|message| {
+                let delivery = match message.status.as_deref()? {
+                    "sending" => presence::PendingDelivery::Saved,
+                    "queued" | "merging" => presence::PendingDelivery::Submitting,
+                    "unknown" => presence::PendingDelivery::Unknown,
+                    _ => return None,
+                };
+                Some(presence::PresencePending {
+                    message_id: message.message_id.clone(),
+                    created_at_ms: message.created_at_ms,
+                    delivery,
+                    rejected: None,
+                    receipt: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        let jobs = conversation
+            .scheduler
+            .effective_jobs()
+            .into_iter()
+            .map(|job| presence::PresenceJob {
+                state: job.state.clone(),
+                hold_reason: job
+                    .hold_reason
+                    .as_deref()
+                    .and_then(|reason| serde_json::from_value(serde_json::json!(reason)).ok()),
+                runtime: job.runtime.as_ref().and_then(|runtime| {
+                    Some(presence::TurnRuntime {
+                        provider: runtime.provider.clone(),
+                        stage: serde_json::from_value(serde_json::json!(runtime.stage)).ok()?,
+                        attempted_at_ms: runtime.attempted_at_ms,
+                    })
+                }),
+                message_id: job.message_id.clone(),
+                reply_message_id: job.reply_message_id.clone(),
+                trigger: job.trigger.clone(),
+            })
+            .collect::<Vec<_>>();
+        let progress = self
+            .snapshot
+            .live
+            .iter()
+            .filter_map(|item| match item.kind.as_deref() {
+                Some("manager_progress") => Some(presence::LiveProgress::Manager(
+                    presence::ManagerLiveProgress {
+                        conversation_id: item.conversation_id.clone(),
+                        trigger: item.trigger.clone().unwrap_or_default(),
+                        at: item.at_ms,
+                        tools: item
+                            .tools
+                            .iter()
+                            .map(|tool| presence::ProgressTool {
+                                item_id: tool.item_id.clone(),
+                                name: tool.name.clone(),
+                            })
+                            .collect(),
+                    },
+                )),
+                Some("native_progress") => Some(presence::LiveProgress::Native(
+                    presence::NativeLiveProgress {
+                        work_id: item.work_id.clone().unwrap_or_default(),
+                        target_node: item.target_node.clone().unwrap_or_default(),
+                        at: item.at_ms,
+                        tools: item
+                            .tools
+                            .iter()
+                            .map(|tool| presence::ProgressTool {
+                                item_id: tool.item_id.clone(),
+                                name: tool.name.clone(),
+                            })
+                            .collect(),
+                    },
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let works = conversation
+            .works
+            .iter()
+            .map(|work| presence::PresenceWork {
+                work_id: work.work_id.clone(),
+                state: work.state.clone(),
+                outcome: work.outcome.map(|outcome| match outcome {
+                    crate::views::records::WorkOutcome::Completed => {
+                        presence::WorkOutcome::Completed
+                    }
+                    crate::views::records::WorkOutcome::Failed => presence::WorkOutcome::Failed,
+                    crate::views::records::WorkOutcome::Interrupted => {
+                        presence::WorkOutcome::Interrupted
+                    }
+                    crate::views::records::WorkOutcome::Rejected => presence::WorkOutcome::Rejected,
+                    crate::views::records::WorkOutcome::Unverified => {
+                        presence::WorkOutcome::Unverified
+                    }
+                }),
+                finished_at_ms: work.finished_at_ms,
+                dispatched_at_ms: work.dispatched_at_ms,
+                target: work.target.as_ref().map(|target| presence::WorkTarget {
+                    kind: match target {
+                        InputTarget::BotMain { .. } => "bot_main".into(),
+                        InputTarget::Routine { .. } => "routine".into(),
+                        _ => "other".into(),
+                    },
+                }),
+                trigger: (!work.trigger.is_empty()).then(|| work.trigger.clone()),
+            })
+            .collect::<Vec<_>>();
+        let newest_sent = conversation
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| presence::NewestSent {
+                message_id: message.message_id.clone(),
+                created_at_ms: message.created_at_ms,
+            });
+        let latest_assistant_at = presence::latest_assistant_time(Some(
+            &conversation
+                .messages
+                .iter()
+                .map(|message| presence::TranscriptRoleMessage {
+                    role: message.role.clone(),
+                    created_at_ms: message.created_at_ms,
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let sent_times = conversation
+            .messages
+            .iter()
+            .map(|message| (message.message_id.clone(), message.created_at_ms))
+            .collect::<BTreeMap<_, _>>();
+        let connection = presence::reply_connection(self.snapshot.online, owner_reachable);
+        presence::reply_presence(presence::ReplyPresenceInput {
+            conversation_id: self.selected.as_deref().unwrap_or_default(),
+            pending: &pending,
+            newest_sent: newest_sent.as_ref(),
+            jobs: &jobs,
+            progress: &progress,
+            works: Some(&works),
+            latest_assistant_at,
+            sent_at: &|id| sent_times.get(id).copied(),
+            connection,
+            now_ms,
+        })
+    }
+
+    fn presence_line(&self, now_ms: i64, cx: &mut Context<Self>) -> AnyElement {
+        let Some(presence) = self.chat_presence(now_ms) else {
+            return div().into_any_element();
+        };
+        let streaming = self.snapshot.live.iter().any(|item| {
+            item.conversation_id == self.selected.as_deref().unwrap_or_default()
+                && !item.text.is_empty()
+        });
+        if !presence::presence_own_row(Some(&presence), streaming) {
+            return div().into_any_element();
+        }
+        let elapsed = presence::presence_elapsed(presence.since, now_ms);
+        let mut text = presence.label;
+        if let Some(hint) = presence.hint {
+            text.push_str(" · ");
+            text.push_str(&hint);
+        }
+        if let Some(elapsed) = elapsed {
+            text.push_str(" · ");
+            text.push_str(&elapsed);
+        }
+        let _ = cx;
+        div()
+            .px_6()
+            .py_2()
+            .text_sm()
+            .text_color(self.palette().muted)
+            .child(text)
+            .into_any_element()
+    }
+
+    fn handoff_strip(&self, now_ms: i64, cx: &mut Context<Self>) -> AnyElement {
+        let works = self
+            .snapshot
+            .conversation
+            .works
+            .iter()
+            .map(|work| presence::HandoffWork {
+                work_id: work.work_id.clone(),
+                target_node: work.target_node.clone(),
+                title: work.title.clone(),
+                state: work.state.clone(),
+                summary: work.summary.clone(),
+                outcome: work.outcome.map(|outcome| match outcome {
+                    crate::views::records::WorkOutcome::Completed => {
+                        presence::WorkOutcome::Completed
+                    }
+                    crate::views::records::WorkOutcome::Failed => presence::WorkOutcome::Failed,
+                    crate::views::records::WorkOutcome::Interrupted => {
+                        presence::WorkOutcome::Interrupted
+                    }
+                    crate::views::records::WorkOutcome::Rejected => presence::WorkOutcome::Rejected,
+                    crate::views::records::WorkOutcome::Unverified => {
+                        presence::WorkOutcome::Unverified
+                    }
+                }),
+                failure_reason: None,
+                failure: None,
+                kind: work.kind.clone(),
+                parent: work.parent.clone(),
+                stop: work.stop.clone(),
+                phase: work.phase.map(|phase| match phase {
+                    crate::views::records::WorkPhase::Started => presence::WorkPhase::Started,
+                    crate::views::records::WorkPhase::Running => presence::WorkPhase::Running,
+                    crate::views::records::WorkPhase::Interrupting => {
+                        presence::WorkPhase::Interrupting
+                    }
+                    crate::views::records::WorkPhase::Finishing => presence::WorkPhase::Finishing,
+                }),
+                dispatched_at_ms: work.dispatched_at_ms,
+                finished_at_ms: work.finished_at_ms,
+            })
+            .collect::<Vec<_>>();
+        let nodes = self
+            .snapshot
+            .nodes
+            .iter()
+            .map(|node| presence::NodeInfo {
+                device_id: node.device_id.clone(),
+                online: node.online,
+                revoked: node.revoked,
+                codex_connected: None,
+            })
+            .collect::<Vec<_>>();
+        let progress = self
+            .snapshot
+            .live
+            .iter()
+            .filter_map(|item| {
+                item.kind
+                    .as_deref()
+                    .filter(|kind| *kind == "native_progress")
+                    .map(|_| {
+                        presence::LiveProgress::Native(presence::NativeLiveProgress {
+                            work_id: item.work_id.clone().unwrap_or_default(),
+                            target_node: item.target_node.clone().unwrap_or_default(),
+                            at: item.at_ms,
+                            tools: item
+                                .tools
+                                .iter()
+                                .map(|tool| presence::ProgressTool {
+                                    item_id: tool.item_id.clone(),
+                                    name: tool.name.clone(),
+                                })
+                                .collect(),
+                        })
+                    })
+            })
+            .collect::<Vec<_>>();
+        let summary = presence::active_handoffs(presence::ActiveHandoffsInput {
+            works: &works,
+            nodes: &nodes,
+            progress: &progress,
+            online: self.snapshot.online,
+            asking_work_ids: None,
+            device_name: &|id| {
+                self.snapshot
+                    .nodes
+                    .iter()
+                    .find(|node| node.device_id == id)
+                    .map(|node| node.name.clone())
+                    .unwrap_or_else(|| "未知设备".into())
+            },
+            now_ms,
+        });
+        if summary.items.is_empty() {
+            return div().into_any_element();
+        }
+        let conversation_id = self.conversation_id().unwrap_or_default();
+        let mut strip = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_6()
+            .py_2()
+            .border_y_1()
+            .border_color(self.palette().border);
+        for item in summary.items.into_iter().take(2) {
+            let glyph = if item.away || item.stale {
+                "⌁"
+            } else if item.active {
+                "●"
+            } else {
+                "○"
+            };
+            let elapsed = item
+                .since
+                .and_then(|since| presence::presence_elapsed(Some(since), now_ms));
+            let label = format!(
+                "{glyph} {} · {} · {}{}",
+                item.title,
+                item.device,
+                item.step,
+                elapsed
+                    .map(|value| format!(" · {value}"))
+                    .unwrap_or_default()
+            );
+            let route = Route::Work {
+                conversation_id: conversation_id.clone(),
+                work_id: item.work_id,
+            };
+            strip = strip.child(
+                Button::new(SharedString::from(format!("handoff-{}", label)))
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx))),
+            );
+        }
+        let presence = self.chat_presence(now_ms);
+        let streaming = self.snapshot.live.iter().any(|item| {
+            item.conversation_id == self.selected.as_deref().unwrap_or_default()
+                && !item.text.is_empty()
+        });
+        let show_presence_row = presence
+            .as_ref()
+            .is_some_and(|presence| presence::presence_own_row(Some(presence), streaming));
+        if let Some(reassurance) = summary
+            .reassurance
+            .filter(|_| !presence::hide_reassurance(presence.as_ref(), show_presence_row))
+        {
+            strip = strip.child(
+                div()
+                    .text_xs()
+                    .text_color(self.palette().muted)
+                    .child(reassurance),
+            );
+        }
+        strip.into_any_element()
+    }
+
+    fn deferred_input_status(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut cards = div().flex().flex_col().gap_2().px_6().py_2();
+        for pending in self
+            .snapshot
+            .pending
+            .iter()
+            .filter(|pending| pending.state.contains("未知") || pending.state.contains("核对"))
+        {
+            let id = pending.id.clone();
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .border_1()
+                .border_color(self.palette().border)
+                .child("这次回复的结果待确认")
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child("可能已经执行过，先查看结果，再决定是否重试。"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child("再查一次只会更新记录，不会重新执行。"),
+                )
+                .child(
+                    div().flex().flex_wrap().gap_2().child(
+                        Button::new(SharedString::from(format!("query-result-{id}")))
+                            .label("查询结果")
+                            .on_click(cx.listener({
+                                let id = id.clone();
+                                move |this, _, _, cx| this.send(Command::Reconcile(id.clone()), cx)
+                            })),
+                    ),
+                );
+            if pending.state.contains("已存本机") {
+                card = card.child(
+                    Button::new(SharedString::from(format!("retry-input-{id}")))
+                        .label("重试原输入")
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, _, _, cx| this.send(Command::SendStaged(id.clone()), cx)
+                        })),
+                );
+            }
+            cards = cards.child(card);
+        }
+        cards.into_any_element()
+    }
+
     pub(crate) fn chat(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.selected_conversation_loaded() {
             let mut page = self.page().child(self.bot_context_header(cx));
@@ -84,10 +516,11 @@ impl Desktop {
             targets = targets.child(
                 Button::new(SharedString::from(format!("target-{index}")))
                     .label(*label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.target_kind = index;
                         this.selected_target = None;
                         this.target_revision = None;
+                        this.restore_loaded_draft(window, cx);
                         cx.notify();
                     })),
             );
@@ -115,10 +548,59 @@ impl Desktop {
             .child(targets)
             .child(self.target_picker(cx))
             .child(intents)
+            .children(self.quoting.as_ref().map(|message| {
+                let speaker = if message.role == "user" {
+                    "你".to_owned()
+                } else if message.role == "bot" {
+                    message
+                        .sender
+                        .as_ref()
+                        .map(|sender| sender.name.clone())
+                        .unwrap_or_else(|| "另一个 Bot".into())
+                } else {
+                    self.selected_bot()
+                        .map(|bot| bot.name.clone())
+                        .unwrap_or_else(|| "Bot".into())
+                };
+                let preview = if message.text.trim().is_empty() {
+                    "附件".to_owned()
+                } else {
+                    message
+                        .text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                div()
+                    .flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(div().max_w(relative(0.4)).truncate().child(speaker))
+                    .child(div().max_w(relative(0.4)).truncate().child(preview))
+                    .child(
+                        Button::new("cancel-quote")
+                            .label("取消引用")
+                            .tooltip("取消引用（Esc）")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quoting = None;
+                                cx.notify();
+                            })),
+                    )
+            }))
             .child(
-                Textarea::new(&self.composer)
-                    .h(px(110.))
-                    .aria_label("消息内容"),
+                div()
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.quoting = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        Textarea::new(&self.composer)
+                            .h(px(110.))
+                            .aria_label("消息内容"),
+                    ),
             )
             .child(
                 div()
@@ -147,9 +629,7 @@ impl Desktop {
                                     || !self.snapshot.can_stage_input()
                                     || !self.selected_conversation_loaded(),
                             )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.send_message(window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, _, cx| this.send_message(cx))),
                     ),
             )
             .child(div().text_xs().child(format!(
@@ -178,6 +658,9 @@ impl Desktop {
                     .map(|(name, value)| self.row(name.clone(), value.clone())),
             )
             .child(self.queued_inputs(cx))
+            .child(self.deferred_input_status(cx))
+            .child(self.handoff_strip(vibeface_protocol::now_ms() as i64, cx))
+            .child(self.presence_line(vibeface_protocol::now_ms() as i64, cx))
             .child(composer)
             .into_any_element()
     }
@@ -194,6 +677,21 @@ impl Desktop {
                     .on_click(move |_, _, cx| crate::host::platform::copy_text(cx, text.clone())),
             );
             if let Some(conversation_id) = self.conversation_id() {
+                if !matches!(
+                    message.status.as_deref(),
+                    Some("sending" | "streaming" | "interrupted")
+                ) && !message.message_id.starts_with("live:")
+                {
+                    let quoted = message.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("quote-{}", message.message_id)))
+                            .label("引用")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.quoting = Some(quoted.clone());
+                                cx.notify();
+                            })),
+                    );
+                }
                 if message.role == "user"
                     && self
                         .snapshot
@@ -452,9 +950,10 @@ impl Desktop {
                     } else {
                         label
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected_target = Some(target.clone());
                         this.target_revision = revision;
+                        this.restore_loaded_draft(window, cx);
                         cx.notify();
                     })),
             );

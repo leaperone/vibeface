@@ -4,6 +4,7 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
+        questions::approval_note,
         records::{HistoryBody, RecordScope, WorkOutcome},
         work_detail::outcome_label,
     },
@@ -599,7 +600,10 @@ impl Desktop {
                     _ => false,
                 }
         }) {
-            let mut row = self.row("频道任务需要你回复", question.text.clone());
+            let mut row = self.row(
+                "频道任务需要你回复",
+                approval_note(question).unwrap_or(question.text.as_str()),
+            );
             for choice in &question.choices {
                 row = row.child(
                     self.button(
@@ -1047,6 +1051,7 @@ impl Desktop {
                                 vec![]
                             },
                             expected_revision: revision,
+                            quotes: None,
                         };
                         if let Err(error) = draft.validate() {
                             this.notice = Some(error);

@@ -244,6 +244,7 @@ async fn native_backend_cold_offline_stages_original_input_in_actual_outbox() ->
             text: "offline native input".into(),
             attachments: vec![],
             expected_revision: None,
+            quotes: None,
         },
     })
     .await?;
@@ -382,6 +383,7 @@ async fn native_backend_cold_offline_stages_original_input_in_actual_outbox() ->
             text: "must not stage".into(),
             attachments: vec![],
             expected_revision: None,
+            quotes: None,
         },
     })
     .await?;

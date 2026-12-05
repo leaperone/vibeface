@@ -1,3 +1,4 @@
+use crate::views::composer_keys::submit_key;
 use crate::{
     theme::Palette,
     ui::*,
@@ -15,7 +16,12 @@ use gpui_kit::{
     },
     *,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 use vibeface_protocol::workspace::{InputIntent, InputTarget, WorkspaceCommand};
 
@@ -65,7 +71,9 @@ pub struct Desktop {
     startup_local_attempted: bool,
     pub history_query: Entity<InputState>,
     _history_query_events: Subscription,
+    pub log_view: crate::views::log_entries::LogViewState,
     pub form: Option<Form>,
+    _form_events: Vec<Subscription>,
     pub selected: Option<String>,
     pub target_kind: usize,
     pub selected_target: Option<InputTarget>,
@@ -90,6 +98,13 @@ pub struct Desktop {
     pub host: Option<crate::host::HostSnapshot>,
     pub detail: Vec<(String, String)>,
     pub confirmation: Option<Command>,
+    pub quoting: Option<Message>,
+    bulk_ignore_armed_at: Option<Instant>,
+    pending_action: bool,
+    draft_store: crate::views::composer_drafts::DraftStore,
+    draft_dir: Option<PathBuf>,
+    draft_revision: u64,
+    pub(crate) presence_timer: Option<gpui_kit::Task<()>>,
 }
 impl Desktop {
     pub fn new(
@@ -106,14 +121,28 @@ impl Desktop {
                 cx.notify();
             }
         });
+        let log_view = crate::views::log_entries::LogViewState::new(window, cx);
         let composer = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder("输入消息。Enter 换行，点击发送提交。")
+            // gpui-base 0.9.1 `InputBaseState::enter` (state.rs:2385-2488)
+            // emits PressEnter without inserting a newline when submit_on_enter
+            // is enabled. IME marked text is handled by the platform before this
+            // path, so a composing Enter does not emit PressEnter.
+            TextareaState::new(window, cx)
+                .placeholder("发消息")
+                .submit_on_enter(true)
         });
-        let composer_events = cx.subscribe(&composer, |this, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
+        let composer_events = cx.subscribe(&composer, |this, _, event, cx| match event {
+            InputEvent::Change => {
                 this.composer_revision = this.composer_revision.wrapping_add(1);
+                this.schedule_draft_save(cx);
                 cx.notify();
             }
+            InputEvent::PressEnter { secondary, shift }
+                if submit_key(*shift, *secondary, false) =>
+            {
+                this.send_message(cx)
+            }
+            _ => {}
         });
         let timeline = Timeline::new();
         timeline
@@ -190,7 +219,9 @@ impl Desktop {
             startup_local_attempted: false,
             history_query,
             _history_query_events: history_events,
+            log_view,
             form: None,
+            _form_events: Vec::new(),
             selected: None,
             target_kind: 0,
             selected_target: None,
@@ -217,6 +248,13 @@ impl Desktop {
             host: None,
             detail: vec![],
             confirmation: None,
+            quoting: None,
+            bulk_ignore_armed_at: None,
+            pending_action: false,
+            draft_store: crate::views::composer_drafts::DraftStore::default(),
+            draft_dir: None,
+            draft_revision: 0,
+            presence_timer: None,
         }
     }
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -323,6 +361,7 @@ impl Desktop {
                     .update_live(&snapshot.live, self.selected.as_deref(), cx);
                 let history_scope_changed = self.snapshot.generation != snapshot.generation;
                 self.snapshot = snapshot;
+                self.restore_loaded_draft(window, cx);
                 if changed || history_scope_changed {
                     self.prepare_history_list();
                 }
@@ -368,6 +407,33 @@ impl Desktop {
                 }
             }
             Event::Host(host) => {
+                let directory = host.client_storage_dir.clone();
+                self.draft_dir = Some(directory.clone());
+                cx.spawn_in(window, async move |this, cx| {
+                    let loaded = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::views::composer_drafts::DraftStore::load(&directory).ok()
+                        })
+                        .await;
+                    if let Some(store) = loaded {
+                        let _ = cx.update(|window, cx| {
+                            this.update(cx, |this, cx| {
+                                this.draft_store = store;
+                                if this.composer_revision == 0
+                                    && this.composer.read(cx).value().is_empty()
+                                    && let Some(key) = this.draft_key()
+                                    && let Some(entry) = this.draft_store.get(&key)
+                                {
+                                    this.composer.update(cx, |state, cx| {
+                                        state.set_value(entry.text.clone(), window, cx);
+                                    });
+                                }
+                            })
+                        });
+                    }
+                })
+                .detach();
                 self.dark = match host.preferences.theme {
                     crate::host::Theme::Dark => true,
                     crate::host::Theme::Light => false,
@@ -395,14 +461,25 @@ impl Desktop {
                 }
             }
             Event::Notice(notice) => {
+                self.pending_action = false;
                 self.notice = Some(notice);
                 self.notice_is_error = false;
             }
             Event::Detail(rows) => self.detail = rows,
+            Event::Logs { records, query } => {
+                self.log_view.apply_loaded(records, query);
+            }
+            Event::CopyText { text, notice } => {
+                crate::host::platform::copy_text(cx, text);
+                self.notice = Some(notice);
+                self.notice_is_error = false;
+            }
             Event::Error(error) => {
+                self.pending_action = false;
                 self.notice = Some(error);
                 self.notice_is_error = true;
                 self.form_pending = false;
+                self.log_view.busy = false;
             }
             Event::Attachments {
                 conversation_id,
@@ -410,6 +487,14 @@ impl Desktop {
             } => {
                 if self.attachment_scope.as_ref() == Some(&conversation_id) {
                     self.attachments = attachments;
+                    let placeholder = if self.attachments.is_empty() {
+                        "发消息"
+                    } else {
+                        "给附件写句说明"
+                    };
+                    self.composer.update(cx, |state, cx| {
+                        state.set_placeholder(placeholder, window, cx);
+                    });
                 }
             }
             Event::EditForm { editor, values } => self.edit(editor, values, window, cx),
@@ -460,7 +545,10 @@ impl Desktop {
                     self.notice_is_error = true;
                 }
             }
-            Event::ShutdownComplete => cx.quit(),
+            Event::ShutdownComplete => {
+                self.flush_draft();
+                cx.quit();
+            }
             Event::Scoped { .. } => {}
         }
         self.try_startup_local_connection(window, cx);
@@ -515,11 +603,90 @@ impl Desktop {
             );
         serde_json::json!({"runtime_ui":"gpui","phase":"completed","window_opened":true,"pid":std::process::id(),"node_started":false,"controlled_fixture":true,"input_text":input_text,"submitted_text":submitted_text,"action_count":action_count,"focused":focused,"ime_verified":false})
     }
+    fn draft_key(&self) -> Option<String> {
+        self.selected.clone().map(|conversation| {
+            self.selected_target
+                .as_ref()
+                .map_or(conversation.clone(), |target| {
+                    format!(
+                        "{conversation}:{}",
+                        serde_json::to_string(target).unwrap_or_default()
+                    )
+                })
+        })
+    }
+
+    pub(crate) fn restore_loaded_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer.read(cx).value().is_empty() {
+            return;
+        }
+        let Some(key) = self.draft_key() else { return };
+        let Some(entry) = self.draft_store.get(&key).cloned() else {
+            return;
+        };
+        self.composer.update(cx, |state, cx| {
+            state.set_value(entry.text, window, cx);
+        });
+    }
+
+    fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.draft_key() else { return };
+        let _ = self.draft_store.get(&key);
+        let text = self.composer.read(cx).value().to_string();
+        self.draft_store
+            .set(key, text, vibeface_protocol::now_ms() as i64);
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        let revision = self.draft_revision;
+        let Some(directory) = self.draft_dir.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |this, _| {
+                if this.draft_revision == revision {
+                    let store = this.draft_store.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("desktop-draft-save".into())
+                        .spawn(move || {
+                            let _ = store.save(&directory);
+                        });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn flush_draft(&self) {
+        let Some(directory) = self.draft_dir.clone() else {
+            return;
+        };
+        let _ = self.draft_store.save(&directory);
+    }
+
     pub fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         self.enqueue(command, cx);
     }
     fn enqueue(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        if matches!(command, Command::IgnoreQuestions(_))
+            && let Some(armed) = self.bulk_ignore_armed_at
+            && armed.elapsed().as_millis() < 400
+        {
+            self.notice = Some("请稍等再确认忽略，避免重复点击。".into());
+            cx.notify();
+            return false;
+        }
         self.confirmation = None;
+        self.bulk_ignore_armed_at = None;
+        if matches!(
+            command,
+            Command::IgnoreQuestions(_)
+                | Command::DismissQuestions(_)
+                | Command::AckNotifications(_)
+        ) {
+            self.pending_action = true;
+        }
         let form_id = match &command {
             Command::Save { values, .. } => values.get("_submission_id").cloned(),
             _ => None,
@@ -533,6 +700,7 @@ impl Desktop {
             command
         };
         if self.tx.try_send(command).is_err() {
+            self.pending_action = false;
             self.notice = Some("操作队列已满，请等待当前操作完成后重试。".into());
             if self
                 .form
@@ -608,13 +776,23 @@ impl Desktop {
             && owner.attachment_scope == self.attachment_scope
             && ack.draft.intent == self.intent
             && ack.draft.text == self.composer.read(cx).value().as_str()
+            && ack.draft.quotes.as_deref()
+                == self
+                    .quoting
+                    .as_ref()
+                    .map(|message| message.message_id.as_str())
             && ack.draft.attachments == self.attachments;
         self.pending_input = None;
         self.sending = false;
         if unchanged {
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
+            self.schedule_draft_save(cx);
             self.attachments.clear();
+            self.composer.update(cx, |state, cx| {
+                state.set_placeholder("发消息", window, cx);
+            });
+            self.quoting = None;
         } else {
             self.notice = Some("原输入已存本机，编辑器中的修改已保留。".into());
         }
@@ -744,12 +922,7 @@ impl Desktop {
             {
                 self.send(Command::Host(HostAction::Refresh), cx);
             }
-            Route::Logs => self.send(
-                Command::ReadLogs {
-                    search: String::new(),
-                },
-                cx,
-            ),
+            Route::Logs => self.load_logs(cx),
             Route::Transfers => self.send(Command::Transfers, cx),
             _ => {}
         }
@@ -897,13 +1070,30 @@ impl Desktop {
             self.attachments.clear();
             self.send(Command::SelectAttachmentScope(scope), cx);
         }
-        self.form = Some(Form::new(
-            editor,
-            values,
-            self.snapshot.generation,
-            window,
-            cx,
-        ));
+        let form = Form::new(editor, values, self.snapshot.generation, window, cx);
+        self._form_events.clear();
+        if matches!(form.editor, Editor::OpencodeEndpoint) {
+            for field in &form.fields {
+                let sub = match &field.control {
+                    crate::views::forms::FieldControl::SingleLine(state) => {
+                        cx.subscribe(state, |_, _, event, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                cx.notify();
+                            }
+                        })
+                    }
+                    crate::views::forms::FieldControl::MultiLine(state) => {
+                        cx.subscribe(state, |_, _, event, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                cx.notify();
+                            }
+                        })
+                    }
+                };
+                self._form_events.push(sub);
+            }
+        }
+        self.form = Some(form);
         self.form_pending = false;
         self.notice = None;
         cx.notify();
@@ -922,7 +1112,7 @@ impl Desktop {
         let network = self.snapshot.network.clone();
         Button::new(id)
             .label(label)
-            .disabled(!command.available(&self.snapshot))
+            .disabled(self.pending_action || !command.available(&self.snapshot))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.same_view_scope(generation, &network) {
                     this.notice = Some("连接已切换，请从当前页面重新操作。".into());
@@ -981,10 +1171,23 @@ impl Desktop {
         Button::new(id)
             .label(label)
             .danger()
-            .disabled(!command.available(&self.snapshot))
+            .disabled(self.pending_action || !command.available(&self.snapshot))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.same_view_scope(generation, &network) {
+                    if matches!(command, Command::IgnoreQuestions(_))
+                        && let Some(armed) = this.bulk_ignore_armed_at
+                    {
+                        if armed.elapsed().as_millis() < 400 {
+                            this.notice = Some("请稍等再确认忽略，避免重复点击。".into());
+                            cx.notify();
+                            return;
+                        }
+                        this.bulk_ignore_armed_at = None;
+                    }
                     this.confirmation = Some(command.clone());
+                    if matches!(command, Command::IgnoreQuestions(_)) {
+                        this.bulk_ignore_armed_at = Some(Instant::now());
+                    }
                     cx.notify();
                 }
             }))
@@ -1044,7 +1247,7 @@ impl Desktop {
     pub(crate) fn conversation_id(&self) -> Option<String> {
         self.selected.clone()
     }
-    fn enqueue_form(
+    pub(crate) fn enqueue_form(
         &mut self,
         editor: Editor,
         values: BTreeMap<String, String>,
@@ -1069,7 +1272,9 @@ impl Desktop {
             .filter(|form| Some(&form.submission_id) == submission_id.as_ref())
         {
             for field in &form.fields {
-                if ["unlock_password", "password", "ticket", "token"].contains(&field.key) {
+                if ["unlock_password", "password", "ticket", "token", "api_key"]
+                    .contains(&field.key)
+                {
                     field.control.set_value("", window, cx);
                 }
             }
@@ -1173,7 +1378,7 @@ impl Desktop {
             }
         }
     }
-    fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.form_pending {
             return;
         }
@@ -1264,7 +1469,7 @@ impl Desktop {
         }).detach();
     }
 
-    pub(crate) fn send_message(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn send_message(&mut self, cx: &mut Context<Self>) {
         let Some(bot) = self.selected_bot() else {
             self.notice = Some("请先选择 Bot。".into());
             return;
@@ -1292,6 +1497,10 @@ impl Desktop {
             text: self.composer.read(cx).value().to_string(),
             attachments: self.attachments.clone(),
             expected_revision: self.target_revision,
+            quotes: self
+                .quoting
+                .as_ref()
+                .map(|message| message.message_id.clone()),
         };
         if let Err(error) = draft.validate() {
             self.notice = Some(error);
@@ -1495,6 +1704,9 @@ impl Desktop {
 }
 impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if matches!(self.route, Route::Chat(_)) {
+            self.ensure_presence_timer(cx);
+        }
         let p = self.palette();
         if let Some(fixture) = &self.fixture {
             return div()
@@ -1521,7 +1733,11 @@ impl Render for Desktop {
                 .into_any_element();
         }
         let p = self.palette();
-        let content = if let Some(form) = &self.form {
+        let content = if let Some(form) = &self.form
+            && matches!(form.editor, Editor::OpencodeEndpoint)
+        {
+            self.render_opencode_endpoint_form(form, cx)
+        } else if let Some(form) = &self.form {
             self.page()
                 .child(form.render())
                 .children(
@@ -1701,29 +1917,7 @@ impl Render for Desktop {
                         cx,
                     ))
                     .into_any_element(),
-                Route::Logs => self
-                    .page()
-                    .child(
-                        Button::new("save-diagnostics")
-                            .label("保存脱敏诊断包")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_diagnostics(cx))),
-                    )
-                    .child(self.open_editor(
-                        "filter-logs",
-                        "筛选日志",
-                        Editor::Logs,
-                        BTreeMap::new(),
-                        cx,
-                    ))
-                    .child(self.button(
-                        "refresh-logs",
-                        "刷新日志",
-                        Command::ReadLogs {
-                            search: String::new(),
-                        },
-                        cx,
-                    ))
-                    .into_any_element(),
+                Route::Logs => self.logs(cx),
             }
         };
         let mut main = div()
@@ -1838,24 +2032,62 @@ impl Render for Desktop {
         }
         if let Some(command) = &self.confirmation {
             if let Some(summary) = self.delivery_confirmation(command) {
-                main = main.child(
-                    div()
-                        .px_6()
-                        .py_3()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .id("delivery-confirmation-details")
-                                .max_h(px(340.))
-                                .overflow_y_scroll()
-                                .child(summary),
-                        )
-                        .child(self.button("confirm-danger", "确认执行", command.clone(), cx)),
-                );
+                main =
+                    main.child(
+                        div()
+                            .px_6()
+                            .py_3()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("delivery-confirmation-details")
+                                    .max_h(px(340.))
+                                    .overflow_y_scroll()
+                                    .child(summary),
+                            )
+                            .child(Button::new("cancel-danger").label("取消").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirmation = None;
+                                    this.bulk_ignore_armed_at = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.button("confirm-danger", "确认执行", command.clone(), cx)),
+                    );
             } else {
-                main=main.child(div().px_6().py_3().flex().gap_3().child(match command{Command::RestoreProfile{..}=>"按已读取的原始变更恢复此字段，其他配置保留。名称、模型等通过原Bot提交修改请求，执行结果仍需核对。",Command::SwitchProfile(_)=>"切换会关闭当前连接。原身份、待发操作和恢复计划保留；未知写入需回原档案核对。",Command::StopWork{..}=>"停止请求会转发到执行设备，结果以设备确认的状态为准。",Command::ResolveWork{..}=>"仅记录你已经核实的结果，不重新执行工作。",Command::ConfirmIdentityBackup(_)=>"请确认新恢复文件已保存，并核对显示的路径与摘要。",Command::DeliveryConfirm(_)=>"按已显示的文件、费用与截止时间确认。结果未知时先查询原订单。",_=>"请确认此操作。删除或撤销可能无法恢复。"}).child(self.button("confirm-danger","确认执行",command.clone(),cx)));
+                let message = match command {
+                    Command::IgnoreQuestions(questions) => {
+                        let values = self.snapshot.questions.iter().filter(|question| questions.iter().any(|(_, id)| id == &question.question_id)).cloned().collect::<Vec<_>>();
+                        let labels = crate::views::questions::bulk_ignore_labels(&values);
+                        format!("{}。{}", labels.confirm, labels.consequence)
+                    }
+                    Command::RestoreProfile { .. } => "按已读取的原始变更恢复此字段，其他配置保留。名称、模型等通过原Bot提交修改请求，执行结果仍需核对。".into(),
+                    Command::SwitchProfile(_) => "切换会关闭当前连接。原身份、待发操作和恢复计划保留；未知写入需回原档案核对。".into(),
+                    Command::StopWork { .. } => "停止请求会转发到执行设备，结果以设备确认的状态为准。".into(),
+                    Command::ResolveWork { .. } => "仅记录你已经核实的结果，不重新执行工作。".into(),
+                    Command::ConfirmIdentityBackup(_) => "请确认新恢复文件已保存，并核对显示的路径与摘要。".into(),
+                    Command::DeliveryConfirm(_) => "按已显示的文件、费用与截止时间确认。结果未知时先查询原订单。".into(),
+                    _ => "请确认此操作。删除或撤销可能无法恢复。".into(),
+                };
+                main =
+                    main.child(
+                        div()
+                            .px_6()
+                            .py_3()
+                            .flex()
+                            .gap_3()
+                            .child(message)
+                            .child(Button::new("cancel-danger").label("取消").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirmation = None;
+                                    this.bulk_ignore_armed_at = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.button("confirm-danger", "确认执行", command.clone(), cx)),
+                    );
             }
         }
         if matches!(self.route, Route::Chat(_) | Route::History(_)) {

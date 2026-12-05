@@ -10,6 +10,7 @@ native-ui-tests = ["gpui-kit/test-support"]
 [dependencies]
 anyhow.workspace = true
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util.workspace = true
 gpui-kit = "=0.9.1"
 markdown = "=1.0.0"

@@ -306,6 +306,7 @@ impl Backend {
                             text,
                             attachments,
                             expected_revision: None,
+                            quotes: None,
                         },
                         None,
                         None,
@@ -326,6 +327,7 @@ impl Backend {
                             text: saved.input.text.clone(),
                             attachments: saved.input.attachments.clone(),
                             expected_revision: saved.input.route.expected_revision,
+                            quotes: None,
                         },
                         Some(saved),
                         None,
@@ -387,6 +389,71 @@ impl Backend {
                     text,
                 })
                 .await?;
+                Ok(())
+            }),
+            Command::IgnoreQuestions(questions) => Box::pin(async move {
+                let mut ignored = 0;
+                let mut closed = 0;
+                let mut failed = 0;
+                for (conversation_id, question_id) in questions {
+                    match self
+                        .client()?
+                        .submit(Action::Answer {
+                            conversation_id,
+                            question_id,
+                            text: "忽略".into(),
+                        })
+                        .await
+                    {
+                        Ok(receipt)
+                            if receipt.state == vibeface_client::OperationState::ClosedByUser =>
+                        {
+                            closed += 1
+                        }
+                        Ok(_) => ignored += 1,
+                        Err(_) => failed += 1,
+                    }
+                }
+                let _ = self
+                    .emit(Event::Notice(crate::views::questions::bulk_ignore_summary(
+                        ignored, closed, failed,
+                    )))
+                    .await;
+                Ok(())
+            }),
+            Command::DismissQuestions(questions) => {
+                Box::pin(async move {
+                    let mut removed = 0;
+                    let mut failed = 0;
+                    for (conversation_id, question_id) in questions {
+                        match self
+                            .submit(Action::DismissQuestion {
+                                conversation_id,
+                                question_id,
+                            })
+                            .await
+                        {
+                            Ok(_) => removed += 1,
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    let _ = self.emit(Event::Notice(if failed == 0 {
+                    format!("已从待处理中移除 {removed} 个问题。")
+                } else {
+                    format!("已从待处理中移除 {removed} 个问题，{failed} 个没成功，可以再试一次。")
+                })).await;
+                    Ok(())
+                })
+            }
+            Command::AckNotifications(notifications) => Box::pin(async move {
+                for (conversation_id, notification_id) in notifications {
+                    self.submit(Action::AckNotification {
+                        conversation_id,
+                        notification_id,
+                    })
+                    .await?;
+                }
+                let _ = self.emit(Event::Notice("提醒已标记为已读。".into())).await;
                 Ok(())
             }),
             Command::Reconcile(id) => Box::pin(async move {
@@ -590,11 +657,37 @@ impl Backend {
                 Ok(())
             }),
             Command::Ack(note) => Box::pin(async move {
+                let question_notices = self
+                    .state
+                    .notifications
+                    .iter()
+                    .filter(|notification| {
+                        crate::views::questions::question_notice_ids(
+                            std::slice::from_ref(notification),
+                            &self.state.questions,
+                        )
+                        .contains(&notification.notification_id)
+                    })
+                    .filter(|notification| notification.notification_id != note.notification_id)
+                    .map(|notification| {
+                        (
+                            notification.conversation_id.clone(),
+                            notification.notification_id.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 self.submit(Action::AckNotification {
-                    conversation_id: note.conversation_id,
+                    conversation_id: note.conversation_id.clone(),
                     notification_id: note.notification_id,
                 })
                 .await?;
+                for (conversation_id, notification_id) in question_notices {
+                    self.submit(Action::AckNotification {
+                        conversation_id,
+                        notification_id,
+                    })
+                    .await?;
+                }
                 Ok(())
             }),
             Command::ResolveCheck(check) => Box::pin(async move {
@@ -906,28 +999,37 @@ impl Backend {
                 };
                 Ok(())
             }),
-            Command::ReadLogs { search } => Box::pin(async move {
+            Command::ReadLogs { query } => Box::pin(async move {
                 {
-                    let value = self.read_node(ReadRequest::Logs).await?;
-                    let rows = value["records"]
-                        .as_array()
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|entry| {
-                                    let message = entry["message"].as_str()?;
-                                    if !search.is_empty() && !message.contains(&search) {
-                                        return None;
-                                    }
-                                    Some((
-                                        entry["level"].as_str().unwrap_or("info").into(),
-                                        message.into(),
-                                    ))
-                                })
-                                .collect()
+                    let value = self
+                        .read_node(ReadRequest::LogsFiltered(query.to_client_filter()))
+                        .await?;
+                    let records = crate::views::log_entries::prepare_records(
+                        crate::views::log_entries::parse_logs(&value)?,
+                        &query,
+                    );
+                    let _ = self.emit(Event::Logs { records, query }).await;
+                };
+                Ok(())
+            }),
+            Command::CopyLogs { query, what } => Box::pin(async move {
+                {
+                    let value = self
+                        .read_node(ReadRequest::LogsFiltered(query.to_client_filter()))
+                        .await?;
+                    let records = crate::views::log_entries::parse_logs(&value)?;
+                    let count = records.len();
+                    let text = records
+                        .iter()
+                        .map(serde_json::to_string)
+                        .collect::<std::result::Result<Vec<_>, _>>()?
+                        .join("\n");
+                    let _ = self
+                        .emit(Event::CopyText {
+                            text,
+                            notice: format!("已复制 {count} 条{what}日志"),
                         })
-                        .unwrap_or_default();
-                    let _ = self.emit(Event::Detail(rows)).await;
+                        .await;
                 };
                 Ok(())
             }),

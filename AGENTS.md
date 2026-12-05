@@ -18,6 +18,7 @@
 - Web 工作区和 Mobile 的唯一 UI 体系是 `WheatXie/uiarc-pro-reverse` 的 Arc。新增或修改界面先读 `packages/docs/design/uiarc-migration.md`。Web 使用 `packages/uiarc` 中记录来源的组件；Mobile 使用 `apps/mobile/src/components/arc` 的同源原生移植。禁止重新加入 shadcn/ui、React Native Reusables 或另一套组件库、主题和控件样式。
 - 颜色、字体、圆角、控件尺寸和动效来自固定版本的 Arc foundation。运行 `pnpm generate:ui` 生成两端 token，不手改生成文件。新增 Arc 项目使用 `scripts/vendor-uiarc.py` 获取来源并记录哈希；原生移植在 `source.json` 标注对应 Arc 项目。UI 改动必须通过 `pnpm check:ui`。
 - 主分支 CI 保留核心检查；同步、恢复、调度和工具执行改动须按 `packages/docs/ci.md` 补跑相关本地专项并记录结果。CI 只用受控协议夹具，不调用真实 AI Provider 或读取模型密钥。
+- 原生桌面 `apps/desktop`（GPUI）与 Web、Mobile 同为一线客户端，三端用户可见行为保持一致。修改 `apps/app` 或 `apps/mobile` 的功能或交互时，同一 PR 同步修改 `apps/desktop`；确实暂不跟进时，在 PR 描述的「桌面端」一节写明原因，并在 `packages/docs/design/desktop-parity.md` 登记待补项。仅属于单一平台的视觉或系统能力（如 Mobile 系统玻璃、前台通知横幅）在 PR 中注明即可，不需要登记。
 
 - e2e 测试、截图和界面验收只在用户明确要求时编写或运行，不作为默认验收、preflight 或 CI 步骤。被要求时先读 `.agents/skills/e2e/SKILL.md`，启动方式见 `packages/docs/e2e.md`。
 - 明确要求对代码库进行架构降熵治理时，先读 `.agents/skills/architecture-deentropy/SKILL.md`。
