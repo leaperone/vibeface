@@ -573,6 +573,15 @@ impl Outbox {
         self.save(&op, "sending")?;
         Ok(op)
     }
+    pub(crate) fn release_claim(&mut self, id: &str) -> Result<bool> {
+        let mut op = self.get(id)?;
+        if op.snapshot.state != OperationState::Sending {
+            return Ok(false);
+        }
+        op.snapshot.state = OperationState::Prepared;
+        self.save(&op, "prepared")?;
+        Ok(true)
+    }
     pub(crate) fn retry_saved_input(&mut self, id: &str) -> Result<Operation> {
         let mut op = self.get(id)?;
         let extras = op.input.as_ref().context("input has no durable state")?;

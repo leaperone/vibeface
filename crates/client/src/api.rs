@@ -23,6 +23,34 @@ pub use vibeface_protocol::delivery::{
 };
 use vibeface_protocol::empty_operation;
 
+struct ClaimGuard {
+    outbox: Arc<Mutex<Outbox>>,
+    id: String,
+    armed: bool,
+}
+
+impl ClaimGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let result = self
+            .outbox
+            .lock()
+            .map_err(|_| anyhow::anyhow!("outbox lock poisoned"))
+            .and_then(|mut db| db.release_claim(&self.id));
+        if let Err(error) = result {
+            eprintln!("client claim release failed for {}: {error}", self.id);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadRequest {
@@ -1807,41 +1835,39 @@ impl Client {
                 false
             }
         };
-        let bind_target = self.target.clone();
-        let bind_id = id.clone();
-        let claimed = self
-            .stored(move |db| {
-                if !db.can_begin(&bind_id)? {
-                    return Ok(None);
-                }
-                let mut op = db.claim(&bind_id)?;
-                input::record_message_submit_start(&mut op, &bind_target);
-                db.persist(&op)?;
-                Ok(Some(op))
-            })
-            .await?;
-        let Some(mut operation) = claimed else {
-            return self.stored(move |db| Ok(db.get(&id)?.snapshot)).await;
-        };
-        operation = match self.bind_delivery_effect(operation).await {
-            Ok(operation) => operation,
-            Err(error) => {
-                let restore_id = id.clone();
-                let _ = self
-                    .stored(move |db| {
-                        let mut op = db.get(&restore_id)?;
-                        if op.snapshot.state == OperationState::Sending {
-                            op.snapshot.state = OperationState::Prepared;
-                            db.persist(&op)?;
-                        }
-                        Ok(())
-                    })
-                    .await;
-                return Err(error);
+        let claimed = {
+            let mut db = self
+                .outbox
+                .lock()
+                .map_err(|_| anyhow::anyhow!("outbox lock poisoned"))?;
+            if !db.can_begin(&id)? {
+                None
+            } else {
+                Some(db.claim(&id)?)
             }
         };
+        let Some(_) = claimed else {
+            return self.stored(move |db| Ok(db.get(&id)?.snapshot)).await;
+        };
+        let mut claim_guard = ClaimGuard {
+            outbox: self.outbox.clone(),
+            id: id.clone(),
+            armed: true,
+        };
+        let bind_id = id.clone();
+        let bind_target = self.target.clone();
+        let mut operation = self
+            .stored(move |db| {
+                let mut op = db.get(&bind_id)?;
+                input::record_message_submit_start(&mut op, &bind_target);
+                db.persist(&op)?;
+                Ok(op)
+            })
+            .await?;
+        operation = self.bind_delivery_effect(operation).await?;
         let begin_id = id.clone();
         self.stored(move |db| db.begin(&begin_id)).await?;
+        claim_guard.disarm();
         let sent = async {
             if let Some(conversation_id) = &operation.upload_scope {
                 for attachment in &operation.attachments {
@@ -3216,6 +3242,120 @@ mod tests {
         Identity,
         membership::{Genesis, Member, NetworkState},
     };
+
+    fn claim_fixture() -> Result<(Arc<Mutex<Outbox>>, String, PathBuf)> {
+        let dir = std::env::temp_dir().join(format!("claim-guard-{}", uuid::Uuid::new_v4()));
+        let mut outbox = Outbox::open(&dir, "n", "c")?;
+        let id = "claim-guard-operation".to_owned();
+        let operation = Operation {
+            snapshot: OperationSnapshot {
+                id: id.clone(),
+                network_id: "n".into(),
+                client_id: "c".into(),
+                target_node: "node".into(),
+                state: OperationState::Prepared,
+                sequence: None,
+                result: None,
+            },
+            lane: "lane".into(),
+            expected_revision: None,
+            bytes: br#"{"method":"rpc","params":{}}"#.to_vec(),
+            reconciliation: Reconciliation::Manual,
+            attachments: vec![],
+            upload_scope: None,
+            prerequisites: vec![],
+            input: None,
+        };
+        outbox.prepare(&operation)?;
+        outbox.claim(&id)?;
+        Ok((Arc::new(Mutex::new(outbox)), id, dir))
+    }
+
+    #[test]
+    fn claim_guard_releases_after_bind_error() -> Result<()> {
+        let (outbox, id, dir) = claim_fixture()?;
+        {
+            let guard = ClaimGuard {
+                outbox: outbox.clone(),
+                id: id.clone(),
+                armed: true,
+            };
+            let bind_result: Result<()> = Err(anyhow::anyhow!("bind failed"));
+            assert!(bind_result.is_err());
+            drop(guard);
+        }
+        assert_eq!(
+            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            OperationState::Prepared
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn claim_guard_releases_after_begin_failure() -> Result<()> {
+        let (outbox, id, dir) = claim_fixture()?;
+        {
+            let guard = ClaimGuard {
+                outbox: outbox.clone(),
+                id: id.clone(),
+                armed: true,
+            };
+            let mut db = outbox.lock().unwrap();
+            assert!(db.begin("missing-operation").is_err());
+            drop(db);
+            drop(guard);
+        }
+        assert_eq!(
+            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            OperationState::Prepared
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_send_future_releases_claim() -> Result<()> {
+        let (outbox, id, dir) = claim_fixture()?;
+        let task_outbox = outbox.clone();
+        let task_id = id.clone();
+        let task = tokio::spawn(async move {
+            let _guard = ClaimGuard {
+                outbox: task_outbox,
+                id: task_id,
+                armed: true,
+            };
+            tokio::task::yield_now().await;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            OperationState::Prepared
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn released_claim_continues_same_lane_once() -> Result<()> {
+        let (outbox, id, dir) = claim_fixture()?;
+        {
+            let guard = ClaimGuard {
+                outbox: outbox.clone(),
+                id: id.clone(),
+                armed: true,
+            };
+            drop(guard);
+        }
+        let mut db = outbox.lock().unwrap();
+        assert_eq!(db.claim(&id)?.snapshot.state, OperationState::Sending);
+        assert!(db.claim(&id).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn workspace_history_and_message_search_preserve_typed_scope_and_cursor_on_wire() -> Result<()>
