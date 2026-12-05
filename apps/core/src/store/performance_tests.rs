@@ -130,6 +130,9 @@ fn memory_bound_workload_measurement() -> Result<()> {
     let generate = std::env::var_os("VIBE_MEASURE_GENERATE").is_some();
     let net = net()?;
     let store = if let Some(path) = path.as_deref() {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            crate::config::private_dir(parent)?;
+        }
         let mut store = Store::open(path)?;
         if generate {
             store.install_trust_bundle(&net.network, &net.state)?;
