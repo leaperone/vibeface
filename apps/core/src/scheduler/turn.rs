@@ -648,7 +648,7 @@ impl TurnAttempt {
                 SessionScope::WorkspaceTask { task_id } => Some(task_id.as_str()),
                 _ => None,
             };
-            let state = store.workspace_state(&network, None, own_task_id, 64)?;
+            let state = store.workspace_state(&network, None, None, 256)?;
             let bot_id = current_bot.as_ref().map(|b| b.bot_id.as_str());
             let mut root_ids = std::collections::BTreeSet::new();
             if let Some(tid) = own_task_id {

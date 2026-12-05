@@ -1,5 +1,11 @@
 import type { PendingMessage } from "../chat/types.ts"
+import { providerNames, type ProviderId } from "../lib/node.ts"
 import type { ContextProjection, InputReceipt, WorkspaceAssignment, WorkspaceTask, WorkspaceTaskAction } from "./types.ts"
+
+export function providerDisplayName(provider?: string): string | undefined {
+  if (!provider) return undefined
+  return provider in providerNames ? providerNames[provider as ProviderId] : provider
+}
 
 type ContextSourceKind = ContextProjection["sources"][number]["kind"]
 
@@ -92,6 +98,7 @@ export function buildTaskDag(
   rootTaskId?: string,
 ): WorkspaceTaskDagSummary {
   const scoped = rootTaskId ? tasks.filter((task) => task.root_task_id === rootTaskId) : [...tasks]
+  const allById = new Map(tasks.map((task) => [task.task_id, task]))
   const byId = new Map(scoped.map((task) => [task.task_id, task]))
   const assignmentById = new Map(assignments.map((item) => [item.assignment_id, item]))
   const childrenByParent = new Map<string, WorkspaceTask[]>()
@@ -113,7 +120,7 @@ export function buildTaskDag(
   const buildNode = (task: WorkspaceTask, depth: number): WorkspaceTaskDagNode => {
     visited.add(task.task_id)
     const assignment = task.current_assignment ? assignmentById.get(task.current_assignment) : undefined
-    const dependencyTitles = task.dependencies.map((id) => byId.get(id)?.title ?? id)
+    const dependencyTitles = task.dependencies.map((id) => allById.get(id)?.title ?? id)
     const node: WorkspaceTaskDagNode = { task, depth, assignment, dependencyTitles, children: [] }
     flat.push(node)
     for (const child of childrenByParent.get(task.task_id) ?? []) {

@@ -1877,6 +1877,30 @@ fn task_gate_blocks_waiting_user_and_auto_clears_after_human_answer() -> Result<
             .is_none(),
         "a gated task must not auto-assign before the user answers"
     );
+    assert!(
+        origin
+            .apply_workspace_command(
+                &net.a,
+                &net.network,
+                "bot-cannot-clear-gate",
+                WorkspaceCommand::SetTaskGate {
+                    task_id: "gated".into(),
+                    expected_revision: 1,
+                    question_id: None,
+                    reason: None,
+                    resolution_event: None,
+                },
+                None,
+                Some(crate::model::Cause {
+                    conversation_id: trigger.conversation_id.clone(),
+                    message_id: trigger.input.message_id.clone(),
+                }),
+                None,
+                6,
+            )
+            .is_err(),
+        "a Bot must not unilaterally clear a human task gate"
+    );
     assert!(!origin.clear_resolved_task_gate(&net.a, &net.network, "gated", 7)?);
 
     // Human answers the gate question -> clear_resolved_task_gate unlocks it deterministically.

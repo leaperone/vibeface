@@ -457,19 +457,21 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                 let resolved = known
                     .event(connection, network, resolution_event)?
                     .context("gate resolution event is missing")?;
-                let resolved_matches = match &resolved.body {
-                    EventBody::MessagePosted {
-                        answers: Some(answer_qid),
-                        ..
-                    } => answer_qid == gate_qid,
-                    EventBody::QuestionClosed { question_id, .. } => question_id == gate_qid,
-                    _ => false,
-                };
+                let scope = bot_scope(connection, network, &task.owner_bot)?;
+                let resolved_matches = resolved.scope_id == scope
+                    && matches!(
+                        &resolved.body,
+                        EventBody::MessagePosted {
+                            role: Role::User,
+                            answers: Some(answer_qid),
+                            attestation: Some(_),
+                            ..
+                        } if answer_qid == gate_qid
+                    );
                 ensure!(
                     resolved_matches,
-                    "gate resolution does not match the gated question"
+                    "gate resolution requires the user's signed answer for the gated question"
                 );
-                let scope = bot_scope(connection, network, &task.owner_bot)?;
                 let (owner, _) = owner_at(connection, network, &known, &scope)?;
                 ensure!(
                     owner == event.author,
@@ -487,8 +489,12 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                         WorkspaceCommand::CreateChannel { .. }
                             | WorkspaceCommand::ConfigureChannel { .. }
                             | WorkspaceCommand::ControlInput { .. }
+                            | WorkspaceCommand::SetTaskGate {
+                                question_id: None,
+                                ..
+                            }
                     ),
-                    "only the user configures channels"
+                    "only the user configures channels or clears a task gate"
                 );
                 let cause = cause
                     .as_ref()
@@ -566,12 +572,19 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                         task_id,
                         bot_id,
                         execution_node,
+                        work_id: None,
                         automatic: true,
                         ..
                     } if delegated.is_none() => {
                         if let Some(task) = graph.tasks.get(task_id) {
                             let scope = bot_scope(connection, network, bot_id)?;
                             let (owner, _) = owner_at(connection, network, &known, &scope)?;
+                            let channel_allowed = match &task.channel_id {
+                                Some(channel_id) => graph
+                                    .channel(channel_id)
+                                    .is_ok_and(|ch| ch.members.contains(bot_id)),
+                                None => true,
+                            };
                             let mut has_cause = task.source_events.iter().any(|h| h == cause_hash);
                             let mut cursor = task.parent_task_id.as_deref();
                             while !has_cause && let Some(parent_id) = cursor {
@@ -583,7 +596,9 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                                     break;
                                 }
                             }
-                            task.owner_bot == *bot_id
+                            !task.reply_only
+                                && channel_allowed
+                                && task.owner_bot == *bot_id
                                 && *execution_node == event.author
                                 && owner == event.author
                                 && has_cause
@@ -937,8 +952,19 @@ pub(crate) fn additional_dependencies(
                     }
                 }
                 WorkspaceCommand::AssignTask {
-                    bot_id, work_id, ..
+                    task_id,
+                    bot_id,
+                    work_id,
+                    ..
                 } => {
+                    if let Some(channel_id) = graph
+                        .tasks
+                        .get(task_id)
+                        .and_then(|task| task.channel_id.as_deref())
+                        && let Some(channel) = graph.channels.get(channel_id)
+                    {
+                        hashes.insert(channel.event_hash.clone());
+                    }
                     scopes.insert(bot_scope(connection, network, bot_id)?);
                     if let Some(work) = work_id {
                         let mut statement=connection.prepare("SELECT hash FROM events WHERE network_id=? AND subject=? AND kind IN ('work_dispatched','work_progress','work_finished') AND effective=1")?;

@@ -185,7 +185,7 @@ function ScopedConversation({ target, conversationId, label, task, channelId, ex
     try {
       const [result] = await Promise.all([
         current.readWorkspaceHistory(filter),
-        current.readWorkspaceState(filter).catch(() => undefined),
+        current.readWorkspaceState(channelId ? { channel_id: channelId } : undefined).catch(() => undefined),
       ])
       if (current.isCurrent()) { setHistory(result); setHistoryError(null); setError(null) }
     } catch (cause) {

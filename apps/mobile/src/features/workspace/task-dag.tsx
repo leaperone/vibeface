@@ -1,7 +1,8 @@
 import { Link } from 'expo-router'
 import { Pressable, View } from 'react-native'
-import { buildTaskDag, workspaceTaskStateDescriptor, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
+import { buildTaskDag, providerDisplayName, workspaceTaskStateDescriptor, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
 import type { WorkspaceTask } from '@vibeface/client/workspace/types.ts'
+import { Progress } from '@/components/arc/progress'
 import { Card } from '@/components/arc/surface'
 import { Text } from '@/components/arc/text'
 import { useLive } from '@/data/live'
@@ -27,7 +28,7 @@ function DagItemRow({ node, activeTaskId }: { node: WorkspaceTaskDagNode; active
       <Text className="text-xs text-muted">
         {bot?.name ?? '所属 Bot 未加载'}
         {device ? ` · ${device.name}` : ''}
-        {node.task.provider ? ` · ${node.task.provider}` : ''}
+        {node.task.provider ? ` · ${providerDisplayName(node.task.provider)}` : ''}
       </Text>
       {node.dependencyTitles.length > 0 ? (
         <Text className="text-xs text-muted">依赖：{node.dependencyTitles.join('、')}</Text>
@@ -60,15 +61,9 @@ export function TaskDagSummary({
     dag.waitingUser > 0 ? `待确认 ${dag.waitingUser}` : null,
   ].filter(Boolean)
   return <Card className="gap-3">
-    <View className="gap-2">
-      <View className="flex-row items-center justify-between gap-2">
-        <Text className="text-sm font-medium text-foreground">{title}</Text>
-        <Text className="text-xs text-secondary">{dag.percent}%</Text>
-      </View>
+    <View className="gap-1">
+      <Progress value={dag.completed} max={dag.total} label={title} showValue />
       <Text className="text-xs text-muted">{summaryParts.join(' · ')}</Text>
-      <View className="h-2 w-full overflow-hidden rounded-pill bg-surface-muted">
-        <View className="h-full rounded-pill bg-accent" style={{ width: `${dag.percent}%` }} />
-      </View>
     </View>
     <View className="gap-2">
       {dag.flat.map((node) => (

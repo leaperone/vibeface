@@ -57,6 +57,9 @@
     "wizard.tsx": [
       "stepper"
     ],
+    "progress.tsx": [
+      "progress"
+    ],
     "popover.tsx": [
       "popover"
     ]

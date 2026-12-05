@@ -640,8 +640,13 @@ impl Graph {
                     );
                 }
                 if let Some(channel_id) = &task.channel_id {
+                    let channel = self.channel(channel_id)?;
                     ensure!(
-                        Some(self.channel(channel_id)?.owner_epoch) == *channel_owner_epoch,
+                        channel.members.contains(bot_id),
+                        "task Bot is outside the channel"
+                    );
+                    ensure!(
+                        Some(channel.owner_epoch) == *channel_owner_epoch,
                         "channel owner epoch changed"
                     );
                 } else {

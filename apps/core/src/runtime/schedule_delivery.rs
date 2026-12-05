@@ -368,22 +368,27 @@ impl Runtime {
                 move |store| store.workspace_orchestration_candidates(&network, &local)
             })
             .await?;
+        let mut cleared_any = false;
         for task_id in candidates.gated_tasks {
             let identity = self.identity.clone();
             let network = network.to_owned();
-            if let Err(error) = self
+            match self
                 .store
                 .call("clear_resolved_task_gate", move |store| {
                     store.clear_resolved_task_gate(&identity, &network, &task_id, now_ms())
                 })
                 .await
             {
-                scheduler_item_pending(error.context("clear resolved task gate"));
+                Ok(true) => cleared_any = true,
+                Ok(false) => {}
+                Err(error) => {
+                    scheduler_item_pending(error.context("clear resolved task gate"));
+                }
             }
         }
-        // Re-read ready candidates after clearing any resolved gates so unblocked tasks start
-        // immediately in the same tick.
-        let ready_tasks = if candidates.ready_tasks.is_empty() {
+        // Re-read ready candidates only when at least one gate was cleared so newly unblocked
+        // tasks start in the same tick without rescanning on idle ticks.
+        let ready_tasks = if cleared_any {
             self.store
                 .call("workspace_ready_tasks_after_gate", {
                     let network = network.to_owned();
@@ -439,13 +444,24 @@ impl Runtime {
                         return Ok(None);
                     };
                     let target = match &task.channel_id {
-                        Some(channel_id) => crate::workspace::InputTarget::ChannelTask {
+                        Some(channel_id) if task.current_assignment.is_some() => {
+                            crate::workspace::InputTarget::ChannelTask {
+                                channel_id: channel_id.clone(),
+                                task_id: task.task_id.clone(),
+                                bot_id: task.owner_bot.clone(),
+                            }
+                        }
+                        Some(channel_id) => crate::workspace::InputTarget::ChannelMember {
                             channel_id: channel_id.clone(),
-                            task_id: task.task_id.clone(),
                             bot_id: task.owner_bot.clone(),
                         },
-                        None => crate::workspace::InputTarget::Task {
-                            task_id: task.task_id.clone(),
+                        None if task.current_assignment.is_some() => {
+                            crate::workspace::InputTarget::Task {
+                                task_id: task.task_id.clone(),
+                            }
+                        }
+                        None => crate::workspace::InputTarget::BotMain {
+                            bot_id: task.owner_bot.clone(),
                         },
                     };
                     let question_id = format!(

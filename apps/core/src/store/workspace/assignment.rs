@@ -418,12 +418,13 @@ impl Store {
             }
             if state == AssignmentState::Completed
                 && self.workspace_task(network, &task_id)?.is_some_and(|task| {
-                    task.dependencies.iter().any(|id| {
-                        self.workspace_task(network, id)
-                            .ok()
-                            .flatten()
-                            .is_none_or(|task| task.state != TaskState::Completed)
-                    })
+                    task.gate_question_id.is_some()
+                        || task.dependencies.iter().any(|id| {
+                            self.workspace_task(network, id)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|task| task.state != TaskState::Completed)
+                        })
                 })
             {
                 return Ok(());
@@ -1105,6 +1106,7 @@ pub(crate) fn assignment_admission_allowed_from(
         || task.current_assignment.as_deref() != Some(assignment.assignment_id.as_str())
         || task.revision != assignment.started_revision
         || task.action != TaskAction::Continue
+        || task.gate_question_id.is_some()
         || matches!(
             current.state,
             AssignmentState::Unknown | AssignmentState::Completed | AssignmentState::Stopped
@@ -1482,11 +1484,11 @@ impl Store {
                     matches!(
                         child.state,
                         TaskState::Running
-                            | TaskState::NotStarted
                             | TaskState::UpdatePending
                             | TaskState::StopPending
                             | TaskState::WaitingUser
-                    )
+                    ) || (child.state == TaskState::NotStarted
+                        && child.action == TaskAction::Continue)
                 });
                 let blockers: Vec<_> = children
                     .iter()
@@ -1544,32 +1546,28 @@ impl Store {
         if conv.owner.as_deref() != Some(local.as_str()) {
             return Ok(false);
         }
-        let mut resolution: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT event_hash FROM messages
-                 WHERE network_id=?1 AND answers=?2
-                 ORDER BY created_at_ms DESC, event_hash DESC
-                 LIMIT 1",
-                params![network, gate_qid],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if resolution.is_none() {
+        let mut resolution: Option<String> = None;
+        {
             let mut stmt = self.connection.prepare(
-                "SELECT hash, envelope FROM events
-                 WHERE network_id=?1 AND effective=1 AND kind='question_closed'
-                 ORDER BY lamport DESC, created_at_ms DESC, hash DESC",
+                "SELECT event_hash FROM messages
+                 WHERE network_id=?1 AND conversation_id=?2 AND answers=?3
+                 ORDER BY created_at_ms DESC, event_hash DESC",
             )?;
-            let rows = stmt.query_map(params![network], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (hash, raw) = row?;
-                if let Ok(event) = serde_json::from_str::<Event>(&raw)
+            let hashes = stmt
+                .query_map(params![network, &scope, gate_qid], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for hash in hashes {
+                if let Some(event) = log::event_from(&self.connection, network, &hash)?
                     && matches!(
                         &event.body,
-                        EventBody::QuestionClosed { question_id, .. } if question_id == gate_qid
+                        EventBody::MessagePosted {
+                            role: Role::User,
+                            answers: Some(answer_qid),
+                            attestation: Some(_),
+                            ..
+                        } if answer_qid == gate_qid
                     )
                 {
                     resolution = Some(hash);
@@ -1703,21 +1701,23 @@ impl Store {
             return Ok(None);
         };
 
-        // Narrow resource_roots to task.cwd if it lies inside the node's execution roots so
-        // sibling tasks targeting distinct directories can execute concurrently.
+        // Narrow resource_roots to task.cwd only when canonical_cwd is strictly inside one of
+        // the node's configured execution roots (asymmetric containment, never widening to a
+        // parent like "/"). If task.cwd is set but cannot be validated inside roots, skip
+        // auto-assignment rather than falling back or wasting automatic dispatch budget.
         let effective_roots: Vec<String> = if let Some(cwd) = &task.cwd {
-            let canonical_cwd = std::fs::canonicalize(cwd)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| cwd.clone());
-            if roots.is_empty()
-                || roots
-                    .iter()
-                    .any(|root| crate::workspace::validation::overlap(&canonical_cwd, root))
-            {
-                vec![canonical_cwd]
-            } else {
-                roots.to_vec()
+            let Ok(canonical_cwd) = std::fs::canonicalize(cwd) else {
+                return Ok(None);
+            };
+            let within_allowed = roots.iter().any(|root| {
+                std::fs::canonicalize(root)
+                    .map(|allowed| canonical_cwd.starts_with(allowed))
+                    .unwrap_or_else(|_| canonical_cwd.starts_with(std::path::Path::new(root)))
+            });
+            if roots.is_empty() || !within_allowed {
+                return Ok(None);
             }
+            vec![canonical_cwd.to_string_lossy().into_owned()]
         } else {
             roots.to_vec()
         };

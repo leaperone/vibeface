@@ -408,7 +408,7 @@ async fn prepare_turn_from(
     let Some(mut settings) = selected.or_else(|| local_settings.manager.clone()) else {
         bail!("this Node has no configured management SDK")
     };
-    let mut task_explicit_override = false;
+    let mut task_model_override = false;
     if let SessionScope::WorkspaceTask { task_id } = scope {
         let network = network.to_owned();
         let task_id = task_id.clone();
@@ -507,12 +507,38 @@ async fn prepare_turn_from(
             settings.workspace = cwd;
         }
         if let Some(provider) = task_provider {
-            settings.provider = provider;
-            task_explicit_override = true;
+            let local_providers = node.providers();
+            if provider != settings.provider
+                && !local_providers.switches.execution.contains(&provider)
+            {
+                return Err(anyhow::anyhow!(
+                    "task requested disabled provider {}",
+                    provider.name()
+                )
+                .context(Unstartable::new(
+                    "这台设备未启用任务指定的执行服务，没有开始。",
+                )));
+            }
+            if provider != settings.provider {
+                settings.provider = provider;
+                settings.model = local_providers
+                    .switches
+                    .execution_models
+                    .get(&provider)
+                    .cloned()
+                    .unwrap_or_default();
+                if settings
+                    .reasoning_effort
+                    .as_deref()
+                    .is_some_and(|effort| provider.validate_reasoning_effort(Some(effort)).is_err())
+                {
+                    settings.reasoning_effort = None;
+                }
+            }
         }
         if let Some(model) = task_model {
             settings.model = model;
-            task_explicit_override = true;
+            task_model_override = true;
         }
     }
     let resolved = if let SessionScope::Task { work_id } = scope {
@@ -553,12 +579,21 @@ async fn prepare_turn_from(
         node.store
             .call("scheduler.stable_context", move |store| {
                 let bot = store.bot_for_conversation(&network, &conversation)?;
-                let override_active = explicit || task_explicit_override;
+                let override_active = explicit || task_model_override;
                 let bot_model = (!override_active && resolved.is_none())
                     .then(|| bot_model(&settings, bot.as_ref()))
                     .flatten();
                 if !override_active {
                     settings = turn_settings(settings, bot.as_ref(), resolved.as_ref());
+                }
+                if settings.provider.needs_model() && settings.model.trim().is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "provider {} requires an explicit model",
+                        settings.provider.name()
+                    )
+                    .context(Unstartable::new(
+                        "任务指定的执行服务缺少可用模型配置，没有开始。",
+                    )));
                 }
                 Ok((
                     configured_bot_value(bot.as_ref()),
