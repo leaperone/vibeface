@@ -10,8 +10,10 @@
 //! 2. Full user wake (`pmset -g systemstate` reporting `Graphics` capability) rather than Dark
 //!    Wake / Power Nap, failing closed if the power state cannot be verified.
 
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 use std::{
-    process::{Child, Command, Stdio},
+    process::Child,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
