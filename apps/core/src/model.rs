@@ -163,12 +163,52 @@ pub struct AttentionRequest {
     pub device_id: Option<DeviceId>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChoiceRisk {
+    Low,
+    Medium,
+    High,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<QuestionAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recommended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<ChoiceRisk>,
+}
+
+impl Choice {
+    pub fn plain(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            action: None,
+            description: None,
+            recommended: false,
+            risk: None,
+        }
+    }
+
+    pub fn with_action(label: impl Into<String>, action: QuestionAction) -> Self {
+        Self {
+            label: label.into(),
+            action: Some(action),
+            description: None,
+            recommended: false,
+            risk: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

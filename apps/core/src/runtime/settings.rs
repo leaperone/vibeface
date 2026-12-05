@@ -1322,12 +1322,7 @@ impl Runtime {
             },
             severity: crate::model::Severity::Attention,
             text: self.proposal_text(&paths, &roots),
-            choices: [ALLOW, DENY]
-                .map(|label| crate::model::Choice {
-                    label: label.into(),
-                    action: None,
-                })
-                .into(),
+            choices: [ALLOW, DENY].map(crate::model::Choice::plain).into(),
             about: crate::model::Subject {
                 node: device,
                 agent: None,

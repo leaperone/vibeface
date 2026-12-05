@@ -938,9 +938,19 @@ function question(value: unknown): Question {
 }
 function questionChoice(value: unknown): QuestionChoice {
   const data = record(value)
-  if (data.action == null) return { label: text(data.label) }
-  if (data.action !== 'allow_once' && data.action !== 'deny') throw new Error('问题选项的动作无法识别。')
-  return { label: text(data.label), action: data.action }
+  const choice: QuestionChoice = { label: text(data.label) }
+  if (data.action != null) {
+    if (data.action !== 'allow_once' && data.action !== 'deny') throw new Error('问题选项的动作无法识别。')
+    choice.action = data.action
+  }
+  const description = optionalText(data.description)
+  if (description) choice.description = description
+  if (data.recommended === true) choice.recommended = true
+  if (data.risk != null) {
+    if (data.risk !== 'low' && data.risk !== 'medium' && data.risk !== 'high') throw new Error('问题选项的风险等级无法识别。')
+    choice.risk = data.risk
+  }
+  return choice
 }
 function sentBotMessage(value: unknown): SentBotMessage {
   const data = record(value)

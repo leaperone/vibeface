@@ -776,10 +776,7 @@ pub(super) fn question(
         }),
         severity: Severity::Attention,
         text: "要继续吗？".into(),
-        choices: vec![Choice {
-            label: "继续".into(),
-            action: None,
-        }],
+        choices: vec![Choice::plain("继续")],
         about: Subject {
             node: net.a.device_id()?,
             agent: Some(crate::providers::Provider::Codex),

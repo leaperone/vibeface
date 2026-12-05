@@ -500,7 +500,7 @@ impl Desktop {
             for choice in &question.choices {
                 row = row.child(self.button(
                     SharedString::from(format!("q-{}-{}", question.question_id, choice.label)),
-                    choice.label.clone(),
+                    choice.display_label(),
                     Command::Answer {
                         conversation_id: question.conversation_id.clone(),
                         question_id: question.question_id.clone(),
