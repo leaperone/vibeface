@@ -935,6 +935,9 @@ impl Store {
     pub fn works(&self, network: &str, scope: &str) -> Result<Vec<WorkProjection>> {
         reduce::works_from(&self.connection, network, scope)
     }
+    pub(crate) fn work_ids(&self, network: &str, scope: &str) -> Result<Vec<String>> {
+        reduce::work_ids_from(&self.connection, network, scope)
+    }
     pub fn work(&self, network: &str, work_id: &str) -> Result<Option<WorkProjection>> {
         reduce::work_from(&self.connection, network, work_id)
     }

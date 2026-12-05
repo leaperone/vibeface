@@ -82,12 +82,6 @@ fn page<T: Serialize>(
     limit: usize,
 ) -> Result<(Vec<T>, Option<String>)> {
     let before = read_cursor(cursor, binding)?;
-    if let Some(before) = &before {
-        ensure!(
-            candidates.iter().any(|(rank, _)| rank == before),
-            "history changed; refresh history"
-        );
-    }
     let mut items = Vec::new();
     let mut bytes = 0;
     let mut boundary = None;
@@ -140,20 +134,6 @@ impl Store {
         ))?))
     }
 
-    fn workspace_history_item_visible(
-        &self,
-        network: &str,
-        event: &WorkspaceHistoryItem,
-    ) -> Result<bool> {
-        match &event.body {
-            EventBody::InputPosted { message_id, .. }
-            | EventBody::MessagePosted { message_id, .. } => Ok(self
-                .message(network, &event.scope_id, message_id)?
-                .is_some_and(|message| message.event_hash == event.event_hash)),
-            _ => Ok(true),
-        }
-    }
-
     pub fn workspace_history(
         &self,
         network: &str,
@@ -171,12 +151,13 @@ impl Store {
             task_id,
             &authority,
         ))?);
-        let mut visible = Vec::new();
-        for (rank, event) in self.workspace_history_events(network, channel_id, task_id)? {
-            if self.workspace_history_item_visible(network, &event)? {
-                visible.push((rank, event));
-            }
-        }
+        let visible = self.workspace_history_events_limited(
+            network,
+            channel_id,
+            task_id,
+            read_cursor(cursor, &binding)?.as_deref(),
+            limit.saturating_add(1),
+        )?;
         let (events, next_cursor) = page(visible, &binding, cursor, limit)?;
         let complete = next_cursor.is_none();
         Ok(WorkspaceHistory {
@@ -225,7 +206,11 @@ impl Store {
                     )
                     .optional()?
                     .context("Bot not found")?;
-                for message in self.main_messages(network, &conversation)? {
+                for message in self
+                    .main_messages(network, &conversation)?
+                    .into_iter()
+                    .take(2048)
+                {
                     let event = log::event_from(&self.connection, network, &message.event_hash)?
                         .context("message event not found")?;
                     candidates.push((
@@ -255,10 +240,9 @@ impl Store {
                     }
                     MessageSearchScope::BotMain { .. } => unreachable!(),
                 };
-                for (rank, event) in self.workspace_history_events(network, channel, task)? {
-                    if !self.workspace_history_item_visible(network, &event)? {
-                        continue;
-                    }
+                for (rank, event) in
+                    self.workspace_history_events_limited(network, channel, task, None, 4096)?
+                {
                     let (message_id, text) = match event.body {
                         EventBody::InputPosted {
                             message_id, text, ..

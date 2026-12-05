@@ -640,12 +640,15 @@ impl Store {
             coverage: WorkspaceCoverage { limit, truncated },
         })
     }
-    pub(super) fn workspace_history_events(
+    pub(super) fn workspace_history_events_limited(
         &self,
         network: &str,
         channel_id: Option<&str>,
         task_id: Option<&str>,
+        before: Option<&str>,
+        max_items: usize,
     ) -> Result<Vec<(String, WorkspaceHistoryItem)>> {
+        const BATCH: usize = 128;
         let graph = read_graph(&self.connection, network)?;
         if let Some(channel_id) = channel_id {
             graph.channel(channel_id)?;
@@ -663,52 +666,38 @@ impl Store {
                     && channel_id.is_none_or(|wanted| task.channel_id.as_deref() == Some(wanted))
             })
         };
-        let mut statement=self.connection.prepare("SELECT hash,envelope,lamport FROM events WHERE network_id=? AND effective=1 AND kind IN ('workspace_commanded','input_posted','message_posted','work_dispatched','work_progress','work_finished') ORDER BY lamport,created_at_ms,hash")?;
-        let rows = statement.query_map([network], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })?;
-        let mut all = Vec::new();
-        for row in rows {
-            let (hash, envelope, lamport) = row?;
-            let envelope: SignedEvent = serde_json::from_str(&envelope)?;
-            let event: Event = serde_json::from_str(&envelope.canonical_body)?;
-            all.push((
-                crate::store::rank(lamport, event.created_at_ms, &hash),
-                hash,
-                event,
-            ));
-        }
-        let input_ids: BTreeSet<_> = all
-            .iter()
-            .filter_map(|(_, _, event)| match &event.body {
-                EventBody::InputPosted {
-                    message_id, target, ..
-                } if target_task(target).is_some_and(task_matches) => {
-                    Some((event.scope_id.clone(), message_id.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        let mut reply_ids = BTreeSet::new();
-        for (scope, input) in &input_ids {
-            let steered:Option<String>=self.connection.query_row("SELECT steered_into FROM messages WHERE network_id=? AND conversation_id=? AND message_id=?",params![network,scope,input],|row|row.get(0)).optional()?.flatten();
-            if let Some(reply) = steered {
-                reply_ids.insert((scope.clone(), reply));
-            }
-        }
         let work_ids: BTreeSet<_> = graph
             .assignments
             .values()
             .filter(|assignment| task_matches(&assignment.task_id))
             .filter_map(|assignment| assignment.work_id.as_deref())
             .collect();
+        let mut statement = self.connection.prepare("SELECT hash,envelope,lamport FROM events WHERE network_id=?1 AND effective=1 AND kind IN ('workspace_commanded','input_posted','message_posted','work_dispatched','work_progress','work_finished') ORDER BY lamport DESC,created_at_ms DESC,hash DESC LIMIT ?2 OFFSET ?3")?;
+        let mut offset = 0usize;
         let mut events = Vec::new();
-        for (rank, hash, event) in all {
-            let matches = match &event.body {
+        let mut boundary_seen = before.is_none();
+        'batches: loop {
+            let mut rows =
+                statement.query(rusqlite::params![network, BATCH as u64, offset as u64])?;
+            let mut count = 0usize;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                let hash: String = row.get(0)?;
+                let envelope: String = row.get(1)?;
+                let lamport: u64 = row.get(2)?;
+                let envelope: SignedEvent = serde_json::from_str(&envelope)?;
+                let event: Event = serde_json::from_str(&envelope.canonical_body)?;
+                let rank = crate::store::rank(lamport, event.created_at_ms, &hash);
+                if let Some(before) = before {
+                    if rank == before {
+                        boundary_seen = true;
+                        continue;
+                    }
+                    if !boundary_seen {
+                        continue;
+                    }
+                }
+                let matches = match &event.body {
                 EventBody::InputPosted { target, .. } => {
                     target_task(target).is_some_and(task_matches)
                 }
@@ -717,7 +706,13 @@ impl Store {
                         .as_ref()
                         .and_then(target_task)
                         .is_some_and(task_matches)
-                        || reply_ids.contains(&(event.scope_id.clone(), message_id.clone()))
+                        || self
+                            .connection
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM messages WHERE network_id=? AND conversation_id=? AND steered_into=?)",
+                                params![network, &event.scope_id, message_id],
+                                |row| row.get::<_, bool>(0),
+                            )?
                 }
                 EventBody::WorkspaceCommanded {
                     command,
@@ -751,37 +746,62 @@ impl Store {
                         }
                 }
                 body => {
-                    if let Some(id) = body.work_id()
-                        && self
-                            .work(network, id)?
-                            .is_some_and(|work| work.conversation_id == event.scope_id)
-                    {
+                    if let Some(id) = body.work_id() {
+                        let conversation: Option<String> = self
+                            .connection
+                            .query_row(
+                                "SELECT conversation_id FROM works WHERE network_id=? AND work_id=?",
+                                params![network, id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if conversation.as_deref() != Some(event.scope_id.as_str()) {
+                            false
+                        } else {
                         work_ids.contains(id)
                             || self
                                 .work_input_target(network, &event.scope_id, id)?
                                 .as_ref()
                                 .and_then(target_task)
                                 .is_some_and(task_matches)
+                        }
                     } else {
                         false
                     }
                 }
             };
-            if matches {
-                let speaker = history_speaker(&self.connection, network, &graph, &event)?;
-                events.push((
-                    rank,
-                    WorkspaceHistoryItem {
+                if matches {
+                    let speaker = history_speaker(&self.connection, network, &graph, &event)?;
+                    let item = WorkspaceHistoryItem {
                         speaker,
                         event_hash: hash,
                         created_at_ms: event.created_at_ms,
                         scope_id: event.scope_id,
                         kind: event.body.kind().into(),
                         body: event.body,
-                    },
-                ));
+                    };
+                    let visible = match &item.body {
+                        EventBody::InputPosted { message_id, .. }
+                        | EventBody::MessagePosted { message_id, .. } => self
+                            .message(network, &item.scope_id, message_id)?
+                            .is_some_and(|message| message.event_hash == item.event_hash),
+                        _ => true,
+                    };
+                    if visible {
+                        events.push((rank, item));
+                        if events.len() >= max_items {
+                            break 'batches;
+                        }
+                    }
+                }
             }
+            if count < BATCH {
+                break;
+            }
+            offset += count;
         }
+        ensure!(boundary_seen, "history changed; refresh history");
+        events.reverse();
         Ok(events)
     }
 }

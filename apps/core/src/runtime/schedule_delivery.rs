@@ -425,7 +425,13 @@ impl Runtime {
                 .call("schedule_delivery.works", {
                     let network = network.to_owned();
                     let job = job.to_owned();
-                    move |store| store.works(&network, &job.conversation_id)
+                    move |store| {
+                        store
+                            .work_ids(&network, &job.conversation_id)?
+                            .into_iter()
+                            .filter_map(|id| store.work(&network, &id).transpose())
+                            .collect::<Result<Vec<_>>>()
+                    }
                 })
                 .await?;
             for work in works {

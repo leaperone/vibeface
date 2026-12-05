@@ -514,9 +514,14 @@ impl TurnAttempt {
             let job = job.clone();
             let trigger = trigger.clone();
             node.store.call("scheduler.context_snapshot", move |store| {
-        let works = store.works(&network, &conversation)?.into_iter().filter_map(|work| match store.scheduler_work_in_scope(&network,&job,&work.work_id) {
-            Ok(true) => Some(Ok(work)), Ok(false) => None, Err(error) => Some(Err(error)),
-        }).collect::<Result<Vec<_>>>()?;
+        let mut works = Vec::new();
+        for work_id in store.work_ids(&network, &conversation)? {
+            if store.scheduler_work_in_scope(&network, &job, &work_id)?
+                && let Some(work) = store.work(&network, &work_id)?
+            {
+                works.push(work);
+            }
+        }
         let dispatches = store.undelivered_dispatches(&network, &conversation)?.into_iter().filter_map(|dispatch| match store.scheduler_work_in_scope(&network,&job,&dispatch.spec.work_id) {
             Ok(true) => Some(Ok(dispatch)), Ok(false) => None, Err(error) => Some(Err(error)),
         }).collect::<Result<Vec<_>>>()?;
