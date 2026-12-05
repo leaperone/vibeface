@@ -2563,6 +2563,18 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual cache memory comparison workload"]
+    fn cache_thread_workload_measurement() {
+        let mut cache = Cache::default();
+        for id in 0..5000 {
+            cache.observe_event(&json!({"method":"thread/started","params":{"thread":{"id":format!("measure-{id}"),"status":{"type":"idle"}}}}));
+        }
+        let status: Vec<Value> = cache.threads.iter().map(|(id, thread)| json!({"thread_id":id,"name":thread.name,"status":thread.status,"cwd":thread.cwd,"plan":thread.plan,"reasoning":thread.reasoning,"token_usage":thread.token_usage})).collect();
+        println!("cache_measurement threads={} status_bytes={}", cache.threads.len(), serde_json::to_vec(&status).unwrap().len());
+        assert!(cache.threads.len() <= THREAD_LIMIT);
+    }
+
+    #[test]
     fn only_the_app_servers_own_answer_names_a_missing_thread() {
         let error = |message: &str, answered| CodexError {
             uncertain: false,
