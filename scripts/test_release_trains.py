@@ -242,6 +242,71 @@ class ReleaseTrains(unittest.TestCase):
                 hourly.run_clients()
         git.assert_not_called()
 
+    def test_manual_client_dispatch_uses_dispatch_utc_hour_and_rejects_stale_or_invalid_events(self):
+        from tests.release.support import pin
+
+        with (patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_run', 'GITHUB_RUN_ID': '8'}),
+              patch.object(hourly, 'require_coordinator_context')):
+            with self.assertRaisesRegex(ValueError, 'daily schedule or manual dispatch'):
+                hourly.run_clients()
+
+        stale = {'created_at': '2026-12-05T05:12:00Z', 'workflow_id': 99}
+        newer = {'workflow_runs': [{'event': 'workflow_dispatch', 'created_at': '2026-12-05T06:01:00Z'}]}
+        with (patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_RUN_ID': '8'}),
+              patch.object(hourly, 'require_coordinator_context'),
+              patch.object(hourly, 'api', side_effect=[stale, newer]),
+              patch.object(release_context, 'git') as git):
+            with self.assertRaisesRegex(ValueError, 'newer client batch'):
+                hourly.run_clients()
+        git.assert_not_called()
+
+        base = 'a' * 40
+        created = '2026-12-05T06:15:30Z'
+        cutoff = datetime.fromisoformat(created)
+        version = '0.0.1-hourly.2026120506'
+        core = pin('core', value='0.0.1-hourly.2026120505')
+        app_pin = pin('app', value=version)
+        cli_pin = pin('cli', value=version)
+        publications = {item['tag']: item for item in (core, app_pin, cli_pin)}
+        newest = {'core': core['tag']}
+
+        def api(path, *, missing=False):
+            if path == 'actions/runs/9':
+                return {'created_at': created, 'workflow_id': 99}
+            if path == 'actions/workflows/99/runs?branch=main&per_page=10':
+                return {'workflow_runs': [
+                    {'event': 'workflow_dispatch', 'created_at': created},
+                    {'event': 'schedule', 'created_at': '2026-12-05T02:05:00Z'},
+                ]}
+            self.assertTrue(missing)
+            return {'draft': False, 'assets': [{'name': 'release.json'}]}
+
+        def reconcile(app, source, batch, pins, previous):
+            self.assertEqual((source, batch), (base, '2026120506'))
+            expected = {'core': core, 'app': app_pin} if app == 'cli' else {'cli': cli_pin} if app == 'desktop' else {}
+            self.assertEqual(pins, expected)
+            return {'status': 'dispatched', 'tag': f'{app}-v{version}'}
+
+        with (patch.dict(os.environ, {'GH_TOKEN': 'offline', 'RELEASE_TAG_TOKEN': 'offline', 'GITHUB_REPOSITORY': hourly.REPO,
+                                     'GITHUB_REF': 'refs/heads/main', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+                                     'GITHUB_RUN_ID': '9'}),
+              patch.object(hourly, 'api', side_effect=api),
+              patch.object(release_context, 'git'),
+              patch.object(hourly, 'green_main', return_value=base) as green,
+              patch.object(hourly, 'latest_release_tags', return_value=newest) as latest,
+              patch.object(hourly, 'published_pin', side_effect=lambda tag: publications.get(tag, {})),
+              patch.object(hourly, 'reconcile_app', side_effect=reconcile),
+              patch.object(hourly, 'tag_commit', return_value=base),
+              patch.object(hourly, 'release_runs', return_value=[{'status': 'completed', 'conclusion': 'success',
+                                                                  'html_url': 'https://example.invalid/ok'}]),
+              patch.object(hourly.time, 'sleep'),
+              patch('sys.stdout', new_callable=StringIO)):
+            result = hourly.run_clients()
+        self.assertEqual({app: outcome['status'] for app, outcome in result.items()},
+                         {app: 'released' for app in ('app', 'cli', 'desktop', 'mobile')})
+        green.assert_called_once_with(cutoff)
+        latest.assert_called_once_with(('core', 'app', 'cli', 'desktop', 'mobile'), core_cutoff=cutoff)
+
     def test_client_batch_waits_for_exact_manifests_and_preserves_unrelated_releases(self):
         from tests.release.support import pin
 

@@ -275,6 +275,13 @@ def client_cutoff(created_at):
     return slot.astimezone(datetime.timezone.utc)
 
 
+def client_batch_cutoff(created_at, event):
+    if event == 'schedule':
+        return client_cutoff(created_at)
+    release_format.require(event == 'workflow_dispatch', 'clients require the daily schedule or manual dispatch')
+    return created_at.astimezone(datetime.timezone.utc)
+
+
 def client_source(cutoff, batch):
     # A forced CI rerun can change which runs the API reports as green at the cutoff.
     # Each generated tag records the main parent selected when the batch began.
@@ -300,14 +307,25 @@ def client_source(cutoff, batch):
 
 def run_clients():
     require_coordinator_context()
-    release_format.require(os.environ.get('GITHUB_EVENT_NAME') == 'schedule', 'clients require the daily schedule')
+    event = os.environ.get('GITHUB_EVENT_NAME')
+    release_format.require(event in ('schedule', 'workflow_dispatch'), 'clients require the daily schedule or manual dispatch')
     run = api('actions/runs/' + os.environ['GITHUB_RUN_ID'])
-    cutoff = client_cutoff(datetime.datetime.fromisoformat(run['created_at']))
-    recent = api(f"actions/workflows/{run['workflow_id']}/runs?branch=main&event=schedule&per_page=1")['workflow_runs']
-    if recent:
-        latest_cutoff = client_cutoff(datetime.datetime.fromisoformat(recent[0]['created_at']))
-        release_format.require(latest_cutoff <= cutoff, 'a newer scheduled client batch exists')
+    cutoff = client_batch_cutoff(datetime.datetime.fromisoformat(run['created_at']), event)
     batch = cutoff.strftime('%Y%m%d%H')
+    if event == 'schedule':
+        recent = api(f"actions/workflows/{run['workflow_id']}/runs?branch=main&event=schedule&per_page=1")['workflow_runs']
+        if recent:
+            latest_cutoff = client_cutoff(datetime.datetime.fromisoformat(recent[0]['created_at']))
+            release_format.require(latest_cutoff <= cutoff, 'a newer scheduled client batch exists')
+    else:
+        recent = api(f"actions/workflows/{run['workflow_id']}/runs?branch=main&per_page=10")['workflow_runs']
+        for candidate in recent:
+            candidate_event = candidate.get('event')
+            if candidate_event not in ('schedule', 'workflow_dispatch'):
+                continue
+            latest_batch = client_batch_cutoff(datetime.datetime.fromisoformat(candidate['created_at']),
+                                               candidate_event).strftime('%Y%m%d%H')
+            release_format.require(latest_batch <= batch, 'a newer client batch exists')
     release_context.git('fetch', '--quiet', 'origin', 'main', '--tags')
     base = client_source(cutoff, batch)
     previous = latest_release_tags(('core', *CLIENT_APPS), core_cutoff=cutoff)
