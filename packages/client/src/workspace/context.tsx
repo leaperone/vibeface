@@ -166,6 +166,9 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const [workspaceState, setWorkspaceState] = useState<WorkspaceDomainState | null>(null)
   const workspaceStateRef = useRef<WorkspaceDomainState | null>(null)
   const workspaceReadSequence = useRef(0)
+  const workspaceMutationSequence = useRef(0)
+  const workspaceFilterSequence = useRef(new Map<string, number>())
+  const workspaceReads = useRef(new Map<string, { connection: ReadyConnection; generation: number; sequence: number; promise: Promise<WorkspaceDomainState> }>())
   const workspaceSource = useRef<{ connection: ReadyConnection; generation: number } | null>(null)
   /** Answers this browser saw land, by question, until the network's own reads show them. */
   const [answered, setAnswered] = useState<Readonly<Record<string, string>>>({})
@@ -847,6 +850,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     messageTargets.current = new Set()
     messageSaves.current = new Map()
     workspaceWrites.current = new Map()
+    workspaceReads.current = new Map()
+    workspaceFilterSequence.current = new Map()
     localMessageSaves.current = 0
     setMessageBusy(false); progressState.replace([]); setError(null); setNoticeText("")
     try {
@@ -1026,16 +1031,34 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     if (filter.conversation_id === undefined) setSessionDigests(next)
     return next
   }
-  const readWorkspaceState = async (filter: WorkspaceFilter = {}) => {
+  const workspaceFilterKey = (filter: WorkspaceFilter) =>
+    JSON.stringify([filter.channel_id ?? null, filter.task_id ?? null, filter.limit ?? null])
+  const readWorkspaceState = async (filter: WorkspaceFilter = {}): Promise<WorkspaceDomainState> => {
     requireCurrent()
-    const sequence = ++workspaceReadSequence.current
-    const next = parseWorkspaceState(await rpc('workspace_state', filter))
-    requireCurrent()
-    if (sequence === workspaceReadSequence.current) {
-      showWorkspace(next, filter.channel_id !== undefined || filter.task_id !== undefined)
-      flushMessagesRef.current()
+    const key = workspaceFilterKey(filter)
+    const running = workspaceReads.current.get(key)
+    if (running && running.connection === connection && running.generation === connectionGeneration) {
+      return running.promise
     }
-    return next
+    const reads = workspaceReads.current
+    const filterSequences = workspaceFilterSequence.current
+    const sequence = ++workspaceReadSequence.current
+    filterSequences.set(key, sequence)
+    const promise = (async () => {
+      try {
+        const next = parseWorkspaceState(await rpc('workspace_state', filter))
+        requireCurrent()
+        if (filterSequences.get(key) === sequence && sequence > workspaceMutationSequence.current) {
+          showWorkspace(next, filter.channel_id !== undefined || filter.task_id !== undefined)
+          flushMessagesRef.current()
+        }
+        return next
+      } finally {
+        if (reads.get(key)?.sequence === sequence) reads.delete(key)
+      }
+    })()
+    reads.set(key, { connection, generation: connectionGeneration, sequence, promise })
+    return promise
   }
   const readWorkspaceHistory = async (filter: WorkspaceFilter = {}, cursor?: string) => {
     requireCurrent()
@@ -1095,7 +1118,9 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         }
         const receipt = parseWorkspaceCommandResult(result)
         if (receipt.command_id !== item.params.command_id) throw new Error('返回的操作和原操作不一致，内容已保留。请再查一次。')
-        workspaceReadSequence.current += 1
+        const writeSequence = ++workspaceReadSequence.current
+        workspaceMutationSequence.current = writeSequence
+        workspaceReads.current.clear()
         showWorkspace(receipt)
         targetGuard?.()
         await outbox.delete(item.key)
