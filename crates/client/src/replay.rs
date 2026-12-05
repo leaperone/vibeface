@@ -216,9 +216,10 @@ impl ReplayState {
         state.active = attempt.generation;
         settle(&mut state.vector, replay, &answer["vector"]);
         state.notices = note_notices(state.notices.as_ref(), &answer["notices"]);
-        if matches!(replay, Replay::Missing) {
-            state.resync_pending = true;
-        }
+        // A Node without replay metadata gets a client-side resync; an explicit `resync`
+        // arrives as the Node's own push, so only the missing case raises the flag. Any
+        // committed answer replaces a flag left by an earlier, superseded attempt.
+        state.resync_pending = matches!(replay, Replay::Missing);
         let mut buffer = attempt
             .buffer
             .lock()
@@ -355,6 +356,28 @@ mod tests {
         assert_eq!(backlog.len(), 2);
         hold(&mut backlog, json!({"type":"changed","id":2}), 2);
         assert_eq!(backlog, vec![json!({"type":"resync"})]);
+    }
+
+    #[test]
+    fn only_a_missing_replay_requests_a_client_resync_and_later_commits_clear_it() {
+        let state = ReplayState::default();
+        let legacy = state.reserve();
+        assert!(state.commit(&legacy, Replay::Missing, &json!({"vector":{}})));
+        let resumed = state.reserve();
+        assert!(state.commit(&resumed, Replay::Events, &json!({"vector":{}})));
+        assert!(
+            !state.take_resync(),
+            "a later events answer replaces the stale flag"
+        );
+        let explicit = state.reserve();
+        assert!(state.commit(&explicit, Replay::Resync, &json!({"vector":{}})));
+        assert!(
+            !state.take_resync(),
+            "an explicit resync arrives as the Node's own push"
+        );
+        let missing = state.reserve();
+        assert!(state.commit(&missing, Replay::Missing, &json!({"vector":{}})));
+        assert!(state.take_resync());
     }
 
     #[test]
