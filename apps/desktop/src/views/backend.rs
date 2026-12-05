@@ -132,6 +132,11 @@ pub enum Command {
         question_id: String,
         text: String,
     },
+    /// Answers each open question with the fixed Web ignore answer in order.
+    IgnoreQuestions(Vec<(String, String)>),
+    /// Removes ordinary open questions from the pending inbox without answering them.
+    DismissQuestions(Vec<(String, String)>),
+    AckNotifications(Vec<(String, String)>),
     RetryReply {
         conversation_id: String,
         message_id: String,
@@ -656,6 +661,7 @@ impl Backend {
                     text: input.text.clone(),
                     attachments: input.attachments.clone(),
                     expected_revision: input.route.expected_revision,
+                    quotes: None,
                 },
             })
         } else {

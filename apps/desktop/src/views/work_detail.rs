@@ -4,6 +4,7 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
+        questions::approval_note,
         records::{HistoryBody, WorkOutcome, WorkState},
     },
 };
@@ -466,7 +467,10 @@ impl Desktop {
                                 && about.request_id.as_deref().is_some_and(|id| !id.is_empty())
                         })))
         }) {
-            let mut row = self.row("工作需要你回复", question.text.clone());
+            let mut row = self.row(
+                "工作需要你回复",
+                approval_note(question).unwrap_or(question.text.as_str()),
+            );
             for choice in &question.choices {
                 row = row.child(
                     self.button(

@@ -441,6 +441,7 @@ fn pending_choice_keeps_the_question_conversation(cx: &mut TestAppContext) {
         text: "允许本次操作？".into(),
         choices: vec![ui::Choice {
             label: "仅允许一次".into(),
+            action: None,
         }],
         ..Default::default()
     }];
@@ -619,7 +620,8 @@ fn stale_critical_events_cannot_clear_a_newer_draft_or_copy_an_old_profile_secre
                         intent: InputIntent::Continue,
                         text: "当前档案尚未保存的文字".into(),
                         attachments: vec![],
-                        expected_revision: None
+                        expected_revision: None,
+                        quotes: None,
                     }
                 }))
             })

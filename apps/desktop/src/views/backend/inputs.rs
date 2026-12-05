@@ -149,7 +149,7 @@ impl Backend {
                     text: draft.text.clone(),
                     attachments: draft.attachments.clone(),
                     report_results: true,
-                    quotes: None,
+                    quotes: draft.quotes.clone(),
                 },
                 prerequisite,
                 prerequisite_id: None,
@@ -176,6 +176,44 @@ impl Backend {
             saved.prerequisite_id = Some(prerequisite.id);
             write_draft(path.clone(), saved.clone()).await?;
         }
+        if draft.intent != InputIntent::NewTask
+            && matches!(
+                &draft.target,
+                InputTarget::BotMain { .. } | InputTarget::Task { .. } | InputTarget::Work { .. }
+            )
+        {
+            let target = draft.target.clone();
+            let questions = self
+                .state
+                .questions
+                .iter()
+                .filter(|question| {
+                    question.conversation_id == conversation_id
+                        && question.answer.is_none()
+                        && question.closed.is_none()
+                        && match (&question.target, &target) {
+                            (Some(question_target), target) => question_target == target,
+                            (None, InputTarget::BotMain { .. }) => true,
+                            _ => false,
+                        }
+                })
+                .map(|question| {
+                    (
+                        question.conversation_id.clone(),
+                        question.question_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            for (question_conversation, question_id) in questions {
+                let _ = self
+                    .submit(Action::Answer {
+                        conversation_id: question_conversation,
+                        question_id,
+                        text: "忽略".into(),
+                    })
+                    .await;
+            }
+        }
         let prerequisites = saved.prerequisite_id.iter().cloned().collect();
         let staged = client
             .stage_after(
@@ -197,6 +235,7 @@ impl Backend {
                 id: item.id,
                 state: operation_label(item.state).into(),
                 target_node: item.target_node,
+                result: item.result,
             })
             .collect();
         self.publish();
@@ -355,6 +394,7 @@ impl Backend {
                 text,
                 attachments: vec![],
                 expected_revision: None,
+                quotes: None,
             },
             None,
             None,
