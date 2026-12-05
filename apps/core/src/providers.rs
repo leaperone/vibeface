@@ -1701,6 +1701,7 @@ mod tests {
             (Provider::Pi, Some("off"), "none"),
             (Provider::Cursor, None, "medium"),
             (Provider::Opencode, None, "medium"),
+            (Provider::Antigravity, Some("max"), "off"),
         ] {
             assert!(provider.validate_reasoning_effort(accepted).is_ok());
             assert!(provider.validate_reasoning_effort(Some(rejected)).is_err());

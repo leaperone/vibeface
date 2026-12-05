@@ -18,6 +18,7 @@ pub enum Provider {
     Claude,
     Pi,
     Opencode,
+    Antigravity,
 }
 
 impl From<Provider> for WireProvider {
@@ -28,6 +29,7 @@ impl From<Provider> for WireProvider {
             Provider::Claude => Self::Claude,
             Provider::Pi => Self::Pi,
             Provider::Opencode => Self::Opencode,
+            Provider::Antigravity => Self::Antigravity,
         }
     }
 }

@@ -54,13 +54,13 @@ export type LocalSetup = { kind: 'uninitialized'; entry: ConnectionEntry; capabi
 export type BackupPolicy = { automatic: boolean; candidates: { provider: ProviderId; model: string; reasoning_effort: string | null }[] }
 export type ManagerSettings = { provider: ProviderId; workspace: string; model: string; reasoning_effort: string | null; backup: BackupPolicy }
 export type NodeSettings = { roots: string[]; manager: ManagerSettings | null }
-export type ProviderId = 'codex' | 'cursor' | 'claude' | 'pi' | 'opencode'
-export const providerNames: Record<ProviderId, string> = { codex: 'Codex', cursor: 'Cursor', claude: 'Claude Code', pi: 'pi', opencode: 'opencode' }
-export const localProviderIds = ['codex', 'claude', 'cursor'] as const satisfies readonly ProviderId[]
+export type ProviderId = 'codex' | 'cursor' | 'claude' | 'pi' | 'opencode' | 'antigravity'
+export const providerNames: Record<ProviderId, string> = { codex: 'Codex', cursor: 'Cursor', claude: 'Claude Code', pi: 'pi', opencode: 'opencode', antigravity: 'Antigravity' }
+export const localProviderIds = ['codex', 'claude', 'cursor', 'antigravity'] as const satisfies readonly ProviderId[]
 const authenticationSources = ['environment', 'imported_cli_login', 'private_login', 'local_cli_login', 'system_server', 'provider_default'] as const
 export const authenticationSourceLabels: Record<typeof authenticationSources[number], string> = {
   environment: '使用已配置的环境认证', imported_cli_login: '已复用本机 CLI 登录，凭据由节点私有保存',
-  private_login: '使用节点独立登录', local_cli_login: '使用本机 Cursor CLI 登录', system_server: '使用所选 App Server 的登录', provider_default: '使用程序默认认证',
+  private_login: '使用节点独立登录', local_cli_login: '使用本机 CLI 登录', system_server: '使用所选 App Server 的登录', provider_default: '使用程序默认认证',
 }
 type ProviderRole = 'agent' | 'execution'
 export type ProviderIssue = { code: 'bin_missing'; path: string } | { code: 'env_missing'; name: string } | { code: 'launch_failed'; detail: string } | { code: 'config_invalid' }
@@ -311,7 +311,7 @@ export function parseRelaySettings(value: unknown): RelaySettings {
     status, error: optional(v.error),
   }
 }
-export const providerIds: readonly ProviderId[] = ['codex', 'cursor', 'claude', 'pi', 'opencode']
+export const providerIds: readonly ProviderId[] = ['codex', 'cursor', 'claude', 'pi', 'opencode', 'antigravity']
 /** A provider named by a peer's capabilities, or null when it names none this client knows. */
 export const asProvider = (value: unknown): ProviderId | null => providerIds.includes(value as ProviderId) ? value as ProviderId : null
 const providerRoles: ProviderRole[] = ['agent', 'execution']
@@ -377,6 +377,7 @@ export function effortOptions(provider: ProviderId): string[] {
     case 'codex': return ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
     case 'claude': return ['low', 'medium', 'high', 'max']
     case 'pi': return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']
+    case 'antigravity': return ['low', 'medium', 'high', 'xhigh', 'max']
     case 'cursor': case 'opencode': return []
   }
 }

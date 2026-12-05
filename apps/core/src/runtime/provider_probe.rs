@@ -1599,4 +1599,63 @@ sleep 60
         assert_eq!(models[0].effort, EffortOptions::ProviderControlled);
         assert!(pi_model_catalog(&json!({})).is_none());
     }
+
+    #[tokio::test]
+    async fn antigravity_probe_checks_auth_via_session_list_and_reads_models() -> anyhow::Result<()>
+    {
+        let (dir, input) = fixture(
+            r#"
+if [ "$1" = "models" ]; then
+  [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ] || exit 9
+  printf 'Fetching available models...\n'
+  printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
+  exit 0
+fi
+[ "$*" = "acp --dangerously-skip-permissions" ] || exit 9
+[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ] || exit 9
+IFS= read -r init_req
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"}}}'
+IFS= read -r list_req
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}'
+"#,
+        )?;
+        let observed = antigravity_probe(&input, &dir)
+            .await
+            .map_err(|_| anyhow::anyhow!("antigravity fixture failed"))?;
+        assert!(observed.launchable);
+        assert_eq!(observed.authentication, Authentication::Authenticated);
+        assert_eq!(observed.version.as_deref(), Some("1.5.25"));
+        assert_eq!(
+            observed.catalog,
+            ModelCatalog::Available {
+                models: vec![ModelChoice {
+                    id: "gemini-4-neon-high".into(),
+                    name: "Gemini 4 Neon (High)".into(),
+                    default: false,
+                    effort: EffortOptions::Unknown,
+                }],
+                coverage: CatalogCoverage::Complete,
+            }
+        );
+        std::fs::remove_dir_all(dir)?;
+
+        let (dir2, input2) = fixture(
+            r#"
+if [ "$1" = "models" ]; then
+  exit 1
+fi
+IFS= read -r init_req
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r list_req
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"UNAUTHENTICATED"}}'
+"#,
+        )?;
+        let signed_out = antigravity_probe(&input2, &dir2)
+            .await
+            .map_err(|_| anyhow::anyhow!("antigravity signed-out fixture failed"))?;
+        assert!(signed_out.launchable);
+        assert_eq!(signed_out.authentication, Authentication::SignInRequired);
+        std::fs::remove_dir_all(dir2)?;
+        Ok(())
+    }
 }
