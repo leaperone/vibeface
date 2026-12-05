@@ -490,7 +490,12 @@ impl UpdateTransport {
     async fn new() -> Result<Self> {
         if has_env_proxy() {
             return Ok(Self {
-                metadata: build_client(Some(METADATA_TOTAL_TIMEOUT), METADATA_READ_TIMEOUT, None, false)?,
+                metadata: build_client(
+                    Some(METADATA_TOTAL_TIMEOUT),
+                    METADATA_READ_TIMEOUT,
+                    None,
+                    false,
+                )?,
                 archive: build_client(None, ARCHIVE_READ_TIMEOUT, None, false)?,
                 direct_metadata: None,
                 direct_archive: None,
@@ -526,7 +531,12 @@ impl UpdateTransport {
             });
         }
         Ok(Self {
-            metadata: build_client(Some(METADATA_TOTAL_TIMEOUT), METADATA_READ_TIMEOUT, None, false)?,
+            metadata: build_client(
+                Some(METADATA_TOTAL_TIMEOUT),
+                METADATA_READ_TIMEOUT,
+                None,
+                false,
+            )?,
             archive: build_client(None, ARCHIVE_READ_TIMEOUT, None, false)?,
             direct_metadata: None,
             direct_archive: None,
@@ -788,10 +798,7 @@ async fn send_once(
     if let Some(range_header) = &range {
         builder = builder.header(reqwest::header::RANGE, range_header);
     }
-    let response = builder
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+    let response = builder.send().await.map_err(reqwest::Error::without_url)?;
     if retry_anonymously(url, implicit && token.is_some(), response.status()) {
         drop(response);
         let mut anon = request(client, url.clone(), None);
@@ -828,7 +835,11 @@ async fn release_response_with_retry(
         } else {
             &transport.metadata
         };
-        let route = if use_direct { "direct" } else { transport.route };
+        let route = if use_direct {
+            "direct"
+        } else {
+            transport.route
+        };
         match send_once(client, &url, token.as_deref(), implicit, None).await {
             Ok(response) => {
                 let status = response.status();
@@ -1241,7 +1252,11 @@ async fn download_archive_with_policy(
         } else {
             &transport.archive
         };
-        let route = if use_direct { "direct" } else { transport.route };
+        let route = if use_direct {
+            "direct"
+        } else {
+            transport.route
+        };
         let range = (downloaded > 0).then(|| format!("bytes={downloaded}-"));
         let mut response = match send_once(client, &url, None, false, range).await {
             Ok(response) => response,
@@ -1306,9 +1321,7 @@ async fn download_archive_with_policy(
             );
             let remaining = archive_size - downloaded;
             ensure!(
-                response
-                    .content_length()
-                    .is_none_or(|len| len == remaining),
+                response.content_length().is_none_or(|len| len == remaining),
                 "release archive partial length changed"
             );
         } else if status == reqwest::StatusCode::OK {
@@ -1380,9 +1393,7 @@ async fn download_archive_with_policy(
 
     if downloaded != archive_size {
         return Err(last_error.unwrap_or_else(|| {
-            anyhow::anyhow!(
-                "release archive was truncated ({downloaded}/{archive_size} bytes)"
-            )
+            anyhow::anyhow!("release archive was truncated ({downloaded}/{archive_size} bytes)")
         }));
     }
     file.sync_all().await?;
@@ -2732,9 +2743,7 @@ printf 'local-token\n'"#,
                     let _ = stream.shutdown().await;
                 } else {
                     assert!(
-                        req_str
-                            .to_ascii_lowercase()
-                            .contains("range: bytes=5000-"),
+                        req_str.to_ascii_lowercase().contains("range: bytes=5000-"),
                         "expected Range resume header, got: {req_str}"
                     );
                     let rest = &server_payload[5000..];
@@ -2751,10 +2760,8 @@ printf 'local-token\n'"#,
             }
         });
 
-        let root = std::env::temp_dir().join(format!(
-            "vibeface-release-resume-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("vibeface-release-resume-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let scratch = Scratch::create(&root).unwrap();
         let path = scratch.0.join("archive.tar.gz");

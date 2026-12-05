@@ -386,14 +386,12 @@ async fn wait_for_launchd_removal(label: &str) -> Result<()> {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
-            if stderr.contains("Could not find service") || stdout.contains("Could not find service")
+            if stderr.contains("Could not find service")
+                || stdout.contains("Could not find service")
             {
                 return Ok(());
             }
-            anyhow::bail!(
-                "could not confirm node service removal: {}",
-                stderr.trim()
-            );
+            anyhow::bail!("could not confirm node service removal: {}", stderr.trim());
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
