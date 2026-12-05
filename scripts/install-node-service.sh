@@ -93,29 +93,25 @@ launchd_node_action() {
   if [[ "$action" == stop || "$action" == restart ]]; then
     if launchctl print "$domain/$label" >/dev/null 2>&1; then
       launchctl bootout "$domain/$label" || return
-      local attempt observation removed=0
-      # Keep the normal stop path so Core can finish shutting down its managed process trees.
-      for ((attempt = 0; attempt < 300; attempt++)); do
-        if observation=$(launchctl print "$domain/$label" 2>&1); then
-          sleep 0.1
-        elif [[ "$observation" == *'Could not find service'* ]]; then
-          removed=1
-          break
-        else
-          echo 'Could not confirm node service removal.' >&2
-          return 1
-        fi
-      done
-      if (( removed == 0 )); then
-        echo 'Timed out waiting for node service removal.' >&2
-        return 1
-      fi
     fi
   fi
   if [[ "$action" == restart ]]; then
-    launchctl bootstrap "$domain" "$service" || return
-    launchctl kickstart "$domain/$label"
-    return
+    local attempt observation
+    # Keep the normal stop path so Core can finish shutting down its managed process trees.
+    for ((attempt = 0; attempt < 300; attempt++)); do
+      if observation=$(launchctl print "$domain/$label" 2>&1); then
+        sleep 0.1
+      elif [[ "$observation" == *'Could not find service'* ]]; then
+        launchctl bootstrap "$domain" "$service" || return
+        launchctl kickstart "$domain/$label"
+        return
+      else
+        echo 'Could not confirm node service removal.' >&2
+        return 1
+      fi
+    done
+    echo 'Timed out waiting for node service removal.' >&2
+    return 1
   elif [[ "$action" == start ]]; then
     if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
       launchctl bootstrap "$domain" "$service" || return
