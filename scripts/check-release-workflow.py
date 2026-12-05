@@ -532,6 +532,8 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
         ("cron: '0 18 * * *'", "cron: '0 * * * *'"),
         ('America/Los_Angeles', 'UTC'),
         ('  workflow_dispatch:\n', ''),
+        ('on:\n', 'on:\n  push:\n'),
+        ("github.ref == 'refs/heads/main'", 'true'),
         ("github.event_name == 'schedule'", 'true'),
         ('scripts/hourly.py --clients', 'scripts/hourly.py'),
     ):
