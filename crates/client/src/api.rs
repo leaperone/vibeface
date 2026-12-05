@@ -2,7 +2,7 @@ pub use crate::outbox::{OperationSnapshot, OperationState};
 use crate::replay::{Replay, ReplayState};
 use crate::{
     ClientKey, Connection, Endpoint,
-    outbox::{Operation, Outbox, Reconciliation},
+    outbox::{InputExtras, Operation, Outbox, Reconciliation},
     wire::*,
     write_gate::{AtomicWriteGate, WriteGate, WriteGateGeneration, WriteGates},
 };
@@ -543,7 +543,12 @@ pub struct ClientEvent {
 
 mod policy;
 use policy::ActionPolicy;
+pub mod input;
 mod reader;
+pub use input::{
+    InputDelivery, InputReceipt, InputReceiptStage, InputRejectionCode, PendingInput,
+    parse_input_receipt,
+};
 pub use reader::ClientReader;
 #[cfg(test)]
 mod policy_tests;
@@ -1237,6 +1242,196 @@ impl Client {
         })
         .await
     }
+    pub async fn pending_inputs(&self) -> Result<Vec<PendingInput>> {
+        self.stored(|db| {
+            let mut pending = Vec::new();
+            for operation in db.operations()? {
+                if let Some(item) = input::pending_from_operation(&operation)? {
+                    pending.push(item);
+                }
+            }
+            Ok(pending)
+        })
+        .await
+    }
+    pub async fn query_input(&self, operation_id: &str) -> Result<Value> {
+        self.require_active()?;
+        let id = operation_id.to_owned();
+        let connected = self.target.clone();
+        let operation = self.stored(move |db| db.get(&id)).await?;
+        ensure!(
+            operation.snapshot.target_node == self.target
+                && operation.snapshot.network_id == self.network_id()
+                && operation.snapshot.client_id == self.client_id(),
+            "operation belongs to another endpoint or identity"
+        );
+        let params = input::input_reconcile_params(&operation, &connected)?;
+        let value = self.connection.call("rpc", params).await?;
+        let network = self.network_id().to_owned();
+        let client = self.client_id().to_owned();
+        let id = operation_id.to_owned();
+        self.stored(move |db| {
+            let mut operation = db.get(&id)?;
+            input::apply_input_query(db, &mut operation, &value, &network, &client, &connected)
+        })
+        .await
+    }
+    // TS `confirmInputEntry` only throws (packages/client/src/workspace/context.tsx:1233-1236); Rust outbox always records entry_device_id.
+    pub async fn retry_input(&self, operation_id: &str) -> Result<()> {
+        self.require_active()?;
+        ensure!(self.can_save_locally(), "profile is not writable");
+        let id = operation_id.to_owned();
+        let connected = self.target.clone();
+        let operation = self.stored(move |db| db.get(&id)).await?;
+        ensure!(
+            matches!(operation.reconciliation, Reconciliation::Input { .. }),
+            "operation is not a pending input"
+        );
+        let pending = input::pending_from_operation(&operation)?
+            .context("input operation missing pending view")?;
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputMissing),
+            "这条输入的送达结果仍未确认"
+        );
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputConflict),
+            "设备保存的原输入和本地内容不同，已保留两边内容。请先查看原输入。"
+        );
+        if pending.delivery == InputDelivery::Saved && pending.receipt.is_none() {
+            ensure!(
+                pending.rejection_code != Some(InputRejectionCode::InputNotSaved)
+                    || !pending.entry_device_id.is_empty(),
+                "这条输入缺少原设备记录，已保留原内容。"
+            );
+            input::ensure_input_entry(&connected, &pending.entry_device_id)?;
+            let before_bytes = operation.bytes.clone();
+            let id = operation_id.to_owned();
+            self.stored(move |db| {
+                let mut op = db.get(&id)?;
+                let extras = op.input.get_or_insert_with(InputExtras::default);
+                extras.rejected = None;
+                extras.rejection_code = None;
+                extras.receipt = None;
+                extras.submitting = false;
+                op.snapshot.state = OperationState::Prepared;
+                op.snapshot.result = None;
+                ensure!(op.bytes == before_bytes, "input bytes changed during retry");
+                db.persist(&op)
+            })
+            .await?;
+            self.send_staged(operation_id).await?;
+            return Ok(());
+        }
+        self.query_input(operation_id).await?;
+        let operation = self
+            .stored({
+                let id = operation_id.to_owned();
+                move |db| db.get(&id)
+            })
+            .await?;
+        let pending = input::pending_from_operation(&operation)?
+            .context("input operation missing pending view")?;
+        let receipt = pending.receipt.context("重试前需要先查询输入回执")?;
+        if pending.delivery != InputDelivery::Accepted
+            || pending.release_expected_event.is_some()
+            || receipt.stage != InputReceiptStage::Refused
+            || !receipt.retry_safe
+            || receipt
+                .control_event
+                .as_ref()
+                .is_none_or(|value| value.trim().is_empty())
+        {
+            return Ok(());
+        }
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputConflict),
+            "设备保存的原输入和本地内容不同，已保留两边内容。请先查看原输入。"
+        );
+        let control_event = receipt.control_event.clone().unwrap();
+        let message_id = pending.message_id.clone();
+        let release = self
+            .submit(Action::Workspace {
+                command: WorkspaceCommand::ControlInput {
+                    message_id: message_id.clone(),
+                    expected_event: control_event.clone(),
+                    action: InputControl::Release,
+                },
+            })
+            .await?;
+        let command_id = release.id.clone();
+        let id = operation_id.to_owned();
+        self.stored(move |db| {
+            let mut op = db.get(&id)?;
+            let extras = op.input.get_or_insert_with(InputExtras::default);
+            extras.release_expected_event = Some(control_event);
+            extras.release_command_id = Some(command_id);
+            if extras.receipt.is_none() {
+                extras.receipt = Some(serde_json::to_value(&receipt)?);
+            }
+            op.snapshot.state = OperationState::Unknown;
+            db.persist(&op)
+        })
+        .await?;
+        self.query_input(operation_id).await?;
+        Ok(())
+    }
+    pub async fn release_input(&self, operation_id: &str) -> Result<()> {
+        self.require_active()?;
+        let id = operation_id.to_owned();
+        let operation = self.stored(move |db| db.get(&id)).await?;
+        let pending = input::pending_from_operation(&operation)?
+            .context("operation is not a pending input")?;
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputMissing),
+            "这条输入的送达结果仍未确认"
+        );
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputConflict),
+            "设备保存的原输入和本地内容不同，已保留两边内容。请先查看原输入。"
+        );
+        if pending.delivery == InputDelivery::Unknown
+            || pending.delivery == InputDelivery::Submitting
+            || pending.delivery == InputDelivery::Accepted
+            || pending.receipt.is_some()
+            || pending.release_expected_event.is_some()
+            || pending.release_command_id.is_some()
+        {
+            self.query_input(operation_id).await?;
+            let operation = self
+                .stored({
+                    let id = operation_id.to_owned();
+                    move |db| db.get(&id)
+                })
+                .await?;
+            let checked = input::pending_from_operation(&operation)?
+                .context("input operation missing pending view")?;
+            ensure!(
+                checked.message_id == pending.message_id
+                    && checked.conversation_id == pending.conversation_id
+                    && checked.target == pending.target,
+                "本地输入已变化，内容仍保留。请再查询。"
+            );
+            ensure!(
+                checked.rejection_code != Some(InputRejectionCode::InputConflict)
+                    && checked.delivery == InputDelivery::Accepted
+                    && checked
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|receipt| { receipt.stage == InputReceiptStage::Refused })
+                    && checked.release_expected_event.is_none()
+                    && checked.release_command_id.is_none(),
+                "这条输入还不能关闭提醒，原内容已保留。请继续查询结果。"
+            );
+        } else {
+            ensure!(
+                pending.delivery == InputDelivery::Saved && pending.receipt.is_none(),
+                "这条输入还不能关闭提醒，原内容已保留。请继续查询结果。"
+            );
+        }
+        let id = operation_id.to_owned();
+        self.stored(move |db| db.delete_operation(&id)).await?;
+        Ok(())
+    }
     pub async fn review_settings(&self, id: &str) -> Result<crate::SettingsReview> {
         let id = id.to_owned();
         let target = self.target.clone();
@@ -1591,6 +1786,16 @@ impl Client {
         if !self.stored(move |db| db.can_begin(&check)).await? {
             return self.stored(move |db| Ok(db.get(&id)?.snapshot)).await;
         }
+        let bind_target = self.target.clone();
+        let bind_id = id.clone();
+        operation = self
+            .stored(move |db| {
+                let mut op = db.get(&bind_id)?;
+                input::record_message_submit_start(&mut op, &bind_target);
+                db.persist(&op)?;
+                Ok(op)
+            })
+            .await?;
         operation = self.bind_delivery_effect(operation).await?;
         let sent = async {
             if let Some(conversation_id) = &operation.upload_scope {
@@ -1653,14 +1858,44 @@ impl Client {
                     );
                     secrets.insert(id.clone(), DecisionToken { token_id, token });
                 }
+                let snapshot_bytes = operation.bytes.clone();
                 if let Some(state) = validate_result(&operation, &result)? {
-                    self.stored(move |db| db.settle(&id, state, result)).await
+                    self.stored({
+                        let id = id.clone();
+                        let result = result.clone();
+                        move |db| {
+                            let mut op = db.get(&id)?;
+                            input::record_message_outcome(&mut op, &result)?;
+                            db.persist(&op)?;
+                            db.settle(&id, state, result)
+                        }
+                    })
+                    .await
                 } else {
-                    self.stored(move |db| db.observe_unknown(&id, result)).await
+                    self.stored({
+                        let id = id.clone();
+                        let result = result.clone();
+                        move |db| {
+                            let mut op = db.get(&id)?;
+                            input::record_message_outcome(&mut op, &result)?;
+                            ensure!(op.bytes == snapshot_bytes, "input bytes changed after send");
+                            db.persist(&op)?;
+                            db.observe_unknown(&id, result)
+                        }
+                    })
+                    .await
                 }
             }
             // Generic RPC errors do not prove no side effect; only method-specific receipts settle a write.
-            Err(_) => self.stored(move |db| Ok(db.get(&id)?.snapshot)).await,
+            Err(_) => {
+                self.stored(move |db| {
+                    let mut op = db.get(&id)?;
+                    input::record_message_transport_failure(&mut op);
+                    db.persist(&op)?;
+                    Ok(op.snapshot)
+                })
+                .await
+            }
         }
     }
     pub async fn reconcile(&self, id: &str) -> Result<OperationSnapshot> {
@@ -2576,6 +2811,7 @@ impl Client {
             attachments,
             upload_scope,
             prerequisites: vec![],
+            input: None,
         })
     }
 }
@@ -3085,6 +3321,7 @@ mod tests {
             attachments: vec![],
             upload_scope: None,
             prerequisites: vec![],
+            input: None,
         };
         assert!(
             validate_result(

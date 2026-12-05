@@ -780,6 +780,7 @@ impl Backend {
                 result: operation.result,
             })
             .collect();
+        next.pending_inputs = client.pending_inputs().await?;
         next.online = true;
         next.private_block = None;
         next.cached = false;

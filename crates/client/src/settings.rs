@@ -295,6 +295,7 @@ mod endpoint_tests {
                 attachments: vec![],
                 upload_scope: None,
                 prerequisites: vec![],
+                input: None,
             };
             let result = review(&operation, vec![])?;
             assert!(result.has_secret_changes);

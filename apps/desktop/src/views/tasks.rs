@@ -244,11 +244,12 @@ impl Desktop {
             };
             page = page.child(self.record_composer(
                 bot.conversation_id.clone(),
-                target,
+                target.clone(),
                 Some(task.revision),
                 true,
                 cx,
             ));
+            page = page.child(self.pending_input_status(&bot.conversation_id, Some(&target), cx));
         }
         page.child(self.record_artifact_preview(cx))
             .into_any_element()

@@ -493,6 +493,21 @@ impl Backend {
                 };
                 Ok(())
             }),
+            Command::QueryInput(id) => Box::pin(async move {
+                self.client()?.query_input(&id).await?;
+                self.refresh().await?;
+                Ok(())
+            }),
+            Command::RetryInput(id) => Box::pin(async move {
+                self.client()?.retry_input(&id).await?;
+                self.refresh().await?;
+                Ok(())
+            }),
+            Command::ReleaseInput(id) => Box::pin(async move {
+                self.client()?.release_input(&id).await?;
+                self.refresh().await?;
+                Ok(())
+            }),
             Command::DeleteBot(conversation_id) => Box::pin(async move {
                 self.submit(Action::DeleteBot { conversation_id }).await?;
                 Ok(())

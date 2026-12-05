@@ -238,6 +238,7 @@ impl Backend {
                 result: item.result,
             })
             .collect();
+        self.state.pending_inputs = client.pending_inputs().await?;
         self.publish();
         let _ = self.emit(Event::InputStored(ack)).await;
         if let Some(id) = &self.form_id {

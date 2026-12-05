@@ -37,7 +37,27 @@ pub(crate) struct Operation {
     pub attachments: Vec<Attachment>,
     pub upload_scope: Option<String>,
     pub prerequisites: Vec<String>,
+    #[serde(default)]
+    pub input: Option<InputExtras>,
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct InputExtras {
+    #[serde(default)]
+    pub entry_device_id: Option<String>,
+    #[serde(default)]
+    pub receipt: Option<Value>,
+    #[serde(default)]
+    pub rejected: Option<String>,
+    #[serde(default)]
+    pub rejection_code: Option<String>,
+    #[serde(default)]
+    pub release_expected_event: Option<String>,
+    #[serde(default)]
+    pub release_command_id: Option<String>,
+    #[serde(default)]
+    pub submitting: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Reconciliation {
     Input {
@@ -297,7 +317,7 @@ impl Outbox {
     pub fn snapshots(&self) -> Result<Vec<OperationSnapshot>> {
         Ok(self.operations()?.into_iter().map(|o| o.snapshot).collect())
     }
-    fn operations(&self) -> Result<Vec<Operation>> {
+    pub(crate) fn operations(&self) -> Result<Vec<Operation>> {
         let mut query = self
             .db
             .prepare("SELECT payload FROM operations ORDER BY rowid")?;
@@ -640,6 +660,25 @@ impl Outbox {
         )?;
         Ok(())
     }
+    pub(crate) fn persist(&self, op: &Operation) -> Result<()> {
+        let state = match op.snapshot.state {
+            OperationState::Prepared => "prepared",
+            OperationState::Unknown => "unknown",
+            OperationState::Accepted => "accepted",
+            OperationState::Rejected => "rejected",
+            OperationState::ClosedByUser => "closed_by_user",
+        };
+        self.save(op, state)
+    }
+    pub(crate) fn delete_operation(&mut self, id: &str) -> Result<()> {
+        ensure!(
+            self.db
+                .execute("DELETE FROM operations WHERE id=?1", [id])?
+                == 1,
+            "operation missing"
+        );
+        Ok(())
+    }
     pub(crate) fn retain_attachments(
         &mut self,
         owner: &str,
@@ -920,7 +959,7 @@ mod tests {
         Operation {
             snapshot:OperationSnapshot {id:id.into(),network_id:"network-a".into(),client_id:"client-a".into(),target_node:"node-a".into(),state:OperationState::Prepared,sequence:Some(1),result:None},
             lane:"chat-a".into(),expected_revision:Some(7),bytes:br#"{"id":"business-1","method":"rpc","params":{"attestation":{"signature":"exact-original"}}}"#.to_vec(),
-            reconciliation:Reconciliation::Manual,attachments:vec![],upload_scope:None,prerequisites:vec![],
+            reconciliation:Reconciliation::Manual,attachments:vec![],upload_scope:None,prerequisites:vec![],input:None,
         }
     }
     #[test]

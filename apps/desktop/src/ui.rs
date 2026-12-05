@@ -545,6 +545,7 @@ pub struct Snapshot {
     pub artifact_preview: Option<std::sync::Arc<crate::views::records::ArtifactPage>>,
     pub settings_review: Option<SettingsReviewView>,
     pub pending: Vec<Pending>,
+    pub pending_inputs: Vec<vibeface_client::PendingInput>,
     pub identity_plan: Option<IdentityPlanView>,
     pub drafts: Vec<NativeDraftSummary>,
     pub questions: Vec<Question>,

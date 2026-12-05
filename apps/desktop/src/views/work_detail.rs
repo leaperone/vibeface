@@ -391,6 +391,7 @@ impl Desktop {
             },
             cx,
         ));
+        page = page.child(self.pending_input_status(conversation_id, work.target.as_ref(), cx));
         if let Some(InputTarget::ChannelTask {
             channel_id,
             task_id,

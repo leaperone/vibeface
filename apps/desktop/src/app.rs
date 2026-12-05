@@ -100,7 +100,7 @@ pub struct Desktop {
     pub confirmation: Option<Command>,
     pub quoting: Option<Message>,
     bulk_ignore_armed_at: Option<Instant>,
-    pending_action: bool,
+    pub(crate) pending_action: bool,
     draft_store: crate::views::composer_drafts::DraftStore,
     draft_dir: Option<PathBuf>,
     draft_revision: u64,

@@ -3,6 +3,7 @@ mod api;
 pub mod connection;
 mod identity;
 pub mod outbox;
+mod presentation;
 pub mod replay;
 pub use api::*;
 pub use connection::{Connection, Endpoint, ProbeOutcome, Refused};
@@ -11,6 +12,7 @@ pub use identity::{
     IdentityPlanInfo, IdentityPlanKind, Progress, RecoveryOptions, RecoveryReview, Session,
     prepare_create, prepare_key_rotation, prepare_recovery, review_recovery,
 };
+pub use presentation::pending_input_label;
 pub use vibeface_protocol::workspace as wire;
 
 pub mod local;
