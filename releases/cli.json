@@ -1,0 +1,14 @@
+{
+  "app": {
+    "manifest_sha256": "03e07a69c8990d519d22ec75a74e9c70c807e6f4f1ae1a1a3e930953f79bab5a",
+    "source_commit": "72cd642f7c6e907b09b966da6a9b1a5f916dad7f",
+    "tag": "app-v0.0.1-hourly.2026120506",
+    "version": "0.0.1-hourly.2026120506"
+  },
+  "core": {
+    "manifest_sha256": "6cc7de02d4a3f97074b75132831b1479305050c81b358b256e3140175a1de904",
+    "source_commit": "7b93b3ab2e3833d8a50a86b36023729e408afb45",
+    "tag": "core-v0.0.1-hourly.2026120508",
+    "version": "0.0.1-hourly.2026120508"
+  }
+}
