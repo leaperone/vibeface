@@ -2743,7 +2743,10 @@ fn stage_memory_from(
                     .is_none_or(|record| record.metadata.essential),
             )
         }
-        ChangeRequest::Forget { memory_id } => {
+        ChangeRequest::Forget {
+            memory_id,
+            expected_revision,
+        } => {
             let record = super::bot_settings::memory_state_from(
                 connection,
                 network,
@@ -2755,6 +2758,13 @@ fn stage_memory_from(
                 !record.metadata.user_controlled,
                 "this note is user-controlled; change it directly"
             );
+            if let Some(expected) = expected_revision.as_deref() {
+                ensure!(
+                    record.metadata.revision == expected,
+                    "note revision changed (expected {expected}, current {}); recall before forgetting",
+                    record.metadata.revision
+                );
+            }
             (
                 memory_id,
                 Some(record.text.context("note not found for this bot")?),

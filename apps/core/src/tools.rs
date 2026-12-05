@@ -398,8 +398,8 @@ impl Tool {
                 &["call_ref", "text"],
             ),
             Tool::Forget => (
-                "Delete one of this bot's notes because the user's own message asked.",
-                json!({"call_ref":string(),"memory_id":string()}),
+                "Delete one of this bot's notes because the user's own message asked. Pass expected_revision from memory_context or recall when deleting to avoid removing a note that changed since you read it.",
+                json!({"call_ref":string(),"memory_id":string(),"expected_revision":string()}),
                 &["call_ref", "memory_id"],
             ),
             Tool::Recall => (

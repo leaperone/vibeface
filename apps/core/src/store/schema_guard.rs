@@ -62,6 +62,7 @@ const DERIVED_TABLES: &[&str] = &[
     "workspace_tasks_lookup",
     "workspace_assignments_lookup",
     "session_digests",
+    "work_journal",
 ];
 const DERIVED_INDEXES: &[(&str, &str)] = &[
     ("events", "events_input_identity"),
@@ -94,6 +95,7 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
     ("workspace_assignments_lookup", "workspace_assignments_work"),
     ("session_digests", "session_digests_conversation"),
     ("session_digests", "session_digests_updated"),
+    ("work_journal", "work_journal_conversation"),
 ];
 
 // The new covering indexes or existing primary keys already serve these prefixes.
@@ -411,6 +413,7 @@ pub(crate) fn install_derived_objects(connection: &Connection) -> Result<()> {
             "workspace_tasks_lookup" | "workspace_assignments_lookup"
         )
     });
+    let rebuild_work_journal = missing.contains(&("table", "work_journal"));
     let initialize_history = missing.contains(&("table", "conversation_history_revisions"));
     for &(_, index) in DERIVED_INDEXES {
         if !present("index", index)? {
@@ -437,7 +440,7 @@ pub(crate) fn install_derived_objects(connection: &Connection) -> Result<()> {
         tx.execute_batch(&format!("DROP INDEX {name}"))?;
     }
     validate_application_schema(&tx)?;
-    if rebuild_settings || rebuild_workspace || initialize_history {
+    if rebuild_settings || rebuild_workspace || rebuild_work_journal || initialize_history {
         let mut statement = tx.prepare("SELECT network_id FROM networks ORDER BY network_id")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
@@ -447,6 +450,9 @@ pub(crate) fn install_derived_objects(connection: &Connection) -> Result<()> {
             }
             if rebuild_workspace {
                 super::workspace::rebuild_lookup_projection(&tx, &network)?;
+            }
+            if rebuild_work_journal {
+                super::work_journal::rebuild_projection(&tx, &network)?;
             }
             if initialize_history {
                 // This is local cache metadata, not part of the signed shared state.

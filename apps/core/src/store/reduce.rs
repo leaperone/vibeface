@@ -34,7 +34,7 @@ fn text(value: impl serde::Serialize) -> Result<String> {
 }
 
 /// Every table `apply` writes. A rebuild clears exactly these; nothing else is derived from the log.
-pub(crate) const TABLES: [&str; 22] = [
+pub(crate) const TABLES: [&str; 23] = [
     "conversations",
     "messages",
     "bots",
@@ -57,6 +57,7 @@ pub(crate) const TABLES: [&str; 22] = [
     "memory_winner_chain",
     "workspace_tasks_lookup",
     "workspace_assignments_lookup",
+    "work_journal",
 ];
 
 /// Who owns a session, in any order the records arrive: the latest attribution or mute by
@@ -134,8 +135,16 @@ pub(crate) fn apply(
                 params![network, scope, bot_id, name, instructions, project.as_ref().map(serde_json::to_string).transpose()?, hash, rank, cause.as_ref().map(serde_json::to_string).transpose()?],
             )?;
         }
-        EventBody::WorkspaceCommanded { .. } => {
-            super::workspace::apply_projection(connection, network, hash, event, rank)?
+        EventBody::WorkspaceCommanded { command, .. } => {
+            super::workspace::apply_projection(connection, network, hash, event, rank)?;
+            super::work_journal::record_workspace_command(
+                connection,
+                network,
+                scope,
+                command,
+                rank,
+                event.created_at_ms,
+            )?;
         }
         EventBody::InputPosted {
             message_id,
@@ -276,6 +285,16 @@ pub(crate) fn apply(
             connection.execute(
                 "INSERT INTO works(network_id,work_id,conversation_id,finish,finish_rank) VALUES(?,?,?,?,?) ON CONFLICT(network_id,work_id) DO UPDATE SET finish=excluded.finish,finish_rank=excluded.finish_rank WHERE finish_rank IS NULL OR excluded.finish_rank<finish_rank",
                 params![network, work_id, scope, serde_json::to_string(&event.body)?, finish_rank],
+            )?;
+            super::work_journal::record_work_finished(
+                connection,
+                network,
+                scope,
+                work_id,
+                *outcome,
+                result_text,
+                &finish_rank,
+                event.created_at_ms,
             )?;
             notify(
                 connection,
