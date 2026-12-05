@@ -496,16 +496,20 @@ impl Backend {
             Command::QueryInput(id) => Box::pin(async move {
                 self.client()?.query_input(&id).await?;
                 self.refresh().await?;
+                self.emit(Event::Notice("输入回执已更新。".into())).await?;
                 Ok(())
             }),
             Command::RetryInput(id) => Box::pin(async move {
                 self.client()?.retry_input(&id).await?;
                 self.refresh().await?;
+                self.emit(Event::Notice("原输入重试操作已提交，结果正在核对。".into()))
+                    .await?;
                 Ok(())
             }),
             Command::ReleaseInput(id) => Box::pin(async move {
                 self.client()?.release_input(&id).await?;
                 self.refresh().await?;
+                self.emit(Event::Notice("输入提醒已处理。".into())).await?;
                 Ok(())
             }),
             Command::DeleteBot(conversation_id) => Box::pin(async move {

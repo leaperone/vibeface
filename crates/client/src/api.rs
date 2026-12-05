@@ -1297,7 +1297,10 @@ impl Client {
             pending.rejection_code != Some(InputRejectionCode::InputConflict),
             "设备保存的原输入和本地内容不同，已保留两边内容。请先查看原输入。"
         );
-        if pending.delivery == InputDelivery::Saved && pending.receipt.is_none() {
+        if pending.delivery == InputDelivery::Saved
+            && pending.rejection_code == Some(InputRejectionCode::InputNotSaved)
+            && pending.receipt.is_none()
+        {
             ensure!(
                 pending.rejection_code != Some(InputRejectionCode::InputNotSaved)
                     || !pending.entry_device_id.is_empty(),
@@ -1350,7 +1353,7 @@ impl Client {
         let control_event = receipt.control_event.clone().unwrap();
         let message_id = pending.message_id.clone();
         let release = self
-            .submit(Action::Workspace {
+            .stage(Action::Workspace {
                 command: WorkspaceCommand::ControlInput {
                     message_id: message_id.clone(),
                     expected_event: control_event.clone(),
@@ -1360,18 +1363,21 @@ impl Client {
             .await?;
         let command_id = release.id.clone();
         let id = operation_id.to_owned();
+        let expected_event = control_event.clone();
+        let receipt_value = serde_json::to_value(&receipt)?;
         self.stored(move |db| {
             let mut op = db.get(&id)?;
             let extras = op.input.get_or_insert_with(InputExtras::default);
-            extras.release_expected_event = Some(control_event);
+            extras.release_expected_event = Some(expected_event);
             extras.release_command_id = Some(command_id);
             if extras.receipt.is_none() {
-                extras.receipt = Some(serde_json::to_value(&receipt)?);
+                extras.receipt = Some(receipt_value);
             }
             op.snapshot.state = OperationState::Unknown;
             db.persist(&op)
         })
         .await?;
+        self.send_staged(&release.id).await?;
         self.query_input(operation_id).await?;
         Ok(())
     }

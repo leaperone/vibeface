@@ -684,6 +684,9 @@ impl Desktop {
             Command::IgnoreQuestions(_)
                 | Command::DismissQuestions(_)
                 | Command::AckNotifications(_)
+                | Command::QueryInput(_)
+                | Command::RetryInput(_)
+                | Command::ReleaseInput(_)
         ) {
             self.pending_action = true;
         }

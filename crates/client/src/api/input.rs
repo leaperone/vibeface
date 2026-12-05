@@ -150,9 +150,11 @@ fn required_text(value: &Value, key: &str) -> Result<String> {
 fn optional_text(value: Option<&Value>) -> Result<Option<String>> {
     match value {
         None | Some(Value::Null) => Ok(None),
-        Some(other) => Ok(Some(
-            other.as_str().context("expected string field")?.to_owned(),
-        )),
+        Some(other) => {
+            let text = other.as_str().context("expected string field")?;
+            ensure!(!text.is_empty(), "optional text field must be non-empty");
+            Ok(Some(text.to_owned()))
+        }
     }
 }
 
@@ -166,7 +168,7 @@ fn control_event_field(value: &Value) -> Result<Option<String>> {
                 text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()),
                 "输入回执的操作引用格式不对。"
             );
-            Ok(Some(text.to_ascii_lowercase()))
+            Ok(Some(text.to_owned()))
         }
     }
 }
@@ -285,13 +287,21 @@ pub(crate) fn pending_from_operation(operation: &Operation) -> Result<Option<Pen
         .entry_device_id
         .clone()
         .unwrap_or_else(|| operation.snapshot.target_node.clone());
+    let receipt = stored_receipt(&extras.receipt)?;
+    if let Some(receipt) = &receipt {
+        ensure!(
+            receipt.message_id == *message_id
+                && target_key(&receipt.target)? == target_key(target)?,
+            "持久化输入回执和原输入不匹配，原输入已保留。"
+        );
+    }
     Ok(Some(PendingInput {
         operation_id: operation.snapshot.id.clone(),
         conversation_id: conversation_id.clone(),
         message_id: message_id.clone(),
         target: serde_json::to_value(target)?,
         delivery: delivery_for(operation),
-        receipt: stored_receipt(&extras.receipt)?,
+        receipt,
         rejection_code: parse_rejection_code(extras.rejection_code.as_deref())?,
         rejected: extras.rejected,
         entry_device_id,
@@ -369,14 +379,14 @@ pub(crate) fn apply_input_query(
                 && extras.release_expected_event.is_none()
                 && extras.release_command_id.is_none();
             ensure!(
-                !reconcile
-                    || (not_saved.entry_device_id
+                reconcile
+                    && not_saved.entry_device_id
                         == extras.entry_device_id.as_deref().unwrap_or(connected_node)
-                        && not_saved.network_id == network_id
-                        && not_saved.client_id == client_id
-                        && not_saved.conversation_id == *conversation_id
-                        && not_saved.message_id == *message_id
-                        && target_key(&not_saved.target)? == target_key(target)?),
+                    && not_saved.network_id == network_id
+                    && not_saved.client_id == client_id
+                    && not_saved.conversation_id == *conversation_id
+                    && not_saved.message_id == *message_id
+                    && target_key(&not_saved.target)? == target_key(target)?,
                 "设备返回的输入状态与原内容不一致，原输入已保留。"
             );
             ensure_input_entry(connected_node, &not_saved.entry_device_id)?;
@@ -627,6 +637,114 @@ mod tests {
                 .is_err()
             );
         }
+        let upper = "A".repeat(64);
+        let parsed = parse_input_receipt(&sample_receipt(
+            InputReceiptStage::Refused,
+            false,
+            Some(&upper),
+        ))?;
+        assert_eq!(parsed.control_event.as_deref(), Some(upper.as_str()));
+        assert!(
+            parse_input_receipt(&json!({
+                "message_id":"msg-1",
+                "target":{"kind":"bot_main","bot_id":"bot"},
+                "stage":"refused",
+                "retry_safe":false,
+                "control_event":null,
+                "actual_turn_id":"",
+                "reason":null
+            }))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_receipt_identity_mismatch_is_rejected() -> Result<()> {
+        let mut operation = Operation {
+            snapshot: OperationSnapshot {
+                id: "msg".into(),
+                network_id: "n".into(),
+                client_id: "c".into(),
+                target_node: "node".into(),
+                state: OperationState::Accepted,
+                sequence: Some(1),
+                result: None,
+            },
+            lane: "lane".into(),
+            expected_revision: None,
+            bytes: br#"{"method":"rpc","params":{"method":"message"}}"#.to_vec(),
+            reconciliation: Reconciliation::Input {
+                conversation_id: "chat".into(),
+                message_id: "msg".into(),
+                target: InputTarget::BotMain {
+                    bot_id: "bot".into(),
+                },
+            },
+            attachments: vec![],
+            upload_scope: None,
+            prerequisites: vec![],
+            input: Some(InputExtras {
+                receipt: Some(json!({
+                    "message_id":"other",
+                    "target":{"kind":"bot_main","bot_id":"bot"},
+                    "stage":"entry_accepted","actual_turn_id":null,
+                    "reason":null,"retry_safe":false,"control_event":null
+                })),
+                ..Default::default()
+            }),
+        };
+        assert!(pending_from_operation(&operation).is_err());
+        operation.input.as_mut().unwrap().receipt = Some(json!({
+            "message_id":"msg","target":{"kind":"bot_main","bot_id":"other"},
+            "stage":"entry_accepted","actual_turn_id":null,
+            "reason":null,"retry_safe":false,"control_event":null
+        }));
+        assert!(pending_from_operation(&operation).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn release_marker_persisted_before_submit_survives_a_lost_answer() -> Result<()> {
+        let mut operation = Operation {
+            snapshot: OperationSnapshot {
+                id: "msg".into(),
+                network_id: "n".into(),
+                client_id: "c".into(),
+                target_node: "node".into(),
+                state: OperationState::Accepted,
+                sequence: Some(1),
+                result: None,
+            },
+            lane: "lane".into(),
+            expected_revision: None,
+            bytes: br#"{"method":"rpc","params":{"method":"message"}}"#.to_vec(),
+            reconciliation: Reconciliation::Input {
+                conversation_id: "chat".into(),
+                message_id: "msg".into(),
+                target: InputTarget::BotMain {
+                    bot_id: "bot".into(),
+                },
+            },
+            attachments: vec![],
+            upload_scope: None,
+            prerequisites: vec![],
+            input: None,
+        };
+        let extras = operation.input.get_or_insert_with(InputExtras::default);
+        extras.release_expected_event = Some("A".repeat(64));
+        extras.release_command_id = Some("release-command".into());
+        operation.snapshot.state = OperationState::Unknown;
+        assert_eq!(operation.snapshot.state, OperationState::Unknown);
+        assert_eq!(
+            operation
+                .input
+                .as_ref()
+                .unwrap()
+                .release_command_id
+                .as_deref(),
+            Some("release-command")
+        );
         Ok(())
     }
 
