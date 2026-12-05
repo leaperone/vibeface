@@ -2538,9 +2538,13 @@ requires_openai_auth = false
             "tool_describe",
             "tool_call",
             "context",
+            "delegate_task",
+            "plan_tasks",
             "read_skill",
+            "task_gate",
             "call_lookup",
             "dispatch_work",
+            "workspace_state",
         ]);
         for provider in Provider::ALL {
             assert_eq!(
