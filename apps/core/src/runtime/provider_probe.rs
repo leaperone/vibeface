@@ -21,7 +21,17 @@ use vibeface_bridge::agent::{CursorAuthentication, CursorCatalog, CursorObservat
 use vibeface_bridge::platform::tree;
 
 const OUTPUT_LIMIT: u64 = 64 * 1024;
+const ANTIGRAVITY_OUTPUT_LIMIT: u64 = 1024 * 1024;
 const PROBE_LIMIT: Duration = Duration::from_secs(5);
+const ANTIGRAVITY_PROBE_LIMIT: Duration = Duration::from_secs(20);
+const CLAUDE_AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub(super) struct CachedClaudeLogin {
+    bin: PathBuf,
+    input_env: BTreeMap<String, String>,
+    expires_at: std::time::Instant,
+}
 
 #[derive(Clone, PartialEq)]
 struct ProbeInput {
@@ -73,76 +83,103 @@ pub(super) struct CachedProviderProbe {
     probe: ProviderProbe,
 }
 
-struct ClaudeLogin {
-    input: ProbeInput,
-    observation: Result<Option<Authentication>, ProbeIssue>,
-}
-
 impl Runtime {
+    pub(crate) fn invalidate_claude_auth_cache(&self) {
+        self.claude_auth_cache_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *self
+            .claude_auth_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn cached_claude_login_hit(
+        &self,
+        bin: &std::path::Path,
+        env: &BTreeMap<String, String>,
+    ) -> bool {
+        let Some(entry) = self
+            .claude_auth_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return false;
+        };
+        entry.bin == bin && entry.input_env == *env && std::time::Instant::now() < entry.expires_at
+    }
+
+    pub(crate) async fn prepare_claude_login_cached(
+        &self,
+        bin: &std::path::Path,
+        env: BTreeMap<String, String>,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        if self.cached_claude_login_hit(bin, &env) {
+            return Ok(env);
+        }
+        let _guard = self
+            .provider_probe_locks
+            .get(&Provider::Claude)
+            .ok_or_else(|| anyhow::anyhow!("missing Claude provider probe lock"))?
+            .lock()
+            .await;
+        if self.cached_claude_login_hit(bin, &env) {
+            return Ok(env);
+        }
+        let generation = self
+            .claude_auth_cache_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        match self.prepare_claude_login(bin, env.clone()).await {
+            Ok(prepared_env) => {
+                let mut cache = self
+                    .claude_auth_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self
+                    .claude_auth_cache_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == generation
+                {
+                    *cache = Some(CachedClaudeLogin {
+                        bin: bin.to_path_buf(),
+                        input_env: env,
+                        expires_at: std::time::Instant::now() + CLAUDE_AUTH_CACHE_TTL,
+                    });
+                }
+                Ok(prepared_env)
+            }
+            Err(error) => {
+                self.invalidate_claude_auth_cache();
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) async fn prepare_claude_login(
         &self,
         bin: &std::path::Path,
         env: BTreeMap<String, String>,
     ) -> anyhow::Result<BTreeMap<String, String>> {
-        let prepared = self
-            .prepare_claude_probe(ProbeInput {
-                bin: bin.into(),
-                env,
-                authentication: None,
-                server: None,
-                epoch: 0,
-                manager: None,
-            })
-            .await?;
+        let input = ProbeInput {
+            bin: bin.into(),
+            env,
+            authentication: None,
+            server: None,
+            epoch: 0,
+            manager: None,
+        };
+        let observation = claude_authentication(&input, &self.data_dir).await;
         anyhow::ensure!(
-            prepared.observation != Ok(Some(Authentication::SignInRequired)),
-            "Claude Code requires sign-in; refresh the local CLI login or sign in for this Node"
+            observation != Ok(Some(Authentication::SignInRequired)),
+            "Claude Code requires sign-in; run `claude auth login` on this machine"
         );
-        Ok(prepared.input.env)
-    }
-
-    async fn prepare_claude_probe(&self, mut input: ProbeInput) -> anyhow::Result<ClaudeLogin> {
-        let roots = providers::ProviderRoots::new(&self.data_dir);
-        roots.clear_claude_borrow()?;
-        let mut observation = claude_authentication(&input, &self.data_dir).await;
-        if observation == Ok(Some(Authentication::SignInRequired)) {
-            let mut local = providers::Local {
-                switches: Default::default(),
-                bins: BTreeMap::from([(Provider::Claude, input.bin.clone())]),
-                env: Default::default(),
-            };
-            local.env.apply(
-                Provider::Claude,
-                input
-                    .env
-                    .iter()
-                    .map(|(name, value)| (name.clone(), Some(value.clone())))
-                    .collect(),
-            )?;
-            roots.prepare_login(Provider::Claude, &local, &self.host)?;
-            anyhow::ensure!(
-                !roots.imported_login_expired(Provider::Claude, &local),
-                "the borrowed Claude CLI login has expired; refresh the local CLI login or sign in for this Node"
-            );
-            let env = roots.borrowed_claude_environment(&local)?;
-            if env != input.env {
-                input.env = env;
-                observation = claude_authentication(&input, &self.data_dir).await;
-            }
-        }
-        Ok(ClaudeLogin { input, observation })
+        Ok(input.env)
     }
 
     fn probe_input(&self, provider: Provider, local: &providers::Local) -> ProbeInput {
         ProbeInput {
             bin: local.bin(provider),
-            env: if provider == Provider::Claude {
-                providers::ProviderRoots::new(&self.data_dir)
-                    .borrowed_claude_environment(local)
-                    .unwrap_or_else(|_| local.launch_env(provider))
-            } else {
-                local.launch_env(provider)
-            },
+            env: local.launch_env(provider),
             authentication: (provider == Provider::Codex)
                 .then(|| local.codex_external_auth().map(|auth| auth.fingerprint()))
                 .flatten(),
@@ -256,40 +293,10 @@ impl Runtime {
             );
         }
         let local = self.providers();
-        let original_input = self.probe_input(provider, &local);
-        let mut probe = self.provider_probe_snapshot(provider).await;
-        let claude_observation = if provider == Provider::Claude {
-            let mut input = original_input.clone();
-            input.env = local.launch_env(provider);
-            match self.prepare_claude_probe(input).await {
-                Ok(prepared) => Some(prepared.observation),
-                Err(_) => {
-                    tracing::warn!(
-                        event = "providers.local_login_unavailable",
-                        "could not reuse the local Claude CLI access token"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let input = self.probe_input(provider, &local);
-        if input != original_input {
-            let mut cache = self
-                .provider_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.get_mut(&provider)
-                && entry.input == original_input
-                && entry.probe.config_id == probe.config_id
-            {
-                *entry = CachedProviderProbe {
-                    input: input.clone(),
-                    probe: unchecked(provider),
-                };
-                probe = entry.probe.clone();
-            }
+        let mut probe = self.provider_probe_snapshot(provider).await;
+        if provider == Provider::Claude {
+            self.invalidate_claude_auth_cache();
         }
         probe.authentication = Authentication::Unverified;
         probe.catalog = ModelCatalog::default();
@@ -311,10 +318,7 @@ impl Runtime {
         ) {
             probe.launch = LaunchCheck::Unchecked;
             match provider {
-                Provider::Claude => match match claude_observation {
-                    Some(observation) => observation,
-                    None => claude_authentication(&input, &self.data_dir).await,
-                } {
+                Provider::Claude => match claude_authentication(&input, &self.data_dir).await {
                     Ok(Some(authentication)) => {
                         probe.launch = LaunchCheck::Launchable;
                         probe.authentication = authentication;
@@ -365,6 +369,19 @@ impl Runtime {
                         }
                     }
                 }
+                Provider::Antigravity => match antigravity_probe(&input, &self.data_dir).await {
+                    Ok(observation) => {
+                        if observation.launchable {
+                            probe.launch = LaunchCheck::Launchable;
+                        }
+                        probe.authentication = observation.authentication;
+                        probe.catalog = observation.catalog;
+                        if observation.version.is_some() {
+                            probe.version = observation.version;
+                        }
+                    }
+                    Err(issue) => probe.launch = LaunchCheck::Failed { issue },
+                },
                 _ => {}
             }
         }
@@ -469,6 +486,7 @@ fn spawn_probe(
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
     ] {
         command.env_remove(name);
     }
@@ -517,11 +535,11 @@ async fn claude_authentication(
         let _ = finish_stderr(stderr).await;
         return Ok(None);
     };
-    let mut stdout = stdout.take(OUTPUT_LIMIT + 1);
+    let mut stdout = stdout.take(ANTIGRAVITY_OUTPUT_LIMIT + 1);
     let mut bytes = Vec::new();
-    let status = tokio::time::timeout(PROBE_LIMIT, async {
+    let status = tokio::time::timeout(ANTIGRAVITY_PROBE_LIMIT, async {
         stdout.read_to_end(&mut bytes).await.ok()?;
-        if bytes.len() > OUTPUT_LIMIT as usize {
+        if bytes.len() > ANTIGRAVITY_OUTPUT_LIMIT as usize {
             return None;
         }
         process.child.wait().await.ok()
@@ -661,6 +679,207 @@ fn pi_model_catalog(data: &Value) -> Option<ModelCatalog> {
             })
         })
         .collect();
+    Some(ModelCatalog::Available {
+        models,
+        coverage: CatalogCoverage::Complete,
+    })
+}
+
+struct AntigravityObservation {
+    launchable: bool,
+    authentication: Authentication,
+    catalog: ModelCatalog,
+    version: Option<String>,
+}
+
+async fn antigravity_probe(
+    input: &ProbeInput,
+    fallback: &std::path::Path,
+) -> Result<AntigravityObservation, ProbeIssue> {
+    let mut agy_input = input.clone();
+    agy_input
+        .env
+        .entry("AGY_CLI_DISABLE_AUTO_UPDATE".into())
+        .or_insert_with(|| "true".into());
+    let cwd = agy_input
+        .manager
+        .as_ref()
+        .map_or(fallback, |manager| manager.workspace.as_path())
+        .to_string_lossy()
+        .into_owned();
+    let mut process = spawn_probe(
+        &agy_input,
+        fallback,
+        &["acp", "--dangerously-skip-permissions"],
+    )?;
+    let stderr = stderr_task(process.child.stderr.take());
+    let (Some(mut stdin), Some(stdout)) = (process.child.stdin.take(), process.child.stdout.take())
+    else {
+        drop(process);
+        let _ = finish_stderr(stderr).await;
+        return Err(ProbeIssue::new(ProbeStage::Launch, ProbeCode::LaunchFailed));
+    };
+    let stdout = stdout.take(ANTIGRAVITY_OUTPUT_LIMIT + 1);
+    let mut stdout = BufReader::new(stdout);
+    let mut pending = false;
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false
+            },
+            "clientInfo": { "name": "zed", "version": "0.0.0" }
+        }
+    });
+    let list_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/list",
+        "params": { "cwd": cwd }
+    });
+    let mut total = 0usize;
+    let read_response =
+        async |stdout: &mut BufReader<tokio::io::Take<tokio::process::ChildStdout>>,
+               total: &mut usize,
+               want_id: u64|
+               -> Option<Value> {
+            loop {
+                let mut line = String::new();
+                let read = stdout.read_line(&mut line).await.ok()?;
+                *total += read;
+                if read == 0 || *total > ANTIGRAVITY_OUTPUT_LIMIT as usize {
+                    return None;
+                }
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if msg.get("method").is_none() && msg["id"].as_u64() == Some(want_id) {
+                    return Some(msg);
+                }
+            }
+        };
+    let rpc_result = tokio::time::timeout(ANTIGRAVITY_PROBE_LIMIT, async {
+        let mut init_bytes = serde_json::to_vec(&init_req).ok()?;
+        init_bytes.push(b'\n');
+        stdin.write_all(&init_bytes).await.ok()?;
+        stdin.flush().await.ok()?;
+        pending = true;
+        let init_resp = read_response(&mut stdout, &mut total, 1).await?;
+        if init_resp.get("error").is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        let version = init_resp["result"]["agentInfo"]["version"]
+            .as_str()
+            .filter(|v| safe_model_text(v))
+            .map(str::to_owned);
+        let mut list_bytes = serde_json::to_vec(&list_req).ok()?;
+        list_bytes.push(b'\n');
+        stdin.write_all(&list_bytes).await.ok()?;
+        stdin.flush().await.ok()?;
+        let list_resp = read_response(&mut stdout, &mut total, 2).await;
+        let authentication = match list_resp {
+            Some(resp) if resp.get("error").is_none_or(Value::is_null) => {
+                Authentication::Authenticated
+            }
+            Some(resp) => {
+                let code = resp["error"]["code"].as_i64();
+                let message = resp["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                if code == Some(-32000)
+                    || message.contains("unauthenticated")
+                    || message.contains("not logged in")
+                    || message.contains("login")
+                    || message.contains("sign in")
+                    || message.contains("api key")
+                {
+                    Authentication::SignInRequired
+                } else {
+                    Authentication::Unverified
+                }
+            }
+            None => Authentication::Unverified,
+        };
+        Some((authentication, version))
+    })
+    .await
+    .ok()
+    .flatten();
+    drop(stdin);
+    let _ = process.child.try_wait();
+    drop(process);
+    let tail = finish_stderr(stderr).await;
+    let Some((authentication, version)) = rpc_result else {
+        return Err(probe_issue(
+            ProbeStage::Launch,
+            ProbeCode::LaunchFailed,
+            &tail,
+            pending,
+        ));
+    };
+    let catalog = antigravity_catalog(&agy_input, fallback)
+        .await
+        .unwrap_or_default();
+    Ok(AntigravityObservation {
+        launchable: true,
+        authentication,
+        catalog,
+        version,
+    })
+}
+
+async fn antigravity_catalog(
+    input: &ProbeInput,
+    fallback: &std::path::Path,
+) -> Option<ModelCatalog> {
+    let mut process = spawn_probe(input, fallback, &["models"]).ok()?;
+    process.child.stdin.take();
+    let stderr = stderr_task(process.child.stderr.take());
+    let Some(stdout) = process.child.stdout.take() else {
+        drop(process);
+        let _ = finish_stderr(stderr).await;
+        return None;
+    };
+    let mut stdout = stdout.take(ANTIGRAVITY_OUTPUT_LIMIT + 1);
+    let mut bytes = Vec::new();
+    let status = tokio::time::timeout(ANTIGRAVITY_PROBE_LIMIT, async {
+        stdout.read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() > ANTIGRAVITY_OUTPUT_LIMIT as usize {
+            return None;
+        }
+        process.child.wait().await.ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    drop(process);
+    let _ = finish_stderr(stderr).await;
+    if !status.is_some_and(|status| status.success()) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let models: Vec<ModelChoice> = super::antigravity::parse_models_output(&text)
+        .into_iter()
+        .filter(|(id, name)| safe_model_text(id) && safe_model_text(name))
+        .map(|(id, name)| ModelChoice {
+            id,
+            name,
+            default: false,
+            effort: EffortOptions::Unknown,
+        })
+        .collect();
+    if models.is_empty() {
+        return None;
+    }
     Some(ModelCatalog::Available {
         models,
         coverage: CatalogCoverage::Complete,
@@ -1195,26 +1414,15 @@ exit 1
     }
 
     #[tokio::test]
-    async fn claude_borrowing_yields_to_private_keychain_login_before_each_launch()
+    async fn claude_uses_host_cli_login_without_private_config_dir_or_token_borrowing()
     -> anyhow::Result<()> {
         let (node, _, dir) = super::super::test_support::node().await?;
-        let mut node = std::sync::Arc::try_unwrap(node)
-            .map_err(|_| anyhow::anyhow!("fixture runtime is shared"))?;
         let (fixture_dir, input) = fixture(
             r#"
 [ "$*" = "auth status --json" ] || exit 9
-if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
-  printf '%s\n' borrowed >> "$PROBE_LOGIN_CALLS"
-else
-  printf '%s\n' private >> "$PROBE_LOGIN_CALLS"
-fi
-if [ -f "$PROBE_PRIVATE_LOGIN" ]; then
-  [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 8
-  printf '%s\n' '{"loggedIn":true}'
-elif [ -f "$PROBE_UNKNOWN_LOGIN" ]; then
-  printf '%s\n' '{unreadable'
-  exit 2
-elif [ "$CLAUDE_CODE_OAUTH_TOKEN" = 'synthetic-borrowed-access' ]; then
+[ -z "$CLAUDE_CONFIG_DIR" ] || exit 7
+[ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 8
+if [ -f "$PROBE_SIGNED_IN" ]; then
   printf '%s\n' '{"loggedIn":true}'
 else
   printf '%s\n' '{"loggedIn":false}'
@@ -1222,83 +1430,36 @@ else
 fi
 "#,
         )?;
-        let private_login = fixture_dir.join("private-keychain-login");
-        let unknown_login = fixture_dir.join("unknown-private-login");
-        let calls = fixture_dir.join("calls");
-        node.host.home = Some(fixture_dir.join("person"));
-        let source = fixture_dir.join("person/.claude/.credentials.json");
-        crate::config::private_dir(source.parent().unwrap())?;
-        crate::config::private_write(
-            &source,
-            &serde_json::to_vec(&json!({"claudeAiOauth":{
-                "accessToken":"synthetic-borrowed-access",
-                "refreshToken":"synthetic-source-refresh",
-                "expiresAt":vibeface_protocol::now_ms() + 3_600_000,
-            }}))?,
-        )?;
+        let signed_in = fixture_dir.join("signed-in");
         let mut local = node.providers();
         local.bins.insert(Provider::Claude, input.bin.clone());
         local.switches.execution.insert(Provider::Claude);
         local.env.apply(
             Provider::Claude,
-            BTreeMap::from([
-                (
-                    "PROBE_PRIVATE_LOGIN".into(),
-                    Some(private_login.display().to_string()),
-                ),
-                (
-                    "PROBE_UNKNOWN_LOGIN".into(),
-                    Some(unknown_login.display().to_string()),
-                ),
-                (
-                    "PROBE_LOGIN_CALLS".into(),
-                    Some(calls.display().to_string()),
-                ),
-            ]),
+            BTreeMap::from([(
+                "PROBE_SIGNED_IN".into(),
+                Some(signed_in.display().to_string()),
+            )]),
         )?;
         *node.providers.lock().unwrap() = local.clone();
         let env = local.launch_env(Provider::Claude);
-        let borrowed = node.prepare_claude_login(&input.bin, env.clone()).await?;
-        assert_eq!(
-            borrowed["CLAUDE_CODE_OAUTH_TOKEN"],
-            "synthetic-borrowed-access"
-        );
-        assert_eq!(std::fs::read_to_string(&calls)?, "private\nborrowed\n");
-        let roots = providers::ProviderRoots::new(&dir);
-        let private_file = roots.claude_config.join(".credentials.json");
+        assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
         assert!(
-            !private_file.exists(),
-            "borrowing never creates a CLI credential"
-        );
-        assert_eq!(
-            roots.authentication_source(Provider::Claude, &local),
-            providers::AuthenticationSource::ImportedCliLogin
+            node.prepare_claude_login(&input.bin, env.clone())
+                .await
+                .is_err()
         );
 
-        std::fs::write(&private_login, b"private-keychain-fixture")?;
-        let private = node.prepare_claude_login(&input.bin, env.clone()).await?;
-        assert!(!private.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+        std::fs::write(&signed_in, b"ok")?;
+        let prepared = node.prepare_claude_login(&input.bin, env).await?;
+        assert!(!prepared.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
         let observed = node.probe_provider(Provider::Claude).await;
         assert_eq!(observed.authentication, Authentication::Authenticated);
+        let roots = providers::ProviderRoots::new(&dir);
         assert_eq!(
             roots.authentication_source(Provider::Claude, &local),
-            providers::AuthenticationSource::PrivateLogin
+            providers::AuthenticationSource::LocalCliLogin
         );
-        assert!(!private_file.exists());
-
-        std::fs::remove_file(&private_login)?;
-        std::fs::write(&unknown_login, b"unknown-private-status")?;
-        let unknown = node.prepare_claude_login(&input.bin, env.clone()).await?;
-        assert!(!unknown.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
-        assert_eq!(
-            roots.authentication_source(Provider::Claude, &local),
-            providers::AuthenticationSource::PrivateLogin
-        );
-
-        std::fs::remove_file(&unknown_login)?;
-        crate::config::private_write(&private_file, b"synthetic-private-login")?;
-        assert!(node.prepare_claude_login(&input.bin, env).await.is_err());
-        assert_eq!(std::fs::read(&private_file)?, b"synthetic-private-login");
         drop(node);
         std::fs::remove_dir_all(dir)?;
         std::fs::remove_dir_all(fixture_dir)?;
@@ -1384,5 +1545,114 @@ sleep 60
         assert_eq!(models[0].id, "fixture/plain");
         assert_eq!(models[0].effort, EffortOptions::ProviderControlled);
         assert!(pi_model_catalog(&json!({})).is_none());
+    }
+
+    #[tokio::test]
+    async fn antigravity_probe_checks_auth_via_session_list_and_reads_models() -> anyhow::Result<()>
+    {
+        let (dir, input) = fixture(
+            r#"
+if [ "$1" = "models" ]; then
+  [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ] || exit 9
+  printf 'Fetching available models...\n'
+  printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
+  exit 0
+fi
+[ "$*" = "acp --dangerously-skip-permissions" ] || exit 9
+[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ] || exit 9
+IFS= read -r init_req
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"}}}'
+IFS= read -r list_req
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}'
+"#,
+        )?;
+        let observed = antigravity_probe(&input, &dir)
+            .await
+            .map_err(|_| anyhow::anyhow!("antigravity fixture failed"))?;
+        assert!(observed.launchable);
+        assert_eq!(observed.authentication, Authentication::Authenticated);
+        assert_eq!(observed.version.as_deref(), Some("1.5.25"));
+        assert_eq!(
+            observed.catalog,
+            ModelCatalog::Available {
+                models: vec![ModelChoice {
+                    id: "gemini-4-neon-high".into(),
+                    name: "Gemini 4 Neon (High)".into(),
+                    default: false,
+                    effort: EffortOptions::Unknown,
+                }],
+                coverage: CatalogCoverage::Complete,
+            }
+        );
+        std::fs::remove_dir_all(dir)?;
+
+        let (dir2, input2) = fixture(
+            r#"
+if [ "$1" = "models" ]; then
+  exit 1
+fi
+IFS= read -r init_req
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r list_req
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"UNAUTHENTICATED"}}'
+"#,
+        )?;
+        let signed_out = antigravity_probe(&input2, &dir2)
+            .await
+            .map_err(|_| anyhow::anyhow!("antigravity signed-out fixture failed"))?;
+        assert!(signed_out.launchable);
+        assert_eq!(signed_out.authentication, Authentication::SignInRequired);
+        std::fs::remove_dir_all(dir2)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_auth_cache_reuses_recent_probe_and_respects_invalidation() -> anyhow::Result<()>
+    {
+        let (node, _, dir) = super::super::test_support::node().await?;
+        let (fixture_dir, input) = fixture(
+            r#"
+[ "$*" = "auth status --json" ] || exit 9
+printf '%s\n' call >> "$PROBE_LOGIN_CALLS"
+printf '%s\n' '{"loggedIn":true}'
+"#,
+        )?;
+        let calls = fixture_dir.join("calls");
+        let mut local = node.providers();
+        local.bins.insert(Provider::Claude, input.bin.clone());
+        local.env.apply(
+            Provider::Claude,
+            BTreeMap::from([(
+                "PROBE_LOGIN_CALLS".into(),
+                Some(calls.display().to_string()),
+            )]),
+        )?;
+        *node.providers.lock().unwrap() = local.clone();
+        let env = local.launch_env(Provider::Claude);
+
+        let _ = node
+            .prepare_claude_login_cached(&input.bin, env.clone())
+            .await?;
+        let _ = node
+            .prepare_claude_login_cached(&input.bin, env.clone())
+            .await?;
+        assert_eq!(
+            std::fs::read_to_string(&calls)?.lines().count(),
+            1,
+            "second launch within TTL reuses cached auth probe"
+        );
+
+        node.invalidate_claude_auth_cache();
+        let _ = node.prepare_claude_login_cached(&input.bin, env).await?;
+        assert_eq!(
+            std::fs::read_to_string(&calls)?.lines().count(),
+            2,
+            "invalidation forces a fresh auth probe"
+        );
+
+        drop(node);
+        let _ = std::fs::remove_dir_all(fixture_dir);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 }

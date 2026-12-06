@@ -34,7 +34,7 @@ fn text(value: impl serde::Serialize) -> Result<String> {
 }
 
 /// Every table `apply` writes. A rebuild clears exactly these; nothing else is derived from the log.
-pub(crate) const TABLES: [&str; 22] = [
+pub(crate) const TABLES: [&str; 23] = [
     "conversations",
     "messages",
     "bots",
@@ -57,6 +57,7 @@ pub(crate) const TABLES: [&str; 22] = [
     "memory_winner_chain",
     "workspace_tasks_lookup",
     "workspace_assignments_lookup",
+    "work_journal",
 ];
 
 /// Who owns a session, in any order the records arrive: the latest attribution or mute by
@@ -135,7 +136,7 @@ pub(crate) fn apply(
             )?;
         }
         EventBody::WorkspaceCommanded { .. } => {
-            super::workspace::apply_projection(connection, network, hash, event, rank)?
+            super::workspace::apply_projection(connection, network, hash, event, rank)?;
         }
         EventBody::InputPosted {
             message_id,
@@ -214,11 +215,18 @@ pub(crate) fn apply(
                 super::workspace::refresh_reply_targets(connection, network, scope, &previous)?;
             }
         }
-        EventBody::WorkDispatched { work_id, .. } => {
+        EventBody::WorkDispatched {
+            work_id, isolation, ..
+        } => {
             connection.execute(
                 "INSERT INTO works(network_id,work_id,conversation_id,target_node,dispatch,dispatch_rank) VALUES(?,?,?,?,?,?) ON CONFLICT(network_id,work_id) DO UPDATE SET target_node=excluded.target_node,dispatch=excluded.dispatch,dispatch_rank=excluded.dispatch_rank WHERE dispatch_rank IS NULL OR excluded.dispatch_rank<dispatch_rank",
                 params![network, work_id, scope, event.author, serde_json::to_string(&event.body)?, rank],
             )?;
+            if let Some(WorkIsolation::Worktree { branch, .. }) = isolation {
+                super::work_journal::attach_work_branch(
+                    connection, network, scope, work_id, branch,
+                )?;
+            }
         }
         EventBody::WorkProgress {
             subagent: Some(_), ..
@@ -276,6 +284,18 @@ pub(crate) fn apply(
             connection.execute(
                 "INSERT INTO works(network_id,work_id,conversation_id,finish,finish_rank) VALUES(?,?,?,?,?) ON CONFLICT(network_id,work_id) DO UPDATE SET finish=excluded.finish,finish_rank=excluded.finish_rank WHERE finish_rank IS NULL OR excluded.finish_rank<finish_rank",
                 params![network, work_id, scope, serde_json::to_string(&event.body)?, finish_rank],
+            )?;
+            super::work_journal::record_work_finished(
+                connection,
+                super::work_journal::WorkFinishedJournal {
+                    network,
+                    conversation_id: scope,
+                    work_id,
+                    outcome: *outcome,
+                    result_text,
+                    finish_rank: &finish_rank,
+                    recorded_at_ms: event.created_at_ms,
+                },
             )?;
             notify(
                 connection,

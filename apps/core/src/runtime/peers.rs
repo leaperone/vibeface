@@ -163,6 +163,8 @@ pub(super) struct PeerSync {
     failures: u32,
     running: bool,
     rerun: bool,
+    blob_running: bool,
+    blob_rerun: bool,
     boot: Option<String>,
     synced_ms: Option<i64>,
     /// The last pair of differing fork digests that woke a sync, so evidence one side cannot
@@ -1165,7 +1167,7 @@ impl Runtime {
                 let network = network.clone();
                 let tracked_peer = peer.clone();
                 if let Err(error) = self.background_tasks.spawn(async move {
-                    let result = node.sync_peer(&network, &peer).await;
+                    let result = node.sync_peer_events(&network, &peer).await;
                     let (rerun, presence_changed) = {
                         let mut states = node.sync_peers.lock().expect("sync peers");
                         let entry = states.entry(peer.clone()).or_default();
@@ -1208,6 +1210,8 @@ impl Runtime {
                     }
                     if result.is_ok() {
                         node.outbox_wakeup.notify_one();
+                        node.schedule_wakeup.notify_one();
+                        node.spawn_peer_blob_fetch(&network, &peer);
                     }
                     if result.is_err() {
                         node.align(&network).await;
@@ -1222,10 +1226,72 @@ impl Runtime {
         }
     }
 
-    /// One `Hello` round with `peer`: align membership, swap address books, then pull every
-    /// author range the peer has beyond ours. Returns whether the round made progress and left
-    /// history the next round can still pull.
+    /// Runs attachment blob catch-up for `peer` asynchronously without blocking event sync or
+    /// scheduler/outbox wakeups. At most one blob fetcher runs per peer at a time.
+    fn spawn_peer_blob_fetch(self: &Arc<Self>, network: &str, peer: &str) {
+        {
+            let mut states = self.sync_peers.lock().expect("sync peers");
+            let entry = states.entry(peer.to_owned()).or_default();
+            if entry.blob_running {
+                entry.blob_rerun = true;
+                return;
+            }
+            entry.blob_running = true;
+            entry.blob_rerun = false;
+        }
+        let node = self.clone();
+        let network = network.to_owned();
+        let peer = peer.to_owned();
+        let tracked_peer = peer.clone();
+        if let Err(error) = self.background_tasks.spawn(async move {
+            loop {
+                if let Err(error) = node.fetch_blobs(&network, &peer).await {
+                    tracing::debug!(%peer, %error, "attachment download pending");
+                }
+                let rerun = {
+                    let mut states = node.sync_peers.lock().expect("sync peers");
+                    let entry = states.entry(peer.clone()).or_default();
+                    if entry.blob_rerun {
+                        entry.blob_rerun = false;
+                        true
+                    } else {
+                        entry.blob_running = false;
+                        false
+                    }
+                };
+                if !rerun {
+                    break;
+                }
+            }
+        }) {
+            let mut states = self.sync_peers.lock().expect("sync peers");
+            if let Some(entry) = states.get_mut(&tracked_peer) {
+                entry.blob_running = false;
+                entry.blob_rerun = false;
+            }
+            tracing::debug!(%tracked_peer, %error, "background attachment fetch skipped during shutdown");
+        }
+    }
+
+    /// One `Hello` round with `peer`: align membership, swap address books, pull events, and fetch
+    /// missing blobs. Used by tests; `sync_loop` calls `sync_peer_events` and runs `fetch_blobs`
+    /// asynchronously.
+    #[cfg(test)]
     pub(super) async fn sync_peer(self: &Arc<Self>, network: &str, peer: &str) -> Result<bool> {
+        let more = self.sync_peer_events(network, peer).await?;
+        if let Err(error) = self.fetch_blobs(network, peer).await {
+            tracing::debug!(%peer, %error, "attachment download pending");
+        }
+        Ok(more)
+    }
+
+    /// One `Hello` round with `peer`: align membership, swap address books, then pull every
+    /// author range the peer has beyond ours without blocking on network-wide blob downloads.
+    pub(super) async fn sync_peer_events(
+        self: &Arc<Self>,
+        network: &str,
+        peer: &str,
+    ) -> Result<bool> {
         let net = self.net()?.clone();
         let ours = self.hello(network).await?;
         let theirs = match net.request(peer, net::SYNC, &ours, PROBE_TIMEOUT).await {
@@ -1386,9 +1452,6 @@ impl Runtime {
             .iter()
             .any(|(author, (seq, _))| heads.get(author).map_or(0, |head| head.0) < *seq);
         self.check_own_log(network, peer, &vector).await?;
-        if let Err(error) = self.fetch_blobs(network, peer).await {
-            tracing::debug!(%peer, %error, "attachment download pending");
-        }
         Ok(forks_left || (behind && heads != before))
     }
 

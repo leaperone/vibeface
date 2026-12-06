@@ -109,6 +109,47 @@ impl Store {
         Ok(BootstrapCapability { capability })
     }
 
+    /// Issues the one-time bootstrap capability into `bootstrap_path` inside one Immediate
+    /// transaction when no network exists and no capability has ever been issued yet.
+    pub fn ensure_bootstrap_capability_file(&self, bootstrap_path: &std::path::Path) -> Result<()> {
+        match std::fs::symlink_metadata(bootstrap_path) {
+            Ok(metadata) => {
+                ensure!(
+                    !metadata.file_type().is_symlink(),
+                    "bootstrap capability must not be a symlink"
+                );
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let capability = random_hex(32);
+        let tx =
+            rusqlite::Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        if has_network_in(&tx)? {
+            return Ok(());
+        }
+        let issued: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM identity_meta WHERE key='bootstrap_capability_hash'",
+            [],
+            |r| r.get(0),
+        )?;
+        if issued > 0 {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO identity_meta(key,value) VALUES('bootstrap_capability_hash',?)",
+            [crypto::digest(capability.as_bytes())],
+        )?;
+        let payload = serde_json::to_vec(&BootstrapCapability { capability })?;
+        vibeface_bridge::platform::privatefs::create_durable(bootstrap_path, &payload)?;
+        if let Err(error) = tx.commit() {
+            let _ = std::fs::remove_file(bootstrap_path);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     pub fn verify_bootstrap_capability(&self, capability: &str) -> Result<()> {
         verify_bootstrap_in(&self.connection, capability)
     }

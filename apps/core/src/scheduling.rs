@@ -809,6 +809,9 @@ pub struct Shown {
     /// Digests of the bounded session progress summaries delivered to this native session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_digests: Option<BTreeMap<String, String>>,
+    /// Digests of the host-recorded work journal rows delivered to this native session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_journal: Option<BTreeMap<String, String>>,
     /// The last dynamic Context digest sent on this local native session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<String>,

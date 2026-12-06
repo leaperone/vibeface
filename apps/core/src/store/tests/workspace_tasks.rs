@@ -1586,3 +1586,336 @@ fn workspace_task_answer_keeps_the_assignment_from_the_signed_question_basis() -
     );
     Ok(())
 }
+
+#[test]
+fn dag_subtasks_auto_unlock_dependencies_and_wake_parent_coordinator() -> Result<()> {
+    use crate::scheduling::TurnExecution;
+    use crate::workspace::*;
+    let (net, mut origin) = workspace_fixture()?;
+    let local = net.a.device_id()?;
+    let trigger = workspace_input_fixture(
+        &net,
+        &mut origin,
+        "user-goal",
+        None,
+        InputIntent::Continue,
+        2,
+    )?;
+    let cause = crate::model::Cause {
+        conversation_id: trigger.conversation_id.clone(),
+        message_id: trigger.input.message_id.clone(),
+    };
+    let source = trigger.source_event.clone();
+
+    // Create root, child A (codex), child B depending on A (antigravity), and wire root -> [B].
+    origin.apply_workspace_command(
+        &net.a,
+        &net.network,
+        "create-root",
+        WorkspaceCommand::CreateTask {
+            task_id: "root".into(),
+            channel_id: None,
+            parent_task_id: None,
+            owner_bot: "bot".into(),
+            title: "Ship feature".into(),
+            request: "Coordinate feature".into(),
+            expected_result: "All steps done".into(),
+            source_events: vec![source.clone()],
+            dependencies: vec![],
+            reply_only: false,
+            provider: None,
+            model: None,
+            cwd: None,
+        },
+        None,
+        Some(cause.clone()),
+        None,
+        3,
+    )?;
+    origin.apply_workspace_command(
+        &net.a,
+        &net.network,
+        "create-a",
+        WorkspaceCommand::CreateTask {
+            task_id: "step-a".into(),
+            channel_id: None,
+            parent_task_id: Some("root".into()),
+            owner_bot: "bot".into(),
+            title: "Backend API".into(),
+            request: "Build API".into(),
+            expected_result: "API passing".into(),
+            source_events: vec![source.clone()],
+            dependencies: vec![],
+            reply_only: false,
+            provider: Some("codex".into()),
+            model: None,
+            cwd: None,
+        },
+        None,
+        Some(cause.clone()),
+        None,
+        4,
+    )?;
+    origin.apply_workspace_command(
+        &net.a,
+        &net.network,
+        "create-b",
+        WorkspaceCommand::CreateTask {
+            task_id: "step-b".into(),
+            channel_id: None,
+            parent_task_id: Some("root".into()),
+            owner_bot: "bot".into(),
+            title: "Frontend UI".into(),
+            request: "Build UI".into(),
+            expected_result: "UI passing".into(),
+            source_events: vec![source.clone()],
+            dependencies: vec!["step-a".into()],
+            reply_only: false,
+            provider: Some("antigravity".into()),
+            model: None,
+            cwd: None,
+        },
+        None,
+        Some(cause.clone()),
+        None,
+        5,
+    )?;
+    origin.apply_workspace_command(
+        &net.a,
+        &net.network,
+        "revise-root",
+        WorkspaceCommand::ReviseTask {
+            task_id: "root".into(),
+            expected_revision: 1,
+            request: "Coordinate feature".into(),
+            expected_result: "All steps done".into(),
+            dependencies: vec!["step-b".into()],
+        },
+        None,
+        Some(cause),
+        None,
+        6,
+    )?;
+
+    // Initially only step-a is ready; step-b and root wait on dependencies.
+    let initial = origin.workspace_orchestration_candidates(&net.network, &local)?;
+    assert_eq!(initial.ready_tasks, vec!["step-a".to_string()]);
+    assert_eq!(
+        origin
+            .workspace_task(&net.network, "step-b")?
+            .unwrap()
+            .state,
+        TaskState::WaitingDependencies
+    );
+    assert_eq!(
+        origin.workspace_task(&net.network, "root")?.unwrap().state,
+        TaskState::WaitingDependencies
+    );
+    assert_eq!(
+        origin
+            .workspace_task(&net.network, "step-b")?
+            .unwrap()
+            .provider
+            .as_deref(),
+        Some("antigravity")
+    );
+
+    // Helper to assign and complete one ready task.
+    let run_task = |store: &mut Store, task_id: &str, base_ts: i64| -> Result<()> {
+        let assigned = store
+            .ensure_ready_task_assignment(&net.a, &net.network, task_id, &[], base_ts)?
+            .with_context(|| format!("expected auto-assignment for {task_id}"))?;
+        let job = store
+            .claim_next_fixture(&net.a, &net.network, "c", "boot", &format!("run-{task_id}"))?
+            .with_context(|| format!("expected claimed job for {task_id}"))?
+            .job;
+        let attempt = job.state.attempt().unwrap().id.clone();
+        store.mark_started("c", &job.trigger, &attempt)?;
+        store.update_turn_runtime(
+            "c",
+            &job.trigger,
+            &attempt,
+            vibeface_bridge::failure::ProviderStage::Run,
+            TurnExecution::Started,
+        )?;
+        store.settle_workspace_assignment(&net.a, &net.network, &job, base_ts + 1)?;
+        let done = store.finish_job(
+            &net.a,
+            &net.network,
+            "c",
+            &job.trigger,
+            &attempt,
+            JobOutcome::Completed,
+            &format!("{task_id} completed"),
+            base_ts + 2,
+        )?;
+        store.settle_workspace_assignment(&net.a, &net.network, &done, base_ts + 3)?;
+        assert_eq!(
+            assignment_state(store, &net, &assigned.assignment_id)?,
+            AssignmentState::Completed
+        );
+        Ok(())
+    };
+
+    // Complete step-a -> step-b unlocks automatically.
+    run_task(&mut origin, "step-a", 10)?;
+    let after_a = origin.workspace_orchestration_candidates(&net.network, &local)?;
+    assert_eq!(after_a.ready_tasks, vec!["step-b".to_string()]);
+
+    // Complete step-b -> root unlocks automatically to wake coordinator.
+    run_task(&mut origin, "step-b", 20)?;
+    let after_b = origin.workspace_orchestration_candidates(&net.network, &local)?;
+    assert_eq!(after_b.ready_tasks, vec!["root".to_string()]);
+    run_task(&mut origin, "root", 30)?;
+    assert_eq!(
+        origin.workspace_task(&net.network, "root")?.unwrap().state,
+        TaskState::Completed
+    );
+    Ok(())
+}
+
+#[test]
+fn task_gate_blocks_waiting_user_and_auto_clears_after_human_answer() -> Result<()> {
+    use crate::workspace::*;
+    let (net, mut origin) = workspace_fixture()?;
+    let local = net.a.device_id()?;
+    let trigger = workspace_input_fixture(
+        &net,
+        &mut origin,
+        "gate-goal",
+        None,
+        InputIntent::Continue,
+        2,
+    )?;
+    let cause = crate::model::Cause {
+        conversation_id: trigger.conversation_id.clone(),
+        message_id: trigger.input.message_id.clone(),
+    };
+
+    origin.apply_workspace_command(
+        &net.a,
+        &net.network,
+        "create-gated",
+        WorkspaceCommand::CreateTask {
+            task_id: "gated".into(),
+            channel_id: None,
+            parent_task_id: None,
+            owner_bot: "bot".into(),
+            title: "Deploy choice".into(),
+            request: "Choose deployment region".into(),
+            expected_result: "Confirmed".into(),
+            source_events: vec![trigger.source_event.clone()],
+            dependencies: vec![],
+            reply_only: false,
+            provider: None,
+            model: None,
+            cwd: None,
+        },
+        None,
+        Some(cause.clone()),
+        None,
+        3,
+    )?;
+
+    let question_id = "q-deploy-region".to_string();
+    let (_, _) = origin.ask(
+        &net.a,
+        &net.network,
+        "c",
+        EventBody::QuestionAsked {
+            question_id: question_id.clone(),
+            target: Some(InputTarget::Task {
+                task_id: "gated".into(),
+            }),
+            attention: crate::model::AttentionRequest {
+                kind: crate::model::AttentionKind::Question,
+                device_id: Some(local.clone()),
+            },
+            severity: crate::model::Severity::Attention,
+            text: "Choose region?".into(),
+            choices: [
+                crate::model::Choice::plain("US"),
+                crate::model::Choice::plain("EU"),
+            ]
+            .into(),
+            about: crate::model::Subject {
+                node: local.clone(),
+                agent: None,
+                session_id: "task-gate-gated".into(),
+                cwd: String::new(),
+                summary: "Deploy choice".into(),
+                request_id: None,
+            },
+        },
+        4,
+    )?;
+
+    origin.apply_workspace_command(
+        &net.a,
+        &net.network,
+        "open-gate",
+        WorkspaceCommand::SetTaskGate {
+            task_id: "gated".into(),
+            expected_revision: 1,
+            question_id: Some(question_id.clone()),
+            reason: Some("Need region confirmation".into()),
+            resolution_event: None,
+        },
+        None,
+        Some(cause),
+        None,
+        5,
+    )?;
+
+    let gated = origin.workspace_task(&net.network, "gated")?.unwrap();
+    assert_eq!(gated.state, TaskState::WaitingUser);
+    assert_eq!(gated.waiting_reason.as_deref(), Some("user_decision"));
+    assert_eq!(gated.gate_question_id.as_deref(), Some("q-deploy-region"));
+    assert!(
+        origin
+            .ensure_ready_task_assignment(&net.a, &net.network, "gated", &[], 6)?
+            .is_none(),
+        "a gated task must not auto-assign before the user answers"
+    );
+    assert!(
+        origin
+            .apply_workspace_command(
+                &net.a,
+                &net.network,
+                "bot-cannot-clear-gate",
+                WorkspaceCommand::SetTaskGate {
+                    task_id: "gated".into(),
+                    expected_revision: 1,
+                    question_id: None,
+                    reason: None,
+                    resolution_event: None,
+                },
+                None,
+                Some(crate::model::Cause {
+                    conversation_id: trigger.conversation_id.clone(),
+                    message_id: trigger.input.message_id.clone(),
+                }),
+                None,
+                6,
+            )
+            .is_err(),
+        "a Bot must not unilaterally clear a human task gate"
+    );
+    assert!(!origin.clear_resolved_task_gate(&net.a, &net.network, "gated", 7)?);
+
+    // Human answers the gate question -> clear_resolved_task_gate unlocks it deterministically.
+    origin.accept_answer(
+        &net.a,
+        &net.network,
+        &question_id,
+        "US",
+        Some(answer_signature(&net, "c", &question_id, "US")?),
+        8,
+    )?;
+    assert!(origin.clear_resolved_task_gate(&net.a, &net.network, "gated", 9)?);
+    let unblocked = origin.workspace_task(&net.network, "gated")?.unwrap();
+    assert_eq!(unblocked.state, TaskState::NotStarted);
+    assert!(unblocked.gate_question_id.is_none());
+    assert!(unblocked.waiting_reason.is_none());
+    Ok(())
+}

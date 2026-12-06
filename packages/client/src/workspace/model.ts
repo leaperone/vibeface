@@ -24,6 +24,7 @@ const waitingReasons: Record<string, string | undefined> = {
   assignment_not_adopted: '等执行方接手',
   dependencies_incomplete: '等前置任务完成',
   dispatch_budget: '派发额度已用完',
+  user_decision: '等待确认',
 }
 
 export function inputText(value: string, label: string, maxBytes: number): string {
@@ -294,7 +295,7 @@ function workspaceChannel(value: unknown): WorkspaceChannel {
 }
 function workspaceTask(value: unknown): WorkspaceTask {
   const data = record(value)
-  return { task_id: text(data.task_id), channel_id: optionalText(data.channel_id), root_task_id: text(data.root_task_id), parent_task_id: optionalText(data.parent_task_id), owner_bot: text(data.owner_bot), title: text(data.title), request: text(data.request), expected_result: text(data.expected_result), source_events: texts(data.source_events), dependencies: texts(data.dependencies), reply_only: flag(data.reply_only), revision: number(data.revision), action: taskAction(data.action), request_event: text(data.request_event), event_hash: text(data.event_hash), created_at_ms: number(data.created_at_ms), updated_at_ms: number(data.updated_at_ms), state: taskState(data.state), waiting_reason: waitingReasons[optionalText(data.waiting_reason) ?? ''], current_assignment: optionalText(data.current_assignment) }
+  return { task_id: text(data.task_id), channel_id: optionalText(data.channel_id), root_task_id: text(data.root_task_id), parent_task_id: optionalText(data.parent_task_id), owner_bot: text(data.owner_bot), title: text(data.title), request: text(data.request), expected_result: text(data.expected_result), source_events: texts(data.source_events), dependencies: texts(data.dependencies), reply_only: flag(data.reply_only), revision: number(data.revision), action: taskAction(data.action), request_event: text(data.request_event), event_hash: text(data.event_hash), created_at_ms: number(data.created_at_ms), updated_at_ms: number(data.updated_at_ms), state: taskState(data.state), waiting_reason: waitingReasons[optionalText(data.waiting_reason) ?? ''], current_assignment: optionalText(data.current_assignment), provider: optionalText(data.provider), model: optionalText(data.model), cwd: optionalText(data.cwd), gate_question_id: optionalText(data.gate_question_id) }
 }
 function workspaceAssignment(value: unknown): WorkspaceAssignment {
   const data = record(value), submitted = data.submitted_result == null ? null : record(data.submitted_result)
@@ -306,9 +307,10 @@ export function parseWorkspaceCommand(value: unknown): WorkspaceCommand {
     case 'create_channel': return { kind: data.kind, channel_id: text(data.channel_id), title: text(data.title), purpose: text(data.purpose), members: texts(data.members), coordinator_bot: text(data.coordinator_bot), coordinator_node: text(data.coordinator_node) }
     case 'configure_channel': return { kind: data.kind, channel_id: text(data.channel_id), expected_revision: number(data.expected_revision), title: text(data.title), purpose: text(data.purpose), members: texts(data.members), coordinator_bot: text(data.coordinator_bot), coordinator_node: text(data.coordinator_node), owner_epoch: number(data.owner_epoch) }
     case 'post_channel_message': return { kind: data.kind, channel_id: text(data.channel_id), message_id: text(data.message_id), text: text(data.text), attachments: attachments(data.attachments) ?? [], recipient_bot: optionalText(data.recipient_bot), task_id: optionalText(data.task_id), reply_to: optionalText(data.reply_to) }
-    case 'create_task': return { kind: data.kind, task_id: text(data.task_id), channel_id: optionalText(data.channel_id), parent_task_id: optionalText(data.parent_task_id), owner_bot: text(data.owner_bot), title: text(data.title), request: text(data.request), expected_result: text(data.expected_result), source_events: texts(data.source_events), dependencies: texts(data.dependencies), reply_only: flag(data.reply_only) }
+    case 'create_task': return { kind: data.kind, task_id: text(data.task_id), channel_id: optionalText(data.channel_id), parent_task_id: optionalText(data.parent_task_id), owner_bot: text(data.owner_bot), title: text(data.title), request: text(data.request), expected_result: text(data.expected_result), source_events: texts(data.source_events), dependencies: texts(data.dependencies), reply_only: flag(data.reply_only), provider: optionalText(data.provider), model: optionalText(data.model), cwd: optionalText(data.cwd) }
     case 'revise_task': return { kind: data.kind, task_id: text(data.task_id), expected_revision: number(data.expected_revision), request: text(data.request), expected_result: text(data.expected_result), dependencies: texts(data.dependencies) }
     case 'control_task': return { kind: data.kind, task_id: text(data.task_id), expected_revision: number(data.expected_revision), action: taskAction(data.action) }
+    case 'set_task_gate': return { kind: data.kind, task_id: text(data.task_id), expected_revision: number(data.expected_revision), question_id: optionalText(data.question_id), reason: optionalText(data.reason), resolution_event: optionalText(data.resolution_event) }
     case 'assign_task': return { kind: data.kind, task_id: text(data.task_id), expected_revision: number(data.expected_revision), assignment_id: text(data.assignment_id), bot_id: text(data.bot_id), execution_node: text(data.execution_node), bot_owner_epoch: number(data.bot_owner_epoch), channel_owner_epoch: optionalNumber(data.channel_owner_epoch), work_id: optionalText(data.work_id), resource_roots: texts(data.resource_roots), automatic: flag(data.automatic) }
     case 'assignment_progress': return { kind: data.kind, assignment_id: text(data.assignment_id), revision: number(data.revision), state: assignmentState(data.state), input_event: optionalText(data.input_event), evidence_event: optionalText(data.evidence_event), ...(data.execution == null ? {} : { execution: turnExecution(data.execution) }), result: optionalText(data.result) }
     case 'control_input': return { kind: data.kind, message_id: text(data.message_id), expected_event: text(data.expected_event), action: inputControlAction(data.action) }
@@ -450,7 +452,7 @@ function contextProjection(value: unknown): ContextProjection | null {
   const data = record(value), coverage = record(data.coverage)
   const stage = data.stage, provider = data.provider
   if (stage !== 'compiled' && stage !== 'started' && stage !== 'completed' && stage !== 'failed' && stage !== 'cancelled' && stage !== 'interrupted' && stage !== 'unknown') throw new Error('未知的上下文状态。')
-  if (provider !== 'codex' && provider !== 'cursor' && provider !== 'claude' && provider !== 'pi' && provider !== 'opencode') throw new Error('未知的 AI 服务。')
+  if (provider !== 'codex' && provider !== 'cursor' && provider !== 'claude' && provider !== 'pi' && provider !== 'opencode' && provider !== 'antigravity') throw new Error('未知的 AI 服务。')
   const fingerprint = (value: unknown) => { const digest = text(value); if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error('上下文指纹格式不对。'); return digest }
   const session = data.session_status == null ? null : record(data.session_status)
   return {
@@ -926,11 +928,18 @@ function parseAttention(value: unknown): NonNullable<Question['attention']> {
 function question(value: unknown): Question {
   const data = record(value)
   const bot = data.bot == null ? null : record(data.bot), answer = data.answer == null ? null : record(data.answer)
+  const attention = data.attention == null ? undefined : parseAttention(data.attention)
+  const choices = list(data.choices ?? []).map(questionChoice)
+  const recommendedCount = choices.filter((choice) => choice.recommended).length
+  if (recommendedCount > 1) throw new Error('问题选项最多只能有一项推荐。')
+  if (recommendedCount > 0 && (attention?.kind === 'approval' || choices.some((choice) => choice.action != null))) {
+    throw new Error('审批卡片不能标记推荐选项。')
+  }
   return {
     question_id: text(data.question_id), conversation_id: text(data.conversation_id), ...(data.target == null ? {} : { target: parseInputTarget(data.target) }),
     bot: bot && { bot_id: text(bot.bot_id), name: text(bot.name) },
-    severity: severity(data.severity), attention: data.attention == null ? undefined : parseAttention(data.attention), text: text(data.text),
-    choices: list(data.choices ?? []).map(questionChoice),
+    severity: severity(data.severity), attention, text: text(data.text),
+    choices,
     about: subject(data.about), author: text(data.author), created_at_ms: number(data.created_at_ms),
     answer: answer && { message_id: text(answer.message_id), text: text(answer.text), author: text(answer.author), created_at_ms: number(answer.created_at_ms) },
     closed: data.closed == null ? null : closeReason(data.closed),
@@ -938,9 +947,22 @@ function question(value: unknown): Question {
 }
 function questionChoice(value: unknown): QuestionChoice {
   const data = record(value)
-  if (data.action == null) return { label: text(data.label) }
-  if (data.action !== 'allow_once' && data.action !== 'deny') throw new Error('问题选项的动作无法识别。')
-  return { label: text(data.label), action: data.action }
+  const choice: QuestionChoice = { label: text(data.label) }
+  if (data.action != null) {
+    if (data.action !== 'allow_once' && data.action !== 'deny') throw new Error('问题选项的动作无法识别。')
+    choice.action = data.action
+  }
+  const description = optionalText(data.description)
+  if (description) choice.description = description
+  if (data.recommended != null) {
+    if (typeof data.recommended !== 'boolean') throw new Error('问题选项的推荐标记无法识别。')
+    if (data.recommended) choice.recommended = true
+  }
+  if (data.risk != null) {
+    if (data.risk !== 'low' && data.risk !== 'medium' && data.risk !== 'high') throw new Error('问题选项的风险等级无法识别。')
+    choice.risk = data.risk
+  }
+  return choice
 }
 function sentBotMessage(value: unknown): SentBotMessage {
   const data = record(value)

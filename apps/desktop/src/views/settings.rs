@@ -190,6 +190,7 @@ impl Desktop {
             (vibeface_client::Provider::Claude, "Claude"),
             (vibeface_client::Provider::Pi, "Pi"),
             (vibeface_client::Provider::Opencode, "OpenCode"),
+            (vibeface_client::Provider::Antigravity, "Antigravity"),
         ] {
             page = page.child(
                 self.row(label, "读取就绪状态与可用模型后再配置。")
@@ -693,6 +694,7 @@ impl Desktop {
             (vibeface_client::Provider::Claude, "Claude"),
             (vibeface_client::Provider::Pi, "Pi"),
             (vibeface_client::Provider::Opencode, "OpenCode"),
+            (vibeface_client::Provider::Antigravity, "Antigravity"),
         ] {
             page = page.child(self.button(
                 SharedString::from(format!("owner-provider-{label}")),

@@ -190,7 +190,7 @@ impl Runtime {
             .await
     }
 
-    fn workspace_execution_roots(snapshot: NodeSettings) -> Result<Vec<String>> {
+    pub(super) fn workspace_execution_roots(snapshot: NodeSettings) -> Result<Vec<String>> {
         let mut paths = snapshot.roots;
         if let Some(manager) = snapshot.manager {
             paths.push(manager.workspace);
@@ -341,6 +341,9 @@ impl Runtime {
                 );
             }
         }
+        if let Err(error) = self.reconcile_workspace_tasks(network, &local).await {
+            scheduler_item_pending(error.context("workspace task DAG progression"));
+        }
         if self
             .store
             .call("version_vector", {
@@ -352,6 +355,158 @@ impl Runtime {
         {
             self.publish_changed(network, crate::workspace::WORKSPACE_SCOPE, Changed::Reload);
             self.schedule_wakeup.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn reconcile_workspace_tasks(self: &Arc<Self>, network: &str, local: &str) -> Result<()> {
+        let candidates = self
+            .store
+            .call("workspace_orchestration_candidates", {
+                let network = network.to_owned();
+                let local = local.to_owned();
+                move |store| store.workspace_orchestration_candidates(&network, &local)
+            })
+            .await?;
+        let mut cleared_any = false;
+        for task_id in candidates.gated_tasks {
+            let identity = self.identity.clone();
+            let network = network.to_owned();
+            match self
+                .store
+                .call("clear_resolved_task_gate", move |store| {
+                    store.clear_resolved_task_gate(&identity, &network, &task_id, now_ms())
+                })
+                .await
+            {
+                Ok(true) => cleared_any = true,
+                Ok(false) => {}
+                Err(error) => {
+                    scheduler_item_pending(error.context("clear resolved task gate"));
+                }
+            }
+        }
+        // Re-read ready candidates only when at least one gate was cleared so newly unblocked
+        // tasks start in the same tick without rescanning on idle ticks.
+        let ready_tasks = if cleared_any {
+            self.store
+                .call("workspace_ready_tasks_after_gate", {
+                    let network = network.to_owned();
+                    let local = local.to_owned();
+                    move |store| {
+                        Ok(store
+                            .workspace_orchestration_candidates(&network, &local)?
+                            .ready_tasks)
+                    }
+                })
+                .await?
+        } else {
+            candidates.ready_tasks
+        };
+        if !ready_tasks.is_empty() {
+            let roots = Self::workspace_execution_roots(self.settings_snapshot())?;
+            for task_id in ready_tasks {
+                let identity = self.identity.clone();
+                let network = network.to_owned();
+                let roots = roots.clone();
+                if let Err(error) = self
+                    .store
+                    .call("ensure_ready_task_assignment", move |store| {
+                        store.ensure_ready_task_assignment(
+                            &identity,
+                            &network,
+                            &task_id,
+                            &roots,
+                            now_ms(),
+                        )
+                    })
+                    .await
+                {
+                    scheduler_item_pending(error.context("auto-assign ready workspace task"));
+                }
+            }
+        }
+        for (parent_id, digest, summary) in candidates.deadlocked_parents {
+            let identity = self.identity.clone();
+            let network_owned = network.to_owned();
+            let local_owned = local.to_owned();
+            let asked = self
+                .store
+                .call("ask_deadlocked_workspace_parent", move |store| {
+                    let Some(task) = store.workspace_task(&network_owned, &parent_id)? else {
+                        return Ok(None);
+                    };
+                    let Some(bot) = store
+                        .bots(&network_owned)?
+                        .into_iter()
+                        .find(|bot| bot.bot_id == task.owner_bot)
+                    else {
+                        return Ok(None);
+                    };
+                    let target = match &task.channel_id {
+                        Some(channel_id) if task.current_assignment.is_some() => {
+                            crate::workspace::InputTarget::ChannelTask {
+                                channel_id: channel_id.clone(),
+                                task_id: task.task_id.clone(),
+                                bot_id: task.owner_bot.clone(),
+                            }
+                        }
+                        Some(channel_id) => crate::workspace::InputTarget::ChannelMember {
+                            channel_id: channel_id.clone(),
+                            bot_id: task.owner_bot.clone(),
+                        },
+                        None if task.current_assignment.is_some() => {
+                            crate::workspace::InputTarget::Task {
+                                task_id: task.task_id.clone(),
+                            }
+                        }
+                        None => crate::workspace::InputTarget::BotMain {
+                            bot_id: task.owner_bot.clone(),
+                        },
+                    };
+                    let question_id = format!(
+                        "q-{}",
+                        &crate::crypto::digest(
+                            format!("dag-blocked:{}:{digest}", task.task_id).as_bytes()
+                        )[..32]
+                    );
+                    let body = crate::model::EventBody::QuestionAsked {
+                        question_id,
+                        target: Some(target),
+                        attention: crate::model::AttentionRequest {
+                            kind: crate::model::AttentionKind::Question,
+                            device_id: Some(local_owned.clone()),
+                        },
+                        severity: crate::model::Severity::Attention,
+                        text: format!(
+                            "任务「{}」的子任务已阻塞（{}），请选择后续处理方式。",
+                            task.title, summary
+                        ),
+                        choices: ["重试阻塞子任务", "跳过阻塞项并继续", "取消任务"]
+                            .map(crate::model::Choice::plain)
+                            .into(),
+                        about: crate::model::Subject {
+                            node: local_owned,
+                            agent: None,
+                            session_id: format!("task-gate-{}", task.task_id),
+                            cwd: String::new(),
+                            summary: task.title,
+                            request_id: None,
+                        },
+                    };
+                    let (_, written) = store.ask(
+                        &identity,
+                        &network_owned,
+                        &bot.conversation_id,
+                        body,
+                        now_ms(),
+                    )?;
+                    Ok(written.map(|event| (bot.conversation_id, event.hash)))
+                })
+                .await;
+            if let Ok(Some((scope, hash))) = asked {
+                self.publish_changed(network, &scope, Changed::Event(&hash));
+            }
         }
         Ok(())
     }
@@ -630,18 +785,28 @@ impl Runtime {
         if self.manager().is_none() || !self.writable() {
             return Ok(());
         }
+        if let Err(reason) = self.power.can_start_scheduled_run().await {
+            tracing::debug!(
+                event = "schedule.deferred_power",
+                reason,
+                "deferring scheduled runs until host is in settled full wake"
+            );
+            return Ok(());
+        }
         let Some(network) = self.store.call("network", |store| store.network()).await? else {
             return Ok(());
         };
-        let admitted = self
+        let prechecks = self.config.schedule_prechecks.clone();
+        let precheck_ids: BTreeSet<String> = prechecks.keys().cloned().collect();
+        let due = self
             .store
-            .call("admit_due_schedules", {
+            .call("claim_due_schedules", {
                 let identity = self.identity.to_owned();
                 let network = network.to_owned();
-                move |store| store.admit_due_schedules(&identity, &network, now_ms())
+                move |store| store.claim_due_schedules(&identity, &network, now_ms(), &precheck_ids)
             })
             .await?;
-        for (scope, trigger) in admitted {
+        for (scope, trigger) in due.admitted {
             tracing::info!(
                 event = "schedule.fired",
                 conversation_id = scope,
@@ -650,6 +815,143 @@ impl Runtime {
             );
             self.publish_changed(&network, &scope, Changed::Job(&trigger));
             self.schedule_wakeup.notify_one();
+        }
+        for pending in due.pending_precheck {
+            let Some(spec) = prechecks.get(&pending.schedule_id).cloned() else {
+                continue;
+            };
+            let node = self.clone();
+            let network = network.clone();
+            if let Err(error) = self.background_tasks.spawn(async move {
+                let _awake = node.power.hold_awake();
+                let allowed_cwd = match spec
+                    .cwd
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("precheck cwd is not UTF-8"))
+                    .and_then(|raw| node.allowed_path(raw))
+                {
+                    Ok(path) => path,
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "schedule.precheck_skipped",
+                            conversation_id = pending.conversation_id,
+                            schedule_id = pending.schedule_id,
+                            trigger = pending.trigger,
+                            reason = "cwd_not_allowed",
+                            %error,
+                            "skipping scheduled run because precheck cwd is outside allowed roots"
+                        );
+                        return;
+                    }
+                };
+                match super::precheck::run_schedule_precheck(&allowed_cwd, &spec).await {
+                    super::precheck::PrecheckOutcome::Skipped {
+                        reason,
+                        exit_code,
+                        timed_out,
+                        duration_ms,
+                    } => {
+                        tracing::info!(
+                            event = "schedule.precheck_skipped",
+                            conversation_id = pending.conversation_id,
+                            schedule_id = pending.schedule_id,
+                            trigger = pending.trigger,
+                            exit_code,
+                            timed_out,
+                            duration_ms,
+                            reason,
+                            "schedule precheck did not pass; skipping LLM run with zero tokens"
+                        );
+                    }
+                    super::precheck::PrecheckOutcome::Passed {
+                        stdout,
+                        duration_ms,
+                    } => {
+                        let _work = node.maintenance.enter_when_open().await;
+                        if !node.writable() {
+                            tracing::info!(
+                                event = "schedule.precheck_skipped",
+                                conversation_id = pending.conversation_id,
+                                schedule_id = pending.schedule_id,
+                                trigger = pending.trigger,
+                                duration_ms,
+                                reason = "node_not_writable_after_precheck",
+                                "node became non-writable while precheck ran"
+                            );
+                            return;
+                        }
+                        let Ok(local_id) = node.identity.device_id() else {
+                            return;
+                        };
+                        // Store output BEFORE admitting the queued job so schedule_tick cannot race ahead.
+                        node.store_precheck_output(pending.trigger.clone(), stdout);
+                        let admitted = match node
+                            .store
+                            .call("admit_prechecked_schedule", {
+                                let network = network.clone();
+                                let conversation_id = pending.conversation_id.clone();
+                                let schedule_id = pending.schedule_id.clone();
+                                let slot_ms = pending.slot_ms;
+                                let trigger = pending.trigger.clone();
+                                move |store| {
+                                    store.admit_prechecked_schedule(
+                                        &network,
+                                        &conversation_id,
+                                        &schedule_id,
+                                        slot_ms,
+                                        &trigger,
+                                        &local_id,
+                                    )
+                                }
+                            })
+                            .await
+                        {
+                            Ok(admitted) => admitted,
+                            Err(error) => {
+                                let _ = node.take_precheck_output(&pending.trigger);
+                                tracing::warn!(
+                                    event = "schedule.precheck_admit_failed",
+                                    conversation_id = pending.conversation_id,
+                                    schedule_id = pending.schedule_id,
+                                    trigger = pending.trigger,
+                                    %error,
+                                    "failed to admit prechecked schedule"
+                                );
+                                return;
+                            }
+                        };
+                        if !admitted {
+                            let _ = node.take_precheck_output(&pending.trigger);
+                            tracing::info!(
+                                event = "schedule.precheck_skipped",
+                                conversation_id = pending.conversation_id,
+                                schedule_id = pending.schedule_id,
+                                trigger = pending.trigger,
+                                duration_ms,
+                                reason = "schedule_disabled_or_moved_during_precheck",
+                                "schedule was paused, deleted, or moved while precheck ran"
+                            );
+                            return;
+                        }
+                        tracing::info!(
+                            event = "schedule.fired",
+                            conversation_id = pending.conversation_id,
+                            schedule_id = pending.schedule_id,
+                            trigger = pending.trigger,
+                            precheck_duration_ms = duration_ms,
+                            "schedule precheck passed and its run is queued"
+                        );
+                        node.publish_changed(
+                            &network,
+                            &pending.conversation_id,
+                            Changed::Job(&pending.trigger),
+                        );
+                        node.schedule_wakeup.notify_one();
+                    }
+                }
+            }) {
+                tracing::debug!(%error, "schedule precheck task skipped while Node is shutting down");
+            }
         }
         Ok(())
     }
@@ -690,10 +992,24 @@ impl Runtime {
                 attempt,
                 "the conversation moved to another owner; its turn here stops"
             );
-            if let Err(error) = self.fence_manager_attempt(&attempt).await {
-                scheduler_item_pending(error.context(format!("moved turn {attempt}")));
-            }
             self.publish_changed(&network, &scope, Changed::Job(&trigger));
+            match self.begin_fence_manager_attempt(&attempt).await {
+                Ok(Some(admission)) => {
+                    let node = self.clone();
+                    if let Err(error) = self.background_tasks.spawn(async move {
+                        let _drained = admission.write_owned().await;
+                        node.schedule_wakeup.notify_one();
+                    }) {
+                        scheduler_item_pending(
+                            error.context(format!("spawn drain for moved turn {attempt}")),
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    scheduler_item_pending(error.context(format!("moved turn {attempt}")));
+                }
+            }
         }
         let workers = self.schedule_workers.lock().await.clone();
         // A consumer that ended without a terminal outcome leaves its job claimed; settle it.
@@ -942,6 +1258,7 @@ impl Runtime {
                     None => return Err(error),
                 },
             }
+            let _awake = self.power.hold_awake();
             let Some(result) = crate::scheduler::run(
                 self.clone(),
                 network.into(),
@@ -1900,6 +2217,7 @@ mod tests {
                 task_id:"task".into(), channel_id:None, parent_task_id:None, owner_bot:"task-bot".into(),
                 title:"task".into(), request:"perform task".into(), expected_result:"result".into(),
                 source_events:vec![], dependencies:vec![], reply_only:false,
+                provider:None, model:None, cwd:None,
             };
             let signed = admin.attest(&network, WORKSPACE_SCOPE, EventBody::WorkspaceCommanded {
                 command_id:"create-task".into(), command:command.clone(), attestation:None, acting_assignment:None, cause:None,
@@ -2401,6 +2719,7 @@ mod tests {
                         task_id:"task".into(), channel_id:None, parent_task_id:None, owner_bot:bot_id,
                         title:"task".into(), request:"perform task".into(), expected_result:"result".into(),
                         source_events:vec![], dependencies:vec![], reply_only:false,
+                        provider:None, model:None, cwd:None,
                     })?;
                     let first = input(store, "original", 1)?;
                     let assignment = store.ensure_workspace_assignment(&identity, &network, "task", &roots, now_ms())?.context("assignment")?;

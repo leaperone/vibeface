@@ -12,6 +12,7 @@ import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
 import { answerText,approvalNote,approvalTask,attentionLabel,browserTakeoverHint,bulkIgnoreConfirmAfterMs,bulkIgnoreLabels,bulkIgnoreSummary,heldApproval,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
 import type { Question,Severity } from "@vibeface/client/workspace/types.ts"
+import { Badge } from "@vibeface/uiarc/badge/badge.tsx"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import buttonStyles from "@vibeface/uiarc/button/button.module.css"
 import { Textarea } from "@vibeface/uiarc/textarea/textarea.tsx"
@@ -125,10 +126,17 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
         void send(`choice:${index}`, question.choices[index].label)
       }}>
         {/* Arc's button keeps its label on one centered line, so a choice uses its classes on a plain button to wrap from the start. */}
-        {question.choices.map((choice, index) => <button key={index} type="button" className={`${buttonStyles.button} ${buttonStyles.ghost} -mx-2 h-auto justify-start! whitespace-normal! px-2! py-2! text-start`} disabled={disabled} aria-busy={action.busy === `choice:${index}` || undefined} onClick={() => void send(`choice:${index}`, choice.label)}>
+        {question.choices.map((choice, index) => <button key={index} type="button" className={`${buttonStyles.button} ${buttonStyles.ghost} -mx-2 h-auto items-start! justify-start! whitespace-normal! px-2! py-2! text-start`} disabled={disabled} aria-busy={action.busy === `choice:${index}` || undefined} onClick={() => void send(`choice:${index}`, choice.label)}>
           {/* The one choice that approves a held request reads as the primary action. */}
-          <span aria-hidden="true" className={`flex w-4 shrink-0 justify-center tabular-nums ${choice.action === "allow_once" ? "text-accent-strong" : "text-secondary"}`}>{action.busy === `choice:${index}` ? <BusyIcon busy /> : index + 1}</span>
-          <span className={`min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] ${choice.action === "allow_once" ? "font-medium text-accent-strong" : ""}`}>{displayAnswer(choice.label)}</span>
+          <span aria-hidden="true" className={`mt-0.5 flex w-4 shrink-0 justify-center tabular-nums ${choice.action === "allow_once" ? "text-accent-strong" : "text-secondary"}`}>{action.busy === `choice:${index}` ? <BusyIcon busy /> : index + 1}</span>
+          <span className="grid min-w-0 flex-1 gap-0.5">
+            <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className={`min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] ${choice.action === "allow_once" ? "font-medium text-accent-strong" : ""}`}>{displayAnswer(choice.label)}</span>
+              {choice.recommended ? <Badge size="sm" tone="info">推荐</Badge> : null}
+              {choice.risk === "high" ? <Badge size="sm" tone="danger">高风险</Badge> : choice.risk === "medium" ? <Badge size="sm" tone="warning">中风险</Badge> : null}
+            </span>
+            {choice.description ? <span className="whitespace-pre-wrap [overflow-wrap:anywhere] text-xs font-normal text-secondary">{choice.description}</span> : null}
+          </span>
         </button>)}
       </div> : null}
       <div className="flex min-w-0 items-end gap-2">

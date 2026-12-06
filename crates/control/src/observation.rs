@@ -198,6 +198,7 @@ mod tests {
             ("claude", Provider::Claude),
             ("pi", Provider::Pi),
             ("opencode", Provider::Opencode),
+            ("antigravity", Provider::Antigravity),
         ] {
             assert_eq!(
                 serde_json::from_value::<Provider>(json!(wire)).unwrap(),

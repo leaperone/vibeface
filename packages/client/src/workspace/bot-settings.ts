@@ -146,6 +146,13 @@ export function formatIn(ms: number, now = Date.now()): string {
   return `${Math.round(minutes / 1440)} 天后`
 }
 
+export const scheduleNextRunPending = "下次时刻待确认"
+
+/** Next fire time as one line; the web still wraps a known time in `<time>`. */
+export function scheduleNextRunCaption(nextRunAtMs: number, now = Date.now()): string {
+  return `下次 ${formatWhen(nextRunAtMs, now)} · ${formatIn(nextRunAtMs, now)}`
+}
+
 /**
  * Soonest next run first, paused last; ties keep the given order. A one-time schedule is done once its time passed: the Node
  * drops it on its next read, the list drops it now.

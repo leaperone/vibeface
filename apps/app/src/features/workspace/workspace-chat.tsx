@@ -9,8 +9,9 @@ import { Link,useNavigate,useRouterState } from '@tanstack/react-router'
 import { inputTargetKey,promptIntent,sameTarget } from '@vibeface/client/chat/protocol.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
+import { questionFocusGoneInScope, questionFocusSyncPending } from '@vibeface/client/workspace/questions.ts'
 import { networkKey,storageOf } from '@vibeface/client/workspace/storage.ts'
-import { contextSourceLabels, contextSourceSummary, inputReceiptDescriptor, pendingInputLabel } from '@vibeface/client/workspace/presentation.ts'
+import { channelCoordinatorRoster, contextSourceLabels, contextSourceSummary, inputReceiptDescriptor, pendingInputLabel } from '@vibeface/client/workspace/presentation.ts'
 import type { ContextProjection,InputControlAction,InputTarget,PendingMessage,QueuedInput,ScopeContext,WorkspaceHistory,WorkspaceTask } from '@vibeface/client/workspace/types.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Drawer,DrawerContent,DrawerTrigger } from '@vibeface/uiarc/drawer/drawer.tsx'
@@ -21,6 +22,7 @@ import { BrainCircuit,ChevronLeft,CircleQuestionMark,ListChecks,MessagesSquare,R
 import { useEffect,useRef,useState,useSyncExternalStore,type ReactNode } from 'react'
 import { ChannelForm } from './channels'
 import { QuestionCard } from './question-card'
+import { TaskDagPanel } from './task-dag-panel'
 import { WorkspaceTaskLink,WorkspaceTaskPill } from './workspace-tasks'
 import styles from './workspace-chat.module.css'
 
@@ -105,6 +107,7 @@ export function WorkspaceTaskDetail({ taskId }: { taskId: string }) {
         await workspace.sendMessage(correction.trim(), [], undefined, { target, expected_revision: revised.revision, conversation_id: bot.conversation_id })
         setRevising(false)
       }) }}><div className="grid gap-2 text-sm"><Textarea label="更新任务交代" required value={correction} maxLength={100000} onChange={(event) => setCorrection(event.currentTarget.value)} /></div><p className="text-sm text-secondary">保留任务身份并新增版本。旧版本结果不能完成这次更新。</p><Button type="submit" className="justify-self-start" disabled={!workspace.writable || Boolean(action.busy)}>保存修订并补充</Button></form> : null}
+      {(workspace.workspaceState?.tasks.filter((item) => item.root_task_id === task.root_task_id).length ?? 0) > 1 ? <TaskDagPanel tasks={workspace.workspaceState?.tasks ?? []} rootTaskId={task.root_task_id} activeTaskId={task.task_id} /> : null}
       {contextOpen && !narrowContext ? <WorkspaceTaskContext task={task} /> : null}
     </header>
     <ScopedConversation key={task.task_id} target={target} conversationId={bot.conversation_id} task={task} label={`${bot.name} · ${task.title}`} onStop={() => control('stop')} />
@@ -143,12 +146,12 @@ export function ChannelWorkspace({ channelId }: { channelId: string }) {
   if (!channel || !bot) return <div className="grid gap-3"><InlineError error={readError} /><EmptyState icon={MessagesSquare} title={workspace.workspaceState ? '尚未读到这个频道或协调 Bot' : '正在读取频道'} action={<Button type="button" variant="secondary" onClick={() => void workspace.readWorkspaceState({ channel_id: channelId }).catch(setReadError)}>重新读取</Button>} /></div>
   const target: InputTarget = selectedTask ? { kind: 'channel_task', channel_id: channelId, task_id: selectedTask.task_id, bot_id: selectedTask.owner_bot } : replyTask ? { kind: 'channel_task', channel_id: channelId, task_id: replyTask, bot_id: bot.bot_id } : { kind: 'channel_member', channel_id: channelId, bot_id: bot.bot_id }
   return <div className="flex min-h-0 min-w-0 flex-1">
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col"><header className={`${styles.channelHeader} grid max-h-[40%] min-h-0 shrink-0 gap-2 overflow-y-auto border-b px-4 py-3 [overflow-wrap:anywhere] sm:px-6`}><div className="flex min-w-0 items-start gap-3"><div className="min-w-0 flex-1"><h2 className="[overflow-wrap:anywhere] text-lg font-medium">{channel.title}</h2>{channel.purpose ? <p className="mt-1 hidden text-sm text-secondary sm:block">{channel.purpose}</p> : null}</div><Button type="button" variant="ghost" size="md" aria-label="频道设置" onClick={() => setSettings(true)}><Settings aria-hidden="true" /></Button></div><p className="hidden text-sm text-secondary sm:block">{channel.members.map((id) => workspace.bots.find((item) => item.bot_id === id)?.name ?? id).join('、')} · 默认协调 {workspace.bots.find((item) => item.bot_id === channel.coordinator_bot)?.name ?? 'Bot 未加载'}</p>
-      <Details label={`频道说明与任务 · ${tasks.length}`} className="sm:hidden">{channel.purpose ? <p>{channel.purpose}</p> : null}<p>{channel.members.map((id) => workspace.bots.find((item) => item.bot_id === id)?.name ?? id).join('、')} · 默认协调 {workspace.bots.find((item) => item.bot_id === channel.coordinator_bot)?.name ?? 'Bot 未加载'}</p><div className="grid gap-2">{tasks.map((task) => <WorkspaceTaskLink key={task.task_id} task={task} />)}{!tasks.length ? <p>发送第一条交代，创建频道任务。</p> : null}</div></Details>
-      <Details label={`频道任务 · ${tasks.length}`} className="hidden sm:block lg:hidden"><div className="grid gap-2">{tasks.map((task) => <WorkspaceTaskLink key={task.task_id} task={task} />)}</div></Details></header>
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col"><header className={`${styles.channelHeader} grid max-h-[40%] min-h-0 shrink-0 gap-2 overflow-y-auto border-b px-4 py-3 [overflow-wrap:anywhere] sm:px-6`}><div className="flex min-w-0 items-start gap-3"><div className="min-w-0 flex-1"><h2 className="[overflow-wrap:anywhere] text-lg font-medium">{channel.title}</h2>{channel.purpose ? <p className="mt-1 hidden text-sm text-secondary sm:block">{channel.purpose}</p> : null}</div><Button type="button" variant="ghost" size="md" aria-label="频道设置" onClick={() => setSettings(true)}><Settings aria-hidden="true" /></Button></div><p className="hidden text-sm text-secondary sm:block">{channelCoordinatorRoster(channel.members, channel.coordinator_bot, workspace.bots)}</p>
+      <Details label={`频道说明与任务 · ${tasks.length}`} className="sm:hidden">{channel.purpose ? <p>{channel.purpose}</p> : null}<p>{channelCoordinatorRoster(channel.members, channel.coordinator_bot, workspace.bots)}</p>{tasks.length ? <TaskDagPanel tasks={tasks} activeTaskId={selectedTask?.task_id} title="频道任务进度" /> : <p>发送第一条交代，创建频道任务。</p>}</Details>
+      <Details label={`频道任务 · ${tasks.length}`} className="hidden sm:block lg:hidden">{tasks.length ? <TaskDagPanel tasks={tasks} activeTaskId={selectedTask?.task_id} title="频道任务进度" /> : <p>发送第一条交代，创建频道任务。</p>}</Details></header>
       <ScopedConversation key={channelId} target={target} conversationId={(workspace.bots.find((item) => item.bot_id === selectedTask?.owner_bot) ?? bot).conversation_id} task={selectedTask} expectedRevision={selectedTask?.revision ?? pending?.expected_revision} channelId={channelId} onSaved={(input) => { if (savedSelection !== selectionRevision.current || !workspace.isCurrent()) return; if (input.target.kind !== "channel_task" || input.target.channel_id !== channelId) return; setSavedInput(input); setRecipient(input.target.bot_id); setReplyTask(input.target.task_id); storage.writeStorage(selectionKey, { bot_id: input.target.bot_id, task_id: input.target.task_id }) }} label={`${workspace.bots.find((item) => item.bot_id === selectedTask?.owner_bot)?.name ?? bot.name}${selectedTask ? ` · ${selectedTask.title}` : replyTask ? ' · 已保存的频道任务' : ' · 新频道任务'}`} onReply={(taskId, recipientBot) => { selectionRevision.current++; setSavedInput(null); setReplyTask(taskId); setRecipient(recipientBot); storage.writeStorage(selectionKey, { bot_id: recipientBot, task_id: taskId }) }} targetControl={<>{replyTask ? <Button type="button" variant="ghost" size="sm" onClick={() => { selectionRevision.current++; setReplyTask(null); setSavedInput(null); setRecipient(''); storage.writeStorage(selectionKey, null) }}><X aria-hidden="true" />结束回复选择</Button> : null}</>} />
     </div>
-    <aside className="hidden w-[22rem] shrink-0 overflow-y-auto border-s p-4 lg:block" aria-label="频道任务"><h3 className="mb-3 font-medium">频道任务</h3><div className="grid gap-3">{tasks.map((task) => <WorkspaceTaskLink key={task.task_id} task={task} />)}{!tasks.length ? <p className="text-sm text-secondary">发送第一条交代，创建频道任务。</p> : null}</div></aside>
+    <aside className="hidden w-[22rem] shrink-0 overflow-y-auto border-s p-4 lg:block" aria-label="频道任务"><h3 className="mb-3 font-medium">频道任务</h3>{tasks.length ? <TaskDagPanel tasks={tasks} activeTaskId={selectedTask?.task_id} title="频道任务进度" /> : <p className="text-sm text-secondary">发送第一条交代，创建频道任务。</p>}</aside>
     {settings ? <ChannelForm key={channel.event_hash} open={settings} onOpenChange={setSettings} channel={channel} /> : null}
   </div>
 }
@@ -181,7 +184,10 @@ function ScopedConversation({ target, conversationId, label, task, channelId, ex
     const current = latest.current
     if (!channelId && !scopeTaskId) throw new Error('输入范围尚未确认。')
     try {
-      const result = await current.readWorkspaceHistory(filter)
+      const [result] = await Promise.all([
+        current.readWorkspaceHistory(filter),
+        current.readWorkspaceState(channelId ? { channel_id: channelId } : undefined).catch(() => undefined),
+      ])
       if (current.isCurrent()) { setHistory(result); setHistoryError(null); setError(null) }
     } catch (cause) {
       if (current.isCurrent()) setHistoryError(cause)
@@ -218,6 +224,7 @@ function ScopedConversation({ target, conversationId, label, task, channelId, ex
       else if (command.kind === 'post_channel_message') entries.push({ key: event.event_hash, node: <div className="grid gap-2 rounded-panel border bg-surface p-4"><p className="text-sm text-secondary">{speaker} · 频道记录</p><p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{command.text}</p>{command.attachments.length ? <p className="text-sm text-secondary">{command.attachments.length} 个附件</p> : null}</div> })
       else if (command.kind === 'create_task') { const item = workspace.workspaceState?.tasks.find((task) => task.task_id === command.task_id); if (item) entries.push({ key: event.event_hash, node: <WorkspaceTaskLink task={item} /> }) }
       else if (command.kind === 'revise_task') entries.push({ key: event.event_hash, node: <p className="text-sm text-secondary">任务交代已更新为第 {command.expected_revision + 1} 版。</p> })
+      else if (command.kind === 'set_task_gate') entries.push({ key: event.event_hash, node: <p className="text-sm text-secondary">{command.question_id ? '任务已暂停，等待你的确认。' : '确认已完成，任务继续推进。'}</p> })
     }
   }
   const postedIds = new Set((history?.events ?? []).flatMap((event) => event.body.type === 'input_posted' ? [event.body.message_id] : []))
@@ -234,7 +241,7 @@ function ScopedConversation({ target, conversationId, label, task, channelId, ex
       : <EmptyState className={styles.empty} icon={MessagesSquare} title={!history.events.length && !history.coverage.truncated ? '发送一条交代开始对话' : '已加载范围内暂无可显示的对话'} description={history.coverage.truncated ? '更早的记录尚未加载，当前范围不代表完整历史。' : history.events.length ? '已读取的记录尚未包含消息或工作结果。' : ''} />
   return <section className={`conversation-screen ${styles.conversation}`} data-composer-idle={!text && !files.length || undefined} aria-label={channelId ? '频道对话' : '任务对话'}>
     <div className={`${styles.search} mx-auto grid w-full max-w-(--page-width) shrink-0 gap-1 px-4 pt-3 text-sm text-secondary sm:px-6`}><Input label={channelId ? '搜索当前频道已加载的记录' : '搜索当前任务已加载的记录'} type="search" value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder="输入关键词" /></div>
-    {focus?.startsWith('question:') && (!workspace.synced || !workspace.connectionOnline) ? <p role="status" className="px-4 py-2 text-sm text-secondary">最近记录尚未同步完，原问题状态待确认。</p> : focus?.startsWith('question:') && !questions.some((question) => `question:${question.question_id}` === focus) ? <p role="status" className="px-4 py-2 text-sm text-secondary">原问题已不在当前{channelId ? '频道' : '任务'}的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。</p> : null}
+    {focus?.startsWith('question:') && (!workspace.synced || !workspace.connectionOnline) ? <p role="status" className="px-4 py-2 text-sm text-secondary">{questionFocusSyncPending}</p> : focus?.startsWith('question:') && !questions.some((question) => `question:${question.question_id}` === focus) ? <p role="status" className="px-4 py-2 text-sm text-secondary">{questionFocusGoneInScope(Boolean(channelId))}</p> : null}
     <div className={styles.history} data-conversation-history=""><Chat key={channelId ?? scopeTaskId} entries={entries} empty={empty} focus={focus} /></div>
     <PromptInput value={text} onChange={setDraft} files={files} onFiles={setFiles} hint="" reason={workspace.readOnlyNotice || workspace.writeNotice} disabled={!workspace.canSaveMessages} label={`${busy ? '补充给' : '发给'} ${label}`} sendLabel={busy ? '补充当前工作' : '发送'} target={<div className={styles.targetControls}>
         {targetControl}

@@ -175,6 +175,8 @@ pub enum ChangeRequest {
     },
     Forget {
         memory_id: String,
+        #[serde(default)]
+        expected_revision: Option<String>,
     },
     /// A one-shot schedule the bot sets for its own follow-up, in any turn it may wake in.
     Remind {
@@ -246,7 +248,7 @@ impl ChangeRequest {
                 memory_id.as_deref().is_none_or(|wanted| wanted == id)
                     && after == Some(text.as_str())
             }
-            Self::Forget { memory_id } => memory_id == id && after.is_none(),
+            Self::Forget { memory_id, .. } => memory_id == id && after.is_none(),
             _ => false,
         }
     }
@@ -1280,7 +1282,10 @@ fn resolve(
                 essential: state.as_ref().is_none_or(|state| state.metadata.essential),
             }
         }
-        ChangeRequest::Forget { memory_id } => {
+        ChangeRequest::Forget {
+            memory_id,
+            expected_revision,
+        } => {
             let state = memory_state_from(connection, network, scope, &memory_id)?
                 .context("note not found for this bot")?;
             ensure!(
@@ -1288,6 +1293,13 @@ fn resolve(
                 "this note is user-controlled; change it directly"
             );
             ensure!(state.text.is_some(), "note not found for this bot");
+            if let Some(expected) = expected_revision.as_deref() {
+                ensure!(
+                    state.metadata.revision == expected,
+                    "note revision changed (expected {expected}, current {}); recall before forgetting",
+                    state.metadata.revision
+                );
+            }
             BotChange::Memory {
                 memory_id,
                 base: state.metadata.base(),

@@ -31,6 +31,7 @@ pub enum WorkKind {
     Claude,
     Pi,
     Opencode,
+    Antigravity,
     Task,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -759,6 +760,7 @@ fn validate_command_scope(
         } => (channel_id.as_deref(), Some(task_id.as_str())),
         WorkspaceCommand::ReviseTask { task_id, .. }
         | WorkspaceCommand::ControlTask { task_id, .. }
+        | WorkspaceCommand::SetTaskGate { task_id, .. }
         | WorkspaceCommand::AssignTask { task_id, .. } => (
             bindings
                 .task_channels

@@ -58,6 +58,41 @@ async fn a_turn_fetches_a_missing_attachment_from_its_author_or_marks_it_pending
         }
         b.net()?.learn(&a.net()?.addr()).await;
         b.refresh_own_address(&network).await?;
+        // Event sync delivers message events immediately without blocking on attachment blobs.
+        b.sync_peer_events(&network, &ia.device_id()?).await?;
+        let synced_events = {
+            let network = network.clone();
+            b.store
+                .call("peers.events_only_check", move |store| {
+                    Ok(crate::store::context_after(
+                        &store.connection,
+                        &network,
+                        "c",
+                        None,
+                        &VersionVector::new(),
+                    )?
+                    .events)
+                })
+                .await?
+        };
+        assert!(
+            synced_events.iter().any(|event| matches!(
+                &event.event.body,
+                EventBody::InputPosted { message_id, .. } if message_id == "m1"
+            )),
+            "sync_peer_events delivers message events immediately: {synced_events:?}"
+        );
+        assert!(
+            !{
+                let arg0 = blob.clone();
+                b.store
+                    .call("peers.has_blob_before_fetch", move |store| {
+                        store.has_blob(&arg0)
+                    })
+                    .await?
+            },
+            "sync_peer_events does not block on attachment blob downloads"
+        );
         b.sync_peer(&network, &ia.device_id()?).await?;
         let events = {
             let network = network.clone();

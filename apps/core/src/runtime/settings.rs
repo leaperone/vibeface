@@ -36,13 +36,44 @@ fn provider_setup(
             json!({"directory":null,"command":format!("env {unset} {} login",quote(&local.bin(provider).to_string_lossy()))}),
         );
     }
+    if provider == Provider::Antigravity {
+        return Some(json!({
+            "directory": null,
+            "command": format!("{} acp --login", quote(&local.bin(provider).to_string_lossy()))
+        }));
+    }
+    if provider == Provider::Claude {
+        let bin = quote(&local.bin(provider).to_string_lossy());
+        if let Some(dir) = local
+            .env
+            .get(Provider::Claude)
+            .get("CLAUDE_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
+        {
+            return Some(json!({
+                "directory": dir,
+                "command": format!(
+                    "env {} {} auth login",
+                    quote(&format!("CLAUDE_CONFIG_DIR={dir}")),
+                    bin
+                )
+            }));
+        }
+        return Some(json!({
+            "directory": null,
+            "command": format!("{bin} auth login")
+        }));
+    }
     let directory = match provider {
         Provider::Codex if local.launches(provider) => &roots.codex_home,
-        Provider::Claude => &roots.claude_config,
         // A custom endpoint authenticates with its own token; an opencode login adds nothing.
         Provider::Opencode if local.switches.opencode_endpoint.is_some() => return None,
         Provider::Opencode => &roots.opencode,
-        Provider::Codex | Provider::Cursor | Provider::Pi => return None,
+        Provider::Codex
+        | Provider::Claude
+        | Provider::Cursor
+        | Provider::Pi
+        | Provider::Antigravity => return None,
     };
     let mut argv = vec!["env".to_owned()];
     if provider == Provider::Opencode {
@@ -69,9 +100,10 @@ fn provider_setup(
     argv.push(quote(&local.bin(provider).to_string_lossy()));
     argv.extend(match provider {
         Provider::Codex => vec!["login".into()],
-        Provider::Claude => vec!["auth".into(), "login".into()],
         Provider::Opencode => vec!["--standalone".into(), "auth".into(), "login".into()],
-        Provider::Cursor | Provider::Pi => unreachable!(),
+        Provider::Claude | Provider::Cursor | Provider::Pi | Provider::Antigravity => {
+            unreachable!()
+        }
     });
     Some(json!({"directory":directory,"command":argv.join(" ")}))
 }
@@ -273,7 +305,7 @@ impl Runtime {
             Provider::Opencode => self
                 .opencode
                 .configuration_pending(&local.bin(provider), &local.launch_env(provider)),
-            Provider::Cursor | Provider::Claude | Provider::Pi => false,
+            Provider::Cursor | Provider::Claude | Provider::Pi | Provider::Antigravity => false,
         }
     }
 
@@ -294,7 +326,7 @@ impl Runtime {
             Provider::Opencode => self
                 .opencode
                 .launch_differs(&local.bin(provider), &local.launch_env(provider)),
-            Provider::Cursor | Provider::Claude | Provider::Pi => false,
+            Provider::Cursor | Provider::Claude | Provider::Pi | Provider::Antigravity => false,
         }
     }
 
@@ -410,6 +442,10 @@ impl Runtime {
                         })?,
                 )),
             },
+            Provider::Antigravity => Sdk::Antigravity {
+                bin: local.bin(Provider::Antigravity),
+                antigravity: self.antigravity.clone(),
+            },
         };
         Ok(ManagerConfig {
             sdk,
@@ -432,7 +468,7 @@ impl Runtime {
     pub(crate) async fn prepare_manager_login(&self, config: &mut ManagerConfig) -> Result<()> {
         if let Sdk::Claude { bin, .. } = &config.sdk {
             config.provider_env = self
-                .prepare_claude_login(bin, std::mem::take(&mut config.provider_env))
+                .prepare_claude_login_cached(bin, std::mem::take(&mut config.provider_env))
                 .await?;
         }
         Ok(())
@@ -743,13 +779,13 @@ impl Runtime {
             !change.connect_local
                 || matches!(
                     provider,
-                    Provider::Codex | Provider::Claude | Provider::Cursor
+                    Provider::Codex | Provider::Claude | Provider::Cursor | Provider::Antigravity
                 ),
-            "local connection is available for Codex, Claude Code and Cursor"
+            "local connection is available for Codex, Claude Code, Cursor and Antigravity"
         );
         let connect = (matches!(
             provider,
-            Provider::Codex | Provider::Claude | Provider::Cursor
+            Provider::Codex | Provider::Claude | Provider::Cursor | Provider::Antigravity
         ) && (change.connect_local
             || change.bot == Some(true)
             || change.execution == Some(true)))
@@ -889,6 +925,10 @@ impl Runtime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
+                self.invalidate_claude_auth_cache();
+                if let Some(cursor) = self.cursor.get() {
+                    cursor.invalidate_auth_cache();
+                }
                 self.pending_provider_launches
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -1072,6 +1112,10 @@ impl Runtime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
+                self.invalidate_claude_auth_cache();
+                if let Some(cursor) = self.cursor.get() {
+                    cursor.invalidate_auth_cache();
+                }
                 self.pending_provider_launches
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -1322,12 +1366,7 @@ impl Runtime {
             },
             severity: crate::model::Severity::Attention,
             text: self.proposal_text(&paths, &roots),
-            choices: [ALLOW, DENY]
-                .map(|label| crate::model::Choice {
-                    label: label.into(),
-                    action: None,
-                })
-                .into(),
+            choices: [ALLOW, DENY].map(crate::model::Choice::plain).into(),
             about: crate::model::Subject {
                 node: device,
                 agent: None,

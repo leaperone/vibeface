@@ -35,6 +35,7 @@ import type { HistorySection, InputReceipt, InputOptions, InputTarget, ManagerJo
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
 import { botReadiness, inputText, parseArtifactPage, parseConversation, pendingChecks, parseNodes, parseCreateBot, parseBot, formatSize, attachmentName, signedOrder } from "@vibeface/client/workspace/model.ts"
 import { botCopy, folderLabels, folderSetup, placeChanges, projectChoices, projectKey, scheduleName, scheduleTrigger } from "@vibeface/client/workspace/bot-settings.ts"
+import * as botSettingsModule from "@vibeface/client/workspace/bot-settings.ts"
 import { awaitsAnswer, foldAnswers, ignoredAnswer, projectName, questionOpen, sharedProject, questionParts } from "@vibeface/client/workspace/questions.ts"
 import * as errors from "@vibeface/client/lib/errors.ts"
 import { joinDestination } from '@vibeface/client/identity/switch-network.ts'
@@ -1675,7 +1676,7 @@ test("workspace preserves bot and message requests while routing native decision
         '@vibeface/client/workspace/context.tsx': { useWorkspace: () => shared }, '@vibeface/client/lib/node.ts': { entryAddress },
         '@vibeface/client/chat/protocol.ts': { heldByNetwork, quoteLine, quotePreview, inputIntents, inputIntentLabel, promptIntent, botReach, composerHint }, '@vibeface/client/chat/timeline.ts': { chatTimeline, firstUnread, messageTimes, taskMessage },
         '@vibeface/client/workspace/home.ts': { mainConversationAttention },
-        '@vibeface/client/workspace/bot-settings.ts': { botCopy }, '@vibeface/client/workspace/inbox.ts': { inboxItems }, '@vibeface/client/workspace/labels.ts': taskLabels,
+        '@vibeface/client/workspace/bot-settings.ts': { botCopy }, '@vibeface/client/workspace/inbox.ts': { openJoins: () => [] }, '@vibeface/client/workspace/labels.ts': taskLabels,
         '@vibeface/client/workspace/model.ts': workspaceModel, '@vibeface/client/workspace/questions.ts': { awaitsAnswer, foldAnswers }, '@vibeface/client/workspace/storage.ts': { storageOf },
         '@/platform/remote-notifications': { remoteNotifications: { sync: async () => {} } },
         'expo-notifications': { setBadgeCountAsync: async () => {}, addPushTokenListener: () => ({ remove() {} }) },
@@ -1721,8 +1722,8 @@ test("workspace preserves bot and message requests while routing native decision
       }, { requestAnimationFrame: (run: () => void) => run(), setInterval: () => 1, clearInterval() {} })
       const stack = { Screen: 'Screen', Protected: 'Protected' }
       const layout = componentHarness('../../../../../apps/mobile/app/_layout.tsx', {
-        'expo-router': { Stack: stack, useRouter: () => ({}), usePathname: () => '/' }, 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ bottom: 0 }) }, 'expo-linking': { useLinkingURL: () => null }, '@/data/live': { LiveWorkspace: 'LiveWorkspace', useLive: () => shared, useWaiting: () => 0 },
-        '@/data/context': { useWorkspace: () => ({ session: { phase: 'ready' } }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => device },
+        'expo-router': { Stack: stack, useRouter: () => ({}), usePathname: () => '/' }, 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ bottom: 0 }) }, 'expo-linking': { useLinkingURL: () => null }, '@/data/live': { LiveWorkspace: 'LiveWorkspace', useLive: () => shared, useSettingsAttention: () => ({ recovery: false, count: 0 }) },
+        '@/data/context': { useWorkspace: () => ({ session: { phase: 'ready' }, unread: {} }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => device },
         'uniwind': { useCSSVariable: () => ['white', 'black'] }, '@/lib/layout': { useWide: () => false }, 'react-native': { Platform: { OS: 'ios' }, View: 'View' },
       })
       try {
@@ -2285,7 +2286,7 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     if (specifier === '@vibeface/client/chat/first-cooperation.ts') return loadComponentModule(fileURLToPath(new URL('../../../../../packages/client/src/chat/first-cooperation.ts', import.meta.url)))
     if (specifier === '@vibeface/client/chat/companion-recap.ts') return companionRecap
     if (specifier === '@/features/workspace/inbox') return { useInbox: () => [], ...dependencies[specifier] as object }
-    if (specifier === '@/data/live') return { useInbox: () => [], useOpenNotificationConversation: () => () => {}, ...dependencies[specifier] as object }
+    if (specifier === '@/data/live') return { useSettingsAttention: () => ({ recovery: false, count: 0 }), useOpenNotificationConversation: () => () => {}, ...dependencies[specifier] as object }
     if (specifier === '@vibeface/client/workspace/context.tsx' && path.endsWith('/chat/conversation-screen.tsx')) {
       const provided = workspaceModel.record(dependencies[specifier]), read = provided.useWorkspace
       assert.ok(typeof read === 'function')
@@ -2309,6 +2310,18 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     if (specifier === '@vibeface/client/workspace/model.ts') {
       const override = dependencies[specifier]
       return { ...workspaceModel, ...(typeof override === 'object' && override !== null ? override : {}) }
+    }
+    if (specifier === '@vibeface/client/workspace/questions.ts') {
+      const override = dependencies[specifier]
+      return { ...workspaceQuestions, ...(typeof override === 'object' && override !== null ? override : {}) }
+    }
+    if (specifier === '@vibeface/client/workspace/labels.ts') {
+      const override = dependencies[specifier]
+      return { ...taskLabels, ...(typeof override === 'object' && override !== null ? override : {}) }
+    }
+    if (specifier === '@vibeface/client/workspace/bot-settings.ts') {
+      const override = dependencies[specifier]
+      return { ...botSettingsModule, ...(typeof override === 'object' && override !== null ? override : {}) }
     }
     if (specifier === '@vibeface/client/workspace/presentation.ts') {
       const filename = fileURLToPath(new URL('../../../../../packages/client/src/workspace/presentation.ts', import.meta.url))
@@ -2773,15 +2786,17 @@ test('opening AI settings connects only Cursor and retains focus until it can re
       '@vibeface/client/workspace/context.tsx': { useWorkspace: () => ({ isCurrent: () => true, refresh: async () => {} }) },
       '@vibeface/client/identity/copy.ts': { deviceCopy },
       '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') },
-      '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' } } },
+      '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' }, folders: { label: '可用文件夹', icon: 'Folder' }, secret: { label: '密钥', icon: 'Key' } } },
+      '@vibeface/uiarc/drawer/drawer.tsx': { Drawer: 'Drawer', DrawerContent: 'DrawerContent', useDrawerItem: (item: unknown) => item },
     }, { window: { addEventListener(_event: string, callback: () => void) { focused = callback }, removeEventListener() { focused = () => {} } } })
     const render = () => app.render('AiSettings', { compact: true })
     try {
       render(); await settleComponent(); render(); render()
       const writes = () => calls.filter((call) => call.method === 'configure_provider')
       assert.equal(writes().length, 1, 'entering settings discovers Cursor once without clicking automatic connection')
-      const cached = render().find(({ props }) => props.item !== undefined)
-      assert.equal(cached?.props.busy, 'connect_local')
+      const isProvider = (value: unknown, id: string) => Boolean(value && typeof value === 'object' && 'provider' in value && (value as { provider?: unknown }).provider === id)
+      const cached = render().find(({ props }) => isProvider(props.item, 'cursor'))
+      assert.equal(render().find(({ type, props }) => type === 'Button' && elementText(props.children).includes('检测'))?.props['aria-busy'], true)
       assert.equal(nodeSettings.parseProvider(cached?.props.item).probe.authentication, 'sign_in_required', 'the CLI login command is already available during the old probe')
       focused(); focused()
       assert.equal(writes().length, 1, 'focus cannot duplicate an in-flight connection write')
@@ -2794,7 +2809,7 @@ test('opening AI settings connects only Cursor and retains focus until it can re
         assert.deepEqual(JSON.parse(JSON.stringify(replacementCalls)), [
           { method: 'node_settings' }, { method: 'configure_provider', params: { provider: 'cursor', connect_local: true } },
         ], 'the new connection gets only its own automatic check')
-        assert.equal(nodeSettings.parseProvider(render().find(({ props }) => props.item !== undefined)?.props.item).probe.authentication, 'authenticated')
+        assert.equal(nodeSettings.parseProvider(render().find(({ props }) => isProvider(props.item, 'cursor'))?.props.item).probe.authentication, 'authenticated')
         return
       }
       if (outcome === 'read-back' || unreadable) first.reject(new Error('client response timed out; outcome may be unknown'))
@@ -2808,7 +2823,7 @@ test('opening AI settings connects only Cursor and retains focus until it can re
         for (let turn = 0; turn < 3; turn++) { await settleComponent(); render() }
         assert.equal(writes().length, 1, 'focus cannot resend an unknown write before it is reconciled')
         const elements = render()
-        assert.equal(elements.find(({ type, props }) => type === 'Button' && elementText(props.children) === '自动接入')?.props.disabled, true)
+        assert.equal(elements.find(({ type, props }) => type === 'Button' && elementText(props.children).includes('检测'))?.props.disabled, true)
         if (outcome === 'same-device-reconnected') {
           const oldCalls = JSON.parse(JSON.stringify(calls))
           current = false; ready = replacement
@@ -2821,9 +2836,15 @@ test('opening AI settings connects only Cursor and retains focus until it can re
             { method: 'node_settings' }, { method: 'configure_provider', params: { provider: 'cursor', connect_local: true } },
           ], 'a successful read on the new connection automatically connects Cursor exactly once')
           assert.deepEqual(JSON.parse(JSON.stringify(calls)), oldCalls, 'reconnection never replays the unknown write on the old connection')
-          const statuses = render().filter(({ props }) => props.item !== undefined).map(({ props }) => nodeSettings.parseProvider(props.item))
-          assert.equal(statuses.find((item) => item.provider === 'cursor')?.probe.authentication, 'authenticated')
-          assert.deepEqual(statuses.map((item) => ({ provider: item.provider, roles: item.roles })), [
+          const seen = new Map<string, ProviderStatus>()
+          for (const { props } of render()) {
+            if (props.item !== undefined && typeof props.item === 'object' && props.item && 'provider' in props.item) {
+              const parsed = nodeSettings.parseProvider(props.item)
+              seen.set(parsed.provider, parsed)
+            }
+          }
+          assert.equal(seen.get('cursor')?.probe.authentication, 'authenticated')
+          assert.deepEqual([...seen.values()].map((item) => ({ provider: item.provider, roles: item.roles })), [
             { provider: 'cursor', roles: [] }, { provider: 'codex', roles: ['execution'] },
           ], 'reconnection preserves provider roles')
           return
@@ -2841,7 +2862,7 @@ test('opening AI settings connects only Cursor and retains focus until it can re
       if (outcome === 'recheck-failed') second.reject(new Error('client response timed out; outcome may be unknown'))
       else second.resolve(signedIn)
       for (let turn = 0; turn < 3; turn++) { await settleComponent(); render() }
-      const card = render().find(({ props }) => props.item !== undefined)
+      const card = render().find(({ props }) => isProvider(props.item, 'cursor'))
       const status = nodeSettings.parseProvider(card?.props.item)
       assert.equal(status.probe.authentication, outcome === 'recheck-failed' ? 'sign_in_required' : 'authenticated')
       assert.deepEqual(status.roles, [])
@@ -2884,7 +2905,8 @@ test("automatic connection checks the three local services without changing uses
       '@vibeface/client/workspace/context.tsx': { useWorkspace: () => workspace },
       '@vibeface/client/identity/copy.ts': { deviceCopy },
       '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') },
-      '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' } } },
+      '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' }, folders: { label: '可用文件夹', icon: 'Folder' }, secret: { label: '密钥', icon: 'Key' } } },
+      '@vibeface/uiarc/drawer/drawer.tsx': { Drawer: 'Drawer', DrawerContent: 'DrawerContent', useDrawerItem: (item: unknown) => item },
     }, {
       window: { addEventListener(_event: string, callback: () => void) { focused = callback }, removeEventListener() { focused = () => {} } },
       setTimeout(callback: () => void) { timers.add(callback); return callback }, clearTimeout(callback: unknown) { timers.delete(callback) },
@@ -2893,8 +2915,8 @@ test("automatic connection checks the three local services without changing uses
     try {
       render(); await settleComponent()
       let elements = render()
-      assert.ok(elements.some((element) => elementText(element).includes('在「远端工作机」上检测 Codex、Claude Code 和 Cursor')))
-      const connect = elements.find(({ type, props }) => type === 'Button' && elementText(props.children) === '自动接入')
+      assert.ok(elements.some((element) => elementText(element).includes('「远端工作机」')))
+      const connect = elements.find(({ type, props }) => type === 'Button' && elementText(props.children).includes('检测'))
       assert.ok(connect?.props.onClick)
       connect.props.onClick(); connect.props.onClick()
       assert.equal(calls.filter((call) => call.method === 'configure_provider').length, 1, 'duplicate clicks do not submit again')
@@ -2902,7 +2924,7 @@ test("automatic connection checks the three local services without changing uses
       assert.equal(timers.size, 0, 'starting-state polling pauses while the connection write is pending')
       focused()
       assert.equal(calls.length, 2, 'a focus read cannot replace the active write sequence')
-      assert.equal(elements.find(({ type, props }) => type === 'Button' && elementText(props.children) === '自动接入')?.props['aria-busy'], true)
+      assert.equal(elements.find(({ type, props }) => type === 'Button' && elementText(props.children).includes('检测'))?.props['aria-busy'], true)
       if (outcome === 'connection-changed') {
         current = false
         first.resolve({ ...initial, settings: { roots: ['/stale'], manager: null } })
@@ -2922,12 +2944,12 @@ test("automatic connection checks the three local services without changing uses
       }
       await settleComponent(); await settleComponent()
       const writes = calls.filter((call) => call.method === 'configure_provider').map((call) => JSON.parse(JSON.stringify(call.params)))
-      assert.deepEqual(writes, [{ provider: 'codex', connect_local: true }, { provider: 'claude', connect_local: true }, { provider: 'cursor', connect_local: true }])
+      assert.deepEqual(writes, [{ provider: 'codex', connect_local: true }, { provider: 'claude', connect_local: true }, { provider: 'cursor', connect_local: true }, { provider: 'antigravity', connect_local: true }])
       elements = render()
-      const button = elements.find(({ type, props }) => type === 'Button' && elementText(props.children) === '自动接入')
+      const button = elements.find(({ type, props }) => type === 'Button' && elementText(props.children).includes('检测'))
       assert.equal(button?.props.disabled, outcome === 'unreadable', 'a failed read blocks another attempt until the settings can be read')
       const result = elements.find(({ props }) => props.role === 'status')
-      assert.match(elementText(result), outcome === 'ready' ? /检测已完成/ : /部分服务未完成/)
+      assert.match(elementText(result), outcome === 'ready' ? /检测完成/ : /部分未完成/)
       if (outcome !== 'ready') assert.ok(elements.some(({ type }) => type === 'InlineError'), 'the first failure remains visible after the other service completes')
     } finally { app.close() }
   })
@@ -2959,6 +2981,7 @@ test('onboarding saves the picked bot provider only on 下一步 and reads back 
       '@vibeface/client/identity/copy.ts': { deviceCopy },
       '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') },
       '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' } } },
+      '@vibeface/uiarc/drawer/drawer.tsx': { Drawer: 'Drawer', DrawerContent: 'DrawerContent', useDrawerItem: (item: unknown) => item },
     }, { window: { addEventListener() {}, removeEventListener() {} } })
     const render = () => app.render('AiSettings', { onboarding: true, onNext: () => { next++ } })
     const settle = async () => { for (let turn = 0; turn < 3; turn++) { await settleComponent(); render() } }
@@ -2975,15 +2998,15 @@ test('onboarding saves the picked bot provider only on 下一步 and reads back 
       assert.deepEqual(calls.map((call) => call.method), ['node_settings'], 'entering the step neither connects Codex or Claude Code nor picks a service')
       assert.equal(button('下一步')?.props.disabled, true)
       assert.equal(button('下一步')?.props['aria-describedby'], 'bot-choice-status')
-      assert.equal(status(), '先选一项 AI 服务', 'the disabled 下一步 says why')
+      assert.equal(status(), '先选 1 个主力 AI', 'the disabled 下一步 says why')
       pick()
       assert.equal(choice()?.props.value, 'codex')
       assert.equal(writes().length, 0, 'picking a service only changes the draft, without writing')
       assert.equal(button('下一步')?.props.disabled, false)
-      assert.equal(status(), '下一步会让所选服务运行 Bot，也打开它的「执行任务」', 'on a fresh device the bot write also executes tasks, said before it is made')
+      assert.equal(status(), '下一步会让所选 AI 同时负责回复 Bot 消息和执行任务', 'on a fresh device the bot write also executes tasks, said before it is made')
       press(); press()
       assert.deepEqual(JSON.parse(JSON.stringify(writes())), [{ method: 'configure_provider', params: { provider: 'codex', bot: true, execution: true } }], 'one 下一步 is the same write as 运行 Bot on a fresh device')
-      assert.equal(status(), '正在让 Codex 运行 Bot')
+      assert.equal(status(), '正在启用 Codex')
       assert.deepEqual([button('下一步')?.props.loading, button('下一步')?.props.disabled], [true, false], 'the pressed 下一步 stays busy rather than disabled, so focus stays on it')
       assert.equal(button('稍后设置')?.props.disabled, true, 'the step cannot be left while its write is pending')
       if (outcome === 'chosen') {
@@ -3011,13 +3034,13 @@ test('onboarding saves the picked bot provider only on 下一步 and reads back 
         ;(button('重新读取')?.props.onClick as () => void)()
         assert.ok(!render().some(({ type }) => type === 'InlineError'), 'the read clears the error')
         assert.equal(button('重新读取')?.props.loading, true, 'the pressed button stays, busy, so focus stays on it')
-        assert.equal(status(), '正在重新读取这台电脑的 AI 服务')
+        assert.equal(status(), '正在检测本机 AI 工具')
         await settle()
         assert.equal(button('重新读取')?.props.loading, false)
         assert.equal(status(), '重新读取后才能继续', 'a read that fails again keeps the step blocked')
         return
       }
-      if (outcome === 'applied') assert.equal(status(), 'Codex 已设为运行 Bot')
+      if (outcome === 'applied') assert.equal(status(), 'Codex 已设为本节点主力 AI')
       press()
       assert.equal(writes().length, outcome === 'applied' ? 1 : 2, 'a read-back showing the write applied moves on without sending it again')
       assert.equal(next, outcome === 'applied' ? 1 : 0)
@@ -3050,6 +3073,7 @@ test('onboarding keeps the unasked Cursor check quiet unless only reading again 
       '@vibeface/client/identity/copy.ts': { deviceCopy },
       '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') },
       '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' } } },
+      '@vibeface/uiarc/drawer/drawer.tsx': { Drawer: 'Drawer', DrawerContent: 'DrawerContent', useDrawerItem: (item: unknown) => item },
     }, { window: { addEventListener() {}, removeEventListener() {} } })
     const render = () => app.render('AiSettings', { onboarding: true, onNext() {} })
     try {
@@ -3060,7 +3084,7 @@ test('onboarding keeps the unasked Cursor check quiet unless only reading again 
       const status = elementText(elements.find(({ props }) => props.id === 'bot-choice-status')?.props.children)
       if (outcome === 'read-back') {
         assert.equal(shown, undefined, 'a check nobody asked for does not fail loudly')
-        assert.equal(status, '先选一项 AI 服务')
+        assert.equal(status, '先选 1 个主力 AI')
         return
       }
       assert.ok(shown, 'the failed check is shown when only reading again clears it')
@@ -3088,7 +3112,7 @@ test('the onboarding step counts only on the network it was started for', () => 
   } finally { app.close() }
 })
 
-test("compact system provider cards use external service evidence without local prerequisites", async (t) => {
+test("provider drawer and status summary use external service evidence without local prerequisites", async (t) => {
   for (const mode of ['system', 'spawn'] satisfies NonNullable<ProviderStatus['app_server']>['mode'][]) for (const installed of [false, true]) for (const authentication of ['authenticated', 'unverified', 'sign_in_required'] satisfies ProviderStatus['probe']['authentication'][]) await t.test(`${mode} installed=${installed} ${authentication}`, () => {
     const item: ProviderStatus = {
       provider: 'codex', authentication_source: 'private_login', roles: ['execution'], supports: ['agent', 'execution'], bin: '/fixture/codex',
@@ -3098,109 +3122,176 @@ test("compact system provider cards use external service evidence without local 
       probe: { provider: 'codex', config_id: 'fixture', checked_at_ms: null, launch: { state: 'launchable' }, authentication, catalog: { state: 'unavailable', reason: 'catalog_unavailable' }, version: null },
       observed: { installed: { status: 'rejected', evidence: 'binary_discovery' }, launchable: { status: 'confirmed', evidence: 'app_server_handshake' }, authenticated: { status: 'confirmed', evidence: 'provider_probe' }, model_known: { status: 'unknown', evidence: 'model_catalog_not_observed' }, ready: { status: 'unknown', evidence: 'readiness_not_observed' } },
     }
+    const summary = nodeSettings.providerStatusSummary(item)
+    assert.equal(summary.label, mode === 'system' || installed ? '就绪' : '未安装', 'the main state follows readiness for system services')
+    const issue = nodeSettings.providerPrimaryIssue(item)
+    if (mode === 'system') {
+      assert.equal(issue, undefined, 'an external service never reports missing local binary or private key')
+    } else if (!installed) {
+      assert.equal(issue?.code, 'bin_missing')
+    } else {
+      assert.equal(issue?.code, 'env_missing')
+    }
     const response: NodeSettingsResponse = { settings: { roots: [], manager: null }, defaults: { workspace: '/project' }, readiness: { manager: null }, providers: [item], display_paths: {}, suggested_roots: [] }
     const app = componentHarness('../devices/ai-settings.tsx', {
       '@vibeface/client/lib/node.ts': nodeSettings,
       '@vibeface/client/identity/copy.ts': { deviceCopy },
       '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') },
-      '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' }, secret: { icon: 'Key' } } },
-    }, {}, 'ProviderCard')
+      '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' }, secret: { label: '密钥', icon: 'Key' } } },
+    }, {}, 'ProviderDrawerBody')
     try {
-      const elements = app.render('ProviderCard', { item, response, compact: true, busy: '', models: null, error: '' })
-      const summary = elements.find(({ type, props }) => type === 'span' && props.className === 'truncate')
-      assert.equal(elementText(summary), mode === 'system' || installed ? '可用' : '未安装', 'the main state follows readiness for system services')
-      const diagnostics = elements.find(({ type, props }) => type === 'Details' && props.label === '程序、认证与模型详情')
-      assert.ok(diagnostics, 'diagnostic evidence remains available behind a named disclosure')
-      assert.equal(diagnostics.props.open, undefined, 'secondary diagnostics start collapsed')
-      const evidence = elementText(diagnostics)
-      const login = elements.find(({ type, props }) => type === 'Details' && props.label === '登录方式')
-      assert.equal(Boolean(login), authentication === 'sign_in_required', 'login instructions only appear when login is required')
-      if (login) {
-        assert.equal(login.props.open, true, 'a required login next step remains expanded')
-        assert.match(elementText(login), /在运行 AI 的电脑上执行以下命令/)
-        const command = elements.find(({ type, props }) => type === 'Input' && props.label === 'Codex 登录命令')
-        assert.equal(command?.props.value, 'codex login')
-        assert.equal(command?.props.readOnly, true)
-      }
-      assert.ok(elements.some(({ type, props }) => type === 'Button' && props['aria-label'] === 'Codex 检查可用性' && !props.disabled), 'the check action stays available outside diagnostic disclosure')
-      if (mode === 'system') {
-        assert.match(evidence, /程序外部服务/)
-        assert.ok(evidence.includes(`认证${{ authenticated: '已认证', unverified: '未验证', sign_in_required: '需登录' }[authentication]}`))
-        assert.equal(elements.filter(({ props }) => props.name === 'FIXTURE_KEY').length, 0, 'an external service never requests the private key')
-        assert.ok(!elements.some((element) => elementText(element).includes('找不到 Codex 程序')))
-      } else {
-        assert.ok(evidence.includes(`程序${installed ? '已找到' : '未找到'}`))
-        assert.match(evidence, /认证需填写密钥/)
-        assert.equal(elements.filter(({ props }) => props.name === 'FIXTURE_KEY').length, installed ? 1 : 0)
-        assert.equal(elements.some((element) => elementText(element).includes('找不到 Codex 程序')), !installed)
-      }
+      const elements = app.render('ProviderDrawerBody', { item, response, busy: '', error: null, probe: async () => {}, test: async () => null, change: async () => true, saveManager: async () => true })
+      const diagnostics = elements.find(({ type, props }) => type === 'Details' && props.label === '高级设置')
+      assert.ok(diagnostics, 'diagnostics and advanced settings stay in one single-level disclosure')
+      const command = elements.find(({ type, props }) => type === 'Input' && props.label === 'Codex 登录命令')
+      assert.equal(command?.props.value, 'codex login')
+      assert.equal(command?.props.readOnly, true)
+      const loginFold = elements.find(({ type, props }) => type === 'Details' && props.label === '登录命令')
+      assert.equal(Boolean(loginFold), authentication !== 'sign_in_required', 'required login is promoted out of the fold; optional login stays folded')
+      assert.ok(elements.some(({ type, props }) => type === 'Button' && elementText(props.children).includes('检查') && !props.disabled), 'the check action stays available outside diagnostic disclosure')
+      const hasSecretList = elements.some(({ type, props }) => type === 'ul' && props['aria-label'] === '密钥')
+      assert.equal(hasSecretList, mode !== 'system', 'an external service never requests local private keys')
     } finally { app.close() }
   })
 })
 
-test("provider cards keep summary readiness, setup and execution details in their own roles", async (t) => {
+test("provider status summary, multi-tool mode detection, effort labels, and workspace_missing parsing stay consistent", async (t) => {
   const ready: ProviderReadiness = { state: 'ready' }
   const signIn: ProviderReadiness = { state: 'needs_setup', issue: { stage: 'authentication', code: 'sign_in_required' } }
   const model: ProviderReadiness = { state: 'unverified', issue: { stage: 'model_list', code: 'model_unverified' } }
-  const signInText = 'Codex 需要完成认证，请在运行设备登录或配置 API 密钥'
-  const modelText = 'Codex 尚未确认这个模型，可发送消息或先检查可用性'
-  const cases: (Pick<ProviderStatus, 'roles' | 'readiness' | 'execution_readiness'> & {
-    name: string; label: string; reason: string; setup: boolean; executionLabel: string | null; executionReason: string
-  })[] = [
-    { name: 'execution-only unverified', roles: ['execution'], readiness: ready, execution_readiness: model, label: '未验证，可尝试', reason: modelText, setup: true, executionLabel: '未验证，可尝试', executionReason: modelText },
-    { name: 'execution-only ready', roles: ['execution'], readiness: signIn, execution_readiness: ready, label: '可用', reason: '', setup: false, executionLabel: '可用', executionReason: '' },
-    { name: 'Bot ready and execution unverified', roles: ['agent', 'execution'], readiness: ready, execution_readiness: model, label: '可用', reason: '', setup: false, executionLabel: '未验证，可尝试', executionReason: modelText },
-    { name: 'Bot needs setup and execution ready', roles: ['execution', 'agent'], readiness: signIn, execution_readiness: ready, label: '需设置', reason: signInText, setup: true, executionLabel: '可用', executionReason: '' },
-    { name: 'no roles', roles: [], readiness: signIn, execution_readiness: ready, label: '需设置', reason: signInText, setup: false, executionLabel: null, executionReason: '' },
-  ]
-  const text = (node: unknown): string => typeof node === 'string' ? node : Array.isArray(node) ? node.map(text).join('')
-    : node && typeof node === 'object' && 'props' in node && node.props && typeof node.props === 'object' && 'children' in node.props ? text(node.props.children) : ''
-  const kit = { toneText: { neutral: 'neutral', success: 'success', warning: 'warning' }, providerIcons: { codex: 'CodexIcon' }, Details: 'Details', FolderPath: 'FolderPath', CopyableId: 'CopyableId', BusyIcon: 'BusyIcon' }
-  for (const platform of ['web', 'mobile']) for (const example of cases) await t.test(`${platform} ${example.name}`, () => {
-    const item: ProviderStatus = {
-      provider: 'codex', authentication_source: 'private_login', roles: example.roles, supports: ['agent', 'execution'], bin: '/usr/bin/codex', app_server: null,
-      endpoint: null, execution_model: 'saved-model', execution_readiness: example.execution_readiness,
-      setup: { directory: '/private/provider', command: 'codex --home /private/provider login' }, installed: true,
-      home: null, sessions: null, env: [], state: example.readiness.state, issues: [], readiness: example.readiness,
-      observed: { installed: { status: 'confirmed', evidence: 'binary_discovery' }, launchable: { status: 'unknown', evidence: 'launch_prerequisites' }, authenticated: { status: 'unknown', evidence: 'authentication_not_observed' }, model_known: { status: 'unknown', evidence: 'model_catalog_not_observed' }, ready: { status: 'unknown', evidence: 'readiness_not_observed' } },
-      probe: { provider: 'codex', config_id: 'config', checked_at_ms: null, launch: { state: 'launchable' }, authentication: 'unverified', catalog: { state: 'unavailable', reason: 'catalog_unavailable' }, version: null },
+  const makeItem = (overrides: Partial<ProviderStatus>): ProviderStatus => ({
+    provider: 'codex', authentication_source: 'private_login', roles: ['agent', 'execution'], supports: ['agent', 'execution'], bin: '/usr/bin/codex', app_server: null,
+    endpoint: null, execution_model: 'saved-model', execution_readiness: ready,
+    setup: { directory: '/private/provider', command: 'codex --home /private/provider login' }, installed: true,
+    home: null, sessions: null, env: [], state: 'ready', issues: [], readiness: ready,
+    observed: { installed: { status: 'confirmed', evidence: 'binary_discovery' }, launchable: { status: 'unknown', evidence: 'launch_prerequisites' }, authenticated: { status: 'unknown', evidence: 'authentication_not_observed' }, model_known: { status: 'unknown', evidence: 'model_catalog_not_observed' }, ready: { status: 'unknown', evidence: 'readiness_not_observed' } },
+    probe: { provider: 'codex', config_id: 'config', checked_at_ms: null, launch: { state: 'launchable' }, authentication: 'unverified', catalog: { state: 'unavailable', reason: 'catalog_unavailable' }, version: null },
+    ...overrides,
+  })
+
+  await t.test('status summary maps each role readiness into one clear label', () => {
+    assert.equal(nodeSettings.providerStatusSummary(makeItem({ roles: ['execution'], readiness: ready, execution_readiness: model })).label, '可用')
+    assert.equal(nodeSettings.providerStatusSummary(makeItem({ roles: ['execution'], readiness: signIn, execution_readiness: ready })).label, '就绪')
+    assert.equal(nodeSettings.providerStatusSummary(makeItem({ roles: ['agent', 'execution'], readiness: ready, execution_readiness: model })).label, '就绪')
+    assert.equal(nodeSettings.providerStatusSummary(makeItem({ roles: ['execution', 'agent'], readiness: signIn, execution_readiness: ready, state: 'needs_setup' })).label, '需配置')
+    assert.equal(nodeSettings.providerStatusSummary(makeItem({ roles: ['agent'], readiness: signIn, state: 'needs_setup', probe: { ...makeItem({}).probe, authentication: 'sign_in_required' } })).label, '需登录')
+  })
+
+  await t.test('providerRowAction returns one concise state-driven action label', () => {
+    assert.deepEqual(nodeSettings.providerRowAction(makeItem({ env: [{ name: 'KEY', set: false, inherited: false, required: true }] })), { kind: 'key', label: '填密钥' })
+    assert.deepEqual(nodeSettings.providerRowAction(makeItem({
+      state: 'needs_setup',
+      issues: [{ code: 'app_server_not_found' }],
+      app_server: { mode: 'system', socket: '/tmp/codex.sock', link: { state: 'not_found', candidates: [] } },
+    })), { kind: 'spawn', label: '改用内置' })
+    assert.deepEqual(nodeSettings.providerRowAction(makeItem({
+      state: 'needs_setup',
+      issues: [{ code: 'app_server_unreachable', detail: 'down' }],
+      app_server: { mode: 'system', socket: '/tmp/codex.sock', link: { state: 'handshake_failed', socket: '/tmp/codex.sock', reason: 'down' } },
+    })), { kind: 'spawn', label: '改用内置' })
+    assert.deepEqual(nodeSettings.providerRowAction(makeItem({
+      probe: { ...makeItem({}).probe, authentication: 'sign_in_required' },
+      readiness: signIn,
+    })), { kind: 'login', label: '登录' })
+    assert.deepEqual(nodeSettings.providerRowAction(makeItem({})), { kind: 'config', label: '配置' })
+  })
+
+  await t.test('usesMultiToolMode distinguishes single-AI simple mode from multi-tool and backup setups', () => {
+    const baseManager = { provider: 'codex' as const, workspace: '/project', model: '', reasoning_effort: null, backup: { automatic: false, candidates: [] } }
+    assert.equal(nodeSettings.usesMultiToolMode({ settings: { roots: [], manager: null }, providers: [makeItem({ roles: [] })] }), false)
+    assert.equal(nodeSettings.usesMultiToolMode({ settings: { roots: [], manager: baseManager }, providers: [makeItem({ roles: ['agent', 'execution'] })] }), false)
+    assert.equal(nodeSettings.usesMultiToolMode({ settings: { roots: [], manager: baseManager }, providers: [makeItem({ roles: ['agent'], supports: ['agent'] })] }), false)
+    assert.equal(nodeSettings.usesMultiToolMode({ settings: { roots: [], manager: baseManager }, providers: [makeItem({ roles: ['agent'] })] }), true)
+    assert.equal(nodeSettings.usesMultiToolMode({
+      settings: { roots: [], manager: baseManager },
+      providers: [makeItem({ provider: 'codex', roles: ['agent', 'execution'] }), makeItem({ provider: 'claude', roles: ['execution'] })],
+    }), true)
+    assert.equal(nodeSettings.usesMultiToolMode({
+      settings: { roots: [], manager: { ...baseManager, backup: { automatic: true, candidates: [{ provider: 'claude', model: 'sonnet', reasoning_effort: null }] } } },
+      providers: [makeItem({ roles: ['agent', 'execution'] })],
+    }), true)
+  })
+
+  await t.test('opening a provider drawer passes reference-stable values to useDrawerItem without re-render loops', async () => {
+    const codex = makeItem({ provider: 'codex', roles: ['agent', 'execution'] })
+    const initial: NodeSettingsResponse = {
+      settings: { roots: [], manager: { provider: 'codex', workspace: '/project', model: '', reasoning_effort: null, backup: { automatic: false, candidates: [] } } },
+      defaults: { workspace: '/project' }, readiness: { manager: null }, providers: [codex], display_paths: {}, suggested_roots: [],
     }
-    const response: NodeSettingsResponse = {
-      settings: { roots: [], manager: item.roles.includes('agent') ? { provider: 'codex', workspace: '/project', model: 'bot-model', reasoning_effort: null, backup: { automatic: false, candidates: [] } } : null },
-      defaults: { workspace: '/project' }, readiness: { manager: item.readiness }, providers: [item], display_paths: {}, suggested_roots: [],
-    }
-    const name = platform === 'web' ? 'ProviderCard' : 'ProviderRow'
-    const app = componentHarness(platform === 'web' ? '../devices/ai-settings.tsx' : '../../../../../apps/mobile/app/ai.tsx', {
+    const connection = { isCurrent: () => true, request: async () => initial }
+    let updates = 0
+    const lastSeen = new Map<number, unknown>()
+    let hookIndex = 0
+    const app = componentHarness('../devices/ai-settings.tsx', {
       '@vibeface/client/lib/node.ts': nodeSettings,
+      '@vibeface/client/identity/context.tsx': { useDevice: () => ({ ready: connection }) },
+      '@vibeface/client/workspace/context.tsx': { useWorkspace: () => ({ isCurrent: () => true, refresh: async () => {} }) },
       '@vibeface/client/identity/copy.ts': { deviceCopy },
       '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') },
-      '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'ListChecks' } } },
-      '@/components/arc/product-kit': kit,
-      '@/components/kit': kit,
-    }, {}, name)
-    const props = { item, response, first: true, busy: '', models: null, error: '' }
+      '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' }, folders: { label: '可用文件夹', icon: 'Folder' }, secret: { label: '密钥', icon: 'Key' } } },
+      '@vibeface/uiarc/drawer/drawer.tsx': {
+        Drawer: 'Drawer',
+        DrawerContent: 'DrawerContent',
+        useDrawerItem: <T,>(item: T | null): T | null => {
+          const slot = hookIndex++
+          const last = (lastSeen.get(slot) ?? null) as T | null
+          if (item !== null && item !== last) {
+            updates++
+            lastSeen.set(slot, item)
+            return item
+          }
+          return item ?? last
+        },
+      },
+    }, { window: { addEventListener() {}, removeEventListener() {} } })
+    const render = () => { hookIndex = 0; return app.render('AiSettings', {}) }
     try {
-      let elements = app.render(name, props)
-      if (platform === 'mobile') {
-        assert.equal(elements.some(({ props }) => props.label === '执行任务'), false, 'execution details start collapsed')
-        const expand = elements.find(({ type, props }) => (type === 'Pressable' || type === 'Button') && props.accessibilityRole === 'button')?.props.onPress
-        assert.ok(typeof expand === 'function')
-        expand()
-        elements = app.render(name, props)
-      }
-      const children = elements.at(-1)?.props.children
-      assert.ok(Array.isArray(children))
-      assert.equal(text(children[0]), `Codex${example.label}`, 'the row header shows the selected summary state')
-      const summary = text(children[2])
-      for (const reason of [signInText, modelText]) assert.equal(summary.includes(reason), example.reason === reason, 'the summary shows only its own reason')
-      assert.equal(elements.filter(({ props }) => props.value === item.setup?.command).length, example.setup ? 1 : 0, 'setup follows the selected readiness and enabled roles')
-      const execution = elements.find(({ props }) => props.label === '执行任务')
-      if (example.executionLabel === null) assert.equal(execution, undefined)
-      else {
-        assert.ok(execution)
-        assert.equal(text(execution), `执行模型：${example.executionLabel}${example.executionReason}`, 'execution details show the saved execution readiness independently')
-      }
+      render(); await settleComponent(); render()
+      const rowButton = render().find(({ type, props }) => type === 'button' && elementText(props.children).includes('Codex'))
+      assert.ok(rowButton && typeof rowButton.props.onClick === 'function')
+      ;(rowButton.props.onClick as () => void)()
+      const opened = render()
+      assert.ok(opened.some(({ type, props }) => type === 'DrawerContent' && props.title === 'Codex'))
+      const before = updates
+      render(); render(); render()
+      assert.equal(updates, before, 'repeated renders with an open drawer must not trigger reference-inequality updates')
     } finally { app.close() }
+  })
+
+  await t.test('effortLabel translates reasoning effort values into plain Chinese and parseProvider accepts workspace_missing', () => {
+    assert.equal(nodeSettings.effortLabel(null), '自动')
+    assert.equal(nodeSettings.effortLabel('low'), '低')
+    assert.equal(nodeSettings.effortLabel('xhigh'), '很高')
+    assert.equal(nodeSettings.effortLabel('max'), '最高')
+    const parsed = nodeSettings.parseProvider({ ...makeItem({ state: 'needs_setup' }), issues: [{ code: 'workspace_missing', path: '/missing/dir' }] })
+    assert.deepEqual(parsed.issues, [{ code: 'workspace_missing', path: '/missing/dir' }])
+    assert.equal(nodeSettings.providerIssueText('codex', parsed.issues[0]), 'Bot 运行目录不存在')
+  })
+
+  await t.test('providerGroups includes external system App Server even when local binary is missing', () => {
+    const systemCodex = makeItem({
+      provider: 'codex',
+      installed: false,
+      roles: [],
+      app_server: { mode: 'system', socket: '/tmp/codex.sock', link: { state: 'connected', socket: '/tmp/codex.sock', user_agent: 'codex' } },
+    })
+    const missingClaude = makeItem({ provider: 'claude', installed: false, roles: [] })
+    const grouped = nodeSettings.providerGroups([systemCodex, missingClaude])
+    assert.deepEqual(grouped.shown.map((item) => item.provider), ['codex'])
+    assert.deepEqual(grouped.folded.map((item) => item.provider), ['claude'])
+  })
+
+  await t.test('nodeAiOverview surfaces missing-binary problems for active primary providers', () => {
+    const missingCodex = makeItem({ provider: 'codex', installed: false, roles: ['agent', 'execution'], state: 'off' })
+    const overview = nodeSettings.nodeAiOverview({
+      settings: { roots: [], manager: { provider: 'codex', workspace: '/project', model: '', reasoning_effort: null, backup: { automatic: false, candidates: [] } } },
+      defaults: { workspace: '/project' },
+      readiness: { manager: null },
+      providers: [missingCodex],
+      display_paths: {},
+      suggested_roots: [],
+    })
+    assert.equal(overview.problem, '找不到 Codex 程序')
   })
 })
 
@@ -4577,8 +4668,8 @@ test('native Stack focus restores non-chat views while the chat route owns its a
   const stack = { Screen: 'Screen', Protected: 'Protected' }
   const app = componentHarness('../../../../../apps/mobile/app/_layout.tsx', {
     'expo-router': { Stack: stack, useRouter: () => ({}), usePathname: () => '/' }, 'react-native-safe-area-context': { useSafeAreaInsets: () => ({ bottom: 0 }) }, 'expo-linking': { useLinkingURL: () => null },
-    '@/data/live': { LiveWorkspace: 'LiveWorkspace', useLive: () => ({ setView: (view: string) => { views.push(view) } }), useWaiting: () => 0 },
-    '@/data/context': { useWorkspace: () => ({ session: { phase: 'ready' } }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({}) },
+    '@/data/live': { LiveWorkspace: 'LiveWorkspace', useLive: () => ({ setView: (view: string) => { views.push(view) } }), useSettingsAttention: () => ({ recovery: false, count: 0 }) },
+    '@/data/context': { useWorkspace: () => ({ session: { phase: 'ready' }, unread: {} }) }, '@vibeface/client/identity/context.tsx': { useDevice: () => ({}) },
     'uniwind': { useCSSVariable: () => ['white', 'black'] }, '@/lib/layout': { useWide: () => false }, 'react-native': { Platform: { OS: 'ios' }, View: 'View' },
   })
   try {

@@ -6,6 +6,7 @@ import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { waitingCopy } from "@vibeface/client/identity/copy.ts"
 import { webhookTestResult } from "@vibeface/client/lib/errors.ts"
 import { parseTriageSettings } from "@vibeface/client/workspace/model.ts"
+import { triageBudgetResetLine, triageBudgetUsageLine, triageEventQueueLine, triageUnknownEventsNote } from "@vibeface/client/workspace/labels.ts"
 import type { Outlet,TriageSettings as Settings } from "@vibeface/client/workspace/types.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { Input } from "@vibeface/uiarc/input/input.tsx"
@@ -113,10 +114,10 @@ export function TriageSettings() {
   return <>
     {header}
     <div role="status" aria-label="分诊状态" className="grid gap-1 px-4 py-3 text-sm text-secondary sm:ps-15">
-      <p className="tabular-nums">分诊今日已用 {settings.status.budget.used} / {settings.status.budget.limit} 次</p>
-      <p>{settings.status.budget.paused_reason ? "今日额度已用完，分诊暂停，" : "额度重置时间："}{new Date(settings.status.budget.retry_at_ms).toLocaleString("zh-CN")}{settings.status.budget.paused_reason ? "后恢复。" : "。"}</p>
-      <p>待审阅 {settings.status.pending_events} · 审阅中 {settings.status.inflight_events} · 待确认 {settings.status.unknown_events}</p>
-      {settings.status.unknown_events ? <p>结果待确认的事件不会自动重试。</p> : null}
+      <p className="tabular-nums">{triageBudgetUsageLine(settings.status.budget)}</p>
+      <p>{triageBudgetResetLine(settings.status.budget)}</p>
+      <p>{triageEventQueueLine(settings.status)}</p>
+      {settings.status.unknown_events ? <p>{triageUnknownEventsNote}</p> : null}
     </div>
     {connected ? <>
     <SettingsRow icon={MessageCircleQuestionMark} label="默认去向" stacked>

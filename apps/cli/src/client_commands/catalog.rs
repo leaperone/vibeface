@@ -203,6 +203,7 @@ nested_catalog!(workspace_command_tag, workspace_command_metadata, WorkspaceComm
     WorkspaceCommand::CreateTask { .. } => "CreateTask", "create_task", "{\"kind\":\"create_task\",\"task_id\":\"task-1\",\"owner_bot\":\"bot-1\",\"title\":\"Review\",\"request\":\"Review this change\",\"expected_result\":\"Findings\",\"source_events\":[],\"dependencies\":[],\"reply_only\":false}";
     WorkspaceCommand::ReviseTask { .. } => "ReviseTask", "revise_task", "{\"kind\":\"revise_task\",\"task_id\":\"task-1\",\"expected_revision\":1,\"request\":\"Review updated change\",\"expected_result\":\"Findings\",\"dependencies\":[]}";
     WorkspaceCommand::ControlTask { .. } => "ControlTask", "control_task", "{\"kind\":\"control_task\",\"task_id\":\"task-1\",\"expected_revision\":1,\"action\":\"stop\"}";
+    WorkspaceCommand::SetTaskGate { .. } => "SetTaskGate", "set_task_gate", "{\"kind\":\"set_task_gate\",\"task_id\":\"task-1\",\"expected_revision\":1,\"question_id\":\"q-1\"}";
     WorkspaceCommand::AssignTask { .. } => "AssignTask", "assign_task", "{\"kind\":\"assign_task\",\"task_id\":\"task-1\",\"expected_revision\":1,\"assignment_id\":\"assignment-1\",\"bot_id\":\"bot-1\",\"execution_node\":\"node-1\",\"bot_owner_epoch\":1,\"resource_roots\":[\"/workspace\"],\"automatic\":false}";
     WorkspaceCommand::AssignmentProgress { .. } => "AssignmentProgress", "assignment_progress", "{\"kind\":\"assignment_progress\",\"assignment_id\":\"assignment-1\",\"revision\":1,\"state\":\"accepted\"}";
 );

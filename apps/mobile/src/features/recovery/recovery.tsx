@@ -4,7 +4,7 @@ import * as Haptics from 'expo-haptics'
 import { ArchiveRestore, BellRing, CalendarClock, ChevronRight, CircleCheck, CircleMinus, CirclePlus, ClipboardPaste, Download, FileCheck, FileKey, FileWarning, Hand, Hourglass, KeyRound, Laptop, LifeBuoy, QrCode, Shield, ShieldAlert, ShieldCheck, ShieldX, X, type LucideIcon } from 'lucide-react-native'
 import { useEffect, useRef, useState } from 'react'
 import { Alert, Pressable, View } from 'react-native'
-import { Link } from 'expo-router'
+import { Link, useRouter } from 'expo-router'
 import { useDevice, useRecoveryCode } from '@vibeface/client/identity/context.tsx'
 import { passwordCopy, recoveryChanges, recoveryCopy, whenText } from '@vibeface/client/identity/copy.ts'
 import { entryAddress, messageOf, type ConnectionEntry } from '@vibeface/client/lib/node.ts'
@@ -20,6 +20,7 @@ import { Text } from '@/components/arc/text'
 import { Textarea } from '@/components/arc/textarea'
 import { deviceIcon } from '@/features/devices/device-icon'
 import { Scanner } from '@/features/devices/scanner'
+import { useWide } from '@/lib/layout'
 import { useRun } from '@/lib/use-run'
 import { defaultName, self } from '@/platform'
 import { privateFiles, type OwnedPickedFile } from '@/platform/files'
@@ -282,20 +283,35 @@ export function RecoveryPendingCard() {
   </ActionCard>
 }
 
-/** Above the chat while a recovery waits, as on the web: a managing phone sees it without going home, and one tap leads to 待处理 there. */
-export function RecoveryAlert({ top }: { top: number }) {
+/** Compact inline alert banner on home while a recovery waits; one tap leads to 设置 to stop or confirm it. */
+export function RecoveryBanner({ className }: { className?: string }) {
   const device = useDevice()
+  const router = useRouter()
+  const wide = useWide()
   const pending = device.pendingRecovery
   if (!pending) return null
+  const openSettings = () => {
+    if (wide) {
+      router.replace('/settings')
+      return
+    }
+    if (router.canDismiss()) router.dismissAll()
+    router.replace({ pathname: '/settings', params: { tab: '1' } })
+  }
+  return <Pressable accessibilityRole="link" onPress={openSettings} className={`min-h-11 flex-row items-center gap-2.5 rounded-panel border border-danger-border bg-surface py-1.5 ps-3 pe-2 active:bg-surface-muted ${className ?? ''}`}>
+    <Icon as={ShieldAlert} className="size-5 text-danger" />
+    <Text numberOfLines={1} className="min-w-0 flex-1 font-medium">{recoveryCopy.pending}</Text>
+    <Text className="text-sm text-danger" style={{ fontVariant: ['tabular-nums'] }}>{recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset)}</Text>
+    <Icon as={ChevronRight} className="size-4 text-muted" />
+  </Pressable>
+}
+
+/** Above the chat while a recovery waits: a managing phone sees it without going to 设置, and one tap leads there. */
+export function RecoveryAlert({ top }: { top: number }) {
+  const device = useDevice()
+  if (!device.pendingRecovery) return null
   return <View pointerEvents="box-none" className="absolute inset-x-0 w-full max-w-3xl self-center px-4" style={{ top: top + 8 }}>
-    <Link href="/" asChild>
-      <Pressable accessibilityRole="link" className="min-h-11 flex-row items-center gap-2.5 rounded-panel border border-danger-border bg-surface py-1.5 ps-1.5 pe-3  active:bg-surface-muted">
-        <Icon as={ShieldAlert} className="size-5 text-danger" />
-        <Text numberOfLines={1} className="min-w-0 flex-1 font-medium">{recoveryCopy.pending}</Text>
-        <Text className="text-sm text-danger" style={{ fontVariant: ['tabular-nums'] }}>{recoveryCopy.effectiveIn(pending.effective_at_ms - device.nodeClockOffset)}</Text>
-        <Icon as={ChevronRight} className="size-4 text-muted" />
-      </Pressable>
-    </Link>
+    <RecoveryBanner />
   </View>
 }
 

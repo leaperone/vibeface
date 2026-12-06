@@ -777,6 +777,7 @@ mod tests {
             (WireProvider::Claude, Provider::Claude),
             (WireProvider::Pi, Provider::Pi),
             (WireProvider::Opencode, Provider::Opencode),
+            (WireProvider::Antigravity, Provider::Antigravity),
         ] {
             assert_eq!(Provider::from(wire), internal);
             assert_eq!(WireProvider::from(internal), wire);

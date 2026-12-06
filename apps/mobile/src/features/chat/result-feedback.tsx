@@ -1,7 +1,7 @@
 import { Link } from 'expo-router'
 import { useRef,useState } from 'react'
 import { View } from 'react-native'
-import { feedbackLabel,feedbackMessage,feedbackReference,validFeedbackSource,type FeedbackSource } from '@vibeface/client/workspace/feedback.ts'
+import { feedbackDraftKeptError,feedbackLabel,feedbackMessage,feedbackReference,feedbackSavedStatus,validFeedbackSource,type FeedbackSource } from '@vibeface/client/workspace/feedback.ts'
 import { ErrorText,useAction } from '@/components/action'
 import { Button } from '@/components/arc/button'
 import { Input } from '@/components/arc/input'
@@ -28,7 +28,7 @@ export function ResultFeedback({ source, conversationId }: { source: FeedbackSou
       try {
         let messageId: string | null = null
         const recorded = await workspace.sendMessage(feedbackMessage(draft.source, draft.conversationId, draft.text), [], undefined, { target: { kind: 'bot_main', bot_id: draft.botId }, intent: 'continue', conversation_id: draft.conversationId, onSaved: input => { if (input.conversation_id === draft.conversationId && input.target.kind === 'bot_main' && input.target.bot_id === draft.botId && input.message_id) messageId = input.message_id } })
-        if (!recorded) throw new Error('反馈尚未保存，草稿已保留。')
+        if (!recorded) throw new Error(feedbackDraftKeptError)
         setSaved({ ...draft, messageId }); setDraft(null)
       } finally { sending.current = false }
     })
@@ -43,6 +43,6 @@ export function ResultFeedback({ source, conversationId }: { source: FeedbackSou
       <View className="flex-row flex-wrap gap-2"><Button disabled={!workspace.canSaveMessages || action.busy !== null || changed || !draft.text.trim()} onPress={save}><Text>{action.busy ? '正在保存反馈…' : '发送反馈到主聊天'}</Text></Button><Button variant="ghost" disabled={action.busy !== null} onPress={() => { setDraft(null); action.clear() }}><Text>取消反馈</Text></Button></View>
     </View>}
     <ErrorText error={action.error} />
-    {saved ? <View accessibilityLiveRegion="polite" className="gap-1"><Text className="text-sm text-muted">{saved.messageId ? `反馈已保存在 ${saved.botName} 的主聊天，送达状态请查看原消息。` : `反馈已保存，但未取得消息位置；请打开 ${saved.botName} 的主聊天查看是否送达。`}</Text><Link href={{ pathname: '/b/[botId]', params: { botId: saved.botId, ...(saved.messageId ? { message: saved.messageId } : {}) } }} asChild><Button variant="ghost" className="self-start"><Text>{saved.messageId ? '查看反馈消息' : '打开主聊天'}</Text></Button></Link>{saved.source.kind === 'task_result' ? <Link href={`/task/${saved.source.task_id}`} asChild><Button variant="ghost" className="self-start"><Text>返回原任务</Text></Button></Link> : null}</View> : null}
+    {saved ? <View accessibilityLiveRegion="polite" className="gap-1"><Text className="text-sm text-muted">{feedbackSavedStatus(saved.botName, saved.messageId)}</Text><Link href={{ pathname: '/b/[botId]', params: { botId: saved.botId, ...(saved.messageId ? { message: saved.messageId } : {}) } }} asChild><Button variant="ghost" className="self-start"><Text>{saved.messageId ? '查看反馈消息' : '打开主聊天'}</Text></Button></Link>{saved.source.kind === 'task_result' ? <Link href={`/task/${saved.source.task_id}`} asChild><Button variant="ghost" className="self-start"><Text>返回原任务</Text></Button></Link> : null}</View> : null}
   </View>
 }

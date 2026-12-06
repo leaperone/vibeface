@@ -137,6 +137,9 @@ impl Backend {
                     source_events,
                     dependencies: vec![],
                     reply_only: false,
+                    provider: None,
+                    model: None,
+                    cwd: None,
                 })
             } else {
                 None

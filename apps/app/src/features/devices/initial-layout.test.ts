@@ -65,7 +65,7 @@ test('device choices wait for directory, nodes and basic AI settings, then stay 
     directory.resolve(); await settle()
     assert.equal(render().props['aria-busy'], true)
     workspace.nodes = [{ device_id: 'computer', name: 'Computer' }]
-    const ai = elements(render()).find(element => element.type === 'AiSettings')
+    const ai = elements(render()).find(element => element.type === 'AiSummaryCard')
     assert.ok(ai)
     assert.equal(visible().some(element => element.type === 'Link'), false, 'mount settings to read them without moving visible choices')
     ai.props.onInitialRead()
@@ -121,13 +121,13 @@ test('connected editable devices reveal recovery without an AI callback when off
       const output = render()
       assert.equal(output.props['aria-busy'], outcome === 'online')
       if (outcome === 'online') {
-        assert.equal(elements(output, true).some(element => element.type === 'AiSettings'), false, 'a healthy current connection still waits for basic AI settings')
-        elements(output).find(element => element.type === 'AiSettings')?.props.onInitialRead()
+        assert.equal(elements(output, true).some(element => element.type === 'AiSummaryCard'), false, 'a healthy current connection still waits for basic AI settings')
+        elements(output).find(element => element.type === 'AiSummaryCard')?.props.onInitialRead()
       }
       const visible = elements(render(), true)
       assert.equal(render().props['aria-busy'], false)
       assert.equal(visible.filter(element => element.type === 'Link').length, 2)
-      assert.equal(visible.some(element => element.type === 'AiSettings'), true, 'AI errors and their retry actions remain in the visible content')
+      assert.equal(visible.some(element => element.type === 'AiSummaryCard'), true, 'AI errors and their retry actions remain in the visible content')
     } finally { app.close() }
   })
 })
@@ -140,10 +140,11 @@ test('AI first-read notification settles on success or failure, ignores an obsol
     const ready = { isCurrent: () => current, request: (method: string) => { calls.push(method); return method === 'node_settings' ? settings.promise : discovery.promise } }
     const app = component('./ai-settings.tsx', {
       '@/lib/glossary': { terms }, '@/lib/utils': { cn },
-      '@vibeface/client/identity/copy.ts': { deviceCopy: { appServer: {}, roles: { bot: {}, execution: {} } } },
+      '@vibeface/client/identity/copy.ts': { deviceCopy: { appServer: {}, roles: { bot: {}, execution: {} }, ai: {} } },
       '@vibeface/client/identity/context.tsx': { useDevice: () => ({ ready }) },
       '@vibeface/client/workspace/context.tsx': { useWorkspace: () => ({ isCurrent: () => true, refresh: async () => {} }) },
-      '@vibeface/client/lib/node.ts': { parseNodeSettings: (value: unknown) => value, providerGroups: () => ({ shown: [] }), folderSuggestions: () => [] },
+      '@vibeface/client/lib/node.ts': { parseNodeSettings: (value: unknown) => value, providerGroups: () => ({ shown: [], folded: [] }), folderSuggestions: () => [], usesMultiToolMode: () => false },
+      '@vibeface/uiarc/drawer/drawer.tsx': { Drawer: 'Drawer', DrawerContent: 'DrawerContent', useDrawerItem: (item: unknown) => item },
     })
     const render = () => app.render('AiSettings', { compact: true, onInitialRead: () => { notifications++ } })
     try {
