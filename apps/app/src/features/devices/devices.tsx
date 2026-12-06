@@ -130,7 +130,7 @@ export function DevicesPage({ joins = true }: { joins?: boolean }) {
         </div>
         <RoutedAction variant="ghost" to="/devices/$deviceId" params={{ deviceId: connected.id }} title="详细设置"><span className="max-sm:sr-only">详细设置</span><ChevronRight aria-hidden="true" /></RoutedAction>
       </header>
-      {canEdit ? <AiSummaryCard key={connected.id} deviceId={connected.id} onInitialRead={() => setSettingsRead({ connection: device.ready, deviceId: connected.id })} /> : <p className="px-1 text-sm text-secondary">{editOnManager(rows.filter((row) => row.admin).map((row) => row.name))}</p>}
+      {canEdit ? <AiSummaryCard key={connected.id} deviceId={connected.id} remote={Boolean(device.ready && !isLoopback(entryAddress(device.ready.entry)))} onInitialRead={() => setSettingsRead({ connection: device.ready, deviceId: connected.id })} /> : <p className="px-1 text-sm text-secondary">{editOnManager(rows.filter((row) => row.admin).map((row) => row.name))}</p>}
     </section> : null}
     {!rows.length ? device.directory ? <EmptyState icon={terms.myDevices.icon} title="还没有设备" /> : <div className="grid gap-2" aria-busy="true"><Skeleton className="h-14" /><Skeleton className="h-14" /><Skeleton className="h-14" /></div>
       : [{ title: "电脑", items: rows.filter((row) => row.kind === "node") }, { title: "手机与浏览器", items: rows.filter((row) => row.kind === "client") }].filter((group) => group.items.length).map((group) => <section key={group.title} className="grid gap-2">

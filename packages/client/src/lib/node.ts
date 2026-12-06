@@ -263,9 +263,9 @@ export function availability(item: Pick<ProviderStatus, 'app_server' | 'state' |
   return 'unverified'
 }
 
-/** Providers in use or on the device get a row; the others fold away until someone looks for one. */
+/** Providers in use, installed, or configured to connect to an external App Server get a row; others fold away. */
 export function providerGroups(providers: readonly ProviderStatus[]): { shown: ProviderStatus[]; folded: ProviderStatus[] } {
-  const shown = providers.filter((item) => item.installed || item.roles.length > 0)
+  const shown = providers.filter((item) => item.installed || item.roles.length > 0 || item.app_server?.mode === 'system')
   return { shown, folded: providers.filter((item) => !shown.includes(item)) }
 }
 
@@ -324,8 +324,8 @@ export function providerStatusSummary(item: ProviderStatus, subject: 'computer' 
   if (state === 'starting') return { state, label: '启动中', detail: '等待当前任务结束或服务启动' }
   if (state === 'missing') return { state, label: '未安装', detail: null }
   if (state === 'needs_setup') {
-    if (providerNeedsLogin(item)) return { state, label: '需登录', detail: item.provider === 'cursor' ? '需要在这台设备上登录 Cursor 订阅账户' : `需要在这台设备上登录 ${providerNames[item.provider]}` }
     if (issue?.code === 'env_missing') return { state, label: '缺密钥', detail: providerIssueText(item.provider, issue, subject) }
+    if (providerNeedsLogin(item)) return { state, label: '需登录', detail: item.provider === 'cursor' ? '需要在这台设备上登录 Cursor 订阅账户' : `需要在这台设备上登录 ${providerNames[item.provider]}` }
     if (issue) return { state, label: '需配置', detail: providerIssueText(item.provider, issue, subject) }
     const readiness = summaryReadiness(item)
     return { state, label: '需配置', detail: 'issue' in readiness ? probeIssueText(item.provider, readiness.issue) : null }
@@ -341,8 +341,13 @@ export function nodeAiOverview(response: NodeSettingsResponse, subject: 'compute
   const multiTool = usesMultiToolMode(response)
   const backupCount = manager?.backup.candidates.length ?? 0
   const activeProviders = response.providers.filter((item) => item.roles.length > 0)
-  const problemProvider = activeProviders.find((item) => availability(item) === 'needs_setup') ?? null
-  const problem = problemProvider ? providerStatusSummary(problemProvider, subject).detail : null
+  const problemProvider = activeProviders.find((item) => {
+    const state = availability(item)
+    return state === 'needs_setup' || state === 'missing'
+  }) ?? null
+  const problem = problemProvider
+    ? providerStatusSummary(problemProvider, subject).detail ?? `找不到 ${providerNames[problemProvider.provider]} 程序`
+    : null
   return { primary, executionProviders, multiTool, backupCount, folderCount: response.settings.roots.length, installedCount: response.providers.filter((item) => item.installed).length, problem }
 }
 

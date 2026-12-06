@@ -269,7 +269,7 @@ export const deviceCopy = {
     detectLabel: '自动检测',
     detectRunning: '正在检测本机 AI 工具…',
     detectDone: '检测完成，状态已更新。',
-    detectPartial: '部分工具未能完成检测，可展开对应工具查看。',
+    detectPartial: '部分工具未能完成检测，可打开对应配置重试。',
     disableLabel: '停用本节点 AI',
     configureLabel: '配置',
   },

@@ -2794,7 +2794,8 @@ test('opening AI settings connects only Cursor and retains focus until it can re
       render(); await settleComponent(); render(); render()
       const writes = () => calls.filter((call) => call.method === 'configure_provider')
       assert.equal(writes().length, 1, 'entering settings discovers Cursor once without clicking automatic connection')
-      const cached = render().find(({ props }) => props.item !== undefined && props.item?.provider === 'cursor')
+      const isProvider = (value: unknown, id: string) => Boolean(value && typeof value === 'object' && 'provider' in value && (value as { provider?: unknown }).provider === id)
+      const cached = render().find(({ props }) => isProvider(props.item, 'cursor'))
       assert.equal(render().find(({ type, props }) => type === 'Button' && elementText(props.children).includes('自动检测'))?.props['aria-busy'], true)
       assert.equal(nodeSettings.parseProvider(cached?.props.item).probe.authentication, 'sign_in_required', 'the CLI login command is already available during the old probe')
       focused(); focused()
@@ -2808,7 +2809,7 @@ test('opening AI settings connects only Cursor and retains focus until it can re
         assert.deepEqual(JSON.parse(JSON.stringify(replacementCalls)), [
           { method: 'node_settings' }, { method: 'configure_provider', params: { provider: 'cursor', connect_local: true } },
         ], 'the new connection gets only its own automatic check')
-        assert.equal(nodeSettings.parseProvider(render().find(({ props }) => props.item !== undefined && props.item?.provider === 'cursor')?.props.item).probe.authentication, 'authenticated')
+        assert.equal(nodeSettings.parseProvider(render().find(({ props }) => isProvider(props.item, 'cursor'))?.props.item).probe.authentication, 'authenticated')
         return
       }
       if (outcome === 'read-back' || unreadable) first.reject(new Error('client response timed out; outcome may be unknown'))
@@ -2861,7 +2862,7 @@ test('opening AI settings connects only Cursor and retains focus until it can re
       if (outcome === 'recheck-failed') second.reject(new Error('client response timed out; outcome may be unknown'))
       else second.resolve(signedIn)
       for (let turn = 0; turn < 3; turn++) { await settleComponent(); render() }
-      const card = render().find(({ props }) => props.item !== undefined && props.item?.provider === 'cursor')
+      const card = render().find(({ props }) => isProvider(props.item, 'cursor'))
       const status = nodeSettings.parseProvider(card?.props.item)
       assert.equal(status.probe.authentication, outcome === 'recheck-failed' ? 'sign_in_required' : 'authenticated')
       assert.deepEqual(status.roles, [])
@@ -2980,6 +2981,7 @@ test('onboarding saves the picked bot provider only on 下一步 and reads back 
       '@vibeface/client/identity/copy.ts': { deviceCopy },
       '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') },
       '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' } } },
+      '@vibeface/uiarc/drawer/drawer.tsx': { Drawer: 'Drawer', DrawerContent: 'DrawerContent', useDrawerItem: (item: unknown) => item },
     }, { window: { addEventListener() {}, removeEventListener() {} } })
     const render = () => app.render('AiSettings', { onboarding: true, onNext: () => { next++ } })
     const settle = async () => { for (let turn = 0; turn < 3; turn++) { await settleComponent(); render() } }
@@ -3071,6 +3073,7 @@ test('onboarding keeps the unasked Cursor check quiet unless only reading again 
       '@vibeface/client/identity/copy.ts': { deviceCopy },
       '@/lib/utils': { cn: (...names: unknown[]) => names.filter(Boolean).join(' ') },
       '@/lib/glossary': { terms: { bot: { icon: 'Bot' }, task: { icon: 'Tasks' } } },
+      '@vibeface/uiarc/drawer/drawer.tsx': { Drawer: 'Drawer', DrawerContent: 'DrawerContent', useDrawerItem: (item: unknown) => item },
     }, { window: { addEventListener() {}, removeEventListener() {} } })
     const render = () => app.render('AiSettings', { onboarding: true, onNext() {} })
     try {
@@ -3197,6 +3200,32 @@ test("provider status summary, multi-tool mode detection, effort labels, and wor
     const parsed = nodeSettings.parseProvider({ ...makeItem({ state: 'needs_setup' }), issues: [{ code: 'workspace_missing', path: '/missing/dir' }] })
     assert.deepEqual(parsed.issues, [{ code: 'workspace_missing', path: '/missing/dir' }])
     assert.equal(nodeSettings.providerIssueText('codex', parsed.issues[0]), 'Bot 运行目录不存在')
+  })
+
+  await t.test('providerGroups includes external system App Server even when local binary is missing', () => {
+    const systemCodex = makeItem({
+      provider: 'codex',
+      installed: false,
+      roles: [],
+      app_server: { mode: 'system', socket: '/tmp/codex.sock', link: { state: 'connected', socket: '/tmp/codex.sock', user_agent: 'codex' } },
+    })
+    const missingClaude = makeItem({ provider: 'claude', installed: false, roles: [] })
+    const grouped = nodeSettings.providerGroups([systemCodex, missingClaude])
+    assert.deepEqual(grouped.shown.map((item) => item.provider), ['codex'])
+    assert.deepEqual(grouped.folded.map((item) => item.provider), ['claude'])
+  })
+
+  await t.test('nodeAiOverview surfaces missing-binary problems for active primary providers', () => {
+    const missingCodex = makeItem({ provider: 'codex', installed: false, roles: ['agent', 'execution'], state: 'off' })
+    const overview = nodeSettings.nodeAiOverview({
+      settings: { roots: [], manager: { provider: 'codex', workspace: '/project', model: '', reasoning_effort: null, backup: { automatic: false, candidates: [] } } },
+      defaults: { workspace: '/project' },
+      readiness: { manager: null },
+      providers: [missingCodex],
+      display_paths: {},
+      suggested_roots: [],
+    })
+    assert.equal(overview.problem, '找不到 Codex 程序')
   })
 })
 
