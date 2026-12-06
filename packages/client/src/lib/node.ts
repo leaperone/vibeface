@@ -276,7 +276,9 @@ export function usesMultiToolMode(response: Pick<NodeSettingsResponse, 'settings
   if (manager && manager.backup.candidates.length > 0) return true
   if (execution.length > 1) return true
   if (!manager) return execution.length > 0
-  return execution.length !== 1 || execution[0].provider !== manager.provider
+  const managerProvider = response.providers.find((item) => item.provider === manager.provider)
+  const expectsExecution = managerProvider?.supports.includes('execution') ?? true
+  return expectsExecution ? execution.length !== 1 || execution[0].provider !== manager.provider : execution.length > 0
 }
 
 const keyServices: Record<string, string> = { OPENAI_API_KEY: 'OpenAI', ANTHROPIC_API_KEY: 'Anthropic', GEMINI_API_KEY: 'Gemini' }
@@ -285,7 +287,7 @@ export const providerKeyName = (name: string) => keyServices[name] ? `${keyServi
 
 const effortLabels: Record<string, string> = { none: '关闭', off: '关闭', minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高' }
 /** Human-readable label for a reasoning effort level. */
-export const effortLabel = (effort: string | null) => !effort ? '自动（由 AI 服务决定）' : effortLabels[effort] ?? effort
+export const effortLabel = (effort: string | null) => !effort ? '自动' : effortLabels[effort] ?? effort
 
 export function providerIssueText(provider: ProviderId, issue: ProviderIssue, subject: 'computer' | 'node' = 'computer'): string {
   const name = providerNames[provider]
@@ -316,21 +318,32 @@ export function providerPrimaryIssue(item: ProviderStatus): ProviderIssue | unde
 
 export const providerNeedsLogin = (item: ProviderStatus) => Boolean(item.setup && item.probe.authentication === 'sign_in_required')
 
-/** One concise status badge and optional single-line detail for a provider row. */
+/** One concise 2–3 char status badge and optional short detail for a provider row. */
 export function providerStatusSummary(item: ProviderStatus, subject: 'computer' | 'node' = 'computer'): { state: Availability; label: string; detail: string | null } {
   const state = availability(item)
   const issue = providerPrimaryIssue(item)
-  if (state === 'ready') return { state, label: '已就绪', detail: null }
-  if (state === 'starting') return { state, label: '启动中', detail: '等待当前任务结束或服务启动' }
+  if (state === 'ready') return { state, label: '就绪', detail: null }
+  if (state === 'starting') return { state, label: '启动中', detail: '等待服务启动' }
   if (state === 'missing') return { state, label: '未安装', detail: null }
   if (state === 'needs_setup') {
     if (issue?.code === 'env_missing') return { state, label: '缺密钥', detail: providerIssueText(item.provider, issue, subject) }
-    if (providerNeedsLogin(item)) return { state, label: '需登录', detail: item.provider === 'cursor' ? '需要在这台设备上登录 Cursor 订阅账户' : `需要在这台设备上登录 ${providerNames[item.provider]}` }
+    if (providerNeedsLogin(item)) return { state, label: '需登录', detail: item.provider === 'cursor' ? '需登录 Cursor 订阅' : `需登录 ${providerNames[item.provider]}` }
     if (issue) return { state, label: '需配置', detail: providerIssueText(item.provider, issue, subject) }
     const readiness = summaryReadiness(item)
     return { state, label: '需配置', detail: 'issue' in readiness ? probeIssueText(item.provider, readiness.issue) : null }
   }
-  return { state, label: '可直接使用', detail: null }
+  return { state, label: '可用', detail: null }
+}
+
+/** State-driven single row action (OpenBot pattern): surfaces the one action that unblocks this provider. */
+export function providerRowAction(item: ProviderStatus): { kind: 'key' | 'login' | 'spawn' | 'config'; label: string } {
+  const issue = providerPrimaryIssue(item)
+  if (issue?.code === 'env_missing') return { kind: 'key', label: '填密钥' }
+  if (providerNeedsLogin(item)) return { kind: 'login', label: '登录' }
+  if ((issue?.code === 'app_server_not_found' || issue?.code === 'app_server_unreachable') && item.app_server?.mode === 'system') {
+    return { kind: 'spawn', label: '改用内置' }
+  }
+  return { kind: 'config', label: '配置' }
 }
 
 /** High-level summary of a node's Bot and Execution configuration for device overview cards. */

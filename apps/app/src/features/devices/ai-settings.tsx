@@ -22,13 +22,13 @@ import {
   probeIssueText,
   providerGroups,
   providerIds,
-  providerIssueText,
   providerKeyName,
   providerNames,
   providerNeedsLogin,
   providerObservationLabels,
   providerObservationStates,
   providerPrimaryIssue,
+  providerRowAction,
   providerStatusSummary,
   usesMultiToolMode,
   type AppServer,
@@ -81,14 +81,13 @@ import {
   Plus,
   Power,
   RotateCw,
-  SlidersHorizontal,
   SquareTerminal,
   Trash2,
   Unplug,
   X,
   type LucideIcon,
 } from "lucide-react"
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ComponentProps } from "react"
 
 const docs = "https://github.com/leaperone/vibeface/blob/main/packages/docs/"
 export const providerIcons: Record<ProviderId, LucideIcon> = {
@@ -134,24 +133,16 @@ type Change = ProviderChange
 type Failure = { at: ProviderId | "roots" | null; cause: unknown; connect?: true }
 
 const whereLabel = (subject: Subject) => (subject === "node" ? "这个节点" : "这台电脑")
+const otherModel = "\u0000other"
+const disablePrimaryValue = "\u0000disable"
 
 function ProviderStatusBadge({ item, subject = "computer" }: { item: ProviderStatus; subject?: Subject }) {
   const summary = providerStatusSummary(item, subject)
   const meta = availabilityMeta[summary.state]
-  return <StatusPill tone={meta.tone} icon={meta.icon} className={cn("shrink-0", summary.state === "starting" && "[&_svg]:animate-spin")}>{summary.label}</StatusPill>
-}
-
-function RadioIndicator({ checked }: { checked: boolean }) {
   return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "grid size-5 shrink-0 place-items-center rounded-pill border transition-colors",
-        checked ? "border-accent bg-accent" : "border-strong bg-surface",
-      )}
-    >
-      {checked ? <span className="size-2 rounded-pill bg-accent-foreground" /> : null}
-    </span>
+    <StatusPill tone={meta.tone} icon={meta.icon} className={cn("shrink-0", summary.state === "starting" && "[&_svg]:animate-spin")}>
+      {summary.label}
+    </StatusPill>
   )
 }
 
@@ -159,10 +150,10 @@ function LinkLine({ link, prefix = "" }: { link: AppServerLink; prefix?: string 
   const [tone, Icon, label] = {
     connected: ["text-success", CircleCheck, "已连接"],
     starting: ["text-secondary", LoaderCircle, "连接中"],
-    off: ["text-secondary", Power, "未用于执行任务"],
+    off: ["text-secondary", Power, "未启用"],
     not_found: ["text-warning", CircleAlert, "未找到"],
     handshake_failed: ["text-warning", CircleAlert, "连不上"],
-    launch_failed: ["text-warning", CircleAlert, "没能启动"],
+    launch_failed: ["text-warning", CircleAlert, "未启动"],
   }[link.state] as [string, LucideIcon, string]
   return (
     <span role="status" className={cn("flex min-w-0 items-center gap-1.5 text-sm", tone)}>
@@ -193,8 +184,8 @@ function PathInput({ saved, display, value, className, ...props }: ComponentProp
 const placeholders = { socket: "本地连接文件的绝对路径" }
 
 /**
- * Compact overview card for `/devices`: shows the connected node's active AI and folder count at a glance
- * and routes full configuration to `/devices/$deviceId` so there is only one authoritative settings surface.
+ * Compact overview card for `/devices`: shows the connected node's primary AI & folders at a glance
+ * and opens `/devices/$deviceId` as the single authoritative configuration page.
  */
 export function AiSummaryCard({
   deviceId,
@@ -260,7 +251,7 @@ export function AiSummaryCard({
           <div className="grid min-w-0 gap-0.5">
             <div className="flex flex-wrap items-center gap-2">
               <span className="truncate font-medium">
-                {overview.primary ? providerNames[overview.primary.provider] : "尚未选择主力 AI"}
+                {overview.primary ? providerNames[overview.primary.provider] : "未选主力 AI"}
               </span>
               {overview.primary ? <ProviderStatusBadge item={overview.primary} subject={subject} /> : null}
             </div>
@@ -268,26 +259,26 @@ export function AiSummaryCard({
               {overview.primary
                 ? overview.multiTool
                   ? [
-                      `对话协调：${providerNames[overview.primary.provider]}`,
-                      execNames ? `执行工具：${execNames}` : "未开启执行工具",
-                      overview.backupCount ? `${overview.backupCount} 个备用模型` : null,
+                      execNames ? `执行：${execNames}` : "未开执行",
+                      overview.backupCount ? `${overview.backupCount} 个备用` : null,
+                      `${overview.folderCount} 个目录`,
                     ].filter(Boolean).join(" · ")
-                  : `对话协调与任务执行 · ${overview.folderCount ? `已授权 ${overview.folderCount} 个文件夹` : "尚未添加项目文件夹"}`
+                  : `已授权 ${overview.folderCount} 个项目目录`
                 : overview.installedCount
-                  ? `检测到 ${overview.installedCount} 个 AI 工具，选择 1 个即可开始使用`
-                  : "未检测到已安装的 AI 工具，可前往配置或查看安装说明"}
+                  ? `已检测到 ${overview.installedCount} 个 AI 工具`
+                  : "未检测到 AI 工具"}
             </p>
           </div>
         </div>
-        <RoutedAction variant={overview.primary ? "secondary" : "primary"} to="/devices/$deviceId" params={{ deviceId }} disabled={busy}>
-          {overview.primary ? "配置 AI 与文件夹" : "立即配置"}
+        <RoutedAction variant="secondary" to="/devices/$deviceId" params={{ deviceId }} disabled={busy}>
+          {overview.primary ? deviceCopy.ai.configureLabel : "设置"}
           <ChevronRight aria-hidden="true" />
         </RoutedAction>
       </div>
       {overview.problem ? (
         <p className="flex min-w-0 items-center gap-2 text-sm text-warning">
           <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
-          <span className="min-w-0">{overview.problem}</span>
+          <span className="min-w-0 truncate">{overview.problem}</span>
         </p>
       ) : null}
     </div>
@@ -295,11 +286,10 @@ export function AiSummaryCard({
 }
 
 /**
- * Full Node Bot & Execution settings:
- * - Default Simple Mode: choose 1 primary AI for both Bot replies and task execution, tune model/effort inline, pick folders.
- * - Optional Multi-Tool & Backup Mode: split Bot coordinator (with backup models) from multiple execution tools.
- * - Flat Arc Drawer for per-provider auth, custom endpoints, API keys, and folded diagnostics/advanced settings.
- * - Onboarding Step 4 mode preserves all write-reconciliation and unasked-check safety invariants.
+ * Node Bot & Execution settings following OpenBot + Orca + Arc patterns:
+ * - Top compact group: Primary AI selector + instant-save Model & Effort + optional Backup Models (multi-tool).
+ * - Single authoritative AI tools list: every provider appears ONCE (status pill + state-driven action, or execution Switch in multi-tool mode).
+ * - Tapping any tool opens one flat Arc Drawer for login step rail, API keys, execution model, custom endpoint, and folded advanced settings.
  */
 export function AiSettings({
   onboarding = false,
@@ -320,6 +310,7 @@ export function AiSettings({
   const [busy, setBusyState] = useState("")
   const busyRef = useRef("")
   const batchLockRef = useRef(false)
+  const batchTokenRef = useRef(0)
   const setBusy = (next: string) => {
     busyRef.current = next
     setBusyState(next)
@@ -339,13 +330,14 @@ export function AiSettings({
   const [confirmDisable, setConfirmDisable] = useState(false)
   const [drawerState, setDrawerState] = useState<{ provider: ProviderId; advanced: boolean } | null>(null)
   const openDrawer = (provider: ProviderId, advanced = false) => setDrawerState({ provider, advanced })
-  const [askedCodexRole, setAskedCodexRole] = useState<"bot" | "execution" | null>(null)
 
-  // Always run hooks unconditionally above any early return (Rules of Hooks).
+  // Always call hooks unconditionally above any early return (Rules of Hooks),
+  // passing reference-stable values to useDrawerItem so it never loops on object identity.
   const activeDrawerItem = drawerState && response
     ? response.providers.find((item) => item.provider === drawerState.provider) ?? null
     : null
-  const renderedDrawer = useDrawerItem(activeDrawerItem ? { item: activeDrawerItem, advanced: drawerState?.advanced ?? false } : null)
+  const renderedDrawerItem = useDrawerItem(activeDrawerItem)
+  const renderedDrawerState = useDrawerItem(drawerState)
 
   const subject: Subject = targetName ? "node" : "computer"
 
@@ -372,7 +364,7 @@ export function AiSettings({
       return true
     } catch (cause) {
       if (owner === sequence.current && connection.isCurrent()) setError({ at, cause })
-      if (reconcileOnError && connection.isCurrent()) {
+      if (owner === sequence.current && reconcileOnError && connection.isCurrent()) {
         await reconcileAfterFailure()
       }
       return false
@@ -394,7 +386,7 @@ export function AiSettings({
       setNeedsRead(false)
       return true
     } catch {
-      /* keep the error shown */
+      /* keep shown error */
     }
     return false
   }
@@ -414,6 +406,7 @@ export function AiSettings({
   useEffect(() => {
     let active = true
     pendingFocus.current = null
+    batchTokenRef.current += 1
     batchLockRef.current = false
     setResponse(null)
     setLocalResult("")
@@ -471,7 +464,7 @@ export function AiSettings({
     setError(null)
     try {
       const status = parseProvider(await connection.request("provider_probe", { provider }))
-      if (status.provider !== provider) throw new Error("检查结果来自另一个 AI 服务，请重新读取。")
+      if (status.provider !== provider) throw new Error("检查结果不匹配，重新读取后再试。")
       if (owner === sequence.current && connection.isCurrent()) {
         setResponse((previous) => previous ? { ...previous, providers: previous.providers.map((item) => item.provider === provider ? status : item) } : previous)
         if (workspace.isCurrent()) await workspace.refresh().catch(() => {})
@@ -504,7 +497,7 @@ export function AiSettings({
           reconciled = true
         } catch (cause) {
           if (owner !== sequence.current || !connection.isCurrent()) return
-          failures.push(`${providerNames[provider]}：${messageOf(cause, "自动检测")}`)
+          failures.push(`${providerNames[provider]}：${messageOf(cause, "检测")}`)
           reconciled = await reconcile()
         }
       }
@@ -528,8 +521,7 @@ export function AiSettings({
     }
     if (!response || needsRead || (busyRef.current && busyRef.current !== "load")) return
     if (!item.roles.includes("agent")) {
-      if (!(await call(`${item.provider}:bot`, item.provider, "configure_provider", { provider: item.provider, ...botOnChange(response, item) }))) {
-        await reconcileAfterFailure()
+      if (!(await call(`${item.provider}:bot`, item.provider, "configure_provider", { provider: item.provider, ...botOnChange(response, item) }, { reconcileOnError: true }))) {
         return
       }
       if (workspace.isCurrent()) void workspace.refresh().catch(() => {})
@@ -556,14 +548,15 @@ export function AiSettings({
     return () => clearTimeout(timer)
   }, [response, busy])
 
-  /** Simple mode: pick ONE primary AI for both Bot replies and task execution, holding batch lock across steps. */
+  /** Simple mode: pick ONE primary AI for both Bot and Execution, clearing sole previous execution tool under one batch lock. */
   async function selectSimplePrimary(target: ProviderStatus) {
-    if (!response || busyRef.current || batchLockRef.current || needsRead) return
+    const connection = ready
+    if (!connection?.isCurrent() || !response || busyRef.current || batchLockRef.current || needsRead) return
     const previous = response.settings.manager?.provider
     const alreadySimple = previous === target.provider && (!target.supports.includes("execution") || target.roles.includes("execution"))
     if (alreadySimple) return
     setConfirmDisable(false)
-    if (target.provider === "codex") setAskedCodexRole("bot")
+    const token = ++batchTokenRef.current
     batchLockRef.current = true
     try {
       const ok = await call(
@@ -577,6 +570,7 @@ export function AiSettings({
         },
         { keepLock: true },
       )
+      if (!connection.isCurrent() || batchTokenRef.current !== token) return
       if (!ok) {
         await reconcileAfterFailure()
         return
@@ -585,6 +579,7 @@ export function AiSettings({
         const prevItem = response.providers.find((item) => item.provider === previous)
         if (prevItem?.roles.includes("execution")) {
           const cleared = await call(`${previous}:execution`, previous, "configure_provider", { provider: previous, execution: false }, { keepLock: true })
+          if (!connection.isCurrent() || batchTokenRef.current !== token) return
           if (!cleared) {
             await reconcileAfterFailure()
             return
@@ -592,20 +587,24 @@ export function AiSettings({
         }
       }
       setBusy("")
-      toast(`已切换主力 AI 为 ${providerNames[target.provider]}`, { tone: "success" })
+      toast(`已切换为 ${providerNames[target.provider]}`, { tone: "success" })
     } finally {
-      batchLockRef.current = false
-      if (busyRef.current && busyRef.current !== "reconcile") setBusy("")
+      if (connection.isCurrent() && batchTokenRef.current === token) {
+        batchLockRef.current = false
+        if (busyRef.current && busyRef.current !== "reconcile") setBusy("")
+      }
     }
   }
 
-  /** Collapse back from Multi-Tool mode to Simple Mode: keep current primary AI for both Bot and Execution, clear extras & backup. */
+  /** Collapse Multi-Tool back to Simple Mode cleanly: keep primary for Bot+Execution, clear extra execution tools & backup models. */
   async function simplifyToPrimary() {
-    if (!response || busyRef.current || batchLockRef.current || needsRead) return
+    const connection = ready
+    if (!connection?.isCurrent() || !response || busyRef.current || batchLockRef.current || needsRead) return
     const manager = response.settings.manager
     const activeExec = response.providers.filter((item) => item.roles.includes("execution"))
     const keep = manager?.provider ?? activeExec[0]?.provider ?? null
     setConfirmSimplify(false)
+    const token = ++batchTokenRef.current
     batchLockRef.current = true
     try {
       if (keep) {
@@ -622,6 +621,7 @@ export function AiSettings({
             },
             { keepLock: true },
           )
+          if (!connection.isCurrent() || batchTokenRef.current !== token) return
           if (!ok) {
             await reconcileAfterFailure()
             return
@@ -630,6 +630,7 @@ export function AiSettings({
         for (const extra of activeExec) {
           if (extra.provider !== keep) {
             const ok = await call(`${extra.provider}:execution`, extra.provider, "configure_provider", { provider: extra.provider, execution: false }, { keepLock: true })
+            if (!connection.isCurrent() || batchTokenRef.current !== token) return
             if (!ok) {
               await reconcileAfterFailure()
               return
@@ -647,6 +648,7 @@ export function AiSettings({
             },
             { keepLock: true },
           )
+          if (!connection.isCurrent() || batchTokenRef.current !== token) return
           if (!ok) {
             await reconcileAfterFailure()
             return
@@ -655,22 +657,27 @@ export function AiSettings({
       }
       setBusy("")
       setForceMultiTool(false)
-      toast("已切回极简模式", { tone: "success" })
+      toast("已切回单 AI", { tone: "success" })
     } finally {
-      batchLockRef.current = false
-      if (busyRef.current && busyRef.current !== "reconcile") setBusy("")
+      if (connection.isCurrent() && batchTokenRef.current === token) {
+        batchLockRef.current = false
+        if (busyRef.current && busyRef.current !== "reconcile") setBusy("")
+      }
     }
   }
 
   /** Disable all active AI uses on this node cleanly under one batch lock. */
   async function disableAllAi() {
-    if (!response || busyRef.current || batchLockRef.current || needsRead) return
+    const connection = ready
+    if (!connection?.isCurrent() || !response || busyRef.current || batchLockRef.current || needsRead) return
     setConfirmDisable(false)
     const manager = response.settings.manager
+    const token = ++batchTokenRef.current
     batchLockRef.current = true
     try {
       if (manager) {
         const ok = await call(`${manager.provider}:bot`, manager.provider, "configure_provider", { provider: manager.provider, bot: false }, { keepLock: true })
+        if (!connection.isCurrent() || batchTokenRef.current !== token) return
         if (!ok) {
           await reconcileAfterFailure()
           return
@@ -679,6 +686,7 @@ export function AiSettings({
       for (const item of response.providers) {
         if (item.roles.includes("execution")) {
           const ok = await call(`${item.provider}:execution`, item.provider, "configure_provider", { provider: item.provider, execution: false }, { keepLock: true })
+          if (!connection.isCurrent() || batchTokenRef.current !== token) return
           if (!ok) {
             await reconcileAfterFailure()
             return
@@ -686,10 +694,12 @@ export function AiSettings({
         }
       }
       setBusy("")
-      toast("已停用本节点 AI", { tone: "success" })
+      toast("已停用", { tone: "success" })
     } finally {
-      batchLockRef.current = false
-      if (busyRef.current && busyRef.current !== "reconcile") setBusy("")
+      if (connection.isCurrent() && batchTokenRef.current === token) {
+        batchLockRef.current = false
+        if (busyRef.current && busyRef.current !== "reconcile") setBusy("")
+      }
     }
   }
 
@@ -707,13 +717,13 @@ export function AiSettings({
     const shownError = needsRead ? error : error?.connect || (chosen && error?.at === chosen.provider) ? null : error
     const again = !response ? "重试" : needsRead ? "重新读取" : null
     const blocked = rereading
-      ? "正在重新检测这台电脑的 AI 工具"
+      ? "正在检测本机 AI 工具"
       : !response && error
         ? "重试后才能选择"
         : needsRead
           ? "重新读取后才能继续"
           : !response
-            ? "正在检测这台电脑的 AI 工具"
+            ? "正在检测本机 AI 工具"
             : saving
               ? `正在启用 ${providerNames[saving.provider]}`
               : busy === "reconcile"
@@ -735,29 +745,27 @@ export function AiSettings({
           <div className="grid gap-3">
             <p role="status" className="text-sm text-secondary">
               {rereading
-                ? "正在重新检测这台电脑的 AI 工具"
-                : `${reread === "done" && !shownError ? "检测完成，仍未找到已安装的 AI 工具。" : "这台电脑上还没找到已安装的 AI 工具。"}装好 Codex、Claude Code、Cursor 或 Antigravity 后，再检测一次。`}
+                ? "正在检测本机 AI 工具"
+                : `${reread === "done" && !shownError ? "仍未找到 AI 工具。" : "未找到 AI 工具。"}装好 Codex、Claude Code、Cursor 或 Antigravity 后重试。`}
             </p>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
               <Button type="button" variant="secondary" disabled={busy !== ""} aria-busy={busy !== "" || undefined} onClick={readAgain}>
-                <BusyIcon busy={busy === "load" || busy === "connect_local"} icon={RotateCw} />再检测一次
+                <BusyIcon busy={busy === "load" || busy === "connect_local"} icon={RotateCw} />重测
               </Button>
               <a className="hit-area relative text-sm font-medium text-foreground underline underline-offset-4" href={docs + "node.md#配置管理-agent"} target="_blank" rel="noopener noreferrer">
-                查看安装说明
+                安装指南
               </a>
             </div>
             {shownError ? <InlineError error={shownError.cause} /> : null}
           </div>
         ) : (
           <>
-            <p className="text-sm text-secondary">
-              选 1 个主力 AI，负责在这台电脑上回复 Bot 消息并执行任务。之后随时可以在「设置 → 我的设备」切换或开启多工具协作。
-            </p>
+            <p className="text-sm text-secondary">选 1 个主力 AI 负责回复与执行，之后可随时调整。</p>
             <div className="grid gap-3">
               {options ? (
                 <fieldset role="none" disabled={writing} className="min-w-0">
                   <RadioGroup
-                    label="这台电脑上的 AI 工具"
+                    label="本机 AI 工具"
                     value={picked?.provider ?? ""}
                     options={options.map((item) => ({
                       value: item.provider,
@@ -809,37 +817,202 @@ export function AiSettings({
   if (!response) {
     return error
       ? <InlineError error={error.cause} action={{ label: "重试", onClick: () => void load() }} />
-      : <div className="grid gap-2"><Skeleton className="h-14" /><Skeleton className="h-24" /></div>
+      : <div className="grid gap-2"><Skeleton className="h-24" /><Skeleton className="h-32" /></div>
   }
 
   const { roots, manager } = response.settings
   const { shown, folded } = providerGroups(response.providers)
+  const agentOptions = shown.filter((item) => item.supports.includes("agent"))
   const multiToolActive = usesMultiToolMode(response)
   const showMultiTool = multiToolActive || forceMultiTool
   const selectedPrimary = manager ? response.providers.find((item) => item.provider === manager.provider) ?? null : null
   const writeDisabled = busy !== "" || needsRead
   const providerChange = (provider: ProviderId, key: string, value: Omit<Change, "provider">) =>
     call(`${provider}:${key}`, provider, "configure_provider", { provider, ...value }, { reconcileOnError: true })
-  const saveManager = (provider: ProviderId, next: ManagerSettings) =>
+  const saveManager = (provider: ProviderId, next: ManagerSettings, message = "已保存") =>
     call(`${provider}:bot_details`, provider, "configure_node", { roots, manager: next }, { reconcileOnError: true }).then((ok) => {
-      if (ok) toast("已保存设置", { tone: "success" })
+      if (ok && message) toast(message, { tone: "success" })
       return ok
     })
 
+  const selectCoordinator = (target: ProviderStatus) => {
+    setConfirmDisable(false)
+    if (showMultiTool) {
+      if (manager?.provider === target.provider) return
+      void providerChange(target.provider, "bot", botOnChange(response, target)).then((ok) => {
+        if (ok) toast(`对话协调已切换为 ${providerNames[target.provider]}`, { tone: "success" })
+      })
+    } else {
+      void selectSimplePrimary(target)
+    }
+  }
+
+  const primarySummary = selectedPrimary ? providerStatusSummary(selectedPrimary, subject) : null
+  const primaryAction = selectedPrimary ? providerRowAction(selectedPrimary) : null
+  const primaryError = selectedPrimary && error?.at === selectedPrimary.provider ? error.cause : null
+  const primaryCodexMissing = selectedPrimary?.provider === "codex" && (primaryError as { code?: unknown } | null)?.code === "codex_missing"
+
   return (
     <div className="grid gap-6">
-      {/* Top detection bar */}
-      <div className="grid min-w-0 gap-2 px-1">
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-          <div className="grid min-w-0 flex-1 basis-48 gap-0.5">
+      {/* Global readback / detection error */}
+      {error?.at === null ? (
+        <InlineError error={error.cause} action={needsRead ? { label: "重新读取", onClick: () => void load() } : undefined} />
+      ) : needsRead ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-panel border border-warning-border bg-warning-subtle/40 px-4 py-3 text-sm text-warning">
+          <span>上次修改结果未确认，重新读取后再试。</span>
+          <Button type="button" variant="secondary" size="sm" onClick={() => void load()}>重新读取</Button>
+        </div>
+      ) : null}
+
+      {/* Section 1: Top Primary AI / Coordinator Group (OpenBot DefaultProvider + Orca flat group) */}
+      <section className="grid gap-2">
+        <div className="grid gap-0.5 px-1">
+          <h4 className="flex items-center gap-2 text-base font-medium">
+            <terms.bot.icon aria-hidden="true" className="size-4 text-secondary" />
+            {showMultiTool ? deviceCopy.ai.coordinatorTitle : deviceCopy.ai.simpleTitle}
+          </h4>
+          <p className="truncate text-sm text-secondary">
+            {targetName
+              ? `「${targetName}」· ${showMultiTool ? deviceCopy.ai.coordinatorDescription : deviceCopy.ai.simpleDescription}`
+              : showMultiTool ? deviceCopy.ai.coordinatorDescription : deviceCopy.ai.simpleDescription}
+          </p>
+        </div>
+
+        <div className="divide-y overflow-hidden rounded-panel border bg-surface">
+          {/* Row 1: Primary AI dropdown (instant switch) */}
+          <div className="grid gap-2 px-4 py-3">
+            {agentOptions.length ? (
+              <div className="flex min-w-0 flex-wrap items-end justify-between gap-3">
+                <div className="min-w-0 flex-1 sm:max-w-72">
+                  <Select
+                    label={showMultiTool ? "对话 AI" : "当前主力"}
+                    className="w-full"
+                    disabled={writeDisabled}
+                    value={"arc:" + (manager?.provider ?? "")}
+                    onValueChange={(val) => {
+                      const next = val.slice(4)
+                      if (next === disablePrimaryValue) {
+                        setConfirmDisable(true)
+                        return
+                      }
+                      const target = agentOptions.find((item) => item.provider === next)
+                      if (target) selectCoordinator(target)
+                    }}
+                    options={[
+                      ...(!manager ? [{ value: "arc:", label: "未选择" }] : []),
+                      ...agentOptions.map((item) => ({ value: "arc:" + item.provider, label: providerNames[item.provider] })),
+                      ...(manager ? [{ value: "arc:" + disablePrimaryValue, label: "停用 AI" }] : []),
+                    ]}
+                  />
+                </div>
+                {selectedPrimary ? (
+                  <div className="flex shrink-0 items-center gap-2 pb-1">
+                    <ProviderStatusBadge item={selectedPrimary} subject={subject} />
+                    {busy === `${selectedPrimary.provider}:bot` ? (
+                      <LoaderCircle aria-hidden="true" className="size-4 animate-spin text-secondary" />
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <p className="text-sm text-secondary">未检测到 AI 工具，装好后点下方「检测」。</p>
+            )}
+
+            {confirmDisable ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5 text-sm">
+                <span className="text-secondary">停用后不再回复 Bot 或执行任务</span>
+                <div className="flex items-center gap-2">
+                  <Button type="button" size="sm" variant="ghost" autoFocus onClick={() => setConfirmDisable(false)}>取消</Button>
+                  <Button type="button" size="sm" variant="danger" disabled={writeDisabled} onClick={() => void disableAllAi()}>{deviceCopy.ai.disableLabel}</Button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Row 2: Instant-save Model & Effort (OpenBot / Arc model-picker pattern) */}
+          {selectedPrimary && manager ? (
+            <div className="p-4">
+              <InstantModelAndEffort
+                key={manager.provider}
+                manager={manager}
+                models={selectedPrimary.probe.catalog.state === "available" ? selectedPrimary.probe.catalog.models : null}
+                working={writeDisabled}
+                busy={busy === `${selectedPrimary.provider}:bot_details`}
+                save={(next) => saveManager(selectedPrimary.provider, next)}
+              />
+            </div>
+          ) : null}
+
+          {/* Row 3: Concise single-line fix strip when selected AI needs setup or has an error */}
+          {selectedPrimary && (primarySummary?.state === "needs_setup" || primaryError) ? (
+            <div className="grid gap-2 px-4 py-3">
+              {primarySummary?.state === "needs_setup" && primaryAction ? (
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm">
+                  <span className="flex min-w-0 items-center gap-1.5 text-warning">
+                    <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
+                    <span className="truncate">{primarySummary.detail ?? "需要完成配置"}</span>
+                  </span>
+                  {primaryAction.kind === "spawn" && selectedPrimary.app_server ? (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={writeDisabled}
+                      onClick={() => void providerChange(selectedPrimary.provider, "app_server", { app_server: { mode: "spawn", socket: selectedPrimary.app_server?.socket ?? null } })}
+                    >
+                      {primaryAction.label}
+                    </Button>
+                  ) : (
+                    <Button type="button" variant="secondary" size="sm" onClick={() => openDrawer(selectedPrimary.provider, primaryAction.kind === "config")}>
+                      {primaryAction.label}
+                    </Button>
+                  )}
+                </div>
+              ) : null}
+              {primaryCodexMissing ? (
+                <div className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className="flex items-center gap-1.5 text-warning">
+                    <Unplug aria-hidden="true" className="size-4 shrink-0" />没找到 Codex
+                  </span>
+                  <ActionLink variant="secondary" size="sm" href={installLinks.codex} target="_blank" rel="noopener noreferrer">安装</ActionLink>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => openDrawer("codex", true)}>填路径</Button>
+                </div>
+              ) : primaryError ? (
+                <InlineError error={primaryError} action={needsRead ? { label: "重新读取", onClick: () => void load() } : undefined} />
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Row 4 (Multi-Tool Mode only): Backup Models right under Coordinator */}
+          {showMultiTool && selectedPrimary && manager ? (
+            <div className="px-4 py-1.5">
+              <Details
+                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? `${manager.backup.candidates.length} 个` : "未开启"}`}
+                open={manager.backup.candidates.length > 0 || undefined}
+              >
+                <BackupPolicyForm
+                  key={`${manager.provider}:${JSON.stringify(manager.backup)}`}
+                  manager={manager}
+                  working={writeDisabled}
+                  busy={busy === `${selectedPrimary.provider}:bot_details`}
+                  save={(next) => saveManager(selectedPrimary.provider, next)}
+                />
+              </Details>
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {/* Section 2: Single Authoritative AI Tools List (EVERY provider appears ONCE!) */}
+      <section className="grid gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 px-1">
+          <div className="grid min-w-0 flex-1 basis-44 gap-0.5">
             <h4 className="flex items-center gap-2 text-base font-medium">
-              <terms.bot.icon aria-hidden="true" className="size-4 text-secondary" />
-              {showMultiTool ? deviceCopy.ai.coordinatorTitle : deviceCopy.ai.simpleTitle}
+              <terms.task.icon aria-hidden="true" className="size-4 text-secondary" />
+              {deviceCopy.ai.toolsTitle}
             </h4>
-            <p className="text-sm text-secondary [overflow-wrap:anywhere]">
-              {targetName
-                ? `正在配置「${targetName}」：${showMultiTool ? deviceCopy.ai.coordinatorDescription : deviceCopy.ai.simpleDescription}`
-                : showMultiTool ? deviceCopy.ai.coordinatorDescription : deviceCopy.ai.simpleDescription}
+            <p className="text-sm text-secondary">
+              {showMultiTool ? deviceCopy.ai.toolsMultiDescription : deviceCopy.ai.toolsSimpleDescription}
             </p>
           </div>
           <Button
@@ -855,162 +1028,114 @@ export function AiSettings({
           </Button>
         </div>
         {busy === "connect_local" || localResult ? (
-          <p role="status" aria-live="polite" aria-atomic="true" className="text-sm text-secondary">
+          <p role="status" aria-live="polite" aria-atomic="true" className="px-1 text-sm text-secondary">
             {busy === "connect_local" ? deviceCopy.ai.detectRunning : localResult}
           </p>
         ) : null}
-        {error?.at === null ? (
-          <InlineError error={error.cause} action={needsRead ? { label: "重新读取", onClick: () => void load() } : undefined} />
-        ) : needsRead ? (
-          <div className="flex flex-wrap items-center gap-2 text-sm text-warning">
-            <span>上次修改结果未确认，请先重新读取状态。</span>
-            <Button type="button" variant="secondary" size="sm" onClick={() => void load()}>重新读取</Button>
-          </div>
-        ) : null}
-      </div>
 
-      {/* Section 1: Primary AI (Simple Mode) OR Bot Coordinator (Multi-Tool Mode) */}
-      <section className="grid gap-3">
-        <div className="overflow-hidden rounded-panel border bg-surface">
+        <div className="divide-y overflow-hidden rounded-panel border bg-surface">
           {shown.length ? (
-            <div role="radiogroup" aria-label={showMultiTool ? deviceCopy.ai.coordinatorTitle : deviceCopy.ai.simpleTitle} className="divide-y">
-              {shown.filter((item) => item.supports.includes("agent")).map((item) => {
+            <ul className="divide-y">
+              {shown.map((item) => {
                 const Icon = providerIcons[item.provider]
-                const selected = manager?.provider === item.provider
+                const isPrimary = manager?.provider === item.provider
+                const execEnabled = item.roles.includes("execution")
                 const summary = providerStatusSummary(item, subject)
-                const itemBusy = busy === `${item.provider}:bot`
-                const rowError = !selected && error?.at === item.provider ? error.cause : null
+                const action = providerRowAction(item)
+                const secondLine = showMultiTool && execEnabled && item.execution_model
+                  ? `执行模型 · ${item.execution_model}`
+                  : summary.state === "needs_setup" && summary.detail
+                    ? summary.detail
+                    : showMultiTool && !execEnabled && !manager
+                      ? "开启后同步设为对话 AI"
+                      : null
+                const rowError = !isPrimary && error?.at === item.provider ? error.cause : null
                 const rowCodexMissing = (rowError as { code?: unknown } | null)?.code === "codex_missing"
+
                 return (
-                  <div key={item.provider} className={cn("grid", selected && "bg-surface-muted/35")}>
-                    <div className="flex min-h-14 items-center gap-3 px-4 py-3">
+                  <li key={item.provider} className="grid">
+                    <div className="flex min-h-14 items-center gap-3 px-4 py-2.5">
                       <button
                         type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        disabled={writeDisabled}
-                        onClick={() => {
-                          setConfirmDisable(false)
-                          if (showMultiTool) {
-                            if (!selected) {
-                              if (item.provider === "codex") setAskedCodexRole("bot")
-                              void providerChange(item.provider, "bot", botOnChange(response, item)).then((ok) => {
-                                if (ok) toast(`对话协调已切换为 ${providerNames[item.provider]}`, { tone: "success" })
-                              })
-                            }
-                          } else {
-                            void selectSimplePrimary(item)
-                          }
-                        }}
-                        className="flex min-w-0 flex-1 items-center gap-3 text-start disabled:opacity-60"
+                        onClick={() => openDrawer(item.provider)}
+                        className="flex min-w-0 flex-1 items-center gap-3 rounded-control text-start hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
                       >
-                        {itemBusy ? <LoaderCircle aria-hidden="true" className="size-5 shrink-0 animate-spin text-secondary" /> : <RadioIndicator checked={selected} />}
                         <Icon aria-hidden="true" className="size-5 shrink-0 text-secondary" />
                         <span className="grid min-w-0 flex-1 gap-0.5">
                           <span className="flex min-w-0 flex-wrap items-center gap-2">
                             <span className="truncate font-medium">{providerNames[item.provider]}</span>
+                            {isPrimary ? (
+                              <span className="inline-flex shrink-0 items-center rounded-pill bg-surface-muted px-2 py-0.5 text-xs font-medium text-foreground">
+                                {showMultiTool ? "对话" : "主力"}
+                              </span>
+                            ) : null}
                             <ProviderStatusBadge item={item} subject={subject} />
                           </span>
-                          {summary.detail ? (
+                          {secondLine ? (
                             <span className={cn("truncate text-sm", summary.state === "needs_setup" ? "text-warning" : "text-secondary")}>
-                              {summary.detail}
+                              {secondLine}
                             </span>
                           ) : null}
                         </span>
+                        {showMultiTool ? <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" /> : null}
                       </button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`配置 ${providerNames[item.provider]}`}
-                        onClick={() => openDrawer(item.provider)}
-                      >
-                        <SlidersHorizontal aria-hidden="true" />
-                        {deviceCopy.ai.configureLabel}
-                      </Button>
+
+                      {showMultiTool ? (
+                        item.supports.includes("execution") ? (
+                          <div className="flex shrink-0 items-center">
+                            <Switch
+                              aria-label={`${providerNames[item.provider]} ${deviceCopy.roles.execution.label}`}
+                              checked={execEnabled}
+                              disabled={writeDisabled}
+                              onCheckedChange={() => void providerChange(item.provider, "execution", { execution: !execEnabled })}
+                            />
+                          </div>
+                        ) : null
+                      ) : (
+                        <Button
+                          type="button"
+                          variant={action.kind === "config" ? "ghost" : "secondary"}
+                          size="sm"
+                          disabled={action.kind === "spawn" && writeDisabled}
+                          onClick={() => {
+                            if (action.kind === "spawn" && item.app_server) {
+                              void providerChange(item.provider, "app_server", { app_server: { mode: "spawn", socket: item.app_server.socket } })
+                            } else {
+                              openDrawer(item.provider, false)
+                            }
+                          }}
+                        >
+                          {action.label}
+                          {action.kind === "config" ? <ChevronRight aria-hidden="true" className="size-4 text-secondary" /> : null}
+                        </Button>
+                      )}
                     </div>
+
                     {rowCodexMissing ? (
-                      <div className="grid gap-2 px-4 pb-3 text-sm sm:ps-12">
-                        <span role="status" className="flex items-center gap-1.5 font-medium text-warning">
-                          <Unplug aria-hidden="true" className="size-4 shrink-0" />没找到{whereLabel(subject)}上的 Codex
+                      <div className="flex flex-wrap items-center gap-2 px-4 pb-3 text-sm sm:ps-12">
+                        <span className="flex items-center gap-1.5 text-warning">
+                          <Unplug aria-hidden="true" className="size-4 shrink-0" />没找到 Codex
                         </span>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <ActionLink variant="secondary" size="sm" href={installLinks.codex} target="_blank" rel="noopener noreferrer">
-                            <Download aria-hidden="true" />安装指南
-                          </ActionLink>
-                          <Button type="button" variant="ghost" size="sm" disabled={writeDisabled} onClick={() => void (showMultiTool ? providerChange("codex", "bot", botOnChange(response, item)) : selectSimplePrimary(item))}>
-                            <BusyIcon busy={busy === "codex:bot"} icon={RotateCw} />再找一次
-                          </Button>
-                          <Button type="button" variant="ghost" size="sm" onClick={() => openDrawer("codex", true)}>手动填写路径</Button>
-                        </div>
+                        <ActionLink variant="secondary" size="sm" href={installLinks.codex} target="_blank" rel="noopener noreferrer">安装</ActionLink>
+                        <Button type="button" variant="ghost" size="sm" onClick={() => openDrawer("codex", true)}>填路径</Button>
                       </div>
                     ) : rowError ? (
                       <div className="px-4 pb-3 sm:ps-12">
                         <InlineError error={rowError} action={needsRead ? { label: "重新读取", onClick: () => void load() } : undefined} />
                       </div>
                     ) : null}
-                  </div>
+                  </li>
                 )
               })}
-            </div>
+            </ul>
           ) : (
-            <div className="grid gap-2 p-4 text-sm text-secondary">
-              <p>未检测到已安装的 AI 工具。安装 Codex、Claude Code、Cursor 或 Antigravity 后点击右上角「自动检测」，或展开下方列表手动配置。</p>
-            </div>
+            <p className="p-4 text-sm text-secondary">未检测到已安装的 AI 工具。</p>
           )}
 
-          {/* Selected primary AI inline fix & quick model/effort form */}
-          {selectedPrimary && manager ? (
-            <div className="grid gap-4 border-t bg-surface-muted/20 p-4">
-              <InlineFixBanner
-                item={selectedPrimary}
-                subject={subject}
-                display={response.display_paths}
-                busy={busy}
-                disabled={writeDisabled}
-                needsRead={needsRead}
-                error={error?.at === selectedPrimary.provider ? error.cause : null}
-                asked={askedCodexRole}
-                onProbe={() => void probe(selectedPrimary.provider)}
-                onReload={() => void load()}
-                onOpenDrawer={(advanced) => openDrawer(selectedPrimary.provider, advanced)}
-                onChange={(key, value) => providerChange(selectedPrimary.provider, key, value)}
-              />
-
-              <BotQuickSettings
-                key={`${manager.provider}:${JSON.stringify([manager.model, manager.reasoning_effort, manager.backup])}`}
-                manager={manager}
-                models={selectedPrimary.probe.catalog.state === "available" ? selectedPrimary.probe.catalog.models : null}
-                showBackup={showMultiTool}
-                working={writeDisabled}
-                busy={busy === `${selectedPrimary.provider}:bot_details`}
-                save={(next) => saveManager(selectedPrimary.provider, next)}
-              />
-
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-                <Button type="button" variant="ghost" size="sm" onClick={() => openDrawer(selectedPrimary.provider)}>
-                  <SlidersHorizontal aria-hidden="true" />
-                  详细配置与诊断
-                </Button>
-                {confirmDisable ? (
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    <span className="text-secondary">停用后本节点不再回复 Bot 消息</span>
-                    <Button type="button" size="sm" variant="ghost" autoFocus onClick={() => setConfirmDisable(false)}>取消</Button>
-                    <Button type="button" size="sm" variant="danger" disabled={writeDisabled} onClick={() => void disableAllAi()}>确认停用</Button>
-                  </div>
-                ) : (
-                  <Button type="button" variant="ghost" size="sm" className="text-secondary" disabled={writeDisabled} onClick={() => setConfirmDisable(true)}>
-                    {deviceCopy.ai.disableLabel}
-                  </Button>
-                )}
-              </div>
-            </div>
-          ) : null}
-
-          {/* Uninstalled providers folded quietly using Arc Details */}
+          {/* Uninstalled tools folded cleanly at bottom (Orca Available to install / OpenBot Other) */}
           {folded.length ? (
-            <div className="border-t px-4 py-1">
-              <Details label={`未安装的 AI 工具 · ${folded.map((item) => providerNames[item.provider]).join("、")}`} open={!shown.length || undefined}>
+            <div className="px-4 py-1">
+              <Details label={`未安装 · ${folded.map((item) => providerNames[item.provider]).join("、")}`} open={!shown.length || undefined}>
                 <ul className="divide-y pb-2">
                   {folded.map((item) => {
                     const Icon = providerIcons[item.provider]
@@ -1022,7 +1147,7 @@ export function AiSettings({
                           <Download aria-hidden="true" />安装
                         </ActionLink>
                         <Button type="button" variant="ghost" size="sm" onClick={() => openDrawer(item.provider)}>
-                          配置
+                          {deviceCopy.ai.configureLabel}
                         </Button>
                       </li>
                     )
@@ -1034,69 +1159,6 @@ export function AiSettings({
         </div>
       </section>
 
-      {/* Section 2 (Multi-Tool Mode only): Execution Layer Tools */}
-      {showMultiTool ? (
-        <section className="grid gap-2">
-          <div className="flex flex-wrap items-baseline justify-between gap-2 px-1">
-            <div className="grid gap-0.5">
-              <h4 className="flex items-center gap-2 text-base font-medium">
-                <terms.task.icon aria-hidden="true" className="size-4 text-secondary" />
-                {deviceCopy.ai.executionTitle}
-              </h4>
-              <p className="text-sm text-secondary">{deviceCopy.ai.executionDescription}</p>
-            </div>
-            <span className="text-sm text-secondary">{deviceCopy.roles.execution.note}</span>
-          </div>
-          {shown.filter((item) => item.supports.includes("execution")).length ? (
-            <ul className="divide-y overflow-hidden rounded-panel border bg-surface">
-              {shown.filter((item) => item.supports.includes("execution")).map((item) => {
-                const Icon = providerIcons[item.provider]
-                const enabled = item.roles.includes("execution")
-                const summary = providerStatusSummary(item, subject)
-                const execModelHint = enabled && item.execution_model ? `执行默认模型：${item.execution_model}` : null
-                const autoCoupleHint = !enabled && !manager ? "开启后将同步设为对话协调 AI" : null
-                const detailLine = summary.state === "needs_setup" ? summary.detail : execModelHint ?? autoCoupleHint
-                const itemError = error?.at === item.provider ? error.cause : null
-                return (
-                  <li key={item.provider} className="grid gap-2 px-4 py-3">
-                    <div className="flex min-h-10 items-center gap-3">
-                      <Icon aria-hidden="true" className="size-5 shrink-0 text-secondary" />
-                      <div className="grid min-w-0 flex-1 gap-0.5">
-                        <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          <span className="truncate font-medium">{providerNames[item.provider]}</span>
-                          <ProviderStatusBadge item={item} subject={subject} />
-                        </div>
-                        {detailLine ? (
-                          <span className={cn("truncate text-sm", summary.state === "needs_setup" ? "text-warning" : "text-secondary")}>
-                            {detailLine}
-                          </span>
-                        ) : null}
-                      </div>
-                      <Button type="button" variant="ghost" size="sm" aria-label={`配置 ${providerNames[item.provider]}`} onClick={() => openDrawer(item.provider)}>
-                        <SlidersHorizontal aria-hidden="true" />
-                        {deviceCopy.ai.configureLabel}
-                      </Button>
-                      <Switch
-                        aria-label={`${providerNames[item.provider]} ${deviceCopy.roles.execution.label}`}
-                        checked={enabled}
-                        disabled={writeDisabled}
-                        onCheckedChange={() => {
-                          if (!enabled && item.provider === "codex") setAskedCodexRole("execution")
-                          void providerChange(item.provider, "execution", { execution: !enabled })
-                        }}
-                      />
-                    </div>
-                    {itemError ? <InlineError error={itemError} action={needsRead ? { label: "重新读取", onClick: () => void load() } : undefined} /> : null}
-                  </li>
-                )
-              })}
-            </ul>
-          ) : (
-            <p className="rounded-panel border bg-surface p-4 text-sm text-secondary">暂无已安装的执行工具，安装后点击「自动检测」即可在此启用。</p>
-          )}
-        </section>
-      ) : null}
-
       {/* Section 3: Allowed Project Folders */}
       <Folders
         roots={roots}
@@ -1107,18 +1169,18 @@ export function AiSettings({
       />
       {error?.at === "roots" ? <InlineError error={error.cause} action={needsRead ? { label: "重新读取", onClick: () => void load() } : undefined} /> : null}
 
-      {/* Section 4: Progressive toggle for Multi-Tool Collaboration & Backup Models */}
+      {/* Section 4: Progressive toggle for Multi-Tool Collaboration */}
       <SettingsGroup>
         <SettingsRow
           icon={Layers}
           label={deviceCopy.ai.multiToolTitle}
-          description={confirmSimplify ? "切回极简模式会仅保留当前主力 AI，关闭其余执行工具并清空备用模型。" : deviceCopy.ai.multiToolDescription}
+          description={confirmSimplify ? "保留主力 AI，关闭其余执行与备用？" : deviceCopy.ai.multiToolDescription}
           stacked={confirmSimplify}
         >
           {confirmSimplify ? (
             <>
               <Button type="button" size="sm" variant="ghost" autoFocus onClick={() => setConfirmSimplify(false)}>取消</Button>
-              <Button type="button" size="sm" variant="secondary" disabled={writeDisabled} onClick={() => void simplifyToPrimary()}>切回极简模式</Button>
+              <Button type="button" size="sm" variant="secondary" disabled={writeDisabled} onClick={() => void simplifyToPrimary()}>确认</Button>
             </>
           ) : (
             <Switch
@@ -1141,29 +1203,31 @@ export function AiSettings({
         </SettingsRow>
       </SettingsGroup>
 
-      {/* Flat Arc Drawer for per-provider configuration & diagnostics */}
+      {/* Single flat Arc Drawer for per-provider details (OpenBot Detail view + Arc Step Rail) */}
       <Drawer open={drawerState !== null} onOpenChange={(open) => { if (!open) setDrawerState(null) }}>
-        {renderedDrawer ? (
+        {renderedDrawerItem ? (
           <DrawerContent
             side="right"
-            title={`${providerNames[renderedDrawer.item.provider]} 配置`}
-            description={authenticationSourceLabels[renderedDrawer.item.authentication_source]}
+            title={providerNames[renderedDrawerItem.provider]}
+            description={authenticationSourceLabels[renderedDrawerItem.authentication_source]}
           >
             <ProviderDrawerBody
-              key={renderedDrawer.item.provider}
-              item={renderedDrawer.item}
+              key={renderedDrawerItem.provider}
+              item={renderedDrawerItem}
               subject={subject}
               response={response}
-              openAdvanced={renderedDrawer.advanced}
+              showMultiTool={showMultiTool}
+              openAdvanced={Boolean(renderedDrawerState?.provider === renderedDrawerItem.provider && renderedDrawerState.advanced)}
               busy={busy}
               disabled={writeDisabled}
               needsRead={needsRead}
-              error={error?.at === renderedDrawer.item.provider ? error.cause : null}
-              probe={() => probe(renderedDrawer.item.provider)}
+              error={error?.at === renderedDrawerItem.provider ? error.cause : null}
+              probe={() => probe(renderedDrawerItem.provider)}
               reload={() => void load()}
               test={testCodex}
-              change={(key, value) => providerChange(renderedDrawer.item.provider, key, value)}
-              saveManager={(next) => saveManager(renderedDrawer.item.provider, next)}
+              makePrimary={() => selectCoordinator(renderedDrawerItem)}
+              change={(key, value) => providerChange(renderedDrawerItem.provider, key, value)}
+              saveManager={(next) => saveManager(renderedDrawerItem.provider, next)}
             />
           </DrawerContent>
         ) : null}
@@ -1172,305 +1236,206 @@ export function AiSettings({
   )
 }
 
-/** Focused inline fix callout rendered right under the active AI; always preserves write errors alongside setup banners. */
-function InlineFixBanner({
-  item,
-  subject,
-  display,
-  busy,
-  disabled,
-  needsRead,
-  error,
-  asked,
-  onProbe,
-  onReload,
-  onOpenDrawer,
-  onChange,
-}: {
-  item: ProviderStatus
-  subject: Subject
-  display: Display
-  busy: string
-  disabled: boolean
-  needsRead: boolean
-  error: unknown
-  asked: "bot" | "execution" | null
-  onProbe(): void
-  onReload(): void
-  onOpenDrawer(advanced?: boolean): void
-  onChange(key: string, value: Omit<Change, "provider">): Promise<boolean>
-}) {
-  const clipboard = useClipboard(item.setup?.command, {
-    duration: null,
-    onCopied: () => toast("已复制登录命令", { tone: "success" }),
-    onFailed: () => toast("请选中命令后复制", { tone: "warning" }),
-  })
-  const notFound = (error as { code?: unknown } | null)?.code === "codex_missing"
-  const issue = providerPrimaryIssue(item)
-  const needsLogin = providerNeedsLogin(item)
-  const saveKey = (name: string, value: string) =>
-    onChange(`env:${name}`, { env: { [name]: value } }).then((ok) => {
-      if (ok) toast(`${providerKeyName(name)} 已保存`, { tone: "success" })
-      return ok
-    })
-
-  let setupBanner: ReactNode = null
-  if (notFound) {
-    setupBanner = (
-      <div className="grid gap-2 rounded-control border border-warning-border bg-warning-subtle/40 p-3 text-sm">
-        <span role="status" className="flex items-center gap-1.5 font-medium text-warning">
-          <Unplug aria-hidden="true" className="size-4 shrink-0" />没找到{whereLabel(subject)}上的 Codex
-        </span>
-        <div className="flex flex-wrap items-center gap-2">
-          <ActionLink variant="secondary" size="sm" href={installLinks.codex} target="_blank" rel="noopener noreferrer">
-            <Download aria-hidden="true" />安装指南
-          </ActionLink>
-          {asked ? (
-            <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => void onChange(asked, asked === "bot" ? { bot: true, execution: true } : { execution: true })}>
-              <BusyIcon busy={busy === `${item.provider}:${asked}`} icon={RotateCw} />再找一次
-            </Button>
-          ) : null}
-          <Button type="button" variant="ghost" size="sm" onClick={() => onOpenDrawer(true)}>手动填写路径</Button>
-        </div>
-      </div>
-    )
-  } else if (issue?.code === "env_missing") {
-    setupBanner = (
-      <div className="grid gap-2 rounded-control border border-warning-border bg-warning-subtle/40 p-3">
-        <KeyField
-          key={issue.name}
-          name={issue.name}
-          subject={subject}
-          working={disabled}
-          busy={busy === `${item.provider}:env:${issue.name}`}
-          more={Math.max(0, item.issues.length - 1)}
-          save={saveKey}
-        />
-      </div>
-    )
-  } else if (needsLogin && item.setup) {
-    setupBanner = (
-      <div className="grid gap-2.5 rounded-control border border-warning-border bg-warning-subtle/40 p-3 text-sm">
-        <p className="flex items-center gap-1.5 font-medium text-warning">
-          <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
-          需要在{whereLabel(subject)}上登录 {providerNames[item.provider]}
-        </p>
-        <p className="text-secondary">1. 复制并在运行该节点的电脑终端中执行以下命令：</p>
-        {item.setup.directory ? <FolderPath path={item.setup.directory} shown={display[item.setup.directory]} /> : null}
-        <div className="flex min-w-0 items-end gap-2">
-          <div className="min-w-0 flex-1">
-            <Input
-              label={`${providerNames[item.provider]} 登录命令`}
-              aria-label={`${providerNames[item.provider]} 登录命令`}
-              readOnly
-              className="min-w-0 font-mono"
-              value={item.setup.command}
-              onFocus={(event) => event.target.select()}
-            />
-          </div>
-          <Button type="button" variant="secondary" onClick={() => { if (item.setup) void clipboard.copy(item.setup.command) }}>
-            <Copy aria-hidden="true" />复制命令
-          </Button>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-secondary">2. 终端登录完成后，点击重新检查：</span>
-          <Button type="button" variant="secondary" size="sm" disabled={disabled} onClick={onProbe}>
-            <BusyIcon busy={busy === `${item.provider}:probe`} icon={RotateCw} />重新检查
-          </Button>
-        </div>
-      </div>
-    )
-  } else if (issue) {
-    setupBanner = (
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-control border border-warning-border bg-warning-subtle/40 p-3 text-sm text-warning">
-        <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
-        <span className="min-w-0 flex-1">
-          {providerIssueText(item.provider, issue, subject)}
-          {item.issues.length > 1 ? `，还有 ${item.issues.length - 1} 项` : ""}
-        </span>
-        {issue.code === "app_server_not_found" && item.app_server ? (
-          <Button type="button" variant="secondary" size="sm" disabled={disabled} onClick={() => void onChange("app_server", { app_server: { mode: "spawn", socket: item.app_server?.socket ?? null } })}>
-            {deviceCopy.appServer.useSpawn}
-          </Button>
-        ) : issue.code === "bin_missing" ? (
-          <ActionLink variant="secondary" size="sm" href={installLinks[item.provider]} target="_blank" rel="noopener noreferrer">
-            安装指南
-          </ActionLink>
-        ) : (
-          <Button type="button" variant="secondary" size="sm" onClick={() => onOpenDrawer(true)}>去配置</Button>
-        )}
-      </div>
-    )
-  }
-
-  if (!setupBanner && (!error || notFound)) return null
-  return (
-    <div className="grid gap-2">
-      {setupBanner}
-      {error && !notFound ? (
-        <InlineError error={error} action={needsRead ? { label: "重新读取", onClick: onReload } : undefined} />
-      ) : null}
-    </div>
-  )
-}
-
-const otherModel = "\u0000other"
-
-/** Quick inline model, translated reasoning effort, and (in multi-tool mode) backup model settings for the active Bot AI. */
-function BotQuickSettings({
+/**
+ * OpenBot / Arc model-picker pattern: picking a preset Model or Effort saves immediately.
+ * Only typing a custom model name shows a 2-char `保存` button.
+ */
+function InstantModelAndEffort({
   manager,
   models,
-  showBackup,
   working,
   busy,
   save,
 }: {
   manager: ManagerSettings
   models: ModelChoice[] | null
-  showBackup: boolean
   working: boolean
   busy: boolean
   save(manager: ManagerSettings): Promise<boolean>
 }) {
-  const [draft, setDraft] = useState(manager)
+  const [customModel, setCustomModel] = useState(manager.model)
   const [chosenTyping, setTyping] = useState<boolean | null>(null)
+  useEffect(() => {
+    setCustomModel(manager.model)
+    setTyping(null)
+  }, [manager.model])
   const copy = deviceCopy.botModel
   const typing = chosenTyping ?? modelTyped(manager.model, models)
   const cursor = manager.provider === "cursor"
-  const selected = models?.find((model) => (draft.model.trim() ? model.id === draft.model.trim() : model.default))
-  const reasoningEffort = selected?.effort.state === "provider_controlled" ? null : draft.reasoning_effort
+  const activeModelId = typing ? customModel.trim() : manager.model.trim()
+  const selected = models?.find((model) => (activeModelId ? model.id === activeModelId : model.default))
+  const reasoningEffort = selected?.effort.state === "provider_controlled" ? null : manager.reasoning_effort
   const efforts = selected?.effort.state === "provider_controlled"
     ? []
     : selected?.effort.state === "selectable"
       ? selected.effort.options
       : effortOptions(manager.provider)
-  const dirty = draft.model.trim() !== manager.model
-    || reasoningEffort !== manager.reasoning_effort
-    || JSON.stringify(draft.backup) !== JSON.stringify(manager.backup)
-  const invalid = (cursor && !draft.model.trim()) || draft.backup.candidates.some((candidate) => !candidate.model.trim())
+  const customDirty = customModel.trim() !== manager.model
+  const customInvalid = cursor && !customModel.trim()
 
   const modelOptions = models
     ? [
-        ...(!cursor || !draft.model.trim() ? [{ value: "arc:", label: cursor ? "请选择模型" : copy.default }] : []),
+        ...(!cursor || !manager.model.trim() ? [{ value: "arc:", label: cursor ? "选择模型" : copy.default }] : []),
+        ...(modelTyped(manager.model, models) ? [{ value: "arc:" + manager.model, label: manager.model }] : []),
         ...models.map((model) => ({ value: "arc:" + model.id, label: model.name })),
         { value: "arc:" + otherModel, label: copy.other },
       ]
     : []
 
+  const commitModel = (nextModel: string) => {
+    if (nextModel === manager.model) return
+    if (cursor && !nextModel.trim()) return
+    const nextChoice = models?.find((item) => (nextModel ? item.id === nextModel : item.default))
+    const nextEffort = nextChoice?.effort.state === "provider_controlled" ? null : manager.reasoning_effort
+    void save({ ...manager, model: nextModel, reasoning_effort: nextEffort })
+  }
+
   return (
-    <form
-      className="grid gap-3"
-      onSubmit={(event) => {
-        event.preventDefault()
-        if (invalid) return
-        void save({
-          ...manager,
-          model: draft.model.trim(),
-          reasoning_effort: reasoningEffort,
-          backup: {
-            ...draft.backup,
-            candidates: draft.backup.candidates.map((candidate) => ({ ...candidate, model: candidate.model.trim() })),
-          },
-        })
-      }}
-    >
-      <div className="grid gap-3 sm:grid-cols-2">
-        {models && !typing ? (
-          <div className="grid gap-1 text-sm">
-            <Select
-              label={copy.label}
-              className="w-full"
-              name="model"
-              disabled={working}
-              value={"arc:" + draft.model}
-              onValueChange={(val) => {
-                const model = val.slice(4)
-                if (model === otherModel) {
-                  setTyping(true)
-                  setDraft({ ...draft, model: "" })
-                } else {
-                  setDraft({ ...draft, model })
-                }
-              }}
-              options={modelOptions}
-            />
-          </div>
-        ) : (
-          <div className="flex min-w-0 items-end gap-2">
+    <div className="grid gap-3 sm:grid-cols-2">
+      {models && !typing ? (
+        <div className="grid gap-1 text-sm">
+          <Select
+            label={copy.label}
+            className="w-full"
+            name="model"
+            disabled={working}
+            value={"arc:" + manager.model}
+            onValueChange={(val) => {
+              const model = val.slice(4)
+              if (model === otherModel) {
+                setTyping(true)
+                setCustomModel(manager.model)
+              } else {
+                commitModel(model)
+              }
+            }}
+            options={modelOptions}
+          />
+        </div>
+      ) : (
+        <form
+          className="flex min-w-0 items-end gap-2"
+            onSubmit={(event) => {
+              event.preventDefault()
+              if (!working && !customInvalid && customDirty) commitModel(customModel.trim())
+            }}
+          >
             <div className="min-w-0 flex-1">
               <Input
                 label={copy.label}
                 name="model"
-                value={draft.model}
+                value={customModel}
                 disabled={working}
                 placeholder={cursor ? "auto" : copy.default}
                 required={cursor}
                 maxLength={256}
-                onChange={(event) => setDraft({ ...draft, model: event.target.value })}
-              />
-            </div>
-            {models ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="md"
-                aria-label={copy.pick}
-                title={copy.pick}
-                disabled={working}
-                onClick={() => {
-                  setTyping(false)
-                  setDraft({ ...draft, model: models.some((model) => model.id === draft.model) ? draft.model : cursor ? (models[0]?.id ?? "auto") : "" })
+                onChange={(event) => {
+                  setTyping(true)
+                  setCustomModel(event.target.value)
                 }}
-              >
-                <List aria-hidden="true" />
-              </Button>
-            ) : null}
+              />
           </div>
-        )}
-
-        {efforts.length ? (
-          <div className="grid gap-1 text-sm">
-            <Select
-              label={deviceCopy.ai.effortLabel}
-              className="w-full"
+          {customDirty ? (
+            <Button type="submit" variant="secondary" disabled={working || customInvalid}>
+              <BusyIcon busy={busy} />保存
+            </Button>
+          ) : null}
+          {models ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="md"
+              aria-label={copy.pick}
+              title={copy.pick}
               disabled={working}
-              value={"arc:" + (reasoningEffort ?? "")}
-              onValueChange={(val) => setDraft({ ...draft, reasoning_effort: val.slice(4) || null })}
-              options={[
-                { value: "arc:", label: effortLabel(null) },
-                ...(reasoningEffort && !efforts.includes(reasoningEffort) ? [{ value: "arc:" + reasoningEffort, label: effortLabel(reasoningEffort) }] : []),
-                ...efforts.map((effort) => ({ value: "arc:" + effort, label: effortLabel(effort) })),
-              ]}
-            />
-          </div>
-        ) : (
-          <div className="grid content-end gap-1 pb-2 text-sm text-secondary">
-            <span className="font-medium text-foreground">{deviceCopy.ai.effortLabel}</span>
-            <span>由 AI 服务自动决定</span>
-          </div>
-        )}
-      </div>
+              onClick={() => {
+                setTyping(false)
+                setCustomModel(manager.model)
+              }}
+            >
+              <List aria-hidden="true" />
+            </Button>
+          ) : null}
+        </form>
+      )}
 
-      {showBackup ? (
-        <Details label={`${deviceCopy.ai.backupTitle}${draft.backup.candidates.length ? ` · ${draft.backup.candidates.length} 个` : ""}`} open={draft.backup.candidates.length > 0 || undefined}>
-          <BackupPolicyEditor policy={draft.backup} disabled={working} change={(backup) => setDraft({ ...draft, backup })} />
-        </Details>
-      ) : null}
+      {efforts.length ? (
+        <div className="grid gap-1 text-sm">
+          <Select
+            label={deviceCopy.ai.effortLabel}
+            className="w-full"
+            disabled={working || (cursor && !manager.model.trim())}
+            value={"arc:" + (reasoningEffort ?? "")}
+            onValueChange={(val) => {
+              if (working || (cursor && !manager.model.trim())) return
+              const nextEffort = val.slice(4) || null
+              if (nextEffort !== manager.reasoning_effort) {
+                void save({ ...manager, reasoning_effort: nextEffort })
+              }
+            }}
+            options={[
+              { value: "arc:", label: effortLabel(null) },
+              ...(reasoningEffort && !efforts.includes(reasoningEffort) ? [{ value: "arc:" + reasoningEffort, label: effortLabel(reasoningEffort) }] : []),
+              ...efforts.map((effort) => ({ value: "arc:" + effort, label: effortLabel(effort) })),
+            ]}
+          />
+        </div>
+      ) : (
+        <div className="grid content-end gap-1 pb-2 text-sm text-secondary">
+          <span className="font-medium text-foreground">{deviceCopy.ai.effortLabel}</span>
+          <span>自动</span>
+        </div>
+      )}
+    </div>
+  )
+}
 
+function BackupPolicyForm({
+  manager,
+  working,
+  busy,
+  save,
+}: {
+  manager: ManagerSettings
+  working: boolean
+  busy: boolean
+  save(manager: ManagerSettings): Promise<boolean>
+}) {
+  const [policy, setPolicy] = useState(manager.backup)
+  const dirty = JSON.stringify(policy) !== JSON.stringify(manager.backup)
+  const invalid = policy.candidates.some((candidate) => !candidate.model.trim())
+
+  return (
+    <form
+      className="grid gap-3 pb-2"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (working || !dirty || invalid) return
+        void save({
+          ...manager,
+          backup: {
+            ...policy,
+            candidates: policy.candidates.map((candidate) => ({ ...candidate, model: candidate.model.trim() })),
+          },
+        })
+      }}
+    >
+      <BackupPolicyEditor policy={policy} disabled={working} change={setPolicy} />
       {dirty ? (
-        <Button type="submit" variant="primary" size="sm" className="w-fit" disabled={working || invalid}>
-          <BusyIcon busy={busy} />保存设置
+        <Button type="submit" variant="secondary" size="sm" className="w-fit" disabled={working || invalid}>
+          <BusyIcon busy={busy} />保存
         </Button>
       ) : null}
     </form>
   )
 }
 
-/** Flat, single-level Drawer content for configuring one AI provider's auth, model, keys, custom endpoint, and diagnostics. */
+/** Flat, single-level Drawer content: Status → Step Rail Login → Keys → Execution Model → Custom Endpoint → Folded Advanced. */
 function ProviderDrawerBody({
   item,
   subject = "computer",
   response,
+  showMultiTool = false,
   openAdvanced = false,
   busy,
   disabled = false,
@@ -1479,12 +1444,14 @@ function ProviderDrawerBody({
   probe,
   reload,
   test,
+  makePrimary,
   change,
   saveManager,
 }: {
   item: ProviderStatus
   subject?: Subject
   response: NodeSettingsResponse
+  showMultiTool?: boolean
   openAdvanced?: boolean
   busy: string
   disabled?: boolean
@@ -1493,13 +1460,14 @@ function ProviderDrawerBody({
   probe(): Promise<void>
   reload?(): void
   test(): Promise<AppServerLink | null>
+  makePrimary?(): void
   change(key: string, value: Omit<Change, "provider">): Promise<boolean>
   saveManager(manager: ManagerSettings): Promise<boolean>
 }) {
   const clipboard = useClipboard(item.setup?.command, {
     duration: null,
-    onCopied: () => toast("已复制登录命令", { tone: "success" }),
-    onFailed: () => toast("请选中命令后复制", { tone: "warning" }),
+    onCopied: () => toast("已复制", { tone: "success" }),
+    onFailed: () => toast("选中命令后复制", { tone: "warning" }),
   })
   const name = providerNames[item.provider]
   const display = response.display_paths
@@ -1510,6 +1478,8 @@ function ProviderDrawerBody({
   const models = item.probe.catalog.state === "available" ? item.probe.catalog.models : null
   const issue = providerPrimaryIssue(item)
   const needsLogin = providerNeedsLogin(item)
+  const canPromote = Boolean(makePrimary && !bot && item.supports.includes("agent") && (item.installed || item.app_server?.mode === "system"))
+
   const [editing, setEditing] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
   const [value, setValue] = useState("")
@@ -1539,7 +1509,7 @@ function ProviderDrawerBody({
     return (
       <li key={row.name} className="grid gap-2 rounded-control bg-surface-muted/60 py-1.5 ps-3 pe-1.5">
         <div className="flex min-h-8 min-w-0 flex-wrap items-center gap-x-2">
-          {deleting === row.name && row.set ? <span className="order-first basis-full pt-1 text-sm text-foreground">删除后本节点将无法使用它</span> : null}
+          {deleting === row.name && row.set ? <span className="order-first basis-full pt-1 text-sm text-foreground">删除后本节点无法使用它</span> : null}
           {friendly ? (
             <span className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-sm" title={row.name}>
               <terms.secret.icon aria-hidden="true" className="size-4 shrink-0 text-secondary" />
@@ -1549,7 +1519,7 @@ function ProviderDrawerBody({
             <span className="min-w-0 flex-1 truncate font-mono text-sm" title={row.name}>{row.name}</span>
           )}
           <span className={cn("shrink-0 text-sm", missing ? "text-warning" : "text-secondary")}>
-            {row.set ? "已保存" : row.inherited ? "沿用本机" : "未填写"}
+            {row.set ? "已保存" : row.inherited ? "沿用本机" : "未填"}
           </span>
           {deleting === row.name && row.set ? null : (
             <Button type="button" variant="ghost" size="sm" aria-label={`${row.set ? "替换" : "填写"} ${row.name}`} disabled={working} onClick={() => { setEditing(row.name); setValue("") }}>
@@ -1572,6 +1542,7 @@ function ProviderDrawerBody({
             className="flex min-w-0 items-end gap-2 pe-1 pb-1"
             onSubmit={(event) => {
               event.preventDefault()
+              if (working || !value) return
               void setVariable(`env:${row.name}`, row.name, value).then((ok) => {
                 if (ok) {
                   setEditing(null)
@@ -1593,56 +1564,72 @@ function ProviderDrawerBody({
 
   return (
     <div className="grid gap-6 pb-4">
-      {/* Status & live probe */}
+      {/* Status & top actions */}
       <section className="grid gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <ProviderStatusBadge item={item} subject={subject} />
             {item.probe.checked_at_ms ? (
-              <span className="text-sm text-secondary">
-                上次检查：{new Date(item.probe.checked_at_ms).toLocaleTimeString()}
+              <span className="text-xs text-secondary tabular-nums">
+                {new Date(item.probe.checked_at_ms).toLocaleTimeString()}
               </span>
             ) : null}
           </div>
-          <Button type="button" variant="secondary" size="sm" disabled={working} onClick={() => void probe()}>
-            <BusyIcon busy={busy === `${item.provider}:probe`} icon={RotateCw} />检查可用性
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {canPromote ? (
+              <Button type="button" variant="secondary" size="sm" disabled={working} onClick={makePrimary}>
+                {showMultiTool ? "设为对话" : "设为主力"}
+              </Button>
+            ) : null}
+            <Button type="button" variant="secondary" size="sm" disabled={working} onClick={() => void probe()}>
+              <BusyIcon busy={busy === `${item.provider}:probe`} icon={RotateCw} />检查
+            </Button>
+          </div>
         </div>
         {!item.installed && item.app_server?.mode !== "system" ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border bg-surface-muted/40 p-3 text-sm">
-            <span className="text-secondary">{whereLabel(subject)}上尚未检测到 {name} 程序。</span>
+            <span className="text-secondary">{whereLabel(subject)}未检测到 {name}</span>
             <ActionLink variant="secondary" size="sm" href={installLinks[item.provider]} target="_blank" rel="noopener noreferrer">
-              <Download aria-hidden="true" />安装指南
+              <Download aria-hidden="true" />安装
             </ActionLink>
           </div>
         ) : null}
         {error ? <InlineError error={error} action={needsRead && reload ? { label: "重新读取", onClick: reload } : undefined} /> : null}
       </section>
 
-      {/* Guided CLI login (shown prominently if sign-in required, folded otherwise) */}
+      {/* Arc-style compact 2-step login rail */}
       {item.setup ? (
         needsLogin ? (
-          <section className="grid gap-2.5 rounded-control border border-warning-border bg-warning-subtle/40 p-3 text-sm">
-            <h5 className="font-medium text-warning">登录 {name}</h5>
-            <p className="text-secondary">
-              {item.provider === "cursor"
-                ? "1. 在运行该节点的电脑终端执行以下命令登录 Cursor 订阅账户："
-                : "1. 在运行该节点的电脑终端执行以下命令完成登录："}
-            </p>
-            {item.setup.directory ? <FolderPath path={item.setup.directory} shown={display[item.setup.directory]} /> : null}
-            <div className="flex min-w-0 items-end gap-2">
-              <div className="min-w-0 flex-1">
-                <Input label={`${name} 登录命令`} aria-label={`${name} 登录命令`} readOnly className="min-w-0 font-mono" value={item.setup.command} onFocus={(event) => event.target.select()} />
-              </div>
-              <Button type="button" variant="secondary" onClick={() => { if (item.setup) void clipboard.copy(item.setup.command) }}>
-                <Copy aria-hidden="true" />复制
-              </Button>
-            </div>
-            <p className="text-secondary">2. 登录完成后，点击上方「检查可用性」刷新状态。</p>
+          <section className="grid gap-3 border-t pt-4 text-sm">
+            <h5 className="font-medium">登录 {name}</h5>
+            <ol className="grid gap-3">
+              <li className="flex gap-3">
+                <span className="grid size-6 shrink-0 place-items-center rounded-pill bg-surface-muted text-xs font-medium tabular-nums">1</span>
+                <div className="grid min-w-0 flex-1 gap-2">
+                  <span className="text-secondary">{item.provider === "cursor" ? "在节点终端运行命令登录 Cursor" : "在节点终端运行登录命令"}</span>
+                  {item.setup.directory ? <FolderPath path={item.setup.directory} shown={display[item.setup.directory]} /> : null}
+                  <div className="flex min-w-0 items-end gap-2">
+                    <div className="min-w-0 flex-1">
+                      <Input label={`${name} 登录命令`} aria-label={`${name} 登录命令`} readOnly className="min-w-0 font-mono" value={item.setup.command} onFocus={(event) => event.target.select()} />
+                    </div>
+                    <Button type="button" variant="secondary" onClick={() => { if (item.setup) void clipboard.copy(item.setup.command) }}>
+                      <Copy aria-hidden="true" />复制
+                    </Button>
+                  </div>
+                </div>
+              </li>
+              <li className="flex items-center gap-3">
+                <span className="grid size-6 shrink-0 place-items-center rounded-pill bg-surface-muted text-xs font-medium tabular-nums">2</span>
+                <span className="min-w-0 flex-1 text-secondary">完成后刷新状态</span>
+                <Button type="button" variant="secondary" size="sm" disabled={working} onClick={() => void probe()}>
+                  <BusyIcon busy={busy === `${item.provider}:probe`} icon={RotateCw} />检查
+                </Button>
+              </li>
+            </ol>
           </section>
         ) : (
-          <Details label="终端登录命令">
-            <p className="text-sm text-secondary">如需切换账户或重新登录，可在运行该节点的电脑终端执行以下命令：</p>
+          <Details label="登录命令">
+            <p className="text-sm text-secondary">在节点终端运行命令切换或重新登录：</p>
             {item.setup.directory ? <FolderPath path={item.setup.directory} shown={display[item.setup.directory]} /> : null}
             <div className="flex min-w-0 items-end gap-2">
               <div className="min-w-0 flex-1">
@@ -1656,10 +1643,22 @@ function ProviderDrawerBody({
         )
       ) : null}
 
-      {/* Execution model */}
+      {/* Required API keys (skipped for external system App Server) */}
+      {keys.length && item.app_server?.mode !== "system" ? (
+        <section className="grid gap-2 border-t pt-4">
+          <h5 className="text-sm font-medium">{terms.secret.label}</h5>
+          <ul className="grid gap-1.5" aria-label={terms.secret.label}>
+            {keys.map((row) => envRow(row, true))}
+          </ul>
+          <p className="flex items-center gap-1.5 text-sm text-secondary">
+            <Lock aria-hidden="true" className="size-3.5 shrink-0" />只存在{whereLabel(subject)}，保存后不回显
+          </p>
+        </section>
+      ) : null}
+
+      {/* Execution default model (instant-save dropdown) */}
       {execution ? (
         <section className="grid gap-2 border-t pt-4">
-          <h5 className="text-sm font-medium">{deviceCopy.executionModel.label}</h5>
           <ExecutionDetails
             key={`${item.execution_model}:${item.provider}`}
             model={item.execution_model}
@@ -1667,7 +1666,7 @@ function ProviderDrawerBody({
             working={working}
             busy={busy === `${item.provider}:execution_model`}
             save={(model) => change("execution_model", { execution_model: model }).then((ok) => {
-              if (ok) toast("已保存执行默认模型", { tone: "success" })
+              if (ok) toast("已保存", { tone: "success" })
               return ok
             })}
           />
@@ -1685,20 +1684,7 @@ function ProviderDrawerBody({
         </section>
       ) : null}
 
-      {/* Required API keys (skipped for external system App Server) */}
-      {keys.length && item.app_server?.mode !== "system" ? (
-        <section className="grid gap-2 border-t pt-4">
-          <h5 className="text-sm font-medium">{terms.secret.label}</h5>
-          <ul className="grid gap-1.5" aria-label={terms.secret.label}>
-            {keys.map((row) => envRow(row, true))}
-          </ul>
-          <p className="flex items-center gap-1.5 text-sm text-secondary">
-            <Lock aria-hidden="true" className="size-3.5 shrink-0" />密钥只保存在{whereLabel(subject)}上，保存后不会再次明文显示。
-          </p>
-        </section>
-      ) : null}
-
-      {/* Single flat Diagnostics & Advanced disclosure */}
+      {/* Single flat Advanced disclosure */}
       <div className="border-t pt-4">
         <Details label={deviceCopy.ai.diagnosticsTitle} open={openAdvanced || advancedIssue || undefined}>
           <div className="grid gap-5 pt-2 text-foreground">
@@ -1717,8 +1703,7 @@ function ProviderDrawerBody({
               />
             ) : null}
 
-            {/* Program path */}
-            <form className="grid gap-1" onSubmit={(event) => { event.preventDefault(); void change("bin", { bin: bin.trim() }).then((ok) => { if (ok) toast("已保存程序路径", { tone: "success" }) }) }}>
+            <form className="grid gap-1" onSubmit={(event) => { event.preventDefault(); if (working || bin.trim() === item.bin) return; void change("bin", { bin: bin.trim() }).then((ok) => { if (ok) toast("已保存", { tone: "success" }) }) }}>
               <div className="flex min-w-0 items-end gap-2">
                 <div className="min-w-0 flex-1">
                   <PathInput
@@ -1736,9 +1721,8 @@ function ProviderDrawerBody({
               </div>
             </form>
 
-            {/* Bot run directory */}
             {manager ? (
-              <form className="grid gap-1" onSubmit={(event) => { event.preventDefault(); void saveManager({ ...manager, workspace: workspaceDraft.trim() }) }}>
+              <form className="grid gap-1" onSubmit={(event) => { event.preventDefault(); if (working || workspaceDraft.trim() === manager.workspace) return; void saveManager({ ...manager, workspace: workspaceDraft.trim() }) }}>
                 <div className="flex min-w-0 items-end gap-2">
                   <div className="min-w-0 flex-1">
                     <PathInput
@@ -1755,7 +1739,6 @@ function ProviderDrawerBody({
               </form>
             ) : null}
 
-            {/* Other environment variables */}
             <div className="grid gap-2">
               <p className="text-sm font-medium text-secondary">环境变量</p>
               {others.length ? <ul className="grid gap-1.5">{others.map((row) => envRow(row, false))}</ul> : null}
@@ -1763,6 +1746,7 @@ function ProviderDrawerBody({
                 className="grid min-w-0 gap-2"
                 onSubmit={(event) => {
                   event.preventDefault()
+                  if (working || !addName || !newValue || !canSetProviderEnvironment(item.provider, addName)) return
                   void setVariable("add", addName, newValue).then((ok) => {
                     if (ok) {
                       setNewName("")
@@ -1771,25 +1755,24 @@ function ProviderDrawerBody({
                   })
                 }}
               >
-                <Input label="变量名" aria-label="变量名" className="min-w-0 font-mono" placeholder="例如 HTTPS_PROXY" autoCapitalize="characters" spellCheck={false} maxLength={256} value={newName} disabled={working} onChange={(event) => setNewName(event.target.value)} />
+                <Input label="变量名" aria-label="变量名" className="min-w-0 font-mono" placeholder="HTTPS_PROXY" autoCapitalize="characters" spellCheck={false} maxLength={256} value={newName} disabled={working} onChange={(event) => setNewName(event.target.value)} />
                 <div className="flex min-w-0 items-end gap-2">
                   <div className="min-w-0 flex-1">
-                    <Input label="值" type="password" autoComplete="off" aria-label="值" className="min-w-0" placeholder="输入变量值" maxLength={4096} value={newValue} disabled={working} onChange={(event) => setNewValue(event.target.value)} />
+                    <Input label="值" type="password" autoComplete="off" aria-label="值" className="min-w-0" placeholder="变量值" maxLength={4096} value={newValue} disabled={working} onChange={(event) => setNewValue(event.target.value)} />
                   </div>
                   <Button type="submit" variant="secondary" disabled={working || !addName || !newValue || !canSetProviderEnvironment(item.provider, addName)}>
                     <BusyIcon busy={busy === `${item.provider}:add`} icon={Plus} />添加
                   </Button>
                 </div>
               </form>
-              <p className="text-sm text-secondary">只保存在{whereLabel(subject)}上，保存后看不到原值。</p>
-              {item.provider === "cursor" ? <p className="text-sm text-secondary">Cursor 使用本机 CLI 订阅登录，无需填写密钥或认证令牌。</p> : null}
+              <p className="text-sm text-secondary">只存在{whereLabel(subject)}，保存后不回显。</p>
+              {item.provider === "cursor" ? <p className="text-sm text-secondary">Cursor 使用本机 CLI 订阅登录。</p> : null}
               {item.app_server?.mode === "system" ? <p className="text-sm text-secondary">用已在运行的 Codex 时，这些变量不生效。</p> : null}
             </div>
 
-            {/* Probe & observation diagnostics */}
             <div className="grid gap-2 border-t pt-4 text-sm text-secondary">
               <p className="font-medium text-foreground">检查记录</p>
-              <p>{item.probe.checked_at_ms === null ? "尚未主动检查" : `检查于 ${new Date(item.probe.checked_at_ms).toLocaleString()}`}</p>
+              <p>{item.probe.checked_at_ms === null ? "尚未检查" : `检查于 ${new Date(item.probe.checked_at_ms).toLocaleString()}`}</p>
               {item.observed ? (
                 <ul className="grid gap-1">
                   {Object.entries(item.observed).map(([key, observation]) => (
@@ -1797,8 +1780,8 @@ function ProviderDrawerBody({
                   ))}
                 </ul>
               ) : null}
-              {item.probe.catalog.state === "available" && item.probe.catalog.coverage === "partial" ? <p>模型列表可能不完整，可手填其他模型。</p> : null}
-              {item.probe.catalog.state === "unavailable" ? <p>模型列表暂不可用，可继续手填模型名。</p> : null}
+              {item.probe.catalog.state === "available" && item.probe.catalog.coverage === "partial" ? <p>模型列表可能不完整，可手填。</p> : null}
+              {item.probe.catalog.state === "unavailable" ? <p>模型列表暂不可用，可手填模型名。</p> : null}
               {issue?.code === "launch_failed" ? (
                 <div className="grid gap-1">
                   <span className="font-medium text-warning">启动失败原因</span>
@@ -1809,7 +1792,6 @@ function ProviderDrawerBody({
           </div>
         </Details>
       </div>
-      {error ? <InlineError error={error} action={needsRead && reload ? { label: "重新读取", onClick: reload } : undefined} /> : null}
     </div>
   )
 }
@@ -1868,12 +1850,12 @@ function AppServerSettings({
           <Segmented label="Codex 连接方式" labels fill value={draft.mode} options={appServerModes} disabled={working} onChange={(mode) => setDraft({ ...draft, mode })} />
           {dirty ? <Button type="submit" variant="secondary" disabled={working}><BusyIcon busy={busy.endsWith(":app_server")} />保存</Button> : null}
           <Button type="button" variant="ghost" disabled={working || testing || testDirty || blocked || link.state === "off"} onClick={() => void runTest()}>
-            <BusyIcon busy={testing} icon={PlugZap} />测试连接
+            <BusyIcon busy={testing} icon={PlugZap} />测试
           </Button>
         </div>
         <div className="grid gap-1">
           <Input
-            label={draft.mode === "system" ? "外部服务连接路径" : "你的 Codex 连接路径（可选）"}
+            label={draft.mode === "system" ? "外部连接路径" : "本地 Codex 路径（可选）"}
             id="codex-socket"
             name="socket"
             className="min-w-0 font-mono"
@@ -1887,12 +1869,10 @@ function AppServerSettings({
             onChange={(event) => setDraft({ ...draft, socket: event.target.value })}
           />
           <p className="text-sm text-secondary">
-            {draft.mode === "system"
-              ? "填写运行该节点的电脑上的绝对路径，并共享该外部服务的会话。"
-              : "仅在需要把回复送入你本地正在运行的 Codex 会话时填写。"}
+            {draft.mode === "system" ? "填写节点电脑上的绝对路径。" : "仅在同步回复到本地 Codex 会话时填写。"}
           </p>
         </div>
-        {testDirty ? <p role="status" className="text-sm text-secondary">保存后可测试连接</p> : blocked ? null : <LinkLine link={shown} prefix={tested ? "测试：" : ""} />}
+        {testDirty ? <p role="status" className="text-sm text-secondary">保存后可测试</p> : blocked ? null : <LinkLine link={shown} prefix={tested ? "测试：" : ""} />}
         {!testDirty && (shown.state === "handshake_failed" || shown.state === "launch_failed") ? (
           <code className="break-all font-mono text-xs text-warning">{shown.reason}</code>
         ) : null}
@@ -1901,7 +1881,7 @@ function AppServerSettings({
         <div className="grid gap-2 text-sm text-secondary">
           {draft.mode === "spawn" ? (
             <p className="grid gap-0.5">
-              <span className="font-medium text-foreground">节点独立的 Codex 目录</span>
+              <span className="font-medium text-foreground">节点 Codex 目录</span>
               <FolderPath path={home ?? ""} shown={home ? display[home] : "由节点自动创建"} />
             </p>
           ) : null}
@@ -1917,64 +1897,14 @@ function AppServerSettings({
   )
 }
 
-function KeyField({
-  name,
-  subject,
-  working,
-  busy,
-  more,
-  save,
-}: {
-  name: string
-  subject: Subject
-  working: boolean
-  busy: boolean
-  more: number
-  save(name: string, value: string): Promise<boolean>
-}) {
-  const [value, setValue] = useState("")
-  const label = providerKeyName(name)
-  return (
-    <form
-      className="grid gap-2"
-      onSubmit={(event) => {
-        event.preventDefault()
-        if (value) void save(name, value).then((ok) => { if (ok) setValue("") })
-      }}
-    >
-      <div className="flex min-w-0 items-end gap-2">
-        <div className="min-w-0 flex-1">
-          <Input
-            label={`缺少 ${label}${more > 0 ? `，还有 ${more} 项` : ""}`}
-            id={`key-${name}`}
-            type="password"
-            autoComplete="new-password"
-            data-1p-ignore=""
-            spellCheck={false}
-            className="min-w-0"
-            placeholder={`粘贴 ${label}`}
-            maxLength={4096}
-            value={value}
-            disabled={working}
-            onChange={(event) => setValue(event.target.value)}
-          />
-        </div>
-        <Button type="submit" variant="secondary" disabled={working || !value}><BusyIcon busy={busy} />保存</Button>
-      </div>
-      <p className="flex items-center gap-1.5 text-sm text-secondary">
-        <Lock aria-hidden="true" className="size-4 shrink-0" />只保存在{whereLabel(subject)}上
-      </p>
-    </form>
-  )
-}
-
 function choiceNote(item: ProviderStatus): string {
   const summary = providerStatusSummary(item)
   if (summary.state !== "needs_setup") return summary.label
-  const later = "之后在「设置 → 我的设备」中处理"
+  const later = "之后在「我的设备」处理"
   return `${summary.label} · ${summary.detail ? `${summary.detail}，${later}` : later}`
 }
 
+/** Instant-save execution model picker (only custom text shows `保存`). */
 function ExecutionDetails({
   model,
   models,
@@ -1996,63 +1926,68 @@ function ExecutionDetails({
   }, [model])
   const typing = chosen ?? modelTyped(model, models)
   const dirty = draft.trim() !== model
+
+  if (models && !typing) {
+    return (
+      <div className="grid gap-1 text-sm">
+        <Select
+          label={deviceCopy.executionModel.label}
+          className="w-full"
+          name="execution_model"
+          disabled={working}
+          value={"arc:" + model}
+          onValueChange={(selected) => {
+            const value = selected.slice(4)
+            if (value === otherModel) {
+              setTyping(true)
+              setDraft(model)
+            } else if (value !== model) {
+              void save(value)
+            }
+          }}
+          options={[
+            { value: "arc:", label: deviceCopy.executionModel.default },
+            ...(modelTyped(model, models) ? [{ value: "arc:" + model, label: model }] : []),
+            ...models.map((choice) => ({ value: "arc:" + choice.id, label: choice.name })),
+            { value: "arc:" + otherModel, label: deviceCopy.executionModel.other },
+          ]}
+        />
+      </div>
+    )
+  }
+
   return (
-    <form className="grid gap-2" onSubmit={(event) => { event.preventDefault(); void save(draft.trim()) }}>
-      {models && !typing ? (
-        <div className="grid gap-1 text-sm">
-          <Select
-            label={deviceCopy.executionModel.label}
-            className="w-full"
-            name="execution_model"
-            disabled={working}
-            value={"arc:" + draft}
-            onValueChange={(selected) => {
-              const value = selected.slice(4)
-              if (value === otherModel) {
-                setTyping(true)
-                setDraft("")
-              } else {
-                setDraft(value)
-              }
-            }}
-            options={[
-              { value: "arc:", label: deviceCopy.executionModel.default },
-              ...models.map((choice) => ({ value: "arc:" + choice.id, label: choice.name })),
-              { value: "arc:" + otherModel, label: deviceCopy.executionModel.other },
-            ]}
-          />
-        </div>
-      ) : (
-        <div className="flex min-w-0 items-end gap-2">
-          <div className="grid min-w-0 flex-1 gap-1 text-sm">
-            <Input
-              label={deviceCopy.executionModel.label}
-              name="execution_model"
-              value={draft}
-              disabled={working}
-              placeholder={deviceCopy.executionModel.default}
-              onChange={(event) => setDraft(event.target.value)}
-            />
-          </div>
-          {models ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="md"
-              aria-label={deviceCopy.executionModel.pick}
-              title={deviceCopy.executionModel.pick}
-              disabled={working}
-              onClick={() => {
-                setTyping(false)
-                setDraft(models.some((choice) => choice.id === draft) ? draft : "")
-              }}
-            >
-              <List aria-hidden="true" />
-            </Button>
-          ) : null}
-        </div>
-      )}
-      {dirty ? <Button type="submit" variant="secondary" size="sm" className="w-fit" disabled={working}><BusyIcon busy={busy} />保存</Button> : null}
+    <form className="flex min-w-0 items-end gap-2" onSubmit={(event) => { event.preventDefault(); if (!working && dirty) void save(draft.trim()) }}>
+      <div className="min-w-0 flex-1 text-sm">
+        <Input
+          label={deviceCopy.executionModel.label}
+          name="execution_model"
+          value={draft}
+          disabled={working}
+          placeholder={deviceCopy.executionModel.default}
+          onChange={(event) => {
+            setTyping(true)
+            setDraft(event.target.value)
+          }}
+        />
+      </div>
+      {dirty ? <Button type="submit" variant="secondary" disabled={working}><BusyIcon busy={busy} />保存</Button> : null}
+      {models ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="md"
+          aria-label={deviceCopy.executionModel.pick}
+          title={deviceCopy.executionModel.pick}
+          disabled={working}
+          onClick={() => {
+            setTyping(false)
+            setDraft(model)
+          }}
+        >
+          <List aria-hidden="true" />
+        </Button>
+      ) : null}
     </form>
   )
 }
@@ -2084,12 +2019,13 @@ function EndpointDetails({
       className="grid gap-2.5"
       onSubmit={(event) => {
         event.preventDefault()
+        if (working || !dirty || !baseUrl.trim() || !models.length) return
         void save("endpoint", {
           opencode_endpoint: { protocol, base_url: baseUrl.trim(), models, ...(token.trim() ? { api_key: token.trim() } : {}) },
         }).then((saved) => {
           if (saved) {
             setToken("")
-            toast("已保存自定义模型服务", { tone: "success" })
+            toast("已保存", { tone: "success" })
           }
         })
       }}
@@ -2104,7 +2040,7 @@ function EndpointDetails({
           options={Object.entries(protocolLabels).map(([value, label]) => ({ value: "arc:" + value, label }))}
         />
       </div>
-      <Input label="服务地址（Base URL）" type="url" required spellCheck={false} maxLength={2048} value={baseUrl} disabled={working} onChange={(event) => setBaseUrl(event.target.value)} />
+      <Input label="Base URL" type="url" required spellCheck={false} maxLength={2048} value={baseUrl} disabled={working} onChange={(event) => setBaseUrl(event.target.value)} />
       <Input
         label="API 密钥"
         type="password"
@@ -2112,13 +2048,13 @@ function EndpointDetails({
         data-1p-ignore=""
         spellCheck={false}
         maxLength={4096}
-        placeholder={endpoint?.has_api_key ? "已保存，留空不修改" : "可留空"}
+        placeholder={endpoint?.has_api_key ? "已保存，留空不改" : "可留空"}
         value={token}
         disabled={working}
         onChange={(event) => setToken(event.target.value)}
       />
       <Textarea label="可用模型（每行或逗号分隔）" required spellCheck={false} value={modelText} disabled={working} onChange={(event) => setModelText(event.target.value)} />
-      <p className="text-sm text-secondary">使用自定义服务时，模型名填 custom/{models[0] ?? "<模型名>"}</p>
+      <p className="text-sm text-secondary">模型名填 custom/{models[0] ?? "<模型名>"}</p>
       {dirty || endpoint ? (
         <div className="flex flex-wrap gap-2">
           {dirty ? (
@@ -2132,10 +2068,10 @@ function EndpointDetails({
               <Button type="button" variant="danger" size="sm" disabled={working} onClick={() => {
                 setDeleting(false)
                 void save("endpoint_delete", { opencode_endpoint: null }).then((ok) => {
-                  if (ok) toast("已删除自定义模型服务", { tone: "success" })
+                  if (ok) toast("已删除", { tone: "success" })
                 })
               }}>
-                <BusyIcon busy={busy === "opencode:endpoint_delete"} />确认删除
+                <BusyIcon busy={busy === "opencode:endpoint_delete"} />删除
               </Button>
             </>
           ) : (
@@ -2216,7 +2152,7 @@ function Folders({
               label="文件夹路径"
               aria-label="文件夹路径"
               className="min-w-0 font-mono"
-              placeholder={roots.length || suggested.length ? "输入其他文件夹路径" : "~/projects"}
+              placeholder={roots.length || suggested.length ? "其他文件夹" : "~/projects"}
               value={folder}
               disabled={busy}
               onChange={(event) => setFolder(event.target.value)}
@@ -2271,7 +2207,7 @@ function BackupPolicyEditor({
       </label>
       <p className="text-sm text-secondary">{deviceCopy.ai.backupDescription}</p>
       {policy.candidates.map((candidate, index) => (
-        <div key={ids[index] ?? index} className="grid gap-2.5 rounded-control border bg-surface p-3">
+        <div key={ids[index] ?? index} className="grid gap-2.5 border-t pt-3">
           <div className="grid gap-2 sm:grid-cols-2">
             <Select
               label={`备用 AI ${index + 1}`}
@@ -2286,7 +2222,7 @@ function BackupPolicyEditor({
             <Input
               label="模型名称"
               aria-label={`备用模型 ${index + 1}`}
-              placeholder="输入模型名称"
+              placeholder="模型名称"
               required
               value={candidate.model}
               disabled={disabled}
@@ -2308,7 +2244,7 @@ function BackupPolicyEditor({
                 />
               </div>
             ) : (
-              <span className="text-sm text-secondary">思考深度由 AI 服务决定</span>
+              <span className="text-sm text-secondary">思考深度：自动</span>
             )}
             <Button
               type="button"
@@ -2338,7 +2274,7 @@ function BackupPolicyEditor({
           change({ ...policy, candidates: [...policy.candidates, { provider: "codex", model: "", reasoning_effort: null }] })
         }}
       >
-        <Plus aria-hidden="true" />添加备用模型
+        <Plus aria-hidden="true" />添加
       </Button>
     </div>
   )

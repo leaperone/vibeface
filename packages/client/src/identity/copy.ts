@@ -226,9 +226,9 @@ export const deviceCopy = {
   rejected: (name: string) => `已拒绝「${name}」`,
   addedManager: (name: string) => `已添加「${name}」为管理设备`,
   /** 可用文件夹: what it is. */
-  folders: '允许 Bot 和执行工具读写的项目目录',
+  folders: '允许 AI 读写的项目目录',
   /** A computer's bot as `botReadiness` reports it; `null`: it has none set up. */
-  botStatus: { ready: 'Bot 已就绪', unverified: 'Bot 可直接使用', starting: 'Bot 启动中', needs_setup: 'Bot 需配置', none: '尚未配置 AI', unknown: '离线，状态未知' },
+  botStatus: { ready: 'Bot 就绪', unverified: 'Bot 可用', starting: 'Bot 启动中', needs_setup: 'Bot 需配置', none: '未配 AI', unknown: '设备离线' },
   /** An offline computer reports nothing, so no bot there is unknown rather than none. */
   botState: (bot: 'ready' | 'unverified' | 'starting' | 'needs_setup' | null | undefined, online: boolean | undefined) => bot ?? (online === false ? 'unknown' as const : 'none' as const),
   /** This computer has a provider installed but no use of any turned on, as a computer that just joined starts. */
@@ -239,38 +239,38 @@ export const deviceCopy = {
    * Plain-language explanation of the two jobs on a node: one AI handles conversation & coordination, any number execute tasks.
    */
   roles: {
-    bot: { label: '对话协调（Bot）', note: '选 1 个', hint: (provider: string) => `由这台设备的 ${provider} 负责回复消息和拆分任务` },
+    bot: { label: '对话协调', note: '选 1 个', hint: (provider: string) => `用 ${provider} 回复消息和拆分任务` },
     /** A task reaches a device as its bot's turn, so turning this on with no bot runs one too. */
-    execution: { label: '任务执行工具', note: '可多选', hint: (provider: string) => `允许把代码和命令任务交给这台设备的 ${provider} 执行` },
+    execution: { label: '执行任务', note: '可多选', hint: (provider: string) => `允许 ${provider} 执行代码和命令任务` },
   },
   /** How Codex work reaches an App Server: the one already running on that computer, or one Vibeface starts. */
-  appServer: { system: '用已在运行的', spawn: '由 Vibeface 启动', useSpawn: '改由 Vibeface 启动' },
+  appServer: { system: '用已在运行的', spawn: '由 Vibeface 启动', useSpawn: '改用内置' },
   /** The bot's model: a choice from the list its provider gives, with 其他… and 从列表选 switching to and from typing it. */
-  botModel: { label: '默认模型', default: '自动（由 AI 服务决定）', other: '手动输入…', pick: '从列表选' },
+  botModel: { label: '默认模型', default: '自动', other: '手动输入…', pick: '从列表选' },
   /** The model used by dispatched work when a task does not name one. */
-  executionModel: { label: '执行默认模型', default: '自动（由 AI 服务决定）', other: '手动输入…', pick: '从列表选' },
-  /** Plain-language copy shared by the redesigned Web & Mobile node AI settings. */
+  executionModel: { label: '执行模型', default: '自动', other: '手动输入…', pick: '从列表选' },
+  /** Concise copy aligned with web-ux.md (≤22-char descriptions, 2–4 char verb buttons) and OpenBot + Orca layout. */
   ai: {
     simpleTitle: '主力 AI',
-    simpleDescription: '选 1 个 AI 负责在这里回复 Bot 消息并执行任务。',
-    coordinatorTitle: '对话协调（Bot）',
-    coordinatorDescription: '选 1 个 AI 负责回复你的消息、拆解需求并分配任务。',
-    executionTitle: '任务执行工具',
-    executionDescription: '负责实际读写代码和运行命令，可同时开启多个按需调用。',
-    multiToolTitle: '多工具协作与备用模型',
-    multiToolDescription: '需要区分对话与执行 AI、启用多个执行工具，或设置备用模型时开启。',
+    simpleDescription: '选 1 个 AI 负责回复与执行',
+    coordinatorTitle: '对话协调',
+    coordinatorDescription: '选 1 个 AI 负责回复与派活',
+    toolsTitle: 'AI 工具',
+    toolsSimpleDescription: '点一项查看状态或配置',
+    toolsMultiDescription: '开启开关即可参与执行任务',
+    multiToolTitle: '多工具协作',
+    multiToolDescription: '分开选对话与执行，或设备用模型',
     effortLabel: '思考深度',
-    effortDescription: '应用于下一回合，是否支持以所选模型为准。',
     backupTitle: '备用模型',
-    backupToggle: '主模型失败时自动尝试备用模型',
-    backupDescription: '仅在原回合明确未执行时按顺序尝试一次，可能使用对应 AI 账户的额度。',
+    backupToggle: '自动尝试备用模型',
+    backupDescription: '原回合未执行时按顺序尝试一次',
     endpointTitle: '自定义模型服务',
-    diagnosticsTitle: '诊断与高级设置',
-    detectLabel: '自动检测',
-    detectRunning: '正在检测本机 AI 工具…',
-    detectDone: '检测完成，状态已更新。',
-    detectPartial: '部分工具未能完成检测，可打开对应配置重试。',
-    disableLabel: '停用本节点 AI',
+    diagnosticsTitle: '高级设置',
+    detectLabel: '检测',
+    detectRunning: '正在检测…',
+    detectDone: '检测完成',
+    detectPartial: '部分未完成，点对应工具重试',
+    disableLabel: '停用',
     configureLabel: '配置',
   },
 }
