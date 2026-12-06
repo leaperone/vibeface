@@ -191,6 +191,30 @@ pub struct Choice {
     pub label: String,
     #[serde(default)]
     pub action: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(default)]
+    pub risk: Option<String>,
+}
+
+impl Choice {
+    pub fn display_label(&self) -> String {
+        let mut parts = vec![self.label.clone()];
+        if self.recommended {
+            parts.push("[推荐]".into());
+        }
+        if self.risk.as_deref() == Some("high") {
+            parts.push("[高风险]".into());
+        } else if self.risk.as_deref() == Some("medium") {
+            parts.push("[中风险]".into());
+        }
+        if let Some(desc) = self.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            parts.push(format!("· {desc}"));
+        }
+        parts.join(" ")
+    }
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Task {

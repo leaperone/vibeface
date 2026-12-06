@@ -194,6 +194,7 @@ impl Desktop {
             (vibeface_client::Provider::Claude, "Claude"),
             (vibeface_client::Provider::Pi, "Pi"),
             (vibeface_client::Provider::Opencode, "OpenCode"),
+            (vibeface_client::Provider::Antigravity, "Antigravity"),
         ] {
             let mut row = self
                 .row(label, "读取就绪状态与可用模型后再配置。")
@@ -724,6 +725,7 @@ impl Desktop {
             (vibeface_client::Provider::Claude, "Claude"),
             (vibeface_client::Provider::Pi, "Pi"),
             (vibeface_client::Provider::Opencode, "OpenCode"),
+            (vibeface_client::Provider::Antigravity, "Antigravity"),
         ] {
             let is_opencode = matches!(provider, vibeface_client::Provider::Opencode);
             owner_settings = owner_settings.child(self.button(

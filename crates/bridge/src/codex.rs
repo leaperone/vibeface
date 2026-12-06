@@ -483,6 +483,7 @@ impl Drop for AbortWriter {
 const TEXT_LIMIT: usize = 16_384;
 const VALUE_LIMIT: usize = 16_384;
 const ITEM_LIMIT: usize = 200;
+const HIDDEN_LIMIT: usize = ITEM_LIMIT;
 const RING_LIMIT: usize = 20;
 const THREAD_CACHE_LIMIT: usize = 1024;
 
@@ -582,6 +583,12 @@ impl ThreadState {
 
     fn item(&mut self, id: &str) -> &mut Value {
         if !self.items.contains_key(id) && self.items.len() >= ITEM_LIMIT {
+            if !self.hidden.contains_key("dropped_item")
+                && self.hidden.len() >= HIDDEN_LIMIT
+                && let Some(key) = self.hidden.keys().next().cloned()
+            {
+                self.hidden.remove(&key);
+            }
             return self.hidden.entry("dropped_item".into()).or_default();
         }
         self.items
@@ -637,6 +644,12 @@ impl Cache {
                 .filter(|(_, state)| state.status["type"] != "active")
                 .min_by_key(|(_, state)| state.updated_at_ms)
                 .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    self.threads
+                        .iter()
+                        .min_by_key(|(_, state)| state.updated_at_ms)
+                        .map(|(id, _)| id.clone())
+                })
             else {
                 break;
             };
@@ -740,10 +753,12 @@ impl Cache {
                 );
             }
             (Some(Category::Output), None) => {
-                self.hidden.insert(method.into(), bounded(params));
+                if self.hidden.len() < HIDDEN_LIMIT || self.hidden.contains_key(method) {
+                    self.hidden.insert(method.into(), bounded(params));
+                }
             }
             (_, None) if method == "thread/started" => {}
-            (_, None) => {
+            (_, None) if self.events.len() < HIDDEN_LIMIT || self.events.contains_key(method) => {
                 self.events.insert(method.into(), bounded(params));
             }
             _ => {}
@@ -814,15 +829,17 @@ impl Cache {
                 }
             }
             "turn/diff/updated" => {
-                state.hidden.insert("diff".into(), bounded(&params["diff"]));
+                if state.hidden.len() < HIDDEN_LIMIT || state.hidden.contains_key("diff") {
+                    state.hidden.insert("diff".into(), bounded(&params["diff"]));
+                }
             }
             method if methods::category(method) == Some(Category::Output) => {
                 if let (Some(id), Some(delta)) = (item_id, params["delta"].as_str()) {
-                    append(
-                        state.hidden.entry(format!("output:{id}")).or_default(),
-                        delta,
-                    );
-                } else {
+                    let key = format!("output:{id}");
+                    if state.hidden.contains_key(&key) || state.hidden.len() < HIDDEN_LIMIT {
+                        append(state.hidden.entry(key).or_default(), delta);
+                    }
+                } else if state.hidden.len() < HIDDEN_LIMIT || state.hidden.contains_key(method) {
                     state.hidden.insert(method.into(), bounded(params));
                 }
             }
@@ -999,6 +1016,10 @@ impl Session {
         writer: &transport::Sender<Write>,
         threads: &BTreeSet<String>,
     ) -> Result<(), String> {
+        self.subscribed.retain(|id| threads.contains(id));
+        self.snapshotted.retain(|id| threads.contains(id));
+        self.resuming.retain(|id| threads.contains(id));
+        self.polled.retain(|id| threads.contains(id));
         if !self.ready {
             return Ok(());
         }
@@ -1698,6 +1719,7 @@ impl DirectSession {
     /// Never `StartReport::Thread`: the thread exists already.
     pub async fn send(&mut self, outgoing: &Outgoing) -> StartReport {
         let rejected = |error: CodexError| StartReport::Rejected(error.failure());
+        let started_here = self.started.contains(&outgoing.thread_id);
         // A thread without a rollout has no turns: nothing to find or steer.
         let resumed = if self.started.contains(&outgoing.thread_id) {
             json!({})
@@ -1727,6 +1749,9 @@ impl DirectSession {
             }
         };
         if let Some(turn_id) = delivered(&resumed["thread"], &outgoing.client_id) {
+            if started_here {
+                self.started.remove(&outgoing.thread_id);
+            }
             return report_turn(turn_id);
         }
         let active = (!outgoing.start_only && resumed["thread"]["status"]["type"] == "active")
@@ -1748,6 +1773,9 @@ impl DirectSession {
                 })
             });
             if !present {
+                if started_here {
+                    self.started.remove(&outgoing.thread_id);
+                }
                 return StartReport::Rejected(ExecFailure::new(
                     FailureKind::WriterBusy,
                     "the reserved native turn is no longer active",
@@ -1789,6 +1817,9 @@ impl DirectSession {
                 self.request("turn/start", params).await
             }
         };
+        if started_here {
+            self.started.remove(&outgoing.thread_id);
+        }
         let sent = match result {
             Ok(reply) => reply["turn"]["id"]
                 .as_str()
@@ -2457,6 +2488,32 @@ mod tests {
     }
 
     #[test]
+    fn observation_bookkeeping_drops_threads_that_are_no_longer_observed() {
+        let (writer, _requests) = writer_channel();
+        let mut state = Session {
+            ready: true,
+            ..Default::default()
+        };
+        for set in [
+            &mut state.subscribed,
+            &mut state.snapshotted,
+            &mut state.resuming,
+            &mut state.polled,
+        ] {
+            set.insert("stale".into());
+        }
+        state
+            .retry_observation_at
+            .insert("stale".into(), Instant::now());
+        state.observe_threads(&writer, &BTreeSet::new()).unwrap();
+        assert!(state.subscribed.is_empty());
+        assert!(state.snapshotted.is_empty());
+        assert!(state.resuming.is_empty());
+        assert!(state.polled.is_empty());
+        assert!(state.retry_observation_at.is_empty());
+    }
+
+    #[test]
     fn native_calls_validate_only_the_transport_boundary() {
         assert!(
             validate_request("future/nativeMethod", &json!({"unmodified":[1,true,null]})).is_ok()
@@ -2764,6 +2821,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn command_output_cache_has_a_key_bound() {
+        let mut cache = Cache::default();
+        for index in 0..(HIDDEN_LIMIT + 50) {
+            cache.observe_event(&json!({
+                "method":"item/commandExecution/outputDelta",
+                "params":{"threadId":"t","itemId":format!("item-{index}"),"delta":"x"}
+            }));
+        }
+        assert!(cache.threads["t"].hidden.len() <= HIDDEN_LIMIT);
+        assert_eq!(cache.threads["t"].hidden["output:item-0"], "x");
+        assert!(!cache.threads["t"].hidden.contains_key("output:item-249"));
+        for index in 0..=ITEM_LIMIT {
+            cache.observe_event(&json!({
+                "method":"item/started",
+                "params":{"threadId":"t","item":{"id":format!("item-extra-{index}"),"type":"commandExecution"}}
+            }));
+        }
+        assert!(cache.threads["t"].hidden.len() <= HIDDEN_LIMIT);
+    }
+
+    #[test]
+    fn active_thread_cache_has_a_hard_bound() {
+        let mut cache = Cache::default();
+        for index in 0..(THREAD_CACHE_LIMIT + 50) {
+            cache.observe_event(&json!({
+                "method":"thread/status/changed",
+                "params":{"threadId":format!("active-{index}"),"status":{"type":"active"}}
+            }));
+        }
+        assert_eq!(cache.threads.len(), THREAD_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn unknown_global_events_have_a_key_bound() {
+        let mut cache = Cache::default();
+        for index in 0..(HIDDEN_LIMIT + 50) {
+            cache.observe_event(&json!({
+                "method":format!("future/event/{index}"),
+                "params":{"value":"x"}
+            }));
+        }
+        assert_eq!(cache.events.len(), HIDDEN_LIMIT);
+    }
+
     async fn next(server: &mut WebSocketStream<LocalStream>) -> Value {
         serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
     }
@@ -2928,6 +3030,18 @@ mod tests {
             let outgoing = Outgoing { thread_id: thread, text: "do the work".into(), client_id: "w1".into(), start_only: true, full_access: true, ..Default::default() };
             assert_eq!(session.send(&outgoing).await, StartReport::Turn { turn_id: "turn-fresh-0".into() },
                 "the thread this session started gets its first turn");
+            assert!(session.started.is_empty(), "the first turn releases the temporary thread marker");
+            let started = session.request("thread/start", json!({"cwd":"/project"})).await.unwrap();
+            let thread = started["thread"]["id"].as_str().unwrap().to_owned();
+            let rejected = session.send(&Outgoing {
+                thread_id: thread,
+                expected_turn_id: Some("expired".into()),
+                client_id: "expired-permit".into(),
+                text: "do not start".into(),
+                ..Default::default()
+            }).await;
+            assert!(matches!(rejected, StartReport::Rejected(_)));
+            assert!(session.started.is_empty(), "a rejected permit releases the temporary thread marker");
             session.close().await;
 
             let mut session = DirectSession::connect(socket.path()).await.unwrap();

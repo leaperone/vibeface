@@ -94,6 +94,22 @@ pub(crate) struct TriageState {
     mutations: tokio::sync::Mutex<()>,
 }
 
+impl TriageState {
+    pub(crate) fn shift_held_requests_after_sleep(&self, sleep_ms: i64) -> usize {
+        if sleep_ms <= 0 {
+            return 0;
+        }
+        let mut count = 0;
+        for held in lock(&self.requests).values_mut() {
+            if let Some(by) = &mut held.answer_by_ms {
+                *by = by.saturating_add(sleep_ms);
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
 #[derive(Default)]
 struct ThreadMetadata {
     cwd: String,
@@ -2274,7 +2290,19 @@ impl Runtime {
             .into_iter()
             .flatten()
             .enumerate()
-            .map(|(index, choice)| json!({"index":index,"label":choice["label"]}))
+            .map(|(index, choice)| {
+                let mut item = json!({"index": index, "label": choice["label"]});
+                if let Some(desc) = choice.get("description").filter(|v| v.is_string()) {
+                    item["description"] = desc.clone();
+                }
+                if choice["recommended"] == true {
+                    item["recommended"] = json!(true);
+                }
+                if let Some(risk) = choice.get("risk").filter(|v| v.is_string()) {
+                    item["risk"] = risk.clone();
+                }
+                item
+            })
             .collect();
         let body = json!({
             "schema_version":triage::SCHEMA_VERSION, "type":"question", "event_id":question_id,

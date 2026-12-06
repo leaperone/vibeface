@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { contextSourceSummary, inputDeliveryDescriptor, inputReceiptDescriptor, pendingInputLabel, workspaceTaskStateDescriptor } from "./presentation.ts"
+import { buildTaskDag, channelBotCountLine, channelCoordinatorRoster, contextSourceSummary, inputDeliveryDescriptor, inputReceiptDescriptor, pendingInputLabel, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor } from "./presentation.ts"
 import type { PendingMessage } from "../chat/types.ts"
-import type { InputReceipt, WorkspaceTask } from "./types.ts"
+import type { InputReceipt, WorkspaceAssignment, WorkspaceTask } from "./types.ts"
 
 test("workspace task descriptors cover every state", () => {
   const states = Object.keys(workspaceTaskStateDescriptor) as WorkspaceTask["state"][]
@@ -41,4 +41,39 @@ test("context source counts follow the shared label order and omit empty kinds",
     { kind: "trigger", label: "本轮交代", count: 1 },
     { kind: "attachment", label: "附件", count: 2 },
   ])
+})
+
+test("buildTaskDag builds hierarchy, dependency titles, and progress counts", () => {
+  const base = {
+    request: "req", expected_result: "res", source_events: [], reply_only: false, revision: 1,
+    action: "continue" as const, request_event: "ev", event_hash: "ev",
+  }
+  const tasks: WorkspaceTask[] = [
+    { ...base, task_id: "root", root_task_id: "root", owner_bot: "coord", title: "总目标", dependencies: ["c2"], created_at_ms: 1, updated_at_ms: 3, state: "waiting_dependencies", waiting_reason: "等前置任务完成" },
+    { ...base, task_id: "c1", root_task_id: "root", parent_task_id: "root", owner_bot: "backend", title: "后端接口", dependencies: [], created_at_ms: 2, updated_at_ms: 2, state: "completed", current_assignment: "a1" },
+    { ...base, task_id: "c2", root_task_id: "root", parent_task_id: "root", owner_bot: "frontend", title: "前端页面", dependencies: ["c1"], created_at_ms: 3, updated_at_ms: 3, state: "running", provider: "antigravity" },
+  ]
+  const assignments: WorkspaceAssignment[] = [
+    {
+      assignment_id: "a1", task_id: "c1", started_revision: 1, bot_id: "backend", execution_node: "node-1",
+      bot_owner_epoch: 1, basis: {}, resource_roots: [], automatic: true, state: "completed", event_hash: "ev1", created_at_ms: 2,
+    },
+  ]
+  const dag = buildTaskDag(tasks, assignments, "root")
+  assert.equal(dag.total, 3)
+  assert.equal(dag.completed, 1)
+  assert.equal(dag.running, 1)
+  assert.equal(dag.waitingDependencies, 1)
+  assert.equal(dag.percent, 33)
+  assert.equal(dag.roots.length, 1)
+  assert.equal(dag.roots[0]?.children.length, 2)
+  assert.deepEqual(dag.roots[0]?.children[1]?.dependencyTitles, ["后端接口"])
+  assert.equal(dag.roots[0]?.children[0]?.assignment?.execution_node, "node-1")
+  assert.equal(taskDagProgressSummary(dag), "已完成 1/3 · 执行中 1 · 等待依赖 1")
+  assert.equal(taskDagProgressSummary({ completed: 2, total: 2, running: 0, waitingDependencies: 0, waitingUser: 1 }), "已完成 2/2 · 待确认 1")
+  assert.equal(taskDagNodeSubtitle({}), "所属 Bot 未加载")
+  assert.equal(taskDagNodeSubtitle({ botName: "后端", deviceName: "Mac", provider: "antigravity" }), "后端 · Mac · Antigravity")
+  const bots = [{ bot_id: "coord", name: "协调" }, { bot_id: "backend", name: "后端" }]
+  assert.equal(channelCoordinatorRoster(["backend", "coord"], "coord", bots), "后端、协调 · 默认协调 协调")
+  assert.equal(channelBotCountLine(2, "missing", bots), "2 个 Bot · 默认协调 Bot 未加载")
 })

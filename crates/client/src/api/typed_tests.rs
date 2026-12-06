@@ -13,6 +13,7 @@ fn sdk_provider_names_and_variant_indices_remain_stable() {
         (Provider::Cursor, "cursor"),
         (Provider::Opencode, "opencode"),
         (Provider::Pi, "pi"),
+        (Provider::Antigravity, "antigravity"),
     ]
     .into_iter()
     .enumerate()

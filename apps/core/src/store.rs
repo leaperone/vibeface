@@ -39,6 +39,7 @@ pub(crate) mod scope_projection;
 pub(crate) mod session_digests;
 mod sync;
 pub(crate) mod triage;
+pub(crate) mod work_journal;
 pub use sync::{MAX_PULL_BYTES, MAX_PULL_EVENTS};
 mod schema_guard;
 #[cfg(test)]

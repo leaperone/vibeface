@@ -66,7 +66,7 @@ def conversation_history_acceptance(options, harness):
 
     try:
         node = harness.Node(run, "HISTORY", binary, workspace, helper)
-        node.configure(manager=None, bins={name: str(guard) for name in ("codex", "claude", "cursor", "opencode", "pi")},
+        node.configure(manager=None, bins={name: str(guard) for name in ("codex", "claude", "cursor", "opencode", "pi", "antigravity")},
                        app_server=harness.SPAWN_APP_SERVER)
         harness.isolate_delivery_node(node)
         node.start()

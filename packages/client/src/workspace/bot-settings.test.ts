@@ -1,13 +1,13 @@
 import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
-import { botModelRows, firedAt, formatIn, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleDetail, scheduleFrequency, scheduleName, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
+import { botModelRows, firedAt, formatIn, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
 import { parseBots, parseConversation } from "./model.ts"
 import type { BotChangeRecord, MemoryMetadata } from "./types.ts"
 import type { OutboxItem, OutboxStore } from "../lib/outbox.ts"
 import { requestKey } from "../lib/secure.ts"
 import { DATA_EPOCH, canRememberMessage, memoryBase, memoryController, memoryResultLabel, memorySaved, parseMemoryControlResult, parseMemoryStateResult } from "./memory.ts"
-import { feedbackMessage, validFeedbackSource, type FeedbackSource } from './feedback.ts'
+import { feedbackDraftKeptError, feedbackMessage, feedbackSavedStatus, validFeedbackSource, type FeedbackSource } from './feedback.ts'
 import type { TranscriptMessage } from '../chat/types.ts'
 
 const at = (day: number, hour: number, minute = 0) => new Date(2026, 9, day, hour, minute).getTime()
@@ -35,6 +35,9 @@ test('feedback quotes an immutable task revision or scoped attachment without a 
   assert.notEqual(original, updated)
   assert.equal(validFeedbackSource({ ...result, revision: 0 }), false)
   assert.throws(() => feedbackMessage(result, 'chat', ' '))
+  assert.equal(feedbackDraftKeptError, '反馈尚未保存，草稿已保留。')
+  assert.equal(feedbackSavedStatus('助手', 'm1'), '反馈已保存在 助手 的主聊天，送达状态请查看原消息。')
+  assert.equal(feedbackSavedStatus('助手', null), '反馈已保存，但未取得消息位置；请打开 助手 的主聊天查看是否送达。')
 })
 
 test("unknown running providers still show effort-only Bot preferences without duplicates", () => {
@@ -286,6 +289,8 @@ test("next runs read as a short time from now", () => {
   assert.equal(formatIn(now + 30_000, now), "1 分钟后")
   assert.equal(formatIn(now + 3 * 3_600_000, now), "3 小时后")
   assert.equal(formatIn(now + 2 * 86_400_000, now), "2 天后")
+  assert.equal(scheduleNextRunCaption(at(20, 21, 30), at(20, 8)), "下次 今天 21:30 · 14 小时后")
+  assert.equal(scheduleNextRunPending, "下次时刻待确认")
 })
 
 test("schedules sort by next run with paused ones last", () => {

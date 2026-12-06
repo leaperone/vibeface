@@ -597,7 +597,7 @@ impl Desktop {
             for choice in &question.choices {
                 row = row.child(self.button(
                     SharedString::from(format!("q-{}-{}", question.question_id, choice.label)),
-                    choice.label.clone(),
+                    choice.display_label(),
                     Command::Answer {
                         conversation_id: question.conversation_id.clone(),
                         question_id: question.question_id.clone(),
@@ -862,6 +862,7 @@ impl Desktop {
             (vibeface_client::Provider::Claude, "claude"),
             (vibeface_client::Provider::Pi, "pi"),
             (vibeface_client::Provider::Opencode, "opencode"),
+            (vibeface_client::Provider::Antigravity, "antigravity"),
         ] {
             page = page.child(
                 self.row(

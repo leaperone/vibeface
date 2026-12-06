@@ -38,6 +38,9 @@ impl Backend {
                         source_events: vec![],
                         dependencies: csv("dependencies"),
                         reply_only: false,
+                        provider: None,
+                        model: None,
+                        cwd: None,
                     },
                 })
                 .await?

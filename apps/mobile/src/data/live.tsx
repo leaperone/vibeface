@@ -11,7 +11,7 @@ import { warmReconnect } from '@vibeface/client/lib/link.ts'
 import { WorkspaceProvider as SharedWorkspace, useWorkspace as useShared } from '@vibeface/client/workspace/context.tsx'
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
 import { mainConversationAttention } from '@vibeface/client/workspace/home.ts'
-import { inboxItems, waitingItems, type InboxItem } from '@vibeface/client/workspace/inbox.ts'
+import { openJoins } from '@vibeface/client/workspace/inbox.ts'
 import { addressName, deviceOnline, entryLabel } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness, parsePendingMessage } from '@vibeface/client/workspace/model.ts'
 import { latestAssistantTime, pendingOnTheWay, presenceTicks, replyConnection, replyPresence } from '@vibeface/client/chat/presence.ts'
@@ -44,16 +44,12 @@ const SharedContext = createContext<Shared | null>(null)
 /** The shared workspace while a member connection is up, for screens that call its actions directly; null before that. */
 export const useLive = () => useContext(SharedContext)
 
-/** 手机可处理的待处理项；会话提醒由网页 Bell 承载；没有连接时不返回列表。 */
-export function useInbox(): InboxItem[] {
+/** 设置页待处理的全局安全与设备事项：待生效恢复、更换恢复密码提示、新设备加入请求。 */
+export function useSettingsAttention(): { recovery: boolean; count: number } {
   const device = useDevice()
-  const shared = useLive()
-  return shared ? inboxItems({ device, workspace: shared }).filter((item) => item.kind !== 'session') : []
-}
-
-/** How many things wait on the person, as 待处理 and the 消息 tab count them. */
-export function useWaiting(): number {
-  return waitingItems(useInbox()).length
+  const recovery = Boolean(device.pendingRecovery)
+  const count = openJoins(device).length + Number(recovery) + Number(device.rotateHint)
+  return { recovery, count }
 }
 
 /** The real network behind the screens: the shared device and workspace providers, reshaped for `useWorkspace`. */

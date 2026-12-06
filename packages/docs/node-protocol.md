@@ -123,7 +123,7 @@ Node 执行 `codex app-server --listen unix://<socket>`。在 Unix 上，专用 
 | `decision-tokens.json` | decision token 的摘要、`token_id`、标签和创建时间，0600，最多 16 个；明文 token 只在创建时显示一次，撤销即从文件删除 |
 | `triage-webhook.key` | webhook 的 HMAC 密钥，0600；清空 webhook 密钥时删除 |
 | `update.json` | 更新策略（渠道、是否自动、安装根目录），0600，不进入共享记录 |
-| `update-pending.json` | 一次更新激活的 journal（前后版本、快照路径、阶段）；确认成功后删除，失败时保留并要求再次 `update apply`，它存在时不清理任何快照 |
+| `update-pending.json` | 一次更新激活的 journal（前后版本、可选快照路径、阶段与是否强制重置）；确认成功后删除，失败时保留并要求再次 `update apply`，它存在时不清理任何快照 |
 | `delivery-settings.json` | 可选文件交付设置，与 `config.json` 分开 |
 | `delivery-wallet.json` | 独立加密 EVM 钱包，0600，不包含接收密钥 |
 | `delivery/service.sqlite3` | 订单、接收密钥、证明任务、续传偏移、nonce 和签名交易账本；`user_version=1`，只初始化空库，不进入共享 DAG |
@@ -133,8 +133,7 @@ Node 执行 `codex app-server --listen unix://<socket>`。在 Unix 上，专用 
 | `cursor-agent.pid` | 受管 Cursor Agent CLI 的进程组号和程序路径，Node 启动时结束上次遗留且命令相符的进程组 |
 | `cursor/instances/<owner 摘要>/` | 每个 Cursor Bot、coordination Agent 或任务 owner 的私有目录；`config/`、`data/` 是官方 CLI 根，`sessions/` 记录归属，`prompts/` 保存发送前及终态 journal，目录 0700，不进入共享 DAG |
 | `providers/codex/local-login.json` | 首次导入的私有 auth.json 摘要标记，不含认证值；用户独立修改该文件后不再借用本机登录 |
-| `providers/claude/local-login.json` | 当前 Node access 快照的摘要标记，不含认证值；每次启动前先检查私有登录，只有确认未登录时才重新建立借用标记 |
-| `providers/codex/local-login-access.json`、`providers/claude/local-login-access.json` | Node 专属访问令牌快照，0600，不含源刷新令牌；后续更新不写入 CLI 的 auth.json 或 .credentials.json |
+| `providers/codex/local-login-access.json` | Node 专属 Codex 访问令牌快照，0600，不含源刷新令牌；后续更新不写入 CLI 的 auth.json |
 | `providers/pi/sessions/` | pi 原生会话文件，Node 的 `pi/` 仍保存恢复指针 |
 | `providers/opencode/` | OpenCode 私有 XDG 数据、配置、状态、缓存及数据库，不复制用户认证 |
 | `cursor/work-owners.json` | 本机 Cursor 任务到 ACP 会话、owner 和工作目录的映射，0600；不含模型密钥，不进入共享 DAG |

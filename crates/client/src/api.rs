@@ -298,6 +298,7 @@ pub enum Provider {
     Cursor,
     Opencode,
     Pi,
+    Antigravity,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -5229,6 +5230,9 @@ mod offline_tests {
                         source_events: vec![],
                         dependencies: vec![],
                         reply_only: false,
+                        provider: None,
+                        model: None,
+                        cwd: None,
                     },
                 },
                 vec![parent.id.clone()],

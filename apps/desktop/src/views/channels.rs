@@ -507,6 +507,18 @@ impl Desktop {
                                     "任务控制 {action:?} · 预期第 {expected_revision} 版"
                                 ));
                             }
+                            WorkspaceCommand::SetTaskGate {
+                                question_id,
+                                expected_revision,
+                                ..
+                            } => {
+                                let label = if question_id.is_some() {
+                                    format!("等待确认 · 预期第 {expected_revision} 版")
+                                } else {
+                                    format!("已解除确认阻塞 · 预期第 {expected_revision} 版")
+                                };
+                                row = row.child(label);
+                            }
                             WorkspaceCommand::AssignTask {
                                 bot_id,
                                 execution_node,
@@ -611,7 +623,7 @@ impl Desktop {
                             "channel-answer-{}-{}",
                             question.question_id, choice.label
                         )),
-                        choice.label.clone(),
+                        choice.display_label(),
                         Command::Answer {
                             conversation_id: question.conversation_id.clone(),
                             question_id: question.question_id.clone(),

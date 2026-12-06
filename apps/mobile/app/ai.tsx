@@ -1,14 +1,76 @@
-import { RadioMark, SelectionItem } from '@/components/arc/selection'
-import { Bot, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleDashed, List, ListChecks, LoaderCircle, Monitor, Pencil, Play, PlugZap, Plus, Sparkles, Trash2, X, type LucideIcon } from 'lucide-react-native'
-import { useEffect, useState, type ReactNode } from 'react'
-import { View } from 'react-native'
-import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
+import { SelectionItem } from '@/components/arc/selection'
+import { Segmented } from '@/components/arc/segmented'
+import { Textarea } from '@/components/arc/textarea'
+import {
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  CircleCheck,
+  CircleDashed,
+  Layers,
+  List,
+  ListChecks,
+  LoaderCircle,
+  Lock,
+  Monitor,
+  Pencil,
+  Play,
+  PlugZap,
+  Plus,
+  RotateCw,
+  Sparkles,
+  Trash2,
+  X,
+  type LucideIcon,
+} from 'lucide-react-native'
+import { useEffect, useRef, useState } from 'react'
+import { Alert, Modal, Platform, View } from 'react-native'
+import { KeyboardAwareScrollView, KeyboardProvider } from 'react-native-keyboard-controller'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { deviceCopy } from '@vibeface/client/identity/copy.ts'
-import { authenticationSourceLabels, canSetProviderEnvironment, availability, summaryReadiness, botOnChange, folderSuggestions, type Availability, messageOf, modelTyped, parseAppServerLink, effortOptions, probeIssueText, providerGroups, providerNames, providerObservationLabels, providerObservationStates, providerIds, type BackupPolicy, type AppServer, type AppServerLink, type AppServerMode, type ManagerSettings, type ModelChoice, type NodeSettingsResponse, type ProviderChange, type ProviderId, type ProviderIssue, type ProviderStatus } from '@vibeface/client/lib/node.ts'
+import {
+  authenticationSourceLabels,
+  botOnChange,
+  canSetProviderEnvironment,
+  effortLabel,
+  effortOptions,
+  folderSuggestions,
+  localProviderIds,
+  messageOf,
+  modelTyped,
+  parseAppServerLink,
+  probeIssueText,
+  providerGroups,
+  providerIds,
+  providerKeyName,
+  providerNames,
+  providerNeedsLogin,
+  providerObservationLabels,
+  providerObservationStates,
+  providerPrimaryIssue,
+  providerRowAction,
+  providerStatusSummary,
+  usesMultiToolMode,
+  type AppServer,
+  type AppServerLink,
+  type AppServerMode,
+  type Availability,
+  type BackupPolicy,
+  type EndpointProtocol,
+  type ManagerSettings,
+  type ModelChoice,
+  type NodeSettingsResponse,
+  type ProviderChange,
+  type ProviderEndpoint,
+  type ProviderId,
+  type ProviderStatus,
+} from '@vibeface/client/lib/node.ts'
 import { folderLabels } from '@vibeface/client/workspace/bot-settings.ts'
 import { ErrorText } from '@/components/action'
-import { CopyableId, Details, EmptyState, Skeleton, providerIcons, toneText, type Tone } from '@/components/kit'
+import { CopyableId, Details, EmptyState, SettingsGroup, SettingsRow, Skeleton, Toaster, providerIcons, toast, toneText, type Tone } from '@/components/kit'
 import { Button } from '@/components/arc/button'
 import { Icon } from '@/components/arc/icon'
 import { Input } from '@/components/arc/input'
@@ -19,405 +81,1781 @@ import { Field, PathList, Retry } from '@/features/devices/remote-settings'
 import { nodeSettingsResource, useSettingsResource } from '@/features/devices/settings-resource'
 import { cn } from '@/lib/utils'
 
+const disablePrimaryValue = '\u0000disable'
+
 /**
- * The AI of the device this phone connects through, as on the web's device page. It goes over the encrypted connection,
- * so an admin phone can set it up remotely. Variable values are write-only.
+ * Node Bot & Execution settings on Mobile — mirrors Web's OpenBot + Orca + Arc layout:
+ * - Top flat group: Primary AI selector + instant-save Model & Effort + optional Backup Models (multi-tool).
+ * - Single authoritative AI tools list: every provider appears ONCE (status pill + state-driven action, or execution Switch in multi-tool mode).
+ * - Tapping any tool opens one flat native sheet modal for login step rail, API keys, execution model, custom endpoint, and folded advanced settings.
  */
 export default function AiScreen() {
   const { ready } = useDevice()
-  if (!ready) return <EmptyState icon={Sparkles} title="连接到节点后可查看 Bot 与任务设置" className="flex-1 justify-center" />
+  if (!ready) return <EmptyState icon={Sparkles} title="连接到节点后查看设置" className="flex-1 justify-center" />
   if (!ready.principal.can_manage && ready.principal.source !== 'local_session') return <EmptyState icon={Sparkles} title="只有管理设备能修改" className="flex-1 justify-center" />
-  return <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
-    <Section icon={Sparkles} title={ready.info.name || 'AI'}><AiSettings /></Section>
-  </KeyboardAwareScrollView>
+  return (
+    <KeyboardAwareScrollView
+      bottomOffset={24}
+      keyboardShouldPersistTaps="handled"
+      contentInsetAdjustmentBehavior="automatic"
+      contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12"
+    >
+      <AiSettings nodeName={ready.info.name || '当前节点'} />
+    </KeyboardAwareScrollView>
+  )
 }
 
-const states: Record<Availability, { label: string; tone: Tone; icon: LucideIcon }> = {
-  ready: { label: '可用', tone: 'success', icon: CircleCheck },
-  unverified: { label: '未验证，可尝试', tone: 'neutral', icon: CircleDashed },
-  needs_setup: { label: '需设置', tone: 'warning', icon: CircleAlert },
-  starting: { label: '启动中', tone: 'neutral', icon: LoaderCircle },
-  missing: { label: '未安装', tone: 'neutral', icon: CircleDashed },
+const availabilityMeta: Record<Availability, { tone: Tone; icon: LucideIcon }> = {
+  ready: { tone: 'success', icon: CircleCheck },
+  unverified: { tone: 'neutral', icon: CircleDashed },
+  needs_setup: { tone: 'warning', icon: CircleAlert },
+  starting: { tone: 'neutral', icon: LoaderCircle },
+  missing: { tone: 'neutral', icon: CircleDashed },
 }
 
-const services: Record<string, string> = { OPENAI_API_KEY: 'OpenAI', ANTHROPIC_API_KEY: 'Anthropic', GEMINI_API_KEY: 'Gemini' }
-const keyName = (name: string) => services[name] ? `${services[name]} 密钥` : name
+const appServerModes: readonly { value: AppServerMode; label: string; icon: LucideIcon }[] = [
+  { value: 'system', label: deviceCopy.appServer.system, icon: Monitor },
+  { value: 'spawn', label: deviceCopy.appServer.spawn, icon: Play },
+]
 
-function issueText(provider: ProviderId, issue: ProviderIssue): string {
-  const name = providerNames[provider]
-  switch (issue.code) {
-    case 'bin_missing': return `找不到 ${name} 程序`
-    case 'env_missing': return `缺少 ${keyName(issue.name)}`
-    case 'launch_failed': return `${name} 没能启动`
-    case 'config_invalid': return `${name} 的配置文件读不了`
-    case 'app_server_not_found': return '没找到这个节点上运行的 Codex'
-    case 'app_server_unreachable': return '连不上这个节点上的 Codex'
-  }
+const protocolOptions: readonly { value: EndpointProtocol; label: string }[] = [
+  { value: 'openai_compatible', label: 'OpenAI 兼容' },
+  { value: 'anthropic', label: 'Anthropic' },
+  { value: 'openai', label: 'OpenAI' },
+]
+
+const linkMeta: Record<AppServerLink['state'], [string, LucideIcon, string]> = {
+  connected: ['text-success', CircleCheck, '已连接'],
+  starting: ['text-muted', LoaderCircle, '连接中'],
+  off: ['text-muted', CircleDashed, '未启用'],
+  not_found: ['text-warning', CircleAlert, '未找到'],
+  handshake_failed: ['text-warning', CircleAlert, '连不上'],
+  launch_failed: ['text-warning', CircleAlert, '未启动'],
 }
 
 type Change = Omit<ProviderChange, 'provider'>
 
-function AiSettings() {
+function ProviderStatusPill({ item }: { item: ProviderStatus }) {
+  const summary = providerStatusSummary(item, 'node')
+  const meta = availabilityMeta[summary.state]
+  return (
+    <View className="flex-row items-center gap-1 rounded-pill bg-surface-muted px-2 py-0.5">
+      <Icon as={meta.icon} className={cn('size-3.5', toneText[meta.tone])} />
+      <Text className={cn('text-xs font-medium', toneText[meta.tone])}>{summary.label}</Text>
+    </View>
+  )
+}
+
+function AiSettings({ nodeName }: { nodeName: string }) {
   const { ready } = useDevice()
   const { value: response, busy, error, call, load, setError } = useSettingsResource(nodeSettingsResource)
+  const live = useLive()
+  const [batchBusy, setBatchBusyState] = useState(false)
+  const [detecting, setDetecting] = useState(false)
+  const [needsRead, setNeedsReadState] = useState(false)
+  const writeLockRef = useRef(false)
+  const batchBusyRef = useRef(false)
+  const batchTokenRef = useRef(0)
+  const needsReadRef = useRef(false)
+  const setBatchBusy = (next: boolean) => {
+    batchBusyRef.current = next
+    setBatchBusyState(next)
+  }
+  const setNeedsRead = (next: boolean) => {
+    needsReadRef.current = next
+    setNeedsReadState(next)
+  }
+  const [detectStatus, setDetectStatus] = useState('')
+  const [forceMultiTool, setForceMultiTool] = useState(false)
+  const [sheetState, setSheetState] = useState<{ provider: ProviderId; advanced?: boolean } | null>(null)
+  const responseRef = useRef(response)
+  responseRef.current = response
+
+  useEffect(() => {
+    batchTokenRef.current += 1
+    writeLockRef.current = false
+    setBatchBusy(false)
+    setDetecting(false)
+    setNeedsRead(false)
+    setDetectStatus('')
+    setForceMultiTool(false)
+    setSheetState(null)
+  }, [ready])
+
   const starting = response?.providers.some((item) => item.state === 'starting')
   useEffect(() => {
-    if (!starting) return
+    if (!starting || busy || batchBusy || needsRead) return
     const timer = setTimeout(() => void load(), 2000)
     return () => clearTimeout(timer)
-  }, [response])
-  // Nothing pushes a device's bot readiness or folders; the new bot form and the chats read them from `nodes`, so read them again when they move.
-  const live = useLive()
+  }, [response, busy, batchBusy, needsRead])
+
   const botState = response?.providers.find((item) => item.roles.includes('agent'))?.state
   const folders = response?.settings.roots.join('\n')
-  useEffect(() => { if (folders !== undefined) live?.refresh().then(() => setError((shown) => shown?.at === 'refresh' ? null : shown), (cause) => { if (ready?.isCurrent()) setError({ at: 'refresh', text: messageOf(cause, '读取最新内容') }) }) }, [botState, folders])
-  if (!response) return error ? <Retry error={error.text} onRetry={load} /> : <Skeleton className="h-28 rounded-panel" />
-  const { roots, manager } = response.settings
-  const test = async (): Promise<AppServerLink | null> => {
-    if (!ready?.isCurrent()) return null
-    try { const link = parseAppServerLink(await ready.request('test_codex_app_server')); void load(); return link }
-    catch (cause) { setError({ at: 'codex', text: messageOf(cause) }); return null }
+  useEffect(() => {
+    if (folders !== undefined) {
+      live?.refresh().then(
+        () => setError((shown) => (shown?.at === 'refresh' ? null : shown)),
+        (cause) => {
+          if (ready?.isCurrent()) setError({ at: 'refresh', text: messageOf(cause, '读取最新内容') })
+        },
+      )
+    }
+  }, [botState, folders])
+
+  const reloadSettings = async () => {
+    const connection = ready
+    if (!connection?.isCurrent() || writeLockRef.current || batchBusyRef.current) return false
+    const loaded = await load()
+    if (connection.isCurrent() && loaded) setNeedsRead(false)
+    return Boolean(loaded)
   }
+
+  if (!response) return error ? <Retry error={error.text} onRetry={() => void reloadSettings()} /> : <Skeleton className="h-28 rounded-panel" />
+
+  const { roots, manager } = response.settings
   const { shown, folded } = providerGroups(response.providers)
-  const row = (item: ProviderStatus, index: number) => <ProviderRow key={item.provider} item={item} first={index === 0} response={response} busy={busy} test={test}
-    models={item.probe.catalog.state === 'available' ? item.probe.catalog.models : null} probe={async () => { await call(`${item.provider}:probe`, 'provider_probe', { provider: item.provider }, item.provider); if (live?.isCurrent()) await live.refresh() }}
-    error={error?.at === item.provider ? error.text : ''}
-    change={(key, change) => call(`${item.provider}:${key}`, 'configure_provider', { provider: item.provider, ...change }, item.provider).then(Boolean)}
-    saveAssistant={(next) => call(`${item.provider}:assistant_details`, 'configure_node', { roots, manager: next }, item.provider).then(Boolean)} />
-  const list = (items: ProviderStatus[]) => <View className="overflow-hidden rounded-panel border border-border bg-surface  ">{items.map(row)}</View>
-  return <View className="gap-6">
-    <View className="flex-row flex-wrap gap-x-4 gap-y-1 px-1">
-      {(['bot', 'execution'] as const).map((role) => <View key={role} accessible accessibilityLabel={`${roles[role].label}，${roles[role].note}`} className="flex-row items-center gap-1.5">
-        <Icon as={roles[role].icon} className="size-4 text-muted" />
-        <Text className="text-sm text-muted"><Text className="text-sm font-medium">{roles[role].label}</Text> · {roles[role].note}</Text>
-      </View>)}
-    </View>
-    {shown.length ? list(shown) : null}
-    {folded.length ? <Details label={`未安装 · ${folded.map((item) => providerNames[item.provider]).join('、')}`} open={!shown.length}>{list(folded)}</Details> : null}
-    <PathList label="可用文件夹" items={roots} shown={response.display_paths} suggested={folderSuggestions(response)} busy={busy !== ''} onChange={(next) => void call('roots', 'configure_node', { roots: next, manager }, 'roots')} />
-    {error && ['roots', 'refresh', ''].includes(error.at) ? <ErrorText error={error.text} /> : null}
-  </View>
-}
+  const agentOptions = shown.filter((item) => item.supports.includes('agent'))
+  const multiToolActive = usesMultiToolMode(response)
+  const showMultiTool = multiToolActive || forceMultiTool
+  const selectedPrimary = manager ? response.providers.find((item) => item.provider === manager.provider) ?? null : null
+  const activeSheetItem = sheetState ? response.providers.find((item) => item.provider === sheetState.provider) ?? null : null
+  const anyBusy = busy !== '' || batchBusy
+  const writeDisabled = anyBusy || needsRead
 
-/** One line per provider, as on the web: its uses that are on, and whether it can be used, greyed out without its program. Tapping it opens the switches and settings. */
-function ProviderRow({ item, first, response, busy, models, error, change, saveAssistant, test, probe }: {
-  item: ProviderStatus; first: boolean; response: NodeSettingsResponse; busy: string; models: ModelChoice[] | null; error: string
-  change(key: string, value: Change): Promise<boolean>; saveAssistant(manager: ManagerSettings): Promise<boolean>; test(): Promise<AppServerLink | null>; probe(): Promise<unknown>
-}) {
-  const name = providerNames[item.provider]
-  const assistant = item.roles.includes('agent'), execution = item.roles.includes('execution')
-  const manager = assistant ? response.settings.manager : null
-  const readiness = summaryReadiness(item)
-  const usable = availability(item)
-  const state = states[usable]
-  const executionState = states[item.execution_readiness.state]
-  const issue = item.state === 'needs_setup' ? item.issues[0] : undefined
-  const [open, setOpen] = useState(false)
-  const [bin, setBin] = useState(item.bin)
-  useEffect(() => setBin(item.bin), [item.bin])
-  const working = busy.startsWith(`${item.provider}:`)
-  const using = [assistant ? roles.bot : null, execution ? roles.execution : null].filter((role) => role !== null)
-  return <View className={cn(!first && 'border-t border-border')}>
-    <Button variant="ghost" accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={[name, ...using.map((role) => role.label), state.label].join('，')}
-      className="min-h-14 flex-row items-center gap-3 px-4 py-2 active:bg-surface-muted" onPress={() => setOpen(!open)}>
-      <Icon as={providerIcons[item.provider]} className={usable === 'missing' ? 'text-muted/60' : 'text-muted'} />
-      <Text numberOfLines={1} className={cn('min-w-0 flex-1 font-medium', usable === 'missing' && 'text-muted')}>{name}</Text>
-      {using.map((role) => <Icon key={role.label} as={role.icon} className="size-4 text-muted" />)}
-      <View className="flex-row items-center gap-1">
-        <Icon as={state.icon} className={cn('size-4', toneText[state.tone])} />
-        <Text className={cn('text-sm', toneText[state.tone])}>{state.label}</Text>
-      </View>
-      <Icon as={open ? ChevronDown : ChevronRight} className="size-4 text-muted" />
-    </Button>
-    {issue ? <View className="-mt-1 flex-row flex-wrap items-center gap-x-2 px-4 pb-2">
-      <Icon as={CircleAlert} className="size-4 text-warning" />
-      <Text className="shrink text-sm text-warning">{issueText(item.provider, issue)}{item.issues.length > 1 ? `，还有 ${item.issues.length - 1} 项` : ''}</Text>
-      {issue.code === 'app_server_not_found' && item.app_server
-        ? <Button variant="ghost" className="px-0" disabled={working} onPress={() => void change('app_server', { app_server: { mode: 'spawn', socket: item.app_server?.socket ?? null } })}><Text>{deviceCopy.appServer.useSpawn}</Text></Button>
-        : open ? null : <Button variant="ghost" className="px-0" onPress={() => setOpen(true)}><Text>去设置</Text></Button>}
-    </View> : null}
-    <View className="gap-1 px-4 pb-3">
-      <Text className="text-sm text-muted">{authenticationSourceLabels[item.authentication_source]}</Text>
-      {'issue' in readiness ? <Text className="text-sm text-muted">{probeIssueText(item.provider, readiness.issue)}</Text> : null}
-      {item.setup && (item.provider === 'cursor' ? item.probe.authentication === 'sign_in_required' : (assistant || execution) && ['needs_setup', 'unverified'].includes(readiness.state)) ? <View className="gap-2">
-        <Text className="text-sm text-muted">{item.provider === 'cursor' ? '在运行该节点的电脑上执行以下命令，登录 Cursor 订阅账户，再点“检查可用性”。' : '在运行该节点的电脑或服务器上执行以下命令，为节点登录，再点“检查可用性”。已有私有登录不会被自动接入覆盖。'}</Text>
-        {item.setup.directory ? <Text selectable className="font-mono text-sm text-muted">{item.setup.directory}</Text> : null}
-        <CopyableId value={item.setup.command} label={`${name} 登录命令`} />
-      </View> : null}
-      <Text className="text-sm text-muted">{item.probe.checked_at_ms === null ? '尚未主动检查' : `检查于 ${new Date(item.probe.checked_at_ms).toLocaleString()}`}</Text>
-      <Button variant="ghost" className="self-start" accessibilityLabel={`${name} 检查可用性`} disabled={busy !== ''} onPress={() => void probe()}><Icon as={busy === `${item.provider}:probe` ? LoaderCircle : PlugZap} /><Text>检查可用性</Text></Button>
-      {manager && item.probe.catalog.state === 'available' && item.probe.catalog.coverage === 'partial' ? <Text className="text-sm text-muted">模型列表可能不完整，可手填其他模型。</Text> : null}
-      {manager && item.probe.catalog.state === 'unavailable' ? <Text className="text-sm text-muted">模型列表暂不可用，可继续手填。已保存的模型保持不变。</Text> : null}
-    </View>
-    {open ? <>
-      {item.supports.includes('agent') ? <Toggle role="bot" name={name} pressed={assistant} busy={busy === `${item.provider}:bot`} disabled={busy !== ''} onPress={() => void change('bot', assistant ? { bot: false } : botOnChange(response, item))} /> : null}
-      {item.supports.includes('execution') ? <Toggle role="execution" name={name} pressed={execution} busy={busy === `${item.provider}:execution`} disabled={busy !== ''} onPress={() => void change('execution', { execution: !execution })} /> : null}
-      <View className="gap-4 border-t border-border p-4">
-        <Details label="能力验证"><Text className="text-sm text-muted">{item.provider === 'cursor' ? '已找到程序，不代表订阅登录或模型已经验证。' : '程序和密钥已配置，不代表登录或模型已经验证。'}未验证时可以尝试运行。</Text>{item.observed ? Object.entries(item.observed).map(([key, observation]) => <Text key={key} className="text-sm">{providerObservationLabels[key]} · {providerObservationStates[observation.status]}</Text>) : <Text className="text-sm text-muted">验证记录未提供。</Text>}</Details>
-        {manager ? <Details label="运行 Bot" keepMounted>
-          <AssistantDetails key={`${manager.provider}:${JSON.stringify([manager.model, manager.reasoning_effort, manager.backup])}`} fields={['model']} manager={manager} models={models} working={working} save={saveAssistant} />
-        </Details> : null}
-        {execution ? <Details label="执行任务" keepMounted>
-          <Text className={cn('text-sm', toneText[executionState.tone])}>执行模型：{executionState.label}</Text>
-          {'issue' in item.execution_readiness ? <Text className="text-sm text-muted">{probeIssueText(item.provider, item.execution_readiness.issue)}</Text> : null}
-          <ExecutionDetails key={`${item.execution_model}:${item.provider}`} model={item.execution_model} models={models} working={working}
-            save={(model) => change('execution_model', { execution_model: model })} />
-        </Details> : null}
-        {item.env.some((row) => row.required) ? <Variables item={item} required working={working} change={change} /> : null}
-        {/* As on the web: connection, program and other variables are for whoever needs them; a problem in them opens the fold. */}
-        <Details label="高级" open={Boolean(issue && issue.code !== 'env_missing')}>
-          <View className="gap-4 pt-1">
-            {/* Keyed by the roles, so switching one drops a test result that no longer matches what runs. */}
-            {item.app_server ? <AppServerSettings key={item.roles.join()} server={item.app_server} working={working} save={change} test={test} /> : null}
-            {manager ? <AssistantDetails key={`${manager.provider}:${manager.workspace}`} fields={['workspace']} manager={manager} models={models} working={working} save={saveAssistant} /> : null}
-            <Field label="程序">
-              <SaveRow value={bin} saved={item.bin} placeholder={item.bin.split(/[\\/]/).pop() ?? ''} mono working={working} onChange={setBin} onSave={() => void change('bin', { bin: bin.trim() })} />
-            </Field>
-            <Variables item={item} required={false} working={working} change={change} />
+  const reconcileAfterFailure = async (connection: typeof ready, at: string) => {
+    if (!connection?.isCurrent()) return false
+    const loaded = await load()
+    if (!connection.isCurrent()) return false
+    if (loaded) {
+      setNeedsRead(false)
+      setError({ at, text: '上次修改未完成，已重新读取当前设置。' })
+      return true
+    }
+    setNeedsRead(true)
+    return false
+  }
+
+  const runSingleWrite = async (at: string, op: () => Promise<unknown>): Promise<boolean> => {
+    const connection = ready
+    if (!connection?.isCurrent() || writeLockRef.current || batchBusyRef.current || needsReadRef.current) return false
+    const token = ++batchTokenRef.current
+    writeLockRef.current = true
+    try {
+      const ok = await op()
+      if (!connection.isCurrent() || batchTokenRef.current !== token) return false
+      if (!ok) {
+        await reconcileAfterFailure(connection, at)
+        return false
+      }
+      return true
+    } finally {
+      if (connection.isCurrent() && batchTokenRef.current === token) writeLockRef.current = false
+    }
+  }
+
+  const providerChange = (provider: ProviderId, key: string, value: Change) =>
+    runSingleWrite(provider, () => call(`${provider}:${key}`, 'configure_provider', { provider, ...value }, provider))
+
+  const saveManager = (provider: ProviderId, next: ManagerSettings, silent = false) =>
+    runSingleWrite(provider, () => call(`${provider}:assistant_details`, 'configure_node', { roots, manager: next }, provider)).then((ok) => {
+      if (ok && !silent) toast('已保存', 'success')
+      return ok
+    })
+
+  const probeProvider = async (provider: ProviderId) => {
+    const connection = ready
+    if (!connection?.isCurrent() || writeLockRef.current || batchBusyRef.current || needsReadRef.current) return
+    const token = ++batchTokenRef.current
+    writeLockRef.current = true
+    try {
+      await call(`${provider}:probe`, 'provider_probe', { provider }, provider)
+      if (connection.isCurrent() && batchTokenRef.current === token && live?.isCurrent()) {
+        await live.refresh().catch(() => {})
+      }
+    } finally {
+      if (connection.isCurrent() && batchTokenRef.current === token) writeLockRef.current = false
+    }
+  }
+
+  const testCodex = async (): Promise<AppServerLink | null> => {
+    const connection = ready
+    if (!connection?.isCurrent() || writeLockRef.current || batchBusyRef.current || needsReadRef.current) return null
+    try {
+      const link = parseAppServerLink(await connection.request('test_codex_app_server'))
+      if (connection.isCurrent() && !writeLockRef.current && !batchBusyRef.current) void load()
+      return link
+    } catch (cause) {
+      if (connection.isCurrent()) setError({ at: 'codex', text: messageOf(cause) })
+      return null
+    }
+  }
+
+  const detectLocal = async () => {
+    const connection = ready
+    if (!connection?.isCurrent() || writeLockRef.current || batchBusyRef.current || needsReadRef.current) return
+    const token = ++batchTokenRef.current
+    setBatchBusy(true)
+    setDetecting(true)
+    setDetectStatus(deviceCopy.ai.detectRunning)
+    setError(null)
+    const failures: string[] = []
+    let readFailed = false
+    try {
+      for (const provider of localProviderIds) {
+        if (!connection.isCurrent() || batchTokenRef.current !== token) return
+        const ok = await call(`connect:${provider}`, 'configure_provider', { provider, connect_local: true }, 'connect')
+        if (!connection.isCurrent() || batchTokenRef.current !== token) return
+        if (!ok) {
+          failures.push(providerNames[provider])
+          const loaded = await load()
+          if (!connection.isCurrent() || batchTokenRef.current !== token) return
+          if (!loaded) readFailed = true
+        }
+      }
+      if (!connection.isCurrent() || batchTokenRef.current !== token) return
+      if (live?.isCurrent()) await live.refresh().catch(() => {})
+      setNeedsRead(readFailed)
+      setDetectStatus(failures.length ? deviceCopy.ai.detectPartial : deviceCopy.ai.detectDone)
+      if (failures.length) {
+        setError({ at: 'connect', text: `${failures.join('、')} 未完成，点对应工具重试。` })
+      } else {
+        toast('检测完成', 'success')
+      }
+    } finally {
+      if (connection.isCurrent() && batchTokenRef.current === token) {
+        setBatchBusy(false)
+        setDetecting(false)
+      }
+    }
+  }
+
+  const selectSimplePrimary = async (target: ProviderStatus) => {
+    const connection = ready
+    if (!connection?.isCurrent() || writeLockRef.current || batchBusyRef.current || needsReadRef.current) return
+    const current = responseRef.current
+    if (!current) return
+    const previous = current.settings.manager?.provider
+    const alreadySimple = previous === target.provider && (!target.supports.includes('execution') || target.roles.includes('execution'))
+    if (alreadySimple) return
+    const token = ++batchTokenRef.current
+    setBatchBusy(true)
+    try {
+      const ok = await call(`${target.provider}:bot`, 'configure_provider', {
+        provider: target.provider,
+        bot: true,
+        ...(target.supports.includes('execution') ? { execution: true } : {}),
+      }, target.provider)
+      if (!connection.isCurrent() || batchTokenRef.current !== token) return
+      if (!ok) {
+        await reconcileAfterFailure(connection, target.provider)
+        return
+      }
+      if (previous && previous !== target.provider) {
+        const prevItem = current.providers.find((item) => item.provider === previous)
+        if (prevItem?.roles.includes('execution')) {
+          const cleared = await call(`${previous}:execution`, 'configure_provider', { provider: previous, execution: false }, previous)
+          if (!connection.isCurrent() || batchTokenRef.current !== token) return
+          if (!cleared) {
+            await reconcileAfterFailure(connection, previous)
+            return
+          }
+        }
+      }
+      toast(`已切换为 ${providerNames[target.provider]}`, 'success')
+    } finally {
+      if (connection.isCurrent() && batchTokenRef.current === token) setBatchBusy(false)
+    }
+  }
+
+  const selectCoordinator = (target: ProviderStatus) => {
+    if (showMultiTool) {
+      if (manager?.provider === target.provider) return
+      void providerChange(target.provider, 'bot', botOnChange(response, target)).then((ok) => {
+        if (ok) toast(`对话协调已切换为 ${providerNames[target.provider]}`, 'success')
+      })
+    } else {
+      void selectSimplePrimary(target)
+    }
+  }
+
+  const simplifyToPrimary = async () => {
+    const connection = ready
+    if (!connection?.isCurrent() || writeLockRef.current || batchBusyRef.current || needsReadRef.current) return
+    const current = responseRef.current
+    if (!current) return
+    const curManager = current.settings.manager
+    const activeExec = current.providers.filter((item) => item.roles.includes('execution'))
+    const keep = curManager?.provider ?? activeExec[0]?.provider ?? null
+    const token = ++batchTokenRef.current
+    setBatchBusy(true)
+    try {
+      if (keep) {
+        const keepItem = current.providers.find((item) => item.provider === keep)
+        if (keepItem && (!keepItem.roles.includes('agent') || (keepItem.supports.includes('execution') && !keepItem.roles.includes('execution')))) {
+          const ok = await call(`${keep}:bot`, 'configure_provider', {
+            provider: keep,
+            bot: true,
+            ...(keepItem.supports.includes('execution') ? { execution: true } : {}),
+          }, keep)
+          if (!connection.isCurrent() || batchTokenRef.current !== token) return
+          if (!ok) {
+            await reconcileAfterFailure(connection, keep)
+            return
+          }
+        }
+        for (const extra of activeExec) {
+          if (extra.provider !== keep) {
+            const ok = await call(`${extra.provider}:execution`, 'configure_provider', { provider: extra.provider, execution: false }, extra.provider)
+            if (!connection.isCurrent() || batchTokenRef.current !== token) return
+            if (!ok) {
+              await reconcileAfterFailure(connection, extra.provider)
+              return
+            }
+          }
+        }
+        if (curManager && curManager.backup.candidates.length > 0) {
+          const ok = await call(`${keep}:assistant_details`, 'configure_node', {
+            roots: current.settings.roots,
+            manager: { ...curManager, provider: keep, backup: { automatic: false, candidates: [] } },
+          }, keep)
+          if (!connection.isCurrent() || batchTokenRef.current !== token) return
+          if (!ok) {
+            await reconcileAfterFailure(connection, keep)
+            return
+          }
+        }
+      }
+      setForceMultiTool(false)
+      toast('已切回单 AI', 'success')
+    } finally {
+      if (connection.isCurrent() && batchTokenRef.current === token) setBatchBusy(false)
+    }
+  }
+
+  const confirmDisableAll = () => {
+    Alert.alert('停用 AI？', '停用后，节点不再回复 Bot 消息或执行任务。', [
+      { text: '取消', style: 'cancel' },
+      {
+        text: deviceCopy.ai.disableLabel,
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            const connection = ready
+            if (!connection?.isCurrent() || writeLockRef.current || batchBusyRef.current || needsReadRef.current) return
+            const latest = responseRef.current
+            if (!latest) return
+            const token = ++batchTokenRef.current
+            setBatchBusy(true)
+            try {
+              if (latest.settings.manager) {
+                const ok = await call(`${latest.settings.manager.provider}:bot`, 'configure_provider', { provider: latest.settings.manager.provider, bot: false }, latest.settings.manager.provider)
+                if (!connection.isCurrent() || batchTokenRef.current !== token) return
+                if (!ok) {
+                  await reconcileAfterFailure(connection, latest.settings.manager.provider)
+                  return
+                }
+              }
+              for (const item of latest.providers) {
+                if (item.roles.includes('execution')) {
+                  const ok = await call(`${item.provider}:execution`, 'configure_provider', { provider: item.provider, execution: false }, item.provider)
+                  if (!connection.isCurrent() || batchTokenRef.current !== token) return
+                  if (!ok) {
+                    await reconcileAfterFailure(connection, item.provider)
+                    return
+                  }
+                }
+              }
+              toast('已停用', 'success')
+            } finally {
+              if (connection.isCurrent() && batchTokenRef.current === token) setBatchBusy(false)
+            }
+          })()
+        },
+      },
+    ])
+  }
+
+  const openSheet = (provider: ProviderId, advanced = false) => setSheetState({ provider, advanced })
+
+  const primarySummary = selectedPrimary ? providerStatusSummary(selectedPrimary, 'node') : null
+  const primaryAction = selectedPrimary ? providerRowAction(selectedPrimary) : null
+  const primaryError = selectedPrimary && error?.at === selectedPrimary.provider ? error.text : ''
+
+  const primaryChoices: [string, string][] = [
+    ...(!manager ? [['', '未选择'] as [string, string]] : []),
+    ...agentOptions.map((item): [string, string] => [item.provider, providerNames[item.provider]]),
+    ...(manager ? [[disablePrimaryValue, '停用 AI'] as [string, string]] : []),
+  ]
+
+  return (
+    <View className="gap-6">
+      {needsRead ? (
+        <View className="flex-row flex-wrap items-center justify-between gap-2 rounded-panel border border-warning-border bg-warning-subtle/40 px-4 py-3">
+          <Text className="min-w-0 flex-1 text-sm text-warning">上次修改结果未确认，重新读取后再试。</Text>
+          <Button variant="secondary" disabled={anyBusy} onPress={() => void reloadSettings()}>
+            <Text>重新读取</Text>
+          </Button>
+        </View>
+      ) : null}
+
+      {/* Section 1: Top Primary AI / Coordinator Group */}
+      <View className="gap-2">
+        <View className="gap-0.5 px-1">
+          <View className="flex-row items-center gap-2">
+            <Icon as={Bot} className="size-4 text-secondary" />
+            <Text role="heading" className="text-base font-medium">
+              {showMultiTool ? deviceCopy.ai.coordinatorTitle : deviceCopy.ai.simpleTitle}
+            </Text>
           </View>
-        </Details>
-        {issue?.code === 'launch_failed' ? <Details label="启动失败原因"><Text selectable className="font-mono text-sm">{issue.detail}</Text></Details> : null}
+          <Text numberOfLines={1} className="text-sm text-muted">
+            {nodeName} · {showMultiTool ? deviceCopy.ai.coordinatorDescription : deviceCopy.ai.simpleDescription}
+          </Text>
+        </View>
+
+        <View className="overflow-hidden rounded-panel border border-border bg-surface">
+          {/* Row 1: Primary AI picker */}
+          <View className="gap-2 p-4">
+            {agentOptions.length ? (
+              <>
+                <View className="flex-row items-center justify-between gap-2">
+                  <Text className="text-sm font-medium">{showMultiTool ? '对话 AI' : '当前主力'}</Text>
+                  {selectedPrimary ? <ProviderStatusPill item={selectedPrimary} /> : null}
+                </View>
+                <OptionPicker
+                  label={showMultiTool ? deviceCopy.ai.coordinatorTitle : deviceCopy.ai.simpleTitle}
+                  options={primaryChoices}
+                  value={manager?.provider ?? ''}
+                  disabled={writeDisabled}
+                  onChange={(next) => {
+                    if (next === disablePrimaryValue) {
+                      confirmDisableAll()
+                      return
+                    }
+                    const target = agentOptions.find((item) => item.provider === next)
+                    if (target) selectCoordinator(target)
+                  }}
+                />
+              </>
+            ) : (
+              <Text className="text-sm text-muted">未检测到 AI 工具，装好后点下方「检测」。</Text>
+            )}
+          </View>
+
+          {/* Row 2: Instant-save Model & Effort */}
+          {selectedPrimary && manager ? (
+            <View className="border-t border-border p-4">
+              <InstantModelAndEffort
+                key={manager.provider}
+                manager={manager}
+                models={selectedPrimary.probe.catalog.state === 'available' ? selectedPrimary.probe.catalog.models : null}
+                working={writeDisabled}
+                save={(next) => saveManager(selectedPrimary.provider, next)}
+              />
+            </View>
+          ) : null}
+
+          {/* Row 3: Compact single-line fix strip when selected AI needs setup or errored */}
+          {selectedPrimary && (primarySummary?.state === 'needs_setup' || primaryError) ? (
+            <View className="gap-2 border-t border-border px-4 py-3">
+              {primarySummary?.state === 'needs_setup' && primaryAction ? (
+                <View className="flex-row flex-wrap items-center justify-between gap-2">
+                  <View className="min-w-0 flex-1 flex-row items-center gap-2">
+                    <Icon as={CircleAlert} className="size-4 text-warning" />
+                    <Text numberOfLines={2} className="min-w-0 flex-1 text-sm text-warning">
+                      {primarySummary.detail ?? '需要完成配置'}
+                    </Text>
+                  </View>
+                  {primaryAction.kind === 'spawn' && selectedPrimary.app_server ? (
+                    <Button
+                      variant="secondary"
+                      disabled={writeDisabled}
+                      onPress={() => void providerChange(selectedPrimary.provider, 'app_server', { app_server: { mode: 'spawn', socket: selectedPrimary.app_server?.socket ?? null } })}
+                    >
+                      <Text>{primaryAction.label}</Text>
+                    </Button>
+                  ) : (
+                    <Button variant="secondary" onPress={() => openSheet(selectedPrimary.provider, primaryAction.kind === 'config')}>
+                      <Text>{primaryAction.label}</Text>
+                    </Button>
+                  )}
+                </View>
+              ) : null}
+              {primaryError ? <ErrorText error={primaryError} /> : null}
+            </View>
+          ) : null}
+
+          {/* Row 4 (Multi-Tool Mode only): Backup Models */}
+          {showMultiTool && selectedPrimary && manager ? (
+            <View className="border-t border-border px-3 py-1">
+              <Details
+                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? `${manager.backup.candidates.length} 个` : '未开启'}`}
+                open={manager.backup.candidates.length > 0}
+              >
+                <BackupPolicyForm
+                  key={`${manager.provider}:${JSON.stringify(manager.backup)}`}
+                  manager={manager}
+                  working={writeDisabled}
+                  save={(next) => saveManager(selectedPrimary.provider, next)}
+                />
+              </Details>
+            </View>
+          ) : null}
+        </View>
       </View>
-    </> : null}
-    {error ? <View className="px-4 pb-3"><ErrorText error={error} /></View> : null}
-  </View>
+
+      {/* Section 2: Single Authoritative AI Tools List (EVERY provider appears ONCE!) */}
+      <View className="gap-2">
+        <View className="flex-row items-center justify-between gap-3 px-1">
+          <View className="min-w-0 flex-1 gap-0.5">
+            <View className="flex-row items-center gap-2">
+              <Icon as={ListChecks} className="size-4 text-secondary" />
+              <Text role="heading" className="text-base font-medium">{deviceCopy.ai.toolsTitle}</Text>
+            </View>
+            <Text className="text-sm text-muted">
+              {showMultiTool ? deviceCopy.ai.toolsMultiDescription : deviceCopy.ai.toolsSimpleDescription}
+            </Text>
+          </View>
+          <Button variant="secondary" disabled={writeDisabled} onPress={() => void detectLocal()}>
+            <Icon as={detecting ? LoaderCircle : PlugZap} />
+            <Text>{deviceCopy.ai.detectLabel}</Text>
+          </Button>
+        </View>
+        {detectStatus ? <Text className="px-1 text-sm text-muted">{detectStatus}</Text> : null}
+        {error && error.at === 'connect' ? <ErrorText error={error.text} /> : null}
+
+        <View className="overflow-hidden rounded-panel border border-border bg-surface">
+          {shown.length ? (
+            shown.map((item, index) => {
+              const isPrimary = manager?.provider === item.provider
+              const execEnabled = item.roles.includes('execution')
+              const summary = providerStatusSummary(item, 'node')
+              const action = providerRowAction(item)
+              const secondLine = showMultiTool && execEnabled && item.execution_model
+                ? `执行模型 · ${item.execution_model}`
+                : summary.state === 'needs_setup' && summary.detail
+                  ? summary.detail
+                  : showMultiTool && !execEnabled && !manager
+                    ? '开启后同步设为对话 AI'
+                    : null
+              const rowError = !isPrimary && error?.at === item.provider ? error.text : ''
+
+              return (
+                <View key={item.provider} className={cn(index > 0 && 'border-t border-border')}>
+                  <View className="min-h-14 flex-row items-center gap-2 px-4 py-2.5">
+                    <SelectionItem
+                      accessibilityRole="button"
+                      accessibilityLabel={`${providerNames[item.provider]}，${summary.label}`}
+                      onPress={() => openSheet(item.provider)}
+                      className="min-h-11 min-w-0 flex-1 flex-row items-center gap-3 active:opacity-75"
+                    >
+                      <Icon as={providerIcons[item.provider]} className="size-5 text-secondary" />
+                      <View className="min-w-0 flex-1 gap-0.5">
+                        <View className="flex-row flex-wrap items-center gap-2">
+                          <Text numberOfLines={1} className="shrink font-medium">{providerNames[item.provider]}</Text>
+                          {isPrimary ? (
+                            <View className="rounded-pill bg-surface-muted px-2 py-0.5">
+                              <Text className="text-xs font-medium">{showMultiTool ? '对话' : '主力'}</Text>
+                            </View>
+                          ) : null}
+                          <ProviderStatusPill item={item} />
+                        </View>
+                        {secondLine ? (
+                          <Text numberOfLines={1} className={cn('text-sm', summary.state === 'needs_setup' ? 'text-warning' : 'text-muted')}>
+                            {secondLine}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {showMultiTool ? <Icon as={ChevronRight} className="size-4 text-muted" /> : null}
+                    </SelectionItem>
+
+                    {showMultiTool ? (
+                      item.supports.includes('execution') ? (
+                        <Switch
+                          accessibilityLabel={`${providerNames[item.provider]} ${deviceCopy.roles.execution.label}`}
+                          value={execEnabled}
+                          disabled={writeDisabled}
+                          onValueChange={() => void providerChange(item.provider, 'execution', { execution: !execEnabled })}
+                        />
+                      ) : null
+                    ) : (
+                      <Button
+                        variant={action.kind === 'config' ? 'ghost' : 'secondary'}
+                        disabled={action.kind === 'spawn' && writeDisabled}
+                        onPress={() => {
+                          if (action.kind === 'spawn' && item.app_server) {
+                            void providerChange(item.provider, 'app_server', { app_server: { mode: 'spawn', socket: item.app_server.socket } })
+                          } else {
+                            openSheet(item.provider, false)
+                          }
+                        }}
+                      >
+                        <Text>{action.label}</Text>
+                        {action.kind === 'config' ? <Icon as={ChevronRight} className="size-4 text-muted" /> : null}
+                      </Button>
+                    )}
+                  </View>
+                  {rowError ? <View className="px-4 pb-3"><ErrorText error={rowError} /></View> : null}
+                </View>
+              )
+            })
+          ) : (
+            <View className="p-4">
+              <Text className="text-sm text-muted">未检测到已安装的 AI 工具。</Text>
+            </View>
+          )}
+
+          {folded.length ? (
+            <View className="border-t border-border px-2 py-1">
+              <Details label={`未安装 · ${folded.map((item) => providerNames[item.provider]).join('、')}`} open={!shown.length}>
+                <View className="gap-1 pb-2">
+                  {folded.map((item) => (
+                    <View key={item.provider} className="min-h-12 flex-row items-center gap-3 px-2">
+                      <Icon as={providerIcons[item.provider]} className="size-4 text-muted" />
+                      <Text className="min-w-0 flex-1 text-sm text-muted">{providerNames[item.provider]}</Text>
+                      <Button variant="ghost" onPress={() => openSheet(item.provider)}>
+                        <Text>{deviceCopy.ai.configureLabel}</Text>
+                      </Button>
+                    </View>
+                  ))}
+                </View>
+              </Details>
+            </View>
+          ) : null}
+        </View>
+      </View>
+
+      {/* Section 3: Allowed Project Folders */}
+      <PathList
+        label="可用文件夹"
+        description={deviceCopy.folders}
+        items={roots}
+        shown={response.display_paths}
+        suggested={folderSuggestions(response)}
+        busy={writeDisabled}
+        onChange={(next) => void runSingleWrite('roots', () => call('roots', 'configure_node', { roots: next, manager }, 'roots'))}
+      />
+      {error && ['roots', 'refresh', ''].includes(error.at) ? <ErrorText error={error.text} /> : null}
+
+      {/* Section 4: Progressive toggle for Multi-Tool Collaboration */}
+      <SettingsGroup>
+        <SettingsRow icon={Layers} label={deviceCopy.ai.multiToolTitle} description={deviceCopy.ai.multiToolDescription}>
+          <Switch
+            accessibilityLabel={deviceCopy.ai.multiToolTitle}
+            value={showMultiTool}
+            disabled={writeDisabled}
+            onValueChange={(next) => {
+              if (next) {
+                setForceMultiTool(true)
+              } else if (multiToolActive) {
+                Alert.alert('切回单 AI？', '保留当前主力，关闭其余执行与备用模型。', [
+                  { text: '取消', style: 'cancel' },
+                  { text: '确认', onPress: () => void simplifyToPrimary() },
+                ])
+              } else {
+                setForceMultiTool(false)
+              }
+            }}
+          />
+        </SettingsRow>
+      </SettingsGroup>
+
+      {/* Flat native configuration sheet for any provider */}
+      <ProviderConfigModal
+        item={activeSheetItem}
+        showMultiTool={showMultiTool}
+        openAdvanced={sheetState?.advanced}
+        response={response}
+        busy={busy}
+        working={writeDisabled}
+        error={activeSheetItem && error?.at === activeSheetItem.provider ? error.text : ''}
+        onClose={() => setSheetState(null)}
+        onProbe={() => activeSheetItem ? probeProvider(activeSheetItem.provider) : Promise.resolve()}
+        onTest={testCodex}
+        onMakePrimary={() => { if (activeSheetItem) selectCoordinator(activeSheetItem) }}
+        onChange={(key, value) => activeSheetItem ? providerChange(activeSheetItem.provider, key, value) : Promise.resolve(false)}
+        onSaveManager={(next) => activeSheetItem ? saveManager(activeSheetItem.provider, next) : Promise.resolve(false)}
+      />
+    </View>
+  )
 }
 
-const roles = {
-  bot: { ...deviceCopy.roles.bot, icon: Bot },
-  execution: { ...deviceCopy.roles.execution, icon: ListChecks },
+/** Instant-save Model & Effort pickers (only custom model text shows `保存`). */
+function InstantModelAndEffort({
+  manager,
+  models,
+  working,
+  save,
+}: {
+  manager: ManagerSettings
+  models: ModelChoice[] | null
+  working: boolean
+  save(manager: ManagerSettings): Promise<boolean>
+}) {
+  const [customModel, setCustomModel] = useState(manager.model)
+  const [chosenTyping, setTyping] = useState<boolean | null>(null)
+  useEffect(() => {
+    setCustomModel(manager.model)
+    setTyping(null)
+  }, [manager.model])
+  const copy = deviceCopy.botModel
+  const typing = chosenTyping ?? modelTyped(manager.model, models)
+  const cursor = manager.provider === 'cursor'
+  const activeModelId = typing ? customModel.trim() : manager.model.trim()
+  const selected = models?.find((model) => (activeModelId ? model.id === activeModelId : model.default))
+  const reasoningEffort = selected?.effort.state === 'provider_controlled' ? null : manager.reasoning_effort
+  const efforts = selected?.effort.state === 'provider_controlled'
+    ? []
+    : selected?.effort.state === 'selectable'
+      ? selected.effort.options
+      : effortOptions(manager.provider)
+  const customDirty = customModel.trim() !== manager.model
+  const customInvalid = cursor && !customModel.trim()
+
+  const effortChoices: [string, string][] = [
+    ['', effortLabel(null)],
+    ...(reasoningEffort && !efforts.includes(reasoningEffort) ? [[reasoningEffort, effortLabel(reasoningEffort)] as [string, string]] : []),
+    ...efforts.map((effort): [string, string] => [effort, effortLabel(effort)]),
+  ]
+
+  const commitModel = (nextModel: string) => {
+    if (nextModel === manager.model) return
+    if (cursor && !nextModel.trim()) return
+    const nextChoice = models?.find((item) => (nextModel ? item.id === nextModel : item.default))
+    const nextEffort = nextChoice?.effort.state === 'provider_controlled' ? null : manager.reasoning_effort
+    void save({ ...manager, model: nextModel, reasoning_effort: nextEffort })
+  }
+
+  return (
+    <View className="gap-3">
+      <Field label={copy.label}>
+        {models && !typing ? (
+          <ModelPicker
+            models={models}
+            value={manager.model}
+            required={cursor}
+            working={working}
+            copy={copy}
+            pick={commitModel}
+            other={() => { setTyping(true); setCustomModel(manager.model) }}
+          />
+        ) : (
+          <View className="flex-row items-center gap-2">
+            <Input
+              accessibilityLabel={copy.label}
+              className="min-w-0 flex-1"
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder={cursor ? 'auto' : copy.default}
+              value={customModel}
+              editable={!working}
+              onChangeText={(next) => {
+                setTyping(true)
+                setCustomModel(next)
+              }}
+            />
+            {customDirty ? (
+              <Button variant="secondary" disabled={working || customInvalid} onPress={() => commitModel(customModel.trim())}>
+                <Text>保存</Text>
+              </Button>
+            ) : null}
+            {models ? (
+              <Button
+                variant="ghost"
+                iconOnly
+                accessibilityLabel={copy.pick}
+                disabled={working}
+                onPress={() => {
+                  setTyping(false)
+                  setCustomModel(manager.model)
+                }}
+              >
+                <Icon as={List} />
+              </Button>
+            ) : null}
+          </View>
+        )}
+      </Field>
+
+      <Field label={deviceCopy.ai.effortLabel}>
+        {efforts.length ? (
+          <OptionPicker
+            label={deviceCopy.ai.effortLabel}
+            options={effortChoices}
+            value={reasoningEffort ?? ''}
+            disabled={working || (cursor && !manager.model.trim())}
+            onChange={(val) => {
+              if (working || (cursor && !manager.model.trim())) return
+              const nextEffort = val || null
+              if (nextEffort !== manager.reasoning_effort) {
+                void save({ ...manager, reasoning_effort: nextEffort })
+              }
+            }}
+          />
+        ) : (
+          <Text className="text-sm text-muted">自动</Text>
+        )}
+      </Field>
+    </View>
+  )
 }
 
-function Toggle({ role, name, pressed, busy, disabled, onPress }: { role: keyof typeof roles; name: string; pressed: boolean; busy: boolean; disabled: boolean; onPress(): void }) {
-  const { label, hint, icon } = roles[role]
-  // Only one provider runs the bot, so that row draws a radio dot: tapping it moves the bot here, tapping it again turns it off, hence a toggle for assistive tech.
-  // Executing tasks is a system switch any provider can have on. While a save runs the controls keep their look and ignore taps; the spinner says which one is changing.
-  if (role === 'bot') return <SelectionItem accessibilityRole="togglebutton" accessibilityState={{ checked: pressed, disabled }} accessibilityLabel={`${name} ${label}`} accessibilityHint={hint(name)}
-    onPress={disabled ? undefined : onPress} className="min-h-12 flex-row items-center gap-3 border-t border-border px-4 active:bg-surface-muted">
-    <Icon as={busy ? LoaderCircle : icon} className="text-muted" />
-    <Text className="min-w-0 flex-1">{label}</Text>
-    <RadioMark checked={pressed} />
-  </SelectionItem>
-  return <View className="min-h-12 flex-row items-center gap-3 border-t border-border px-4">
-    <Icon as={busy ? LoaderCircle : icon} className="text-muted" />
-    <Text className="min-w-0 flex-1">{label}</Text>
-    <Switch value={pressed} accessibilityLabel={`${name} ${label}`} accessibilityHint={hint(name)} onValueChange={disabled ? undefined : onPress} />
-  </View>
+function BackupPolicyForm({
+  manager,
+  working,
+  save,
+}: {
+  manager: ManagerSettings
+  working: boolean
+  save(manager: ManagerSettings): Promise<boolean>
+}) {
+  const [policy, setPolicy] = useState(manager.backup)
+  const dirty = JSON.stringify(policy) !== JSON.stringify(manager.backup)
+  const invalid = policy.candidates.some((candidate) => !candidate.model.trim())
+
+  return (
+    <View className="gap-3 pb-2">
+      <BackupPolicyEditor policy={policy} disabled={working} change={setPolicy} />
+      {dirty ? (
+        <Button
+          variant="secondary"
+          className="self-start"
+          disabled={working || invalid}
+          onPress={() =>
+            void save({
+              ...manager,
+              backup: {
+                ...policy,
+                candidates: policy.candidates.map((candidate) => ({ ...candidate, model: candidate.model.trim() })),
+              },
+            })
+          }
+        >
+          <Text>保存</Text>
+        </Button>
+      ) : null}
+    </View>
+  )
 }
 
-const modes: [AppServerMode, string, LucideIcon][] = [['system', deviceCopy.appServer.system, Monitor], ['spawn', deviceCopy.appServer.spawn, Play]]
-const links: Record<AppServerLink['state'], [string, LucideIcon, string]> = {
-  connected: ['text-success', CircleCheck, '已连接'],
-  starting: ['text-muted', LoaderCircle, '连接中'],
-  off: ['text-muted', CircleDashed, '未用于执行任务'],
-  not_found: ['text-warning', CircleAlert, '未找到'],
-  handshake_failed: ['text-warning', CircleAlert, '连不上'],
-  launch_failed: ['text-warning', CircleAlert, '没能启动'],
+/** Flat native sheet modal: Status → Step Rail Login → Keys → Execution Model → Custom Endpoint → Folded Advanced. */
+function ProviderConfigModal({
+  item,
+  showMultiTool = false,
+  openAdvanced = false,
+  response,
+  busy,
+  working,
+  error,
+  onClose,
+  onProbe,
+  onTest,
+  onMakePrimary,
+  onChange,
+  onSaveManager,
+}: {
+  item: ProviderStatus | null
+  showMultiTool?: boolean
+  openAdvanced?: boolean
+  response: NodeSettingsResponse
+  busy: string
+  working: boolean
+  error: string
+  onClose(): void
+  onProbe(): Promise<unknown>
+  onTest(): Promise<AppServerLink | null>
+  onMakePrimary(): void
+  onChange(key: string, value: Change): Promise<boolean>
+  onSaveManager(manager: ManagerSettings): Promise<boolean>
+}) {
+  const insets = useSafeAreaInsets()
+  const [bin, setBin] = useState(item?.bin ?? '')
+  const manager = item && item.roles.includes('agent') ? response.settings.manager : null
+  const [workspaceDraft, setWorkspaceDraft] = useState(manager?.workspace ?? '')
+
+  useEffect(() => {
+    if (item) setBin(item.bin)
+  }, [item?.provider, item?.bin])
+  useEffect(() => {
+    setWorkspaceDraft(manager?.workspace ?? '')
+  }, [manager?.provider, manager?.workspace])
+
+  if (!item) return null
+
+  const name = providerNames[item.provider]
+  const bot = item.roles.includes('agent')
+  const execution = item.roles.includes('execution')
+  const models = item.probe.catalog.state === 'available' ? item.probe.catalog.models : null
+  const issue = providerPrimaryIssue(item)
+  const needsLogin = providerNeedsLogin(item)
+  const display = response.display_paths
+  const hasRequiredKeys = item.app_server?.mode !== 'system' && item.env.some((row) => row.required && canSetProviderEnvironment(item.provider, row.name))
+  const canPromote = !bot && item.supports.includes('agent') && (item.installed || item.app_server?.mode === 'system')
+  const advancedIssue = Boolean(issue && issue.code !== 'env_missing')
+
+  return (
+    <Modal visible animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+      <KeyboardProvider>
+        <View key={item.provider} className="flex-1 bg-background" style={{ paddingTop: Platform.OS === 'android' ? insets.top : 0 }}>
+          <View className="flex-row items-center gap-3 border-b border-border px-4 py-3">
+            <Icon as={providerIcons[item.provider]} className="size-5 text-secondary" />
+            <View className="min-w-0 flex-1">
+              <Text role="heading" numberOfLines={1} className="text-base font-medium">{name}</Text>
+              <Text numberOfLines={1} className="text-xs text-muted">{authenticationSourceLabels[item.authentication_source]}</Text>
+            </View>
+            <Button variant="ghost" iconOnly accessibilityLabel="关闭" onPress={onClose}>
+              <Icon as={X} className="size-5" />
+            </Button>
+          </View>
+
+          <KeyboardAwareScrollView
+            bottomOffset={24}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ paddingBottom: Math.max(32, insets.bottom + 24) }}
+            contentContainerClassName="w-full max-w-3xl self-center gap-6 p-5"
+          >
+            {/* Status & top actions */}
+            <View className="gap-3">
+              <View className="flex-row flex-wrap items-center justify-between gap-2">
+                <View className="flex-row items-center gap-2">
+                  <ProviderStatusPill item={item} />
+                  {item.probe.checked_at_ms ? (
+                    <Text className="text-xs text-muted">{new Date(item.probe.checked_at_ms).toLocaleTimeString()}</Text>
+                  ) : null}
+                </View>
+                <View className="flex-row flex-wrap items-center gap-2">
+                  {canPromote ? (
+                    <Button variant="secondary" disabled={working} onPress={onMakePrimary}>
+                      <Text>{showMultiTool ? '设为对话' : '设为主力'}</Text>
+                    </Button>
+                  ) : null}
+                  <Button variant="secondary" disabled={working} onPress={() => void onProbe()}>
+                    <Icon as={busy === `${item.provider}:probe` ? LoaderCircle : RotateCw} />
+                    <Text>检查</Text>
+                  </Button>
+                </View>
+              </View>
+              {!item.installed && item.app_server?.mode !== 'system' ? (
+                <View className="rounded-control border border-border bg-surface-muted/40 p-3">
+                  <Text className="text-sm text-muted">节点未检测到 {name}，装好后重测或在下方「高级设置」填路径。</Text>
+                </View>
+              ) : null}
+              {error ? <ErrorText error={error} /> : null}
+            </View>
+
+            {/* Compact 2-step login rail */}
+            {item.setup ? (
+              needsLogin ? (
+                <View className="gap-3 border-t border-border pt-4">
+                  <Text className="font-medium">登录 {name}</Text>
+                  <View className="flex-row gap-3">
+                    <View className="size-6 items-center justify-center rounded-pill bg-surface-muted">
+                      <Text className="text-xs font-medium">1</Text>
+                    </View>
+                    <View className="min-w-0 flex-1 gap-2">
+                      <Text className="text-sm text-muted">{item.provider === 'cursor' ? '在节点终端运行命令登录 Cursor' : '在节点终端运行登录命令'}</Text>
+                      {item.setup.directory ? <Text selectable className="font-mono text-sm text-muted">{display[item.setup.directory] ?? item.setup.directory}</Text> : null}
+                      <CopyableId value={item.setup.command} label={`${name} 登录命令`} />
+                    </View>
+                  </View>
+                  <View className="flex-row items-center gap-3">
+                    <View className="size-6 items-center justify-center rounded-pill bg-surface-muted">
+                      <Text className="text-xs font-medium">2</Text>
+                    </View>
+                    <Text className="min-w-0 flex-1 text-sm text-muted">完成后刷新状态</Text>
+                    <Button variant="secondary" disabled={working} onPress={() => void onProbe()}>
+                      <Icon as={busy === `${item.provider}:probe` ? LoaderCircle : RotateCw} />
+                      <Text>检查</Text>
+                    </Button>
+                  </View>
+                </View>
+              ) : (
+                <Details label="登录命令">
+                  <Text className="text-sm text-muted">在节点终端运行命令切换或重新登录：</Text>
+                  {item.setup.directory ? <Text selectable className="font-mono text-sm text-muted">{display[item.setup.directory] ?? item.setup.directory}</Text> : null}
+                  <CopyableId value={item.setup.command} label={`${name} 登录命令`} />
+                </Details>
+              )
+            ) : null}
+
+            {/* Required API keys */}
+            {hasRequiredKeys ? (
+              <View className="gap-2 border-t border-border pt-4">
+                <Text className="text-base font-medium">密钥</Text>
+                <Variables key={`${item.provider}:req`} item={item} required working={working} change={onChange} />
+              </View>
+            ) : null}
+
+            {/* Execution default model (instant-save dropdown) */}
+            {execution ? (
+              <View className="gap-2 border-t border-border pt-4">
+                <ExecutionDetails
+                  key={`${item.execution_model}:${item.provider}`}
+                  model={item.execution_model}
+                  models={models}
+                  working={working}
+                  save={(model) =>
+                    onChange('execution_model', { execution_model: model }).then((ok) => {
+                      if (ok) toast('已保存', 'success')
+                      return ok
+                    })
+                  }
+                />
+                {'issue' in item.execution_readiness ? (
+                  <Text className="text-sm text-muted">{probeIssueText(item.provider, item.execution_readiness.issue)}</Text>
+                ) : null}
+              </View>
+            ) : null}
+
+            {/* opencode custom model service */}
+            {item.provider === 'opencode' ? (
+              <View className="gap-3 border-t border-border pt-4">
+                <Text className="text-base font-medium">{deviceCopy.ai.endpointTitle}</Text>
+                <EndpointDetails key={JSON.stringify(item.endpoint)} endpoint={item.endpoint} working={working} save={onChange} />
+              </View>
+            ) : null}
+
+            {/* Single flat Advanced disclosure */}
+            <View className="border-t border-border pt-4">
+              <Details label={deviceCopy.ai.diagnosticsTitle} open={openAdvanced || advancedIssue}>
+                <View className="gap-5 pt-2">
+                  {item.app_server ? (
+                    <AppServerSettings
+                      key={item.roles.join()}
+                      server={item.app_server}
+                      home={item.home}
+                      sessions={item.sessions}
+                      display={display}
+                      working={working}
+                      blocked={issue?.code === 'bin_missing'}
+                      save={onChange}
+                      test={onTest}
+                    />
+                  ) : null}
+
+                  <Field label="程序路径">
+                    <SaveRow
+                      label="程序路径"
+                      value={bin}
+                      saved={item.bin}
+                      placeholder={item.bin.split(/[\\/]/).pop() ?? ''}
+                      mono
+                      working={working}
+                      onChange={setBin}
+                      onSave={() => void onChange('bin', { bin: bin.trim() }).then((ok) => { if (ok) toast('已保存', 'success') })}
+                    />
+                  </Field>
+
+                  {manager ? (
+                    <Field label={folderLabels.botRun}>
+                      <SaveRow
+                        label={folderLabels.botRun}
+                        value={workspaceDraft}
+                        saved={manager.workspace}
+                        placeholder={manager.workspace}
+                        mono
+                        working={working}
+                        onChange={setWorkspaceDraft}
+                        onSave={() => void onSaveManager({ ...manager, workspace: workspaceDraft.trim() })}
+                      />
+                    </Field>
+                  ) : null}
+
+                  <Variables key={`${item.provider}:env`} item={item} required={false} working={working} change={onChange} />
+
+                  <View className="gap-1.5 border-t border-border pt-4">
+                    <Text className="text-sm font-medium">检查记录</Text>
+                    <Text className="text-sm text-muted">
+                      {item.probe.checked_at_ms === null ? '尚未检查' : `检查于 ${new Date(item.probe.checked_at_ms).toLocaleString()}`}
+                    </Text>
+                    {item.observed
+                      ? Object.entries(item.observed).map(([key, observation]) => (
+                          <Text key={key} className="text-sm text-muted">
+                            {providerObservationLabels[key]} · {providerObservationStates[observation.status]}
+                          </Text>
+                        ))
+                      : null}
+                    {item.probe.catalog.state === 'available' && item.probe.catalog.coverage === 'partial' ? (
+                      <Text className="text-sm text-muted">模型列表可能不完整，可手填。</Text>
+                    ) : null}
+                    {item.probe.catalog.state === 'unavailable' ? (
+                      <Text className="text-sm text-muted">模型列表暂不可用，可手填模型名。</Text>
+                    ) : null}
+                    {issue?.code === 'launch_failed' ? (
+                      <View className="gap-1 pt-1">
+                        <Text className="text-sm font-medium text-warning">启动失败原因</Text>
+                        <Text selectable className="font-mono text-xs text-muted">{issue.detail}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                </View>
+              </Details>
+            </View>
+          </KeyboardAwareScrollView>
+          <Toaster bottom={Math.max(20, insets.bottom + 12)} />
+        </View>
+      </KeyboardProvider>
+    </Modal>
+  )
 }
 
-/** Where Codex work runs: the App Server already running on that computer, or one the device starts. */
-function AppServerSettings({ server, working, save, test }: { server: AppServer; working: boolean; save(key: string, change: Change): Promise<boolean>; test(): Promise<AppServerLink | null> }) {
+function AppServerSettings({
+  server,
+  home,
+  sessions,
+  display,
+  working,
+  blocked = false,
+  save,
+  test,
+}: {
+  server: AppServer
+  home: string | null
+  sessions: string | null
+  display: Record<string, string>
+  working: boolean
+  blocked?: boolean
+  save(key: string, change: Change): Promise<boolean>
+  test(): Promise<AppServerLink | null>
+}) {
   const [draft, setDraft] = useState({ mode: server.mode, socket: server.socket ?? '' })
   const [invalid, setInvalid] = useState(false)
   const [tested, setTested] = useState<AppServerLink | null>(null)
   const [testing, setTesting] = useState(false)
-  useEffect(() => { setDraft({ mode: server.mode, socket: server.socket ?? '' }); setInvalid(false) }, [server.mode, server.socket])
+  useEffect(() => {
+    setDraft({ mode: server.mode, socket: server.socket ?? '' })
+    setInvalid(false)
+  }, [server.mode, server.socket])
   useEffect(() => setTested(null), [server.mode, server.socket])
-  const dirty = draft.mode !== server.mode || draft.socket.trim() !== (server.socket ?? '')
+  const socketDirty = draft.socket.trim() !== (server.socket ?? '')
+  const dirty = draft.mode !== server.mode || socketDirty
+  const testDirty = draft.mode !== server.mode || (draft.mode === 'system' && socketDirty)
   const saveConnection = () => {
     const socket = draft.socket.trim()
-    if (draft.mode === 'system' && !socket.startsWith('/')) { setInvalid(true); return }
+    if (draft.mode === 'system' && !socket.startsWith('/')) {
+      setInvalid(true)
+      return
+    }
     setInvalid(false)
     void save('app_server', { app_server: { mode: draft.mode, socket: socket || null } })
   }
   const shown = tested ?? server.link
-  const [tone, icon, label] = links[shown.state]
-  return <Field label="连接方式">
-    <View accessibilityRole="radiogroup" className="flex-row gap-1 self-start rounded-control bg-surface-muted p-1">
-      {modes.map(([mode, text, modeIcon]) => <Button key={mode} accessibilityRole="radio" accessibilityState={{ checked: draft.mode === mode }} disabled={working}
-        variant={draft.mode === mode ? 'secondary' : 'ghost'} onPress={() => { setDraft({ ...draft, mode }); setInvalid(false) }}>
-        <Icon as={modeIcon} /><Text>{text}</Text>
-      </Button>)}
+  const [tone, icon, label] = linkMeta[shown.state]
+
+  return (
+    <View className="gap-3">
+      <Field label="Codex 连接方式">
+        <Segmented
+          options={appServerModes}
+          value={draft.mode}
+          disabled={working}
+          onChange={(mode) => {
+            setDraft({ ...draft, mode })
+            setInvalid(false)
+          }}
+        />
+        <Input
+          accessibilityLabel={draft.mode === 'system' ? '外部连接路径' : '本地 Codex 路径（可选）'}
+          placeholder="本地连接文件的绝对路径"
+          autoCapitalize="none"
+          autoCorrect={false}
+          className="font-mono"
+          value={draft.socket}
+          editable={!working}
+          onChangeText={(socket) => {
+            setDraft({ ...draft, socket })
+            setInvalid(false)
+          }}
+        />
+        <Text className="text-sm text-muted">
+          {draft.mode === 'system' ? '填写节点电脑上的绝对路径。' : '仅在同步回复到本地 Codex 会话时填写。'}
+        </Text>
+        {invalid ? <Text role="alert" className="text-sm text-warning">填写节点电脑上的绝对路径。</Text> : null}
+        <View className="flex-row flex-wrap items-center gap-2">
+          {dirty ? <Button variant="secondary" disabled={working} onPress={saveConnection}><Text>保存</Text></Button> : null}
+          <Button
+            variant="ghost"
+            disabled={working || testing || testDirty || blocked || server.link.state === 'off'}
+            onPress={async () => {
+              setTesting(true)
+              try {
+                setTested(await test())
+              } finally {
+                setTesting(false)
+              }
+            }}
+          >
+            <Icon as={testing ? LoaderCircle : PlugZap} />
+            <Text>测试</Text>
+          </Button>
+        </View>
+        {testDirty ? (
+          <Text className="text-sm text-muted">保存后可测试</Text>
+        ) : blocked ? null : (
+          <View className="flex-row items-center gap-2">
+            <Icon as={icon} className={cn('size-4', tone)} />
+            <Text className={cn('shrink text-sm', tone)}>{tested ? '测试：' : ''}{label}</Text>
+          </View>
+        )}
+        {!testDirty && !blocked && (shown.state === 'handshake_failed' || shown.state === 'launch_failed') ? (
+          <Text selectable className="font-mono text-xs text-warning">{shown.reason}</Text>
+        ) : null}
+      </Field>
+      {draft.mode === 'spawn' ? (
+        <View className="gap-0.5">
+          <Text className="text-sm font-medium">节点 Codex 目录</Text>
+          <Text selectable className="font-mono text-xs text-muted">{home ? (display[home] ?? home) : '由节点自动创建'}</Text>
+        </View>
+      ) : null}
+      {sessions ? (
+        <View className="gap-0.5">
+          <Text className="text-sm font-medium">会话目录</Text>
+          <Text selectable className="font-mono text-xs text-muted">{display[sessions] ?? sessions}</Text>
+        </View>
+      ) : null}
     </View>
-    {draft.mode === 'system' ? <Input accessibilityLabel="App Server socket 的绝对路径" placeholder="App Server socket 的绝对路径" autoCapitalize="none" autoCorrect={false}
-      className="font-mono" value={draft.socket} editable={!working} onChangeText={(socket) => { setDraft({ ...draft, socket }); setInvalid(false) }} /> : null}
-    {draft.mode === 'system' ? <Text className="text-sm text-muted">共享所选外部 App Server 的会话，不隔离该服务的数据。</Text> : null}
-    {invalid ? <Text role="alert" className="text-sm text-warning">填写运行该节点的电脑或服务器上的绝对路径。</Text> : null}
-    <View className="flex-row flex-wrap items-center gap-2">
-      {dirty ? <Button variant="secondary" disabled={working} onPress={saveConnection}><Text>保存</Text></Button> : null}
-      <Button variant="ghost" disabled={working || testing || dirty || server.link.state === 'off'} onPress={async () => { setTesting(true); try { setTested(await test()) } finally { setTesting(false) } }}>
-        <Icon as={testing ? LoaderCircle : PlugZap} /><Text>测试连接</Text>
-      </Button>
-    </View>
-    {dirty ? <Text className="text-sm text-muted">保存后可测试连接</Text> : <View className="flex-row items-center gap-2">
-      <Icon as={icon} className={cn('size-4', tone)} />
-      <Text className={cn('shrink text-sm', tone)}>{tested ? '测试：' : ''}{label}</Text>
-    </View>}
-    {!dirty && (shown.state === 'handshake_failed' || shown.state === 'launch_failed') ? <Text selectable className="font-mono text-sm text-muted">{shown.reason}</Text> : null}
-  </Field>
+  )
 }
 
-const assistantFields = ['model', 'workspace'] as const
+function EndpointDetails({
+  endpoint,
+  working,
+  save,
+}: {
+  endpoint: ProviderEndpoint | null
+  working: boolean
+  save(key: string, value: Change): Promise<boolean>
+}) {
+  const [protocol, setProtocol] = useState<EndpointProtocol>(endpoint?.protocol ?? 'openai_compatible')
+  const [baseUrl, setBaseUrl] = useState(endpoint?.base_url ?? '')
+  const [modelText, setModelText] = useState(endpoint?.models.join('\n') ?? '')
+  const [token, setToken] = useState('')
+  const models = [...new Set(modelText.split(/[,，\n]/).map((model) => model.trim()).filter(Boolean))]
+  const dirty = Boolean(token.trim())
+    || protocol !== (endpoint?.protocol ?? 'openai_compatible')
+    || baseUrl.trim() !== (endpoint?.base_url ?? '')
+    || models.join('\n') !== (endpoint?.models.join('\n') ?? '')
 
-/**
- * The bot's model or folder, as `fields` picks, inside the settings of the provider it runs on. Keyed by its own saved fields and saving
- * only those over what is saved now, so saving one keeps the other's draft.
- */
-function AssistantDetails({ fields, manager, models, working, save }: { fields: readonly (typeof assistantFields)[number][]; manager: ManagerSettings; models: ModelChoice[] | null; working: boolean; save(manager: ManagerSettings): Promise<boolean> }) {
-  const [draft, setDraft] = useState(manager)
-  const copy = deviceCopy.botModel
-  // A model the list does not have stays typed in; 其他 opens the same field.
-  const [chosen, setTyping] = useState<boolean | null>(null)
-  const typing = chosen ?? modelTyped(manager.model, models)
-  const cursor = manager.provider === 'cursor'
-  const selected = models?.find((model) => draft.model.trim() ? model.id === draft.model.trim() : model.default)
-  const reasoningEffort = selected?.effort.state === 'provider_controlled' ? null : draft.reasoning_effort
-  const dirty = fields.some((key) => draft[key] !== manager[key]) || fields.includes('model') && (reasoningEffort !== manager.reasoning_effort || JSON.stringify(draft.backup) !== JSON.stringify(manager.backup))
-  const efforts = selected?.effort.state === 'provider_controlled' ? [] : selected?.effort.state === 'selectable' ? selected.effort.options : effortOptions(manager.provider)
-  const input = (key: (typeof assistantFields)[number], label: string, placeholder?: string) => <Input accessibilityLabel={label} className={key === 'model' ? 'min-w-0 flex-1' : 'font-mono'} autoCapitalize="none" autoCorrect={false} placeholder={placeholder}
-    value={draft[key]} editable={!working} onChangeText={(text) => setDraft({ ...draft, [key]: text })} />
-  return <View className="gap-3">
-    {fields.includes('model') ? <><Field label={copy.label}>
-      {models && !typing
-        ? <ModelPicker models={models} value={draft.model} working={working} copy={copy} pick={(model) => setDraft({ ...draft, model })} other={() => { setTyping(true); setDraft({ ...draft, model: '' }) }} />
-        : <View className="flex-row items-center gap-2">
-          {input('model', copy.label, cursor ? 'auto' : copy.default)}
-          {models ? <Button variant="ghost" iconOnly accessibilityLabel={copy.pick} disabled={working}
-            onPress={() => { setTyping(false); setDraft({ ...draft, model: models.some((model) => model.id === draft.model) ? draft.model : '' }) }}><Icon as={List} /></Button> : null}
-        </View>}
-    </Field>
-    <Field label="推理强度">
-      {efforts.length ? <View className="flex-row flex-wrap gap-1">
-        {[null, ...efforts].map((effort) => <Button key={effort ?? 'default'} variant={reasoningEffort === effort ? 'secondary' : 'ghost'} disabled={working} onPress={() => setDraft({ ...draft, reasoning_effort: effort })}><Text>{effort ?? '由 AI 服务决定'}</Text></Button>)}
-        <Text className="text-sm text-muted">用于下一回合，模型是否支持以 AI 服务的检查结果为准。</Text>
-      </View> : <Text className="text-sm text-muted">由 AI 服务决定</Text>}
-    </Field>
-    <Details label="备用策略"><BackupPolicyEditor policy={draft.backup} disabled={working} change={(backup) => setDraft({ ...draft, backup })} /></Details>
-    </> : null}
-    {fields.includes('workspace') ? <Field label={folderLabels.botRun}>{input('workspace', folderLabels.botRun)}</Field> : null}
-    {dirty ? <Button variant="secondary" className="self-start" disabled={working || (cursor && !(fields.includes('model') ? draft.model : manager.model).trim()) || fields.includes('model') && draft.backup.candidates.some((candidate) => !candidate.model.trim())}
-      onPress={() => void save({ ...manager, ...Object.fromEntries(fields.map((key) => [key, draft[key].trim()])),
-        ...(fields.includes('model') ? { reasoning_effort: reasoningEffort, backup: { ...draft.backup, candidates: draft.backup.candidates.map((candidate) => ({ ...candidate, model: candidate.model.trim() })) } } : {}) })}><Text>保存</Text></Button> : null}
-  </View>
+  return (
+    <View className="gap-3">
+      <Field label="协议">
+        <Segmented options={protocolOptions} value={protocol} disabled={working} onChange={setProtocol} />
+      </Field>
+      <Field label="Base URL">
+        <Input
+          accessibilityLabel="Base URL"
+          placeholder="https://api.example.com/v1"
+          autoCapitalize="none"
+          autoCorrect={false}
+          keyboardType="url"
+          value={baseUrl}
+          editable={!working}
+          onChangeText={setBaseUrl}
+        />
+      </Field>
+      <Field label="API 密钥">
+        <Input
+          secureTextEntry
+          accessibilityLabel="API 密钥"
+          placeholder={endpoint?.has_api_key ? '已保存，留空不改' : '可留空'}
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={token}
+          editable={!working}
+          onChangeText={setToken}
+        />
+      </Field>
+      <Field label="可用模型（每行或逗号分隔）">
+        <Textarea
+          accessibilityLabel="可用模型"
+          placeholder="gpt-5"
+          autoCapitalize="none"
+          autoCorrect={false}
+          value={modelText}
+          editable={!working}
+          onChangeText={setModelText}
+        />
+        <Text className="text-sm text-muted">模型名填 custom/{models[0] ?? '<模型名>'}</Text>
+      </Field>
+      {dirty || endpoint ? (
+        <View className="flex-row flex-wrap gap-2">
+          {dirty ? (
+            <Button
+              variant="secondary"
+              disabled={working || !baseUrl.trim() || !models.length}
+              onPress={() =>
+                void save('endpoint', {
+                  opencode_endpoint: { protocol, base_url: baseUrl.trim(), models, ...(token.trim() ? { api_key: token.trim() } : {}) },
+                }).then((saved) => {
+                  if (saved) {
+                    setToken('')
+                    toast('已保存', 'success')
+                  }
+                })
+              }
+            >
+              <Text>保存</Text>
+            </Button>
+          ) : null}
+          {endpoint ? (
+            <Button
+              variant="ghost"
+              disabled={working}
+              onPress={() => {
+                Alert.alert('删除自定义服务？', '删除后不再使用此接口和密钥。', [
+                  { text: '取消', style: 'cancel' },
+                  {
+                    text: '删除',
+                    style: 'destructive',
+                    onPress: () => void save('endpoint_delete', { opencode_endpoint: null }).then((ok) => {
+                      if (ok) toast('已删除', 'success')
+                    }),
+                  },
+                ])
+              }}
+            >
+              <Icon as={Trash2} className="size-4" />
+              <Text>删除</Text>
+            </Button>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  )
 }
 
-function ExecutionDetails({ model, models, working, save }: { model: string; models: ModelChoice[] | null; working: boolean; save(model: string): Promise<boolean> }) {
+/** Instant-save execution model picker (only custom text shows `保存`). */
+function ExecutionDetails({
+  model,
+  models,
+  working,
+  save,
+}: {
+  model: string
+  models: ModelChoice[] | null
+  working: boolean
+  save(model: string): Promise<boolean>
+}) {
   const [draft, setDraft] = useState(model)
   const [chosen, setTyping] = useState<boolean | null>(null)
-  useEffect(() => { setDraft(model); setTyping(null) }, [model])
+  useEffect(() => {
+    setDraft(model)
+    setTyping(null)
+  }, [model])
   const typing = chosen ?? modelTyped(model, models)
   const dirty = draft.trim() !== model
-  return <View className="gap-2">
+  return (
     <Field label={deviceCopy.executionModel.label}>
-      {models && !typing ? <ModelPicker models={models} value={draft} working={working} copy={deviceCopy.executionModel} pick={setDraft} other={() => { setTyping(true); setDraft('') }} />
-        : <View className="flex-row items-center gap-2">
-          <Input accessibilityLabel={deviceCopy.executionModel.label} className="min-w-0 flex-1" autoCapitalize="none" autoCorrect={false} placeholder={deviceCopy.executionModel.default} value={draft} editable={!working} onChangeText={setDraft} />
-          {models ? <Button variant="ghost" iconOnly accessibilityLabel={deviceCopy.executionModel.pick} disabled={working}
-            onPress={() => { setTyping(false); setDraft(models.some((choice) => choice.id === draft) ? draft : '') }}><Icon as={List} /></Button> : null}
-        </View>}
+      {models && !typing ? (
+        <ModelPicker
+          models={models}
+          value={model}
+          working={working}
+          copy={deviceCopy.executionModel}
+          pick={(next) => { if (next !== model) void save(next) }}
+          other={() => { setTyping(true); setDraft(model) }}
+        />
+      ) : (
+        <View className="flex-row items-center gap-2">
+          <Input
+            accessibilityLabel={deviceCopy.executionModel.label}
+            className="min-w-0 flex-1"
+            autoCapitalize="none"
+            autoCorrect={false}
+            placeholder={deviceCopy.executionModel.default}
+            value={draft}
+            editable={!working}
+            onChangeText={(next) => {
+              setTyping(true)
+              setDraft(next)
+            }}
+          />
+          {dirty ? (
+            <Button variant="secondary" disabled={working} onPress={() => void save(draft.trim())}>
+              <Text>保存</Text>
+            </Button>
+          ) : null}
+          {models ? (
+            <Button
+              variant="ghost"
+              iconOnly
+              accessibilityLabel={deviceCopy.executionModel.pick}
+              disabled={working}
+              onPress={() => {
+                setTyping(false)
+                setDraft(model)
+              }}
+            >
+              <Icon as={List} />
+            </Button>
+          ) : null}
+        </View>
+      )}
     </Field>
-    {dirty ? <Button variant="secondary" className="self-start" disabled={working} onPress={() => void save(draft.trim())}><Text>保存</Text></Button> : null}
-  </View>
+  )
 }
 
-/** The web's model dropdown as a phone shows one: the choice in a row that opens the list in place. */
-function ModelPicker({ models, value, working, copy = deviceCopy.botModel, pick, other }: { models: ModelChoice[]; value: string; working: boolean; copy?: typeof deviceCopy.botModel; pick(model: string): void; other(): void }) {
+function ModelPicker({
+  models,
+  value,
+  required = false,
+  working,
+  copy = deviceCopy.botModel,
+  pick,
+  other,
+}: {
+  models: ModelChoice[]
+  value: string
+  required?: boolean
+  working: boolean
+  copy?: typeof deviceCopy.botModel
+  pick(model: string): void
+  other(): void
+}) {
   const [open, setOpen] = useState(false)
-  const options: [string, string][] = [['', copy.default], ...models.map((model): [string, string] => [model.id, model.name])]
-  const shown = options.find(([id]) => id === value)?.[1] ?? value
-  const choose = (next: () => void) => { setOpen(false); next() }
-  return <View className="overflow-hidden rounded-control border border-border">
-    <Button variant="ghost" accessibilityRole="button" accessibilityLabel={`${copy.label}，${shown}`} accessibilityState={{ expanded: open, disabled: working }} disabled={working}
-      className="min-h-11 flex-row items-center gap-2 px-3 active:bg-surface-muted" onPress={() => setOpen(!open)}>
-      <Text numberOfLines={1} className="min-w-0 flex-1">{shown}</Text>
-      <Icon as={open ? ChevronDown : ChevronRight} className="size-4 text-muted" />
-    </Button>
-    {open ? <View accessibilityRole="radiogroup">
-      {options.map(([id, name]) => <SelectionItem key={id || 'default'} accessibilityRole="radio" accessibilityState={{ checked: id === value, disabled: working }} disabled={working}
-        className="min-h-11 flex-row items-center gap-3 border-t border-border px-3 active:bg-surface-muted" onPress={() => choose(() => pick(id))}>
-        <Text numberOfLines={1} className="min-w-0 flex-1">{name}</Text>
-        {id === value ? <Icon as={Check} className="size-4" /> : null}
-      </SelectionItem>)}
-      <Button variant="ghost" accessibilityRole="button" accessibilityState={{ disabled: working }} disabled={working} className="min-h-11 flex-row items-center border-t border-border px-3 active:bg-surface-muted" onPress={() => choose(other)}>
-        <Text className="min-w-0 flex-1">{copy.other}</Text>
+  const options: [string, string][] = [
+    ...(!required ? [['', copy.default] as [string, string]] : []),
+    ...models.map((model): [string, string] => [model.id, model.name]),
+  ]
+  const shown = options.find(([id]) => id === value)?.[1] ?? (value || '选择模型')
+  const choose = (next: () => void) => {
+    setOpen(false)
+    next()
+  }
+  return (
+    <View className="overflow-hidden rounded-control border border-border bg-surface">
+      <Button
+        variant="ghost"
+        accessibilityRole="button"
+        accessibilityLabel={`${copy.label}，${shown}`}
+        accessibilityState={{ expanded: open, disabled: working }}
+        disabled={working}
+        className="min-h-11 flex-row items-center gap-2 px-3 active:bg-surface-muted"
+        onPress={() => setOpen(!open)}
+      >
+        <Text numberOfLines={1} className="min-w-0 flex-1">{shown}</Text>
+        <Icon as={open ? ChevronDown : ChevronRight} className="size-4 text-muted" />
       </Button>
-    </View> : null}
-  </View>
+      {open ? (
+        <View accessibilityRole="radiogroup">
+          {options.map(([id, name]) => (
+            <SelectionItem
+              key={id || 'default'}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: id === value, disabled: working }}
+              disabled={working}
+              className="min-h-11 flex-row items-center gap-3 border-t border-border px-3 active:bg-surface-muted"
+              onPress={() => choose(() => pick(id))}
+            >
+              <Text numberOfLines={1} className="min-w-0 flex-1">{name}</Text>
+              {id === value ? <Icon as={Check} className="size-4" /> : null}
+            </SelectionItem>
+          ))}
+          <Button
+            variant="ghost"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: working }}
+            disabled={working}
+            className="min-h-11 flex-row items-center border-t border-border px-3 active:bg-surface-muted"
+            onPress={() => choose(other)}
+          >
+            <Text className="min-w-0 flex-1">{copy.other}</Text>
+          </Button>
+        </View>
+      ) : null}
+    </View>
+  )
 }
 
-/**
- * Each variable says only whether it is set; a value is typed once and never shown again. `required`: the keys the provider needs,
- * named after their service; otherwise the rest under their own names, with a field to add one.
- */
-function Variables({ item, required, working, change }: { item: ProviderStatus; required: boolean; working: boolean; change(key: string, value: Change): Promise<boolean> }) {
+function OptionPicker({
+  label,
+  options,
+  value,
+  disabled,
+  onChange,
+}: {
+  label: string
+  options: readonly [string, string][]
+  value: string
+  disabled: boolean
+  onChange(next: string): void
+}) {
+  const [open, setOpen] = useState(false)
+  const shown = options.find(([id]) => id === value)?.[1] ?? value
+  return (
+    <View className="overflow-hidden rounded-control border border-border bg-surface">
+      <Button
+        variant="ghost"
+        accessibilityRole="button"
+        accessibilityLabel={`${label}，${shown}`}
+        accessibilityState={{ expanded: open, disabled }}
+        disabled={disabled}
+        className="min-h-11 flex-row items-center gap-2 px-3 active:bg-surface-muted"
+        onPress={() => setOpen(!open)}
+      >
+        <Text numberOfLines={1} className="min-w-0 flex-1">{shown}</Text>
+        <Icon as={open ? ChevronDown : ChevronRight} className="size-4 text-muted" />
+      </Button>
+      {open ? (
+        <View accessibilityRole="radiogroup">
+          {options.map(([id, text]) => (
+            <SelectionItem
+              key={id || 'default'}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: id === value, disabled }}
+              disabled={disabled}
+              className="min-h-11 flex-row items-center gap-3 border-t border-border px-3 active:bg-surface-muted"
+              onPress={() => {
+                setOpen(false)
+                onChange(id)
+              }}
+            >
+              <Text numberOfLines={1} className="min-w-0 flex-1">{text}</Text>
+              {id === value ? <Icon as={Check} className="size-4" /> : null}
+            </SelectionItem>
+          ))}
+        </View>
+      ) : null}
+    </View>
+  )
+}
+
+function Variables({
+  item,
+  required,
+  working,
+  change,
+}: {
+  item: ProviderStatus
+  required: boolean
+  working: boolean
+  change(key: string, value: Change): Promise<boolean>
+}) {
   const [editing, setEditing] = useState<string | null>(null)
   const [value, setValue] = useState('')
   const [newName, setNewName] = useState('')
   const [newValue, setNewValue] = useState('')
   const addName = newName.trim().toUpperCase()
-  const set = (name: string, next: string | null) => !canSetProviderEnvironment(item.provider, name) ? Promise.resolve(false) : change(`env:${name}`, { env: { [name]: next } })
-  const rows = item.env.filter((row) => row.required === required && canSetProviderEnvironment(item.provider, row.name))
+  const set = (name: string, next: string | null) =>
+    !canSetProviderEnvironment(item.provider, name)
+      ? Promise.resolve(false)
+      : change(`env:${name}`, { env: { [name]: next } }).then((ok) => {
+          if (ok) toast(next === null ? `已删除「${name}」` : `已保存「${name}」`, 'success')
+          return ok
+        })
+  const rows = item.env.filter((row) => row.name !== 'CODEX_HOME' && row.required === required && canSetProviderEnvironment(item.provider, row.name))
+
+  const confirmDelete = (rowName: string) => {
+    const display = required ? providerKeyName(rowName) : rowName
+    Alert.alert(`删除「${display}」？`, '删除后节点无法继续使用它。', [
+      { text: '取消', style: 'cancel' },
+      { text: '删除', style: 'destructive', onPress: () => void set(rowName, null) },
+    ])
+  }
+
   const list = rows.map((row) => {
-      const missing = item.state === 'needs_setup' && !row.set && !row.inherited && row.required
-      return <View key={row.name} className="gap-2 rounded-control bg-surface-muted/60 py-1 ps-3 pe-1">
+    const missing = item.state === 'needs_setup' && !row.set && !row.inherited && row.required
+    return (
+      <View key={row.name} className="gap-2 rounded-control bg-surface-muted/60 py-1 ps-3 pe-1">
         <View className="min-h-11 flex-row items-center gap-2">
-          <Text numberOfLines={1} className={cn('min-w-0 flex-1 text-sm', !required && 'font-mono')}>{required ? keyName(row.name) : row.name}</Text>
-          <Text className={cn('text-sm', missing ? 'text-warning' : 'text-muted')}>{row.set ? '••••••' : row.inherited ? '沿用本机' : '未填'}</Text>
-          <Button variant="ghost" iconOnly accessibilityLabel={`${row.set ? '替换' : '填写'} ${row.name}`} disabled={working} onPress={() => { setEditing(row.name); setValue('') }}><Icon as={Pencil} className="size-4" /></Button>
-          {row.set ? <Button variant="ghost" iconOnly accessibilityLabel={`删除 ${row.name}`} disabled={working} onPress={() => void set(row.name, null)}><Icon as={Trash2} className="size-4" /></Button> : null}
+          <Text numberOfLines={1} className={cn('min-w-0 flex-1 text-sm', !required && 'font-mono')}>
+            {required ? providerKeyName(row.name) : row.name}
+          </Text>
+          <Text className={cn('text-sm', missing ? 'text-warning' : 'text-muted')}>
+            {row.set ? '已保存' : row.inherited ? '沿用本机' : '未填'}
+          </Text>
+          <Button variant="ghost" iconOnly accessibilityLabel={`${row.set ? '替换' : '填写'} ${row.name}`} disabled={working} onPress={() => { setEditing(row.name); setValue('') }}>
+            <Icon as={Pencil} className="size-4" />
+          </Button>
+          {row.set ? (
+            <Button variant="ghost" iconOnly accessibilityLabel={`删除 ${row.name}`} disabled={working} onPress={() => confirmDelete(row.name)}>
+              <Icon as={Trash2} className="size-4" />
+            </Button>
+          ) : null}
         </View>
-        {editing === row.name ? <View className="flex-row gap-2 pe-2 pb-1">
-          <Input secureTextEntry autoFocus accessibilityLabel={`${row.name} 的值`} className="min-w-0 flex-1" maxLength={4096} value={value} onChangeText={setValue} />
-          <Button variant="secondary" disabled={working || !value} onPress={() => void set(row.name, value).then((ok) => { if (ok) { setEditing(null); setValue('') } })}><Text>保存</Text></Button>
-          <Button variant="ghost" iconOnly accessibilityLabel="取消" onPress={() => { setEditing(null); setValue('') }}><Icon as={X} /></Button>
-        </View> : null}
+        {editing === row.name ? (
+          <View className="flex-row gap-2 pe-2 pb-1">
+            <Input secureTextEntry autoFocus accessibilityLabel={`${row.name} 的值`} className="min-w-0 flex-1" maxLength={4096} value={value} onChangeText={setValue} />
+            <Button variant="secondary" disabled={working || !value} onPress={() => void set(row.name, value).then((ok) => { if (ok) { setEditing(null); setValue('') } })}>
+              <Text>保存</Text>
+            </Button>
+            <Button variant="ghost" iconOnly accessibilityLabel="取消" onPress={() => { setEditing(null); setValue('') }}>
+              <Icon as={X} />
+            </Button>
+          </View>
+        ) : null}
       </View>
-    })
-  if (required) return <View className="gap-2">{list}</View>
-  return <Field label="环境变量">
-    {list}
-    <Input accessibilityLabel="变量名" placeholder="变量名" className="font-mono" autoCapitalize="characters" autoCorrect={false} maxLength={256} value={newName} editable={!working} onChangeText={setNewName} />
+    )
+  })
+
+  if (required) {
+    return (
+      <View className="gap-2">
+        {list}
+        <View className="flex-row items-center gap-1.5">
+          <Icon as={Lock} className="size-3.5 text-muted" />
+          <Text className="text-sm text-muted">只存在这个节点，保存后不回显</Text>
+        </View>
+      </View>
+    )
+  }
+
+  return (
+    <Field label="环境变量">
+      {list}
+      <Input accessibilityLabel="变量名" placeholder="HTTPS_PROXY" className="font-mono" autoCapitalize="characters" autoCorrect={false} maxLength={256} value={newName} editable={!working} onChangeText={setNewName} />
+      <View className="flex-row gap-2">
+        <Input secureTextEntry accessibilityLabel="值" placeholder="变量值" className="min-w-0 flex-1" maxLength={4096} value={newValue} editable={!working} onChangeText={setNewValue} />
+        <Button
+          variant="secondary"
+          disabled={working || !addName || !newValue || !canSetProviderEnvironment(item.provider, addName)}
+          onPress={() => void set(addName, newValue).then((ok) => { if (ok) { setNewName(''); setNewValue('') } })}
+        >
+          <Icon as={Plus} /><Text>添加</Text>
+        </Button>
+      </View>
+      <Text className="text-sm text-muted">只存在这个节点，保存后不回显。</Text>
+      {item.provider === 'cursor' ? <Text className="text-sm text-muted">Cursor 使用本机 CLI 订阅登录。</Text> : null}
+      {item.app_server?.mode === 'system' ? <Text className="text-sm text-muted">用已在运行的 Codex 时，这些变量不生效。</Text> : null}
+    </Field>
+  )
+}
+
+function SaveRow({
+  label,
+  value,
+  saved,
+  placeholder,
+  mono,
+  working,
+  onChange,
+  onSave,
+}: {
+  label: string
+  value: string
+  saved: string
+  placeholder: string
+  mono?: boolean
+  working: boolean
+  onChange(value: string): void
+  onSave(): void
+}) {
+  return (
     <View className="flex-row gap-2">
-      <Input secureTextEntry accessibilityLabel="值" placeholder="值" className="min-w-0 flex-1" maxLength={4096} value={newValue} editable={!working} onChangeText={setNewValue} />
-      <Button variant="secondary" disabled={working || !addName || !newValue || !canSetProviderEnvironment(item.provider, addName)} onPress={() => void set(addName, newValue).then((ok) => { if (ok) { setNewName(''); setNewValue('') } })}>
+      <Input
+        accessibilityLabel={label}
+        placeholder={placeholder}
+        autoCapitalize="none"
+        autoCorrect={false}
+        className={cn('min-w-0 flex-1', mono && 'font-mono')}
+        value={value}
+        editable={!working}
+        onChangeText={onChange}
+      />
+      {value.trim() !== saved ? <Button variant="secondary" disabled={working} onPress={onSave}><Text>保存</Text></Button> : null}
+    </View>
+  )
+}
+
+function BackupPolicyEditor({
+  policy,
+  disabled,
+  change,
+}: {
+  policy: BackupPolicy
+  disabled: boolean
+  change(policy: BackupPolicy): void
+}) {
+  const nextId = useRef(policy.candidates.length)
+  const [ids, setIds] = useState(() => policy.candidates.map((_, i) => i))
+  useEffect(() => {
+    if (ids.length !== policy.candidates.length) {
+      setIds(policy.candidates.map((_, i) => nextId.current + i))
+      nextId.current += policy.candidates.length
+    }
+  }, [policy.candidates.length])
+
+  const update = (index: number, value: BackupPolicy['candidates'][number]) =>
+    change({ ...policy, candidates: policy.candidates.map((candidate, at) => (at === index ? value : candidate)) })
+
+  const providerOptions: [string, string][] = providerIds.map((provider) => [provider, providerNames[provider]])
+
+  return (
+    <View className="gap-3 pt-1">
+      <View className="min-h-11 flex-row items-center gap-2">
+        <Text className="min-w-0 flex-1 text-sm">{deviceCopy.ai.backupToggle}</Text>
+        <Switch
+          accessibilityLabel={deviceCopy.ai.backupToggle}
+          disabled={disabled || !policy.candidates.length}
+          value={policy.automatic}
+          onValueChange={(automatic) => change({ ...policy, automatic })}
+        />
+      </View>
+      <Text className="text-sm text-muted">{deviceCopy.ai.backupDescription}</Text>
+      {policy.candidates.map((candidate, index) => {
+        const efforts = effortOptions(candidate.provider)
+        const effortChoices: [string, string][] = [['', effortLabel(null)], ...efforts.map((effort): [string, string] => [effort, effortLabel(effort)])]
+        return (
+          <View key={ids[index] ?? index} className="gap-2.5 border-t border-border pt-3">
+            <View className="flex-row items-center justify-between">
+              <Text className="text-sm font-medium">备用模型 {index + 1}</Text>
+              <Button
+                variant="ghost"
+                disabled={disabled}
+                onPress={() => {
+                  const candidates = policy.candidates.filter((_, at) => at !== index)
+                  setIds((prev) => prev.filter((_, at) => at !== index))
+                  change({ automatic: policy.automatic && candidates.length > 0, candidates })
+                }}
+              >
+                <Icon as={Trash2} className="size-4" />
+                <Text>移除</Text>
+              </Button>
+            </View>
+            <OptionPicker
+              label={`备用 AI ${index + 1}`}
+              options={providerOptions}
+              value={candidate.provider}
+              disabled={disabled}
+              onChange={(val) => {
+                const provider = providerIds.find((item) => item === val)
+                if (provider) update(index, { provider, model: '', reasoning_effort: null })
+              }}
+            />
+            <Input
+              accessibilityLabel={`备用模型 ${index + 1}`}
+              placeholder="模型名称"
+              autoCapitalize="none"
+              autoCorrect={false}
+              value={candidate.model}
+              editable={!disabled}
+              onChangeText={(model) => update(index, { ...candidate, model })}
+            />
+            {efforts.length ? (
+              <OptionPicker
+                label={deviceCopy.ai.effortLabel}
+                options={effortChoices}
+                value={candidate.reasoning_effort ?? ''}
+                disabled={disabled}
+                onChange={(val) => update(index, { ...candidate, reasoning_effort: val || null })}
+              />
+            ) : (
+              <Text className="text-sm text-muted">思考深度：自动</Text>
+            )}
+          </View>
+        )
+      })}
+      <Button
+        variant="secondary"
+        className="self-start"
+        disabled={disabled || policy.candidates.length >= 5}
+        onPress={() => {
+          const id = ++nextId.current
+          setIds((prev) => [...prev, id])
+          change({ ...policy, candidates: [...policy.candidates, { provider: 'codex', model: '', reasoning_effort: null }] })
+        }}
+      >
         <Icon as={Plus} /><Text>添加</Text>
       </Button>
     </View>
-    <Text className="text-sm text-muted">只保存在这个节点上，保存后看不到原值</Text>
-    {item.provider === 'cursor' ? <Text className="text-sm text-muted">Cursor 使用本机 CLI 订阅登录，无需填写密钥或认证令牌。</Text> : null}
-    {item.app_server?.mode === 'system' ? <Text className="text-sm text-muted">用已在运行的 Codex 时，这些变量不生效</Text> : null}
-  </Field>
-}
-
-function SaveRow({ value, saved, placeholder, mono, working, onChange, onSave }: { value: string; saved: string; placeholder: string; mono?: boolean; working: boolean; onChange(value: string): void; onSave(): void }) {
-  return <View className="flex-row gap-2">
-    <Input accessibilityLabel={placeholder} placeholder={placeholder} autoCapitalize="none" autoCorrect={false} className={cn('min-w-0 flex-1', mono && 'font-mono')} value={value} editable={!working} onChangeText={onChange} />
-    {value.trim() !== saved ? <Button variant="secondary" disabled={working} onPress={onSave}><Text>保存</Text></Button> : null}
-  </View>
-}
-
-function Section({ icon, title, children }: { icon: LucideIcon; title: string; children: ReactNode }) {
-  return <View className="gap-3">
-    <View className="flex-row items-center gap-2">
-      <Icon as={icon} />
-      <Text role="heading" numberOfLines={1} className="shrink text-lg font-medium">{title}</Text>
-    </View>
-    {children}
-  </View>
-}
-
-function BackupPolicyEditor({ policy, disabled, change }: { policy: BackupPolicy; disabled: boolean; change(policy: BackupPolicy): void }) {
-  const update = (index: number, value: BackupPolicy['candidates'][number]) => change({ ...policy, candidates: policy.candidates.map((candidate, at) => at === index ? value : candidate) })
-  return <View className="gap-3">
-    <View className="min-h-11 flex-row items-center gap-2"><Text className="min-w-0 flex-1 text-sm">自动尝试备用模型</Text><Switch accessibilityLabel="自动尝试备用模型" disabled={disabled || !policy.candidates.length} value={policy.automatic} onValueChange={(automatic) => change({ ...policy, automatic })} /></View>
-    <Text className="text-sm text-muted">仅在原回合明确未执行时按顺序尝试一次。使用运行设备对应 AI 服务的登录账户，可能产生该账户的费用。</Text>
-    {policy.candidates.map((candidate, index) => <View key={index} className="gap-2 rounded-control border border-border p-2">
-      <Text className="text-sm">备用模型 {index + 1}</Text>
-      <View className="flex-row flex-wrap gap-1">{providerIds.map((provider) => <Button key={provider} variant={candidate.provider === provider ? 'secondary' : 'ghost'} disabled={disabled} onPress={() => update(index, { provider, model: '', reasoning_effort: null })}><Text>{providerNames[provider]}</Text></Button>)}</View>
-      <Input accessibilityLabel={`备用模型 ${index + 1}`} placeholder="模型名称" autoCapitalize="none" autoCorrect={false} value={candidate.model} editable={!disabled} onChangeText={(model) => update(index, { ...candidate, model })} />
-      {effortOptions(candidate.provider).length ? <View className="flex-row flex-wrap gap-1">{[null, ...effortOptions(candidate.provider)].map((effort) => <Button key={effort ?? 'default'} variant={candidate.reasoning_effort === effort ? 'secondary' : 'ghost'} disabled={disabled} onPress={() => update(index, { ...candidate, reasoning_effort: effort })}><Text>{effort ?? '由 AI 服务决定'}</Text></Button>)}</View> : <Text className="text-sm text-muted">推理强度由 AI 服务决定</Text>}
-      <Button variant="ghost" disabled={disabled} onPress={() => { const candidates = policy.candidates.filter((_, at) => at !== index); change({ automatic: policy.automatic && candidates.length > 0, candidates }) }}><Text>移除备用模型</Text></Button>
-    </View>)}
-    <Button variant="secondary" disabled={disabled || policy.candidates.length >= 5} onPress={() => change({ ...policy, candidates: [...policy.candidates, { provider: 'codex', model: '', reasoning_effort: null }] })}><Text>添加备用模型</Text></Button>
-  </View>
+  )
 }

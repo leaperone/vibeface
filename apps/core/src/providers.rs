@@ -47,6 +47,7 @@ pub enum Provider {
     Claude,
     Pi,
     Opencode,
+    Antigravity,
 }
 
 impl From<Provider> for vibeface_control::provider::Provider {
@@ -57,6 +58,7 @@ impl From<Provider> for vibeface_control::provider::Provider {
             Provider::Claude => Self::Claude,
             Provider::Pi => Self::Pi,
             Provider::Opencode => Self::Opencode,
+            Provider::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -69,6 +71,7 @@ impl From<vibeface_control::provider::Provider> for Provider {
             vibeface_control::provider::Provider::Claude => Self::Claude,
             vibeface_control::provider::Provider::Pi => Self::Pi,
             vibeface_control::provider::Provider::Opencode => Self::Opencode,
+            vibeface_control::provider::Provider::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -581,7 +584,9 @@ impl ProviderDescriptor {
             stable_prompt: match provider {
                 Provider::Codex => StablePromptPlacement::ThreadInstructions,
                 Provider::Cursor => StablePromptPlacement::TurnInstructions,
-                Provider::Claude | Provider::Pi => StablePromptPlacement::SessionInstructions,
+                Provider::Claude | Provider::Pi | Provider::Antigravity => {
+                    StablePromptPlacement::SessionInstructions
+                }
                 Provider::Opencode => StablePromptPlacement::UserTurnPrefix,
             },
             dynamic_context: DynamicContextPlacement::UserTurn,
@@ -589,7 +594,7 @@ impl ProviderDescriptor {
             skill_injection: match provider {
                 Provider::Codex | Provider::Cursor | Provider::Pi => SkillInjection::Folder,
                 Provider::Claude => SkillInjection::Plugin,
-                Provider::Opencode => SkillInjection::PromptIndex,
+                Provider::Opencode | Provider::Antigravity => SkillInjection::PromptIndex,
             },
             workspace_required: true,
             sandbox: if provider == Provider::Codex {
@@ -597,8 +602,11 @@ impl ProviderDescriptor {
             } else {
                 SandboxMode::ProviderControlled
             },
-            steer: provider != Provider::Cursor,
-            concurrency: if provider == Provider::Codex {
+            steer: !matches!(provider, Provider::Cursor | Provider::Antigravity),
+            concurrency: if matches!(
+                provider,
+                Provider::Codex | Provider::Claude | Provider::Antigravity
+            ) {
                 ConcurrencyMode::Parallel
             } else {
                 ConcurrencyMode::Serial
@@ -610,7 +618,10 @@ impl ProviderDescriptor {
                 CapabilitySupport::Unsupported
             },
             approvals: CapabilitySupport::Unsupported,
-            model_catalog: if matches!(provider, Provider::Codex | Provider::Cursor) {
+            model_catalog: if matches!(
+                provider,
+                Provider::Codex | Provider::Cursor | Provider::Antigravity
+            ) {
                 CapabilitySupport::Supported
             } else {
                 CapabilitySupport::Unsupported
@@ -626,7 +637,7 @@ impl ProviderDescriptor {
             cancel_confirmation_evidence: match provider {
                 Provider::Codex => CancelEvidence::AppServerTurnEnd,
                 Provider::Cursor => CancelEvidence::ProviderTerminal,
-                Provider::Claude | Provider::Pi | Provider::Opencode => {
+                Provider::Claude | Provider::Pi | Provider::Opencode | Provider::Antigravity => {
                     CancelEvidence::ProviderTerminalOrManagedProcessExit
                 }
             },
@@ -653,12 +664,13 @@ impl ProviderDescriptor {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 5] = [
+    pub const ALL: [Provider; 6] = [
         Provider::Codex,
         Provider::Cursor,
         Provider::Claude,
         Provider::Pi,
         Provider::Opencode,
+        Provider::Antigravity,
     ];
 
     /// How config, events, the CLI and peers name the provider; serde and clap agree.
@@ -674,6 +686,7 @@ impl Provider {
             Provider::Claude => "Claude Code",
             Provider::Pi => "pi",
             Provider::Opencode => "opencode",
+            Provider::Antigravity => "Antigravity",
         }
     }
 
@@ -681,6 +694,7 @@ impl Provider {
     pub fn default_bin(self) -> &'static str {
         match self {
             Provider::Cursor => "agent",
+            Provider::Antigravity => "agy",
             Provider::Codex | Provider::Claude | Provider::Pi | Provider::Opencode => self.name(),
         }
     }
@@ -691,7 +705,11 @@ impl Provider {
     pub fn key_variables(self, env: &BTreeMap<String, String>) -> Result<Vec<String>> {
         match self {
             Provider::Codex => crate::manager::provider_environment_keys(env),
-            Provider::Cursor | Provider::Claude | Provider::Pi | Provider::Opencode => Ok(vec![]),
+            Provider::Cursor
+            | Provider::Claude
+            | Provider::Pi
+            | Provider::Opencode
+            | Provider::Antigravity => Ok(vec![]),
         }
     }
 
@@ -702,7 +720,8 @@ impl Provider {
             | Provider::Cursor
             | Provider::Claude
             | Provider::Pi
-            | Provider::Opencode => &[Role::Agent, Role::Execution],
+            | Provider::Opencode
+            | Provider::Antigravity => &[Role::Agent, Role::Execution],
         }
     }
 
@@ -717,6 +736,7 @@ impl Provider {
             Self::Codex => &["none", "minimal", "low", "medium", "high", "xhigh"],
             Self::Claude => &["low", "medium", "high", "max"],
             Self::Pi => &["off", "minimal", "low", "medium", "high", "xhigh"],
+            Self::Antigravity => &["low", "medium", "high", "xhigh", "max"],
             Self::Cursor | Self::Opencode => &[],
         };
         ensure!(
@@ -743,15 +763,23 @@ impl Provider {
         match self {
             Provider::Codex => Sessions::AppServer,
             Provider::Opencode => Sessions::Store(crate::runtime::opencode::SERVER),
-            Provider::Cursor | Provider::Claude | Provider::Pi => Sessions::Process,
+            Provider::Cursor | Provider::Claude | Provider::Pi | Provider::Antigravity => {
+                Sessions::Process
+            }
         }
     }
 
     /// What a work on the provider can ask for.
     pub fn work(self) -> WorkCapabilities {
         WorkCapabilities {
-            images: matches!(self, Provider::Codex | Provider::Pi | Provider::Opencode),
-            effort: matches!(self, Provider::Codex | Provider::Claude | Provider::Pi),
+            images: matches!(
+                self,
+                Provider::Codex | Provider::Pi | Provider::Opencode | Provider::Antigravity
+            ),
+            effort: matches!(
+                self,
+                Provider::Codex | Provider::Claude | Provider::Pi | Provider::Antigravity
+            ),
             any_thread: self == Provider::Codex,
         }
     }
@@ -801,7 +829,7 @@ impl Provider {
         match self {
             Provider::Cursor => &["CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR"],
             Provider::Opencode => &["OPENCODE_SERVER_", "OPENCODE_CONFIG_CONTENT"],
-            Provider::Codex | Provider::Claude | Provider::Pi => &[],
+            Provider::Codex | Provider::Claude | Provider::Pi | Provider::Antigravity => &[],
         }
     }
 
@@ -821,7 +849,11 @@ impl Provider {
     pub fn model(self, model: &str) -> String {
         match self {
             Provider::Cursor if model.trim().is_empty() => "auto".into(),
-            Provider::Codex | Provider::Claude | Provider::Pi if model == "auto" => String::new(),
+            Provider::Codex | Provider::Claude | Provider::Pi | Provider::Antigravity
+                if model == "auto" =>
+            {
+                String::new()
+            }
             _ => model.into(),
         }
     }
@@ -1188,8 +1220,6 @@ pub struct Local {
 pub struct ProviderRoots {
     pub codex_home: PathBuf,
     pub codex_sessions: PathBuf,
-    pub claude_config: PathBuf,
-    pub claude_projects: PathBuf,
     pub pi_sessions: PathBuf,
     pub opencode: PathBuf,
 }
@@ -1197,21 +1227,17 @@ pub struct ProviderRoots {
 impl ProviderRoots {
     pub fn new(data_dir: &Path) -> Self {
         let codex_home = data_dir.join("providers/codex");
-        let claude_config = data_dir.join("providers/claude");
         Self {
             codex_sessions: codex_home.join("sessions"),
-            claude_projects: claude_config.join("projects"),
             pi_sessions: data_dir.join("providers/pi/sessions"),
             opencode: data_dir.join("providers/opencode"),
             codex_home,
-            claude_config,
         }
     }
 
     pub fn env(&self, provider: Provider) -> BTreeMap<String, String> {
         let paths = match provider {
             Provider::Codex => vec![("CODEX_HOME", self.codex_home.clone())],
-            Provider::Claude => vec![("CLAUDE_CONFIG_DIR", self.claude_config.clone())],
             Provider::Pi => vec![("PI_CODING_AGENT_SESSION_DIR", self.pi_sessions.clone())],
             Provider::Opencode => vec![
                 ("XDG_DATA_HOME", self.opencode.join("data")),
@@ -1224,12 +1250,15 @@ impl ProviderRoots {
                 ),
                 ("OPENCODE_CONFIG_DIR", self.opencode.join("config/opencode")),
             ],
-            Provider::Cursor => vec![],
+            Provider::Claude | Provider::Cursor | Provider::Antigravity => vec![],
         };
         let mut env: BTreeMap<_, _> = paths
             .into_iter()
             .map(|(name, path)| (name.into(), path.to_string_lossy().into_owned()))
             .collect();
+        if provider == Provider::Antigravity {
+            env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+        }
         if provider == Provider::Opencode {
             for name in [
                 "OPENCODE_DISABLE_PROJECT_CONFIG",
@@ -1244,6 +1273,22 @@ impl ProviderRoots {
 
     /// Applies private roots without reading personal provider configuration.
     pub fn apply(&self, local: &mut Local) -> Result<()> {
+        let legacy_claude_dir = self
+            .codex_home
+            .parent()
+            .map(|providers| providers.join("claude"));
+        if let Some(legacy) = legacy_claude_dir
+            && local
+                .env
+                .get(Provider::Claude)
+                .get("CLAUDE_CONFIG_DIR")
+                .is_some_and(|value| Path::new(value) == legacy)
+        {
+            local.env.apply(
+                Provider::Claude,
+                BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), None)]),
+            )?;
+        }
         for provider in Provider::ALL {
             local.env.apply(
                 provider,
@@ -1460,137 +1505,98 @@ mod tests {
             env: ProviderEnv::default(),
         };
         roots.apply(&mut local)?;
-        for (provider, source, target, credential) in [
-            (
-                Provider::Codex,
-                dir.join("person/.codex/auth.json"),
-                roots.codex_home.join("auth.json"),
-                json!({"auth_mode":"chatgpt", "tokens":{"access_token":"synthetic-access", "refresh_token":"synthetic-refresh", "account_id":"fixture-account"}, "unrelated":"not-imported"}),
-            ),
-            (
-                Provider::Claude,
-                dir.join("person/.claude/.credentials.json"),
-                roots.claude_config.join("local-login-access.json"),
-                json!({"claudeAiOauth":{"accessToken":"synthetic-access", "refreshToken":"synthetic-refresh", "expiresAt":0}, "unrelated":"not-imported"}),
-            ),
-        ] {
-            let executable = dir.join(if cfg!(windows) {
-                format!("{}.cmd", provider.default_bin())
-            } else {
-                provider.default_bin().into()
-            });
-            privatefs::create_dir(&dir)?;
-            privatefs::write_atomic(&executable, b"#!/bin/sh\nexit 0\n")?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
-            }
-            local.bins.insert(provider, executable);
-            assert!(!roots.prepare_login(provider, &local, &host)?);
-            privatefs::create_dir(source.parent().unwrap())?;
-            privatefs::write_atomic(&source, &serde_json::to_vec(&credential)?)?;
-            std::fs::write(source.with_file_name("sessions"), "personal-session")?;
-            assert!(roots.prepare_login(provider, &local, &host)?);
-            assert!(vibeface_bridge::platform::privatefs::is_private(&target)?);
-            let imported: Value = serde_json::from_slice(&std::fs::read(&target)?)?;
-            assert!(imported.get("unrelated").is_none());
-            if provider == Provider::Codex {
-                assert_eq!(imported["auth_mode"], "chatgptAuthTokens");
-                assert_eq!(imported["tokens"]["refresh_token"], "");
-            } else {
-                assert!(imported["claudeAiOauth"].get("refreshToken").is_none());
-                assert!(!roots.claude_config.join(".credentials.json").exists());
-                assert!(roots.imported_login_expired(Provider::Claude, &local));
-            }
-            assert!(!target.with_file_name("sessions").exists());
-            assert_eq!(
-                roots.authentication_source(provider, &local),
-                AuthenticationSource::ImportedCliLogin
-            );
-            let original_target = std::fs::read(&target)?;
-            let mut refreshed = credential.clone();
-            if provider == Provider::Codex {
-                refreshed["tokens"]["access_token"] = json!("synthetic-new-access");
-            } else {
-                refreshed["claudeAiOauth"]["accessToken"] = json!("synthetic-new-access");
-                refreshed["claudeAiOauth"]["expiresAt"] =
-                    json!(vibeface_protocol::now_ms() + 3_600_000);
-            }
-            let original = serde_json::to_vec(&refreshed)?;
-            privatefs::write_atomic(&source, &original)?;
-            assert!(roots.prepare_login(provider, &local, &host)?);
-            assert!(!roots.prepare_login(provider, &local, &host)?);
-            assert_eq!(
-                std::fs::read(&source)?,
-                original,
-                "the source alone retains refresh ownership"
-            );
-            if provider == Provider::Codex {
-                assert_eq!(
-                    std::fs::read(&target)?,
-                    original_target,
-                    "source updates never overwrite the CLI credential file"
-                );
-            } else {
-                assert!(!roots.claude_config.join(".credentials.json").exists());
-            }
-            let updated: Value = serde_json::from_slice(&std::fs::read(
-                target.parent().unwrap().join("local-login-access.json"),
-            )?)?;
-            if provider == Provider::Claude {
-                assert_eq!(
-                    roots.borrowed_claude_environment(&local)?["CLAUDE_CODE_OAUTH_TOKEN"],
-                    "synthetic-new-access"
-                );
-            } else {
-                assert_eq!(
-                    local
-                        .codex_external_auth()
-                        .context("external snapshot")?
-                        .access_token,
-                    "synthetic-new-access"
-                );
-            }
-            assert!(updated.to_string().contains("synthetic-new-access"));
-            assert!(!updated.to_string().contains("synthetic-refresh"));
-            assert!(!roots.imported_login_expired(Provider::Claude, &local));
-            let private_target = if provider == Provider::Claude {
-                roots.claude_config.join(".credentials.json")
-            } else {
-                target.clone()
-            };
-            privatefs::write_atomic(&private_target, b"private-refreshed-login")?;
-            assert!(!roots.prepare_login(provider, &local, &host)?);
-            assert_eq!(std::fs::read(&private_target)?, b"private-refreshed-login");
-            assert_eq!(
-                roots.authentication_source(provider, &local),
-                AuthenticationSource::PrivateLogin
-            );
-            std::fs::remove_file(&private_target)?;
-            let name = if provider == Provider::Codex {
-                "CODEX_API_KEY"
-            } else {
-                "CLAUDE_CODE_OAUTH_TOKEN"
-            };
-            local.env.apply(
-                provider,
-                BTreeMap::from([(name.into(), Some("explicit-private".into()))]),
-            )?;
-            assert!(!roots.prepare_login(provider, &local, &host)?);
-            assert_eq!(
-                roots.authentication_source(provider, &local),
-                AuthenticationSource::Environment
-            );
-            local
-                .env
-                .apply(provider, BTreeMap::from([(name.into(), None)]))?;
-            privatefs::write_atomic(&source, b"synthetic-secret-invalid-json")?;
-            let error = roots.prepare_login(provider, &local, &host).unwrap_err();
-            assert!(error.is::<crate::discovery::LocalSourceError>());
-            assert!(!format!("{error:#}").contains("synthetic-secret"));
-            assert!(!private_target.exists());
+        assert!(roots.env(Provider::Claude).is_empty());
+        assert_eq!(
+            roots.authentication_source(Provider::Claude, &local),
+            AuthenticationSource::LocalCliLogin
+        );
+        assert!(!roots.prepare_login(Provider::Claude, &local, &host)?);
+        let provider = Provider::Codex;
+        let source = dir.join("person/.codex/auth.json");
+        let target = roots.codex_home.join("auth.json");
+        let credential = json!({"auth_mode":"chatgpt", "tokens":{"access_token":"synthetic-access", "refresh_token":"synthetic-refresh", "account_id":"fixture-account"}, "unrelated":"not-imported"});
+        let executable = dir.join(if cfg!(windows) {
+            format!("{}.cmd", provider.default_bin())
+        } else {
+            provider.default_bin().into()
+        });
+        privatefs::create_dir(&dir)?;
+        privatefs::write_atomic(&executable, b"#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
         }
+        local.bins.insert(provider, executable);
+        assert!(!roots.prepare_login(provider, &local, &host)?);
+        privatefs::create_dir(source.parent().unwrap())?;
+        privatefs::write_atomic(&source, &serde_json::to_vec(&credential)?)?;
+        std::fs::write(source.with_file_name("sessions"), "personal-session")?;
+        assert!(roots.prepare_login(provider, &local, &host)?);
+        assert!(vibeface_bridge::platform::privatefs::is_private(&target)?);
+        let imported: Value = serde_json::from_slice(&std::fs::read(&target)?)?;
+        assert!(imported.get("unrelated").is_none());
+        assert_eq!(imported["auth_mode"], "chatgptAuthTokens");
+        assert_eq!(imported["tokens"]["refresh_token"], "");
+        assert!(!target.with_file_name("sessions").exists());
+        assert_eq!(
+            roots.authentication_source(provider, &local),
+            AuthenticationSource::ImportedCliLogin
+        );
+        let original_target = std::fs::read(&target)?;
+        let mut refreshed = credential.clone();
+        refreshed["tokens"]["access_token"] = json!("synthetic-new-access");
+        let original = serde_json::to_vec(&refreshed)?;
+        privatefs::write_atomic(&source, &original)?;
+        assert!(roots.prepare_login(provider, &local, &host)?);
+        assert!(!roots.prepare_login(provider, &local, &host)?);
+        assert_eq!(
+            std::fs::read(&source)?,
+            original,
+            "the source alone retains refresh ownership"
+        );
+        assert_eq!(
+            std::fs::read(&target)?,
+            original_target,
+            "source updates never overwrite the CLI credential file"
+        );
+        let updated: Value = serde_json::from_slice(&std::fs::read(
+            target.parent().unwrap().join("local-login-access.json"),
+        )?)?;
+        assert_eq!(
+            local
+                .codex_external_auth()
+                .context("external snapshot")?
+                .access_token,
+            "synthetic-new-access"
+        );
+        assert!(updated.to_string().contains("synthetic-new-access"));
+        assert!(!updated.to_string().contains("synthetic-refresh"));
+        privatefs::write_atomic(&target, b"private-refreshed-login")?;
+        assert!(!roots.prepare_login(provider, &local, &host)?);
+        assert_eq!(std::fs::read(&target)?, b"private-refreshed-login");
+        assert_eq!(
+            roots.authentication_source(provider, &local),
+            AuthenticationSource::PrivateLogin
+        );
+        std::fs::remove_file(&target)?;
+        local.env.apply(
+            provider,
+            BTreeMap::from([("CODEX_API_KEY".into(), Some("explicit-private".into()))]),
+        )?;
+        assert!(!roots.prepare_login(provider, &local, &host)?);
+        assert_eq!(
+            roots.authentication_source(provider, &local),
+            AuthenticationSource::Environment
+        );
+        local
+            .env
+            .apply(provider, BTreeMap::from([("CODEX_API_KEY".into(), None)]))?;
+        privatefs::write_atomic(&source, b"synthetic-secret-invalid-json")?;
+        let error = roots.prepare_login(provider, &local, &host).unwrap_err();
+        assert!(error.is::<crate::discovery::LocalSourceError>());
+        assert!(!format!("{error:#}").contains("synthetic-secret"));
+        assert!(!target.exists());
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -1669,6 +1675,7 @@ mod tests {
             (Provider::Pi, Some("off"), "none"),
             (Provider::Cursor, None, "medium"),
             (Provider::Opencode, None, "medium"),
+            (Provider::Antigravity, Some("max"), "off"),
         ] {
             assert!(provider.validate_reasoning_effort(accepted).is_ok());
             assert!(provider.validate_reasoning_effort(Some(rejected)).is_err());
@@ -2202,18 +2209,54 @@ requires_openai_auth = false
     }
 
     #[test]
-    fn provider_roots_are_derived_inside_the_node_data_directory() {
+    fn provider_roots_are_derived_inside_the_node_data_directory() -> Result<()> {
         let roots = ProviderRoots::new(Path::new("/private/node"));
         assert_eq!(
             roots.codex_home,
             PathBuf::from("/private/node/providers/codex")
         );
         assert_eq!(roots.codex_sessions, roots.codex_home.join("sessions"));
-        assert_eq!(
-            roots.claude_config,
-            PathBuf::from("/private/node/providers/claude")
+        assert!(roots.env(Provider::Claude).is_empty());
+
+        let mut local = Local {
+            switches: Providers::default(),
+            bins: BTreeMap::new(),
+            env: ProviderEnv::default(),
+        };
+        local.env.apply(
+            Provider::Claude,
+            BTreeMap::from([(
+                "CLAUDE_CONFIG_DIR".into(),
+                Some("/private/node/providers/claude".into()),
+            )]),
+        )?;
+        roots.apply(&mut local)?;
+        assert!(
+            !local
+                .env
+                .get(Provider::Claude)
+                .contains_key("CLAUDE_CONFIG_DIR"),
+            "legacy Node-private CLAUDE_CONFIG_DIR is cleared on apply"
         );
-        assert_eq!(roots.claude_projects, roots.claude_config.join("projects"));
+
+        local.env.apply(
+            Provider::Claude,
+            BTreeMap::from([(
+                "CLAUDE_CONFIG_DIR".into(),
+                Some("/custom/user/claude".into()),
+            )]),
+        )?;
+        roots.apply(&mut local)?;
+        assert_eq!(
+            local
+                .env
+                .get(Provider::Claude)
+                .get("CLAUDE_CONFIG_DIR")
+                .map(String::as_str),
+            Some("/custom/user/claude"),
+            "explicit custom CLAUDE_CONFIG_DIR is preserved"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2258,7 +2301,7 @@ requires_openai_auth = false
         use clap::ValueEnum as _;
         assert_eq!(
             Provider::ALL.map(Provider::name),
-            ["codex", "cursor", "claude", "pi", "opencode"]
+            ["codex", "cursor", "claude", "pi", "opencode", "antigravity"]
         );
         for provider in Provider::ALL {
             assert_eq!(serde_json::to_value(provider).unwrap(), provider.name());
@@ -2293,7 +2336,9 @@ requires_openai_auth = false
                 match provider {
                     Provider::Codex => StablePromptPlacement::ThreadInstructions,
                     Provider::Cursor => StablePromptPlacement::TurnInstructions,
-                    Provider::Claude | Provider::Pi => StablePromptPlacement::SessionInstructions,
+                    Provider::Claude | Provider::Pi | Provider::Antigravity => {
+                        StablePromptPlacement::SessionInstructions
+                    }
                     Provider::Opencode => StablePromptPlacement::UserTurnPrefix,
                 }
             );
@@ -2500,9 +2545,13 @@ requires_openai_auth = false
             "tool_describe",
             "tool_call",
             "context",
+            "delegate_task",
+            "plan_tasks",
             "read_skill",
+            "task_gate",
             "call_lookup",
             "dispatch_work",
+            "workspace_state",
         ]);
         for provider in Provider::ALL {
             assert_eq!(

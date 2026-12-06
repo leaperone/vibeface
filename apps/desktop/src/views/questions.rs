@@ -193,6 +193,7 @@ mod tests {
             choices: vec![Choice {
                 label: "是".into(),
                 action: None,
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -208,10 +209,12 @@ mod tests {
                 Choice {
                     label: "允许一次".into(),
                     action: Some("allow_once".into()),
+                    ..Default::default()
                 },
                 Choice {
                     label: "拒绝".into(),
                     action: Some("deny".into()),
+                    ..Default::default()
                 },
             ],
             ..Default::default()

@@ -550,7 +550,7 @@ fn pending_choice_keeps_the_question_conversation(cx: &mut TestAppContext) {
         text: "允许本次操作？".into(),
         choices: vec![ui::Choice {
             label: "仅允许一次".into(),
-            action: None,
+            ..Default::default()
         }],
         ..Default::default()
     }];

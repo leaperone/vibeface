@@ -36,6 +36,10 @@ fn task(id: &str) -> WorkspaceTask {
         state: TaskState::NotStarted,
         waiting_reason: None,
         current_assignment: None,
+        provider: None,
+        model: None,
+        cwd: None,
+        gate_question_id: None,
     }
 }
 fn assignment(id: &str, task: &str, work: Option<&str>, at: i64) -> Assignment {
@@ -310,6 +314,9 @@ fn create_task(id: &str) -> WorkspaceCommand {
         source_events: vec![],
         dependencies: vec![],
         reply_only: false,
+        provider: None,
+        model: None,
+        cwd: None,
     }
 }
 fn command(

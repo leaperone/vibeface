@@ -622,7 +622,7 @@ impl Desktop {
                                 )
                             ));
                     for choice in &question.choices {
-                        row = row.child(format!("选项：{}", choice.label));
+                        row = row.child(format!("选项：{}", choice.display_label()));
                     }
                     if question.answer.is_none() && question.closed.is_none() {
                         row = row.child(self.open_editor(

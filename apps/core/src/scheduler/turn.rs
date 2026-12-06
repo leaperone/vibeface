@@ -226,8 +226,8 @@ enum ProviderOutcome {
 struct TurnInput {
     prompt: String,
     shown: Arc<Mutex<Shown>>,
-    fresh_prompt: Option<String>,
-    fresh_shown: Option<Shown>,
+    fresh_prompt: Option<manager::FreshPrompt>,
+    fresh_shown: Arc<Mutex<Option<Shown>>>,
     reply_only: bool,
 }
 
@@ -464,7 +464,7 @@ impl TurnAttempt {
         // A resumed thread the backend no longer has is replaced by a new one, which needs it all.
         // With no cursor the turn's own prompt is already whole.
         let wants_fresh = thread && claimed.covers.is_some();
-        let (mut history, mut fresh_history) = {
+        let mut history = {
             let network = network.clone();
             let conversation = conversation.clone();
             let job = job.clone();
@@ -472,12 +472,7 @@ impl TurnAttempt {
             node.store
                 .call("scheduler.turn_history", move |store| {
                     let resumed = covers.as_ref().map(|covers| (covers, local.as_str()));
-                    Ok((
-                        store.turn_history(&network, &conversation, &job, resumed)?,
-                        wants_fresh
-                            .then(|| store.turn_history(&network, &conversation, &job, None))
-                            .transpose()?,
-                    ))
+                    store.turn_history(&network, &conversation, &job, resumed)
                 })
                 .await?
         };
@@ -493,26 +488,29 @@ impl TurnAttempt {
         let pending = node
             .fetch_turn_attachments(
                 network,
-                history
-                    .shown_events()
-                    .chain(
-                        fresh_history
-                            .iter()
-                            .flat_map(|history| history.shown_events()),
-                    )
-                    .chain(attachment_events.iter()),
+                history.shown_events().chain(attachment_events.iter()),
             )
             .await;
-        history.pending_blobs = pending.clone();
+        history.pending_blobs = pending;
         history.parked_at = claimed.parked_at.clone();
-        if let Some(fresh) = &mut fresh_history {
-            fresh.pending_blobs = pending;
-        }
-        let (works, dispatches, mut bot, memories, session_digests, schedule, pending_checks) = {
+        let (
+            works,
+            dispatches,
+            mut bot,
+            memories,
+            session_digests,
+            work_journal,
+            schedule,
+            pending_checks,
+            peer_bots,
+            task_graph,
+            local_node_name,
+        ) = {
             let network = network.clone();
             let conversation = conversation.clone();
             let job = job.clone();
             let trigger = trigger.clone();
+            let local_id = node.identity.device_id()?;
             node.store.call("scheduler.context_snapshot", move |store| {
         let works = store.works(&network, &conversation)?.into_iter().filter_map(|work| match store.scheduler_work_in_scope(&network,&job,&work.work_id) {
             Ok(true) => Some(Ok(work)), Ok(false) => None, Err(error) => Some(Err(error)),
@@ -558,9 +556,20 @@ impl TurnAttempt {
         }
         let memories: Vec<_> = store.memory_records(&network, &conversation)?
             .into_iter().filter(|record| record.essential)
-            .map(|record| MemoryContextEntry { memory_id: record.entry.memory_id,
-                text: record.entry.text, epoch: record.epoch, revision: record.revision })
+            .map(|record| MemoryContextEntry {
+                memory_id: record.entry.memory_id,
+                text: record.entry.text,
+                epoch: record.epoch,
+                revision: record.revision,
+                origin: Some(record.origin),
+                user_controlled: record.user_controlled,
+            })
             .collect();
+        let work_journal = store.work_journal(
+            &network,
+            &conversation,
+            crate::store::work_journal::DEFAULT_JOURNAL_LIMIT,
+        )?;
         let schedule = match job.kind {
             TriggerKind::Schedule => Some(
                 store
@@ -576,88 +585,244 @@ impl TurnAttempt {
             "detail":if crate::model::looks_secret(&check.detail) { "[redacted]" } else { prefix(&check.detail, 1_000) },
             "created_at_ms":check.created_at_ms}))
         .collect();
-        Ok((works, dispatches, bot, memories, session_digests, schedule, pending_checks))
+        let current_bot = store.bot_for_conversation(&network, &conversation)?;
+        let peer_rows: Vec<Value> = store
+            .bots(&network)?
+            .into_iter()
+            .filter(|other| {
+                current_bot
+                    .as_ref()
+                    .is_none_or(|mine| other.bot_id != mine.bot_id)
+            })
+            .map(|other| {
+                let owner_node = store
+                    .conversation(&network, &other.conversation_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.owner);
+                let specialty = other
+                    .instructions
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(|line| prefix(line, 140))
+                    .unwrap_or_default();
+                let project = other.project.as_ref().map(|p| {
+                    json!({
+                        "node": p.target_node,
+                        "cwd": p.cwd,
+                    })
+                });
+                json!({
+                    "bot_id": other.bot_id,
+                    "name": other.name,
+                    "specialty": specialty,
+                    "project": project,
+                    "owner_node": owner_node,
+                })
+            })
+            .collect();
+        let (peer_entries, _) = within(peer_rows.into_iter(), 1_536);
+        let peer_bots = if peer_entries.is_empty() {
+            Value::Null
+        } else {
+            json!(peer_entries)
+        };
+        let task_graph = {
+            let own_task_id = match &job.scope {
+                SessionScope::WorkspaceTask { task_id } => Some(task_id.as_str()),
+                _ => None,
+            };
+            let state = store.workspace_state(&network, None, None, 256)?;
+            let bot_id = current_bot.as_ref().map(|b| b.bot_id.as_str());
+            let mut root_ids = std::collections::BTreeSet::new();
+            if let Some(tid) = own_task_id {
+                if let Some(t) = state.tasks.iter().find(|t| t.task_id == tid) {
+                    root_ids.insert(t.root_task_id.clone());
+                }
+            } else if let Some(bid) = bot_id {
+                for t in &state.tasks {
+                    if t.owner_bot == bid
+                        && !matches!(
+                            t.state,
+                            crate::workspace::TaskState::Completed
+                                | crate::workspace::TaskState::Cancelled
+                        )
+                    {
+                        root_ids.insert(t.root_task_id.clone());
+                    }
+                }
+            }
+            let assignment_map: std::collections::BTreeMap<&str, &crate::workspace::Assignment> =
+                state
+                    .assignments
+                    .iter()
+                    .map(|a| (a.assignment_id.as_str(), a))
+                    .collect();
+            let graph_rows: Vec<Value> = state
+                .tasks
+                .iter()
+                .filter(|t| root_ids.contains(&t.root_task_id))
+                .map(|t| {
+                    let result_summary = t
+                        .current_assignment
+                        .as_deref()
+                        .and_then(|id| assignment_map.get(id))
+                        .and_then(|a| a.result.as_deref())
+                        .map(|text| prefix(text, 180));
+                    json!({
+                        "task_id": t.task_id,
+                        "root_task_id": t.root_task_id,
+                        "parent_task_id": t.parent_task_id,
+                        "title": prefix(&t.title, 100),
+                        "owner_bot": t.owner_bot,
+                        "provider": t.provider,
+                        "state": t.state,
+                        "waiting_reason": t.waiting_reason,
+                        "dependencies": t.dependencies,
+                        "gate_question_id": t.gate_question_id,
+                        "result": result_summary,
+                    })
+                })
+                .collect();
+            let (graph_entries, _) = within(graph_rows.into_iter(), 2_048);
+            if graph_entries.is_empty() {
+                Value::Null
+            } else {
+                json!(graph_entries)
+            }
+        };
+        let local_node_name = store
+            .trust_bundle(&network)?
+            .and_then(|bundle| bundle.project().ok())
+            .and_then(|view| {
+                view.members
+                    .into_iter()
+                    .find(|m| m.device_id == local_id)
+                    .map(|m| m.name)
+            })
+            .unwrap_or_else(|| local_id.clone());
+        Ok((
+            works,
+            dispatches,
+            bot,
+            memories,
+            session_digests,
+            work_journal,
+            schedule,
+            pending_checks,
+            peer_bots,
+            task_graph,
+            local_node_name,
+        ))
     }).await?
+        };
+        let execution_capabilities = {
+            let local_id = node.identity.device_id()?;
+            let providers = node.providers().switches.execution;
+            let providers_list: Vec<&'static str> = crate::providers::Provider::ALL
+                .into_iter()
+                .filter(|p| providers.contains(p))
+                .map(crate::providers::Provider::name)
+                .collect();
+            json!([{
+                "node_id": local_id,
+                "name": local_node_name,
+                "local": true,
+                "providers": providers_list,
+            }])
         };
         bot["configured_bot"] = stable.bot.clone();
         bot["skills"] = json!(stable.skills);
         bot["skills_omitted"] = json!(0);
         fit_bot(&mut bot, INDEX_BUDGET);
-        let ((prompt, shown_now), fresh) = {
-            let uses_handoff =
-                node.compact_or_handoff(provider)? == crate::providers::CompactionMode::Handoff;
-            let handoff_for = |history: &TurnHistory| match &claimed.invalidation {
-                Some(invalidation) if uses_handoff => {
-                    context_handoff(invalidation, history, &works)
-                }
-                _ => Ok(None),
-            };
-            let unseen = Shown {
-                session_generation: claimed.shown.session_generation,
-                ..Shown::default()
-            };
-            let adapter_prefix = match stable.provider.stable_prompt {
-                crate::providers::StablePromptPlacement::UserTurnPrefix => {
-                    manager::bot_instructions(
-                        config.tool_cli.as_deref(),
-                        &config.custom_tools,
-                        &stable.rendered,
-                        crate::scheduling::health_turn(&job.trigger),
-                    )
-                    .len()
-                        + 2
-                }
-                _ => 0,
-            };
-            let stable_budget = if thread {
-                adapter_prefix
-            } else {
-                stable.rendered.len() + 2
-            };
-            let dynamic_limit = PROMPT_LIMIT.saturating_sub(stable_budget);
-            ensure!(
-                dynamic_limit > 0,
-                "compiled stable instructions exceed the provider input limit"
-            );
-            let render = |history: &TurnHistory, seen: Option<&Shown>| -> Result<_> {
-                let handoff = handoff_for(history)?;
+        let uses_handoff =
+            node.compact_or_handoff(provider)? == crate::providers::CompactionMode::Handoff;
+        let adapter_prefix = match stable.provider.stable_prompt {
+            crate::providers::StablePromptPlacement::UserTurnPrefix => {
+                manager::bot_instructions(
+                    config.tool_cli.as_deref(),
+                    &config.custom_tools,
+                    &stable.rendered,
+                    crate::scheduling::health_turn(&job.trigger),
+                )
+                .len()
+                    + 2
+            }
+            _ => 0,
+        };
+        let stable_budget = if thread {
+            adapter_prefix
+        } else {
+            stable.rendered.len() + 2
+        };
+        let dynamic_limit = PROMPT_LIMIT.saturating_sub(stable_budget);
+        ensure!(
+            dynamic_limit > 0,
+            "compiled stable instructions exceed the provider input limit"
+        );
+        let precheck_output = if job.kind == TriggerKind::Schedule {
+            node.take_precheck_output(trigger)
+        } else {
+            None
+        };
+        let job_for_render = job.clone();
+        let roots_for_render = local_settings.roots.clone();
+        let claimed_generation = claimed.shown.session_generation;
+        let network_for_render = network.clone();
+        let attempt_for_render = attempt.id.clone();
+        let stable_for_render = stable.clone();
+        let invalidation_for_render = claimed.invalidation.clone();
+        let has_previous_native = claimed.previous_native_id.is_some();
+        let render = Arc::new(
+            move |history: &TurnHistory, seen: Option<&Shown>| -> Result<_> {
+                let handoff = match &invalidation_for_render {
+                    Some(invalidation) if uses_handoff => {
+                        context_handoff(invalidation, history, &works)?
+                    }
+                    _ => None,
+                };
                 let (dynamic, mut shown) = compile_dynamic_with_limit(
                     history,
-                    job,
+                    &job_for_render,
                     &works,
                     &dispatches,
                     bot.clone(),
                     schedule.as_ref(),
-                    &local_settings.roots,
+                    &roots_for_render,
                     seen,
                     dynamic_limit,
                     DynamicExtras {
                         handoff: handoff.as_ref(),
                         pending_checks: &pending_checks,
-                        session_generation: claimed.shown.session_generation,
+                        session_generation: claimed_generation,
                         rules_in_stable: true,
                         memories: Some(&memories),
                         session_digests: Some(&session_digests),
+                        work_journal: Some(&work_journal),
+                        precheck_output: precheck_output.as_deref(),
+                        peer_bots: Some(&peer_bots),
+                        execution_capabilities: Some(&execution_capabilities),
+                        task_graph: Some(&task_graph),
                     },
                 )?;
                 shown.dynamic = Some(dynamic.fingerprint.clone());
                 let (sources, sources_omitted) = context_sources(&dynamic, history)?;
                 shown.context = Some(crate::scheduling::ContextProjection {
-                    network_id: network.clone(),
-                    scope: job.scope.clone(),
-                    attempt_id: attempt.id.clone(),
+                    network_id: network_for_render.clone(),
+                    scope: job_for_render.scope.clone(),
+                    attempt_id: attempt_for_render.clone(),
                     provider,
-                    stable_fingerprint: stable.fingerprint.digest.clone(),
+                    stable_fingerprint: stable_for_render.fingerprint.digest.clone(),
                     dynamic_fingerprint: dynamic.fingerprint.clone(),
                     session_generation: shown.session_generation,
                     coverage: dynamic.coverage.clone(),
-                    stable_bytes: stable.rendered.len(),
+                    stable_bytes: stable_for_render.rendered.len(),
                     dynamic_bytes: dynamic.rendered.len(),
                     // A parked session taken back keeps its context; nothing was started over.
-                    invalidation_reason: claimed
-                        .invalidation
+                    invalidation_reason: invalidation_for_render
                         .as_ref()
-                        .filter(|_| claimed.previous_native_id.is_none())
+                        .filter(|_| !has_previous_native)
                         .map(|value| value.reason.clone()),
                     stage: crate::scheduling::ContextStage::Compiled,
                     session_status: None,
@@ -666,21 +831,17 @@ impl TurnAttempt {
                     inputs: vec![],
                     inputs_omitted: 0,
                 });
-                let compiled = CompiledTurn::new(stable.clone(), dynamic, provider.prompt_mode());
+                let compiled =
+                    CompiledTurn::new(stable_for_render.clone(), dynamic, provider.prompt_mode());
                 let prompt = compiled.prompt();
                 ensure!(
                     prompt.len() + adapter_prefix <= PROMPT_LIMIT,
                     "compiled prompt exceeds the provider input limit"
                 );
                 Ok((prompt, shown))
-            };
-            let (prompt, shown) = render(&history, thread.then_some(&claimed.shown))?;
-            let fresh = fresh_history
-                .as_ref()
-                .map(|history| render(history, Some(&unseen)))
-                .transpose()?;
-            ((prompt, shown), fresh)
-        };
+            },
+        );
+        let (prompt, shown_now) = render(&history, thread.then_some(&claimed.shown))?;
         {
             let conversation = (conversation).to_owned();
             let trigger = (trigger).to_owned();
@@ -696,7 +857,52 @@ impl TurnAttempt {
                 })
                 .await
         }?;
-        let (fresh_prompt, fresh_shown) = fresh.unzip();
+        let fresh_shown = Arc::new(Mutex::new(None));
+        let fresh_prompt = wants_fresh.then(|| {
+            let node = node.clone();
+            let network = network.clone();
+            let conversation = conversation.clone();
+            let job = job.clone();
+            let attachment_events = Arc::new(attachment_events);
+            let fresh_shown = fresh_shown.clone();
+            let render = render.clone();
+            let unseen = Shown {
+                session_generation: claimed.shown.session_generation,
+                ..Shown::default()
+            };
+            manager::FreshPrompt::Lazy(Arc::new(move || {
+                let node = node.clone();
+                let network = network.clone();
+                let conversation = conversation.clone();
+                let job = job.clone();
+                let attachment_events = attachment_events.clone();
+                let fresh_shown = fresh_shown.clone();
+                let render = render.clone();
+                let unseen = unseen.clone();
+                Box::pin(async move {
+                    let mut fresh_history = {
+                        let network = network.clone();
+                        let conversation = conversation.clone();
+                        let job = job.clone();
+                        node.store
+                            .call("scheduler.fresh_turn_history", move |store| {
+                                store.turn_history(&network, &conversation, &job, None)
+                            })
+                            .await?
+                    };
+                    let pending = node
+                        .fetch_turn_attachments(
+                            &network,
+                            fresh_history.shown_events().chain(attachment_events.iter()),
+                        )
+                        .await;
+                    fresh_history.pending_blobs = pending;
+                    let (prompt, shown) = render(&fresh_history, Some(&unseen))?;
+                    *fresh_shown.lock().expect("fresh_shown") = Some(shown);
+                    Ok(prompt)
+                })
+            }))
+        });
         Ok(TurnInput {
             prompt,
             shown: Arc::new(Mutex::new(shown_now)),
@@ -859,7 +1065,7 @@ impl TurnAttempt {
             self.claimed.previous_native_id.as_deref(),
             move |id| async move {
                 if resumed_thread.is_some_and(|resumed| resumed != id)
-                    && let Some(fresh) = fresh_shown
+                    && let Some(fresh) = fresh_shown.lock().expect("fresh_shown").take()
                 {
                     *shown.lock().expect("shown") = fresh;
                 }
@@ -925,7 +1131,18 @@ impl TurnAttempt {
         .await;
         Ok(match result {
             Ok(result) => ProviderOutcome::Returned(result),
-            Err(error) => ProviderOutcome::Failed(error),
+            Err(error) => {
+                if provider == crate::providers::Provider::Claude
+                    && error
+                        .downcast_ref::<manager::ManagerError>()
+                        .is_some_and(|err| {
+                            err.failure.kind == vibeface_bridge::failure::FailureKind::AuthFailed
+                        })
+                {
+                    self.node.invalidate_claude_auth_cache();
+                }
+                ProviderOutcome::Failed(error)
+            }
         })
     }
 

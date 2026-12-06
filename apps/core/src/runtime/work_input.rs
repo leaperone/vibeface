@@ -67,6 +67,7 @@ impl Runtime {
                 Provider::Pi => self.pi.native_directory(thread).await,
                 Provider::Opencode => self.opencode.native_directory(thread).await,
                 Provider::Cursor => self.cursor_executor.native_directory(thread).await,
+                Provider::Antigravity => self.antigravity.native_directory(thread).await,
             }
             .context("native session directory could not be verified")?
         } else {
@@ -264,14 +265,20 @@ impl Runtime {
         );
         Ok(request)
         }).await?;
-        if work.resolved.provider == Provider::Pi && work.thread.is_none() && thread.is_some() {
+        if matches!(work.resolved.provider, Provider::Pi | Provider::Antigravity)
+            && work.thread.is_none()
+            && thread.is_some()
+        {
             self.work_native_directory(work.resolved.provider, thread, "")
                 .await?;
         }
         let actual_cwd = self
             .work_native_directory(
                 work.resolved.provider,
-                thread.filter(|_| work.resolved.provider != Provider::Pi || work.thread.is_some()),
+                thread.filter(|_| {
+                    !matches!(work.resolved.provider, Provider::Pi | Provider::Antigravity)
+                        || work.thread.is_some()
+                }),
                 &work.cwd,
             )
             .await?;

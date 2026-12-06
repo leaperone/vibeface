@@ -226,9 +226,9 @@ export const deviceCopy = {
   rejected: (name: string) => `已拒绝「${name}」`,
   addedManager: (name: string) => `已添加「${name}」为管理设备`,
   /** 可用文件夹: what it is. */
-  folders: 'Bot 能读写的项目文件夹',
+  folders: '允许 AI 读写的项目目录',
   /** A computer's bot as `botReadiness` reports it; `null`: it has none set up. */
-  botStatus: { ready: '能运行 Bot', unverified: 'Bot 未验证，可尝试', starting: 'Bot 启动中', needs_setup: 'Bot 需设置', none: '还没配置 Bot', unknown: '离线，状态未知' },
+  botStatus: { ready: 'Bot 就绪', unverified: 'Bot 可用', starting: 'Bot 启动中', needs_setup: 'Bot 需配置', none: '未配 AI', unknown: '设备离线' },
   /** An offline computer reports nothing, so no bot there is unknown rather than none. */
   botState: (bot: 'ready' | 'unverified' | 'starting' | 'needs_setup' | null | undefined, online: boolean | undefined) => bot ?? (online === false ? 'unknown' as const : 'none' as const),
   /** This computer has a provider installed but no use of any turned on, as a computer that just joined starts. */
@@ -236,20 +236,43 @@ export const deviceCopy = {
   /** Ends on what removal cannot do: whatever already reached that device stays there. */
   removeNotice: (bot: boolean) => `${['移除后它无法再连接，要再用需重新加入', bot ? '上面的 Bot 会停止' : null, '对话记录会保留'].filter(Boolean).join('，')}。它已经拿到的内容删不掉。`,
   /**
-   * A provider's two uses on a device: one provider runs the bot, any number execute tasks. `note` is the short phrase beside each use
-   * on the one line above the providers; `hint` says the whole of it for one provider's control.
+   * Plain-language explanation of the two jobs on a node: one AI handles conversation & coordination, any number execute tasks.
    */
   roles: {
-    bot: { label: '运行 Bot', note: '选一个', hint: (provider: string) => `Bot 用这台设备的 ${provider} 回复聊天` },
+    bot: { label: '对话协调', note: '选 1 个', hint: (provider: string) => `用 ${provider} 回复消息和拆分任务` },
     /** A task reaches a device as its bot's turn, so turning this on with no bot runs one too. */
-    execution: { label: '执行任务', note: '可多个', hint: (provider: string) => `派来的任务由这台设备的 Bot 交给 ${provider} 做` },
+    execution: { label: '执行任务', note: '可多选', hint: (provider: string) => `允许 ${provider} 执行代码和命令任务` },
   },
   /** How Codex work reaches an App Server: the one already running on that computer, or one Vibeface starts. */
-  appServer: { system: '用已在运行的', spawn: '由 Vibeface 启动', useSpawn: '改由 Vibeface 启动' },
+  appServer: { system: '用已在运行的', spawn: '由 Vibeface 启动', useSpawn: '改用内置' },
   /** The bot's model: a choice from the list its provider gives, with 其他… and 从列表选 switching to and from typing it. */
-  botModel: { label: '设备默认模型', default: '由 AI 服务决定', other: '其他…', pick: '从列表选' },
+  botModel: { label: '默认模型', default: '自动', other: '手动输入…', pick: '从列表选' },
   /** The model used by dispatched work when a task does not name one. */
-  executionModel: { label: '执行任务默认模型', default: '由 AI 服务决定', other: '其他…', pick: '从列表选' },
+  executionModel: { label: '执行模型', default: '自动', other: '手动输入…', pick: '从列表选' },
+  /** Concise copy aligned with web-ux.md (≤22-char descriptions, 2–4 char verb buttons) and OpenBot + Orca layout. */
+  ai: {
+    simpleTitle: '主力 AI',
+    simpleDescription: '选 1 个 AI 负责回复与执行',
+    coordinatorTitle: '对话协调',
+    coordinatorDescription: '选 1 个 AI 负责回复与派活',
+    toolsTitle: 'AI 工具',
+    toolsSimpleDescription: '点一项查看状态或配置',
+    toolsMultiDescription: '开启开关即可参与执行任务',
+    multiToolTitle: '多工具协作',
+    multiToolDescription: '分开选对话与执行，或设备用模型',
+    effortLabel: '思考深度',
+    backupTitle: '备用模型',
+    backupToggle: '自动尝试备用模型',
+    backupDescription: '原回合未执行时按顺序尝试一次',
+    endpointTitle: '自定义模型服务',
+    diagnosticsTitle: '高级设置',
+    detectLabel: '检测',
+    detectRunning: '正在检测…',
+    detectDone: '检测完成',
+    detectPartial: '部分未完成，点对应工具重试',
+    disableLabel: '停用',
+    configureLabel: '配置',
+  },
 }
 
 /** Settings → 会话等你时: how a session that needs the person reaches them. `outlets`: where it shows by default. */

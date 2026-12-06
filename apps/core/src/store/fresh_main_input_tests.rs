@@ -371,6 +371,9 @@ fn task_channel_wrong_scope_and_attestation_checks_remain_exact() -> Result<()> 
         source_events: vec![],
         dependencies: vec![],
         reply_only: false,
+        provider: None,
+        model: None,
+        cwd: None,
     };
     let signed = f.a.fixture_admin().attest(
         &f.network,

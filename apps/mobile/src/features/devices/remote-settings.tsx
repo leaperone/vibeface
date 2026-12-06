@@ -11,8 +11,8 @@ import { Text } from '@/components/arc/text'
  * Folder paths with a remove button each, one-tap folders the device found (`suggested`) and a field to add one; a long
  * path keeps its last folder readable. `shown`: a path's `~/…` form.
  */
-export function PathList({ label, items, shown = {}, suggested = [], busy, trailing, onChange }: {
-  label: string; items: string[]; shown?: Record<string, string>; suggested?: { path: string; label: string }[]; busy: boolean; trailing?: (item: string) => ReactNode; onChange(next: string[]): void
+export function PathList({ label, description, items, shown = {}, suggested = [], busy, trailing, onChange }: {
+  label: string; description?: string; items: string[]; shown?: Record<string, string>; suggested?: { path: string; label: string }[]; busy: boolean; trailing?: (item: string) => ReactNode; onChange(next: string[]): void
 }) {
   const [path, setPath] = useState('')
   const add = () => { const next = path.trim(); setPath(''); if (next && !items.includes(next)) onChange([...items, next]) }
@@ -32,12 +32,15 @@ export function PathList({ label, items, shown = {}, suggested = [], busy, trail
       <Button variant="secondary" disabled={busy || !path.trim()} onPress={add}><Icon as={Plus} /><Text>添加</Text></Button>
     </View>
   </>
-  return label ? <Field label={label}>{body}</Field> : <View className="gap-2">{body}</View>
+  return label ? <Field label={label} description={description}>{body}</Field> : <View className="gap-2">{body}</View>
 }
 
-export function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({ label, description, children }: { label: string; description?: string; children: ReactNode }) {
   return <View className="gap-2">
-    <Text className="text-sm font-medium text-muted">{label}</Text>
+    <View className="gap-0.5">
+      <Text className="text-sm font-medium text-muted">{label}</Text>
+      {description ? <Text className="text-sm text-muted">{description}</Text> : null}
+    </View>
     {children}
   </View>
 }

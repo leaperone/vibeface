@@ -166,6 +166,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const [workspaceState, setWorkspaceState] = useState<WorkspaceDomainState | null>(null)
   const workspaceStateRef = useRef<WorkspaceDomainState | null>(null)
   const workspaceReadSequence = useRef(0)
+  const workspaceReads = useRef(new Map<string, { connection: ReadyConnection; generation: number; sequence: number; promise: Promise<WorkspaceDomainState> }>())
   const workspaceSource = useRef<{ connection: ReadyConnection; generation: number } | null>(null)
   /** Answers this browser saw land, by question, until the network's own reads show them. */
   const [answered, setAnswered] = useState<Readonly<Record<string, string>>>({})
@@ -847,6 +848,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     messageTargets.current = new Set()
     messageSaves.current = new Map()
     workspaceWrites.current = new Map()
+    workspaceReads.current = new Map()
     localMessageSaves.current = 0
     setMessageBusy(false); progressState.replace([]); setError(null); setNoticeText("")
     try {
@@ -888,14 +890,15 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     const unsubscribe = connection.subscribe((event) => {
       if (!current()) return
       const track = (read: Promise<void>) => { pushReads.current += 1; read.catch(() => scheduleRefresh()).finally(() => { pushReads.current -= 1 }) }
-      if (event.type === "records") { track(applyRecords(event.value)); return }
+      if (event.type === "records") { workspaceReads.current.clear(); track(applyRecords(event.value)); return }
       if (event.type === "session_digest") {
         const parsed = parseSessionDigest(event.digest)
         if (parsed) setSessionDigests((previous) => mergeSessionDigest(previous, parsed))
         return
       }
-      if (event.type === "resync") { scheduleRefresh(); return }
+      if (event.type === "resync") { workspaceReads.current.clear(); scheduleRefresh(); return }
       if (event.type === "invalidate") {
+        workspaceReads.current.clear()
         if (event.conversation_id === undefined) scheduleRefresh()
         else track(reloadScope(event.conversation_id))
         return
@@ -1026,16 +1029,31 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     if (filter.conversation_id === undefined) setSessionDigests(next)
     return next
   }
-  const readWorkspaceState = async (filter: WorkspaceFilter = {}) => {
+  const workspaceFilterKey = (filter: WorkspaceFilter) =>
+    JSON.stringify([filter.channel_id ?? null, filter.task_id ?? null, filter.limit ?? null])
+  const readWorkspaceState = async (filter: WorkspaceFilter = {}): Promise<WorkspaceDomainState> => {
     requireCurrent()
-    const sequence = ++workspaceReadSequence.current
-    const next = parseWorkspaceState(await rpc('workspace_state', filter))
-    requireCurrent()
-    if (sequence === workspaceReadSequence.current) {
-      showWorkspace(next, filter.channel_id !== undefined || filter.task_id !== undefined)
-      flushMessagesRef.current()
+    const key = workspaceFilterKey(filter)
+    const running = workspaceReads.current.get(key)
+    if (running && running.connection === connection && running.generation === connectionGeneration) {
+      return running.promise
     }
-    return next
+    const sequence = ++workspaceReadSequence.current
+    const promise = (async () => {
+      try {
+        const next = parseWorkspaceState(await rpc('workspace_state', filter))
+        requireCurrent()
+        if (sequence === workspaceReadSequence.current) {
+          showWorkspace(next, filter.channel_id !== undefined || filter.task_id !== undefined)
+          flushMessagesRef.current()
+        }
+        return next
+      } finally {
+        if (workspaceReads.current.get(key)?.sequence === sequence) workspaceReads.current.delete(key)
+      }
+    })()
+    workspaceReads.current.set(key, { connection, generation: connectionGeneration, sequence, promise })
+    return promise
   }
   const readWorkspaceHistory = async (filter: WorkspaceFilter = {}, cursor?: string) => {
     requireCurrent()
@@ -1086,6 +1104,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
           sending = { ...sending, command_rejection: undefined, rejected: undefined }
           await outbox.put(sending)
         }
+        workspaceReads.current.clear()
         const result = await rpc('workspace_command', sending.params, targetGuard)
         requireCurrent()
         const rejection = parseWorkspaceCommandNotSaved(result, sending.params.command_id)
@@ -1096,6 +1115,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         const receipt = parseWorkspaceCommandResult(result)
         if (receipt.command_id !== item.params.command_id) throw new Error('返回的操作和原操作不一致，内容已保留。请再查一次。')
         workspaceReadSequence.current += 1
+        workspaceReads.current.clear()
         showWorkspace(receipt)
         targetGuard?.()
         await outbox.delete(item.key)
@@ -1284,6 +1304,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
           sending = { ...sending, delivery: 'submitting', entry_device_id: entry }
           await outbox.put(sending); await outboxChanged()
           requireInputEntry(entry)
+          workspaceReads.current.clear()
           const receipt = await rpc('message', item.params)
           requireCurrent()
           const result = record(receipt)

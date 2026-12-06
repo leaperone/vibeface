@@ -554,7 +554,7 @@ impl Desktop {
                             "work-answer-{}-{}",
                             question.question_id, choice.label
                         )),
-                        choice.label.clone(),
+                        choice.display_label(),
                         Command::Answer {
                             conversation_id: conversation_id.clone(),
                             question_id: question.question_id.clone(),

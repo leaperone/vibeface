@@ -22,7 +22,7 @@ use std::{
         Arc, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -177,12 +177,17 @@ struct SessionOwner {
     workspace: PathBuf,
 }
 
+const CURSOR_AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type CursorAuthCacheKey = (PathBuf, PathBuf, BTreeMap<String, String>);
+
 pub struct CursorAgent {
     env: BTreeMap<String, String>,
     tool_origin: String,
     processes: Arc<Processes>,
     owners: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     active: std::sync::Mutex<BTreeMap<(PathBuf, String), watch::Sender<bool>>>,
+    auth_cache: std::sync::Mutex<BTreeMap<CursorAuthCacheKey, Instant>>,
     stopped: AtomicBool,
 }
 struct Processes {
@@ -390,8 +395,16 @@ impl CursorAgent {
             }),
             owners: Mutex::default(),
             active: Default::default(),
+            auth_cache: Default::default(),
             stopped: AtomicBool::new(false),
         })
+    }
+
+    pub fn invalidate_auth_cache(&self) {
+        self.auth_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
     pub fn kill_orphan(pidfile: &Path) {
         let Ok(bytes) = std::fs::read(pidfile) else {
@@ -730,7 +743,12 @@ impl CursorAgent {
         let authentication = self
             .subscription_authentication(executable, workspace, root, env)
             .await?;
+        let auth_key = (executable.to_path_buf(), root.to_path_buf(), env.clone());
         if authentication != CursorAuthentication::Authenticated {
+            self.auth_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&auth_key);
             return Ok(CursorObservation {
                 launchable: false,
                 authentication,
@@ -746,16 +764,29 @@ impl CursorAgent {
             // authenticate would start browser login when credentials are missing.
             rpc.send(json!({"jsonrpc":"2.0","id":3,"method":"session/new","params":{"cwd":workspace,"mcpServers":[]}})).await?;
             match rpc_response(&mut rpc, 3, None, false, &mut |_| async { Ok(()) }).await {
-                Ok(response) => Ok(CursorObservation {
-                    launchable: true,
-                    authentication: CursorAuthentication::Authenticated,
-                    catalog: cursor_models(&response, env),
-                }),
+                Ok(response) => {
+                    let now = Instant::now();
+                    let mut cache = self
+                        .auth_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cache.retain(|_, expires| now < *expires);
+                    cache.insert(auth_key.clone(), now + CURSOR_AUTH_CACHE_TTL);
+                    Ok(CursorObservation {
+                        launchable: true,
+                        authentication: CursorAuthentication::Authenticated,
+                        catalog: cursor_models(&response, env),
+                    })
+                }
                 Err(error)
                     if error
                         .downcast_ref::<AcpError>()
                         .is_some_and(|e| e.code == -32000) =>
                 {
+                    self.auth_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&auth_key);
                     Ok(CursorObservation {
                         launchable: true,
                         authentication: CursorAuthentication::SignInRequired,
@@ -843,17 +874,38 @@ impl CursorAgent {
                 bail!("Cursor cancelled before prompt submission");
             }
             stage = ProviderStage::Authentication;
-            ensure!(
-                self.subscription_authentication(
-                    &turn.executable,
-                    &turn.workspace,
-                    &turn.local_store_root,
-                    &turn.env
-                )
-                .await?
-                    == CursorAuthentication::Authenticated,
-                "Cursor CLI login is missing or unverified; run agent login explicitly"
+            let auth_key = (
+                turn.executable.clone(),
+                turn.local_store_root.clone(),
+                turn.env.clone(),
             );
+            let cached_auth = self
+                .auth_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&auth_key)
+                .is_some_and(|expires| Instant::now() < *expires);
+            if !cached_auth {
+                let auth = self
+                    .subscription_authentication(
+                        &turn.executable,
+                        &turn.workspace,
+                        &turn.local_store_root,
+                        &turn.env,
+                    )
+                    .await?;
+                ensure!(
+                    auth == CursorAuthentication::Authenticated,
+                    "Cursor CLI login is missing or unverified; run agent login explicitly"
+                );
+                let now = Instant::now();
+                let mut cache = self
+                    .auth_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.retain(|_, expires| now < *expires);
+                cache.insert(auth_key.clone(), now + CURSOR_AUTH_CACHE_TTL);
+            }
             stage = ProviderStage::Launch;
             let mut rpc = self
                 .spawn(
@@ -1035,6 +1087,14 @@ impl CursorAgent {
                 .downcast_ref::<AcpError>()
                 .is_some_and(|error| error.code == -32000)
         {
+            self.auth_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(
+                    turn.executable.clone(),
+                    turn.local_store_root.clone(),
+                    turn.env.clone(),
+                ));
             FailureKind::AuthFailed
         } else if problem
             .downcast_ref::<std::io::Error>()

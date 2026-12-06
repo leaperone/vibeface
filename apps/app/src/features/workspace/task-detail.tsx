@@ -16,7 +16,7 @@ import { folderLabels } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
 import { workChecks,type WorkCheck } from "@vibeface/client/workspace/model.ts"
-import { projectName,workApproval } from "@vibeface/client/workspace/questions.ts"
+import { projectName,questionFocusGoneInWork,questionFocusSyncPending,workApproval } from "@vibeface/client/workspace/questions.ts"
 import type { WorkDetail } from '@vibeface/client/workspace/types.ts'
 import { subagentToolLabels, subagentUsageLabel } from '@vibeface/client/workspace/labels.ts'
 import { Button } from "@vibeface/uiarc/button/button.tsx"
@@ -208,7 +208,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
       {result && !taskActive(state) && !check ? <section className="grid gap-1"><h3 className="text-sm font-medium text-secondary">{failed || !work.result_text ? "原因" : "结果"}</h3>{!failed && work.result_text ? <Markdown text={result} /> : <p className={`whitespace-pre-wrap break-words ${failed ? "text-danger" : ""}`}>{result}</p>}</section> : null}
       {sharing.length && stop ? <section className="grid gap-1"><h3 className="text-sm font-medium text-secondary">会一起停止</h3>
         <ul className="grid gap-1">{sharing.map((item) => <li key={item.work_id} className="flex min-w-0 items-center gap-2"><Link2 aria-hidden="true" className="size-4 shrink-0 text-secondary" /><span className="truncate">{item.title || "任务"}</span></li>)}</ul></section> : null}
-      {question || focusQuestion ? <div ref={questionRef} className="scroll-mt-4">{question ? <QuestionCard key={question.question_id} question={question} inTask /> : <p role="status" className="text-sm text-secondary">{!workspace.synced ? '最近记录尚未同步完，原问题状态待确认。' : '原问题已不在这个工作的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。'}</p>}</div> : null}
+      {question || focusQuestion ? <div ref={questionRef} className="scroll-mt-4">{question ? <QuestionCard key={question.question_id} question={question} inTask /> : <p role="status" className="text-sm text-secondary">{!workspace.synced ? questionFocusSyncPending : questionFocusGoneInWork}</p>}</div> : null}
       {stop ? <div className="grid gap-2">
         {confirming || action.busy === "stop" ? <div className="flex flex-wrap items-center gap-2">
           <Button type="button" variant="ghost" disabled={action.busy !== null} onClick={() => setConfirming(false)}>取消</Button>

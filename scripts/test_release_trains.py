@@ -232,15 +232,94 @@ class ReleaseTrains(unittest.TestCase):
         green.assert_not_called()
 
     def test_older_client_run_cannot_publish_after_a_newer_schedule_without_tags(self):
-        original = {'created_at': '2026-11-18T02:07:00Z', 'workflow_id': 99}
-        latest = {'workflow_runs': [{'created_at': '2026-11-19T02:04:00Z'}]}
-        with (patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'schedule', 'GITHUB_RUN_ID': '7'}),
-              patch.object(hourly, 'require_coordinator_context'),
-              patch.object(hourly, 'api', side_effect=[original, latest]),
-              patch.object(release_context, 'git') as git):
-            with self.assertRaisesRegex(ValueError, 'newer scheduled client batch'):
+        cases = (
+            ('schedule', '2026-11-18T02:07:00Z', 'schedule', '2026-11-19T02:04:00Z'),
+            ('schedule', '2026-12-05T03:05:00Z', 'workflow_dispatch', '2026-12-05T03:01:00Z'),
+            ('schedule', '2026-12-05T02:08:00Z', 'workflow_dispatch', '2026-12-05T02:05:00Z'),
+            ('workflow_dispatch', '2026-12-05T06:05:00Z', 'workflow_dispatch', '2026-12-05T06:40:00Z'),
+            ('workflow_dispatch', '2026-12-05T06:05:00Z', 'schedule', '2026-12-06T02:04:00Z'),
+        )
+        for run_event, run_created, newer_event, newer_created in cases:
+            with self.subTest(run_event=run_event, run_created=run_created, newer_event=newer_event, newer_created=newer_created):
+                original = {'created_at': run_created, 'workflow_id': 99}
+                latest = {'workflow_runs': [{'event': newer_event, 'created_at': newer_created}]}
+                with (patch.dict(os.environ, {'GITHUB_EVENT_NAME': run_event, 'GITHUB_RUN_ID': '7'}),
+                      patch.object(hourly, 'require_coordinator_context'),
+                      patch.object(hourly, 'api', side_effect=[original, latest]),
+                      patch.object(release_context, 'git') as git):
+                    with self.assertRaisesRegex(ValueError, 'newer client batch'):
+                        hourly.run_clients()
+                git.assert_not_called()
+
+    def test_manual_client_dispatch_uses_dispatch_utc_hour_and_recovers_recorded_core_pin(self):
+        from tests.release.support import pin
+
+        with (patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_run', 'GITHUB_RUN_ID': '8'}),
+              patch.object(hourly, 'require_coordinator_context')):
+            with self.assertRaisesRegex(ValueError, 'daily schedule or manual dispatch'):
                 hourly.run_clients()
-        git.assert_not_called()
+
+        base = 'a' * 40
+        created = '2026-12-05T06:15:30Z'
+        cutoff = datetime.fromisoformat(created)
+        version = '0.0.1-hourly.2026120506'
+        core = pin('core', value='0.0.1-hourly.2026120505')
+        app_pin = pin('app', value=version)
+        cli_pin = pin('cli', value=version)
+        publications = {item['tag']: item for item in (core, app_pin, cli_pin)}
+        newest = {'core': core['tag']}
+
+        def api(path, *, missing=False):
+            if path == 'actions/runs/9':
+                return {'created_at': created, 'workflow_id': 99}
+            if path == 'actions/workflows/99/runs?branch=main&per_page=100':
+                return {'workflow_runs': [
+                    {'event': 'workflow_dispatch', 'created_at': created},
+                    {'event': 'schedule', 'created_at': '2026-12-05T02:05:00Z'},
+                ]}
+            self.assertTrue(missing)
+            return {'draft': False, 'assets': [{'name': 'release.json'}]}
+
+        def reconcile(app, source, batch, pins, previous):
+            self.assertEqual((source, batch), (base, '2026120506'))
+            expected = {'core': core, 'app': app_pin} if app == 'cli' else {'cli': cli_pin} if app == 'desktop' else {}
+            self.assertEqual(pins, expected)
+            return {'status': 'dispatched', 'tag': f'{app}-v{version}'}
+
+        with (patch.dict(os.environ, {'GH_TOKEN': 'offline', 'RELEASE_TAG_TOKEN': 'offline', 'GITHUB_REPOSITORY': hourly.REPO,
+                                     'GITHUB_REF': 'refs/heads/main', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+                                     'GITHUB_RUN_ID': '9'}),
+              patch.object(hourly, 'api', side_effect=api),
+              patch.object(release_context, 'git'),
+              patch.object(hourly, 'green_main', return_value=base) as green,
+              patch.object(hourly, 'latest_release_tags', return_value=newest) as latest,
+              patch.object(hourly, 'published_pin', side_effect=lambda tag: publications.get(tag, {})),
+              patch.object(hourly, 'reconcile_app', side_effect=reconcile),
+              patch.object(hourly, 'tag_commit', return_value=base),
+              patch.object(hourly, 'release_runs', return_value=[{'status': 'completed', 'conclusion': 'success',
+                                                                  'html_url': 'https://example.invalid/ok'}]),
+              patch.object(hourly.time, 'sleep'),
+              patch('sys.stdout', new_callable=StringIO)):
+            result = hourly.run_clients()
+        self.assertEqual({app: outcome['status'] for app, outcome in result.items()},
+                         {app: 'released' for app in ('app', 'cli', 'desktop', 'mobile')})
+        green.assert_called_once_with(cutoff)
+        latest.assert_called_once_with(('core', 'app', 'cli', 'desktop', 'mobile'), core_cutoff=cutoff)
+
+        # Same-hour recovery after a newer Core publishes mid-hour preserves the existing CLI tag's Core pin.
+        real_base = release_context.git('rev-parse', 'HEAD')
+        batch = '2026120506'
+        older_core = pin('core', value='0.0.1-hourly.2026120505')
+        newer_core = pin('core', value='0.0.1-hourly.2026120506')
+        tree = release_source.expected_tree('cli', real_base, batch, {'core': older_core, 'app': app_pin})
+        identity = dict(os.environ, GIT_AUTHOR_EMAIL=release_source.BOT, GIT_COMMITTER_EMAIL=release_source.BOT)
+        cli_source = release_context.git('commit-tree', tree, '-p', real_base, '-m',
+                                         f'chore(release): cli hourly {batch}', env=identity)
+        cli_tag = f'cli-v{release_source.hourly_version("cli", real_base, batch)}'
+        release_context.git('tag', cli_tag, cli_source)
+        self.addCleanup(release_context.git, 'tag', '-d', cli_tag)
+        with patch.object(hourly, 'published_pin', side_effect=lambda tag: {older_core['tag']: older_core, newer_core['tag']: newer_core}[tag]):
+            self.assertEqual(hourly.client_core_pin(batch, real_base, {'core': newer_core['tag']}), older_core)
 
     def test_client_batch_waits_for_exact_manifests_and_preserves_unrelated_releases(self):
         from tests.release.support import pin
@@ -271,8 +350,8 @@ class ReleaseTrains(unittest.TestCase):
                 def api(path, *, missing=False):
                     if path == 'actions/runs/7':
                         return {'created_at': '2026-11-18T02:07:00Z', 'workflow_id': 99}
-                    if path == 'actions/workflows/99/runs?branch=main&event=schedule&per_page=1':
-                        return {'workflow_runs': [{'created_at': '2026-11-18T02:07:00Z'}]}
+                    if path == 'actions/workflows/99/runs?branch=main&per_page=100':
+                        return {'workflow_runs': [{'event': 'schedule', 'created_at': '2026-11-18T02:07:00Z'}]}
                     tag = path.removeprefix('releases/tags/')
                     app = release_format.parse_tag(tag)[0]
                     self.assertTrue(missing)

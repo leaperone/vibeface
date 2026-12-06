@@ -11908,7 +11908,6 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "rusqlite",
- "security-framework",
  "semver 1.0.28",
  "serde",
  "serde_json",

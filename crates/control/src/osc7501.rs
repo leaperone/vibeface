@@ -224,6 +224,12 @@ pub fn infer_provider(app: Option<&str>) -> Provider {
         Provider::Opencode
     } else if normalized == "cursor" || normalized.starts_with("cursor-") || normalized == "agent" {
         Provider::Cursor
+    } else if normalized == "antigravity"
+        || normalized.starts_with("antigravity-")
+        || normalized.starts_with("antigravity_")
+        || normalized == "agy"
+    {
+        Provider::Antigravity
     } else {
         Provider::Codex
     }
@@ -898,5 +904,12 @@ mod tests {
         assert_eq!(events[0], ScannerEvent::Query);
         assert!(matches!(events[1], ScannerEvent::Status(_)));
         assert_eq!(events[2], ScannerEvent::Query);
+    }
+
+    #[test]
+    fn infer_provider_recognizes_antigravity_aliases() {
+        for app in ["antigravity", "antigravity-cli", "antigravity_acp", "agy"] {
+            assert_eq!(infer_provider(Some(app)), Provider::Antigravity);
+        }
     }
 }

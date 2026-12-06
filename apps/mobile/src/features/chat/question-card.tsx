@@ -109,12 +109,23 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
         <Icon as={busy === 'retry' ? LoaderCircle : RotateCw} /><Text>再试</Text>
       </Button>
     </View> : <View className="gap-2">
-      {question.choices.map((choice, index) => <Button variant="ghost" key={index} accessibilityRole="button" accessibilityLabel={displayAnswer(choice.label)} accessibilityState={{ disabled, busy: busy === `choice:${index}` }} disabled={disabled} onPress={() => void send(`choice:${index}`, choice.label)}
+      {question.choices.map((choice, index) => {
+        const riskLabel = choice.risk === 'high' ? '高风险' : choice.risk === 'medium' ? '中风险' : undefined
+        const choiceAccessibilityLabel = [displayAnswer(choice.label), choice.recommended ? '推荐' : undefined, riskLabel, choice.description].filter(Boolean).join('，')
+        return <Button variant="ghost" key={index} accessibilityRole="button" accessibilityLabel={choiceAccessibilityLabel} accessibilityState={{ disabled, busy: busy === `choice:${index}` }} disabled={disabled} onPress={() => void send(`choice:${index}`, choice.label)}
         className={cn(row, 'active:bg-surface-muted', disabled && 'opacity-50')}>
         {/* The one choice that approves a held request reads as the primary action. */}
         {busy === `choice:${index}` ? <Icon as={LoaderCircle} className="mt-0.5 size-4 text-muted" /> : <Text className={cn('w-4 text-center', choice.action === 'allow_once' ? 'text-accent' : 'text-muted')}>{index + 1}</Text>}
-        <Text className={cn('min-w-0 flex-1 font-medium', choice.action === 'allow_once' && 'text-accent')}>{displayAnswer(choice.label)}</Text>
-      </Button>)}
+        <View className="min-w-0 flex-1 gap-1">
+          <View className="flex-row flex-wrap items-center gap-1.5">
+            <Text className={cn('min-w-0 font-medium', choice.action === 'allow_once' && 'text-accent')}>{displayAnswer(choice.label)}</Text>
+            {choice.recommended ? <Text className="rounded-control bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-accent">推荐</Text> : null}
+            {choice.risk === 'high' ? <Text className="rounded-control bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-danger">高风险</Text> : choice.risk === 'medium' ? <Text className="rounded-control bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-warning">中风险</Text> : null}
+          </View>
+          {choice.description ? <Text className="text-xs text-muted">{choice.description}</Text> : null}
+        </View>
+      </Button>
+      })}
       <View className="flex-row items-end gap-2">
         <Textarea maxFontSizeMultiplier={2} accessibilityLabel="你的回答" placeholder={question.choices.length ? '或者自己写回答' : '写下你的回答'}
           className="max-h-40 min-h-11 flex-1 text-base" value={text} maxLength={4000} editable={!disabled}
