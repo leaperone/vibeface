@@ -39,7 +39,7 @@ fn provider_setup(
     if provider == Provider::Antigravity {
         return Some(json!({
             "directory": null,
-            "command": format!("{} auth login", quote(&local.bin(provider).to_string_lossy()))
+            "command": format!("{} acp --login", quote(&local.bin(provider).to_string_lossy()))
         }));
     }
     let directory = match provider {
