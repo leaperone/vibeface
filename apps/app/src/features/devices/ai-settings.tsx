@@ -349,8 +349,16 @@ export function AiSettings({
 
   const subject: Subject = targetName ? "node" : "computer"
 
-  async function call(key: string, at: Failure["at"], method: string, params?: Change | NodeSettings, keepLock = false) {
+  async function call(
+    key: string,
+    at: Failure["at"],
+    method: string,
+    params?: Change | NodeSettings,
+    options: { keepLock?: boolean; reconcileOnError?: boolean } = {},
+  ) {
+    const { keepLock = false, reconcileOnError = false } = options
     if (!ready?.isCurrent()) return false
+    if (method !== "node_settings" && needsRead) return false
     if (!keepLock && busyRef.current && method !== "node_settings") return false
     const connection = ready
     const owner = ++sequence.current
@@ -364,9 +372,12 @@ export function AiSettings({
       return true
     } catch (cause) {
       if (owner === sequence.current && connection.isCurrent()) setError({ at, cause })
+      if (reconcileOnError && connection.isCurrent()) {
+        await reconcileAfterFailure()
+      }
       return false
     } finally {
-      if (owner === sequence.current && !keepLock) setBusy("")
+      if (owner === sequence.current && !keepLock && (!reconcileOnError || busyRef.current !== "reconcile")) setBusy("")
     }
   }
 
@@ -398,15 +409,6 @@ export function AiSettings({
       setNeedsRead(!read)
     }
     return read
-  }
-
-  async function writeAndReconcile(key: string, at: Failure["at"], method: string, params: Change | NodeSettings, keepLock = false) {
-    if (needsRead) return false
-    const ok = await call(key, at, method, params, keepLock)
-    if (!ok && ready?.isCurrent()) {
-      await reconcileAfterFailure()
-    }
-    return ok
   }
 
   useEffect(() => {
@@ -573,7 +575,7 @@ export function AiSettings({
           bot: true,
           ...(target.supports.includes("execution") ? { execution: true } : {}),
         },
-        true,
+        { keepLock: true },
       )
       if (!ok) {
         await reconcileAfterFailure()
@@ -582,7 +584,7 @@ export function AiSettings({
       if (previous && previous !== target.provider) {
         const prevItem = response.providers.find((item) => item.provider === previous)
         if (prevItem?.roles.includes("execution")) {
-          const cleared = await call(`${previous}:execution`, previous, "configure_provider", { provider: previous, execution: false }, true)
+          const cleared = await call(`${previous}:execution`, previous, "configure_provider", { provider: previous, execution: false }, { keepLock: true })
           if (!cleared) {
             await reconcileAfterFailure()
             return
@@ -618,7 +620,7 @@ export function AiSettings({
               bot: true,
               ...(keepItem.supports.includes("execution") ? { execution: true } : {}),
             },
-            true,
+            { keepLock: true },
           )
           if (!ok) {
             await reconcileAfterFailure()
@@ -627,7 +629,7 @@ export function AiSettings({
         }
         for (const extra of activeExec) {
           if (extra.provider !== keep) {
-            const ok = await call(`${extra.provider}:execution`, extra.provider, "configure_provider", { provider: extra.provider, execution: false }, true)
+            const ok = await call(`${extra.provider}:execution`, extra.provider, "configure_provider", { provider: extra.provider, execution: false }, { keepLock: true })
             if (!ok) {
               await reconcileAfterFailure()
               return
@@ -643,7 +645,7 @@ export function AiSettings({
               roots: response.settings.roots,
               manager: { ...manager, provider: keep, backup: { automatic: false, candidates: [] } },
             },
-            true,
+            { keepLock: true },
           )
           if (!ok) {
             await reconcileAfterFailure()
@@ -668,7 +670,7 @@ export function AiSettings({
     batchLockRef.current = true
     try {
       if (manager) {
-        const ok = await call(`${manager.provider}:bot`, manager.provider, "configure_provider", { provider: manager.provider, bot: false }, true)
+        const ok = await call(`${manager.provider}:bot`, manager.provider, "configure_provider", { provider: manager.provider, bot: false }, { keepLock: true })
         if (!ok) {
           await reconcileAfterFailure()
           return
@@ -676,7 +678,7 @@ export function AiSettings({
       }
       for (const item of response.providers) {
         if (item.roles.includes("execution")) {
-          const ok = await call(`${item.provider}:execution`, item.provider, "configure_provider", { provider: item.provider, execution: false }, true)
+          const ok = await call(`${item.provider}:execution`, item.provider, "configure_provider", { provider: item.provider, execution: false }, { keepLock: true })
           if (!ok) {
             await reconcileAfterFailure()
             return
@@ -817,9 +819,9 @@ export function AiSettings({
   const selectedPrimary = manager ? response.providers.find((item) => item.provider === manager.provider) ?? null : null
   const writeDisabled = busy !== "" || needsRead
   const providerChange = (provider: ProviderId, key: string, value: Omit<Change, "provider">) =>
-    writeAndReconcile(`${provider}:${key}`, provider, "configure_provider", { provider, ...value })
+    call(`${provider}:${key}`, provider, "configure_provider", { provider, ...value }, { reconcileOnError: true })
   const saveManager = (provider: ProviderId, next: ManagerSettings) =>
-    writeAndReconcile(`${provider}:bot_details`, provider, "configure_node", { roots, manager: next }).then((ok) => {
+    call(`${provider}:bot_details`, provider, "configure_node", { roots, manager: next }, { reconcileOnError: true }).then((ok) => {
       if (ok) toast("已保存设置", { tone: "success" })
       return ok
     })
@@ -1101,7 +1103,7 @@ export function AiSettings({
         suggested={folderSuggestions(response)}
         display={response.display_paths}
         busy={writeDisabled}
-        save={(next) => void writeAndReconcile("roots", "roots", "configure_node", { roots: next, manager })}
+        save={(next) => void call("roots", "roots", "configure_node", { roots: next, manager }, { reconcileOnError: true })}
       />
       {error?.at === "roots" ? <InlineError error={error.cause} action={needsRead ? { label: "重新读取", onClick: () => void load() } : undefined} /> : null}
 
