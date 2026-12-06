@@ -6,9 +6,11 @@ import { usePathname, useRootNavigationState, useRouter } from 'expo-router'
 import { messageOf } from '@vibeface/client/lib/node.ts'
 import { useWorkspace } from '@/data/context'
 import { mobilePlatform } from '@/platform'
+import { registerEraseHook } from '@/platform/erase-hooks'
 import { clearNativeShare, incomingShares, shareVisible } from '@/platform/incoming-share'
 
 export const shareInbox = incomingShares(mobilePlatform.storage)
+if (typeof registerEraseHook === 'function') registerEraseHook(() => shareInbox.reset())
 
 /** Native cold starts, foreground shares and resumes hand off to a separate durable draft. */
 export function IncomingShareEntry() {

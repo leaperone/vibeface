@@ -179,17 +179,20 @@ impl CodexServer {
     /// The user's own Codex App Server while the Node runs its own: `codex_app_server.socket`
     /// in spawn mode. Only later lookups use it; a thread already found stays on its socket.
     pub(crate) fn set_user_socket(&self, socket: Option<PathBuf>) {
-        self.user.lock().expect("user codex").socket = socket;
+        let mut user = self.user.lock().expect("user codex");
+        if user.socket != socket {
+            user.socket = socket;
+            user.trim_stale(MAX_STALE_USER_THREADS);
+        }
     }
 
     /// The user's own Codex App Server socket `thread` was found on.
     pub(crate) fn user_thread(&self, thread: &str) -> Option<PathBuf> {
-        self.user
-            .lock()
-            .expect("user codex")
-            .threads
-            .get(thread)
-            .cloned()
+        let mut user = self.user.lock().expect("user codex");
+        let seq = user.touch_seq();
+        let entry = user.threads.get_mut(thread)?;
+        entry.touched = seq;
+        Some(entry.socket.clone())
     }
 
     /// Reads `thread` on the App Server that has it: the Node's, else the user's own Codex,
@@ -222,8 +225,7 @@ impl CodexServer {
                 self.user
                     .lock()
                     .expect("user codex")
-                    .threads
-                    .insert(thread.to_owned(), socket.clone());
+                    .remember(thread.to_owned(), socket.clone());
                 Ok((reply, Some(socket)))
             }
             (read, _) => read.map(|reply| (reply, None)),
@@ -239,7 +241,7 @@ impl CodexServer {
             let user = self.user.lock().expect("user codex");
             user.threads
                 .get(thread)
-                .is_none_or(|socket| user.socket.as_ref() == Some(socket))
+                .is_none_or(|entry| user.socket.as_ref() == Some(&entry.socket))
         };
         let read = match current {
             true => self.read(thread, params).await,
@@ -443,13 +445,92 @@ pub struct CodexServer {
     user: std::sync::Mutex<UserCodex>,
 }
 
+const MAX_USER_THREADS: usize = 512;
+const MAX_STALE_USER_THREADS: usize = 64;
+
+struct RememberedUserThread {
+    socket: PathBuf,
+    touched: u64,
+}
+
 /// The user's own Codex App Server while the Node runs its own, and the threads found on it,
 /// each with the socket it was found on. The Node sends into and reads those threads there and
 /// never starts one there.
 #[derive(Default)]
 struct UserCodex {
     socket: Option<PathBuf>,
-    threads: BTreeMap<String, PathBuf>,
+    threads: BTreeMap<String, RememberedUserThread>,
+    next_seq: u64,
+}
+
+impl UserCodex {
+    fn touch_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn remember(&mut self, thread: String, socket: PathBuf) {
+        let touched = self.touch_seq();
+        self.threads
+            .insert(thread, RememberedUserThread { socket, touched });
+        self.trim_to(MAX_USER_THREADS);
+    }
+
+    fn trim_to(&mut self, max_len: usize) {
+        while self.threads.len() > max_len {
+            let current = self.socket.as_ref();
+            let victim = self
+                .threads
+                .iter()
+                .min_by_key(|(_, entry)| {
+                    let stale_priority = if current == Some(&entry.socket) {
+                        1u8
+                    } else {
+                        0u8
+                    };
+                    (stale_priority, entry.touched)
+                })
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.threads.remove(&victim);
+        }
+    }
+
+    fn trim_stale(&mut self, max_stale: usize) {
+        let current = self.socket.as_ref();
+        let mut stale: Vec<(u64, String)> = self
+            .threads
+            .iter()
+            .filter(|(_, entry)| current != Some(&entry.socket))
+            .map(|(id, entry)| (entry.touched, id.clone()))
+            .collect();
+        if stale.len() <= max_stale {
+            return;
+        }
+        stale.sort_by_key(|(touched, _)| *touched);
+        for (_, id) in stale
+            .into_iter()
+            .take(self.threads.len().saturating_sub(max_stale))
+        {
+            if self
+                .threads
+                .get(&id)
+                .is_some_and(|entry| current != Some(&entry.socket))
+            {
+                self.threads.remove(&id);
+            }
+            let remaining_stale = self
+                .threads
+                .values()
+                .filter(|entry| current != Some(&entry.socket))
+                .count();
+            if remaining_stale <= max_stale {
+                break;
+            }
+        }
+    }
 }
 
 /// How long the user's own Codex App Server gets to answer one request.
@@ -2477,5 +2558,32 @@ raise SystemExit(7)
         std::fs::remove_dir_all(sockets)?;
         std::fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn user_codex_threads_are_capped_and_trim_stale_on_socket_change() {
+        let mut user = UserCodex {
+            socket: Some(PathBuf::from("/tmp/old.sock")),
+            ..Default::default()
+        };
+        for i in 0..(MAX_USER_THREADS + 20) {
+            user.remember(format!("old-{i:04}"), PathBuf::from("/tmp/old.sock"));
+        }
+        assert_eq!(user.threads.len(), MAX_USER_THREADS);
+        assert!(!user.threads.contains_key("old-0000"));
+        assert!(
+            user.threads
+                .contains_key(&format!("old-{:04}", MAX_USER_THREADS + 19))
+        );
+
+        // Switching/clearing the user socket trims stale threads down to the recent window
+        // while keeping the most recently touched entries for in-flight steer/readback.
+        user.socket = None;
+        user.trim_stale(MAX_STALE_USER_THREADS);
+        assert_eq!(user.threads.len(), MAX_STALE_USER_THREADS);
+        assert!(
+            user.threads
+                .contains_key(&format!("old-{:04}", MAX_USER_THREADS + 19))
+        );
     }
 }

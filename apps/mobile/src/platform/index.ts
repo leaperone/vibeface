@@ -14,10 +14,13 @@ import { sha256Hex } from '@vibeface/client/lib/byte-codec.ts'
 import { clearLogs } from '@vibeface/client/lib/web-log.ts'
 import { lostKeyText } from '@vibeface/client/identity/copy.ts'
 import { notificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
+import { clearConversationCacheMemory } from '@vibeface/client/workspace/conversation-cache.ts'
 import LanBrowser from '../../modules/lan-browser'
 import { privateFiles } from './files'
+import { runEraseHooks } from './erase-hooks'
 import { notificationOpenings } from './notification-opens'
 import { nativeDeliveryReservations } from './delivery-reservations'
+import { remoteNotifications } from './remote-notifications'
 
 const secretKey = 'vibeface.device-secret'
 const createdKey = 'vibeface.device-created'
@@ -200,6 +203,9 @@ export const mobilePlatform: Platform = {
       openings.clear()
       Sharing.clearSharedPayloads()
       store.clearAll()
+      if (typeof clearConversationCacheMemory === 'function') clearConversationCacheMemory(storage)
+      if (typeof remoteNotifications?.reset === 'function') remoteNotifications.reset()
+      if (typeof runEraseHooks === 'function') runEraseHooks()
       clearLogs()
     })
     outbox.reset()

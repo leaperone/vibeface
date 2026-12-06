@@ -284,10 +284,35 @@ struct Repeat {
     last_ms: i64,
 }
 
+/// Maximum runtime secrets/credentials retained for redaction beyond startup environment secrets.
+const MAX_SECRETS: usize = 256;
+/// Retention window and cap for per-sender log sequence tracking.
+const SEQ_TTL_MS: i64 = 24 * 60 * 60_000;
+const MAX_SEQ_SENDERS: usize = 512;
+
+fn push_secret(secrets: &mut Vec<String>, pinned: usize, secret: &str, max: usize) {
+    if secret.len() < 8 {
+        return;
+    }
+    if let Some(pos) = secrets.iter().position(|known| known == secret) {
+        if pos >= pinned && pos + 1 < secrets.len() {
+            let item = secrets.remove(pos);
+            secrets.push(item);
+        }
+        return;
+    }
+    let limit = max.max(pinned);
+    while secrets.len() >= limit && secrets.len() > pinned {
+        secrets.remove(pinned);
+    }
+    secrets.push(secret.to_owned());
+}
+
 /// The Node's log file and the secrets it must never contain.
 pub struct Sink {
     file: Mutex<Rotating>,
     secrets: RwLock<Vec<String>>,
+    pinned_secrets: usize,
     repeats: Mutex<Vec<Repeat>>,
 }
 
@@ -300,6 +325,8 @@ impl Sink {
         let current = path(dir, 0);
         let file = open(&current)?;
         let len = file.metadata()?.len();
+        let env_secrets = environment_secrets();
+        let pinned_secrets = env_secrets.len();
         Ok(Self {
             file: Mutex::new(Rotating {
                 dir: dir.to_owned(),
@@ -308,16 +335,15 @@ impl Sink {
                 max_bytes,
                 keep,
             }),
-            secrets: RwLock::new(environment_secrets()),
+            secrets: RwLock::new(env_secrets),
+            pinned_secrets,
             repeats: Mutex::default(),
         })
     }
 
     pub fn add_secret(&self, secret: &str) {
         let mut secrets = self.secrets.write().expect("log secrets");
-        if secret.len() >= 8 && !secrets.iter().any(|known| known == secret) {
-            secrets.push(secret.to_owned());
-        }
+        push_secret(&mut secrets, self.pinned_secrets, secret, MAX_SECRETS);
     }
 
     fn redact(&self, text: &str) -> String {
@@ -441,18 +467,30 @@ pub use vibeface_bridge::credential_name;
 
 /// Model keys and other credentials the Node process was started with.
 fn environment_secrets() -> Vec<String> {
-    std::env::vars()
-        .filter(|(key, value)| value.len() >= 8 && credential_name(key))
-        .map(|(_, value)| value)
-        .collect()
+    let mut out = Vec::new();
+    for (key, value) in std::env::vars() {
+        if value.len() >= 8 && credential_name(&key) && !out.iter().any(|known| known == &value) {
+            out.push(value);
+        }
+    }
+    out
 }
 
 /// Keys and tokens that stay on this device: out of its logs and out of every record it signs.
-static CREDENTIALS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+struct Credentials {
+    values: Vec<String>,
+    pinned: usize,
+}
 
-fn credentials() -> std::sync::MutexGuard<'static, Vec<String>> {
+static CREDENTIALS: OnceLock<Mutex<Credentials>> = OnceLock::new();
+
+fn credentials() -> std::sync::MutexGuard<'static, Credentials> {
     CREDENTIALS
-        .get_or_init(|| Mutex::new(environment_secrets()))
+        .get_or_init(|| {
+            let values = environment_secrets();
+            let pinned = values.len();
+            Mutex::new(Credentials { values, pinned })
+        })
         .lock()
         .expect("credentials")
 }
@@ -461,16 +499,15 @@ fn credentials() -> std::sync::MutexGuard<'static, Vec<String>> {
 pub fn add_credential(credential: &str) {
     add_secret(credential);
     let mut known = credentials();
-    if credential.len() >= 8 && !known.iter().any(|value| value == credential) {
-        known.push(credential.to_owned());
-    }
+    let pinned = known.pinned;
+    push_secret(&mut known.values, pinned, credential, MAX_SECRETS);
 }
 
 /// Blanks known credentials and bearer tokens in every string of `value`; whether any was.
 pub fn blank_credentials_in(value: &mut Value) -> bool {
     match value {
         Value::String(text) => {
-            let blanked = blank_credentials(text, &credentials());
+            let blanked = blank_credentials(text, &credentials().values);
             let found = blanked != *text;
             *text = blanked;
             found
@@ -948,7 +985,7 @@ pub struct RateLimit {
     windows: Mutex<HashMap<String, (i64, u32)>>,
     // ponytail: in memory only; after a Node restart a batch that was in flight when it stopped
     // can be written twice.
-    seqs: Mutex<HashMap<String, u64>>,
+    seqs: Mutex<HashMap<String, (u64, i64)>>,
 }
 
 impl RateLimit {
@@ -1019,7 +1056,8 @@ pub fn submit(
     })()
     .map_err(|error| Refused::rejected(format!("{error:#}")))?;
     let mut seqs = limit.seqs.lock().expect("log sequence");
-    let mut last = seqs.get(sender).copied();
+    seqs.retain(|_, (_, touched)| now_ms.saturating_sub(*touched) < SEQ_TTL_MS);
+    let mut last = seqs.get(sender).map(|(seq, _)| *seq);
     let submitted = records.len();
     let records: Vec<_> = records
         .into_iter()
@@ -1058,7 +1096,18 @@ pub fn submit(
         .into());
     }
     if let Some(last) = last {
-        seqs.insert(sender.to_owned(), last);
+        seqs.insert(sender.to_owned(), (last, now_ms));
+        while seqs.len() > MAX_SEQ_SENDERS {
+            let Some(oldest) = seqs
+                .iter()
+                .filter(|(key, _)| key.as_str() != sender)
+                .min_by_key(|(_, (_, touched))| *touched)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            seqs.remove(&oldest);
+        }
     }
     drop(seqs);
     for record in &records {
@@ -1655,5 +1704,43 @@ mod tests {
             Some("0199a2b3-c4d5-7e6f")
         );
         assert_eq!(thread_hint("no ids here"), None);
+    }
+
+    #[test]
+    fn push_secret_deduplicates_caps_and_keeps_pinned_env_secrets() {
+        let mut secrets = vec!["env-secret-1".to_owned()];
+        for i in 0..10 {
+            push_secret(&mut secrets, 1, &format!("runtime-secret-{i:02}"), 4);
+        }
+        assert_eq!(secrets.len(), 4);
+        assert_eq!(secrets[0], "env-secret-1");
+        assert!(secrets.contains(&"runtime-secret-09".to_owned()));
+        assert!(!secrets.contains(&"runtime-secret-00".to_owned()));
+        // Re-adding an existing runtime secret deduplicates without growing.
+        push_secret(&mut secrets, 1, "runtime-secret-09", 4);
+        assert_eq!(secrets.len(), 4);
+    }
+
+    #[test]
+    fn rate_limit_seqs_prunes_expired_and_caps_senders() {
+        let limit = RateLimit::default();
+        let rec = json!([{"level":"info","message":"m","fields":{"client_seq":1}}]);
+        submit(&limit, "expired-sender", Source::Mobile, &rec, 0).unwrap();
+        submit(&limit, "fresh-sender", Source::Mobile, &rec, SEQ_TTL_MS + 1).unwrap();
+        let seqs = limit.seqs.lock().unwrap();
+        assert!(!seqs.contains_key("expired-sender"));
+        assert!(seqs.contains_key("fresh-sender"));
+        drop(seqs);
+        for i in 0..(MAX_SEQ_SENDERS + 10) {
+            submit(
+                &limit,
+                &format!("sender-{i:04}"),
+                Source::Mobile,
+                &rec,
+                SEQ_TTL_MS + 10 + i as i64,
+            )
+            .unwrap();
+        }
+        assert!(limit.seqs.lock().unwrap().len() <= MAX_SEQ_SENDERS);
     }
 }

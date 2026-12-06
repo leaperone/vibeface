@@ -3,7 +3,7 @@ import test from 'node:test'
 import { completeHistory } from './history-fixture.ts'
 import { HistoryRequests, mergeConversationSnapshot, mergeHistoryPage, readConversationHistory } from './history.ts'
 import { historySections, parseConversation, parseHistoryPage, parseRecords } from './model.ts'
-import { mergeConversation } from './records.ts'
+import { conversationSectionLimit, mergeConversation } from './records.ts'
 import type { HistoryPage, HistorySection } from './types.ts'
 
 const message = (id: string, rank: number, text = id) => ({ message_id: id, rank: String(rank).padStart(20, '0'), role: 'user', text, event_hash: id, created_at_ms: rank })
@@ -230,4 +230,58 @@ test('a pending local job gaining its reporting node updates once while owner ob
   assert.deepEqual(refreshed.scheduler?.remote?.jobs.map((job) => [job.trigger, job.state]), [['same', 'completed']])
   assert.deepEqual(refreshed.scheduler?.jobs.map((job) => [job.trigger, job.state]), [['same', 'completed']])
   assert.equal(refreshed.history.jobs.next_cursor, 'older')
+})
+
+test('active conversation pushes, older history pages and snapshots stay bounded without dropping the newest tail or misaligning cursors', () => {
+  const work = (work_id: string) => ({ work_id, trigger: 't', target_node: 'entry', cwd: '/', title: '', prompt: '', summary: '', outcome: null, result_text: '', failure_reason: null, state: 'running', dispatcher: 'entry', call_ref: 'call', continues: null, parent: null, thread: null, phase: null, resolved: { provider: 'codex', model: null }, dispatched_at_ms: 0, finished_at_ms: null })
+  const base = snapshot({
+    messages: Array.from({ length: conversationSectionLimit }, (_, index) => message(`m-${index}`, index + 10)),
+    works: Array.from({ length: conversationSectionLimit }, (_, index) => work(`w-${index}`)),
+    history: { ...completeHistory(), messages: { next_cursor: 'before-m-0', complete: false }, works: { next_cursor: null, complete: true } },
+  })
+
+  // 1. Paging past conversationSectionLimit never drops newest rows, creates a gap, or claims bogus complete: true
+  const rejectedPage = mergeHistoryPage(base, page('messages', [message('m-older-1', 1), message('m-older-2', 2)], null))
+  assert.equal(rejectedPage, base, 'paging past cap keeps newest tail and existing cursor intact')
+  assert.equal(rejectedPage.messages.at(-1)?.message_id, `m-${conversationSectionLimit - 1}`)
+  assert.deepEqual(rejectedPage.history.messages, { next_cursor: 'before-m-0', complete: false })
+
+  // 2. Live push eviction drops oldest rows and clears complete/next_cursor on evicted sections
+  const pushed = mergeConversation(base, parseRecords({
+    conversation_id: 'chat', history_authority: 'authority', refresh_metadata: false,
+    messages: [message('m-live-1', 10_000), message('m-live-2', 10_001)],
+    works: [work('w-live-1'), work('w-live-2')],
+  }))
+  assert.equal(pushed.messages.length, conversationSectionLimit)
+  assert.equal(pushed.messages[0]?.message_id, 'm-2')
+  assert.equal(pushed.messages.at(-1)?.message_id, 'm-live-2')
+  assert.deepEqual(pushed.history.messages, { next_cursor: null, complete: false }, 'evicted messages clear stale cursor')
+  assert.equal(pushed.works.length, conversationSectionLimit)
+  assert.equal(pushed.works[0]?.work_id, 'w-2')
+  assert.equal(pushed.works.at(-1)?.work_id, 'w-live-2')
+  assert.deepEqual(pushed.history.works, { next_cursor: null, complete: false }, 'evicted works clear complete: true')
+
+  // 3. Refresh after push eviction resets cleanly to incoming server window (+ concurrent live pushes) matching incoming.history[section]
+  const baseline = pushed
+  const pushedDuringRefresh = mergeConversation(pushed, parseRecords({
+    conversation_id: 'chat', history_authority: 'authority', refresh_metadata: false,
+    messages: [message('m-concurrent', 20_000)],
+    works: [],
+  }))
+  const refreshIncoming = snapshot({
+    messages: [message('m-live-1', 10_000), message('m-live-2', 10_001)],
+    history: { ...completeHistory(), messages: { next_cursor: 'before-m-live-1', complete: false } },
+  })
+  const refreshed = mergeConversationSnapshot(pushedDuringRefresh, refreshIncoming, baseline)
+  assert.deepEqual(refreshed.messages.map((item) => item.message_id), ['m-live-1', 'm-live-2', 'm-concurrent'], 'resets to incoming window plus concurrent push so rows match cursor')
+  assert.deepEqual(refreshed.history.messages, { next_cursor: 'before-m-live-1', complete: false })
+
+  // 4. Snapshot overflow (without prior push eviction) also resets cleanly to incoming window matching its cursor
+  const overflowIncoming = snapshot({
+    messages: [message(`m-${conversationSectionLimit - 1}`, conversationSectionLimit + 9), message('m-snap-new', 30_000)],
+    history: { ...completeHistory(), messages: { next_cursor: 'before-m-511', complete: false } },
+  })
+  const overflowRefreshed = mergeConversationSnapshot(base, overflowIncoming, base)
+  assert.deepEqual(overflowRefreshed.messages.map((item) => item.message_id), [`m-${conversationSectionLimit - 1}`, 'm-snap-new'])
+  assert.deepEqual(overflowRefreshed.history.messages, { next_cursor: 'before-m-511', complete: false })
 })

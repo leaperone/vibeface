@@ -132,7 +132,7 @@ export function incomingShares(storage: KeyValue, newId: () => string = () => gl
       }
       const text = sharedText(payloads)
       const signature = text
-      if (current.native === signature) return current.items.findLast(item => item.material.text === text)?.material.id
+      if (current.native === signature) return [...current.items].reverse().find(item => item.material.text === text)?.material.id
       if (current.items.length >= 20) throw new Error('请先处理现有分享，再接收新的资料。')
       const id = newId()
       write({ native: signature, items: [...current.items, { kind: 'draft', material: { id, text } }] })
@@ -157,6 +157,10 @@ export function incomingShares(storage: KeyValue, newId: () => string = () => gl
     },
     saved,
     dismiss(id: string) { const current = read(); write({ ...current, items: current.items.filter(item => item.material.id !== id) }) },
+    reset() {
+      raw = undefined
+      state = { native: null, items: [] }
+    },
   }
 }
 

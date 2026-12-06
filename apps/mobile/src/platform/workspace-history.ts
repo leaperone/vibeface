@@ -6,33 +6,56 @@ function appendUnique(older: WorkspaceHistoryItem[], newer: WorkspaceHistoryItem
   return [...older.filter(event => !incoming.has(event.event_hash)), ...newer]
 }
 
-export function prependWorkspaceHistory(current: WorkspaceHistory, older: WorkspaceHistory): WorkspaceHistory {
+export const MAX_WORKSPACE_HISTORY_EVENTS = 2048
+
+function trimNewest(history: WorkspaceHistory, maxEvents: number): WorkspaceHistory {
+  if (history.events.length <= maxEvents) return history
+  return {
+    ...history,
+    events: history.events.slice(-maxEvents),
+    next_cursor: null,
+    complete: false,
+    coverage: { ...history.coverage, truncated: true },
+  }
+}
+
+export function prependWorkspaceHistory(current: WorkspaceHistory, older: WorkspaceHistory, maxEvents = MAX_WORKSPACE_HISTORY_EVENTS): WorkspaceHistory {
   if (current.history_authority !== older.history_authority) throw new Error('历史已经变化，请重新加载记录。')
-  return { ...older, events: appendUnique(older.events, current.events) }
+  const merged = appendUnique(older.events, current.events)
+  if (merged.length <= maxEvents) return { ...older, events: merged }
+  return {
+    ...older,
+    events: merged.slice(0, maxEvents),
+    complete: false,
+    coverage: { ...older.coverage, truncated: true },
+  }
 }
 
 /** Bridge a busy interval before joining the newest page to the already loaded older window. */
-export async function refreshWorkspaceHistory({ current, first, readOlder, isCurrent }: {
+export async function refreshWorkspaceHistory({ current, first, readOlder, isCurrent, maxEvents = MAX_WORKSPACE_HISTORY_EVENTS }: {
   current: WorkspaceHistory | null
   first: WorkspaceHistory
   readOlder(cursor: string): Promise<WorkspaceHistory>
   isCurrent(): boolean
+  maxEvents?: number
 }): Promise<WorkspaceHistory | null> {
   if (!isCurrent()) return null
-  if (current && current.history_authority !== first.history_authority) return first
+  if (current && current.history_authority !== first.history_authority) return trimNewest(first, maxEvents)
   let fresh = first
   const known = new Set(current?.events.map(event => event.event_hash) ?? [])
   const visited = new Set<string>()
-  while (current && !fresh.complete && !fresh.events.some(event => known.has(event.event_hash))) {
+  while (current && !fresh.complete && fresh.events.length < maxEvents && !fresh.events.some(event => known.has(event.event_hash))) {
     if (!isCurrent()) return null
     const cursor = fresh.next_cursor
     if (!cursor || visited.has(cursor)) throw new Error('历史分页未能继续，请重新加载记录。')
     visited.add(cursor)
-    fresh = prependWorkspaceHistory(fresh, await readOlder(cursor))
+    const page = await readOlder(cursor)
+    if (fresh.history_authority !== page.history_authority) throw new Error('历史已经变化，请重新加载记录。')
+    fresh = { ...page, events: appendUnique(page.events, fresh.events) }
   }
   if (!isCurrent()) return null
-  if (!current || fresh.complete) return fresh
-  return { ...current, events: appendUnique(current.events, fresh.events) }
+  if (!current || fresh.complete || !fresh.events.some(event => known.has(event.event_hash))) return trimNewest(fresh, maxEvents)
+  return trimNewest({ ...current, events: appendUnique(current.events, fresh.events) }, maxEvents)
 }
 
 /** Search destinations are real message IDs (or an explicit event hash), never a work/task ID. */

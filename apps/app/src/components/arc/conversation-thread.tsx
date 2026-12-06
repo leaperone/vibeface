@@ -33,13 +33,30 @@ export function Chat({ entries, empty, focus, remember = false, onQuote }: { ent
   // taking over from the status row does not rise at all.
   const seen = useRef<Set<string> | null>(null)
   const entered = useRef(new Set<string>())
-  if (seen.current === null) seen.current = new Set(entries.map(entry => entry.key))
-  for (const entry of entries) {
-    if (seen.current.has(entry.key)) continue
-    const streaming = 'message' in entry && entry.message.state === 'streaming'
-    if (entry.key === 'activity' || entry.key === 'handoffs' || 'message' in entry && entry.message.state === 'sending' || streaming && !seen.current.has('activity')) entered.current.add(entry.key)
+  const currentKeys = new Set(entries.map(entry => entry.key))
+  const reducedMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (seen.current === null) seen.current = currentKeys
+  if (reducedMotion) {
+    entered.current.clear()
+  } else {
+    for (const key of entered.current) {
+      if (!currentKeys.has(key)) entered.current.delete(key)
+    }
+    for (const entry of entries) {
+      if (seen.current.has(entry.key)) continue
+      const streaming = 'message' in entry && entry.message.state === 'streaming'
+      if (entry.key === 'activity' || entry.key === 'handoffs' || 'message' in entry && entry.message.state === 'sending' || streaming && !seen.current.has('activity')) {
+        entered.current.delete(entry.key)
+        entered.current.add(entry.key)
+      }
+    }
+    while (entered.current.size > 64) {
+      const oldest = entered.current.values().next().value
+      if (oldest === undefined) break
+      entered.current.delete(oldest)
+    }
   }
-  seen.current = new Set(entries.map(entry => entry.key))
+  seen.current = currentKeys
   function latest() { const view = viewport.current; if (view) view.scrollTo({ top: view.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); reading.current = false; anchor.current = null; setAway(false) }
   function capture() {
     const view = viewport.current

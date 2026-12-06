@@ -15,7 +15,7 @@ function deferred() {
 function fixture() {
   const root = 'file:///app/chat-attachments', content = new Map<string, Uint8Array>(), directories = new Set<string>(), deleted: string[] = []
   const scope = '1'.repeat(64)
-  let writes: Promise<void> | undefined, shares: Promise<void> | undefined, reads: Promise<void> | undefined, eraseEpoch = 0, erasing = false, sequence = 0, nativeShares = 0, deletionFailure = false, listing: ((uri: string) => (Directory | File)[]) | undefined
+  let writes: Promise<void> | undefined, shares: Promise<void> | undefined, reads: Promise<void> | undefined, eraseEpoch = 0, erasing = false, sequence = 0, nativeShares = 0, byteReads = 0, deletionFailure = false, listing: ((uri: string) => (Directory | File)[]) | undefined
   const globalPending = new Set<Promise<unknown>>(), shareEntered = deferred(), writeEntered = deferred(), readEntered = deferred()
   const uriOf = (parts: (string | { uri: string })[]) => parts.map(part => typeof part === 'string' ? part : part.uri).map(part => part.replace(/\/$/, '')).join('/')
   class File {
@@ -23,7 +23,7 @@ function fixture() {
     constructor(...parts: (string | { uri: string })[]) { this.uri = uriOf(parts) }
     get exists() { return content.has(this.uri) }
     get size() { return content.get(this.uri)?.length ?? 0 }
-    async bytes() { readEntered.resolve(); await reads; const value = content.get(this.uri); if (!value) throw new Error('file missing'); return value }
+    async bytes() { byteReads++; readEntered.resolve(); await reads; const value = content.get(this.uri); if (!value) throw new Error('file missing'); return value }
     async write(bytes: Uint8Array) { writeEntered.resolve(); await writes; content.set(this.uri, bytes) }
     async move(destination: File) { const bytes = content.get(this.uri); assert(bytes); content.set(destination.uri, bytes); content.delete(this.uri); this.uri = destination.uri }
     delete() { content.delete(this.uri) }
@@ -71,6 +71,12 @@ function fixture() {
       assert(value && typeof value === 'object' && 'uri' in value && typeof value.uri === 'string' && 'mimeType' in value && typeof value.mimeType === 'string' && 'image' in value && typeof value.image === 'boolean')
       return { uri: value.uri, mimeType: value.mimeType, image: value.image }
     },
+    async peekLocalAttachment(...args: Parameters<typeof cache.peekLocalAttachment>): Promise<cache.LocalAttachment | null> {
+      const value = await invoke('peekLocalAttachment', args)
+      if (value === null) return null
+      assert(value && typeof value === 'object' && 'uri' in value && typeof value.uri === 'string' && 'mimeType' in value && typeof value.mimeType === 'string' && 'image' in value && typeof value.image === 'boolean')
+      return { uri: value.uri, mimeType: value.mimeType, image: value.image }
+    },
     attachmentCacheStats() {
       const value = invoke('attachmentCacheStats', [])
       assert(value && typeof value === 'object' && 'bytes' in value && typeof value.bytes === 'number' && 'files' in value && typeof value.files === 'number')
@@ -84,7 +90,7 @@ function fixture() {
   async function file() { return { hash: await sha256Hex(bytes), size: bytes.length, name: 'report.txt' } }
   return {
     ...methods, readEntered: readEntered.promise, writeEntered: writeEntered.promise, shareEntered: shareEntered.promise, scope, bytes, file, content, directories, deleted, root, File, Directory,
-    failDeletion(value: boolean) { deletionFailure = value }, writes(value: Promise<void> | undefined) { writes = value }, reads(value: Promise<void> | undefined) { reads = value }, shares(value: Promise<void> | undefined) { shares = value }, listing(value: typeof listing) { listing = value }, nativeShares: () => nativeShares,
+    failDeletion(value: boolean) { deletionFailure = value }, writes(value: Promise<void> | undefined) { writes = value }, reads(value: Promise<void> | undefined) { reads = value }, shares(value: Promise<void> | undefined) { shares = value }, listing(value: typeof listing) { listing = value }, nativeShares: () => nativeShares, byteReads: () => byteReads,
     async globalErase() { erasing = true; eraseEpoch++; try { await Promise.allSettled([...globalPending]); if (attachments.exists) attachments.delete() } finally { erasing = false } },
   }
 }
@@ -184,4 +190,25 @@ test('cache clear rejects a late cached-read result, and never shares a file out
   await rejected; await clearing
   await assert.rejects(f.shareAttachment({ ...local, uri: 'file:///app/chat-drafts/keep' }, 'share'), /不属于/)
   assert.equal(f.nativeShares(), 0)
+})
+
+test('peekLocalAttachment skips reading bytes for oversized or size-mismatched files while verifying small cached images', async () => {
+  const f = fixture(), file = await f.file()
+  assert.equal(await f.peekLocalAttachment(f.scope, file), null)
+  const local = await f.localAttachment(f.scope, file, async () => ({ bytes: f.bytes, size: file.size, next_offset: null }))
+  const readsAfterDownload = f.byteReads()
+  // Oversized relative to maxVerifyBytes: avoids reading bytes into JS RAM and never marks as image
+  const largePeek = await f.peekLocalAttachment(f.scope, file, file.size - 1)
+  assert.deepEqual(largePeek, { uri: local.uri, mimeType: 'application/octet-stream', image: false })
+  assert.equal(f.byteReads(), readsAfterDownload)
+  // Size-mismatched cached file is evicted immediately without calling file.bytes()
+  f.content.set(local.uri, new Uint8Array([1, 2]))
+  assert.equal(await f.peekLocalAttachment(f.scope, file), null)
+  assert.equal(f.byteReads(), readsAfterDownload)
+  assert.equal(f.content.has(local.uri), false)
+  // Small verified PNG still returns image: true
+  const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0])
+  const pngFile = { hash: await sha256Hex(pngBytes), size: pngBytes.length, name: 'pic.png' }
+  const savedPng = await f.localAttachment(f.scope, pngFile, async () => ({ bytes: pngBytes, size: pngFile.size, next_offset: null }))
+  assert.deepEqual(await f.peekLocalAttachment(f.scope, pngFile), { uri: savedPng.uri, mimeType: 'image/png', image: true })
 })
