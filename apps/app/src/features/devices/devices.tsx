@@ -19,7 +19,7 @@ import { Input } from "@vibeface/uiarc/input/input.tsx"
 import { Switch } from "@vibeface/uiarc/switch/switch.tsx"
 import { ArrowRightLeft,Check,ChevronRight,Copy,Info,Pencil,RadioTower,ShieldAlert,X } from "lucide-react"
 import { useEffect,useState,type ReactNode } from "react"
-import { AiSettings } from "./ai-settings"
+import { AiSettings, AiSummaryCard } from "./ai-settings"
 import { deviceIcon } from "./device-icon"
 import { JoinRequests } from "./join"
 import { NodeConnection,NodeStatus } from "./node-connection"
@@ -94,7 +94,6 @@ export function DevicesPage({ joins = true }: { joins?: boolean }) {
   const rows = useDeviceRows()
   const entryLabel = useEntryLabel()
   const connected = rows.find((row) => row.entry && row.kind === "node")
-  const local = device.ready && isLoopback(entryAddress(device.ready.entry))
   const canEdit = device.ready?.principal.can_manage || device.ready?.principal.source === "local_session"
   const [error, setError] = useState<unknown>(null)
   const [directoryRead, setDirectoryRead] = useState<typeof device.ready>(null)
@@ -131,7 +130,7 @@ export function DevicesPage({ joins = true }: { joins?: boolean }) {
         </div>
         <RoutedAction variant="ghost" to="/devices/$deviceId" params={{ deviceId: connected.id }} title="详细设置"><span className="max-sm:sr-only">详细设置</span><ChevronRight aria-hidden="true" /></RoutedAction>
       </header>
-      {canEdit ? <AiSettings key={connected.id} compact targetName={local ? undefined : connected.name} onInitialRead={() => setSettingsRead({ connection: device.ready, deviceId: connected.id })} /> : <p className="px-1 text-sm text-secondary">{editOnManager(rows.filter((row) => row.admin).map((row) => row.name))}</p>}
+      {canEdit ? <AiSummaryCard key={connected.id} deviceId={connected.id} onInitialRead={() => setSettingsRead({ connection: device.ready, deviceId: connected.id })} /> : <p className="px-1 text-sm text-secondary">{editOnManager(rows.filter((row) => row.admin).map((row) => row.name))}</p>}
     </section> : null}
     {!rows.length ? device.directory ? <EmptyState icon={terms.myDevices.icon} title="还没有设备" /> : <div className="grid gap-2" aria-busy="true"><Skeleton className="h-14" /><Skeleton className="h-14" /><Skeleton className="h-14" /></div>
       : [{ title: "电脑", items: rows.filter((row) => row.kind === "node") }, { title: "手机与浏览器", items: rows.filter((row) => row.kind === "client") }].filter((group) => group.items.length).map((group) => <section key={group.title} className="grid gap-2">
@@ -147,7 +146,7 @@ export function DevicesPage({ joins = true }: { joins?: boolean }) {
               <span className="line-clamp-2 min-w-0 font-medium [overflow-wrap:anywhere]">{row.name}</span>
               <span className="flex flex-wrap gap-1 empty:hidden">
                 {row.browser ? <Tag>这个浏览器</Tag> : row.entry ? <Tag>{entryLabel}</Tag> : null}
-                {row.bot ? <Tag><terms.canRunBot.icon aria-hidden="true" className={cn("size-3.5", row.bot === "needs_setup" && "text-warning")} />{row.bot === "ready" ? "Bot" : row.bot === "unverified" ? "Bot 未验证，可尝试" : row.bot === "starting" ? "Bot 启动中" : "Bot 需设置"}</Tag> : null}
+                {row.bot ? <Tag><terms.canRunBot.icon aria-hidden="true" className={cn("size-3.5", row.bot === "needs_setup" && "text-warning")} />{row.bot === "ready" ? "Bot" : row.bot === "unverified" ? "Bot 可用" : row.bot === "starting" ? "Bot 启动中" : "Bot 需配置"}</Tag> : null}
                 {row.admin ? <Tag title={terms.admin.label}><terms.admin.icon aria-hidden="true" className="size-3.5" />{terms.admin.tag}</Tag> : null}
               </span>
             </span>
@@ -274,7 +273,7 @@ export function DeviceDetail({ deviceId }: { deviceId: string }) {
       <NodeConnection key={`${ready?.generation ?? "offline"}:${row.id}`} name={row.name} diagnostics={diagnostics} checks={checks} canRefresh={canRefresh} />
       : null}
 
-    {row.kind === "node" && !copied ? row.entry && (canManage || localSession) ? <Section title={terms.ai.label} bare><AiSettings /></Section> : <Section title={terms.ai.label}>
+    {row.kind === "node" && !copied ? row.entry && (canManage || localSession) ? <Section title={terms.ai.label} bare><AiSettings targetName={isLoopback(address) ? undefined : row.name} /></Section> : <Section title={terms.ai.label}>
       <div className="grid gap-1">
         <p>{deviceCopy.botStatus[deviceCopy.botState(row.bot, row.online)]}</p>
         {canManage && target ? <Button type="button" variant="secondary" className="mt-2 w-fit" disabled={action.busy !== null} onClick={() => void action.run("switch", () => device.connect(target))}><ArrowRightLeft aria-hidden="true" />切换到它</Button>

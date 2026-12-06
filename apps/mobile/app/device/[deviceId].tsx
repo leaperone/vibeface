@@ -56,7 +56,8 @@ export default function DeviceDetail() {
       reconnect={device.link.kind === 'offline' ? device.retryNow : undefined} /> : null}
     {/* The AI page sets up the computer this phone connects through; any other computer shows how its bot stands, as on the web. */}
     {member.kind === 'node' ? <SettingsGroup title="节点设置">
-      {member.entry && device.ready?.principal.can_manage ? <SettingsRow href="/ai" icon={Sparkles} label="Bot 与任务" />
+      {member.entry && (device.ready?.principal.can_manage || device.ready?.principal.source === 'local_session')
+        ? <SettingsRow href="/ai" icon={Sparkles} label="Bot 与任务" description={deviceCopy.botStatus[deviceCopy.botState(member.bot, member.online)]} />
         : <SettingsRow icon={Bot} label={deviceCopy.botStatus[deviceCopy.botState(member.bot, member.online)]} />}
       {!member.entry && device.ready?.principal.can_manage && target ? <SettingsRow icon={ArrowRightLeft} label="切换到它" disabled={switching.busy !== null} onPress={() => void switching.run('switch', ({ rebind }) => device.connect(target, rebind))}>
         {switching.error ? <View className="basis-full ps-11"><ErrorText error={switching.error} /></View> : null}
