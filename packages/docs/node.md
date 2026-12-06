@@ -116,11 +116,11 @@ Bot 通过本机 `vibeface tool` 命令调用限定到当前网络和聊天的�
 
 ### 使用 Claude Code、pi 或 opencode
 
-三者都像 Codex 一样经 `vibeface tool` 调用协调工具，Bot 和执行任务都能用。Node 在本机运行它们，不安装、不登录。先安装所选程序。Claude Code 与 OpenCode 使用 Node 私有目录。Claude 可在私有登录明确未建立时借用本机 CLI 的访问令牌，保留原 CLI 的刷新权；OpenCode 仍使用私有登录。需要登录时按设备 **AI 服务** 提供的命令在这台电脑上操作，再点**检查可用性**。pi 只隔离会话目录，继续读取用户本机认证配置。已有显式认证环境仍按对应 Provider 使用。
+三者都像 Codex 一样经 `vibeface tool` 调用协调工具，Bot 和执行任务都能用。Node 在本机运行它们，不安装、不登录。先安装所选程序。Claude Code 直接复用宿主机 `~/.claude` 中的登录、插件、配置与会话；OpenCode 仍使用 Node 私有目录与私有登录，需要登录时按设备 **AI 服务** 提供的命令在这台电脑上操作，再点**检查可用性**。pi 只隔离会话目录，继续读取用户本机认证配置。已有显式认证环境仍按对应 Provider 使用。
 
 | 产品 | 程序 | 登录 | Node 怎么运行 |
 |---|---|---|---|
-| Claude Code | `claude` | 先用私有登录；明确未登录时借用本机 CLI 访问令牌，或使用现有认证环境。**AI 服务** 提供带私有 `CLAUDE_CONFIG_DIR` 的 `claude auth login` | 每轮和每个任务一个 `claude -p` 进程，`bypassPermissions` |
+| Claude Code | `claude` | 直接复用宿主机 Claude CLI 登录，或使用现有认证环境。未登录时直接执行 `claude auth login` | `claude -p` 进程（顺序 Bot 回合复用常驻暖进程），`bypassPermissions` |
 | pi | npm 包 `@earendil-works/pi-coding-agent` 的 `pi` | pi 里的 `/login`，或所用服务的密钥变量 | 每轮和每个任务一个 `pi --mode rpc --no-extensions` 进程 |
 | opencode | `opencode` | **AI 服务** 提供带私有 XDG 与 DB 路径的 `opencode --standalone auth login`，或现有认证环境 | 回环地址上的一个 `opencode serve`；Node 建的会话允许全部工具、拒绝提问，规则排在本人配置之后。Bot 的常驻指令写入会话指令条目（`PUT /api/experimental/session/{id}/instructions/entries/vibeface`），新建会话或恢复会话需要重发指令时写入，压缩上下文不丢；opencode 没有该接口（404/405）时回合失败并提示升级。子 Agent 的会话不带这些规则 |
 

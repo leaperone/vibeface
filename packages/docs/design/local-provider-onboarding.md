@@ -14,17 +14,15 @@
 
 ## Codex 与 Claude Code
 
-Node 的 CODEX_HOME、CLAUDE_CONFIG_DIR、会话和 hooks 继续私有。模型配置投影与认证导入是两件事；投影不复制个人会话、hooks、MCP 或项目权限。
+Node 的 `CODEX_HOME`、Codex 会话和 hooks 继续私有。模型配置投影与认证导入是两件事；投影不复制个人会话、hooks、MCP 或项目权限。
 
 Codex 从本机 CODEX_HOME 或默认 `.codex/auth.json` 读取 CLI 登录。私有镜像采用官方 `chatgptAuthTokens` 外部认证模式，保留访问令牌、ID token 与账户信息，必填的 refresh_token 写为空字符串。该模式不执行原 CLI 的 managed refresh。不能仅清空 refresh_token 并保留 managed `chatgpt` 模式。仅有系统 Keychain 的 Codex 登录目前需要为 Node 独立登录。
 
-Claude 默认 macOS CLI 登录从当前 OS 用户的 `Claude Code-credentials` Keychain 项读取，跳过需要交互授权的项目，不弹出授权窗口。只有未设置 CLAUDE_CONFIG_DIR 且 HOME 是实际 OS 账户目录时才查询默认 Keychain。显式配置目录只读取其中 `.credentials.json`，不猜其 Keychain 命名空间。其他平台读取官方 credential 文件。Node 专属访问快照移除单次使用的 refreshToken，只保留访问令牌和元数据，不创建或覆盖 Claude CLI 的 `.credentials.json`。
-
 Codex 的导入标记保存首次私有 auth.json 的摘要，该文件以不覆盖方式创建。后续检查或必要启动只更新 Node 专属的 local-login-access.json。文件仍匹配导入标记时，Codex 把 external auth 作为启动目标的一部分，在空闲切换后、发布 App Server endpoint 之前通过官方 account/login/start 写入内存。用户后来独立登录或修改 auth.json 后，Node 放弃借用，不再替换该文件。
 
-Claude 在检查或每次必要启动前，先用不含借用令牌的官方 `auth status --json` 检查私有登录，包括私有目录对应的 Keychain。只有明确未登录且没有私有 `.credentials.json` 时，才更新 Node 的访问快照，并临时注入 CLAUDE_CODE_OAUTH_TOKEN。私有登录成功、检查失败或状态不明时均不借用。后来为 Node 独立登录后，下一次检查或启动会自动使用该私有登录。
+Claude Code 不设置私有 `CLAUDE_CONFIG_DIR`，也不从系统 Keychain 借用访问令牌快照；Node 直接以宿主机的 Claude 配置目录（默认 `~/.claude`）运行官方 `claude auth status --json` 与 `claude -p`，共享宿主机的已有 OAuth 登录、插件、配置与 transcript，未登录时直接提示执行 `claude auth login`。
 
-原 CLI 始终保有刷新权，Node 不消耗源刷新令牌，也不替原 CLI 登录。源令牌没有更新且借用快照过期时显示需登录，可先在原 CLI 完成刷新再检查，或使用设备页的私有登录命令。
+原 Codex CLI 始终保有刷新权，Node 不消耗源刷新令牌，也不替原 CLI 登录。源令牌没有更新且借用快照过期时显示需登录，可先在原 CLI 完成刷新再检查，或使用设备页的私有登录命令。
 
 认证存在不能证明有效。探针仍使用实际运行目录和环境，发现和导入不会把状态设为 ready。Codex 新认证与配置变化使用既有空闲重载边界，保留活跃任务，不重发提示。
 
