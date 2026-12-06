@@ -535,11 +535,11 @@ async fn claude_authentication(
         let _ = finish_stderr(stderr).await;
         return Ok(None);
     };
-    let mut stdout = stdout.take(ANTIGRAVITY_OUTPUT_LIMIT + 1);
+    let mut stdout = stdout.take(OUTPUT_LIMIT + 1);
     let mut bytes = Vec::new();
-    let status = tokio::time::timeout(ANTIGRAVITY_PROBE_LIMIT, async {
+    let status = tokio::time::timeout(PROBE_LIMIT, async {
         stdout.read_to_end(&mut bytes).await.ok()?;
-        if bytes.len() > ANTIGRAVITY_OUTPUT_LIMIT as usize {
+        if bytes.len() > OUTPUT_LIMIT as usize {
             return None;
         }
         process.child.wait().await.ok()
