@@ -501,8 +501,6 @@ impl Runtime {
         for directory in [
             provider_roots.codex_home.as_path(),
             provider_roots.codex_sessions.as_path(),
-            provider_roots.claude_config.as_path(),
-            provider_roots.claude_projects.as_path(),
             provider_roots.pi_sessions.as_path(),
             provider_roots.opencode.as_path(),
         ] {

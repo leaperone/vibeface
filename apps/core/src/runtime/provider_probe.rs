@@ -30,8 +30,6 @@ const CLAUDE_AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
 pub(super) struct CachedClaudeLogin {
     bin: PathBuf,
     input_env: BTreeMap<String, String>,
-    prepared_env: BTreeMap<String, String>,
-    borrowed: bool,
     expires_at: std::time::Instant,
 }
 
@@ -85,11 +83,6 @@ pub(super) struct CachedProviderProbe {
     probe: ProviderProbe,
 }
 
-struct ClaudeLogin {
-    input: ProbeInput,
-    observation: Result<Option<Authentication>, ProbeIssue>,
-}
-
 impl Runtime {
     pub(crate) fn invalidate_claude_auth_cache(&self) {
         self.claude_auth_cache_gen
@@ -104,43 +97,16 @@ impl Runtime {
         &self,
         bin: &std::path::Path,
         env: &BTreeMap<String, String>,
-    ) -> Option<BTreeMap<String, String>> {
-        let entry = self
+    ) -> bool {
+        let Some(entry) = self
             .claude_auth_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()?;
-        if entry.bin != bin
-            || entry.input_env != *env
-            || std::time::Instant::now() >= entry.expires_at
-        {
-            return None;
-        }
-        if entry.borrowed {
-            let roots = providers::ProviderRoots::new(&self.data_dir);
-            let mut local = providers::Local {
-                switches: Default::default(),
-                bins: BTreeMap::from([(Provider::Claude, entry.bin.clone())]),
-                env: Default::default(),
-            };
-            let _ = local.env.apply(
-                Provider::Claude,
-                entry
-                    .input_env
-                    .iter()
-                    .map(|(k, v)| (k.clone(), Some(v.clone())))
-                    .collect(),
-            );
-            let matches_current_borrow = roots
-                .borrowed_claude_environment(&local)
-                .ok()
-                .as_ref()
-                .is_some_and(|current| current == &entry.prepared_env);
-            if !matches_current_borrow || roots.imported_login_expired(Provider::Claude, &local) {
-                return None;
-            }
-        }
-        Some(entry.prepared_env)
+            .clone()
+        else {
+            return false;
+        };
+        entry.bin == bin && entry.input_env == *env && std::time::Instant::now() < entry.expires_at
     }
 
     pub(crate) async fn prepare_claude_login_cached(
@@ -148,8 +114,8 @@ impl Runtime {
         bin: &std::path::Path,
         env: BTreeMap<String, String>,
     ) -> anyhow::Result<BTreeMap<String, String>> {
-        if let Some(prepared) = self.cached_claude_login_hit(bin, &env) {
-            return Ok(prepared);
+        if self.cached_claude_login_hit(bin, &env) {
+            return Ok(env);
         }
         let _guard = self
             .provider_probe_locks
@@ -157,15 +123,14 @@ impl Runtime {
             .ok_or_else(|| anyhow::anyhow!("missing Claude provider probe lock"))?
             .lock()
             .await;
-        if let Some(prepared) = self.cached_claude_login_hit(bin, &env) {
-            return Ok(prepared);
+        if self.cached_claude_login_hit(bin, &env) {
+            return Ok(env);
         }
         let generation = self
             .claude_auth_cache_gen
             .load(std::sync::atomic::Ordering::Acquire);
         match self.prepare_claude_login(bin, env.clone()).await {
             Ok(prepared_env) => {
-                let borrowed = prepared_env != env;
                 let mut cache = self
                     .claude_auth_cache
                     .lock()
@@ -178,8 +143,6 @@ impl Runtime {
                     *cache = Some(CachedClaudeLogin {
                         bin: bin.to_path_buf(),
                         input_env: env,
-                        prepared_env: prepared_env.clone(),
-                        borrowed,
                         expires_at: std::time::Instant::now() + CLAUDE_AUTH_CACHE_TTL,
                     });
                 }
@@ -197,65 +160,26 @@ impl Runtime {
         bin: &std::path::Path,
         env: BTreeMap<String, String>,
     ) -> anyhow::Result<BTreeMap<String, String>> {
-        let prepared = self
-            .prepare_claude_probe(ProbeInput {
-                bin: bin.into(),
-                env,
-                authentication: None,
-                server: None,
-                epoch: 0,
-                manager: None,
-            })
-            .await?;
+        let input = ProbeInput {
+            bin: bin.into(),
+            env,
+            authentication: None,
+            server: None,
+            epoch: 0,
+            manager: None,
+        };
+        let observation = claude_authentication(&input, &self.data_dir).await;
         anyhow::ensure!(
-            prepared.observation != Ok(Some(Authentication::SignInRequired)),
-            "Claude Code requires sign-in; refresh the local CLI login or sign in for this Node"
+            observation != Ok(Some(Authentication::SignInRequired)),
+            "Claude Code requires sign-in; run `claude auth login` on this machine"
         );
-        Ok(prepared.input.env)
-    }
-
-    async fn prepare_claude_probe(&self, mut input: ProbeInput) -> anyhow::Result<ClaudeLogin> {
-        let roots = providers::ProviderRoots::new(&self.data_dir);
-        roots.clear_claude_borrow()?;
-        let mut observation = claude_authentication(&input, &self.data_dir).await;
-        if observation == Ok(Some(Authentication::SignInRequired)) {
-            let mut local = providers::Local {
-                switches: Default::default(),
-                bins: BTreeMap::from([(Provider::Claude, input.bin.clone())]),
-                env: Default::default(),
-            };
-            local.env.apply(
-                Provider::Claude,
-                input
-                    .env
-                    .iter()
-                    .map(|(name, value)| (name.clone(), Some(value.clone())))
-                    .collect(),
-            )?;
-            roots.prepare_login(Provider::Claude, &local, &self.host)?;
-            anyhow::ensure!(
-                !roots.imported_login_expired(Provider::Claude, &local),
-                "the borrowed Claude CLI login has expired; refresh the local CLI login or sign in for this Node"
-            );
-            let env = roots.borrowed_claude_environment(&local)?;
-            if env != input.env {
-                input.env = env;
-                observation = claude_authentication(&input, &self.data_dir).await;
-            }
-        }
-        Ok(ClaudeLogin { input, observation })
+        Ok(input.env)
     }
 
     fn probe_input(&self, provider: Provider, local: &providers::Local) -> ProbeInput {
         ProbeInput {
             bin: local.bin(provider),
-            env: if provider == Provider::Claude {
-                providers::ProviderRoots::new(&self.data_dir)
-                    .borrowed_claude_environment(local)
-                    .unwrap_or_else(|_| local.launch_env(provider))
-            } else {
-                local.launch_env(provider)
-            },
+            env: local.launch_env(provider),
             authentication: (provider == Provider::Codex)
                 .then(|| local.codex_external_auth().map(|auth| auth.fingerprint()))
                 .flatten(),
@@ -369,41 +293,10 @@ impl Runtime {
             );
         }
         let local = self.providers();
-        let original_input = self.probe_input(provider, &local);
-        let mut probe = self.provider_probe_snapshot(provider).await;
-        let claude_observation = if provider == Provider::Claude {
-            self.invalidate_claude_auth_cache();
-            let mut input = original_input.clone();
-            input.env = local.launch_env(provider);
-            match self.prepare_claude_probe(input).await {
-                Ok(prepared) => Some(prepared.observation),
-                Err(_) => {
-                    tracing::warn!(
-                        event = "providers.local_login_unavailable",
-                        "could not reuse the local Claude CLI access token"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let input = self.probe_input(provider, &local);
-        if input != original_input {
-            let mut cache = self
-                .provider_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.get_mut(&provider)
-                && entry.input == original_input
-                && entry.probe.config_id == probe.config_id
-            {
-                *entry = CachedProviderProbe {
-                    input: input.clone(),
-                    probe: unchecked(provider),
-                };
-                probe = entry.probe.clone();
-            }
+        let mut probe = self.provider_probe_snapshot(provider).await;
+        if provider == Provider::Claude {
+            self.invalidate_claude_auth_cache();
         }
         probe.authentication = Authentication::Unverified;
         probe.catalog = ModelCatalog::default();
@@ -425,10 +318,7 @@ impl Runtime {
         ) {
             probe.launch = LaunchCheck::Unchecked;
             match provider {
-                Provider::Claude => match match claude_observation {
-                    Some(observation) => observation,
-                    None => claude_authentication(&input, &self.data_dir).await,
-                } {
+                Provider::Claude => match claude_authentication(&input, &self.data_dir).await {
                     Ok(Some(authentication)) => {
                         probe.launch = LaunchCheck::Launchable;
                         probe.authentication = authentication;
@@ -1523,26 +1413,15 @@ exit 1
     }
 
     #[tokio::test]
-    async fn claude_borrowing_yields_to_private_keychain_login_before_each_launch()
+    async fn claude_uses_host_cli_login_without_private_config_dir_or_token_borrowing()
     -> anyhow::Result<()> {
         let (node, _, dir) = super::super::test_support::node().await?;
-        let mut node = std::sync::Arc::try_unwrap(node)
-            .map_err(|_| anyhow::anyhow!("fixture runtime is shared"))?;
         let (fixture_dir, input) = fixture(
             r#"
 [ "$*" = "auth status --json" ] || exit 9
-if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
-  printf '%s\n' borrowed >> "$PROBE_LOGIN_CALLS"
-else
-  printf '%s\n' private >> "$PROBE_LOGIN_CALLS"
-fi
-if [ -f "$PROBE_PRIVATE_LOGIN" ]; then
-  [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 8
-  printf '%s\n' '{"loggedIn":true}'
-elif [ -f "$PROBE_UNKNOWN_LOGIN" ]; then
-  printf '%s\n' '{unreadable'
-  exit 2
-elif [ "$CLAUDE_CODE_OAUTH_TOKEN" = 'synthetic-borrowed-access' ]; then
+[ -z "$CLAUDE_CONFIG_DIR" ] || exit 7
+[ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 8
+if [ -f "$PROBE_SIGNED_IN" ]; then
   printf '%s\n' '{"loggedIn":true}'
 else
   printf '%s\n' '{"loggedIn":false}'
@@ -1550,83 +1429,36 @@ else
 fi
 "#,
         )?;
-        let private_login = fixture_dir.join("private-keychain-login");
-        let unknown_login = fixture_dir.join("unknown-private-login");
-        let calls = fixture_dir.join("calls");
-        node.host.home = Some(fixture_dir.join("person"));
-        let source = fixture_dir.join("person/.claude/.credentials.json");
-        crate::config::private_dir(source.parent().unwrap())?;
-        crate::config::private_write(
-            &source,
-            &serde_json::to_vec(&json!({"claudeAiOauth":{
-                "accessToken":"synthetic-borrowed-access",
-                "refreshToken":"synthetic-source-refresh",
-                "expiresAt":vibeface_protocol::now_ms() + 3_600_000,
-            }}))?,
-        )?;
+        let signed_in = fixture_dir.join("signed-in");
         let mut local = node.providers();
         local.bins.insert(Provider::Claude, input.bin.clone());
         local.switches.execution.insert(Provider::Claude);
         local.env.apply(
             Provider::Claude,
-            BTreeMap::from([
-                (
-                    "PROBE_PRIVATE_LOGIN".into(),
-                    Some(private_login.display().to_string()),
-                ),
-                (
-                    "PROBE_UNKNOWN_LOGIN".into(),
-                    Some(unknown_login.display().to_string()),
-                ),
-                (
-                    "PROBE_LOGIN_CALLS".into(),
-                    Some(calls.display().to_string()),
-                ),
-            ]),
+            BTreeMap::from([(
+                "PROBE_SIGNED_IN".into(),
+                Some(signed_in.display().to_string()),
+            )]),
         )?;
         *node.providers.lock().unwrap() = local.clone();
         let env = local.launch_env(Provider::Claude);
-        let borrowed = node.prepare_claude_login(&input.bin, env.clone()).await?;
-        assert_eq!(
-            borrowed["CLAUDE_CODE_OAUTH_TOKEN"],
-            "synthetic-borrowed-access"
-        );
-        assert_eq!(std::fs::read_to_string(&calls)?, "private\nborrowed\n");
-        let roots = providers::ProviderRoots::new(&dir);
-        let private_file = roots.claude_config.join(".credentials.json");
+        assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
         assert!(
-            !private_file.exists(),
-            "borrowing never creates a CLI credential"
-        );
-        assert_eq!(
-            roots.authentication_source(Provider::Claude, &local),
-            providers::AuthenticationSource::ImportedCliLogin
+            node.prepare_claude_login(&input.bin, env.clone())
+                .await
+                .is_err()
         );
 
-        std::fs::write(&private_login, b"private-keychain-fixture")?;
-        let private = node.prepare_claude_login(&input.bin, env.clone()).await?;
-        assert!(!private.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+        std::fs::write(&signed_in, b"ok")?;
+        let prepared = node.prepare_claude_login(&input.bin, env).await?;
+        assert!(!prepared.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
         let observed = node.probe_provider(Provider::Claude).await;
         assert_eq!(observed.authentication, Authentication::Authenticated);
+        let roots = providers::ProviderRoots::new(&dir);
         assert_eq!(
             roots.authentication_source(Provider::Claude, &local),
-            providers::AuthenticationSource::PrivateLogin
+            providers::AuthenticationSource::LocalCliLogin
         );
-        assert!(!private_file.exists());
-
-        std::fs::remove_file(&private_login)?;
-        std::fs::write(&unknown_login, b"unknown-private-status")?;
-        let unknown = node.prepare_claude_login(&input.bin, env.clone()).await?;
-        assert!(!unknown.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
-        assert_eq!(
-            roots.authentication_source(Provider::Claude, &local),
-            providers::AuthenticationSource::PrivateLogin
-        );
-
-        std::fs::remove_file(&unknown_login)?;
-        crate::config::private_write(&private_file, b"synthetic-private-login")?;
-        assert!(node.prepare_claude_login(&input.bin, env).await.is_err());
-        assert_eq!(std::fs::read(&private_file)?, b"synthetic-private-login");
         drop(node);
         std::fs::remove_dir_all(dir)?;
         std::fs::remove_dir_all(fixture_dir)?;

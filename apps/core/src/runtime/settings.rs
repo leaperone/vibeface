@@ -42,13 +42,22 @@ fn provider_setup(
             "command": format!("{} acp --login", quote(&local.bin(provider).to_string_lossy()))
         }));
     }
+    if provider == Provider::Claude {
+        return Some(json!({
+            "directory": null,
+            "command": format!("{} auth login", quote(&local.bin(provider).to_string_lossy()))
+        }));
+    }
     let directory = match provider {
         Provider::Codex if local.launches(provider) => &roots.codex_home,
-        Provider::Claude => &roots.claude_config,
         // A custom endpoint authenticates with its own token; an opencode login adds nothing.
         Provider::Opencode if local.switches.opencode_endpoint.is_some() => return None,
         Provider::Opencode => &roots.opencode,
-        Provider::Codex | Provider::Cursor | Provider::Pi | Provider::Antigravity => return None,
+        Provider::Codex
+        | Provider::Claude
+        | Provider::Cursor
+        | Provider::Pi
+        | Provider::Antigravity => return None,
     };
     let mut argv = vec!["env".to_owned()];
     if provider == Provider::Opencode {
@@ -75,9 +84,10 @@ fn provider_setup(
     argv.push(quote(&local.bin(provider).to_string_lossy()));
     argv.extend(match provider {
         Provider::Codex => vec!["login".into()],
-        Provider::Claude => vec!["auth".into(), "login".into()],
         Provider::Opencode => vec!["--standalone".into(), "auth".into(), "login".into()],
-        Provider::Cursor | Provider::Pi | Provider::Antigravity => unreachable!(),
+        Provider::Claude | Provider::Cursor | Provider::Pi | Provider::Antigravity => {
+            unreachable!()
+        }
     });
     Some(json!({"directory":directory,"command":argv.join(" ")}))
 }

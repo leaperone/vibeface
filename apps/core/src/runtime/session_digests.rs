@@ -79,14 +79,18 @@ fn collect_recent_files(
 
 fn claude_projects_roots(node: &Runtime) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    // Node-private Claude config dir always exists under the node data dir.
-    let private_projects = ProviderRoots::new(&node.data_dir)
-        .claude_config
-        .join("projects");
-    if private_projects.is_dir() {
-        dirs.push(private_projects);
+    if let Some(configured) = node
+        .providers()
+        .launch_env(Provider::Claude)
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+    {
+        let configured_projects = PathBuf::from(configured).join("projects");
+        if configured_projects.is_dir() {
+            dirs.push(configured_projects);
+        }
     }
-    // Outside unit tests, also discover the user's local Claude CLI projects directory.
+    // Outside unit tests, discover the user's host Claude CLI projects directory.
     if !cfg!(test) {
         let host = crate::discovery::Host::current();
         if let Some(base) = host

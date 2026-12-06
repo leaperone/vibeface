@@ -1160,11 +1160,28 @@ impl Turn {
 }
 
 /// Where Claude Code keeps its transcripts for a process with `env` over the Node's own.
+/// Uses an explicit `CLAUDE_CONFIG_DIR` when configured, otherwise falls back to the host's
+/// default `$HOME/.claude/projects`.
 fn projects_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
     let home = env
         .get("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))?;
+        .or_else(|| {
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            env.get("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".claude"))
+        })
+        .or_else(|| {
+            crate::discovery::Host::current()
+                .home
+                .map(|home| home.join(".claude"))
+        })?;
     Some(home.join("projects"))
 }
 

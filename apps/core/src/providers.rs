@@ -1220,8 +1220,6 @@ pub struct Local {
 pub struct ProviderRoots {
     pub codex_home: PathBuf,
     pub codex_sessions: PathBuf,
-    pub claude_config: PathBuf,
-    pub claude_projects: PathBuf,
     pub pi_sessions: PathBuf,
     pub opencode: PathBuf,
 }
@@ -1229,21 +1227,17 @@ pub struct ProviderRoots {
 impl ProviderRoots {
     pub fn new(data_dir: &Path) -> Self {
         let codex_home = data_dir.join("providers/codex");
-        let claude_config = data_dir.join("providers/claude");
         Self {
             codex_sessions: codex_home.join("sessions"),
-            claude_projects: claude_config.join("projects"),
             pi_sessions: data_dir.join("providers/pi/sessions"),
             opencode: data_dir.join("providers/opencode"),
             codex_home,
-            claude_config,
         }
     }
 
     pub fn env(&self, provider: Provider) -> BTreeMap<String, String> {
         let paths = match provider {
             Provider::Codex => vec![("CODEX_HOME", self.codex_home.clone())],
-            Provider::Claude => vec![("CLAUDE_CONFIG_DIR", self.claude_config.clone())],
             Provider::Pi => vec![("PI_CODING_AGENT_SESSION_DIR", self.pi_sessions.clone())],
             Provider::Opencode => vec![
                 ("XDG_DATA_HOME", self.opencode.join("data")),
@@ -1256,7 +1250,7 @@ impl ProviderRoots {
                 ),
                 ("OPENCODE_CONFIG_DIR", self.opencode.join("config/opencode")),
             ],
-            Provider::Cursor | Provider::Antigravity => vec![],
+            Provider::Claude | Provider::Cursor | Provider::Antigravity => vec![],
         };
         let mut env: BTreeMap<_, _> = paths
             .into_iter()
@@ -1495,137 +1489,98 @@ mod tests {
             env: ProviderEnv::default(),
         };
         roots.apply(&mut local)?;
-        for (provider, source, target, credential) in [
-            (
-                Provider::Codex,
-                dir.join("person/.codex/auth.json"),
-                roots.codex_home.join("auth.json"),
-                json!({"auth_mode":"chatgpt", "tokens":{"access_token":"synthetic-access", "refresh_token":"synthetic-refresh", "account_id":"fixture-account"}, "unrelated":"not-imported"}),
-            ),
-            (
-                Provider::Claude,
-                dir.join("person/.claude/.credentials.json"),
-                roots.claude_config.join("local-login-access.json"),
-                json!({"claudeAiOauth":{"accessToken":"synthetic-access", "refreshToken":"synthetic-refresh", "expiresAt":0}, "unrelated":"not-imported"}),
-            ),
-        ] {
-            let executable = dir.join(if cfg!(windows) {
-                format!("{}.cmd", provider.default_bin())
-            } else {
-                provider.default_bin().into()
-            });
-            privatefs::create_dir(&dir)?;
-            privatefs::write_atomic(&executable, b"#!/bin/sh\nexit 0\n")?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
-            }
-            local.bins.insert(provider, executable);
-            assert!(!roots.prepare_login(provider, &local, &host)?);
-            privatefs::create_dir(source.parent().unwrap())?;
-            privatefs::write_atomic(&source, &serde_json::to_vec(&credential)?)?;
-            std::fs::write(source.with_file_name("sessions"), "personal-session")?;
-            assert!(roots.prepare_login(provider, &local, &host)?);
-            assert!(vibeface_bridge::platform::privatefs::is_private(&target)?);
-            let imported: Value = serde_json::from_slice(&std::fs::read(&target)?)?;
-            assert!(imported.get("unrelated").is_none());
-            if provider == Provider::Codex {
-                assert_eq!(imported["auth_mode"], "chatgptAuthTokens");
-                assert_eq!(imported["tokens"]["refresh_token"], "");
-            } else {
-                assert!(imported["claudeAiOauth"].get("refreshToken").is_none());
-                assert!(!roots.claude_config.join(".credentials.json").exists());
-                assert!(roots.imported_login_expired(Provider::Claude, &local));
-            }
-            assert!(!target.with_file_name("sessions").exists());
-            assert_eq!(
-                roots.authentication_source(provider, &local),
-                AuthenticationSource::ImportedCliLogin
-            );
-            let original_target = std::fs::read(&target)?;
-            let mut refreshed = credential.clone();
-            if provider == Provider::Codex {
-                refreshed["tokens"]["access_token"] = json!("synthetic-new-access");
-            } else {
-                refreshed["claudeAiOauth"]["accessToken"] = json!("synthetic-new-access");
-                refreshed["claudeAiOauth"]["expiresAt"] =
-                    json!(vibeface_protocol::now_ms() + 3_600_000);
-            }
-            let original = serde_json::to_vec(&refreshed)?;
-            privatefs::write_atomic(&source, &original)?;
-            assert!(roots.prepare_login(provider, &local, &host)?);
-            assert!(!roots.prepare_login(provider, &local, &host)?);
-            assert_eq!(
-                std::fs::read(&source)?,
-                original,
-                "the source alone retains refresh ownership"
-            );
-            if provider == Provider::Codex {
-                assert_eq!(
-                    std::fs::read(&target)?,
-                    original_target,
-                    "source updates never overwrite the CLI credential file"
-                );
-            } else {
-                assert!(!roots.claude_config.join(".credentials.json").exists());
-            }
-            let updated: Value = serde_json::from_slice(&std::fs::read(
-                target.parent().unwrap().join("local-login-access.json"),
-            )?)?;
-            if provider == Provider::Claude {
-                assert_eq!(
-                    roots.borrowed_claude_environment(&local)?["CLAUDE_CODE_OAUTH_TOKEN"],
-                    "synthetic-new-access"
-                );
-            } else {
-                assert_eq!(
-                    local
-                        .codex_external_auth()
-                        .context("external snapshot")?
-                        .access_token,
-                    "synthetic-new-access"
-                );
-            }
-            assert!(updated.to_string().contains("synthetic-new-access"));
-            assert!(!updated.to_string().contains("synthetic-refresh"));
-            assert!(!roots.imported_login_expired(Provider::Claude, &local));
-            let private_target = if provider == Provider::Claude {
-                roots.claude_config.join(".credentials.json")
-            } else {
-                target.clone()
-            };
-            privatefs::write_atomic(&private_target, b"private-refreshed-login")?;
-            assert!(!roots.prepare_login(provider, &local, &host)?);
-            assert_eq!(std::fs::read(&private_target)?, b"private-refreshed-login");
-            assert_eq!(
-                roots.authentication_source(provider, &local),
-                AuthenticationSource::PrivateLogin
-            );
-            std::fs::remove_file(&private_target)?;
-            let name = if provider == Provider::Codex {
-                "CODEX_API_KEY"
-            } else {
-                "CLAUDE_CODE_OAUTH_TOKEN"
-            };
-            local.env.apply(
-                provider,
-                BTreeMap::from([(name.into(), Some("explicit-private".into()))]),
-            )?;
-            assert!(!roots.prepare_login(provider, &local, &host)?);
-            assert_eq!(
-                roots.authentication_source(provider, &local),
-                AuthenticationSource::Environment
-            );
-            local
-                .env
-                .apply(provider, BTreeMap::from([(name.into(), None)]))?;
-            privatefs::write_atomic(&source, b"synthetic-secret-invalid-json")?;
-            let error = roots.prepare_login(provider, &local, &host).unwrap_err();
-            assert!(error.is::<crate::discovery::LocalSourceError>());
-            assert!(!format!("{error:#}").contains("synthetic-secret"));
-            assert!(!private_target.exists());
+        assert!(roots.env(Provider::Claude).is_empty());
+        assert_eq!(
+            roots.authentication_source(Provider::Claude, &local),
+            AuthenticationSource::LocalCliLogin
+        );
+        assert!(!roots.prepare_login(Provider::Claude, &local, &host)?);
+        let provider = Provider::Codex;
+        let source = dir.join("person/.codex/auth.json");
+        let target = roots.codex_home.join("auth.json");
+        let credential = json!({"auth_mode":"chatgpt", "tokens":{"access_token":"synthetic-access", "refresh_token":"synthetic-refresh", "account_id":"fixture-account"}, "unrelated":"not-imported"});
+        let executable = dir.join(if cfg!(windows) {
+            format!("{}.cmd", provider.default_bin())
+        } else {
+            provider.default_bin().into()
+        });
+        privatefs::create_dir(&dir)?;
+        privatefs::write_atomic(&executable, b"#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
         }
+        local.bins.insert(provider, executable);
+        assert!(!roots.prepare_login(provider, &local, &host)?);
+        privatefs::create_dir(source.parent().unwrap())?;
+        privatefs::write_atomic(&source, &serde_json::to_vec(&credential)?)?;
+        std::fs::write(source.with_file_name("sessions"), "personal-session")?;
+        assert!(roots.prepare_login(provider, &local, &host)?);
+        assert!(vibeface_bridge::platform::privatefs::is_private(&target)?);
+        let imported: Value = serde_json::from_slice(&std::fs::read(&target)?)?;
+        assert!(imported.get("unrelated").is_none());
+        assert_eq!(imported["auth_mode"], "chatgptAuthTokens");
+        assert_eq!(imported["tokens"]["refresh_token"], "");
+        assert!(!target.with_file_name("sessions").exists());
+        assert_eq!(
+            roots.authentication_source(provider, &local),
+            AuthenticationSource::ImportedCliLogin
+        );
+        let original_target = std::fs::read(&target)?;
+        let mut refreshed = credential.clone();
+        refreshed["tokens"]["access_token"] = json!("synthetic-new-access");
+        let original = serde_json::to_vec(&refreshed)?;
+        privatefs::write_atomic(&source, &original)?;
+        assert!(roots.prepare_login(provider, &local, &host)?);
+        assert!(!roots.prepare_login(provider, &local, &host)?);
+        assert_eq!(
+            std::fs::read(&source)?,
+            original,
+            "the source alone retains refresh ownership"
+        );
+        assert_eq!(
+            std::fs::read(&target)?,
+            original_target,
+            "source updates never overwrite the CLI credential file"
+        );
+        let updated: Value = serde_json::from_slice(&std::fs::read(
+            target.parent().unwrap().join("local-login-access.json"),
+        )?)?;
+        assert_eq!(
+            local
+                .codex_external_auth()
+                .context("external snapshot")?
+                .access_token,
+            "synthetic-new-access"
+        );
+        assert!(updated.to_string().contains("synthetic-new-access"));
+        assert!(!updated.to_string().contains("synthetic-refresh"));
+        privatefs::write_atomic(&target, b"private-refreshed-login")?;
+        assert!(!roots.prepare_login(provider, &local, &host)?);
+        assert_eq!(std::fs::read(&target)?, b"private-refreshed-login");
+        assert_eq!(
+            roots.authentication_source(provider, &local),
+            AuthenticationSource::PrivateLogin
+        );
+        std::fs::remove_file(&target)?;
+        local.env.apply(
+            provider,
+            BTreeMap::from([("CODEX_API_KEY".into(), Some("explicit-private".into()))]),
+        )?;
+        assert!(!roots.prepare_login(provider, &local, &host)?);
+        assert_eq!(
+            roots.authentication_source(provider, &local),
+            AuthenticationSource::Environment
+        );
+        local
+            .env
+            .apply(provider, BTreeMap::from([("CODEX_API_KEY".into(), None)]))?;
+        privatefs::write_atomic(&source, b"synthetic-secret-invalid-json")?;
+        let error = roots.prepare_login(provider, &local, &host).unwrap_err();
+        assert!(error.is::<crate::discovery::LocalSourceError>());
+        assert!(!format!("{error:#}").contains("synthetic-secret"));
+        assert!(!target.exists());
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -2245,11 +2200,7 @@ requires_openai_auth = false
             PathBuf::from("/private/node/providers/codex")
         );
         assert_eq!(roots.codex_sessions, roots.codex_home.join("sessions"));
-        assert_eq!(
-            roots.claude_config,
-            PathBuf::from("/private/node/providers/claude")
-        );
-        assert_eq!(roots.claude_projects, roots.claude_config.join("projects"));
+        assert!(roots.env(Provider::Claude).is_empty());
     }
 
     #[test]
