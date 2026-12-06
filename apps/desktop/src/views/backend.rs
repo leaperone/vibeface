@@ -21,7 +21,12 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::sync::{broadcast, mpsc, watch};
 use vibeface_client::{
     Action, Client, ClientKey, DeliveryRead, Endpoint, Entry, MemoryBase, MemoryVersion, Provider,
@@ -73,6 +78,7 @@ pub enum SettingsKind {
     Triage,
     Relay,
     Provider(Provider),
+    OpencodeEndpoint,
 }
 #[derive(Clone)]
 pub enum Command {
@@ -115,6 +121,16 @@ pub enum Command {
         draft: ComposerDraft,
         owner: Option<ComposerOwner>,
     },
+    Feedback {
+        conversation_id: String,
+        bot_id: String,
+        source: crate::views::feedback::FeedbackSource,
+        text: String,
+    },
+    BotRequest {
+        conversation_id: String,
+        draft: ComposerDraft,
+    },
     Workspace(WorkspaceCommand),
     StopReply(String),
     StopWork {
@@ -126,17 +142,36 @@ pub enum Command {
         question_id: String,
         text: String,
     },
+    /// Answers each open question with the fixed Web ignore answer in order.
+    IgnoreQuestions(Vec<(String, String)>),
+    /// Removes ordinary open questions from the pending inbox without answering them.
+    DismissQuestions(Vec<(String, String)>),
+    AckNotifications(Vec<(String, String)>),
+    ReadNotificationRecord {
+        notification_id: String,
+        conversation_id: String,
+        target: InputTarget,
+    },
     RetryReply {
         conversation_id: String,
         message_id: String,
     },
     Reconcile(String),
+    QueryInput(String),
+    RetryInput(String),
+    ReleaseInput(String),
     ResumeDraft(String),
     DeleteBot(String),
     PrimaryBot(String),
     DeleteMemory {
         conversation_id: String,
         memory: Memory,
+    },
+    MemoryControl {
+        conversation_id: String,
+        memory_id: String,
+        base: MemoryBase,
+        after: String,
     },
     Schedule {
         conversation_id: String,
@@ -191,6 +226,14 @@ pub enum Command {
     ReadTriage,
     Ack(Notification),
     ResolveCheck(CoordinationCheck),
+    SetOwner {
+        conversation_id: String,
+    },
+    Unanswered {
+        conversation_id: String,
+        message_ids: Vec<String>,
+        action: vibeface_client::UnansweredAction,
+    },
     ConfirmWritable,
     History {
         channel_id: Option<String>,
@@ -207,7 +250,11 @@ pub enum Command {
     },
     NodeSettings(String),
     ReadLogs {
-        search: String,
+        query: crate::views::log_entries::LogQuery,
+    },
+    CopyLogs {
+        query: crate::views::log_entries::LogQuery,
+        what: String,
     },
     Transfers,
     SelectAttachmentScope(String),
@@ -230,8 +277,29 @@ pub enum Event {
     Host(HostSnapshot),
     LocalAutoConnected,
     Notice(String),
+    MemoryReceipt {
+        conversation_id: String,
+        memory_id: String,
+        operation_id: String,
+        state: vibeface_client::OperationState,
+        result: Option<serde_json::Value>,
+    },
+    MemoryRead {
+        conversation_id: String,
+        memory_id: String,
+        current: Option<crate::ui::MemoryReadState>,
+        receipt: Option<String>,
+    },
     Error(String),
     Detail(Vec<(String, String)>),
+    Logs {
+        records: Vec<crate::views::log_entries::LogRecord>,
+        query: crate::views::log_entries::LogQuery,
+    },
+    CopyText {
+        text: String,
+        notice: String,
+    },
     Attachments {
         conversation_id: String,
         attachments: Vec<vibeface_protocol::workspace::Attachment>,
@@ -241,6 +309,18 @@ pub enum Event {
         owner: ComposerOwner,
         error: String,
     },
+    FeedbackReceipt {
+        operation_id: String,
+        message_id: String,
+        state: vibeface_client::OperationState,
+    },
+    FeedbackFailed(String),
+    BotRequestReceipt {
+        operation_id: String,
+        message_id: String,
+        state: vibeface_client::OperationState,
+    },
+    BotRequestFailed(String),
     FormSaved(String),
     EditForm {
         editor: Editor,
@@ -324,6 +404,9 @@ pub struct Backend {
     reconnect: Option<ReconnectTarget>,
     retry_at: tokio::time::Instant,
     retry_attempt: u32,
+    retry_immediate: bool,
+    last_wall_clock: SystemTime,
+    last_monotonic: tokio::time::Instant,
     identity_plan: Option<(ClientKey, vibeface_client::IdentityPlan)>,
     active_entry: Option<Entry>,
     key: Option<Arc<ClientKey>>,
@@ -337,6 +420,14 @@ pub struct Backend {
     out: mpsc::Sender<Event>,
     snapshots: watch::Sender<Arc<Snapshot>>,
     attachments: BTreeMap<String, Vec<vibeface_protocol::workspace::Attachment>>,
+    memory_context: Option<(String, String)>,
+    memory_operations: BTreeMap<String, (String, String)>,
+    pending_special_inputs: BTreeMap<String, PendingSpecialInput>,
+}
+#[derive(Clone)]
+enum PendingSpecialInput {
+    Feedback { message_id: String },
+    BotRequest { message_id: String },
 }
 pub type BackendChannels = (
     mpsc::Sender<Command>,
@@ -386,6 +477,9 @@ impl Backend {
                 reconnect: None,
                 retry_at: tokio::time::Instant::now(),
                 retry_attempt: 0,
+                retry_immediate: false,
+                last_wall_clock: SystemTime::now(),
+                last_monotonic: tokio::time::Instant::now(),
                 identity_plan: None,
                 active_entry: None,
                 key: None,
@@ -399,6 +493,9 @@ impl Backend {
                 out,
                 snapshots,
                 attachments: BTreeMap::new(),
+                memory_context: None,
+                memory_operations: BTreeMap::new(),
+                pending_special_inputs: BTreeMap::new(),
             };
             backend.publish_host().await;
             #[cfg(test)]
@@ -414,7 +511,7 @@ impl Backend {
             let startup_scan = backend.host.scan();
             tokio::pin!(startup_scan);
             let mut startup_scanning = true;
-            let mut timer = tokio::time::interval(Duration::from_secs(2));
+            let mut timer = tokio::time::interval(Duration::from_secs(5));
             'commands: loop {
                 if let Err(error) = backend.cancel_stale_reads().await {
                     let _ = backend.emit(Event::Error(error.to_string())).await;
@@ -481,6 +578,52 @@ impl Backend {
         }
         match completed.result {
             Ok(operation) => {
+                if let Some(special) = self.pending_special_inputs.get(&operation.id).cloned() {
+                    let event = match special {
+                        PendingSpecialInput::Feedback { message_id } => Event::FeedbackReceipt {
+                            operation_id: operation.id.clone(),
+                            message_id,
+                            state: operation.state,
+                        },
+                        PendingSpecialInput::BotRequest { message_id } => {
+                            Event::BotRequestReceipt {
+                                operation_id: operation.id.clone(),
+                                message_id,
+                                state: operation.state,
+                            }
+                        }
+                    };
+                    let _ = self.emit(event).await;
+                    if operation.state != vibeface_client::OperationState::Unknown {
+                        self.pending_special_inputs.remove(&operation.id);
+                    }
+                }
+                if let Some((conversation_id, memory_id)) = self.memory_context.take() {
+                    self.memory_operations.insert(
+                        operation.id.clone(),
+                        (conversation_id.clone(), memory_id.clone()),
+                    );
+                    let _ = self
+                        .emit(Event::MemoryReceipt {
+                            conversation_id,
+                            memory_id,
+                            operation_id: operation.id.clone(),
+                            state: operation.state,
+                            result: operation.result.clone(),
+                        })
+                        .await;
+                    let memory_receipt = operation
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.get("state"))
+                        .and_then(serde_json::Value::as_str);
+                    if matches!(
+                        memory_receipt,
+                        Some("applied" | "already_recorded" | "superseded")
+                    ) {
+                        self.memory_operations.remove(&operation.id);
+                    }
+                }
                 if operation.state == vibeface_client::OperationState::Accepted {
                     if let Err(error) = self.finish_accepted_draft(&operation.id).await {
                         let _ = self
@@ -632,6 +775,7 @@ impl Backend {
                     text: input.text.clone(),
                     attachments: input.attachments.clone(),
                     expected_revision: input.route.expected_revision,
+                    quotes: None,
                 },
             })
         } else {
@@ -945,6 +1089,7 @@ impl Command {
                 | Self::ReadTriage
                 | Self::NodeSettings(_)
                 | Self::ReadLogs { .. }
+                | Self::CopyLogs { .. }
                 | Self::DiagnosticsSave(_)
         )
     }
@@ -963,6 +1108,31 @@ impl Command {
             Self::LoadHistory { .. } | Self::SendStaged(_) | Self::Reconcile(_)
         ) {
             return snapshot.online;
+        }
+        if matches!(self, Self::ReadMemory { .. }) {
+            return snapshot.online;
+        }
+        if let Self::BotRequest { draft, .. } = self {
+            return snapshot.online && snapshot.writable && !draft.text.trim().is_empty();
+        }
+        if matches!(self, Self::MemoryControl { .. } | Self::Workspace(_)) {
+            if let Self::Workspace(WorkspaceCommand::ControlTask { task_id, .. }) = self {
+                let Some(task) = snapshot.tasks.iter().find(|task| &task.task_id == task_id) else {
+                    return false;
+                };
+                return snapshot.online
+                    && snapshot.writable
+                    && (task.state.is_empty()
+                        || matches!(
+                            task.state.as_str(),
+                            "not_started"
+                                | "running"
+                                | "waiting_user"
+                                | "deferred"
+                                | "waiting_dependencies"
+                        ));
+            }
+            return snapshot.online && snapshot.writable;
         }
         if matches!(self, Self::StopReply(_) | Self::StopWork { .. }) {
             return snapshot.can_control;
@@ -1005,6 +1175,7 @@ fn operation_label(state: vibeface_client::OperationState) -> &'static str {
     use vibeface_client::OperationState;
     match state {
         OperationState::Prepared => "已存本机，等待发送或前序回执",
+        OperationState::Sending => "正在发送，结果待确认",
         OperationState::Unknown => "服务器结果未知，先查询原回执",
         OperationState::Accepted => "入口已接收，不代表执行完成",
         OperationState::Rejected => "已明确拒绝",

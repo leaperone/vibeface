@@ -265,6 +265,25 @@ fn task_list_and_detail_controls_send_the_exact_task_revision(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn unknown_task_result_requires_query_before_actions_or_follow_up(cx: &mut TestAppContext) {
+    let mut snapshot = task_actions_fixture();
+    snapshot.tasks[1].state = "needs_reconciliation".into();
+    let mut h = open(cx, Route::Task("task-b".into()), snapshot);
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "task-query-result");
+    let command = h.commands.try_recv().expect("query task result");
+    assert!(matches!(command, Command::Refresh));
+    assert!(h.commands.try_recv().is_err());
+    for label in ["继续", "停止", "延后", "取消"] {
+        click(&h, cx, label);
+        assert!(h.commands.try_recv().is_err());
+    }
+}
+
+#[gpui_kit::test]
 fn task_list_and_detail_edit_prefill_and_save_only_supported_fields(cx: &mut TestAppContext) {
     use views::forms::Editor;
     for (route, editor_id) in [
@@ -313,22 +332,88 @@ fn task_list_and_detail_edit_prefill_and_save_only_supported_fields(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn explicit_task_selection_routes_to_its_owner_not_the_open_bot(cx: &mut TestAppContext) {
+fn bot_request_keeps_local_draft_and_uses_main_bot_target(cx: &mut TestAppContext) {
+    let mut h = open(cx, Route::Bot, fixture());
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "bot-request");
+    h.window
+        .update(cx, |_, window, cx| {
+            h.view.update(cx, |view, cx| {
+                view.bot_request_editor.update(cx, |state, cx| {
+                    state.set_value("请更新合作约定", window, cx)
+                });
+            })
+        })
+        .unwrap();
+    click(&h, cx, "bot-request-send");
+    let (_, command) = scoped(h.commands.try_recv().expect("bot request"));
+    let Command::BotRequest {
+        conversation_id,
+        draft,
+    } = command
+    else {
+        panic!("bot request must use its local command");
+    };
+    assert_eq!(conversation_id, "chat-a");
+    assert_eq!(
+        draft.target,
+        InputTarget::BotMain {
+            bot_id: "bot-a".into()
+        }
+    );
+    assert_eq!(draft.text, "请更新合作约定");
+}
+
+#[gpui_kit::test]
+fn restarted_bot_request_remains_queryable_in_the_shared_status_card(cx: &mut TestAppContext) {
     let mut snapshot = fixture();
-    snapshot.tasks = vec![ui::Task {
-        task_id: "task-b".into(),
-        owner_bot: "bot-b".into(),
-        title: "Beta task".into(),
-        revision: 9,
-        ..Default::default()
+    snapshot.pending_inputs = vec![vibeface_client::PendingInput {
+        operation_id: "bot-request-op".into(),
+        conversation_id: "chat-a".into(),
+        message_id: "bot-request-message".into(),
+        text: "请更新合作约定".into(),
+        target: serde_json::json!({"kind":"bot_main","bot_id":"bot-a"}),
+        delivery: vibeface_client::InputDelivery::Unknown,
+        receipt: None,
+        rejection_code: None,
+        rejected: None,
+        entry_device_id: "node-a".into(),
+        release_expected_event: None,
+        release_command_id: None,
     }];
     let mut h = open(cx, Route::Chat("chat-a".into()), snapshot);
-    h.view.update(cx, |view, cx| {
-        view.target_kind = 1;
-        cx.notify();
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "query-result-bot-request-op");
+    let (generation, command) = scoped(h.commands.try_recv().expect("query pending bot request"));
+    assert_eq!(generation, 7);
+    assert!(matches!(command, Command::QueryInput(id) if id == "bot-request-op"));
+}
+
+#[gpui_kit::test]
+fn task_correction_opens_two_step_editor_with_expected_revision(cx: &mut TestAppContext) {
+    let h = open(cx, Route::Task("task-b".into()), task_actions_fixture());
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "task-correct-inline");
+    h.view.read_with(cx, |view, cx| {
+        let form = view.form.as_ref().expect("correction form");
+        assert!(matches!(&form.editor, views::forms::Editor::CorrectTask(id, 9) if id == "task-b"));
+        assert_eq!(form.values(cx)["request"], "首行\nBeta request");
     });
-    enter_message(&h, cx, "针对 Beta 的补充");
-    click(&h, cx, "target-choice-0");
+}
+
+#[gpui_kit::test]
+fn chat_uses_fixed_bot_target_and_prompt_derived_new_task(cx: &mut TestAppContext) {
+    let mut h = open(cx, Route::Chat("chat-a".into()), fixture());
+    enter_message(&h, cx, "新任务：针对 Beta 的补充");
     click(&h, cx, "send");
     let (generation, command) = scoped(h.commands.try_recv().expect("input command"));
     assert_eq!(generation, 7);
@@ -339,42 +424,66 @@ fn explicit_task_selection_routes_to_its_owner_not_the_open_bot(cx: &mut TestApp
             owner,
         } => {
             assert!(owner.is_some(), "a composer must carry its UI owner");
-            assert_eq!(conversation_id, "chat-b");
+            assert_eq!(conversation_id, "chat-a");
             assert_eq!(
                 draft.target,
-                InputTarget::Task {
-                    task_id: "task-b".into()
+                InputTarget::BotMain {
+                    bot_id: "bot-a".into()
                 }
             );
-            assert_eq!(draft.expected_revision, Some(9));
-            assert_eq!(draft.intent, InputIntent::Continue);
-            assert_eq!(draft.text, "针对 Beta 的补充");
+            assert_eq!(draft.expected_revision, None);
+            assert_eq!(draft.intent, InputIntent::NewTask);
+            assert_eq!(draft.text, "新任务：针对 Beta 的补充");
         }
         _ => panic!("wrong native action"),
     }
     assert_eq!(
         h.view
             .read_with(cx, |view, cx| view.composer.read(cx).value().to_string()),
-        "针对 Beta 的补充",
+        "新任务：针对 Beta 的补充",
         "editor must retain input until durable storage acknowledges it"
     );
 }
 #[gpui_kit::test]
-fn an_unselected_non_main_target_does_not_submit(cx: &mut TestAppContext) {
+fn chat_always_submits_to_the_open_bot_without_target_selection(cx: &mut TestAppContext) {
     let mut h = open(cx, Route::Chat("chat-a".into()), fixture());
-    h.view.update(cx, |view, cx| {
-        view.target_kind = 1;
-        view.selected_target = None;
-        cx.notify();
-    });
-    enter_message(&h, cx, "不要发给第一个任务");
+    enter_message(&h, cx, "补充当前工作");
     click(&h, cx, "send");
-    assert!(h.commands.try_recv().is_err());
+    let (_, command) = scoped(h.commands.try_recv().expect("fixed target input"));
+    let Command::Input {
+        conversation_id,
+        draft,
+        ..
+    } = command
+    else {
+        panic!("wrong command")
+    };
+    assert_eq!(conversation_id, "chat-a");
     assert_eq!(
-        h.view
-            .read_with(cx, |view, _| view.notice.clone())
-            .as_deref(),
-        Some("请明确选择消息目标。")
+        draft.target,
+        InputTarget::BotMain {
+            bot_id: "bot-a".into()
+        }
+    );
+    assert_eq!(draft.intent, InputIntent::Continue);
+}
+
+#[gpui_kit::test]
+fn activity_unanswered_actions_use_signed_client_commands(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.conversation = Arc::new(Conversation {
+        scheduler: ui::Scheduler {
+            unanswered: vec!["message-1".into()],
+            ..Default::default()
+        },
+        ..(*snapshot.conversation).clone()
+    });
+    let mut h = open(cx, Route::Chat("chat-a".into()), snapshot);
+    click(&h, cx, "chat-activity");
+    click(&h, cx, "dismiss-unanswered");
+    let (_, command) = scoped(h.commands.try_recv().expect("dismiss unanswered command"));
+    assert!(
+        matches!(command, Command::Unanswered { conversation_id, message_ids, action: vibeface_client::UnansweredAction::Dismiss } if conversation_id == "chat-a" && message_ids == vec!["message-1"])
     );
 }
 #[gpui_kit::test]
@@ -620,7 +729,8 @@ fn stale_critical_events_cannot_clear_a_newer_draft_or_copy_an_old_profile_secre
                         intent: InputIntent::Continue,
                         text: "当前档案尚未保存的文字".into(),
                         attachments: vec![],
-                        expected_revision: None
+                        expected_revision: None,
+                        quotes: None,
                     }
                 }))
             })
@@ -975,32 +1085,24 @@ fn assert_text(h: &Harness, cx: &TestAppContext, expected: &str) {
 }
 
 #[gpui_kit::test]
-fn stored_input_keeps_text_when_target_changes_or_text_changes_back(cx: &mut TestAppContext) {
-    let mut snapshot = fixture();
-    snapshot.tasks = vec![ui::Task {
-        task_id: "task-b".into(),
-        owner_bot: "bot-b".into(),
-        title: "Beta task".into(),
-        revision: 9,
-        ..Default::default()
-    }];
-    let mut h = open(cx, Route::Chat("chat-a".into()), snapshot);
+fn stored_input_keeps_text_when_prompt_intent_changes_or_text_changes_back(
+    cx: &mut TestAppContext,
+) {
+    let mut h = open(cx, Route::Chat("chat-a".into()), fixture());
     enter_message(&h, cx, "original text");
     click(&h, cx, "send");
     let ack = next_composer_ack(&mut h);
-    click(&h, cx, "target-1");
-    click(&h, cx, "target-choice-0");
     acknowledge(&h, cx, ack);
-    assert_text(&h, cx, "original text");
+    assert_text(&h, cx, "");
     assert!(!h.view.read_with(cx, |view, _| view.sending));
-    enter_message(&h, cx, "same text");
+    enter_message(&h, cx, "新任务：same text");
     click(&h, cx, "send");
     let ack = next_composer_ack(&mut h);
-    assert_eq!(ack.conversation_id, "chat-b");
-    edit_message(&h, cx, "edited text");
-    edit_message(&h, cx, "same text");
+    assert_eq!(ack.conversation_id, "chat-a");
+    edit_message(&h, cx, "新任务：edited text");
+    edit_message(&h, cx, "新任务：same text");
     acknowledge(&h, cx, ack);
-    assert_text(&h, cx, "same text");
+    assert_text(&h, cx, "新任务：same text");
 }
 
 #[gpui_kit::test]
@@ -1234,6 +1336,7 @@ fn form_password_controls_stay_masked_single_line(cx: &mut TestAppContext) {
                 (Editor::CreateNetwork, vec!["unlock_password", "password"]),
                 (Editor::Recovery, vec!["unlock_password", "password"]),
                 (Editor::Provider, vec!["env"]),
+                (Editor::OpencodeEndpoint, vec!["api_key"]),
                 (Editor::Triage, vec!["webhook_secret"]),
             ] {
                 let initial = keys
@@ -2075,4 +2178,202 @@ fn critical_events_are_drained_after_snapshot_sender_closes(cx: &mut TestAppCont
         assert!(!view.sending);
         assert_eq!(view.composer.read(cx).value().as_str(), "");
     });
+}
+
+#[gpui_kit::test]
+fn opencode_custom_endpoint_form_matches_web_and_clears_secret_on_submit(cx: &mut TestAppContext) {
+    use views::backend::SettingsKind;
+    use views::forms::{Editor, FieldControl};
+
+    let mut snap = fixture();
+    snap.can_configure = true;
+    let mut h = open(cx, Route::Devices, snap);
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "provider-opencode-endpoint");
+    let (_, command) = scoped(h.commands.try_recv().expect("open opencode endpoint"));
+    assert!(matches!(
+        command,
+        Command::EditSettings(SettingsKind::OpencodeEndpoint)
+    ));
+
+    h.events
+        .try_send(Event::Scoped {
+            generation: 7,
+            profile_id: None,
+            event: Box::new(Event::EditForm {
+                editor: Editor::OpencodeEndpoint,
+                values: std::collections::BTreeMap::from([
+                    ("device_id", "node-a".into()),
+                    ("_endpoint_configured", "true".into()),
+                    ("_endpoint_has_api_key", "true".into()),
+                    ("protocol", "openai_compatible".into()),
+                    ("base_url", "http://127.0.0.1:11434/v1".into()),
+                    ("models", "qwen3\nllama3".into()),
+                ]),
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    h.window
+        .update(cx, |_, window, cx| {
+            let token_state = h.view.read_with(cx, |view, cx| {
+                let form = view.form.as_ref().expect("opencode endpoint form");
+                let labels: Vec<&str> = form.fields.iter().map(|field| field.label).collect();
+                assert_eq!(labels, vec!["Base URL", "API Token", "模型"]);
+                let token_field = form
+                    .fields
+                    .iter()
+                    .find(|field| field.key == "api_key")
+                    .unwrap();
+                let FieldControl::SingleLine(state) = &token_field.control else {
+                    panic!("api_key must be single-line masked");
+                };
+                assert!(state.read(cx).presentation().is_masked());
+                assert_eq!(state.read(cx).value(), "");
+                state.clone()
+            });
+            token_state.update(cx, |state, cx| {
+                state.set_value("sk-ephemeral-secret", window, cx);
+            });
+        })
+        .unwrap();
+
+    click(&h, cx, "opencode-protocol-anthropic");
+    click(&h, cx, "save-form");
+    let (_, save_cmd) = scoped(h.commands.try_recv().expect("save opencode endpoint"));
+    match save_cmd {
+        Command::Save {
+            editor: Editor::OpencodeEndpoint,
+            values,
+            ..
+        } => {
+            assert_eq!(values["protocol"], "anthropic");
+            assert_eq!(values["base_url"], "http://127.0.0.1:11434/v1");
+            assert_eq!(values["api_key"], "sk-ephemeral-secret");
+            assert_eq!(values["models"], "qwen3\nllama3");
+        }
+        _ => panic!("expected OpencodeEndpoint save command"),
+    }
+    h.view.read_with(cx, |view, cx| {
+        let form = view.form.as_ref().unwrap();
+        assert_eq!(
+            form.values(cx)["api_key"],
+            "",
+            "token input must clear immediately after submit"
+        );
+    });
+
+    // Simulate backend clearing pending and test two-step delete confirmation.
+    h.view.update(cx, |view, cx| {
+        view.form_pending = false;
+        cx.notify();
+    });
+    click(&h, cx, "opencode-endpoint-delete");
+    click(&h, cx, "opencode-endpoint-delete-confirm");
+    let (_, delete_cmd) = scoped(h.commands.try_recv().expect("delete opencode endpoint"));
+    match delete_cmd {
+        Command::Save {
+            editor: Editor::OpencodeEndpoint,
+            values,
+            ..
+        } => {
+            assert_eq!(
+                values.get("_delete_endpoint").map(String::as_str),
+                Some("true")
+            );
+            assert!(!values.contains_key("api_key"));
+        }
+        _ => panic!("expected OpencodeEndpoint delete command"),
+    }
+}
+
+#[gpui_kit::test]
+fn logs_route_renders_web_titles_filters_repeat_counts_and_raw_rpc_cause(cx: &mut TestAppContext) {
+    use views::log_entries::{LogLevel, LogQuery, LogRecord, LogSource};
+
+    let mut snap = fixture();
+    snap.can_configure = true;
+    let mut h = open(cx, Route::Logs, snap);
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(1800.)),
+    );
+
+    click(&h, cx, "log-level-error");
+    let (_, cmd) = scoped(h.commands.try_recv().expect("level filter read"));
+    match cmd {
+        Command::ReadLogs { query } => assert_eq!(query.level, Some(LogLevel::Error)),
+        _ => panic!("expected ReadLogs command"),
+    }
+
+    click(&h, cx, "log-source-desktop");
+    let (_, cmd) = scoped(h.commands.try_recv().expect("source filter read"));
+    match cmd {
+        Command::ReadLogs { query } => assert_eq!(query.sources, vec![LogSource::Desktop]),
+        _ => panic!("expected ReadLogs command"),
+    }
+
+    let mut rpc_fields = serde_json::Map::new();
+    rpc_fields.insert("code".into(), serde_json::json!("not_found"));
+    rpc_fields.insert("cause".into(), serde_json::json!("work not found"));
+    let mut repeated_fields = serde_json::Map::new();
+    repeated_fields.insert("repeated".into(), serde_json::json!(4));
+
+    h.events
+        .try_send(Event::Scoped {
+            generation: 7,
+            profile_id: None,
+            event: Box::new(Event::Logs {
+                records: vec![
+                    LogRecord {
+                        ts_ms: 1_794_564_309_000,
+                        level: LogLevel::Warn,
+                        source: LogSource::Web,
+                        event: "web.rpc_failed".into(),
+                        message: "找不到这个任务，可能还在同步。".into(),
+                        conversation_id: Some("chat-a".into()),
+                        work_id: None,
+                        thread_id: None,
+                        fields: Some(rpc_fields),
+                    },
+                    LogRecord {
+                        ts_ms: 1_794_564_300_000,
+                        level: LogLevel::Warn,
+                        source: LogSource::Node,
+                        event: "net.accept_failed".into(),
+                        message: "eof".into(),
+                        conversation_id: None,
+                        work_id: None,
+                        thread_id: None,
+                        fields: Some(repeated_fields),
+                    },
+                ],
+                query: LogQuery::default(),
+            }),
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    click(&h, cx, "log-toggle-0");
+    click(&h, cx, "log-tech-toggle-0");
+    click(&h, cx, "log-copy-0");
+    h.view.read_with(cx, |view, _| {
+        assert_eq!(view.log_view.open, Some(0));
+        assert_eq!(view.log_view.technical_open, Some(0));
+        assert_eq!(view.notice.as_deref(), Some("已复制这条记录"));
+    });
+
+    click(&h, cx, "log-copy-chat-0");
+    let (_, copy_cmd) = scoped(h.commands.try_recv().expect("copy chat logs"));
+    match copy_cmd {
+        Command::CopyLogs { query, what } => {
+            assert_eq!(query.conversation_id.as_deref(), Some("chat-a"));
+            assert_eq!(what, "对话");
+        }
+        _ => panic!("expected CopyLogs command"),
+    }
 }

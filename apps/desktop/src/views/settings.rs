@@ -3,7 +3,10 @@ use crate::{
     ui::*,
     views::{
         backend::{Command, HostAction, IdentityAction, SettingsKind},
-        forms::Editor,
+        forms::{
+            Editor, FieldControl, Form, OPENCODE_PROTOCOLS, opencode_model_hint,
+            opencode_protocol_eq, parse_opencode_models,
+        },
     },
 };
 use gpui_kit::{
@@ -11,6 +14,7 @@ use gpui_kit::{
     component::{
         Disableable,
         button::{Button, ButtonVariants},
+        input::{Input, Textarea},
     },
     *,
 };
@@ -192,33 +196,41 @@ impl Desktop {
             (vibeface_client::Provider::Opencode, "OpenCode"),
             (vibeface_client::Provider::Antigravity, "Antigravity"),
         ] {
-            page = page.child(
-                self.row(label, "读取就绪状态与可用模型后再配置。")
-                    .child(self.button(
-                        SharedString::from(format!("provider-edit-{label}")),
-                        "编辑配置",
-                        Command::EditSettings(SettingsKind::Provider(provider.clone())),
-                        cx,
-                    ))
-                    .child(self.button(
-                        SharedString::from(format!("provider-models-{label}")),
-                        "读取模型",
-                        Command::ProviderRead {
-                            provider: provider.clone(),
-                            probe: false,
-                        },
-                        cx,
-                    ))
-                    .child(self.button(
-                        SharedString::from(format!("provider-probe-{label}")),
-                        "探测可用性",
-                        Command::ProviderRead {
-                            provider,
-                            probe: true,
-                        },
-                        cx,
-                    )),
-            );
+            let mut row = self
+                .row(label, "读取就绪状态与可用模型后再配置。")
+                .child(self.button(
+                    SharedString::from(format!("provider-edit-{label}")),
+                    "编辑配置",
+                    Command::EditSettings(SettingsKind::Provider(provider.clone())),
+                    cx,
+                ))
+                .child(self.button(
+                    SharedString::from(format!("provider-models-{label}")),
+                    "读取模型",
+                    Command::ProviderRead {
+                        provider: provider.clone(),
+                        probe: false,
+                    },
+                    cx,
+                ))
+                .child(self.button(
+                    SharedString::from(format!("provider-probe-{label}")),
+                    "探测可用性",
+                    Command::ProviderRead {
+                        provider: provider.clone(),
+                        probe: true,
+                    },
+                    cx,
+                ));
+            if matches!(provider, vibeface_client::Provider::Opencode) {
+                row = row.child(self.button(
+                    "provider-opencode-endpoint",
+                    "自定义模型服务",
+                    Command::EditSettings(SettingsKind::OpencodeEndpoint),
+                    cx,
+                ));
+            }
+            page = page.child(row);
         }
         for token in &self.snapshot.decision_tokens {
             page = page.child(
@@ -423,16 +435,22 @@ impl Desktop {
                 }
             }
         }
-        page.child(self.nav("onboard-node", "管理本机 Node", Route::Node, cx))
-            .child(self.open_editor(
-                "connect-editor",
-                "连接其它 Node 或读取离线档案",
-                Editor::Connect,
-                BTreeMap::new(),
-                cx,
-            ))
-            .child(self.nav("onboard-join", "加入或恢复个人网络", Route::Join, cx))
-            .into_any_element()
+        page.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(self.nav("onboard-node", "管理本机 Node", Route::Node, cx))
+                .child(self.open_editor(
+                    "connect-editor",
+                    "连接其它 Node 或读取离线档案",
+                    Editor::Connect,
+                    BTreeMap::new(),
+                    cx,
+                ))
+                .child(self.nav("onboard-join", "加入或恢复个人网络", Route::Join, cx)),
+        )
+        .into_any_element()
     }
 
     fn connect_local_button(
@@ -461,8 +479,8 @@ impl Desktop {
             .host
             .as_ref()
             .is_some_and(|host| matches!(host.runtime, crate::host::RuntimeState::Ready));
-        let mut page = self
-            .page()
+        let mut actions = div().flex().flex_wrap().gap_2();
+        actions = actions
             .child(self.button(
                 "owner-node-settings",
                 "管理所选本机Node配置",
@@ -518,11 +536,11 @@ impl Desktop {
                 "忘记选择，保留数据",
                 Command::Host(HostAction::ClearSelection),
                 cx,
-            ));
-        page = page
+            ))
             .child(
                 Button::new("remember-node-directory")
                     .label("选择已有Node数据目录")
+                    .w_auto()
                     .on_click(cx.listener(|this, _, _, cx| this.choose_node_directory(cx))),
             )
             .child(
@@ -536,6 +554,7 @@ impl Desktop {
                 )
                 .disabled(!runtime_ready),
             );
+        let mut page = self.page().child(actions);
         if let Some(host) = &self.host {
             if let Some(exit) = host.last_owned_exit {
                 page = page.child(self.row("最近自有Node退出码", exit.to_string()));
@@ -656,38 +675,50 @@ impl Desktop {
                         ),
                     )
                     .child(
-                        self.button(
-                            SharedString::from(format!("select-{}", node.device_id)),
-                            "连接此 Node",
-                            Command::Host(HostAction::Connect(node.identity())),
-                            cx,
-                        )
-                        .disabled(selected || node.status != crate::host::NodeStatus::Running),
-                    )
-                    .child(
-                        self.button(
-                            SharedString::from(format!("start-candidate-{}", node.device_id)),
-                            if cli_managed {
-                                "启动已有后台 Node"
-                            } else {
-                                "启动此 Node"
-                            },
-                            Command::Host(HostAction::StartCandidate(node.clone())),
-                            cx,
-                        )
-                        .disabled(
-                            host.attach_only
-                                || node.status != crate::host::NodeStatus::Stopped
-                                || if cli_managed {
-                                    node.user_service_cli.is_none()
-                                } else {
-                                    !runtime_ready
-                                },
-                        ),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                self.button(
+                                    SharedString::from(format!("select-{}", node.device_id)),
+                                    "连接此 Node",
+                                    Command::Host(HostAction::Connect(node.identity())),
+                                    cx,
+                                )
+                                .disabled(
+                                    selected || node.status != crate::host::NodeStatus::Running,
+                                ),
+                            )
+                            .child(
+                                self.button(
+                                    SharedString::from(format!(
+                                        "start-candidate-{}",
+                                        node.device_id
+                                    )),
+                                    if cli_managed {
+                                        "启动已有后台 Node"
+                                    } else {
+                                        "启动此 Node"
+                                    },
+                                    Command::Host(HostAction::StartCandidate(node.clone())),
+                                    cx,
+                                )
+                                .disabled(
+                                    host.attach_only
+                                        || node.status != crate::host::NodeStatus::Stopped
+                                        || if cli_managed {
+                                            node.user_service_cli.is_none()
+                                        } else {
+                                            !runtime_ready
+                                        },
+                                ),
+                            ),
                     ),
                 );
             }
         }
+        let mut owner_settings = div().flex().flex_wrap().gap_2();
         for (provider, label) in [
             (vibeface_client::Provider::Codex, "Codex"),
             (vibeface_client::Provider::Cursor, "Cursor"),
@@ -696,14 +727,23 @@ impl Desktop {
             (vibeface_client::Provider::Opencode, "OpenCode"),
             (vibeface_client::Provider::Antigravity, "Antigravity"),
         ] {
-            page = page.child(self.button(
+            let is_opencode = matches!(provider, vibeface_client::Provider::Opencode);
+            owner_settings = owner_settings.child(self.button(
                 SharedString::from(format!("owner-provider-{label}")),
                 format!("管理本机{label}配置"),
                 Command::EditOwnerSettings(SettingsKind::Provider(provider)),
                 cx,
             ));
+            if is_opencode {
+                owner_settings = owner_settings.child(self.button(
+                    "owner-provider-opencode-endpoint",
+                    "管理本机OpenCode自定义模型服务",
+                    Command::EditOwnerSettings(SettingsKind::OpencodeEndpoint),
+                    cx,
+                ));
+            }
         }
-        page = page
+        owner_settings = owner_settings
             .child(self.button(
                 "owner-triage",
                 "管理本机triage与Webhook",
@@ -716,6 +756,8 @@ impl Desktop {
                 Command::EditOwnerSettings(SettingsKind::Relay),
                 cx,
             ));
+        page = page.child(owner_settings);
+        let mut service_actions = div().flex().flex_wrap().gap_2();
         for (label, action) in [
             ("安装后台服务", crate::host::BackgroundAction::Install),
             ("启动后台服务", crate::host::BackgroundAction::Start),
@@ -753,7 +795,7 @@ impl Desktop {
                         }
                         crate::host::BackgroundAction::Status => true,
                     });
-            page = page.child(
+            service_actions = service_actions.child(
                 self.button(
                     label,
                     label,
@@ -763,7 +805,7 @@ impl Desktop {
                 .disabled(!enabled || self.host.as_ref().is_some_and(|host| host.attach_only)),
             );
         }
-        page.into_any_element()
+        page.child(service_actions).into_any_element()
     }
     pub(crate) fn transfers(&self, cx: &mut Context<Self>) -> AnyElement {
         let d = &self.snapshot.delivery;
@@ -1242,6 +1284,192 @@ impl Desktop {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn render_opencode_endpoint_form(
+        &self,
+        form: &Form,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let can_configure = if form.owner_node_id.is_some() {
+            self.snapshot.can_configure_owner
+        } else {
+            self.snapshot.can_configure
+        };
+        let working = self.form_pending || !can_configure;
+        let field_value = |key: &str| {
+            form.fields
+                .iter()
+                .find(|field| field.key == key)
+                .map(|field| match &field.control {
+                    FieldControl::SingleLine(state) => state.read(cx).value().to_string(),
+                    FieldControl::MultiLine(state) => state.read(cx).value().to_string(),
+                })
+                .unwrap_or_default()
+        };
+        let base_url = field_value("base_url");
+        let token = field_value("api_key");
+        let models_text = field_value("models");
+        let models = parse_opencode_models(&models_text);
+        let hint = opencode_model_hint(&models);
+        let endpoint = form.opencode_endpoint.as_ref();
+        let dirty =
+            endpoint.is_some_and(|endpoint| endpoint.is_dirty(&base_url, &models_text, &token));
+        let can_save =
+            endpoint.is_some_and(|endpoint| endpoint.can_save(&base_url, &models_text, &token));
+        let configured = endpoint.is_some_and(|endpoint| endpoint.configured);
+        let deleting = endpoint.is_some_and(|endpoint| endpoint.deleting);
+
+        let mut protocol_row = div().flex().flex_wrap().gap_2();
+        for (protocol, key, label) in OPENCODE_PROTOCOLS {
+            let selected = endpoint
+                .is_some_and(|endpoint| opencode_protocol_eq(&endpoint.protocol, &protocol));
+            let next_protocol = protocol.clone();
+            let mut button = Button::new(SharedString::from(format!("opencode-protocol-{key}")))
+                .label(label)
+                .disabled(working)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.form
+                        && let Some(endpoint) = &mut form.opencode_endpoint
+                    {
+                        endpoint.protocol = next_protocol.clone();
+                        cx.notify();
+                    }
+                }));
+            if selected {
+                button = button.primary();
+            }
+            protocol_row = protocol_row.child(button);
+        }
+
+        let mut page = self
+            .page()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("自定义模型服务"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().child("协议"))
+                    .child(protocol_row),
+            );
+        for field in &form.fields {
+            let input = match &field.control {
+                FieldControl::SingleLine(state) => {
+                    Input::new(state).aria_label(field.label).into_any_element()
+                }
+                FieldControl::MultiLine(state) => Textarea::new(state)
+                    .h(px(100.))
+                    .aria_label(field.label)
+                    .into_any_element(),
+            };
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().child(field.label))
+                    .child(input),
+            );
+        }
+        page = page.child(div().text_sm().text_color(p.muted).child(hint));
+
+        let mut actions = div().flex().flex_wrap().gap_2();
+        if dirty {
+            actions = actions.child(
+                Button::new("save-form")
+                    .label("保存")
+                    .primary()
+                    .disabled(working || !can_save)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx))),
+            );
+        }
+        if configured {
+            if deleting {
+                actions = actions
+                    .child(
+                        Button::new("opencode-endpoint-delete-cancel")
+                            .label("取消")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(form) = &mut this.form
+                                    && let Some(endpoint) = &mut form.opencode_endpoint
+                                {
+                                    endpoint.deleting = false;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("opencode-endpoint-delete-confirm")
+                            .label("删除")
+                            .danger()
+                            .disabled(working)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.delete_opencode_endpoint(window, cx)
+                            })),
+                    );
+            } else {
+                actions = actions.child(
+                    Button::new("opencode-endpoint-delete")
+                        .label("删除")
+                        .ghost()
+                        .disabled(working)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(form) = &mut this.form
+                                && let Some(endpoint) = &mut form.opencode_endpoint
+                            {
+                                endpoint.deleting = true;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
+        if !deleting {
+            actions = actions.child(Button::new("cancel-form").label("取消").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.form = None;
+                    cx.notify();
+                }),
+            ));
+        }
+        page.child(actions).into_any_element()
+    }
+
+    pub(crate) fn delete_opencode_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form_pending {
+            return;
+        }
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        if form.generation != self.snapshot.generation {
+            self.notice =
+                Some("连接已切换，原表单保留在这里供你核对。请从当前页面重新打开后提交。".into());
+            cx.notify();
+            return;
+        }
+        if let Some(endpoint) = &mut form.opencode_endpoint {
+            endpoint.deleting = false;
+        }
+        let mut values = form.values(cx);
+        values.remove("api_key");
+        values.insert("_delete_endpoint".into(), "true".into());
+        let conversation_id = self.conversation_id();
+        self.form_pending = true;
+        self.enqueue_form(
+            Editor::OpencodeEndpoint,
+            values,
+            conversation_id,
+            window,
+            cx,
+        );
     }
 }
 

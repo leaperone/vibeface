@@ -1,8 +1,150 @@
+use anyhow::{Result, ensure};
 use gpui_kit::{
     component::input::{Input, InputState, Textarea, TextareaState},
     *,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use vibeface_client::{OpencodeEndpoint, OpencodeProtocol, SecretChange};
+
+pub const OPENCODE_PROTOCOLS: [(OpencodeProtocol, &str, &str); 3] = [
+    (
+        OpencodeProtocol::OpenaiCompatible,
+        "openai_compatible",
+        "OpenAI 兼容",
+    ),
+    (OpencodeProtocol::Anthropic, "anthropic", "Anthropic"),
+    (OpencodeProtocol::Openai, "openai", "OpenAI"),
+];
+
+pub fn opencode_protocol_str(protocol: &OpencodeProtocol) -> &'static str {
+    match protocol {
+        OpencodeProtocol::OpenaiCompatible => "openai_compatible",
+        OpencodeProtocol::Anthropic => "anthropic",
+        OpencodeProtocol::Openai => "openai",
+    }
+}
+
+pub fn opencode_protocol_eq(a: &OpencodeProtocol, b: &OpencodeProtocol) -> bool {
+    opencode_protocol_str(a) == opencode_protocol_str(b)
+}
+
+pub fn parse_opencode_protocol(value: &str) -> Result<OpencodeProtocol> {
+    match value.trim() {
+        "" | "openai_compatible" => Ok(OpencodeProtocol::OpenaiCompatible),
+        "anthropic" => Ok(OpencodeProtocol::Anthropic),
+        "openai" => Ok(OpencodeProtocol::Openai),
+        _ => anyhow::bail!("请求内容不完整或格式不对。"),
+    }
+}
+
+/// Parses models identically to Web `ai-settings.tsx`: split on `,`, `，`, or `\n`, trim,
+/// drop empty entries, and deduplicate while preserving first-seen order.
+pub fn parse_opencode_models(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for raw in text.split([',', '，', '\n']) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            models.push(trimmed.to_owned());
+        }
+    }
+    models
+}
+
+pub fn opencode_model_hint(models: &[String]) -> String {
+    format!(
+        "模型写成 custom/{}",
+        models.first().map(String::as_str).unwrap_or("<模型名>")
+    )
+}
+
+pub fn opencode_token_placeholder(has_api_key: bool) -> &'static str {
+    if has_api_key {
+        "已保存，留空不改"
+    } else {
+        "可留空"
+    }
+}
+
+pub fn validate_opencode_endpoint(
+    protocol: OpencodeProtocol,
+    base_url: &str,
+    models_text: &str,
+    token: &str,
+) -> Result<OpencodeEndpoint> {
+    let base_url = base_url.trim().to_owned();
+    ensure!(
+        !base_url.is_empty() && base_url.len() <= 2048 && !base_url.contains(['{', '}']),
+        "请求内容不完整或格式不对。"
+    );
+    let parsed = reqwest::Url::parse(&base_url)
+        .map_err(|_| anyhow::anyhow!("请求内容不完整或格式不对。"))?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.username().is_empty()
+            && parsed.password().is_none(),
+        "请求内容不完整或格式不对。"
+    );
+    let models = parse_opencode_models(models_text);
+    ensure!(
+        (1..=64).contains(&models.len()),
+        "请求内容不完整或格式不对。"
+    );
+    for model in &models {
+        ensure!(
+            model.chars().count() <= 256
+                && !model.contains(['{', '}'])
+                && !model.chars().any(char::is_control),
+            "请求内容不完整或格式不对。"
+        );
+    }
+    let token = token.trim();
+    let api_key = if token.is_empty() {
+        SecretChange::Keep
+    } else {
+        ensure!(token.len() <= 4096, "内容超过了大小限制。");
+        ensure!(
+            !token.chars().any(|c| {
+                matches!(c, '"' | '\\' | '{' | '}') || c.is_whitespace() || c.is_control()
+            }),
+            "请求内容不完整或格式不对。"
+        );
+        SecretChange::Set(token.to_owned())
+    };
+    Ok(OpencodeEndpoint {
+        protocol,
+        base_url,
+        models,
+        api_key,
+    })
+}
+
+pub struct OpencodeEndpointState {
+    pub protocol: OpencodeProtocol,
+    pub saved_protocol: OpencodeProtocol,
+    pub saved_base_url: String,
+    pub saved_models: Vec<String>,
+    pub configured: bool,
+    pub has_api_key: bool,
+    pub deleting: bool,
+    pub device_id: String,
+}
+
+impl OpencodeEndpointState {
+    pub fn is_dirty(&self, base_url: &str, models_text: &str, token: &str) -> bool {
+        let models = parse_opencode_models(models_text);
+        !token.trim().is_empty()
+            || !opencode_protocol_eq(&self.protocol, &self.saved_protocol)
+            || base_url.trim() != self.saved_base_url
+            || models != self.saved_models
+    }
+
+    pub fn can_save(&self, base_url: &str, models_text: &str, token: &str) -> bool {
+        self.is_dirty(base_url, models_text, token)
+            && !base_url.trim().is_empty()
+            && !parse_opencode_models(models_text).is_empty()
+    }
+}
 #[derive(Clone, Debug)]
 pub enum Editor {
     Connect,
@@ -16,6 +158,7 @@ pub enum Editor {
     CloseSettings(vibeface_client::SettingsReview),
     CreateTask,
     EditTask(String, u64),
+    CorrectTask(String, u64),
     CreateChannel,
     ChannelPost(String),
     Member(String),
@@ -26,6 +169,7 @@ pub enum Editor {
     AssignTask(String, u64),
     QueuedEdit(vibeface_protocol::workspace::QueuedInput),
     Provider,
+    OpencodeEndpoint,
     DecisionToken,
     NodeSettings,
     Triage,
@@ -81,6 +225,7 @@ pub struct Form {
     delivery_restart_order_id: Option<String>,
     delivery_restart_intent_id: Option<String>,
     delivery_restart_review: Option<String>,
+    pub opencode_endpoint: Option<OpencodeEndpointState>,
 }
 impl Form {
     pub fn new(
@@ -180,7 +325,7 @@ impl Form {
                 ("expected_result", "预期结果", MultiLine),
                 ("dependencies", "依赖任务 ID，逗号分隔", SingleLine),
             ],
-            Editor::EditTask(..) => &[
+            Editor::EditTask(..) | Editor::CorrectTask(..) => &[
                 ("request", "任务要求", MultiLine),
                 ("expected_result", "预期结果", MultiLine),
                 ("dependencies", "依赖任务 ID，逗号分隔", SingleLine),
@@ -232,6 +377,11 @@ impl Form {
                 ),
                 ("socket", "App Server 套接字路径", SingleLine),
                 ("env", "环境变量，每行 NAME=value", Password),
+            ],
+            Editor::OpencodeEndpoint => &[
+                ("base_url", "Base URL", SingleLine),
+                ("api_key", "API Token", Password),
+                ("models", "模型", MultiLine),
             ],
             Editor::Logs => &[
                 ("search", "搜索日志", SingleLine),
@@ -305,19 +455,54 @@ impl Form {
             ],
             Editor::Answer(..) => &[("text", "回复内容", MultiLine)],
         };
+        let opencode_endpoint = matches!(&editor, Editor::OpencodeEndpoint).then(|| {
+            let saved_protocol = values
+                .get("protocol")
+                .and_then(|value| parse_opencode_protocol(value).ok())
+                .unwrap_or(OpencodeProtocol::OpenaiCompatible);
+            let saved_base_url = values
+                .get("base_url")
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default();
+            let saved_models = values
+                .get("models")
+                .map(|value| parse_opencode_models(value))
+                .unwrap_or_default();
+            OpencodeEndpointState {
+                protocol: saved_protocol.clone(),
+                saved_protocol,
+                saved_base_url,
+                saved_models,
+                configured: values.get("_endpoint_configured").map(String::as_str) == Some("true"),
+                has_api_key: values.get("_endpoint_has_api_key").map(String::as_str)
+                    == Some("true"),
+                deleting: false,
+                device_id: values.get("device_id").cloned().unwrap_or_default(),
+            }
+        });
         let fields = specs
             .iter()
             .map(|&(key, label, kind)| {
+                let placeholder = if matches!(&editor, Editor::OpencodeEndpoint) && key == "api_key"
+                {
+                    opencode_token_placeholder(
+                        opencode_endpoint
+                            .as_ref()
+                            .is_some_and(|endpoint| endpoint.has_api_key),
+                    )
+                } else {
+                    label
+                };
                 let control = match kind {
                     FieldKind::SingleLine | FieldKind::Password => {
                         FieldControl::SingleLine(cx.new(|cx| {
                             InputState::new(window, cx)
-                                .placeholder(label)
+                                .placeholder(placeholder)
                                 .masked(matches!(kind, FieldKind::Password))
                         }))
                     }
                     FieldKind::MultiLine => FieldControl::MultiLine(
-                        cx.new(|cx| TextareaState::new(window, cx).placeholder(label)),
+                        cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder)),
                     ),
                 };
                 if let Some(value) = values.get(key) {
@@ -360,6 +545,7 @@ impl Form {
             } else {
                 None
             },
+            opencode_endpoint,
             editor,
             fields,
         }
@@ -399,6 +585,15 @@ impl Form {
         }
         if let Some(review) = &self.delivery_restart_review {
             values.insert("_restart_review".into(), review.clone());
+        }
+        if let Some(endpoint) = &self.opencode_endpoint {
+            values.insert(
+                "protocol".into(),
+                opencode_protocol_str(&endpoint.protocol).into(),
+            );
+            if !endpoint.device_id.is_empty() {
+                values.insert("device_id".into(), endpoint.device_id.clone());
+            }
         }
         values
     }
@@ -447,11 +642,125 @@ impl Editor {
         matches!(
             self,
             Self::Provider
+                | Self::OpencodeEndpoint
                 | Self::DecisionToken
                 | Self::NodeSettings
                 | Self::Triage
                 | Self::Relay
                 | Self::Logs
         )
+    }
+}
+
+#[cfg(test)]
+mod opencode_endpoint_tests {
+    use super::{
+        OpencodeEndpointState, opencode_model_hint, opencode_token_placeholder,
+        parse_opencode_models, validate_opencode_endpoint,
+    };
+    use vibeface_client::{OpencodeProtocol, SecretChange};
+
+    #[test]
+    fn model_parsing_splits_commas_and_newlines_and_deduplicates_in_order() {
+        assert_eq!(
+            parse_opencode_models(" qwen3, llama3，qwen3\n  mistral \r\n , "),
+            vec!["qwen3", "llama3", "mistral"]
+        );
+        assert_eq!(opencode_model_hint(&[]), "模型写成 custom/<模型名>");
+        assert_eq!(
+            opencode_model_hint(&["qwen3".into(), "llama3".into()]),
+            "模型写成 custom/qwen3"
+        );
+        assert_eq!(opencode_token_placeholder(false), "可留空");
+        assert_eq!(opencode_token_placeholder(true), "已保存，留空不改");
+    }
+
+    #[test]
+    fn validation_enforces_url_models_and_secret_token_constraints() {
+        let ok = validate_opencode_endpoint(
+            OpencodeProtocol::OpenaiCompatible,
+            " http://127.0.0.1:11434/v1 ",
+            "qwen3\nllama3",
+            "   ",
+        )
+        .unwrap();
+        assert_eq!(ok.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(ok.models, vec!["qwen3", "llama3"]);
+        assert!(matches!(ok.api_key, SecretChange::Keep));
+
+        let with_token = validate_opencode_endpoint(
+            OpencodeProtocol::Anthropic,
+            "https://api.example.com/v1",
+            "claude-proxy",
+            " sk-test-token ",
+        )
+        .unwrap();
+        assert!(matches!(
+            with_token.api_key,
+            SecretChange::Set(ref value) if value == "sk-test-token"
+        ));
+
+        for bad_url in [
+            "",
+            "ftp://example.com/v1",
+            "https://user:pass@example.com/v1",
+            "https://example.com/{env:SECRET}",
+        ] {
+            assert!(
+                validate_opencode_endpoint(OpencodeProtocol::Openai, bad_url, "gpt-4.1", "",)
+                    .is_err(),
+                "expected invalid url: {bad_url}"
+            );
+        }
+
+        assert!(
+            validate_opencode_endpoint(
+                OpencodeProtocol::Openai,
+                "https://api.example.com/v1",
+                " , \n ",
+                "",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_opencode_endpoint(
+                OpencodeProtocol::Openai,
+                "https://api.example.com/v1",
+                "bad{model}",
+                "",
+            )
+            .is_err()
+        );
+
+        for bad_token in ["has space", "has\"quote", "has\\slash", "has{brace}"] {
+            assert!(
+                validate_opencode_endpoint(
+                    OpencodeProtocol::Openai,
+                    "https://api.example.com/v1",
+                    "gpt-4.1",
+                    bad_token,
+                )
+                .is_err(),
+                "expected invalid token"
+            );
+        }
+    }
+
+    #[test]
+    fn dirty_detection_ignores_whitespace_only_token() {
+        let state = OpencodeEndpointState {
+            protocol: OpencodeProtocol::OpenaiCompatible,
+            saved_protocol: OpencodeProtocol::OpenaiCompatible,
+            saved_base_url: "http://127.0.0.1:11434/v1".into(),
+            saved_models: vec!["qwen3".into()],
+            configured: true,
+            has_api_key: true,
+            deleting: false,
+            device_id: "node-1".into(),
+        };
+        assert!(!state.is_dirty("http://127.0.0.1:11434/v1", "qwen3", "   \t  "));
+        assert!(!state.can_save("http://127.0.0.1:11434/v1", "qwen3", "   "));
+        assert!(state.can_save("http://127.0.0.1:11434/v1", "qwen3", "new-token"));
+        assert!(!state.can_save("http://127.0.0.1:11434/v1", "  ", "new-token"));
     }
 }

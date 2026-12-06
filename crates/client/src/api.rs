@@ -1,11 +1,12 @@
 pub use crate::outbox::{OperationSnapshot, OperationState};
+use crate::replay::{Replay, ReplayState};
 use crate::{
     ClientKey, Connection, Endpoint,
-    outbox::{Operation, Outbox, Reconciliation},
+    outbox::{InputExtras, Operation, Outbox, Reconciliation},
     wire::*,
     write_gate::{AtomicWriteGate, WriteGate, WriteGateGeneration, WriteGates},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,34 @@ pub use vibeface_protocol::delivery::{
     DeliveryPrepare, DeliveryRead, DeliveryWireAction,
 };
 use vibeface_protocol::empty_operation;
+
+struct ClaimGuard {
+    outbox: Arc<Mutex<Outbox>>,
+    id: String,
+    armed: bool,
+}
+
+impl ClaimGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let result = self
+            .outbox
+            .lock()
+            .map_err(|_| anyhow::anyhow!("outbox lock poisoned"))
+            .and_then(|mut db| db.release_claim(&self.id));
+        if let Err(error) = result {
+            eprintln!("client claim release failed for {}: {error}", self.id);
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -67,6 +96,11 @@ pub enum ReadRequest {
     Questions,
     #[serde(deserialize_with = "empty_operation")]
     Notifications,
+    NotificationRecord {
+        notification_id: String,
+        conversation_id: String,
+        target: InputTarget,
+    },
     #[serde(deserialize_with = "empty_operation")]
     RelaySettings,
     #[serde(deserialize_with = "empty_operation")]
@@ -101,6 +135,114 @@ pub enum ReadRequest {
         offset: u64,
     },
     Delivery(DeliveryRead),
+}
+
+/// Validates the precise notification read returned by the Node.
+/// The response is kept as JSON so platform clients can decode their own record views.
+pub fn parse_notification_record(
+    value: Value,
+    expected_notification_id: &str,
+    expected_conversation_id: &str,
+    expected_target: &InputTarget,
+) -> Result<Value> {
+    let expected_target = serde_json::to_value(expected_target)?;
+    let notifications = value
+        .get("notifications")
+        .and_then(Value::as_array)
+        .context("notification response has no notifications")?;
+    let notification = notifications
+        .iter()
+        .find(|item| {
+            item.get("notification_id").and_then(Value::as_str) == Some(expected_notification_id)
+                && item.get("conversation_id").and_then(Value::as_str)
+                    == Some(expected_conversation_id)
+        })
+        .context("original notification is not available")?;
+    ensure!(
+        notification.get("target") == Some(&expected_target),
+        "original notification target changed"
+    );
+    let record = value
+        .get("record")
+        .context("notification record is missing")?;
+    match record.get("kind").and_then(Value::as_str) {
+        Some("question") => {
+            let question = record
+                .get("question")
+                .context("notification question is missing")?;
+            ensure!(
+                question.get("conversation_id").and_then(Value::as_str)
+                    == Some(expected_conversation_id),
+                "original question belongs to another conversation"
+            );
+            ensure!(
+                question.get("target") == Some(&expected_target),
+                "original question target changed"
+            );
+            let question_id = question
+                .get("question_id")
+                .and_then(Value::as_str)
+                .context("original question ID is missing")?;
+            ensure!(
+                question.get("text").and_then(Value::as_str).is_some(),
+                "original question text is missing"
+            );
+            ensure!(
+                question
+                    .get("created_at_ms")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|value| value >= 0),
+                "original question timestamp is invalid"
+            );
+            ensure!(
+                question.get("choices").and_then(Value::as_array).is_some(),
+                "original question choices are missing"
+            );
+            ensure!(
+                notification.get("focus").and_then(Value::as_str)
+                    == Some(&format!("question:{question_id}")),
+                "original question focus changed"
+            );
+        }
+        Some("message") => {
+            let message = record
+                .get("message")
+                .context("notification message is missing")?;
+            let message_id = message
+                .get("message_id")
+                .and_then(Value::as_str)
+                .context("original message ID is missing")?;
+            ensure!(
+                message.get("role").and_then(Value::as_str).is_some(),
+                "original message role is missing"
+            );
+            ensure!(
+                message.get("text").and_then(Value::as_str).is_some(),
+                "original message text is missing"
+            );
+            ensure!(
+                message.get("event_hash").and_then(Value::as_str).is_some(),
+                "original message event hash is missing"
+            );
+            ensure!(
+                message
+                    .get("created_at_ms")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|value| value >= 0),
+                "original message timestamp is invalid"
+            );
+            ensure!(
+                record.get("target") == Some(&expected_target),
+                "original message target changed"
+            );
+            ensure!(
+                notification.get("focus").and_then(Value::as_str) == Some(message_id),
+                "original message focus changed"
+            );
+        }
+        _ => bail!("original notification record is unavailable"),
+    }
+    Ok(record.clone())
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -543,7 +685,12 @@ pub struct ClientEvent {
 
 mod policy;
 use policy::ActionPolicy;
+pub mod input;
 mod reader;
+pub use input::{
+    InputDelivery, InputReceipt, InputReceiptStage, InputRejectionCode, PendingInput,
+    parse_input_receipt,
+};
 pub use reader::ClientReader;
 #[cfg(test)]
 mod policy_tests;
@@ -567,13 +714,23 @@ fn decode_workspace_state(value: Value) -> Result<vibeface_protocol::workspace::
 async fn subscribe_connection(
     connection: &Connection,
     network: &str,
-) -> Result<(broadcast::Sender<ClientEvent>, String)> {
-    let (events, _) = broadcast::channel(128);
-    let generation = uuid::Uuid::new_v4().to_string();
+    replay_state: Arc<ReplayState>,
+    events: broadcast::Sender<ClientEvent>,
+    attempt: crate::replay::ReplayAttempt,
+) -> Result<(
+    broadcast::Sender<ClientEvent>,
+    String,
+    crate::replay::ReplayAttempt,
+    Replay,
+    Value,
+)> {
+    let generation_name = uuid::Uuid::new_v4().to_string();
     let mut pushes = connection.subscribe();
     let updates = events.clone();
-    let token = generation.clone();
+    let token = generation_name.clone();
     let event_network = network.to_owned();
+    let push_replay = replay_state.clone();
+    let push_attempt = attempt.clone();
     tokio::spawn(async move {
         loop {
             let payload = match pushes.recv().await {
@@ -588,6 +745,7 @@ async fn subscribe_connection(
                     break;
                 }
             };
+            push_replay.push(&push_attempt, &payload);
             let disconnected = payload["type"] == "disconnected";
             let _ = updates.send(ClientEvent {
                 generation: token.clone(),
@@ -599,8 +757,9 @@ async fn subscribe_connection(
             }
         }
     });
-    connection.call("subscribe", json!({})).await?;
-    Ok((events, generation))
+    let answer = connection.call("subscribe", replay_state.params()).await?;
+    let replay = Replay::parse(&answer["replay"]);
+    Ok((events, generation_name, attempt, replay, answer))
 }
 
 #[derive(Debug)]
@@ -704,6 +863,8 @@ pub struct Client {
     outbox: Arc<Mutex<Outbox>>,
     generations: Arc<ClientGenerations>,
     events: broadcast::Sender<ClientEvent>,
+    initial_events: Arc<Mutex<Option<broadcast::Receiver<ClientEvent>>>>,
+    replay: Arc<ReplayState>,
     generation: String,
     writes: Arc<Semaphore>,
     decision_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
@@ -742,6 +903,7 @@ impl Client {
             Arc::new(Semaphore::new(8)),
             Arc::new(Mutex::new(BTreeMap::new())),
             Arc::new(ClientGenerations::default()),
+            Arc::new(ReplayState::default()),
         )
         .await
     }
@@ -837,7 +999,7 @@ impl Client {
         } else {
             authority
         };
-        let (events, _) = broadcast::channel(128);
+        let (events, receiver) = broadcast::channel(128);
         Ok(Self {
             key,
             connection: Connection::disconnected(),
@@ -849,6 +1011,8 @@ impl Client {
             outbox,
             generations,
             events,
+            initial_events: Arc::new(Mutex::new(Some(receiver))),
+            replay: Arc::new(ReplayState::default()),
             generation: uuid::Uuid::new_v4().to_string(),
             writes,
             decision_tokens,
@@ -884,6 +1048,12 @@ impl Client {
     }
     pub fn is_online(&self) -> bool {
         self.active.load(Ordering::Acquire) && self.connection.is_open()
+    }
+    pub async fn probe(&self) -> crate::connection::ProbeOutcome {
+        if !self.is_online() {
+            return crate::connection::ProbeOutcome::Dead;
+        }
+        self.connection.probe().await
     }
     pub fn target_node(&self) -> &str {
         &self.target
@@ -980,6 +1150,7 @@ impl Client {
             proof,
         })
     }
+    #[allow(clippy::too_many_arguments)]
     async fn attach(
         key: Arc<ClientKey>,
         endpoint: Endpoint,
@@ -988,6 +1159,7 @@ impl Client {
         writes: Arc<Semaphore>,
         decision_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
         generations: Arc<ClientGenerations>,
+        replay_state: Arc<ReplayState>,
     ) -> Result<Self> {
         let AuthenticatedSession {
             connection,
@@ -995,7 +1167,11 @@ impl Client {
             mut proof,
         } = session;
         let network = proof.network_id.clone();
-        let (events, generation) = subscribe_connection(&connection, &network).await?;
+        let (events, receiver) = broadcast::channel(128);
+        let state = replay_state.clone();
+        let attempt = state.reserve();
+        let (events, generation, attempt, replay, answer) =
+            subscribe_connection(&connection, &network, state.clone(), events, attempt).await?;
         let write_state = connection.call("write_state", json!({})).await?;
         let gate = WriteGate::from_response(&write_state)?;
         let write_gate = generations.write_gates.for_target(&proof.target_node)?;
@@ -1004,6 +1180,10 @@ impl Client {
         let cache_gate = write_gate.clone();
         let job = ReadStorageJob::register(generations.read_storage.clone(), outbox.clone());
         tokio::task::spawn_blocking(move || job.cache_profile(&proof, &cache_gate)).await??;
+        if !state.commit(&attempt, replay, &answer) {
+            connection.close();
+            bail!("connection attempt was superseded");
+        }
         Ok(Self {
             key,
             connection,
@@ -1015,6 +1195,8 @@ impl Client {
             outbox,
             generations,
             events,
+            initial_events: Arc::new(Mutex::new(Some(receiver))),
+            replay: state,
             generation,
             writes,
             decision_tokens,
@@ -1048,6 +1230,11 @@ impl Client {
             session.proof.network_id == self.network,
             "reconnect cannot switch outbox networks"
         );
+        let replay_state = if session.proof.network_id == self.network {
+            self.replay.clone()
+        } else {
+            Arc::new(ReplayState::default())
+        };
         let next = Self::attach(
             self.key.clone(),
             endpoint,
@@ -1056,6 +1243,7 @@ impl Client {
             self.writes.clone(),
             self.decision_tokens.clone(),
             self.generations.clone(),
+            replay_state,
         )
         .await?;
         self.close();
@@ -1146,7 +1334,20 @@ impl Client {
         self.key.device_id()
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ClientEvent> {
-        self.events.subscribe()
+        let receiver = self
+            .initial_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .unwrap_or_else(|| self.events.subscribe());
+        if self.replay.take_resync() {
+            let _ = self.events.send(ClientEvent {
+                generation: self.generation.clone(),
+                network_id: self.network.clone(),
+                payload: json!({"type":"resync_required"}),
+            });
+        }
+        receiver
     }
     async fn stored<T: Send + 'static>(
         &self,
@@ -1182,6 +1383,263 @@ impl Client {
                 .collect())
         })
         .await
+    }
+    pub async fn pending_inputs(&self) -> Result<Vec<PendingInput>> {
+        self.stored(|db| {
+            let mut pending = Vec::new();
+            for operation in db.operations()? {
+                if let Some(item) = input::pending_from_operation(&operation)? {
+                    pending.push(item);
+                }
+            }
+            Ok(pending)
+        })
+        .await
+    }
+    /// Returns durable, unresolved task revisions for a task, including operations
+    /// recovered after reopening the outbox.
+    pub async fn pending_task_revisions(&self, task_id: &str) -> Result<Vec<OperationSnapshot>> {
+        let task_id = task_id.to_owned();
+        self.stored(move |db| {
+            let mut pending = Vec::new();
+            for operation in db.operations()? {
+                if operation.snapshot.state == OperationState::Accepted {
+                    continue;
+                }
+                let request: Value = serde_json::from_slice(&operation.bytes)?;
+                if request["params"]["method"] != "workspace_command" {
+                    continue;
+                }
+                let command: WorkspaceCommand = serde_json::from_value(
+                    request["params"]["command"].clone(),
+                )?;
+                if matches!(command, WorkspaceCommand::ReviseTask { task_id: id, .. } if id == task_id) {
+                    pending.push(operation.snapshot);
+                }
+            }
+            Ok(pending)
+        })
+        .await
+    }
+    pub async fn read_notification_record(
+        &self,
+        notification_id: String,
+        conversation_id: String,
+        target: InputTarget,
+    ) -> Result<Value> {
+        self.require_active()?;
+        let response = self
+            .read(ReadRequest::NotificationRecord {
+                notification_id: notification_id.clone(),
+                conversation_id: conversation_id.clone(),
+                target: target.clone(),
+            })
+            .await?;
+        self.require_active()?;
+        parse_notification_record(response, &notification_id, &conversation_id, &target)
+    }
+    pub async fn query_input(&self, operation_id: &str) -> Result<Value> {
+        self.require_active()?;
+        let id = operation_id.to_owned();
+        let connected = self.target.clone();
+        let operation = self.stored(move |db| db.get(&id)).await?;
+        ensure!(
+            operation.snapshot.target_node == self.target
+                && operation.snapshot.network_id == self.network_id()
+                && operation.snapshot.client_id == self.client_id(),
+            "operation belongs to another endpoint or identity"
+        );
+        let params = input::input_reconcile_params(&operation, &connected)?;
+        let value = self.connection.call("rpc", params).await?;
+        let network = self.network_id().to_owned();
+        let client = self.client_id().to_owned();
+        let id = operation_id.to_owned();
+        self.stored(move |db| {
+            let mut operation = db.get(&id)?;
+            input::apply_input_query(db, &mut operation, &value, &network, &client, &connected)
+        })
+        .await
+    }
+    // TS `confirmInputEntry` only throws (packages/client/src/workspace/context.tsx:1233-1236); Rust outbox always records entry_device_id.
+    pub async fn retry_input(&self, operation_id: &str) -> Result<()> {
+        self.require_active()?;
+        ensure!(self.can_save_locally(), "profile is not writable");
+        let id = operation_id.to_owned();
+        let connected = self.target.clone();
+        let operation = self.stored(move |db| db.get(&id)).await?;
+        ensure!(
+            matches!(operation.reconciliation, Reconciliation::Input { .. }),
+            "operation is not a pending input"
+        );
+        let pending = input::pending_from_operation(&operation)?
+            .context("input operation missing pending view")?;
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputMissing),
+            "这条输入的送达结果仍未确认"
+        );
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputConflict),
+            "设备保存的原输入和本地内容不同，已保留两边内容。请先查看原输入。"
+        );
+        if pending.delivery == InputDelivery::Saved
+            && pending.rejection_code == Some(InputRejectionCode::InputNotSaved)
+            && pending.receipt.is_none()
+        {
+            ensure!(
+                pending.rejection_code != Some(InputRejectionCode::InputNotSaved)
+                    || !pending.entry_device_id.is_empty(),
+                "这条输入缺少原设备记录，已保留原内容。"
+            );
+            input::ensure_input_entry(&connected, &pending.entry_device_id)?;
+            let id = operation_id.to_owned();
+            self.stored(move |db| db.retry_saved_input(&id).map(|_| ()))
+                .await?;
+            self.send_staged(operation_id).await?;
+            return Ok(());
+        }
+        self.query_input(operation_id).await?;
+        let operation = self
+            .stored({
+                let id = operation_id.to_owned();
+                move |db| db.get(&id)
+            })
+            .await?;
+        let pending = input::pending_from_operation(&operation)?
+            .context("input operation missing pending view")?;
+        let receipt = pending.receipt.context("重试前需要先查询输入回执")?;
+        if pending.delivery != InputDelivery::Accepted
+            || pending.release_expected_event.is_some()
+            || receipt.stage != InputReceiptStage::Refused
+            || !receipt.retry_safe
+            || receipt
+                .control_event
+                .as_ref()
+                .is_none_or(|value| value.trim().is_empty())
+        {
+            return Ok(());
+        }
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputConflict),
+            "设备保存的原输入和本地内容不同，已保留两边内容。请先查看原输入。"
+        );
+        let control_event = receipt.control_event.clone().unwrap();
+        let message_id = pending.message_id.clone();
+        let release = self
+            .stage(Action::Workspace {
+                command: WorkspaceCommand::ControlInput {
+                    message_id: message_id.clone(),
+                    expected_event: control_event.clone(),
+                    action: InputControl::Release,
+                },
+            })
+            .await?;
+        let command_id = release.id.clone();
+        let id = operation_id.to_owned();
+        let expected_event = control_event.clone();
+        let receipt_value = serde_json::to_value(&receipt)?;
+        self.stored(move |db| {
+            let mut op = db.get(&id)?;
+            let extras = op.input.get_or_insert_with(InputExtras::default);
+            extras.release_expected_event = Some(expected_event);
+            extras.release_command_id = Some(command_id);
+            if extras.receipt.is_none() {
+                extras.receipt = Some(receipt_value);
+            }
+            op.snapshot.state = OperationState::Unknown;
+            db.persist(&op)
+        })
+        .await?;
+        self.send_staged(&release.id).await?;
+        self.query_input(operation_id).await?;
+        Ok(())
+    }
+    pub async fn release_input(&self, operation_id: &str) -> Result<()> {
+        self.require_active()?;
+        let id = operation_id.to_owned();
+        let operation = self.stored(move |db| db.get(&id)).await?;
+        let pending = input::pending_from_operation(&operation)?
+            .context("operation is not a pending input")?;
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputMissing),
+            "这条输入的送达结果仍未确认"
+        );
+        ensure!(
+            pending.rejection_code != Some(InputRejectionCode::InputConflict),
+            "设备保存的原输入和本地内容不同，已保留两边内容。请先查看原输入。"
+        );
+        if pending.delivery == InputDelivery::Unknown
+            || pending.delivery == InputDelivery::Submitting
+            || pending.delivery == InputDelivery::Accepted
+            || pending.receipt.is_some()
+            || pending.release_expected_event.is_some()
+            || pending.release_command_id.is_some()
+        {
+            self.query_input(operation_id).await?;
+            let operation = self
+                .stored({
+                    let id = operation_id.to_owned();
+                    move |db| db.get(&id)
+                })
+                .await?;
+            let checked = input::pending_from_operation(&operation)?
+                .context("input operation missing pending view")?;
+            ensure!(
+                checked.message_id == pending.message_id
+                    && checked.conversation_id == pending.conversation_id
+                    && checked.target == pending.target,
+                "本地输入已变化，内容仍保留。请再查询。"
+            );
+            ensure!(
+                checked.rejection_code != Some(InputRejectionCode::InputConflict)
+                    && checked.delivery == InputDelivery::Accepted
+                    && checked
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|receipt| { receipt.stage == InputReceiptStage::Refused })
+                    && checked.release_expected_event.is_none()
+                    && checked.release_command_id.is_none(),
+                "这条输入还不能关闭提醒，原内容已保留。请继续查询结果。"
+            );
+        } else {
+            ensure!(
+                pending.delivery == InputDelivery::Saved && pending.receipt.is_none(),
+                "这条输入还不能关闭提醒，原内容已保留。请继续查询结果。"
+            );
+        }
+        let id = operation_id.to_owned();
+        if self
+            .stored({
+                let id = id.clone();
+                move |db| db.delete_unsubmitted_input(&id)
+            })
+            .await?
+        {
+            return Ok(());
+        }
+        // A concurrent claim crossed the local deletion boundary. Re-read and use the query-first path.
+        self.query_input(operation_id).await?;
+        let id = operation_id.to_owned();
+        self.stored(move |db| {
+            let op = db.get(&id)?;
+            ensure!(
+                op.snapshot.state != OperationState::Sending,
+                "输入正在发送，原记录已保留。请继续查询结果。"
+            );
+            ensure!(
+                op.snapshot.state == OperationState::Accepted,
+                "这条输入还不能关闭提醒，原内容已保留。请继续查询结果。"
+            );
+            ensure!(
+                op.input
+                    .as_ref()
+                    .and_then(|extras| extras.receipt.as_ref())
+                    .is_some(),
+                "这条输入还不能关闭提醒，原内容已保留。请继续查询结果。"
+            );
+            db.delete_operation(&id)
+        })
+        .await?;
+        Ok(())
     }
     pub async fn review_settings(&self, id: &str) -> Result<crate::SettingsReview> {
         let id = id.to_owned();
@@ -1491,7 +1949,7 @@ impl Client {
     }
     async fn send_prepared(&self, id: String) -> Result<OperationSnapshot> {
         let lookup = id.clone();
-        let mut operation = self.stored(move |db| db.get(&lookup)).await?;
+        let operation = self.stored(move |db| db.get(&lookup)).await?;
         ensure!(
             operation.snapshot.target_node == self.target,
             "original operation cannot switch target"
@@ -1533,11 +1991,39 @@ impl Client {
                 false
             }
         };
-        let check = id.clone();
-        if !self.stored(move |db| db.can_begin(&check)).await? {
+        let claimed = {
+            let mut db = self
+                .outbox
+                .lock()
+                .map_err(|_| anyhow::anyhow!("outbox lock poisoned"))?;
+            if !db.can_begin(&id)? {
+                None
+            } else {
+                Some(db.claim(&id)?)
+            }
+        };
+        let Some(_) = claimed else {
             return self.stored(move |db| Ok(db.get(&id)?.snapshot)).await;
-        }
+        };
+        let mut claim_guard = ClaimGuard {
+            outbox: self.outbox.clone(),
+            id: id.clone(),
+            armed: true,
+        };
+        let bind_id = id.clone();
+        let bind_target = self.target.clone();
+        let mut operation = self
+            .stored(move |db| {
+                let mut op = db.get(&bind_id)?;
+                input::record_message_submit_start(&mut op, &bind_target);
+                db.persist(&op)?;
+                Ok(op)
+            })
+            .await?;
         operation = self.bind_delivery_effect(operation).await?;
+        let begin_id = id.clone();
+        self.stored(move |db| db.begin(&begin_id)).await?;
+        claim_guard.disarm();
         let sent = async {
             if let Some(conversation_id) = &operation.upload_scope {
                 for attachment in &operation.attachments {
@@ -1564,7 +2050,12 @@ impl Client {
                                     && (!network_write || writable),
                                 "operation was not admitted under current authority"
                             );
-                            db.begin(&begin_id).map(|_| ())
+                            let op = db.get(&begin_id)?;
+                            ensure!(
+                                op.snapshot.state == OperationState::Unknown,
+                                "operation was not admitted for sending"
+                            );
+                            Ok(())
                         })
                         .await
                 })
@@ -1599,14 +2090,47 @@ impl Client {
                     );
                     secrets.insert(id.clone(), DecisionToken { token_id, token });
                 }
+                let snapshot_bytes = operation.bytes.clone();
                 if let Some(state) = validate_result(&operation, &result)? {
-                    self.stored(move |db| db.settle(&id, state, result)).await
+                    self.stored({
+                        let id = id.clone();
+                        let result = result.clone();
+                        move |db| {
+                            let mut op = db.get(&id)?;
+                            input::record_message_outcome(&mut op, &result)?;
+                            db.persist(&op)?;
+                            db.settle(&id, state, result)
+                        }
+                    })
+                    .await
                 } else {
-                    self.stored(move |db| db.observe_unknown(&id, result)).await
+                    self.stored({
+                        let id = id.clone();
+                        let result = result.clone();
+                        move |db| {
+                            let mut op = db.get(&id)?;
+                            input::record_message_outcome(&mut op, &result)?;
+                            ensure!(op.bytes == snapshot_bytes, "input bytes changed after send");
+                            db.persist(&op)?;
+                            db.observe_unknown(&id, result)
+                        }
+                    })
+                    .await
                 }
             }
             // Generic RPC errors do not prove no side effect; only method-specific receipts settle a write.
-            Err(_) => self.stored(move |db| Ok(db.get(&id)?.snapshot)).await,
+            Err(_) => {
+                self.stored(move |db| {
+                    let mut op = db.get(&id)?;
+                    input::record_message_transport_failure(&mut op);
+                    if op.snapshot.state == OperationState::Sending {
+                        op.snapshot.state = OperationState::Unknown;
+                    }
+                    db.persist(&op)?;
+                    Ok(op.snapshot)
+                })
+                .await
+            }
         }
     }
     pub async fn reconcile(&self, id: &str) -> Result<OperationSnapshot> {
@@ -2522,6 +3046,7 @@ impl Client {
             attachments,
             upload_scope,
             prerequisites: vec![],
+            input: None,
         })
     }
 }
@@ -2788,6 +3313,15 @@ impl ReadRequest {
             Self::TestCodexAppServer => (false, "test_codex_app_server", json!({})),
             Self::Questions => (true, "questions", json!({})),
             Self::Notifications => (true, "notifications", json!({})),
+            Self::NotificationRecord {
+                notification_id,
+                conversation_id,
+                ..
+            } => (
+                true,
+                "notifications",
+                json!({"notification_id":notification_id,"conversation_id":conversation_id}),
+            ),
             Self::RelaySettings => (false, "relay_settings", json!({})),
             Self::TriageSettings => (false, "triage_settings", json!({})),
             Self::ProviderModels { provider } => {
@@ -2874,6 +3408,120 @@ mod tests {
         membership::{Genesis, Member, NetworkState},
     };
 
+    fn claim_fixture() -> Result<(Arc<Mutex<Outbox>>, String, PathBuf)> {
+        let dir = std::env::temp_dir().join(format!("claim-guard-{}", uuid::Uuid::new_v4()));
+        let mut outbox = Outbox::open(&dir, "n", "c")?;
+        let id = "claim-guard-operation".to_owned();
+        let operation = Operation {
+            snapshot: OperationSnapshot {
+                id: id.clone(),
+                network_id: "n".into(),
+                client_id: "c".into(),
+                target_node: "node".into(),
+                state: OperationState::Prepared,
+                sequence: None,
+                result: None,
+            },
+            lane: "lane".into(),
+            expected_revision: None,
+            bytes: br#"{"method":"rpc","params":{}}"#.to_vec(),
+            reconciliation: Reconciliation::Manual,
+            attachments: vec![],
+            upload_scope: None,
+            prerequisites: vec![],
+            input: None,
+        };
+        outbox.prepare(&operation)?;
+        outbox.claim(&id)?;
+        Ok((Arc::new(Mutex::new(outbox)), id, dir))
+    }
+
+    #[test]
+    fn claim_guard_releases_after_bind_error() -> Result<()> {
+        let (outbox, id, dir) = claim_fixture()?;
+        {
+            let guard = ClaimGuard {
+                outbox: outbox.clone(),
+                id: id.clone(),
+                armed: true,
+            };
+            let bind_result: Result<()> = Err(anyhow::anyhow!("bind failed"));
+            assert!(bind_result.is_err());
+            drop(guard);
+        }
+        assert_eq!(
+            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            OperationState::Prepared
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn claim_guard_releases_after_begin_failure() -> Result<()> {
+        let (outbox, id, dir) = claim_fixture()?;
+        {
+            let guard = ClaimGuard {
+                outbox: outbox.clone(),
+                id: id.clone(),
+                armed: true,
+            };
+            let mut db = outbox.lock().unwrap();
+            assert!(db.begin("missing-operation").is_err());
+            drop(db);
+            drop(guard);
+        }
+        assert_eq!(
+            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            OperationState::Prepared
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_send_future_releases_claim() -> Result<()> {
+        let (outbox, id, dir) = claim_fixture()?;
+        let task_outbox = outbox.clone();
+        let task_id = id.clone();
+        let task = tokio::spawn(async move {
+            let _guard = ClaimGuard {
+                outbox: task_outbox,
+                id: task_id,
+                armed: true,
+            };
+            tokio::task::yield_now().await;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            OperationState::Prepared
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn released_claim_continues_same_lane_once() -> Result<()> {
+        let (outbox, id, dir) = claim_fixture()?;
+        {
+            let guard = ClaimGuard {
+                outbox: outbox.clone(),
+                id: id.clone(),
+                armed: true,
+            };
+            drop(guard);
+        }
+        let mut db = outbox.lock().unwrap();
+        assert_eq!(db.claim(&id)?.snapshot.state, OperationState::Sending);
+        assert!(db.claim(&id).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn workspace_history_and_message_search_preserve_typed_scope_and_cursor_on_wire() -> Result<()>
     {
@@ -2953,7 +3601,9 @@ mod tests {
                         Some("authenticate") => {
                             json!({"network_id":fixture_state.genesis.network_id,"principal":{"source":"membership","device_id":fixture_client_id,"can_manage":true}})
                         }
-                        Some("subscribe") => json!({}),
+                        Some("subscribe") => {
+                            json!({"subscribed":true,"vector":{},"replay":"none","notices":{"boot":"fixture","n":0}})
+                        }
                         Some("write_state") => json!({"state":"writable"}),
                         Some("directory") => {
                             json!({"state":fixture_state,"now_ms":vibeface_protocol::now_ms()})
@@ -3029,6 +3679,7 @@ mod tests {
             attachments: vec![],
             upload_scope: None,
             prerequisites: vec![],
+            input: None,
         };
         assert!(
             validate_result(
@@ -3830,7 +4481,9 @@ mod offline_tests {
                     Some("directory") => {
                         json!({"state":state,"now_ms":vibeface_protocol::now_ms()})
                     }
-                    Some("subscribe") => json!({}),
+                    Some("subscribe") => {
+                        json!({"subscribed":true,"vector":{},"replay":"none","notices":{"boot":"fixture","n":0}})
+                    }
                     Some("write_state") => {
                         json!({"state":evidence.lock().expect("fixture evidence").write_state})
                     }
@@ -5061,7 +5714,9 @@ mod prepaid_tests {
                     Some("directory") => {
                         json!({"state":state,"now_ms":vibeface_protocol::now_ms()})
                     }
-                    Some("subscribe") => json!({}),
+                    Some("subscribe") => {
+                        json!({"subscribed":true,"vector":{},"replay":"none","notices":{"boot":"fixture","n":0}})
+                    }
                     Some("write_state") => json!({"state":"writable"}),
                     Some("delivery") => {
                         let params = &request["params"];

@@ -173,6 +173,33 @@ impl Backend {
                 };
                 Ok(())
             }),
+            Command::ReadNotificationRecord {
+                notification_id,
+                conversation_id,
+                target,
+            } => Box::pin(async move {
+                let key = serde_json::to_string(&(
+                    notification_id.clone(),
+                    conversation_id.clone(),
+                    &target,
+                ))?;
+                self.state.notification_record_key = Some(key);
+                self.state.notification_record = None;
+                self.state.notification_record_error = None;
+                self.state.notification_record_loading = true;
+                self.publish();
+                let result = self
+                    .client()?
+                    .read_notification_record(notification_id, conversation_id, target)
+                    .await;
+                self.state.notification_record_loading = false;
+                match result {
+                    Ok(record) => self.state.notification_record = Some(record),
+                    Err(error) => self.state.notification_record_error = Some(error.to_string()),
+                }
+                self.publish();
+                Ok(())
+            }),
             Command::Save {
                 editor,
                 values,
@@ -193,6 +220,7 @@ impl Backend {
                             | Editor::CloseSettings(_)
                             | Editor::Logs
                             | Editor::Member(_)
+                            | Editor::CorrectTask(..)
                     );
                     let identity_operation = matches!(
                         &editor,
@@ -225,7 +253,7 @@ impl Backend {
                 draft,
                 owner,
             } => Box::pin(async move {
-                let result = async {
+                let result: Result<String> = async {
                     draft.validate().map_err(anyhow::Error::msg)?;
                     self.send_draft(conversation_id, draft, None, owner.clone())
                         .await
@@ -244,6 +272,97 @@ impl Backend {
                     }
                 }
                 Ok(())
+            }),
+            Command::Feedback {
+                conversation_id,
+                bot_id,
+                source,
+                text,
+            } => Box::pin(async move {
+                let result: Result<String> = async {
+                    let message = crate::views::feedback::feedback_message_for_source(
+                        &source,
+                        &conversation_id,
+                        &text,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    let message_id = self
+                        .send_draft(
+                            conversation_id,
+                            ComposerDraft {
+                                target: InputTarget::BotMain { bot_id },
+                                intent: InputIntent::Continue,
+                                text: message,
+                                attachments: vec![],
+                                expected_revision: None,
+                                quotes: None,
+                            },
+                            None,
+                            None,
+                        )
+                        .await?;
+                    self.pending_special_inputs.insert(
+                        message_id.clone(),
+                        PendingSpecialInput::Feedback {
+                            message_id: message_id.clone(),
+                        },
+                    );
+                    let _ = self
+                        .emit(Event::FeedbackReceipt {
+                            operation_id: message_id.clone(),
+                            message_id: message_id.clone(),
+                            state: vibeface_client::OperationState::Prepared,
+                        })
+                        .await;
+                    Ok(message_id)
+                }
+                .await;
+                match result {
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = self
+                            .emit(Event::FeedbackFailed(format!(
+                                "反馈保存或确认未完成，草稿已保留：{error}"
+                            )))
+                            .await;
+                    }
+                }
+                Ok(())
+            }),
+            Command::BotRequest {
+                conversation_id,
+                draft,
+            } => Box::pin(async move {
+                let result: Result<String> = async {
+                    draft.validate().map_err(anyhow::Error::msg)?;
+                    let message_id = self.send_draft(conversation_id, draft, None, None).await?;
+                    self.pending_special_inputs.insert(
+                        message_id.clone(),
+                        PendingSpecialInput::BotRequest {
+                            message_id: message_id.clone(),
+                        },
+                    );
+                    let _ = self
+                        .emit(Event::BotRequestReceipt {
+                            operation_id: message_id.clone(),
+                            message_id: message_id.clone(),
+                            state: vibeface_client::OperationState::Prepared,
+                        })
+                        .await;
+                    Ok(message_id)
+                }
+                .await;
+                match result {
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        let _ = self
+                            .emit(Event::BotRequestFailed(format!(
+                                "修改请求保存或确认未完成，草稿已保留：{error}"
+                            )))
+                            .await;
+                        Ok(())
+                    }
+                }
             }),
             Command::RetryReply {
                 conversation_id,
@@ -306,6 +425,7 @@ impl Backend {
                             text,
                             attachments,
                             expected_revision: None,
+                            quotes: None,
                         },
                         None,
                         None,
@@ -326,6 +446,7 @@ impl Backend {
                             text: saved.input.text.clone(),
                             attachments: saved.input.attachments.clone(),
                             expected_revision: saved.input.route.expected_revision,
+                            quotes: None,
                         },
                         Some(saved),
                         None,
@@ -389,6 +510,71 @@ impl Backend {
                 .await?;
                 Ok(())
             }),
+            Command::IgnoreQuestions(questions) => Box::pin(async move {
+                let mut ignored = 0;
+                let mut closed = 0;
+                let mut failed = 0;
+                for (conversation_id, question_id) in questions {
+                    match self
+                        .client()?
+                        .submit(Action::Answer {
+                            conversation_id,
+                            question_id,
+                            text: "忽略".into(),
+                        })
+                        .await
+                    {
+                        Ok(receipt)
+                            if receipt.state == vibeface_client::OperationState::ClosedByUser =>
+                        {
+                            closed += 1
+                        }
+                        Ok(_) => ignored += 1,
+                        Err(_) => failed += 1,
+                    }
+                }
+                let _ = self
+                    .emit(Event::Notice(crate::views::questions::bulk_ignore_summary(
+                        ignored, closed, failed,
+                    )))
+                    .await;
+                Ok(())
+            }),
+            Command::DismissQuestions(questions) => {
+                Box::pin(async move {
+                    let mut removed = 0;
+                    let mut failed = 0;
+                    for (conversation_id, question_id) in questions {
+                        match self
+                            .submit(Action::DismissQuestion {
+                                conversation_id,
+                                question_id,
+                            })
+                            .await
+                        {
+                            Ok(_) => removed += 1,
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    let _ = self.emit(Event::Notice(if failed == 0 {
+                    format!("已从待处理中移除 {removed} 个问题。")
+                } else {
+                    format!("已从待处理中移除 {removed} 个问题，{failed} 个没成功，可以再试一次。")
+                })).await;
+                    Ok(())
+                })
+            }
+            Command::AckNotifications(notifications) => Box::pin(async move {
+                for (conversation_id, notification_id) in notifications {
+                    self.submit(Action::AckNotification {
+                        conversation_id,
+                        notification_id,
+                    })
+                    .await?;
+                }
+                let _ = self.emit(Event::Notice("提醒已标记为已读。".into())).await;
+                Ok(())
+            }),
             Command::Reconcile(id) => Box::pin(async move {
                 {
                     let operation = self
@@ -403,6 +589,26 @@ impl Backend {
                         "此处只查询未知结果；尚未发送的操作须明确选择发送"
                     );
                     let result = self.client()?.reconcile(&id).await?;
+                    if let Some((conversation_id, memory_id)) =
+                        self.memory_operations.get(&id).cloned()
+                    {
+                        let _ = self
+                            .emit(Event::MemoryReceipt {
+                                conversation_id,
+                                memory_id,
+                                operation_id: id.clone(),
+                                state: result.state,
+                                result: result.result.clone(),
+                            })
+                            .await;
+                        if matches!(
+                            result.state,
+                            vibeface_client::OperationState::Accepted
+                                | vibeface_client::OperationState::Rejected
+                        ) {
+                            self.memory_operations.remove(&id);
+                        }
+                    }
                     if result.state != vibeface_client::OperationState::Unknown
                         && self
                             .state
@@ -426,6 +632,53 @@ impl Backend {
                 };
                 Ok(())
             }),
+            Command::QueryInput(id) => Box::pin(async move {
+                self.client()?.query_input(&id).await?;
+                if let Some(special) = self.pending_special_inputs.get(&id).cloned() {
+                    let state = self
+                        .client()?
+                        .pending()
+                        .await?
+                        .into_iter()
+                        .find(|operation| operation.id == id)
+                        .map(|operation| operation.state)
+                        .unwrap_or(vibeface_client::OperationState::Unknown);
+                    let event = match special {
+                        PendingSpecialInput::Feedback { message_id } => Event::FeedbackReceipt {
+                            operation_id: id.clone(),
+                            message_id,
+                            state,
+                        },
+                        PendingSpecialInput::BotRequest { message_id } => {
+                            Event::BotRequestReceipt {
+                                operation_id: id.clone(),
+                                message_id,
+                                state,
+                            }
+                        }
+                    };
+                    self.emit(event).await?;
+                    if state == vibeface_client::OperationState::Accepted {
+                        self.pending_special_inputs.remove(&id);
+                    }
+                }
+                self.refresh().await?;
+                self.emit(Event::Notice("输入回执已更新。".into())).await?;
+                Ok(())
+            }),
+            Command::RetryInput(id) => Box::pin(async move {
+                self.client()?.retry_input(&id).await?;
+                self.refresh().await?;
+                self.emit(Event::Notice("原输入重试操作已提交，结果正在核对。".into()))
+                    .await?;
+                Ok(())
+            }),
+            Command::ReleaseInput(id) => Box::pin(async move {
+                self.client()?.release_input(&id).await?;
+                self.refresh().await?;
+                self.emit(Event::Notice("输入提醒已处理。".into())).await?;
+                Ok(())
+            }),
             Command::DeleteBot(conversation_id) => Box::pin(async move {
                 self.submit(Action::DeleteBot { conversation_id }).await?;
                 Ok(())
@@ -444,6 +697,22 @@ impl Backend {
                     memory_id: memory.memory_id,
                     base: memory_base(&memory.metadata)?,
                     after: None,
+                })
+                .await?;
+                Ok(())
+            }),
+            Command::MemoryControl {
+                conversation_id,
+                memory_id,
+                base,
+                after,
+            } => Box::pin(async move {
+                self.memory_context = Some((conversation_id.clone(), memory_id.clone()));
+                self.submit(Action::Memory {
+                    conversation_id,
+                    memory_id,
+                    base,
+                    after: Some(after),
                 })
                 .await?;
                 Ok(())
@@ -590,11 +859,37 @@ impl Backend {
                 Ok(())
             }),
             Command::Ack(note) => Box::pin(async move {
+                let question_notices = self
+                    .state
+                    .notifications
+                    .iter()
+                    .filter(|notification| {
+                        crate::views::questions::question_notice_ids(
+                            std::slice::from_ref(notification),
+                            &self.state.questions,
+                        )
+                        .contains(&notification.notification_id)
+                    })
+                    .filter(|notification| notification.notification_id != note.notification_id)
+                    .map(|notification| {
+                        (
+                            notification.conversation_id.clone(),
+                            notification.notification_id.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 self.submit(Action::AckNotification {
-                    conversation_id: note.conversation_id,
+                    conversation_id: note.conversation_id.clone(),
                     notification_id: note.notification_id,
                 })
                 .await?;
+                for (conversation_id, notification_id) in question_notices {
+                    self.submit(Action::AckNotification {
+                        conversation_id,
+                        notification_id,
+                    })
+                    .await?;
+                }
                 Ok(())
             }),
             Command::ResolveCheck(check) => Box::pin(async move {
@@ -604,6 +899,42 @@ impl Backend {
                     work_id: None,
                     outcome: None,
                     note: String::new(),
+                })
+                .await?;
+                Ok(())
+            }),
+            Command::SetOwner { conversation_id } => Box::pin(async move {
+                let scheduler_node = self
+                    .state
+                    .nodes
+                    .iter()
+                    .find(|node| node.local)
+                    .map(|node| node.device_id.clone())
+                    .context("本机设备尚未读取")?;
+                let epoch = self
+                    .state
+                    .conversation
+                    .conversation
+                    .as_ref()
+                    .map(|conversation| conversation.owner_epoch + 1)
+                    .unwrap_or(1);
+                self.submit(vibeface_client::Action::SetOwner {
+                    conversation_id,
+                    scheduler_node,
+                    epoch,
+                })
+                .await?;
+                Ok(())
+            }),
+            Command::Unanswered {
+                conversation_id,
+                message_ids,
+                action,
+            } => Box::pin(async move {
+                self.submit(vibeface_client::Action::Unanswered {
+                    conversation_id,
+                    message_ids,
+                    action,
                 })
                 .await?;
                 Ok(())
@@ -773,7 +1104,7 @@ impl Backend {
                     let value = self
                         .client()?
                         .read(ReadRequest::Memory {
-                            conversation_id,
+                            conversation_id: conversation_id.clone(),
                             memory_id: memory_id.clone(),
                         })
                         .await?;
@@ -782,6 +1113,56 @@ impl Backend {
                         "记忆响应属于其他条目"
                     );
                     let current = &value["current"];
+                    let current_state =
+                        if current.is_null() {
+                            None
+                        } else {
+                            ensure!(current["memory_id"] == memory_id, "记忆响应属于其他条目");
+                            let metadata = &current["metadata"];
+                            let epoch = metadata["epoch"].as_u64().context("记忆版本缺少 epoch")?;
+                            ensure!(epoch == 1, "记忆数据版本不一致，请更新设备后再试");
+                            let revision = metadata["revision"]
+                                .as_str()
+                                .context("记忆版本缺少 revision")?;
+                            ensure!(
+                                revision.len() == 64
+                                    && revision.bytes().all(|byte| byte.is_ascii_hexdigit()
+                                        && !byte.is_ascii_uppercase()),
+                                "记忆版本格式无效"
+                            );
+                            let source_event_hash = metadata["source_event_hash"]
+                                .as_str()
+                                .context("记忆版本缺少 source_event_hash")?;
+                            ensure!(
+                                source_event_hash.len() == 64
+                                    && source_event_hash
+                                        .bytes()
+                                        .all(|byte| byte.is_ascii_hexdigit()
+                                            && !byte.is_ascii_uppercase()),
+                                "记忆来源事件格式无效"
+                            );
+                            let control_revision = metadata["control_revision"]
+                                .as_u64()
+                                .context("记忆版本缺少 control_revision")?;
+                            ensure!(control_revision <= u32::MAX as u64, "记忆版本编号无效");
+                            ensure!(
+                                current["text"].is_null() || current["text"].is_string(),
+                                "记忆内容格式无效"
+                            );
+                            Some(crate::ui::MemoryReadState {
+                                memory_id: memory_id.clone(),
+                                text: current["text"].as_str().map(ToOwned::to_owned),
+                                metadata: crate::ui::MemoryMetadata {
+                                    epoch,
+                                    revision: revision.to_owned(),
+                                    control_revision,
+                                    source_event_hash: source_event_hash.to_owned(),
+                                    user_controlled: metadata["user_controlled"]
+                                        .as_bool()
+                                        .unwrap_or(false),
+                                },
+                            })
+                        };
                     let rows = vec![
                         (
                             "当前记忆".into(),
@@ -802,6 +1183,14 @@ impl Backend {
                             value["receipt"].as_str().unwrap_or("未查询操作").into(),
                         ),
                     ];
+                    let _ = self
+                        .emit(Event::MemoryRead {
+                            conversation_id,
+                            memory_id,
+                            current: current_state,
+                            receipt: value["receipt"].as_str().map(ToOwned::to_owned),
+                        })
+                        .await;
                     let _ = self.emit(Event::Detail(rows)).await;
                 };
                 Ok(())
@@ -906,28 +1295,37 @@ impl Backend {
                 };
                 Ok(())
             }),
-            Command::ReadLogs { search } => Box::pin(async move {
+            Command::ReadLogs { query } => Box::pin(async move {
                 {
-                    let value = self.read_node(ReadRequest::Logs).await?;
-                    let rows = value["records"]
-                        .as_array()
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(|entry| {
-                                    let message = entry["message"].as_str()?;
-                                    if !search.is_empty() && !message.contains(&search) {
-                                        return None;
-                                    }
-                                    Some((
-                                        entry["level"].as_str().unwrap_or("info").into(),
-                                        message.into(),
-                                    ))
-                                })
-                                .collect()
+                    let value = self
+                        .read_node(ReadRequest::LogsFiltered(query.to_client_filter()))
+                        .await?;
+                    let records = crate::views::log_entries::prepare_records(
+                        crate::views::log_entries::parse_logs(&value)?,
+                        &query,
+                    );
+                    let _ = self.emit(Event::Logs { records, query }).await;
+                };
+                Ok(())
+            }),
+            Command::CopyLogs { query, what } => Box::pin(async move {
+                {
+                    let value = self
+                        .read_node(ReadRequest::LogsFiltered(query.to_client_filter()))
+                        .await?;
+                    let records = crate::views::log_entries::parse_logs(&value)?;
+                    let count = records.len();
+                    let text = records
+                        .iter()
+                        .map(serde_json::to_string)
+                        .collect::<std::result::Result<Vec<_>, _>>()?
+                        .join("\n");
+                    let _ = self
+                        .emit(Event::CopyText {
+                            text,
+                            notice: format!("已复制 {count} 条{what}日志"),
                         })
-                        .unwrap_or_default();
-                    let _ = self.emit(Event::Detail(rows)).await;
+                        .await;
                 };
                 Ok(())
             }),

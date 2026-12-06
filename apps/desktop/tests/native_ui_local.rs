@@ -662,6 +662,7 @@ async fn local_profile_round_trip_reuses_its_lease_and_cancels_old_reconnect_wit
             text: "must remain unsent".into(),
             attachments: vec![],
             expected_revision: None,
+            quotes: None,
         },
     })
     .await?;

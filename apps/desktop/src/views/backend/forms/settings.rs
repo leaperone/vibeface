@@ -26,62 +26,48 @@ impl Backend {
                         id: operation.id,
                         state: operation_label(operation.state).into(),
                         target_node: operation.target_node,
+                        result: operation.result,
                     })
                     .collect();
                 self.publish();
                 let _=self.emit(Event::Notice(format!("已由你关闭{}项设置或依赖提醒；原服务器结果仍未知，未记为成功，原请求不会重发。",closed.len()))).await;
             }
             Editor::Logs => {
+                use crate::views::log_entries::{
+                    LogLevel, LogQuery, LogSource, SHOWN_LIMIT, parse_logs, prepare_records,
+                };
+                let level = if get("level").trim().is_empty() {
+                    None
+                } else {
+                    Some(
+                        LogLevel::parse(get("level").trim())
+                            .context("级别须为 trace/debug/info/warn/error")?,
+                    )
+                };
+                let sources = get("source")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| LogSource::parse(v).context("日志来源无效"))
+                    .collect::<Result<Vec<_>>>()?;
+                let search = get("search").trim().to_owned();
+                let query = LogQuery {
+                    since_ms: parse_optional_number(&get("since_ms"))?,
+                    until_ms: parse_optional_number(&get("until_ms"))?,
+                    level,
+                    sources,
+                    conversation_id: (!get("conversation_id").trim().is_empty())
+                        .then(|| get("conversation_id").trim().to_owned()),
+                    work_id: (!get("work_id").trim().is_empty())
+                        .then(|| get("work_id").trim().to_owned()),
+                    text: (!search.is_empty()).then_some(search),
+                    limit: Some(SHOWN_LIMIT),
+                };
                 let value = self
-                    .read_node(ReadRequest::LogsFiltered(vibeface_client::LogFilter {
-                        since_ms: parse_optional_number(&get("since_ms"))?,
-                        until_ms: parse_optional_number(&get("until_ms"))?,
-                        level: if get("level").is_empty() {
-                            None
-                        } else {
-                            Some(serde_json::from_value(json!(get("level")))?)
-                        },
-                        sources: get("source")
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|v| !v.is_empty())
-                            .map(|v| serde_json::from_value(json!(v)))
-                            .collect::<std::result::Result<Vec<_>, _>>()?,
-                        conversation_id: (!get("conversation_id").is_empty())
-                            .then(|| get("conversation_id")),
-                        work_id: (!get("work_id").is_empty()).then(|| get("work_id")),
-                        text: (!get("search").is_empty()).then(|| get("search")),
-                        limit: Some(500),
-                    }))
+                    .read_node(ReadRequest::LogsFiltered(query.to_client_filter()))
                     .await?;
-                let search = get("search");
-                let level = get("level");
-                let source = get("source");
-                let rows = value["records"]
-                    .as_array()
-                    .map(|rows| {
-                        rows.iter()
-                            .filter_map(|entry| {
-                                let text = entry["message"].as_str()?;
-                                if !text.contains(&search)
-                                    || !level.is_empty() && entry["level"] != level
-                                    || !source.is_empty()
-                                        && !source
-                                            .split(',')
-                                            .map(str::trim)
-                                            .any(|item| entry["source"] == item)
-                                {
-                                    return None;
-                                }
-                                Some((
-                                    entry["level"].as_str().unwrap_or("info").into(),
-                                    text.into(),
-                                ))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let _ = self.emit(Event::Detail(rows)).await;
+                let records = prepare_records(parse_logs(&value)?, &query);
+                let _ = self.emit(Event::Logs { records, query }).await;
             }
             Editor::DecisionToken => {
                 self.submit(Action::CreateDecisionToken {
@@ -212,6 +198,41 @@ impl Backend {
                             Ok((key.trim().to_owned(), Some(value.to_owned())))
                         })
                         .collect::<Result<BTreeMap<_, _>>>()?,
+                }))
+                .await?;
+            }
+            Editor::OpencodeEndpoint => {
+                ensure!(
+                    get("device_id").is_empty()
+                        || self.form_owner.as_deref().or_else(|| self
+                            .active_entry
+                            .as_ref()
+                            .map(|entry| entry.node_id.as_str()))
+                            == Some(get("device_id").as_str()),
+                    "请先连接目标设备，再修改 Provider"
+                );
+                let opencode_endpoint = if get("_delete_endpoint") == "true" {
+                    vibeface_client::OpencodeEndpointChange::Clear
+                } else {
+                    let protocol = crate::views::forms::parse_opencode_protocol(&get("protocol"))?;
+                    let endpoint = crate::views::forms::validate_opencode_endpoint(
+                        protocol,
+                        &get("base_url"),
+                        &get("models"),
+                        &get("api_key"),
+                    )?;
+                    vibeface_client::OpencodeEndpointChange::Set(endpoint)
+                };
+                self.submit(Action::ProviderSettings(ProviderSettings {
+                    provider: Provider::Opencode,
+                    bot: None,
+                    execution: None,
+                    execution_model: None,
+                    bin: None,
+                    app_server: None,
+                    opencode_endpoint,
+                    connect_local: false,
+                    env: BTreeMap::new(),
                 }))
                 .await?;
             }

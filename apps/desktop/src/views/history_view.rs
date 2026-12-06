@@ -1,7 +1,7 @@
 use crate::{
     app::Desktop,
     ui::{Scope as ConversationScope, *},
-    views::{backend::Command, history::*},
+    views::{backend::Command, history::*, questions::settled_label},
 };
 use gpui_kit::{
     component::{Disableable, button::Button},
@@ -640,7 +640,8 @@ impl Desktop {
                             .as_str()
                             .or_else(|| answer.get("text").and_then(serde_json::Value::as_str))
                     {
-                        row = row.child(text.to_owned());
+                        let (label, _) = settled_label(question, text);
+                        row = row.child(label);
                     }
                     page = page.child(row);
                 }

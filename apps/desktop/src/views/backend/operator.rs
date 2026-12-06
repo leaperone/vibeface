@@ -133,9 +133,21 @@ impl Backend {
                     "model",
                     "program",
                     "app_server",
+                    "opencode_endpoint",
                     "environment",
                 ],
-                !settings.env.is_empty(),
+                !settings.env.is_empty()
+                    || matches!(
+                        settings.opencode_endpoint,
+                        vibeface_client::OpencodeEndpointChange::Clear
+                            | vibeface_client::OpencodeEndpointChange::Set(
+                                vibeface_client::OpencodeEndpoint {
+                                    api_key: vibeface_client::SecretChange::Set(_)
+                                        | vibeface_client::SecretChange::Clear,
+                                    ..
+                                }
+                            )
+                    ),
             ),
             Action::Triage(settings) => (
                 OperatorKind::Triage,

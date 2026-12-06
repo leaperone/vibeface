@@ -4,6 +4,7 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
+        questions::approval_note,
         records::{HistoryBody, RecordScope, WorkOutcome},
         work_detail::outcome_label,
     },
@@ -611,7 +612,10 @@ impl Desktop {
                     _ => false,
                 }
         }) {
-            let mut row = self.row("频道任务需要你回复", question.text.clone());
+            let mut row = self.row(
+                "频道任务需要你回复",
+                approval_note(question).unwrap_or(question.text.as_str()),
+            );
             for choice in &question.choices {
                 row = row.child(
                     self.button(
@@ -929,6 +933,15 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let attachment_scope = record_attachment_scope(&conversation_id, &target);
+        let unknown_target = self.snapshot.conversation.messages.iter().any(|message| {
+            message.role == "user"
+                && message.status.as_deref() == Some("unknown")
+                && match (&message.target, &target) {
+                    (Some(message_target), target) => message_target == target,
+                    (None, InputTarget::BotMain { .. }) => true,
+                    _ => false,
+                }
+        });
         let mut body = div().flex().flex_col().gap_2().child(self.row(
             "补充与新交代",
             "消息先保存到本机耐久队列；未知结果需核对原操作。",
@@ -1039,6 +1052,7 @@ impl Desktop {
                     .disabled(
                         self.sending
                             || !self.snapshot.can_stage_input()
+                            || unknown_target
                             || (!allow_continue && self.intent != InputIntent::NewTask),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1059,6 +1073,7 @@ impl Desktop {
                                 vec![]
                             },
                             expected_revision: revision,
+                            quotes: None,
                         };
                         if let Err(error) = draft.validate() {
                             this.notice = Some(error);
@@ -1068,6 +1083,9 @@ impl Desktop {
                         this.send_composer_input(conversation_id.clone(), draft, cx);
                     })),
             );
+        if unknown_target {
+            body = body.child("这条输入的结果待确认。先查询原操作，再继续发送。");
+        }
         if !allow_continue && self.intent != InputIntent::NewTask {
             body = body.child("此工作当前不能接收补充。选择「新任务」继续。");
         }

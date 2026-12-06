@@ -105,8 +105,10 @@ impl Backend {
                 id: operation.id,
                 state: operation_label(operation.state).into(),
                 target_node: operation.target_node,
+                result: operation.result,
             })
             .collect();
+        self.state.pending_inputs = client.pending_inputs().await?;
         self.state.can_configure_owner = self.host.snapshot().selected.is_some();
         self.publish();
         Ok(())

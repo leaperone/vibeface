@@ -59,6 +59,7 @@ operation_catalog!(ReadCommand, ReadRequest, "read";
     DiagnosticsFiltered, ReadRequest::DiagnosticsFiltered{ .. }, "diagnostics-filtered", "diagnostics_filtered", "request", ["diagnostics"], "Read diagnostics within an explicit time window.", "{\"since_ms\":0,\"until_ms\":null}";
     Questions, ReadRequest::Questions, "questions", "questions", "rpc", ["questions"], "List unanswered Bot questions.", "{}";
     Notifications, ReadRequest::Notifications, "notifications", "notifications", "rpc", ["notifications"], "List notifications.", "{}";
+    NotificationRecord, ReadRequest::NotificationRecord { .. }, "notification-record", "notification_record", "rpc", ["notifications"], "Read the original record behind one notification with its conversation and target identity.", "{\"notification_id\":\"notification-1\",\"conversation_id\":\"conversation-1\",\"target\":{\"kind\":\"routine\",\"bot_id\":\"bot-1\",\"trigger\":\"schedule:check:1000\"}}";
     RelaySettings, ReadRequest::RelaySettings, "relay-settings", "relay_settings", "request", ["relay_settings"], "Read relay configuration.", "{}";
     TriageSettings, ReadRequest::TriageSettings, "triage-settings", "triage_settings", "request", ["triage_settings"], "Read decision forwarding settings.", "{}";
     ProviderModels, ReadRequest::ProviderModels{ .. }, "provider-models", "provider_models", "request", ["provider_models"], "Read the model catalog for a provider.", "{\"provider\":\"codex\"}";

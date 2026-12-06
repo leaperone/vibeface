@@ -57,6 +57,106 @@ impl Backend {
                 })
                 .await?
             }
+            Editor::CorrectTask(task_id, expected_revision) => {
+                ensure!(
+                    self.state.online && self.state.writable,
+                    "当前工作区不可写，修订草稿已保留"
+                );
+                let task = self
+                    .state
+                    .tasks
+                    .iter()
+                    .find(|task| task.task_id == task_id)
+                    .cloned()
+                    .context("任务尚未读取，请先查询任务")?;
+                let bot = self
+                    .state
+                    .bots
+                    .iter()
+                    .find(|bot| bot.bot_id == task.owner_bot)
+                    .cloned()
+                    .context("任务所属 Bot 尚未读取")?;
+                let target = if let Some(channel_id) = task.channel_id.clone() {
+                    vibeface_protocol::workspace::InputTarget::ChannelTask {
+                        channel_id,
+                        task_id: task.task_id.clone(),
+                        bot_id: task.owner_bot.clone(),
+                    }
+                } else {
+                    vibeface_protocol::workspace::InputTarget::Task {
+                        task_id: task.task_id.clone(),
+                    }
+                };
+                let request = get("request");
+                let pending_revisions =
+                    self.client()?.pending_task_revisions(&task.task_id).await?;
+                for pending in pending_revisions {
+                    let result = self.client()?.reconcile(&pending.id).await?;
+                    ensure!(
+                        result.state == vibeface_client::OperationState::Accepted,
+                        "任务修订结果未知，先查询原修订回执；补充尚未发送。"
+                    );
+                }
+                let revised = self
+                    .client()?
+                    .submit(Action::Workspace {
+                        command: WorkspaceCommand::ReviseTask {
+                            task_id: task.task_id.clone(),
+                            expected_revision,
+                            request: request.clone(),
+                            expected_result: task.expected_result,
+                            dependencies: task.dependencies,
+                        },
+                    })
+                    .await?;
+                ensure!(
+                    revised.state == vibeface_client::OperationState::Accepted,
+                    match revised.state {
+                        vibeface_client::OperationState::Unknown => {
+                            "任务修订结果未知，先查询原修订回执；补充尚未发送。"
+                        }
+                        vibeface_client::OperationState::Prepared
+                        | vibeface_client::OperationState::Sending => {
+                            "任务修订已存本机，等待发送；补充尚未发送。"
+                        }
+                        vibeface_client::OperationState::Rejected => {
+                            "任务修订未保存，补充尚未发送。"
+                        }
+                        vibeface_client::OperationState::ClosedByUser => {
+                            "任务修订已关闭，补充尚未发送。"
+                        }
+                        vibeface_client::OperationState::Accepted => unreachable!(),
+                    }
+                );
+                let revision = revised
+                    .result
+                    .as_ref()
+                    .and_then(|value| value.get("tasks"))
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|tasks| {
+                        tasks.iter().find_map(|value| {
+                            (value.get("task_id").and_then(serde_json::Value::as_str)
+                                == Some(task.task_id.as_str()))
+                            .then(|| value.get("revision").and_then(serde_json::Value::as_u64))
+                            .flatten()
+                        })
+                    })
+                    .context("任务修订已提交，尚未确认新版本。请查询任务")?;
+                self.send_draft(
+                    bot.conversation_id,
+                    ComposerDraft {
+                        target,
+                        intent: crate::views::prompt::prompt_intent(&request),
+                        text: request,
+                        attachments: vec![],
+                        expected_revision: Some(revision),
+                        quotes: None,
+                    },
+                    None,
+                    None,
+                )
+                .await?;
+            }
             Editor::ChannelPost(channel_id) => {
                 let attachments = self
                     .attachments
