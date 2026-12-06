@@ -305,11 +305,14 @@ impl Desktop {
         }
         if uncertain {
             page = page
-                .child("设备尚未证明实际结果。先查询原记录；重新执行可能重复产生副作用。")
+                .child("还不知道做完没有")
+                .child("设备还没有确认这项任务的结果。")
+                .child("可能已经做过改动，直接重试可能重复执行。")
+                .child("先查结果，再决定要不要继续。")
                 .child(
                     self.button(
                         "work-query-result",
-                        "查询原记录",
+                        "先查结果",
                         Command::WorkDetail {
                             conversation_id: conversation_id.clone(),
                             work_id: work_id.clone(),
@@ -483,9 +486,9 @@ impl Desktop {
         for queued in self.snapshot.inputs.iter().filter(|input| !input.cancelled && input.conversation_id == *conversation_id && matches!(&input.input.route.target,InputTarget::Work{work_id:id} if id == work_id)) {
             let mut row = self.row(if queued.deferred {"已延后补充"} else {"等待执行的补充"}, queued.input.text.clone());
             for (label,action) in [("释放",InputControl::Release),("取消",InputControl::Cancel),("移到末尾",InputControl::Move{before_message_id:None})] {
-                row=row.child(self.button(SharedString::from(format!("work-queue-{}-{label}",queued.input.message_id)),label,Command::Workspace(WorkspaceCommand::ControlInput{message_id:queued.input.message_id.clone(),expected_event:queued.control_event.clone(),action}),cx).disabled(!self.snapshot.writable));
+                row=row.child(self.button(SharedString::from(format!("work-queue-{}-{label}",queued.input.message_id)),label,Command::Workspace(WorkspaceCommand::ControlInput{message_id:queued.input.message_id.clone(),expected_event:queued.control_event.clone(),action}),cx).disabled(uncertain || !self.snapshot.writable));
             }
-            page=page.child(row.child(self.open_editor(SharedString::from(format!("work-edit-input-{}",queued.input.message_id)),"编辑补充",Editor::QueuedEdit(queued.clone()),BTreeMap::from([("text",queued.input.text.clone())]),cx)));
+            page=page.child(row.child(self.open_editor(SharedString::from(format!("work-edit-input-{}",queued.input.message_id)),"编辑补充",Editor::QueuedEdit(queued.clone()),BTreeMap::from([("text",queued.input.text.clone())]),cx).disabled(uncertain)));
             for file in &queued.input.attachments {
                 page=page.child(self.record_attachment(&queued.input.message_id, conversation_id, file, cx));
             }
@@ -559,20 +562,25 @@ impl Desktop {
                         },
                         cx,
                     )
-                    .disabled(!self.snapshot.writable),
+                    .disabled(uncertain || !self.snapshot.writable),
                 );
             }
-            page = page.child(row.child(self.open_editor(
-                SharedString::from(format!("work-answer-text-{}", question.question_id)),
-                "输入回复",
-                Editor::Answer(question.question_id.clone(), conversation_id.clone()),
-                BTreeMap::new(),
-                cx,
-            )));
+            page = page.child(
+                row.child(
+                    self.open_editor(
+                        SharedString::from(format!("work-answer-text-{}", question.question_id)),
+                        "输入回复",
+                        Editor::Answer(question.question_id.clone(), conversation_id.clone()),
+                        BTreeMap::new(),
+                        cx,
+                    )
+                    .disabled(uncertain),
+                ),
+            );
         }
         let mut tail = page.child(self.record_artifact_preview(cx));
         if uncertain {
-            tail = tail.child("结果待核实期间不能发送补充。先查询原记录，再决定是否继续。");
+            tail = tail.child("先让 Bot 查结果，再继续。");
         } else {
             tail = tail.child(self.record_composer(
                 conversation_id.clone(),

@@ -309,9 +309,17 @@ pub enum Event {
         owner: ComposerOwner,
         error: String,
     },
-    FeedbackSaved,
+    FeedbackReceipt {
+        operation_id: String,
+        message_id: String,
+        state: vibeface_client::OperationState,
+    },
     FeedbackFailed(String),
-    BotRequestSaved,
+    BotRequestReceipt {
+        operation_id: String,
+        message_id: String,
+        state: vibeface_client::OperationState,
+    },
     BotRequestFailed(String),
     FormSaved(String),
     EditForm {
@@ -414,6 +422,13 @@ pub struct Backend {
     attachments: BTreeMap<String, Vec<vibeface_protocol::workspace::Attachment>>,
     memory_context: Option<(String, String)>,
     memory_operations: BTreeMap<String, (String, String)>,
+    pending_task_revisions: BTreeMap<String, String>,
+    pending_special_inputs: BTreeMap<String, PendingSpecialInput>,
+}
+#[derive(Clone)]
+enum PendingSpecialInput {
+    Feedback { message_id: String },
+    BotRequest { message_id: String },
 }
 pub type BackendChannels = (
     mpsc::Sender<Command>,
@@ -481,6 +496,8 @@ impl Backend {
                 attachments: BTreeMap::new(),
                 memory_context: None,
                 memory_operations: BTreeMap::new(),
+                pending_task_revisions: BTreeMap::new(),
+                pending_special_inputs: BTreeMap::new(),
             };
             backend.publish_host().await;
             #[cfg(test)]
@@ -563,6 +580,26 @@ impl Backend {
         }
         match completed.result {
             Ok(operation) => {
+                if let Some(special) = self.pending_special_inputs.get(&operation.id).cloned() {
+                    let event = match special {
+                        PendingSpecialInput::Feedback { message_id } => Event::FeedbackReceipt {
+                            operation_id: operation.id.clone(),
+                            message_id,
+                            state: operation.state,
+                        },
+                        PendingSpecialInput::BotRequest { message_id } => {
+                            Event::BotRequestReceipt {
+                                operation_id: operation.id.clone(),
+                                message_id,
+                                state: operation.state,
+                            }
+                        }
+                    };
+                    let _ = self.emit(event).await;
+                    if operation.state != vibeface_client::OperationState::Unknown {
+                        self.pending_special_inputs.remove(&operation.id);
+                    }
+                }
                 if let Some((conversation_id, memory_id)) = self.memory_context.take() {
                     self.memory_operations.insert(
                         operation.id.clone(),

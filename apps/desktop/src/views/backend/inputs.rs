@@ -11,7 +11,7 @@ impl Backend {
         draft: ComposerDraft,
         saved: Option<DurableInputDraft>,
         owner: Option<ComposerOwner>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let ack = InputAck {
             owner,
             conversation_id: conversation_id.clone(),
@@ -255,8 +255,9 @@ impl Backend {
             ))
             .await;
         if !self.state.writable {
-            return Ok(());
+            return Ok(saved.input.message_id);
         }
+        let message_id = saved.input.message_id.clone();
         let completion = self.completion.clone();
         let generation = client.generation().to_owned();
         tokio::spawn(async move {
@@ -288,7 +289,7 @@ impl Backend {
                 })
                 .await;
         });
-        Ok(())
+        Ok(message_id)
     }
     pub(super) async fn flush_prepared(&self) -> Result<()> {
         if !self.state.writable || !self.state.online {
@@ -401,5 +402,6 @@ impl Backend {
             None,
         )
         .await
+        .map(|_| ())
     }
 }

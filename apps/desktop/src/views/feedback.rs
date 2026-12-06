@@ -11,12 +11,16 @@ pub(crate) struct FeedbackDraft {
     pub conversation_id: String,
     pub bot_id: String,
     pub bot_name: String,
+    pub generation: u64,
+    pub operation_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct FeedbackSaved {
     pub conversation_id: String,
     pub bot_name: String,
+    pub message_id: Option<String>,
+    pub task_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +54,7 @@ pub(crate) fn valid_feedback_source(source: &FeedbackSource) -> bool {
             revision,
             event_hash,
             ..
-        } => *revision > 0 && valid_hash(event_hash),
+        } => *revision > 0 && *revision <= 9_007_199_254_740_991 && valid_hash(event_hash),
         FeedbackSource::WorkResult { event_hash, .. } => valid_hash(event_hash),
         FeedbackSource::Attachment { attachment, .. } => valid_hash(&attachment.hash),
     }
@@ -118,6 +122,9 @@ impl Desktop {
         bot_name: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if !valid_feedback_source(&source) {
+            return div().into_any_element();
+        }
         let active = self.feedback_draft.as_ref().is_some_and(|draft| {
             draft.source == source && draft.conversation_id == conversation_id
         });
@@ -128,6 +135,7 @@ impl Desktop {
                 .filter(|saved| saved.conversation_id == conversation_id);
             let saved_conversation = saved.map(|saved| saved.conversation_id.clone());
             let saved_bot = saved.map(|saved| saved.bot_name.clone());
+            let saved_message = saved.and_then(|saved| saved.message_id.clone());
             let mut panel = div().flex().flex_col().gap_1().child(
                 Button::new(SharedString::from(format!(
                     "feedback-open-{}",
@@ -140,6 +148,8 @@ impl Desktop {
                         conversation_id: conversation_id.clone(),
                         bot_id: bot_id.clone(),
                         bot_name: bot_name.clone(),
+                        generation: this.snapshot.generation,
+                        operation_id: None,
                     });
                     this.feedback_saved = None;
                     this.feedback_editor
@@ -153,17 +163,21 @@ impl Desktop {
                         div()
                             .text_sm()
                             .text_color(self.palette().muted)
-                            .child(format!(
-                                "反馈已保存到 {bot} 的主聊天，送达状态请查看原消息。"
-                            )),
+                            .child(match saved_message {
+                                Some(message) => format!("反馈已保存到 {bot} 的主聊天，消息 {message} 的送达状态请查看原消息。"),
+                                None => format!("反馈已保存到 {bot} 的主聊天，送达状态请查看原消息。"),
+                            }),
                     )
                     .child(
                         Button::new("feedback-open-chat")
-                            .label("打开主聊天")
+                            .label("查看反馈消息")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(crate::ui::Route::Chat(conversation.clone()), cx);
                             })),
-                    );
+                    )
+                    .children(saved.and_then(|saved| saved.task_id.as_ref()).map(|task_id| {
+                        self.nav("feedback-return-task", "返回原任务", crate::ui::Route::Task(task_id.clone()), cx)
+                    }));
             }
             return panel.into_any_element();
         }
@@ -191,10 +205,44 @@ impl Desktop {
                     .text_color(self.palette().danger)
                     .child(error.clone())
             }))
+            .children(draft.operation_id.as_ref().map(|operation_id| {
+                let operation_id = operation_id.clone();
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("服务器结果未知，先查询原回执。草稿已保留。")
+                    .child(
+                        Button::new("feedback-query")
+                            .label("查询原回执")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send(
+                                    crate::views::backend::Command::QueryInput(
+                                        operation_id.clone(),
+                                    ),
+                                    cx,
+                                );
+                            })),
+                    )
+            }))
+            .children((draft.generation != self.snapshot.generation).then(|| {
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("连接已切换，草稿仍在。取消后从原成果重新开始。")
+            }))
             .child(
-                Textarea::new(&self.feedback_editor)
-                    .h(px(90.))
-                    .aria_label("成果反馈"),
+                if draft.operation_id.is_some() || draft.generation != self.snapshot.generation {
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(self.feedback_editor.read(cx).value().to_string())
+                        .into_any_element()
+                } else {
+                    Textarea::new(&self.feedback_editor)
+                        .h(px(90.))
+                        .aria_label("成果反馈")
+                        .into_any_element()
+                },
             )
             .child(
                 div()
@@ -210,6 +258,8 @@ impl Desktop {
                             })
                             .disabled(
                                 self.feedback_busy
+                                    || draft.operation_id.is_some()
+                                    || draft.generation != self.snapshot.generation
                                     || self.feedback_editor.read(cx).value().trim().is_empty(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -233,7 +283,7 @@ impl Desktop {
                     .child(
                         Button::new("feedback-cancel")
                             .label("取消反馈")
-                            .disabled(self.feedback_busy)
+                            .disabled(self.feedback_busy || draft.operation_id.is_some())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.feedback_draft = None;
                                 this.feedback_saved = None;
@@ -299,5 +349,15 @@ mod tests {
         assert!(valid_feedback_source(&source));
         assert_eq!(feedback_label(&source), "附件 结果.txt");
         assert!(feedback_reference(&source).contains("42 字节"));
+    }
+    #[test]
+    fn task_revision_must_fit_web_safe_integer() {
+        let source = FeedbackSource::TaskResult {
+            scope_id: "scope".into(),
+            task_id: "task".into(),
+            revision: 9_007_199_254_740_992,
+            event_hash: "a".repeat(64),
+        };
+        assert!(!valid_feedback_source(&source));
     }
 }

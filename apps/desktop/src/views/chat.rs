@@ -363,13 +363,7 @@ impl Desktop {
                 .gap_2()
                 .child(div().text_sm().child("发送中"));
             for pending in sending {
-                let text = conversation
-                    .messages
-                    .iter()
-                    .find(|message| message.message_id == pending.message_id)
-                    .map(|message| message.text.as_str())
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or(pending.message_id.as_str());
+                let text = pending.text.as_str();
                 rows = rows.child(
                     div()
                         .flex()
@@ -2007,7 +2001,14 @@ impl Desktop {
             .children(self.companion_recap(cx))
             .child(timeline)
             .child(self.queued_inputs(cx))
-            .child(self.deferred_input_status(cx))
+            .children((!unknown_target).then(|| self.deferred_input_status(cx)))
+            .children(unknown_target.then(|| {
+                self.pending_input_status(
+                    self.selected.as_deref().unwrap_or_default(),
+                    self.selected_target.as_ref(),
+                    cx,
+                )
+            }))
             .child(self.handoff_strip(vibeface_protocol::now_ms() as i64, cx))
             .child(self.presence_line(vibeface_protocol::now_ms() as i64, cx))
             .child(composer);
@@ -2109,6 +2110,12 @@ impl Desktop {
                                     .h(px(90.))
                                     .aria_label("偏好内容"),
                             )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(self.palette().muted)
+                                    .child("只保存你在这里确认的偏好。引用、转贴和附件不会自动成为记忆。最多 500 个字符，保存后由你维护。"),
+                            )
                             .children(self.memory_preference.as_ref().and_then(|draft| {
                                 draft.result.as_ref().map(|current| {
                                     let message_id = message.message_id.clone();
@@ -2154,12 +2161,11 @@ impl Desktop {
                                                     return;
                                                 };
                                                 draft.base = Some(base.clone());
-                                                draft.text =
-                                                    current_text.clone().unwrap_or_default();
                                                 draft.result = None;
                                                 draft.unknown = false;
                                                 draft.pending_operation = None;
                                                 this.memory_editor.update(cx, |state, cx| {
+                                                    state.set_readonly(false, cx);
                                                     state.set_value(draft.text.clone(), window, cx)
                                                 });
                                                 cx.notify();
@@ -2177,7 +2183,7 @@ impl Desktop {
                                             .flex()
                                             .flex_col()
                                             .gap_1()
-                                            .child("服务器结果未知，先查询原回执。草稿已保留。")
+                                            .child("草稿已保留，重试会先查询原操作结果。")
                                             .child(self.button(
                                                 SharedString::from(format!(
                                                     "memory-reconcile-{}",
@@ -2194,7 +2200,11 @@ impl Desktop {
                                     "memory-preference-confirm-{}",
                                     message.message_id
                                 )))
-                                .label("确认保存偏好")
+                                .label(if self.pending_action {
+                                    "正在查明结果…"
+                                } else {
+                                    "确认保存偏好"
+                                })
                                 .disabled(
                                     !self.snapshot.writable
                                         || self.sending
@@ -2331,6 +2341,7 @@ impl Desktop {
                                         .map(|draft| draft.text.clone())
                                         .unwrap_or(memory_text.clone());
                                     this.memory_editor.update(cx, |state, cx| {
+                                        state.set_readonly(false, cx);
                                         state.set_value(editor_text, window, cx)
                                     });
                                     if !saved.is_some() {

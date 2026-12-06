@@ -37,7 +37,15 @@ impl Desktop {
             ))
             .child(self.row("任务交代", task.request.clone()))
             .child(self.row("预期结果", task.expected_result.clone()));
-        let result_unknown = matches!(task.state.as_str(), "needs_reconciliation");
+        let result_unknown = matches!(
+            task.state.as_str(),
+            "unknown"
+                | "unverified"
+                | "dispatch_unverified"
+                | "needs_reconciliation"
+                | "update_pending"
+                | "stop_pending"
+        );
         if result_unknown {
             page = page.child(
                 div()
@@ -47,14 +55,15 @@ impl Desktop {
                     .p_3()
                     .border_1()
                     .border_color(self.palette().border)
-                    .child("任务结果待核实")
+                    .child("还不知道做完没有")
                     .child(
                         div()
                             .text_sm()
                             .text_color(self.palette().muted)
-                            .child("可能已经产生改动。先查询任务记录，再决定是否继续或重试。"),
+                            .child("可能已经做过改动，直接重试可能重复执行。")
+                            .child("先查结果，再决定要不要继续。"),
                     )
-                    .child(self.button("task-query-result", "查询任务结果", Command::Refresh, cx)),
+                    .child(self.button("task-query-result", "先查结果", Command::Refresh, cx)),
             );
         }
         page = page.child(
@@ -333,7 +342,7 @@ impl Desktop {
                 }
             };
             if result_unknown {
-                page = page.child("任务结果待核实期间不能发送补充。查询后再继续。");
+                page = page.child("先让 Bot 查结果，再继续。");
             } else {
                 page = page.child(self.record_composer(
                     bot.conversation_id.clone(),

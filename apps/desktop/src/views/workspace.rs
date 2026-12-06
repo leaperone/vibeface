@@ -705,10 +705,18 @@ impl Desktop {
                     })),
             )
             .children(self.bot_request_open.then(|| {
-                Textarea::new(&self.bot_request_editor)
-                    .h(px(100.))
-                    .aria_label("修改请求草稿")
-                    .disabled(self.bot_request_busy)
+                if self.bot_request_operation.is_some() {
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(self.bot_request_editor.read(cx).value().to_string())
+                        .into_any_element()
+                } else {
+                    Textarea::new(&self.bot_request_editor)
+                        .h(px(100.))
+                        .aria_label("修改请求草稿")
+                        .into_any_element()
+                }
             }))
             .children(self.bot_request_open.then(|| {
                 let draft = ComposerDraft {
@@ -731,6 +739,14 @@ impl Desktop {
                             div().text_color(self.palette().danger).child(error.clone())
                         }),
                     )
+                    .children(self.bot_request_operation.as_ref().map(|operation_id| {
+                        self.button(
+                            "bot-request-query",
+                            "查询原回执",
+                            Command::QueryInput(operation_id.clone()),
+                            cx,
+                        )
+                    }))
                     .child(
                         div()
                             .flex()
@@ -738,7 +754,10 @@ impl Desktop {
                             .child(
                                 Button::new("bot-request-cancel")
                                     .label("取消")
-                                    .disabled(self.bot_request_busy)
+                                    .disabled(
+                                        self.bot_request_busy
+                                            || self.bot_request_operation.is_some(),
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.bot_request_open = false;
                                         this.bot_request_error = None;
@@ -758,7 +777,9 @@ impl Desktop {
                                     },
                                     cx,
                                 )
-                                .disabled(self.bot_request_busy),
+                                .disabled(
+                                    self.bot_request_busy || self.bot_request_operation.is_some(),
+                                ),
                             ),
                     )
             }))

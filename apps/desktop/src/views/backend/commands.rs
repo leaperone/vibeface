@@ -253,7 +253,7 @@ impl Backend {
                 draft,
                 owner,
             } => Box::pin(async move {
-                let result = async {
+                let result: Result<String> = async {
                     draft.validate().map_err(anyhow::Error::msg)?;
                     self.send_draft(conversation_id, draft, None, owner.clone())
                         .await
@@ -279,33 +279,46 @@ impl Backend {
                 source,
                 text,
             } => Box::pin(async move {
-                let result = async {
+                let result: Result<String> = async {
                     let message = crate::views::feedback::feedback_message_for_source(
                         &source,
                         &conversation_id,
                         &text,
                     )
                     .map_err(anyhow::Error::msg)?;
-                    self.send_draft(
-                        conversation_id,
-                        ComposerDraft {
-                            target: InputTarget::BotMain { bot_id },
-                            intent: InputIntent::Continue,
-                            text: message,
-                            attachments: vec![],
-                            expected_revision: None,
-                            quotes: None,
+                    let message_id = self
+                        .send_draft(
+                            conversation_id,
+                            ComposerDraft {
+                                target: InputTarget::BotMain { bot_id },
+                                intent: InputIntent::Continue,
+                                text: message,
+                                attachments: vec![],
+                                expected_revision: None,
+                                quotes: None,
+                            },
+                            None,
+                            None,
+                        )
+                        .await?;
+                    self.pending_special_inputs.insert(
+                        message_id.clone(),
+                        PendingSpecialInput::Feedback {
+                            message_id: message_id.clone(),
                         },
-                        None,
-                        None,
-                    )
-                    .await
+                    );
+                    let _ = self
+                        .emit(Event::FeedbackReceipt {
+                            operation_id: message_id.clone(),
+                            message_id: message_id.clone(),
+                            state: vibeface_client::OperationState::Prepared,
+                        })
+                        .await;
+                    Ok(message_id)
                 }
                 .await;
                 match result {
-                    Ok(()) => {
-                        let _ = self.emit(Event::FeedbackSaved).await;
-                    }
+                    Ok(_) => {}
                     Err(error) => {
                         let _ = self
                             .emit(Event::FeedbackFailed(format!(
@@ -320,16 +333,27 @@ impl Backend {
                 conversation_id,
                 draft,
             } => Box::pin(async move {
-                let result = async {
+                let result: Result<String> = async {
                     draft.validate().map_err(anyhow::Error::msg)?;
-                    self.send_draft(conversation_id, draft, None, None).await
+                    let message_id = self.send_draft(conversation_id, draft, None, None).await?;
+                    self.pending_special_inputs.insert(
+                        message_id.clone(),
+                        PendingSpecialInput::BotRequest {
+                            message_id: message_id.clone(),
+                        },
+                    );
+                    let _ = self
+                        .emit(Event::BotRequestReceipt {
+                            operation_id: message_id.clone(),
+                            message_id: message_id.clone(),
+                            state: vibeface_client::OperationState::Prepared,
+                        })
+                        .await;
+                    Ok(message_id)
                 }
                 .await;
                 match result {
-                    Ok(()) => {
-                        let _ = self.emit(Event::BotRequestSaved).await;
-                        Ok(())
-                    }
+                    Ok(_) => Ok(()),
                     Err(error) => {
                         let _ = self
                             .emit(Event::BotRequestFailed(format!(
@@ -610,6 +634,34 @@ impl Backend {
             }),
             Command::QueryInput(id) => Box::pin(async move {
                 self.client()?.query_input(&id).await?;
+                if let Some(special) = self.pending_special_inputs.get(&id).cloned() {
+                    let state = self
+                        .client()?
+                        .pending()
+                        .await?
+                        .into_iter()
+                        .find(|operation| operation.id == id)
+                        .map(|operation| operation.state)
+                        .unwrap_or(vibeface_client::OperationState::Accepted);
+                    let event = match special {
+                        PendingSpecialInput::Feedback { message_id } => Event::FeedbackReceipt {
+                            operation_id: id.clone(),
+                            message_id,
+                            state,
+                        },
+                        PendingSpecialInput::BotRequest { message_id } => {
+                            Event::BotRequestReceipt {
+                                operation_id: id.clone(),
+                                message_id,
+                                state,
+                            }
+                        }
+                    };
+                    self.emit(event).await?;
+                    if state == vibeface_client::OperationState::Accepted {
+                        self.pending_special_inputs.remove(&id);
+                    }
+                }
                 self.refresh().await?;
                 self.emit(Event::Notice("输入回执已更新。".into())).await?;
                 Ok(())

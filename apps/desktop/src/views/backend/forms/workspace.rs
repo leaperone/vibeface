@@ -84,18 +84,36 @@ impl Backend {
                         task_id: task.task_id.clone(),
                     }
                 };
-                let revised = self
-                    .client()?
-                    .submit(Action::Workspace {
-                        command: WorkspaceCommand::ReviseTask {
-                            task_id: task.task_id.clone(),
-                            expected_revision,
-                            request: get("request"),
-                            expected_result: task.expected_result,
-                            dependencies: task.dependencies,
-                        },
-                    })
-                    .await?;
+                let request = get("request");
+                let revised = if let Some(operation_id) =
+                    self.pending_task_revisions.get(&task.task_id).cloned()
+                {
+                    let result = self.client()?.reconcile(&operation_id).await?;
+                    ensure!(
+                        result.state != vibeface_client::OperationState::Unknown,
+                        "任务修订结果未知，先查询原修订回执；补充尚未发送。"
+                    );
+                    self.pending_task_revisions.remove(&task.task_id);
+                    result
+                } else {
+                    let result = self
+                        .client()?
+                        .submit(Action::Workspace {
+                            command: WorkspaceCommand::ReviseTask {
+                                task_id: task.task_id.clone(),
+                                expected_revision,
+                                request: request.clone(),
+                                expected_result: task.expected_result,
+                                dependencies: task.dependencies,
+                            },
+                        })
+                        .await?;
+                    if result.state == vibeface_client::OperationState::Unknown {
+                        self.pending_task_revisions
+                            .insert(task.task_id.clone(), result.id.clone());
+                    }
+                    result
+                };
                 ensure!(
                     revised.state == vibeface_client::OperationState::Accepted,
                     match revised.state {
@@ -129,7 +147,6 @@ impl Backend {
                         })
                     })
                     .context("任务修订已提交，尚未确认新版本。请查询任务")?;
-                let request = get("request");
                 self.send_draft(
                     bot.conversation_id,
                     ComposerDraft {

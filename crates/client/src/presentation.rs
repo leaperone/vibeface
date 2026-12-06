@@ -118,6 +118,7 @@ mod tests {
             operation_id: "input".into(),
             conversation_id: "chat".into(),
             message_id: "input".into(),
+            text: "原始输入".into(),
             target: json!({"kind": "bot_main", "bot_id": "bot"}),
             delivery: InputDelivery::Unknown,
             receipt: Some(receipt.clone()),

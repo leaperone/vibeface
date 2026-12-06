@@ -97,6 +97,8 @@ pub struct PendingInput {
     pub operation_id: String,
     pub conversation_id: String,
     pub message_id: String,
+    /// Original text from the stored signed message request.
+    pub text: String,
     pub target: Value,
     pub delivery: InputDelivery,
     pub receipt: Option<InputReceipt>,
@@ -284,6 +286,12 @@ pub(crate) fn pending_from_operation(operation: &Operation) -> Result<Option<Pen
         return Ok(None);
     }
     let extras = operation.input.as_ref().cloned().unwrap_or_default();
+    let request: Value =
+        serde_json::from_slice(&operation.bytes).context("持久化输入请求格式无效")?;
+    let text = request["params"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let entry_device_id = extras
         .entry_device_id
         .clone()
@@ -300,6 +308,7 @@ pub(crate) fn pending_from_operation(operation: &Operation) -> Result<Option<Pen
         operation_id: operation.snapshot.id.clone(),
         conversation_id: conversation_id.clone(),
         message_id: message_id.clone(),
+        text,
         target: serde_json::to_value(target)?,
         delivery: delivery_for(operation),
         receipt,
@@ -702,6 +711,43 @@ mod tests {
             "reason":null,"retry_safe":false,"control_event":null
         }));
         assert!(pending_from_operation(&operation).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_input_keeps_original_signed_text() -> Result<()> {
+        let operation = Operation {
+            snapshot: OperationSnapshot {
+                id: "msg".into(),
+                network_id: "n".into(),
+                client_id: "c".into(),
+                target_node: "node".into(),
+                state: OperationState::Prepared,
+                sequence: Some(1),
+                result: None,
+            },
+            lane: "lane".into(),
+            expected_revision: None,
+            bytes: serde_json::to_vec(&json!({
+                "method": "rpc",
+                "params": {"method": "message", "text": "原始补充"}
+            }))?,
+            reconciliation: Reconciliation::Input {
+                conversation_id: "chat".into(),
+                message_id: "msg".into(),
+                target: InputTarget::BotMain {
+                    bot_id: "bot".into(),
+                },
+            },
+            attachments: vec![],
+            upload_scope: None,
+            prerequisites: vec![],
+            input: None,
+        };
+        assert_eq!(
+            pending_from_operation(&operation)?.unwrap().text,
+            "原始补充"
+        );
         Ok(())
     }
 

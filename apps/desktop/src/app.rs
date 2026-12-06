@@ -121,6 +121,8 @@ pub struct Desktop {
     pub(crate) feedback_saved: Option<crate::views::feedback::FeedbackSaved>,
     pub(crate) feedback_busy: bool,
     pub(crate) feedback_error: Option<String>,
+    pub(crate) feedback_pending_message: Option<String>,
+    pub(crate) bot_request_operation: Option<String>,
 }
 impl Desktop {
     pub fn new(
@@ -291,6 +293,8 @@ impl Desktop {
             feedback_saved: None,
             feedback_busy: false,
             feedback_error: None,
+            feedback_pending_message: None,
+            bot_request_operation: None,
         }
     }
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -544,10 +548,7 @@ impl Desktop {
                         .as_ref()
                         .and_then(|value| value.get("current"))
                         .filter(|value| !value.is_null())
-                        && let (Some(text), Some(metadata)) = (
-                            current.get("text").and_then(|value| value.as_str()),
-                            current.get("metadata"),
-                        )
+                        && let Some(metadata) = current.get("metadata")
                         && let (
                             Some(epoch),
                             Some(revision),
@@ -566,7 +567,9 @@ impl Desktop {
                     {
                         draft.result = Some(MemoryReadState {
                             memory_id: memory_id.clone(),
-                            text: Some(text.to_owned()),
+                            text: current
+                                .get("text")
+                                .and_then(|value| value.as_str().map(ToOwned::to_owned)),
                             metadata: MemoryMetadata {
                                 epoch,
                                 revision: revision.to_owned(),
@@ -580,12 +583,33 @@ impl Desktop {
                         });
                     }
                     self.notice = Some(match state {
-                        vibeface_client::OperationState::Accepted => "记忆已保存。".into(),
+                        vibeface_client::OperationState::Accepted => {
+                            if result
+                                .as_ref()
+                                .and_then(|value| value.get("current"))
+                                .is_some_and(|current| {
+                                    current.get("text").is_some_and(serde_json::Value::is_null)
+                                })
+                            {
+                                "记忆已删除。".into()
+                            } else {
+                                "记忆已保存。".into()
+                            }
+                        }
                         vibeface_client::OperationState::Rejected => {
-                            "这次修改已记录，但当前版本已发生变化。草稿已保留。".into()
+                            if result
+                                .as_ref()
+                                .and_then(|value| value.get("state"))
+                                .and_then(serde_json::Value::as_str)
+                                == Some("superseded")
+                            {
+                                "这次修改已记录，但已被其他修改替代。草稿已保留。".into()
+                            } else {
+                                "当前版本与草稿基准不同，草稿已保留。未确认的原操作需等待设备同步确认。".into()
+                            }
                         }
                         vibeface_client::OperationState::Unknown => {
-                            "服务器结果未知，先查询原回执。草稿已保留。".into()
+                            "草稿已保留，重试会先查询原操作结果。".into()
                         }
                         vibeface_client::OperationState::Prepared
                         | vibeface_client::OperationState::Sending => {
@@ -595,17 +619,26 @@ impl Desktop {
                             "操作已关闭，服务器结果仍未知。草稿已保留。".into()
                         }
                     });
-                    if state == vibeface_client::OperationState::Accepted {
-                        if let Some(result) = draft.result.clone() {
-                            self.memory_saved = Some(SavedMemoryPreference {
-                                conversation_id: conversation_id.clone(),
-                                message_id: draft.message_id.clone(),
-                                memory: result,
-                            });
-                        }
+                    let clear_memory_draft = state == vibeface_client::OperationState::Accepted;
+                    if clear_memory_draft && let Some(result) = draft.result.clone() {
+                        self.memory_saved = Some(SavedMemoryPreference {
+                            conversation_id: conversation_id.clone(),
+                            message_id: draft.message_id.clone(),
+                            memory: result,
+                        });
+                    }
+                    if clear_memory_draft {
                         self.memory_preference = None;
                     }
                 }
+                self.memory_editor.update(cx, |editor, cx| {
+                    editor.set_readonly(
+                        self.memory_preference
+                            .as_ref()
+                            .is_some_and(|draft| draft.pending_operation.is_some()),
+                        cx,
+                    )
+                });
                 self.pending_action = false;
                 self.notice_is_error = false;
                 cx.notify();
@@ -616,12 +649,22 @@ impl Desktop {
                 current,
                 receipt,
             } => {
+                let mut recorded_memory = None;
+                let recorded = receipt.as_deref() == Some("recorded");
+                let message_id = self
+                    .memory_preference
+                    .as_ref()
+                    .filter(|draft| {
+                        draft.conversation_id == conversation_id && draft.memory_id == memory_id
+                    })
+                    .map(|draft| draft.message_id.clone());
                 if let Some(draft) = self.memory_preference.as_mut()
                     && draft.conversation_id == conversation_id
                     && draft.memory_id == memory_id
                 {
                     draft.loaded = true;
-                    if let Some(current) = current {
+                    let pending = draft.pending_operation.is_some();
+                    if let Some(current) = current.clone() {
                         draft.base = Some(vibeface_client::MemoryBase {
                             epoch: current.metadata.epoch.try_into().unwrap_or(1),
                             version: Some(vibeface_client::MemoryVersion {
@@ -634,7 +677,10 @@ impl Desktop {
                                 source_event_hash: current.metadata.source_event_hash.clone(),
                             }),
                         });
-                        if let Some(text) = current.text {
+                        if receipt.is_some() {
+                            draft.result = Some(current.clone());
+                        }
+                        if !pending && let Some(text) = current.text {
                             draft.text = text;
                         }
                     } else {
@@ -643,10 +689,32 @@ impl Desktop {
                             version: None,
                         });
                     }
-                    if receipt.is_some() {
+                    if matches!(receipt.as_deref(), Some("recorded" | "superseded")) {
                         draft.pending_operation = None;
+                        draft.unknown = false;
+                        if recorded {
+                            recorded_memory = current;
+                        }
                     }
                 }
+                if recorded && let Some(message_id) = message_id {
+                    if let Some(memory) = recorded_memory {
+                        self.memory_saved = Some(SavedMemoryPreference {
+                            conversation_id,
+                            message_id,
+                            memory,
+                        });
+                    }
+                    self.memory_preference = None;
+                }
+                self.memory_editor.update(cx, |editor, cx| {
+                    editor.set_readonly(
+                        self.memory_preference
+                            .as_ref()
+                            .is_some_and(|draft| draft.pending_operation.is_some()),
+                        cx,
+                    )
+                });
                 self.pending_action = false;
                 self.notice_is_error = false;
                 cx.notify();
@@ -731,33 +799,78 @@ impl Desktop {
                     self.notice_is_error = true;
                 }
             }
-            Event::BotRequestSaved => {
+            Event::BotRequestReceipt {
+                operation_id,
+                state,
+                ..
+            } => {
                 self.bot_request_busy = false;
-                self.bot_request_error = None;
-                self.bot_request_open = false;
-                self.bot_request_editor
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.notice = Some("修改请求已保存在主聊天，等待 Bot 确认。".into());
-                self.notice_is_error = false;
+                if state == vibeface_client::OperationState::Accepted {
+                    self.bot_request_operation = None;
+                    self.bot_request_error = None;
+                    self.bot_request_open = false;
+                    self.bot_request_editor
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    self.notice = Some("修改请求已保存在主聊天，等待 Bot 确认。".into());
+                    self.notice_is_error = false;
+                } else {
+                    self.bot_request_operation = (state
+                        != vibeface_client::OperationState::Accepted
+                        && state != vibeface_client::OperationState::Rejected)
+                        .then_some(operation_id);
+                    self.bot_request_error =
+                        Some(if state == vibeface_client::OperationState::Unknown {
+                            "服务器结果未知，先查询原回执。草稿已保留。".into()
+                        } else {
+                            "修改请求尚未保存，草稿已保留。".into()
+                        });
+                    self.notice_is_error = true;
+                }
             }
             Event::BotRequestFailed(error) => {
                 self.bot_request_busy = false;
                 self.bot_request_error = Some(error);
                 self.notice_is_error = true;
             }
-            Event::FeedbackSaved => {
+            Event::FeedbackReceipt {
+                operation_id,
+                message_id,
+                state,
+            } => {
                 self.feedback_busy = false;
-                self.feedback_error = None;
-                if let Some(draft) = self.feedback_draft.take() {
-                    self.feedback_saved = Some(crate::views::feedback::FeedbackSaved {
-                        conversation_id: draft.conversation_id,
-                        bot_name: draft.bot_name,
-                    });
+                if state == vibeface_client::OperationState::Accepted {
+                    self.feedback_error = None;
+                    if let Some(draft) = self.feedback_draft.take() {
+                        self.feedback_saved = Some(crate::views::feedback::FeedbackSaved {
+                            conversation_id: draft.conversation_id,
+                            bot_name: draft.bot_name,
+                            message_id: Some(message_id),
+                            task_id: match draft.source {
+                                crate::views::feedback::FeedbackSource::TaskResult {
+                                    task_id,
+                                    ..
+                                } => Some(task_id),
+                                _ => None,
+                            },
+                        });
+                    }
+                    self.feedback_pending_message = None;
+                    self.feedback_editor
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    self.notice = Some("反馈已保存到主聊天，送达状态请查看原消息。".into());
+                    self.notice_is_error = false;
+                } else if let Some(draft) = self.feedback_draft.as_mut() {
+                    draft.operation_id = (state != vibeface_client::OperationState::Accepted
+                        && state != vibeface_client::OperationState::Rejected)
+                        .then_some(operation_id);
+                    self.feedback_pending_message = Some(message_id);
+                    self.feedback_error =
+                        Some(if state == vibeface_client::OperationState::Unknown {
+                            "服务器结果未知，先查询原回执。草稿已保留。".into()
+                        } else {
+                            "反馈尚未保存，草稿已保留。".into()
+                        });
                 }
-                self.feedback_editor
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.notice = Some("反馈已保存到主聊天，送达状态请查看原消息。".into());
-                self.notice_is_error = false;
             }
             Event::FeedbackFailed(error) => {
                 self.feedback_busy = false;
@@ -969,6 +1082,8 @@ impl Desktop {
                 | Command::QueryInput(_)
                 | Command::RetryInput(_)
                 | Command::ReleaseInput(_)
+                | Command::ReadMemory { .. }
+                | Command::MemoryControl { .. }
         ) {
             self.pending_action = true;
         }
