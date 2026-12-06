@@ -486,6 +486,7 @@ fn spawn_probe(
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
     ] {
         command.env_remove(name);
     }

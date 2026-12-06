@@ -1163,25 +1163,19 @@ impl Turn {
 /// Uses an explicit `CLAUDE_CONFIG_DIR` when configured, otherwise falls back to the host's
 /// default `$HOME/.claude/projects`.
 fn projects_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let host = crate::discovery::Host::current();
     let home = env
         .get("CLAUDE_CONFIG_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("CLAUDE_CONFIG_DIR")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        })
+        .or(host.claude_config)
         .or_else(|| {
             env.get("HOME")
+                .or_else(|| env.get("USERPROFILE"))
                 .filter(|value| !value.is_empty())
                 .map(|home| PathBuf::from(home).join(".claude"))
         })
-        .or_else(|| {
-            crate::discovery::Host::current()
-                .home
-                .map(|home| home.join(".claude"))
-        })?;
+        .or_else(|| host.home.map(|home| home.join(".claude")))?;
     Some(home.join("projects"))
 }
 

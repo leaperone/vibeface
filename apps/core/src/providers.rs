@@ -1273,6 +1273,22 @@ impl ProviderRoots {
 
     /// Applies private roots without reading personal provider configuration.
     pub fn apply(&self, local: &mut Local) -> Result<()> {
+        let legacy_claude_dir = self
+            .codex_home
+            .parent()
+            .map(|providers| providers.join("claude"));
+        if let Some(legacy) = legacy_claude_dir
+            && local
+                .env
+                .get(Provider::Claude)
+                .get("CLAUDE_CONFIG_DIR")
+                .is_some_and(|value| Path::new(value) == legacy)
+        {
+            local.env.apply(
+                Provider::Claude,
+                BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), None)]),
+            )?;
+        }
         for provider in Provider::ALL {
             local.env.apply(
                 provider,
@@ -2193,7 +2209,7 @@ requires_openai_auth = false
     }
 
     #[test]
-    fn provider_roots_are_derived_inside_the_node_data_directory() {
+    fn provider_roots_are_derived_inside_the_node_data_directory() -> Result<()> {
         let roots = ProviderRoots::new(Path::new("/private/node"));
         assert_eq!(
             roots.codex_home,
@@ -2201,6 +2217,46 @@ requires_openai_auth = false
         );
         assert_eq!(roots.codex_sessions, roots.codex_home.join("sessions"));
         assert!(roots.env(Provider::Claude).is_empty());
+
+        let mut local = Local {
+            switches: Providers::default(),
+            bins: BTreeMap::new(),
+            env: ProviderEnv::default(),
+        };
+        local.env.apply(
+            Provider::Claude,
+            BTreeMap::from([(
+                "CLAUDE_CONFIG_DIR".into(),
+                Some("/private/node/providers/claude".into()),
+            )]),
+        )?;
+        roots.apply(&mut local)?;
+        assert!(
+            !local
+                .env
+                .get(Provider::Claude)
+                .contains_key("CLAUDE_CONFIG_DIR"),
+            "legacy Node-private CLAUDE_CONFIG_DIR is cleared on apply"
+        );
+
+        local.env.apply(
+            Provider::Claude,
+            BTreeMap::from([(
+                "CLAUDE_CONFIG_DIR".into(),
+                Some("/custom/user/claude".into()),
+            )]),
+        )?;
+        roots.apply(&mut local)?;
+        assert_eq!(
+            local
+                .env
+                .get(Provider::Claude)
+                .get("CLAUDE_CONFIG_DIR")
+                .map(String::as_str),
+            Some("/custom/user/claude"),
+            "explicit custom CLAUDE_CONFIG_DIR is preserved"
+        );
+        Ok(())
     }
 
     #[test]

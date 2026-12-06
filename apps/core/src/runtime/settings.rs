@@ -43,9 +43,25 @@ fn provider_setup(
         }));
     }
     if provider == Provider::Claude {
+        let bin = quote(&local.bin(provider).to_string_lossy());
+        if let Some(dir) = local
+            .env
+            .get(Provider::Claude)
+            .get("CLAUDE_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
+        {
+            return Some(json!({
+                "directory": dir,
+                "command": format!(
+                    "env {} {} auth login",
+                    quote(&format!("CLAUDE_CONFIG_DIR={dir}")),
+                    bin
+                )
+            }));
+        }
         return Some(json!({
             "directory": null,
-            "command": format!("{} auth login", quote(&local.bin(provider).to_string_lossy()))
+            "command": format!("{bin} auth login")
         }));
     }
     let directory = match provider {
