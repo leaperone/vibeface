@@ -422,7 +422,6 @@ pub struct Backend {
     attachments: BTreeMap<String, Vec<vibeface_protocol::workspace::Attachment>>,
     memory_context: Option<(String, String)>,
     memory_operations: BTreeMap<String, (String, String)>,
-    pending_task_revisions: BTreeMap<String, String>,
     pending_special_inputs: BTreeMap<String, PendingSpecialInput>,
 }
 #[derive(Clone)]
@@ -496,7 +495,6 @@ impl Backend {
                 attachments: BTreeMap::new(),
                 memory_context: None,
                 memory_operations: BTreeMap::new(),
-                pending_task_revisions: BTreeMap::new(),
                 pending_special_inputs: BTreeMap::new(),
             };
             backend.publish_host().await;
@@ -614,10 +612,14 @@ impl Backend {
                             result: operation.result.clone(),
                         })
                         .await;
+                    let memory_receipt = operation
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.get("state"))
+                        .and_then(serde_json::Value::as_str);
                     if matches!(
-                        operation.state,
-                        vibeface_client::OperationState::Accepted
-                            | vibeface_client::OperationState::Rejected
+                        memory_receipt,
+                        Some("applied" | "already_recorded" | "superseded")
                     ) {
                         self.memory_operations.remove(&operation.id);
                     }

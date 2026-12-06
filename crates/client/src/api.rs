@@ -1395,6 +1395,31 @@ impl Client {
         })
         .await
     }
+    /// Returns durable, unresolved task revisions for a task, including operations
+    /// recovered after reopening the outbox.
+    pub async fn pending_task_revisions(&self, task_id: &str) -> Result<Vec<OperationSnapshot>> {
+        let task_id = task_id.to_owned();
+        self.stored(move |db| {
+            let mut pending = Vec::new();
+            for operation in db.operations()? {
+                if operation.snapshot.state == OperationState::Accepted {
+                    continue;
+                }
+                let request: Value = serde_json::from_slice(&operation.bytes)?;
+                if request["params"]["method"] != "workspace_command" {
+                    continue;
+                }
+                let command: WorkspaceCommand = serde_json::from_value(
+                    request["params"]["command"].clone(),
+                )?;
+                if matches!(command, WorkspaceCommand::ReviseTask { task_id: id, .. } if id == task_id) {
+                    pending.push(operation.snapshot);
+                }
+            }
+            Ok(pending)
+        })
+        .await
+    }
     pub async fn read_notification_record(
         &self,
         notification_id: String,

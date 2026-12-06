@@ -536,15 +536,16 @@ impl Desktop {
                     && draft.conversation_id == conversation_id
                     && draft.memory_id == memory_id
                 {
-                    draft.pending_operation = Some(operation_id.clone());
-                    draft.unknown = state == vibeface_client::OperationState::Unknown;
-                    if matches!(
-                        state,
-                        vibeface_client::OperationState::Accepted
-                            | vibeface_client::OperationState::Rejected
-                    ) {
-                        draft.pending_operation = None;
-                    }
+                    let memory_result_state = result
+                        .as_ref()
+                        .and_then(|value| value.get("state"))
+                        .and_then(serde_json::Value::as_str);
+                    let recorded =
+                        matches!(memory_result_state, Some("applied" | "already_recorded"));
+                    let superseded = memory_result_state == Some("superseded");
+                    let reconciled = recorded || superseded;
+                    draft.pending_operation = (!reconciled).then_some(operation_id.clone());
+                    draft.unknown = !reconciled;
                     if let Some(current) = result
                         .as_ref()
                         .and_then(|value| value.get("current"))
@@ -620,7 +621,7 @@ impl Desktop {
                             "操作已关闭，服务器结果仍未知。草稿已保留。".into()
                         }
                     });
-                    let clear_memory_draft = state == vibeface_client::OperationState::Accepted;
+                    let clear_memory_draft = recorded;
                     if clear_memory_draft && let Some(result) = draft.result.clone() {
                         self.memory_saved = Some(SavedMemoryPreference {
                             conversation_id: conversation_id.clone(),

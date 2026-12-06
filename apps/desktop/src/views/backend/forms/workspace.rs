@@ -85,35 +85,27 @@ impl Backend {
                     }
                 };
                 let request = get("request");
-                let revised = if let Some(operation_id) =
-                    self.pending_task_revisions.get(&task.task_id).cloned()
-                {
-                    let result = self.client()?.reconcile(&operation_id).await?;
+                let pending_revisions =
+                    self.client()?.pending_task_revisions(&task.task_id).await?;
+                for pending in pending_revisions {
+                    let result = self.client()?.reconcile(&pending.id).await?;
                     ensure!(
-                        result.state != vibeface_client::OperationState::Unknown,
+                        result.state == vibeface_client::OperationState::Accepted,
                         "任务修订结果未知，先查询原修订回执；补充尚未发送。"
                     );
-                    self.pending_task_revisions.remove(&task.task_id);
-                    result
-                } else {
-                    let result = self
-                        .client()?
-                        .submit(Action::Workspace {
-                            command: WorkspaceCommand::ReviseTask {
-                                task_id: task.task_id.clone(),
-                                expected_revision,
-                                request: request.clone(),
-                                expected_result: task.expected_result,
-                                dependencies: task.dependencies,
-                            },
-                        })
-                        .await?;
-                    if result.state == vibeface_client::OperationState::Unknown {
-                        self.pending_task_revisions
-                            .insert(task.task_id.clone(), result.id.clone());
-                    }
-                    result
-                };
+                }
+                let revised = self
+                    .client()?
+                    .submit(Action::Workspace {
+                        command: WorkspaceCommand::ReviseTask {
+                            task_id: task.task_id.clone(),
+                            expected_revision,
+                            request: request.clone(),
+                            expected_result: task.expected_result,
+                            dependencies: task.dependencies,
+                        },
+                    })
+                    .await?;
                 ensure!(
                     revised.state == vibeface_client::OperationState::Accepted,
                     match revised.state {

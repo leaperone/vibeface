@@ -642,7 +642,7 @@ impl Backend {
                         .into_iter()
                         .find(|operation| operation.id == id)
                         .map(|operation| operation.state)
-                        .unwrap_or(vibeface_client::OperationState::Accepted);
+                        .unwrap_or(vibeface_client::OperationState::Unknown);
                     let event = match special {
                         PendingSpecialInput::Feedback { message_id } => Event::FeedbackReceipt {
                             operation_id: id.clone(),

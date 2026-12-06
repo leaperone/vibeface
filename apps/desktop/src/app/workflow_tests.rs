@@ -368,6 +368,34 @@ fn bot_request_keeps_local_draft_and_uses_main_bot_target(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn restarted_bot_request_remains_queryable_in_the_shared_status_card(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.pending_inputs = vec![vibeface_client::PendingInput {
+        operation_id: "bot-request-op".into(),
+        conversation_id: "chat-a".into(),
+        message_id: "bot-request-message".into(),
+        text: "请更新合作约定".into(),
+        target: serde_json::json!({"kind":"bot_main","bot_id":"bot-a"}),
+        delivery: vibeface_client::InputDelivery::Unknown,
+        receipt: None,
+        rejection_code: None,
+        rejected: None,
+        entry_device_id: "node-a".into(),
+        release_expected_event: None,
+        release_command_id: None,
+    }];
+    let mut h = open(cx, Route::Chat("chat-a".into()), snapshot);
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    click(&h, cx, "query-result-bot-request-op");
+    let (generation, command) = scoped(h.commands.try_recv().expect("query pending bot request"));
+    assert_eq!(generation, 7);
+    assert!(matches!(command, Command::QueryInput(id) if id == "bot-request-op"));
+}
+
+#[gpui_kit::test]
 fn task_correction_opens_two_step_editor_with_expected_revision(cx: &mut TestAppContext) {
     let h = open(cx, Route::Task("task-b".into()), task_actions_fixture());
     cx.simulate_window_resize(

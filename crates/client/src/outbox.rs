@@ -1087,6 +1087,39 @@ mod tests {
     }
 
     #[test]
+    fn revise_task_operation_remains_a_durable_gate_after_reopen() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "native-revise-task-reopen-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut db = Outbox::open(&dir, "network-a", "client-a")?;
+        let command = crate::wire::WorkspaceCommand::ReviseTask {
+            task_id: "task-a".into(),
+            expected_revision: 4,
+            request: "修订".into(),
+            expected_result: "结果".into(),
+            dependencies: vec![],
+        };
+        let mut original = operation("revise-task-a");
+        original.bytes = serde_json::to_vec(&serde_json::json!({
+            "method": "rpc",
+            "params": {"method": "workspace_command", "command": command}
+        }))?;
+        db.prepare(&original)?;
+        drop(db);
+        let reopened = Outbox::open(&dir, "network-a", "client-a")?;
+        let stored = reopened.get("revise-task-a")?;
+        let request: Value = serde_json::from_slice(&stored.bytes)?;
+        let parsed: crate::wire::WorkspaceCommand =
+            serde_json::from_value(request["params"]["command"].clone())?;
+        assert!(
+            matches!(parsed, crate::wire::WorkspaceCommand::ReviseTask { task_id, .. } if task_id == "task-a")
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_retry_claim_has_one_sender() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("native-claim-retry-{}", uuid::Uuid::new_v4()));
         let mut db = Outbox::open(&dir, "network-a", "client-a")?;
