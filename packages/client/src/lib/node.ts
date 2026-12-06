@@ -78,6 +78,15 @@ export type ProviderChange = {
 }
 const endpointProtocols = ['openai_compatible', 'anthropic', 'openai'] as const
 export type EndpointProtocol = typeof endpointProtocols[number]
+export const endpointProtocolLabels: Record<EndpointProtocol, string> = {
+  openai_compatible: 'OpenAI 兼容',
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+}
+/** Split an OpenCode model list: commas, Chinese commas, or newlines, trimmed and de-duplicated. */
+export function parseEndpointModelLines(modelText: string): string[] {
+  return [...new Set(modelText.split(/[,，\n]/).map((model) => model.trim()).filter(Boolean))]
+}
 /** opencode's custom model service; its models run as `custom/<model>`. The token never comes back, only whether one is stored. */
 export type ProviderEndpoint = { protocol: EndpointProtocol; base_url: string; models: string[]; has_api_key: boolean }
 export function canSetProviderEnvironment(provider: ProviderId, name: string): boolean {
@@ -487,6 +496,26 @@ export function probeIssueText(provider: ProviderId, issue: ProbeIssue): string 
     model_unverified: `${name} 尚未确认这个模型，可发送消息或先检查可用性`, model_unavailable: `${name} 无法使用所选模型，请检查模型设置`,
   }
   return messages[issue.code]
+}
+export const appServerLinkLabels: Record<AppServerLink['state'], string> = {
+  connected: '已连接',
+  starting: '连接中',
+  off: '未启用',
+  not_found: '未找到',
+  handshake_failed: '连不上',
+  launch_failed: '未启动',
+}
+/** Apply a model pick to the bot manager, dropping reasoning effort when that model is provider-controlled. */
+export function managerAfterModelPick(
+  manager: ManagerSettings,
+  models: readonly ModelChoice[] | null,
+  nextModel: string,
+): ManagerSettings | null {
+  if (nextModel === manager.model) return null
+  if (manager.provider === 'cursor' && !nextModel.trim()) return null
+  const nextChoice = models?.find((item) => (nextModel ? item.id === nextModel : item.default))
+  const nextEffort = nextChoice?.effort.state === 'provider_controlled' ? null : manager.reasoning_effort
+  return { ...manager, model: nextModel, reasoning_effort: nextEffort }
 }
 export function parseAppServerLink(value: unknown): AppServerLink {
   const v = record(value, 'App Server 状态')

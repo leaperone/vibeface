@@ -32,16 +32,20 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { deviceCopy } from '@vibeface/client/identity/copy.ts'
 import {
+  appServerLinkLabels,
   authenticationSourceLabels,
   botOnChange,
   canSetProviderEnvironment,
   effortLabel,
   effortOptions,
+  endpointProtocolLabels,
   folderSuggestions,
   localProviderIds,
+  managerAfterModelPick,
   messageOf,
   modelTyped,
   parseAppServerLink,
+  parseEndpointModelLines,
   probeIssueText,
   providerGroups,
   providerIds,
@@ -118,19 +122,17 @@ const appServerModes: readonly { value: AppServerMode; label: string; icon: Luci
   { value: 'spawn', label: deviceCopy.appServer.spawn, icon: Play },
 ]
 
-const protocolOptions: readonly { value: EndpointProtocol; label: string }[] = [
-  { value: 'openai_compatible', label: 'OpenAI 兼容' },
-  { value: 'anthropic', label: 'Anthropic' },
-  { value: 'openai', label: 'OpenAI' },
-]
+const protocolOptions: readonly { value: EndpointProtocol; label: string }[] = (
+  ['openai_compatible', 'anthropic', 'openai'] as const
+).map((value) => ({ value, label: endpointProtocolLabels[value] }))
 
 const linkMeta: Record<AppServerLink['state'], [string, LucideIcon, string]> = {
-  connected: ['text-success', CircleCheck, '已连接'],
-  starting: ['text-muted', LoaderCircle, '连接中'],
-  off: ['text-muted', CircleDashed, '未启用'],
-  not_found: ['text-warning', CircleAlert, '未找到'],
-  handshake_failed: ['text-warning', CircleAlert, '连不上'],
-  launch_failed: ['text-warning', CircleAlert, '未启动'],
+  connected: ['text-success', CircleCheck, appServerLinkLabels.connected],
+  starting: ['text-muted', LoaderCircle, appServerLinkLabels.starting],
+  off: ['text-muted', CircleDashed, appServerLinkLabels.off],
+  not_found: ['text-warning', CircleAlert, appServerLinkLabels.not_found],
+  handshake_failed: ['text-warning', CircleAlert, appServerLinkLabels.handshake_failed],
+  launch_failed: ['text-warning', CircleAlert, appServerLinkLabels.launch_failed],
 }
 
 type Change = Omit<ProviderChange, 'provider'>
@@ -361,7 +363,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
           }
         }
       }
-      toast(`已切换为 ${providerNames[target.provider]}`, 'success')
+      toast(deviceCopy.ai.switchedTo(providerNames[target.provider]), 'success')
     } finally {
       if (connection.isCurrent() && batchTokenRef.current === token) setBatchBusy(false)
     }
@@ -371,7 +373,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
     if (showMultiTool) {
       if (manager?.provider === target.provider) return
       void providerChange(target.provider, 'bot', botOnChange(response, target)).then((ok) => {
-        if (ok) toast(`对话协调已切换为 ${providerNames[target.provider]}`, 'success')
+        if (ok) toast(deviceCopy.ai.coordinatorSwitched(providerNames[target.provider]), 'success')
       })
     } else {
       void selectSimplePrimary(target)
@@ -426,7 +428,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
         }
       }
       setForceMultiTool(false)
-      toast('已切回单 AI', 'success')
+      toast(deviceCopy.ai.backToSingle, 'success')
     } finally {
       if (connection.isCurrent() && batchTokenRef.current === token) setBatchBusy(false)
     }
@@ -465,7 +467,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
                   }
                 }
               }
-              toast('已停用', 'success')
+              toast(deviceCopy.ai.disabled, 'success')
             } finally {
               if (connection.isCurrent() && batchTokenRef.current === token) setBatchBusy(false)
             }
@@ -491,7 +493,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
     <View className="gap-6">
       {needsRead ? (
         <View className="flex-row flex-wrap items-center justify-between gap-2 rounded-panel border border-warning-border bg-warning-subtle/40 px-4 py-3">
-          <Text className="min-w-0 flex-1 text-sm text-warning">上次修改结果未确认，重新读取后再试。</Text>
+          <Text className="min-w-0 flex-1 text-sm text-warning">{deviceCopy.ai.unsavedRead}</Text>
           <Button variant="secondary" disabled={anyBusy} onPress={() => void reloadSettings()}>
             <Text>重新读取</Text>
           </Button>
@@ -631,11 +633,11 @@ function AiSettings({ nodeName }: { nodeName: string }) {
               const summary = providerStatusSummary(item, 'node')
               const action = providerRowAction(item)
               const secondLine = showMultiTool && execEnabled && item.execution_model
-                ? `执行模型 · ${item.execution_model}`
+                ? deviceCopy.ai.executionModelLine(item.execution_model)
                 : summary.state === 'needs_setup' && summary.detail
                   ? summary.detail
                   : showMultiTool && !execEnabled && !manager
-                    ? '开启后同步设为对话 AI'
+                    ? deviceCopy.ai.enableAsCoordinator
                     : null
               const rowError = !isPrimary && error?.at === item.provider ? error.text : ''
 
@@ -654,7 +656,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
                           <Text numberOfLines={1} className="shrink font-medium">{providerNames[item.provider]}</Text>
                           {isPrimary ? (
                             <View className="rounded-pill bg-surface-muted px-2 py-0.5">
-                              <Text className="text-xs font-medium">{showMultiTool ? '对话' : '主力'}</Text>
+                              <Text className="text-xs font-medium">{deviceCopy.ai.roleBadge(showMultiTool)}</Text>
                             </View>
                           ) : null}
                           <ProviderStatusPill item={item} />
@@ -818,11 +820,8 @@ function InstantModelAndEffort({
   ]
 
   const commitModel = (nextModel: string) => {
-    if (nextModel === manager.model) return
-    if (cursor && !nextModel.trim()) return
-    const nextChoice = models?.find((item) => (nextModel ? item.id === nextModel : item.default))
-    const nextEffort = nextChoice?.effort.state === 'provider_controlled' ? null : manager.reasoning_effort
-    void save({ ...manager, model: nextModel, reasoning_effort: nextEffort })
+    const next = managerAfterModelPick(manager, models, nextModel)
+    if (next) void save(next)
   }
 
   return (
@@ -1025,7 +1024,7 @@ function ProviderConfigModal({
                 <View className="flex-row flex-wrap items-center gap-2">
                   {canPromote ? (
                     <Button variant="secondary" disabled={working} onPress={onMakePrimary}>
-                      <Text>{showMultiTool ? '设为对话' : '设为主力'}</Text>
+                      <Text>{deviceCopy.ai.setAsRole(showMultiTool)}</Text>
                     </Button>
                   ) : null}
                   <Button variant="secondary" disabled={working} onPress={() => void onProbe()}>
@@ -1052,7 +1051,7 @@ function ProviderConfigModal({
                       <Text className="text-xs font-medium">1</Text>
                     </View>
                     <View className="min-w-0 flex-1 gap-2">
-                      <Text className="text-sm text-muted">{item.provider === 'cursor' ? '在节点终端运行命令登录 Cursor' : '在节点终端运行登录命令'}</Text>
+                      <Text className="text-sm text-muted">{deviceCopy.ai.loginCommand(item.provider === 'cursor')}</Text>
                       {item.setup.directory ? <Text selectable className="font-mono text-sm text-muted">{display[item.setup.directory] ?? item.setup.directory}</Text> : null}
                       <CopyableId value={item.setup.command} label={`${name} 登录命令`} />
                     </View>
@@ -1061,7 +1060,7 @@ function ProviderConfigModal({
                     <View className="size-6 items-center justify-center rounded-pill bg-surface-muted">
                       <Text className="text-xs font-medium">2</Text>
                     </View>
-                    <Text className="min-w-0 flex-1 text-sm text-muted">完成后刷新状态</Text>
+                    <Text className="min-w-0 flex-1 text-sm text-muted">{deviceCopy.ai.loginRefresh}</Text>
                     <Button variant="secondary" disabled={working} onPress={() => void onProbe()}>
                       <Icon as={busy === `${item.provider}:probe` ? LoaderCircle : RotateCw} />
                       <Text>检查</Text>
@@ -1070,7 +1069,7 @@ function ProviderConfigModal({
                 </View>
               ) : (
                 <Details label="登录命令">
-                  <Text className="text-sm text-muted">在节点终端运行命令切换或重新登录：</Text>
+                  <Text className="text-sm text-muted">{deviceCopy.ai.loginSwitch}</Text>
                   {item.setup.directory ? <Text selectable className="font-mono text-sm text-muted">{display[item.setup.directory] ?? item.setup.directory}</Text> : null}
                   <CopyableId value={item.setup.command} label={`${name} 登录命令`} />
                 </Details>
@@ -1163,10 +1162,8 @@ function ProviderConfigModal({
                   <Variables key={`${item.provider}:env`} item={item} required={false} working={working} change={onChange} />
 
                   <View className="gap-1.5 border-t border-border pt-4">
-                    <Text className="text-sm font-medium">检查记录</Text>
-                    <Text className="text-sm text-muted">
-                      {item.probe.checked_at_ms === null ? '尚未检查' : `检查于 ${new Date(item.probe.checked_at_ms).toLocaleString()}`}
-                    </Text>
+                    <Text className="text-sm font-medium">{deviceCopy.ai.checkRecord}</Text>
+                    <Text className="text-sm text-muted">{deviceCopy.ai.checkedAt(item.probe.checked_at_ms)}</Text>
                     {item.observed
                       ? Object.entries(item.observed).map(([key, observation]) => (
                           <Text key={key} className="text-sm text-muted">
@@ -1175,14 +1172,14 @@ function ProviderConfigModal({
                         ))
                       : null}
                     {item.probe.catalog.state === 'available' && item.probe.catalog.coverage === 'partial' ? (
-                      <Text className="text-sm text-muted">模型列表可能不完整，可手填。</Text>
+                      <Text className="text-sm text-muted">{deviceCopy.ai.partialCatalog}</Text>
                     ) : null}
                     {item.probe.catalog.state === 'unavailable' ? (
-                      <Text className="text-sm text-muted">模型列表暂不可用，可手填模型名。</Text>
+                      <Text className="text-sm text-muted">{deviceCopy.ai.unavailableCatalog}</Text>
                     ) : null}
                     {issue?.code === 'launch_failed' ? (
                       <View className="gap-1 pt-1">
-                        <Text className="text-sm font-medium text-warning">启动失败原因</Text>
+                        <Text className="text-sm font-medium text-warning">{deviceCopy.ai.launchFailedReason}</Text>
                         <Text selectable className="font-mono text-xs text-muted">{issue.detail}</Text>
                       </View>
                     ) : null}
@@ -1243,7 +1240,7 @@ function AppServerSettings({
 
   return (
     <View className="gap-3">
-      <Field label="Codex 连接方式">
+      <Field label={deviceCopy.ai.codexMode}>
         <Segmented
           options={appServerModes}
           value={draft.mode}
@@ -1254,8 +1251,8 @@ function AppServerSettings({
           }}
         />
         <Input
-          accessibilityLabel={draft.mode === 'system' ? '外部连接路径' : '本地 Codex 路径（可选）'}
-          placeholder="本地连接文件的绝对路径"
+          accessibilityLabel={draft.mode === 'system' ? deviceCopy.ai.socketSystem : deviceCopy.ai.socketLocal}
+          placeholder={deviceCopy.ai.socketPath}
           autoCapitalize="none"
           autoCorrect={false}
           className="font-mono"
@@ -1267,9 +1264,9 @@ function AppServerSettings({
           }}
         />
         <Text className="text-sm text-muted">
-          {draft.mode === 'system' ? '填写节点电脑上的绝对路径。' : '仅在同步回复到本地 Codex 会话时填写。'}
+          {deviceCopy.ai.socketHint(draft.mode === 'system')}
         </Text>
-        {invalid ? <Text role="alert" className="text-sm text-warning">填写节点电脑上的绝对路径。</Text> : null}
+        {invalid ? <Text role="alert" className="text-sm text-warning">{deviceCopy.ai.socketHint(true)}</Text> : null}
         <View className="flex-row flex-wrap items-center gap-2">
           {dirty ? <Button variant="secondary" disabled={working} onPress={saveConnection}><Text>保存</Text></Button> : null}
           <Button
@@ -1289,7 +1286,7 @@ function AppServerSettings({
           </Button>
         </View>
         {testDirty ? (
-          <Text className="text-sm text-muted">保存后可测试</Text>
+          <Text className="text-sm text-muted">{deviceCopy.ai.saveBeforeTest}</Text>
         ) : blocked ? null : (
           <View className="flex-row items-center gap-2">
             <Icon as={icon} className={cn('size-4', tone)} />
@@ -1302,13 +1299,13 @@ function AppServerSettings({
       </Field>
       {draft.mode === 'spawn' ? (
         <View className="gap-0.5">
-          <Text className="text-sm font-medium">节点 Codex 目录</Text>
-          <Text selectable className="font-mono text-xs text-muted">{home ? (display[home] ?? home) : '由节点自动创建'}</Text>
+          <Text className="text-sm font-medium">{deviceCopy.ai.codexHome}</Text>
+          <Text selectable className="font-mono text-xs text-muted">{home ? (display[home] ?? home) : deviceCopy.ai.codexHomeAuto}</Text>
         </View>
       ) : null}
       {sessions ? (
         <View className="gap-0.5">
-          <Text className="text-sm font-medium">会话目录</Text>
+          <Text className="text-sm font-medium">{deviceCopy.ai.sessionsDir}</Text>
           <Text selectable className="font-mono text-xs text-muted">{display[sessions] ?? sessions}</Text>
         </View>
       ) : null}
@@ -1329,7 +1326,7 @@ function EndpointDetails({
   const [baseUrl, setBaseUrl] = useState(endpoint?.base_url ?? '')
   const [modelText, setModelText] = useState(endpoint?.models.join('\n') ?? '')
   const [token, setToken] = useState('')
-  const models = [...new Set(modelText.split(/[,，\n]/).map((model) => model.trim()).filter(Boolean))]
+  const models = parseEndpointModelLines(modelText)
   const dirty = Boolean(token.trim())
     || protocol !== (endpoint?.protocol ?? 'openai_compatible')
     || baseUrl.trim() !== (endpoint?.base_url ?? '')

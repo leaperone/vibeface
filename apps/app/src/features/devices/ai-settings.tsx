@@ -6,17 +6,21 @@ import { cn } from "@/lib/utils"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { deviceCopy } from "@vibeface/client/identity/copy.ts"
 import {
+  appServerLinkLabels,
   authenticationSourceLabels,
   botOnChange,
   canSetProviderEnvironment,
   effortLabel,
   effortOptions,
+  endpointProtocolLabels,
   folderSuggestions,
   localProviderIds,
+  managerAfterModelPick,
   messageOf,
   modelTyped,
   nodeAiOverview,
   parseAppServerLink,
+  parseEndpointModelLines,
   parseNodeSettings,
   parseProvider,
   probeIssueText,
@@ -121,12 +125,6 @@ const appServerModes: { value: AppServerMode; label: string; icon: LucideIcon }[
   { value: "spawn", label: deviceCopy.appServer.spawn, icon: Play },
 ]
 
-const protocolLabels: Record<EndpointProtocol, string> = {
-  openai_compatible: "OpenAI 兼容",
-  anthropic: "Anthropic",
-  openai: "OpenAI",
-}
-
 type Display = Record<string, string>
 type Subject = "computer" | "node"
 type Change = ProviderChange
@@ -148,12 +146,12 @@ function ProviderStatusBadge({ item, subject = "computer" }: { item: ProviderSta
 
 function LinkLine({ link, prefix = "" }: { link: AppServerLink; prefix?: string }) {
   const [tone, Icon, label] = {
-    connected: ["text-success", CircleCheck, "已连接"],
-    starting: ["text-secondary", LoaderCircle, "连接中"],
-    off: ["text-secondary", Power, "未启用"],
-    not_found: ["text-warning", CircleAlert, "未找到"],
-    handshake_failed: ["text-warning", CircleAlert, "连不上"],
-    launch_failed: ["text-warning", CircleAlert, "未启动"],
+    connected: ["text-success", CircleCheck, appServerLinkLabels.connected],
+    starting: ["text-secondary", LoaderCircle, appServerLinkLabels.starting],
+    off: ["text-secondary", Power, appServerLinkLabels.off],
+    not_found: ["text-warning", CircleAlert, appServerLinkLabels.not_found],
+    handshake_failed: ["text-warning", CircleAlert, appServerLinkLabels.handshake_failed],
+    launch_failed: ["text-warning", CircleAlert, appServerLinkLabels.launch_failed],
   }[link.state] as [string, LucideIcon, string]
   return (
     <span role="status" className={cn("flex min-w-0 items-center gap-1.5 text-sm", tone)}>
@@ -180,8 +178,6 @@ function PathInput({ saved, display, value, className, ...props }: ComponentProp
     />
   )
 }
-
-const placeholders = { socket: "本地连接文件的绝对路径" }
 
 /**
  * Compact overview card for `/devices`: shows the connected node's primary AI & folders at a glance
@@ -587,7 +583,7 @@ export function AiSettings({
         }
       }
       setBusy("")
-      toast(`已切换为 ${providerNames[target.provider]}`, { tone: "success" })
+      toast(deviceCopy.ai.switchedTo(providerNames[target.provider]), { tone: "success" })
     } finally {
       if (connection.isCurrent() && batchTokenRef.current === token) {
         batchLockRef.current = false
@@ -657,7 +653,7 @@ export function AiSettings({
       }
       setBusy("")
       setForceMultiTool(false)
-      toast("已切回单 AI", { tone: "success" })
+      toast(deviceCopy.ai.backToSingle, { tone: "success" })
     } finally {
       if (connection.isCurrent() && batchTokenRef.current === token) {
         batchLockRef.current = false
@@ -694,7 +690,7 @@ export function AiSettings({
         }
       }
       setBusy("")
-      toast("已停用", { tone: "success" })
+      toast(deviceCopy.ai.disabled, { tone: "success" })
     } finally {
       if (connection.isCurrent() && batchTokenRef.current === token) {
         batchLockRef.current = false
@@ -840,7 +836,7 @@ export function AiSettings({
     if (showMultiTool) {
       if (manager?.provider === target.provider) return
       void providerChange(target.provider, "bot", botOnChange(response, target)).then((ok) => {
-        if (ok) toast(`对话协调已切换为 ${providerNames[target.provider]}`, { tone: "success" })
+        if (ok) toast(deviceCopy.ai.coordinatorSwitched(providerNames[target.provider]), { tone: "success" })
       })
     } else {
       void selectSimplePrimary(target)
@@ -859,7 +855,7 @@ export function AiSettings({
         <InlineError error={error.cause} action={needsRead ? { label: "重新读取", onClick: () => void load() } : undefined} />
       ) : needsRead ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-panel border border-warning-border bg-warning-subtle/40 px-4 py-3 text-sm text-warning">
-          <span>上次修改结果未确认，重新读取后再试。</span>
+          <span>{deviceCopy.ai.unsavedRead}</span>
           <Button type="button" variant="secondary" size="sm" onClick={() => void load()}>重新读取</Button>
         </div>
       ) : null}
@@ -1043,11 +1039,11 @@ export function AiSettings({
                 const summary = providerStatusSummary(item, subject)
                 const action = providerRowAction(item)
                 const secondLine = showMultiTool && execEnabled && item.execution_model
-                  ? `执行模型 · ${item.execution_model}`
+                  ? deviceCopy.ai.executionModelLine(item.execution_model)
                   : summary.state === "needs_setup" && summary.detail
                     ? summary.detail
                     : showMultiTool && !execEnabled && !manager
-                      ? "开启后同步设为对话 AI"
+                      ? deviceCopy.ai.enableAsCoordinator
                       : null
                 const rowError = !isPrimary && error?.at === item.provider ? error.cause : null
                 const rowCodexMissing = (rowError as { code?: unknown } | null)?.code === "codex_missing"
@@ -1066,7 +1062,7 @@ export function AiSettings({
                             <span className="truncate font-medium">{providerNames[item.provider]}</span>
                             {isPrimary ? (
                               <span className="inline-flex shrink-0 items-center rounded-pill bg-surface-muted px-2 py-0.5 text-xs font-medium text-foreground">
-                                {showMultiTool ? "对话" : "主力"}
+                                {deviceCopy.ai.roleBadge(showMultiTool)}
                               </span>
                             ) : null}
                             <ProviderStatusBadge item={item} subject={subject} />
@@ -1283,11 +1279,8 @@ function InstantModelAndEffort({
     : []
 
   const commitModel = (nextModel: string) => {
-    if (nextModel === manager.model) return
-    if (cursor && !nextModel.trim()) return
-    const nextChoice = models?.find((item) => (nextModel ? item.id === nextModel : item.default))
-    const nextEffort = nextChoice?.effort.state === "provider_controlled" ? null : manager.reasoning_effort
-    void save({ ...manager, model: nextModel, reasoning_effort: nextEffort })
+    const next = managerAfterModelPick(manager, models, nextModel)
+    if (next) void save(next)
   }
 
   return (
@@ -1578,7 +1571,7 @@ function ProviderDrawerBody({
           <div className="flex flex-wrap items-center gap-2">
             {canPromote ? (
               <Button type="button" variant="secondary" size="sm" disabled={working} onClick={makePrimary}>
-                {showMultiTool ? "设为对话" : "设为主力"}
+                {deviceCopy.ai.setAsRole(showMultiTool)}
               </Button>
             ) : null}
             <Button type="button" variant="secondary" size="sm" disabled={working} onClick={() => void probe()}>
@@ -1606,7 +1599,7 @@ function ProviderDrawerBody({
               <li className="flex gap-3">
                 <span className="grid size-6 shrink-0 place-items-center rounded-pill bg-surface-muted text-xs font-medium tabular-nums">1</span>
                 <div className="grid min-w-0 flex-1 gap-2">
-                  <span className="text-secondary">{item.provider === "cursor" ? "在节点终端运行命令登录 Cursor" : "在节点终端运行登录命令"}</span>
+                  <span className="text-secondary">{deviceCopy.ai.loginCommand(item.provider === "cursor")}</span>
                   {item.setup.directory ? <FolderPath path={item.setup.directory} shown={display[item.setup.directory]} /> : null}
                   <div className="flex min-w-0 items-end gap-2">
                     <div className="min-w-0 flex-1">
@@ -1620,7 +1613,7 @@ function ProviderDrawerBody({
               </li>
               <li className="flex items-center gap-3">
                 <span className="grid size-6 shrink-0 place-items-center rounded-pill bg-surface-muted text-xs font-medium tabular-nums">2</span>
-                <span className="min-w-0 flex-1 text-secondary">完成后刷新状态</span>
+                <span className="min-w-0 flex-1 text-secondary">{deviceCopy.ai.loginRefresh}</span>
                 <Button type="button" variant="secondary" size="sm" disabled={working} onClick={() => void probe()}>
                   <BusyIcon busy={busy === `${item.provider}:probe`} icon={RotateCw} />检查
                 </Button>
@@ -1629,7 +1622,7 @@ function ProviderDrawerBody({
           </section>
         ) : (
           <Details label="登录命令">
-            <p className="text-sm text-secondary">在节点终端运行命令切换或重新登录：</p>
+            <p className="text-sm text-secondary">{deviceCopy.ai.loginSwitch}</p>
             {item.setup.directory ? <FolderPath path={item.setup.directory} shown={display[item.setup.directory]} /> : null}
             <div className="flex min-w-0 items-end gap-2">
               <div className="min-w-0 flex-1">
@@ -1771,8 +1764,8 @@ function ProviderDrawerBody({
             </div>
 
             <div className="grid gap-2 border-t pt-4 text-sm text-secondary">
-              <p className="font-medium text-foreground">检查记录</p>
-              <p>{item.probe.checked_at_ms === null ? "尚未检查" : `检查于 ${new Date(item.probe.checked_at_ms).toLocaleString()}`}</p>
+              <p className="font-medium text-foreground">{deviceCopy.ai.checkRecord}</p>
+              <p>{deviceCopy.ai.checkedAt(item.probe.checked_at_ms)}</p>
               {item.observed ? (
                 <ul className="grid gap-1">
                   {Object.entries(item.observed).map(([key, observation]) => (
@@ -1780,11 +1773,11 @@ function ProviderDrawerBody({
                   ))}
                 </ul>
               ) : null}
-              {item.probe.catalog.state === "available" && item.probe.catalog.coverage === "partial" ? <p>模型列表可能不完整，可手填。</p> : null}
-              {item.probe.catalog.state === "unavailable" ? <p>模型列表暂不可用，可手填模型名。</p> : null}
+              {item.probe.catalog.state === "available" && item.probe.catalog.coverage === "partial" ? <p>{deviceCopy.ai.partialCatalog}</p> : null}
+              {item.probe.catalog.state === "unavailable" ? <p>{deviceCopy.ai.unavailableCatalog}</p> : null}
               {issue?.code === "launch_failed" ? (
                 <div className="grid gap-1">
-                  <span className="font-medium text-warning">启动失败原因</span>
+                  <span className="font-medium text-warning">{deviceCopy.ai.launchFailedReason}</span>
                   <code className="break-all font-mono text-xs">{issue.detail}</code>
                 </div>
               ) : null}
@@ -1845,9 +1838,9 @@ function AppServerSettings({
           if (dirty) void save("app_server", { app_server: { mode: draft.mode, socket: draft.socket.trim() || null } })
         }}
       >
-        <p className="text-sm font-medium text-secondary">Codex 连接方式</p>
+        <p className="text-sm font-medium text-secondary">{deviceCopy.ai.codexMode}</p>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Segmented label="Codex 连接方式" labels fill value={draft.mode} options={appServerModes} disabled={working} onChange={(mode) => setDraft({ ...draft, mode })} />
+          <Segmented label={deviceCopy.ai.codexMode} labels fill value={draft.mode} options={appServerModes} disabled={working} onChange={(mode) => setDraft({ ...draft, mode })} />
           {dirty ? <Button type="submit" variant="secondary" disabled={working}><BusyIcon busy={busy.endsWith(":app_server")} />保存</Button> : null}
           <Button type="button" variant="ghost" disabled={working || testing || testDirty || blocked || link.state === "off"} onClick={() => void runTest()}>
             <BusyIcon busy={testing} icon={PlugZap} />测试
@@ -1855,11 +1848,11 @@ function AppServerSettings({
         </div>
         <div className="grid gap-1">
           <Input
-            label={draft.mode === "system" ? "外部连接路径" : "本地 Codex 路径（可选）"}
+            label={draft.mode === "system" ? deviceCopy.ai.socketSystem : deviceCopy.ai.socketLocal}
             id="codex-socket"
             name="socket"
             className="min-w-0 font-mono"
-            placeholder={placeholders.socket}
+            placeholder={deviceCopy.ai.socketPath}
             required={draft.mode === "system"}
             pattern="/.*"
             maxLength={1024}
@@ -1869,10 +1862,10 @@ function AppServerSettings({
             onChange={(event) => setDraft({ ...draft, socket: event.target.value })}
           />
           <p className="text-sm text-secondary">
-            {draft.mode === "system" ? "填写节点电脑上的绝对路径。" : "仅在同步回复到本地 Codex 会话时填写。"}
+            {deviceCopy.ai.socketHint(draft.mode === "system")}
           </p>
         </div>
-        {testDirty ? <p role="status" className="text-sm text-secondary">保存后可测试</p> : blocked ? null : <LinkLine link={shown} prefix={tested ? "测试：" : ""} />}
+        {testDirty ? <p role="status" className="text-sm text-secondary">{deviceCopy.ai.saveBeforeTest}</p> : blocked ? null : <LinkLine link={shown} prefix={tested ? "测试：" : ""} />}
         {!testDirty && (shown.state === "handshake_failed" || shown.state === "launch_failed") ? (
           <code className="break-all font-mono text-xs text-warning">{shown.reason}</code>
         ) : null}
@@ -1881,13 +1874,13 @@ function AppServerSettings({
         <div className="grid gap-2 text-sm text-secondary">
           {draft.mode === "spawn" ? (
             <p className="grid gap-0.5">
-              <span className="font-medium text-foreground">节点 Codex 目录</span>
-              <FolderPath path={home ?? ""} shown={home ? display[home] : "由节点自动创建"} />
+              <span className="font-medium text-foreground">{deviceCopy.ai.codexHome}</span>
+              <FolderPath path={home ?? ""} shown={home ? display[home] : deviceCopy.ai.codexHomeAuto} />
             </p>
           ) : null}
           {sessions ? (
             <p className="grid gap-0.5">
-              <span className="font-medium text-foreground">会话目录</span>
+              <span className="font-medium text-foreground">{deviceCopy.ai.sessionsDir}</span>
               <FolderPath path={sessions} shown={display[sessions]} />
             </p>
           ) : null}
@@ -2008,7 +2001,7 @@ function EndpointDetails({
   const [modelText, setModelText] = useState(endpoint?.models.join("\n") ?? "")
   const [token, setToken] = useState("")
   const [deleting, setDeleting] = useState(false)
-  const models = [...new Set(modelText.split(/[,，\n]/).map((model) => model.trim()).filter(Boolean))]
+  const models = parseEndpointModelLines(modelText)
   const dirty = Boolean(token.trim())
     || protocol !== (endpoint?.protocol ?? "openai_compatible")
     || baseUrl.trim() !== (endpoint?.base_url ?? "")
@@ -2037,7 +2030,7 @@ function EndpointDetails({
           disabled={working}
           value={"arc:" + protocol}
           onValueChange={(selected) => setProtocol(selected.slice(4) as EndpointProtocol)}
-          options={Object.entries(protocolLabels).map(([value, label]) => ({ value: "arc:" + value, label }))}
+          options={Object.entries(endpointProtocolLabels).map(([value, label]) => ({ value: "arc:" + value, label }))}
         />
       </div>
       <Input label="Base URL" type="url" required spellCheck={false} maxLength={2048} value={baseUrl} disabled={working} onChange={(event) => setBaseUrl(event.target.value)} />
