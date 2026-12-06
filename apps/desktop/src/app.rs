@@ -1,6 +1,7 @@
 use crate::views::composer_keys::submit_key;
 use crate::{
     theme::Palette,
+    theme_tokens,
     ui::*,
     views::{
         backend::{ActiveRecord, Command, Event, HostAction, IdentityAction},
@@ -10,7 +11,7 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        Disableable,
+        Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState, TextareaState},
     },
@@ -1559,6 +1560,7 @@ impl Desktop {
         let network = self.snapshot.network.clone();
         Button::new(id)
             .label(label)
+            .w_auto()
             .disabled(self.pending_action || !command.available(&self.snapshot))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.same_view_scope(generation, &network) {
@@ -1581,6 +1583,8 @@ impl Desktop {
         Button::new(id)
             .label(label)
             .ghost()
+            .small()
+            .w_auto()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.same_view_scope(generation, &network) {
                     this.navigate(route.clone(), cx)
@@ -1599,6 +1603,7 @@ impl Desktop {
         let network = self.snapshot.network.clone();
         Button::new(id)
             .label(label)
+            .w_auto()
             .disabled(editor.needs_node_operator() && !self.snapshot.can_configure)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.same_view_scope(generation, &network) {
@@ -1618,6 +1623,7 @@ impl Desktop {
         Button::new(id)
             .label(label)
             .danger()
+            .w_auto()
             .disabled(self.pending_action || !command.available(&self.snapshot))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.same_view_scope(generation, &network) {
@@ -1641,10 +1647,16 @@ impl Desktop {
     }
 
     pub(crate) fn profile_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut page = div().flex().flex_col().gap_3().child(self.row(
-            "个人网络档案",
-            "每个档案独立保存身份与待发记录。这里的网络信息是历史提示，连接时仍会重新验证。",
-        ));
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .w_full()
+            .gap_3()
+            .child(self.row(
+                "个人网络档案",
+                "每个档案独立保存身份与待发记录。这里的网络信息是历史提示，连接时仍会重新验证。",
+            ));
         for profile in &self.snapshot.profiles {
             let selected = self.snapshot.profile_id.as_deref() == Some(profile.id.as_str());
             let mut row = self.row(
@@ -1983,50 +1995,141 @@ impl Desktop {
     fn shell_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
         let mut side = div()
-            .w(px(210.))
+            .w(px(240.))
             .h_full()
+            .relative()
             .flex_none()
             .bg(p.sidebar)
             .border_r_1()
             .border_color(p.border)
-            .p_3()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_0()
             .child(
                 div()
-                    .px_3()
-                    .py_4()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Vibeface"),
+                    .h(px(52.))
+                    .pl(px(18.))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(28.))
+                            .rounded(px(9.))
+                            .bg(p.foreground)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path("icons/mark-glyph.svg")
+                                    .size(px(16.))
+                                    .text_color(p.background),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family("Inter")
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Vibeface"),
+                    ),
             );
-        for (id, title, route) in [
-            ("home", "Bot", Route::Home),
-            ("tasks", "任务", Route::Tasks),
-            ("channels", "频道", Route::Channels),
-            ("memory", "记忆", Route::Memory),
-            ("schedules", "计划", Route::Schedules),
-            ("devices", "设备", Route::Devices),
-        ] {
-            side = side.child(self.nav(id, title, route, cx));
-        }
-        side = side.child(div().flex_1());
-        for (id, title, route) in [
-            ("connect", "连接", Route::Connect),
-            ("node", "本机 Node", Route::Node),
-            ("settings", "设置", Route::Settings),
-        ] {
-            side = side.child(self.nav(id, title, route, cx));
-        }
-        side.child(div().px_3().py_2().text_xs().text_color(p.muted).child(
-            if self.snapshot.online {
-                "网络在线"
-            } else {
-                "未连接"
-            },
-        ))
-        .into_any_element()
+        side = side.child(
+            div()
+                .id("sidebar-nav")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(12.))
+                .pt(px(4.))
+                .pb(px(8.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(1.))
+                .children([
+                    self.sidebar_nav("home", "Bot", Route::Home, "bot", cx),
+                    self.sidebar_nav("tasks", "任务", Route::Tasks, "list-checks", cx),
+                    self.sidebar_nav("channels", "频道", Route::Channels, "hash", cx),
+                    self.sidebar_nav("memory", "记忆", Route::Memory, "brain", cx),
+                    self.sidebar_nav("schedules", "计划", Route::Schedules, "calendar-clock", cx),
+                    self.sidebar_nav("devices", "设备", Route::Devices, "monitor-smartphone", cx),
+                ]),
+        );
+        side = side.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .bg(p.sidebar)
+                .h(px(176.))
+                .px(px(12.))
+                .pb(px(8.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .h(px(32.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded(px(theme_tokens::RADIUS_PILL))
+                                .bg(if self.snapshot.online {
+                                    p.success
+                                } else {
+                                    p.text_muted
+                                }),
+                        )
+                        .child(if self.snapshot.online {
+                            "网络在线"
+                        } else {
+                            "未连接"
+                        }),
+                )
+                .child(self.sidebar_nav("connect", "连接", Route::Connect, "plug", cx))
+                .child(self.sidebar_nav("node", "本机 Node", Route::Node, "server", cx))
+                .child(self.sidebar_nav("settings", "设置", Route::Settings, "settings", cx)),
+        );
+        side.into_any_element()
+    }
+    fn sidebar_nav(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        route: Route,
+        icon: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let active = self.route == route;
+        let generation = self.snapshot.generation;
+        let network = self.snapshot.network.clone();
+        Button::new(id)
+            .label(label)
+            .icon(gpui_kit::component::Icon::default().path(format!("icons/lucide/{icon}.svg")))
+            .ghost()
+            .small()
+            .selected(active)
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .justify_start()
+            .gap(px(10.))
+            .font_family("Inter")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.same_view_scope(generation, &network) {
+                    this.navigate(route.clone(), cx)
+                }
+            }))
     }
     pub(crate) fn palette(&self) -> Palette {
         if self.dark {
@@ -2045,11 +2148,22 @@ impl Desktop {
         div()
             .flex()
             .flex_col()
+            .items_start()
+            .w_full()
             .gap_2()
-            .py_4()
-            .border_b_1()
+            .p_5()
+            .max_w(px(768.))
+            .mx_auto()
+            .border_1()
             .border_color(self.palette().border)
-            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+            .rounded(px(theme_tokens::RADIUS_PANEL))
+            .bg(self.palette().surface)
+            .child(
+                div()
+                    .font_family("Geist")
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title),
+            )
             .child(
                 div()
                     .text_sm()
@@ -2059,7 +2173,16 @@ impl Desktop {
     }
 
     pub(crate) fn page(&self) -> Div {
-        div().flex().flex_col().gap_4().p_6().w_full()
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .max_w(px(768.))
+            .mx_auto()
+            .px_8()
+            .py_6()
+            .pb(px(48.))
     }
 
     fn choose_identity_file(
@@ -2290,49 +2413,58 @@ impl Render for Desktop {
                         ))
                 }))
                 .child(
-                    Button::new("save-form")
-                        .disabled(
-                            self.form_pending
-                                || self.form.as_ref().is_some_and(|form| {
-                                    form.editor.needs_node_operator()
-                                        && !if form.owner_node_id.is_some() {
-                                            self.snapshot.can_configure_owner
-                                        } else {
-                                            self.snapshot.can_configure
-                                        }
-                                }),
-                        )
-                        .label(
-                            if self.form.as_ref().is_some_and(|form| {
-                                matches!(
-                                    form.editor,
-                                    Editor::EditBot
-                                        | Editor::BotModel(_)
-                                        | Editor::Schedule
-                                        | Editor::EditSchedule(_)
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("save-form")
+                                .disabled(
+                                    self.form_pending
+                                        || self.form.as_ref().is_some_and(|form| {
+                                            form.editor.needs_node_operator()
+                                                && !if form.owner_node_id.is_some() {
+                                                    self.snapshot.can_configure_owner
+                                                } else {
+                                                    self.snapshot.can_configure
+                                                }
+                                        }),
                                 )
-                            }) {
-                                "发送修改请求"
-                            } else if self
-                                .form
-                                .as_ref()
-                                .is_some_and(|form| matches!(form.editor, Editor::CloseSettings(_)))
-                            {
-                                "关闭未知提醒并取消待发依赖，原结果仍未知"
-                            } else {
-                                "确认并保存"
-                            },
+                                .label(
+                                    if self.form.as_ref().is_some_and(|form| {
+                                        matches!(
+                                            form.editor,
+                                            Editor::EditBot
+                                                | Editor::BotModel(_)
+                                                | Editor::Schedule
+                                                | Editor::EditSchedule(_)
+                                        )
+                                    }) {
+                                        "发送修改请求"
+                                    } else if self.form.as_ref().is_some_and(|form| {
+                                        matches!(form.editor, Editor::CloseSettings(_))
+                                    }) {
+                                        "关闭未知提醒并取消待发依赖，原结果仍未知"
+                                    } else {
+                                        "确认并保存"
+                                    },
+                                )
+                                .primary()
+                                .small()
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.submit_form(window, cx)),
+                                ),
                         )
-                        .primary()
-                        .on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx))),
-                )
-                .child(
-                    Button::new("cancel-form")
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.form = None;
-                            cx.notify();
-                        })),
+                        .child(
+                            Button::new("cancel-form")
+                                .label("取消")
+                                .secondary()
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.form = None;
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .into_any_element()
         } else {
@@ -2400,27 +2532,31 @@ impl Render for Desktop {
             .h_full()
             .child(
                 div()
+                    .h(px(56.))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_6()
-                    .py_4()
+                    .px_8()
                     .border_b_1()
                     .border_color(p.border)
                     .child(
                         div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_lg()
+                            .font_family("Geist")
+                            .font_weight(FontWeight::MEDIUM)
                             .child(self.route.title()),
                     )
                     .child(self.button("refresh", "刷新", Command::Refresh, cx)),
             )
             .child(
                 div()
-                    .px_6()
-                    .py_2()
+                    .px_8()
+                    .py_3()
+                    .max_w(px(768.))
+                    .mx_auto()
+                    .w_full()
                     .text_sm()
-                    .text_color(p.muted)
+                    .text_color(p.text_muted)
                     .child(self.snapshot.status.clone()),
             );
         if self.snapshot.cached {
@@ -2492,12 +2628,21 @@ impl Render for Desktop {
         if let Some(notice) = &self.notice {
             main = main.child(
                 div()
-                    .px_6()
+                    .max_w(px(704.))
+                    .mx_auto()
+                    .w_full()
+                    .px_0()
                     .py_3()
+                    .rounded(px(theme_tokens::RADIUS_CONTROL))
+                    .bg(if self.notice_is_error {
+                        p.danger.opacity(0.08)
+                    } else {
+                        p.success.opacity(0.08)
+                    })
                     .text_color(if self.notice_is_error {
                         p.danger
                     } else {
-                        p.foreground
+                        p.muted
                     })
                     .child(notice.clone()),
             );

@@ -5,25 +5,41 @@ use gpui_kit::*;
 pub struct Palette {
     pub background: Hsla,
     pub sidebar: Hsla,
+    pub surface: Hsla,
     pub foreground: Hsla,
     pub muted: Hsla,
+    pub text_muted: Hsla,
     pub border: Hsla,
     pub accent: Hsla,
     pub selected: Hsla,
     pub danger: Hsla,
+    pub success: Hsla,
 }
 
 impl Palette {
     fn from_tokens(tokens: &ArcColors) -> Self {
         Self {
             background: gpui_kit::rgba(tokens.background).into(),
-            sidebar: gpui_kit::rgba(tokens.surface_muted).into(),
+            sidebar: gpui_kit::rgba(if std::ptr::eq(tokens, &theme_tokens::LIGHT) {
+                theme_tokens::RAIL_LIGHT
+            } else {
+                theme_tokens::RAIL_DARK
+            })
+            .into(),
+            surface: gpui_kit::rgba(tokens.surface).into(),
             foreground: gpui_kit::rgba(tokens.foreground).into(),
             muted: gpui_kit::rgba(tokens.text_secondary).into(),
+            text_muted: gpui_kit::rgba(tokens.text_muted).into(),
             border: gpui_kit::rgba(tokens.border).into(),
             accent: gpui_kit::rgba(tokens.accent).into(),
-            selected: gpui_kit::rgba(tokens.accent_subtle).into(),
+            selected: gpui_kit::rgba(if std::ptr::eq(tokens, &theme_tokens::LIGHT) {
+                theme_tokens::ROW_ACTIVE_LIGHT
+            } else {
+                theme_tokens::ROW_ACTIVE_DARK
+            })
+            .into(),
             danger: gpui_kit::rgba(tokens.danger).into(),
+            success: gpui_kit::rgba(tokens.success).into(),
         }
     }
 
@@ -68,6 +84,8 @@ pub fn apply(dark: bool, window: &mut Window, cx: &mut App) {
         theme.colors.accent = palette.selected;
         theme.colors.accent_foreground = palette.foreground;
         theme.radius = px(theme_tokens::RADIUS_CONTROL);
+        theme.font_family = "Inter".into();
+        theme.mono_font_family = "Geist Mono".into();
     });
 }
 
@@ -78,15 +96,22 @@ mod tests {
 
     fn assert_palette_matches(palette: Palette, tokens: &ArcColors) {
         assert_eq!(palette.background, gpui_kit::rgba(tokens.background).into());
-        assert_eq!(palette.sidebar, gpui_kit::rgba(tokens.surface_muted).into());
+        let rail = if std::ptr::eq(tokens, &theme_tokens::LIGHT) {
+            theme_tokens::RAIL_LIGHT
+        } else {
+            theme_tokens::RAIL_DARK
+        };
+        assert_eq!(palette.sidebar, gpui_kit::rgba(rail).into());
         assert_eq!(palette.foreground, gpui_kit::rgba(tokens.foreground).into());
         assert_eq!(palette.muted, gpui_kit::rgba(tokens.text_secondary).into());
         assert_eq!(palette.border, gpui_kit::rgba(tokens.border).into());
         assert_eq!(palette.accent, gpui_kit::rgba(tokens.accent).into());
-        assert_eq!(
-            palette.selected,
-            gpui_kit::rgba(tokens.accent_subtle).into()
-        );
+        let row_active = if std::ptr::eq(tokens, &theme_tokens::LIGHT) {
+            theme_tokens::ROW_ACTIVE_LIGHT
+        } else {
+            theme_tokens::ROW_ACTIVE_DARK
+        };
+        assert_eq!(palette.selected, gpui_kit::rgba(row_active).into());
         assert_eq!(palette.danger, gpui_kit::rgba(tokens.danger).into());
     }
 

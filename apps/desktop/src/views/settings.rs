@@ -434,16 +434,22 @@ impl Desktop {
                 }
             }
         }
-        page.child(self.nav("onboard-node", "管理本机 Node", Route::Node, cx))
-            .child(self.open_editor(
-                "connect-editor",
-                "连接其它 Node 或读取离线档案",
-                Editor::Connect,
-                BTreeMap::new(),
-                cx,
-            ))
-            .child(self.nav("onboard-join", "加入或恢复个人网络", Route::Join, cx))
-            .into_any_element()
+        page.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(self.nav("onboard-node", "管理本机 Node", Route::Node, cx))
+                .child(self.open_editor(
+                    "connect-editor",
+                    "连接其它 Node 或读取离线档案",
+                    Editor::Connect,
+                    BTreeMap::new(),
+                    cx,
+                ))
+                .child(self.nav("onboard-join", "加入或恢复个人网络", Route::Join, cx)),
+        )
+        .into_any_element()
     }
 
     fn connect_local_button(
@@ -472,8 +478,8 @@ impl Desktop {
             .host
             .as_ref()
             .is_some_and(|host| matches!(host.runtime, crate::host::RuntimeState::Ready));
-        let mut page = self
-            .page()
+        let mut actions = div().flex().flex_wrap().gap_2();
+        actions = actions
             .child(self.button(
                 "owner-node-settings",
                 "管理所选本机Node配置",
@@ -529,11 +535,11 @@ impl Desktop {
                 "忘记选择，保留数据",
                 Command::Host(HostAction::ClearSelection),
                 cx,
-            ));
-        page = page
+            ))
             .child(
                 Button::new("remember-node-directory")
                     .label("选择已有Node数据目录")
+                    .w_auto()
                     .on_click(cx.listener(|this, _, _, cx| this.choose_node_directory(cx))),
             )
             .child(
@@ -547,6 +553,7 @@ impl Desktop {
                 )
                 .disabled(!runtime_ready),
             );
+        let mut page = self.page().child(actions);
         if let Some(host) = &self.host {
             if let Some(exit) = host.last_owned_exit {
                 page = page.child(self.row("最近自有Node退出码", exit.to_string()));
@@ -667,38 +674,50 @@ impl Desktop {
                         ),
                     )
                     .child(
-                        self.button(
-                            SharedString::from(format!("select-{}", node.device_id)),
-                            "连接此 Node",
-                            Command::Host(HostAction::Connect(node.identity())),
-                            cx,
-                        )
-                        .disabled(selected || node.status != crate::host::NodeStatus::Running),
-                    )
-                    .child(
-                        self.button(
-                            SharedString::from(format!("start-candidate-{}", node.device_id)),
-                            if cli_managed {
-                                "启动已有后台 Node"
-                            } else {
-                                "启动此 Node"
-                            },
-                            Command::Host(HostAction::StartCandidate(node.clone())),
-                            cx,
-                        )
-                        .disabled(
-                            host.attach_only
-                                || node.status != crate::host::NodeStatus::Stopped
-                                || if cli_managed {
-                                    node.user_service_cli.is_none()
-                                } else {
-                                    !runtime_ready
-                                },
-                        ),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                self.button(
+                                    SharedString::from(format!("select-{}", node.device_id)),
+                                    "连接此 Node",
+                                    Command::Host(HostAction::Connect(node.identity())),
+                                    cx,
+                                )
+                                .disabled(
+                                    selected || node.status != crate::host::NodeStatus::Running,
+                                ),
+                            )
+                            .child(
+                                self.button(
+                                    SharedString::from(format!(
+                                        "start-candidate-{}",
+                                        node.device_id
+                                    )),
+                                    if cli_managed {
+                                        "启动已有后台 Node"
+                                    } else {
+                                        "启动此 Node"
+                                    },
+                                    Command::Host(HostAction::StartCandidate(node.clone())),
+                                    cx,
+                                )
+                                .disabled(
+                                    host.attach_only
+                                        || node.status != crate::host::NodeStatus::Stopped
+                                        || if cli_managed {
+                                            node.user_service_cli.is_none()
+                                        } else {
+                                            !runtime_ready
+                                        },
+                                ),
+                            ),
                     ),
                 );
             }
         }
+        let mut owner_settings = div().flex().flex_wrap().gap_2();
         for (provider, label) in [
             (vibeface_client::Provider::Codex, "Codex"),
             (vibeface_client::Provider::Cursor, "Cursor"),
@@ -707,14 +726,14 @@ impl Desktop {
             (vibeface_client::Provider::Opencode, "OpenCode"),
         ] {
             let is_opencode = matches!(provider, vibeface_client::Provider::Opencode);
-            page = page.child(self.button(
+            owner_settings = owner_settings.child(self.button(
                 SharedString::from(format!("owner-provider-{label}")),
                 format!("管理本机{label}配置"),
                 Command::EditOwnerSettings(SettingsKind::Provider(provider)),
                 cx,
             ));
             if is_opencode {
-                page = page.child(self.button(
+                owner_settings = owner_settings.child(self.button(
                     "owner-provider-opencode-endpoint",
                     "管理本机OpenCode自定义模型服务",
                     Command::EditOwnerSettings(SettingsKind::OpencodeEndpoint),
@@ -722,7 +741,7 @@ impl Desktop {
                 ));
             }
         }
-        page = page
+        owner_settings = owner_settings
             .child(self.button(
                 "owner-triage",
                 "管理本机triage与Webhook",
@@ -735,6 +754,8 @@ impl Desktop {
                 Command::EditOwnerSettings(SettingsKind::Relay),
                 cx,
             ));
+        page = page.child(owner_settings);
+        let mut service_actions = div().flex().flex_wrap().gap_2();
         for (label, action) in [
             ("安装后台服务", crate::host::BackgroundAction::Install),
             ("启动后台服务", crate::host::BackgroundAction::Start),
@@ -772,7 +793,7 @@ impl Desktop {
                         }
                         crate::host::BackgroundAction::Status => true,
                     });
-            page = page.child(
+            service_actions = service_actions.child(
                 self.button(
                     label,
                     label,
@@ -782,7 +803,7 @@ impl Desktop {
                 .disabled(!enabled || self.host.as_ref().is_some_and(|host| host.attach_only)),
             );
         }
-        page.into_any_element()
+        page.child(service_actions).into_any_element()
     }
     pub(crate) fn transfers(&self, cx: &mut Context<Self>) -> AnyElement {
         let d = &self.snapshot.delivery;

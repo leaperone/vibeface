@@ -185,13 +185,37 @@ def rust_rgba(hex_value):
     return f"0x{digits}"
 
 
-def desktop_tokens(native_colors, theme_tokens):
+def desktop_sidebar_colors(light_values, dark_values):
+    transparent = [0, 0, 0, 0]
+    return {
+        "light": {
+            "row_active": hex_color(mix(light_values["foreground"], transparent, .07)),
+            "rail": hex_color(mix(light_values["surface-muted"], light_values["surface"], .55)),
+        },
+        "dark": {
+            "row_active": hex_color(mix(dark_values["foreground"], transparent, .08)),
+            "rail": hex_color(mix(dark_values["background"], dark_values["surface"], .60)),
+        },
+    }
+
+
+def desktop_space_constant(index, space):
+    key = str(index)
+    if key in space:
+        return space[key]
+    if index == 7 and "6" in space and "8" in space:
+        return (space["6"] + space["8"]) / 2
+    raise KeyError(f"missing --space-{index} in Arc foundation tokens")
+
+
+def desktop_tokens(native_colors, theme_tokens, sidebar_colors):
     def color_const(name, palette):
         body = [f"    {field}: {rust_rgba(palette[key])}," for field, key in DESKTOP_COLOR_FIELDS]
         return "\n".join([f"pub const {name}: ArcColors = ArcColors {{", *body, "};"])
 
     fields = [f"    pub {field}: u32," for field, _ in DESKTOP_COLOR_FIELDS]
     radius = theme_tokens["radius"]
+    space = theme_tokens["space"]
     control_height = theme_tokens["controlHeight"]
     font_size = theme_tokens["fontSize"]
     lines = [
@@ -208,12 +232,22 @@ def desktop_tokens(native_colors, theme_tokens):
         f"pub const RADIUS_CONTROL: f32 = {float(radius['control'])};",
         f"pub const RADIUS_PANEL: f32 = {float(radius['panel'])};",
         f"pub const RADIUS_SURFACE: f32 = {float(radius['surface'])};",
+        f"pub const RADIUS_PILL: f32 = {float(radius['pill'])};",
         f"pub const CONTROL_HEIGHT_SM: f32 = {float(control_height['sm'])};",
         f"pub const CONTROL_HEIGHT_MD: f32 = {float(control_height['md'])};",
         f"pub const CONTROL_HEIGHT_LG: f32 = {float(control_height['lg'])};",
-        f"pub const TEXT_BASE: f32 = {float(font_size['base'])};",
-        "",
     ]
+    for index in range(1, 9):
+        lines.append(f"pub const SPACE_{index}: f32 = {float(desktop_space_constant(index, space))};")
+    for key in ("xs", "sm", "base", "lg", "xl"):
+        lines.append(f"pub const TEXT_{key.upper()}: f32 = {float(font_size[key])};")
+    lines.extend([
+        f"pub const ROW_ACTIVE_LIGHT: u32 = {rust_rgba(sidebar_colors['light']['row_active'])};",
+        f"pub const ROW_ACTIVE_DARK: u32 = {rust_rgba(sidebar_colors['dark']['row_active'])};",
+        f"pub const RAIL_LIGHT: u32 = {rust_rgba(sidebar_colors['light']['rail'])};",
+        f"pub const RAIL_DARK: u32 = {rust_rgba(sidebar_colors['dark']['rail'])};",
+        "",
+    ])
     return "\n".join(lines)
 
 
@@ -221,12 +255,15 @@ def outputs():
     light, dark = declarations()
     theme_tokens = tokens(light)
     native_colors = {}
+    resolved = {}
     for theme, variables in (("light", light), ("dark", dark)):
         values = {name: color(variables['--' + name], variables) for name in COLORS}
         for role in STATUS:
             values[role + '-subtle'] = mix(values[role], values['surface'], .1)
             values[role + '-border'] = mix(values[role], values['border'], .24)
+        resolved[theme] = values
         native_colors[theme] = {name: hex_color(channels) for name, channels in values.items()}
+    sidebar_colors = desktop_sidebar_colors(resolved["light"], resolved["dark"])
     common = [':root {',
               '  --font-code: "Geist Mono Variable", ui-monospace, monospace;',
               '  --font-inter: "Inter Variable", "PingFang SC", "Microsoft YaHei", system-ui;',
@@ -261,7 +298,7 @@ def outputs():
         THEME / 'theme.css': web,
         THEME / 'native.css': '\n'.join(native),
         THEME / 'tokens.ts': ts,
-        ROOT / 'apps/desktop/src/theme_tokens.rs': desktop_tokens(native_colors, theme_tokens),
+        ROOT / 'apps/desktop/src/theme_tokens.rs': desktop_tokens(native_colors, theme_tokens, sidebar_colors),
     }
 
 

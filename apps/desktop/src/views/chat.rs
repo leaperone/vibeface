@@ -6,7 +6,7 @@ use crate::{
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     component::{
-        Disableable,
+        Disableable, Sizable,
         button::{Button, ButtonVariants},
         input::Textarea,
     },
@@ -1746,8 +1746,6 @@ impl Desktop {
         )
         .flex_1()
         .w_full();
-        let intent = prompt::prompt_intent(self.composer.read(cx).value().as_str());
-        let running_target = self.activity_counts().1 > 0;
         let unknown_target = self.snapshot.conversation.messages.iter().any(|message| {
             message.role == "user"
                 && message.status.as_deref() == Some("unknown")
@@ -1772,20 +1770,16 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
-            .border_t_1()
+            .p_3()
+            .border_1()
             .border_color(self.palette().border)
+            .rounded(px(crate::theme_tokens::RADIUS_PANEL))
+            .bg(self.palette().surface)
             .child(
                 div()
                     .text_sm()
                     .text_color(self.palette().muted)
                     .child(format!("发给 {}", self.chat_target_label())),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(self.palette().muted)
-                    .child(prompt::input_intent_label(intent, running_target)),
             )
             .children((empty && !first_use).then(|| {
                 let mut row = div().flex().flex_wrap().gap_2();
@@ -1794,6 +1788,8 @@ impl Desktop {
                     row = row.child(
                         Button::new(SharedString::from(format!("starter-{index}")))
                             .label(value.clone())
+                            .secondary()
+                            .small()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if !prompt::can_choose_starter(
                                     this.composer.read(cx).value().as_str(),
@@ -1837,6 +1833,8 @@ impl Desktop {
                     guide = guide.child(
                         Button::new(SharedString::from(format!("first-starter-{index}")))
                             .label(value.clone())
+                            .secondary()
+                            .small()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if !this.composer.read(cx).value().trim().is_empty()
                                     || !this.attachments.is_empty()
@@ -1865,6 +1863,8 @@ impl Desktop {
                     guide = guide.child(
                         Button::new(SharedString::from(format!("cooperation-{index}")))
                             .label(*label)
+                            .secondary()
+                            .small()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if !this.composer.read(cx).value().trim().is_empty()
                                     || !this.attachments.is_empty()
@@ -1945,17 +1945,20 @@ impl Desktop {
                     }))
                     .child(
                         Textarea::new(&self.composer)
-                            .h(px(110.))
+                            .min_h(px(72.))
                             .aria_label("消息内容"),
                     ),
             )
             .child(
                 div()
                     .flex()
+                    .justify_end()
                     .gap_2()
                     .child(
                         Button::new("attach")
                             .label("添加附件")
+                            .secondary()
+                            .small()
                             .disabled(!self.snapshot.can_stage_input())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.pick_attachment(window, cx)),
@@ -1971,6 +1974,7 @@ impl Desktop {
                                 "保存并发送"
                             })
                             .primary()
+                            .small()
                             .disabled(
                                 self.sending
                                     || !self.snapshot.can_stage_input()
