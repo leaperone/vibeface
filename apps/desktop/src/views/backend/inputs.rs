@@ -5,12 +5,20 @@ impl Backend {
         let client = self.client()?;
         self.prepare_drafts(client.network_id(), client.client_id())
     }
+    pub(super) fn clear_sent_attachments(
+        &mut self,
+        scope: &str,
+        sent: &[vibeface_protocol::workspace::Attachment],
+    ) -> bool {
+        clear_sent_attachments_in_map(&mut self.attachments, scope, sent)
+    }
     pub(super) async fn send_draft(
         &mut self,
         conversation_id: String,
         draft: ComposerDraft,
         saved: Option<DurableInputDraft>,
         owner: Option<ComposerOwner>,
+        clear_attachment_scope: Option<String>,
     ) -> Result<()> {
         let ack = InputAck {
             owner,
@@ -191,6 +199,9 @@ impl Backend {
             .await?;
         saved.input.route.sequence = staged.sequence.context("本机输入序号未持久化")?;
         write_draft(path.clone(), saved.clone()).await?;
+        if let Some(scope) = clear_attachment_scope.as_deref() {
+            self.clear_sent_attachments(scope, &saved.input.attachments);
+        }
         self.state.drafts = load_draft_summaries(directory).await?;
         self.state.pending = client
             .pending()
@@ -244,6 +255,7 @@ impl Backend {
                 .send(Completed {
                     generation,
                     input: None,
+                    sent_attachments: None,
                     form_id: None,
                     copy_token: false,
                     delivery: false,
@@ -289,6 +301,7 @@ impl Backend {
                             .send(Completed {
                                 generation,
                                 input: None,
+                                sent_attachments: None,
                                 form_id: None,
                                 copy_token: false,
                                 delivery: false,
@@ -332,6 +345,7 @@ impl Backend {
         for owner in removed {
             self.client()?.release_attachments(&owner).await?;
         }
+        self.collect_current_attachments().await?;
         Ok(())
     }
     pub(super) async fn collect_current_attachments(&self) -> Result<()> {
@@ -361,7 +375,81 @@ impl Backend {
             },
             None,
             None,
+            None,
         )
         .await
+    }
+}
+
+fn clear_sent_attachments_in_map(
+    attachments: &mut BTreeMap<String, Vec<vibeface_protocol::workspace::Attachment>>,
+    scope: &str,
+    sent: &[vibeface_protocol::workspace::Attachment],
+) -> bool {
+    if sent.is_empty() {
+        return false;
+    }
+    let Some(files) = attachments.get_mut(scope) else {
+        return false;
+    };
+    let before = files.len();
+    files.retain(|file| {
+        !sent
+            .iter()
+            .any(|used| used.hash == file.hash && used.name == file.name)
+    });
+    let removed = files.len() != before;
+    if files.is_empty() {
+        attachments.remove(scope);
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibeface_protocol::workspace::Attachment;
+
+    fn sample_attachment(name: &str, hash_byte: &str) -> Attachment {
+        Attachment {
+            name: name.into(),
+            hash: hash_byte.repeat(64),
+            size: 16,
+        }
+    }
+
+    #[test]
+    fn clear_sent_attachments_removes_sent_scope_and_keeps_concurrently_added_files() {
+        let first = sample_attachment("sent.txt", "a");
+        let second = sample_attachment("kept.txt", "b");
+        let other = sample_attachment("other.txt", "c");
+        let mut map = BTreeMap::from([
+            ("chat-1".to_owned(), vec![first.clone(), second.clone()]),
+            ("channel-post:ch-1".to_owned(), vec![first.clone()]),
+            ("chat-2".to_owned(), vec![other.clone()]),
+        ]);
+
+        assert!(clear_sent_attachments_in_map(
+            &mut map,
+            "chat-1",
+            std::slice::from_ref(&first)
+        ));
+        assert_eq!(map.get("chat-1"), Some(&vec![second.clone()]));
+
+        assert!(clear_sent_attachments_in_map(
+            &mut map,
+            "channel-post:ch-1",
+            std::slice::from_ref(&first)
+        ));
+        assert!(
+            !map.contains_key("channel-post:ch-1"),
+            "empty attachment scopes must be removed so SelectAttachmentScope never resurrects sent files"
+        );
+        assert_eq!(map.get("chat-2"), Some(&vec![other]));
+        assert!(!clear_sent_attachments_in_map(
+            &mut map,
+            "chat-1",
+            std::slice::from_ref(&first)
+        ));
     }
 }

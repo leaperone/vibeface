@@ -14,17 +14,29 @@ public class LanBrowserModule: Module {
   private var resolving: [String: NWConnection] = [:]
   /// Bonjour does not report a service whose address changed, so each one is resolved again on this beat.
   private var refresh: DispatchSourceTimer?
+  private var destroyed = false
 
   public func definition() -> ModuleDefinition {
     Name("LanBrowser")
     Events("onChange")
-    OnStartObserving("onChange") { self.queue.async { self.start() } }
-    OnStopObserving("onChange") { self.queue.async { self.stop() } }
+    OnStartObserving("onChange") { [weak self] in self?.queue.async { self?.start() } }
+    OnStopObserving("onChange") { [weak self] in self?.queue.async { self?.stop() } }
+    OnDestroy { [weak self] in
+      guard let self else { return }
+      self.queue.async {
+        self.destroyed = true
+        self.stop()
+      }
+    }
+  }
+
+  deinit {
+    stop()
   }
 
   // ponytail: a browse that fails stays stopped until JS listens again, on the next return to the foreground.
   private func start() {
-    guard browser == nil else { return }
+    guard !destroyed, browser == nil else { return }
     session &+= 1
     let session = session
     let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_vibeface._udp", domain: nil), using: NWParameters())
@@ -45,8 +57,8 @@ public class LanBrowserModule: Module {
     browser.start(queue: queue)
     let refresh = DispatchSource.makeTimerSource(queue: queue)
     refresh.schedule(deadline: .now() + 60, repeating: 60)
-    refresh.setEventHandler { [weak self] in
-      guard let self, self.browser === browser, self.session == session else { return }
+    refresh.setEventHandler { [weak self, weak browser] in
+      guard let self, let browser, self.browser === browser, self.session == session else { return }
       for (name, service) in self.seen where self.resolving[name] == nil { self.resolve(name, service.tag, service.endpoint, browser: browser, session: session) }
     }
     refresh.resume()
@@ -57,8 +69,11 @@ public class LanBrowserModule: Module {
     session &+= 1
     if let browser {
       self.browser = nil
+      browser.stateUpdateHandler = nil
+      browser.browseResultsChangedHandler = nil
       browser.cancel()
     }
+    refresh?.setEventHandler {}
     refresh?.cancel()
     refresh = nil
     seen = [:]
@@ -72,7 +87,10 @@ public class LanBrowserModule: Module {
     guard self.browser === browser, self.session == session else { return }
     self.session &+= 1
     self.browser = nil
+    browser.stateUpdateHandler = nil
+    browser.browseResultsChangedHandler = nil
     browser.cancel()
+    refresh?.setEventHandler {}
     refresh?.cancel()
     refresh = nil
     seen = [:]
@@ -107,9 +125,14 @@ public class LanBrowserModule: Module {
     (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
     let connection = NWConnection(to: endpoint, using: parameters)
     resolving[name] = connection
-    connection.stateUpdateHandler = { [weak self] state in
-      guard let self else { return }
-      guard self.browser === browser, self.session == session else {
+    connection.stateUpdateHandler = { [weak self, weak connection, weak browser] state in
+      guard let connection else { return }
+      guard let self else {
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        return
+      }
+      guard let browser, self.browser === browser, self.session == session else {
         self.finish(name, connection)
         return
       }
@@ -124,7 +147,7 @@ public class LanBrowserModule: Module {
           }
         }
         self.finish(name, connection)
-      case .waiting, .failed:
+      case .waiting, .failed, .cancelled:
         self.finish(name, connection)
       default:
         break

@@ -251,3 +251,54 @@ test('typing is saved after a pause, and at once when the app leaves the foregro
   await settled()
   assert.equal(f.repository.read(f.scope).text, 'abcd')
 })
+
+test('unsaved draft entries are cleaned up on persist failure, invalidated erase lease, and explicit reset', async () => {
+  const f = nativeFixture()
+  const settled = () => new Promise(resolve => setTimeout(resolve, 0))
+  // 1. Invalidated erase lease drops unsaved entry on save / next mount
+  f.render().changeText('before erase')
+  await f.erase()
+  f.background()
+  await settled()
+  f.render({ ...f.scope, inputTarget: 'other' })
+  assert.equal(f.render(f.scope).text, '')
+
+  // 2. Persist failure (empty scope cannot write) removes the failed unsaved entry so remount does not adopt stale text
+  const invalidScope = { networkId: '', deviceId: '', conversationId: '', inputTarget: '' }
+  const invalidDraft = f.render(invalidScope)
+  invalidDraft.changeText('unpersistable text')
+  await assert.rejects(invalidDraft.flush())
+  f.render(f.scope)
+  assert.equal(f.render(invalidScope).text, '')
+
+  // 3. Explicit resetUnsavedChatDrafts clears pending unsaved entries immediately
+  const values = new Map<string, string>()
+  const hooks = hookHarness(true)
+  const load = moduleLoader(createContext({ setTimeout, clearTimeout }), (specifier) => {
+    if (specifier === 'react') return { ...hooks.react, useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read() }
+    if (specifier === 'react-native') return { AppState: { addEventListener: () => ({ remove() {} }) } }
+    if (specifier === '@/platform/native-chat-drafts') return {
+      chatDrafts: createChatDrafts({
+        storage: { get: (k) => values.get(k), set: (k, v) => { values.set(k, v) }, remove: (k) => { values.delete(k) } },
+        revision: () => 'rev',
+        files: { owns: () => false, exists: () => false, release() {}, retain: async (file) => file },
+      }),
+    }
+    if (specifier === '@vibeface/client/lib/selection.ts') return { selectionOwner }
+    if (specifier === '@/platform/files') return { privateFiles: { run: async (op: (valid: () => boolean) => Promise<unknown>) => op(() => true), lease: () => () => true } }
+    throw new Error(`Unexpected dependency: ${specifier}`)
+  })
+  const mod = load(fileURLToPath(new URL('../features/chat/use-chat-draft.ts', import.meta.url)))
+  assert(typeof mod.useChatDraft === 'function' && typeof mod.resetUnsavedChatDrafts === 'function')
+  const useDraft = mod.useChatDraft
+  const reset = mod.resetUnsavedChatDrafts
+  const renderOnce = (s: DraftScope): ReturnType<typeof useChatDraft> => {
+    hooks.reset()
+    return Reflect.apply(useDraft, undefined, [s])
+  }
+  renderOnce(f.scope).changeText('pending before reset')
+  Reflect.apply(reset, undefined, [])
+  // Switch scope away and back so useMemo creates a fresh draftOwner for f.scope
+  assert.equal(renderOnce({ ...f.scope, inputTarget: 'other' }).text, '')
+  assert.equal(renderOnce(f.scope).text, '')
+})

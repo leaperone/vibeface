@@ -496,3 +496,141 @@ fn unreachable_or_unloaded_owner_jobs_cannot_authorize_retry_from_local_cache() 
         "local ownership keeps the explicit server proof"
     );
 }
+
+#[test]
+fn prune_terminal_progress_handles_message_prefix_scope_jobs_and_aged_out_streams() {
+    let conversation: ui::Conversation = serde_json::from_value(json!({
+        "conversation": {"conversation_id": "chat-1", "owner_epoch": 1},
+        "messages": [
+            {
+                "message_id": "reply-1",
+                "role": "assistant",
+                "in_reply_to": "msg-1",
+                "status": "completed",
+                "text": "done"
+            }
+        ],
+        "scheduler": {
+            "scope_jobs": [
+                {
+                    "conversation_id": "chat-1",
+                    "trigger": "message:task-done",
+                    "scope": {"kind": "workspace_task", "task_id": "task-1"},
+                    "state": "completed"
+                },
+                {
+                    "conversation_id": "chat-1",
+                    "trigger": "message:task-active",
+                    "scope": {"kind": "workspace_task", "task_id": "task-2"},
+                    "state": "running"
+                }
+            ]
+        }
+    }))
+    .unwrap();
+
+    let mut streams = vec![
+        ui::LiveProgress {
+            key: "prefixed-reply".into(),
+            conversation_id: "chat-1".into(),
+            trigger: Some("message:msg-1".into()),
+            ..Default::default()
+        },
+        ui::LiveProgress {
+            key: "bare-reply".into(),
+            conversation_id: "chat-1".into(),
+            trigger: Some("msg-1".into()),
+            ..Default::default()
+        },
+        ui::LiveProgress {
+            key: "scope-done".into(),
+            conversation_id: "chat-1".into(),
+            trigger: Some("message:task-done".into()),
+            ..Default::default()
+        },
+        ui::LiveProgress {
+            key: "scope-active".into(),
+            conversation_id: "chat-1".into(),
+            trigger: Some("message:task-active".into()),
+            ..Default::default()
+        },
+        ui::LiveProgress {
+            key: "aged-out".into(),
+            conversation_id: "chat-1".into(),
+            trigger: Some("message:missing-from-window".into()),
+            ..Default::default()
+        },
+    ];
+
+    ui::prune_terminal_progress(&mut streams, &conversation);
+    let keys: Vec<&str> = streams.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["scope-active", "aged-out"],
+        "prefixed replies and terminal scope jobs must prune immediately, while newly unmatched streams get grace passes"
+    );
+
+    ui::prune_terminal_progress(&mut streams, &conversation);
+    ui::prune_terminal_progress(&mut streams, &conversation);
+    let keys: Vec<&str> = streams.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec!["scope-active"],
+        "aged-out unmatched streams must be evicted while active scope jobs remain"
+    );
+}
+
+#[test]
+fn apply_progress_bounds_streams_items_and_utf8_text_bytes() {
+    let mut streams = Vec::new();
+    for i in 0..(ui::MAX_LIVE_STREAMS + 12) {
+        let event = json!({
+            "type": "manager_progress",
+            "conversation_id": "chat-1",
+            "source_node": "node-1",
+            "trigger": format!("message:m-{i}"),
+            "invocation_id": "inv-1",
+            "sequence": 1,
+            "progress": {"type": "text_snapshot", "item_id": "item-0", "text": format!("s-{i}")}
+        });
+        ui::apply_progress(&mut streams, &event).unwrap();
+    }
+    assert_eq!(streams.len(), ui::MAX_LIVE_STREAMS);
+    assert_eq!(
+        streams.last().unwrap().trigger.as_deref(),
+        Some(format!("message:m-{}", ui::MAX_LIVE_STREAMS + 11).as_str())
+    );
+
+    let mut single = Vec::new();
+    for seq in 1..=(ui::MAX_LIVE_ITEMS as u64 + 25) {
+        let event = json!({
+            "type": "manager_progress",
+            "conversation_id": "chat-1",
+            "source_node": "node-1",
+            "trigger": "message:many-items",
+            "invocation_id": "inv-1",
+            "sequence": seq,
+            "progress": {"type": "text_snapshot", "item_id": format!("item-{seq}"), "text": "x"}
+        });
+        ui::apply_progress(&mut single, &event).unwrap();
+    }
+    assert_eq!(single[0].items.len(), ui::MAX_LIVE_ITEMS);
+
+    let mut big = Vec::new();
+    let chunk = "中".repeat(10_000); // 30_000 UTF-8 bytes per chunk
+    for seq in 1..=20u64 {
+        let event = json!({
+            "type": "manager_progress",
+            "conversation_id": "chat-1",
+            "source_node": "node-1",
+            "trigger": "message:huge-text",
+            "invocation_id": "inv-1",
+            "sequence": seq,
+            "progress": {"type": "text_delta", "item_id": "message", "text": chunk}
+        });
+        ui::apply_progress(&mut big, &event).unwrap();
+    }
+    assert!(big[0].text.len() <= ui::MAX_LIVE_TEXT_BYTES);
+    assert!(big[0].text.is_char_boundary(0));
+    assert!(!big[0].text.is_empty());
+}

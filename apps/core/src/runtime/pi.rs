@@ -296,19 +296,108 @@ fn is_message(entry: &Value, role: &str) -> bool {
     entry["type"] == "message" && entry["message"]["role"] == role
 }
 
+/// Maximum tail bytes read from a Pi `.jsonl` session file to bound RAM on huge sessions.
+const MAX_SESSION_READ_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum size of one JSONL entry line (fits a 10 MiB base64 image plus JSON envelope).
+const MAX_SESSION_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of parsed entries retained from the tail of a Pi session file.
+const MAX_SESSION_ENTRIES: usize = 4096;
+
+/// Reads a single line from `reader` without buffering more than `max_line_bytes` in RAM.
+/// Returns `Ok(None)` at EOF, `Ok(Some(true))` if the line fit into `buf`, or `Ok(Some(false))`
+/// if the line exceeded `max_line_bytes` and was skipped.
+fn read_session_line(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut consumed = 0usize;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok((consumed > 0).then_some(!truncated));
+        }
+        let (take, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !truncated {
+            if buf.len().saturating_add(take) <= max_line_bytes {
+                buf.extend_from_slice(&available[..take]);
+            } else {
+                buf.clear();
+                truncated = true;
+            }
+        }
+        reader.consume(take);
+        consumed = consumed.saturating_add(take);
+        if found_nl {
+            return Ok(Some(!truncated));
+        }
+    }
+}
+
 /// The entries of a session file in the order pi wrote them; a line still being written is left
-/// out, and so is the header.
+/// out, and so is the header. Streams line-by-line with bounded byte/entry caps so huge `.jsonl`
+/// files cannot blow up RAM.
 fn entries(file: &Path) -> Result<Vec<Value>> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
+    entries_with_limit(
+        file,
+        MAX_SESSION_READ_BYTES,
+        MAX_SESSION_LINE_BYTES,
+        MAX_SESSION_ENTRIES,
+    )
+}
+
+fn entries_with_limit(
+    file: &Path,
+    max_read_bytes: u64,
+    max_line_bytes: usize,
+    max_entries: usize,
+) -> Result<Vec<Value>> {
+    use std::io::{BufReader, Seek as _, SeekFrom};
+
+    let mut fh = match std::fs::File::open(file) {
+        Ok(fh) => fh,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(error) => return Err(error.into()),
     };
-    Ok(text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|entry| entry["type"] != "session")
-        .collect())
+    let file_len = fh.metadata()?.len();
+    let skip_partial_first = if file_len > max_read_bytes {
+        fh.seek(SeekFrom::Start(file_len - max_read_bytes))?;
+        true
+    } else {
+        false
+    };
+    let mut reader = BufReader::new(fh);
+    let mut buf = Vec::new();
+    if skip_partial_first {
+        let _ = read_session_line(&mut reader, &mut buf, max_line_bytes)?;
+    }
+    let mut parsed = std::collections::VecDeque::new();
+    while let Some(within_limit) = read_session_line(&mut reader, &mut buf, max_line_bytes)? {
+        if !within_limit {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_str::<Value>(line.trim_end_matches(['\r', '\n'])) else {
+            continue;
+        };
+        if entry["type"] == "session" {
+            continue;
+        }
+        if max_entries > 0 {
+            if parsed.len() >= max_entries {
+                parsed.pop_front();
+            }
+            parsed.push_back(entry);
+        }
+    }
+    Ok(parsed.into_iter().collect())
 }
 
 /// The entries of the turn whose prompt is entry `turn`, up to the next prompt: messages steered
@@ -3804,6 +3893,46 @@ mod tests {
             .failure,
             Some(FailureKind::MissingKey)
         );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn entries_streams_tail_and_enforces_byte_line_and_entry_caps() -> Result<()> {
+        let dir = scratch("entries-bound");
+        let file = dir.join("session.jsonl");
+        let mut content = String::from("{\"type\":\"session\",\"id\":\"s1\"}\n");
+        for i in 0..20 {
+            content.push_str(&format!(
+                "{{\"type\":\"message\",\"id\":\"m-{i:02}\",\"message\":{{\"role\":\"user\",\"content\":\"msg-{i:02}\"}}}}\n"
+            ));
+        }
+        // Oversized line should be skipped without failing subsequent lines.
+        content.push_str(&format!(
+            "{{\"type\":\"message\",\"id\":\"huge\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}}}\n",
+            "x".repeat(2048)
+        ));
+        content.push_str(
+            "{\"type\":\"message\",\"id\":\"last\",\"message\":{\"role\":\"assistant\",\"content\":\"done\",\"stopReason\":\"stop\"}}\n",
+        );
+        std::fs::write(&file, &content)?;
+
+        // Entry cap keeps the most recent entries and skips the oversized line.
+        let bounded = entries_with_limit(&file, 64 * 1024, 512, 4)?;
+        let ids: Vec<_> = bounded
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["m-17", "m-18", "m-19", "last"]);
+
+        // Byte cap seeks into the tail and still parses complete recent entries.
+        let tail = entries_with_limit(&file, 2500, 512, 16)?;
+        assert_eq!(
+            tail.last().and_then(|entry| entry["id"].as_str()),
+            Some("last")
+        );
+        assert!(tail.iter().all(|entry| entry["id"] != "m-00"));
+
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

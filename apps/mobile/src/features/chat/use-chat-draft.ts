@@ -13,6 +13,11 @@ export type ChatDraftOwner = ReturnType<typeof draftOwner>
 // Typing not written yet, by draft key: a draft rebuilt for the same scope before the old one writes starts from it, not from disk.
 const unsaved = new Map<string, { text: string; typed: () => boolean }>()
 
+export function resetUnsavedChatDrafts() {
+  unsaved.clear()
+}
+privateFiles.onErase?.(resetUnsavedChatDrafts)
+
 function draftOwner(key: string, scope: DraftScope, current: { current: unknown }) {
   let failure = ''
   let snapshot: DraftSnapshot = { key, revision: '', text: '', files: [], missingFiles: [] }
@@ -21,9 +26,11 @@ function draftOwner(key: string, scope: DraftScope, current: { current: unknown 
     catch (cause) { failure = cause instanceof Error ? cause.message : '草稿无法读取，请重试。' }
   }
   const pending = unsaved.get(key)
-  const owner = { scope, snapshot, text: pending?.typed() ? pending.text : snapshot.text, files: snapshot.files, sequence: 0, tail: Promise.resolve(snapshot), failure, copies: new Map<string, Attachment>(), flushed: new WeakMap<DraftSnapshot, number>(), timer: null as ReturnType<typeof setTimeout> | null, adopted: false, typed: () => true }
+  const pendingValid = Boolean(pending?.typed())
+  if (pending && !pendingValid) unsaved.delete(key)
+  const owner = { scope, snapshot, text: pendingValid && pending ? pending.text : snapshot.text, files: snapshot.files, sequence: 0, tail: Promise.resolve(snapshot), failure, copies: new Map<string, Attachment>(), flushed: new WeakMap<DraftSnapshot, number>(), timer: null as ReturnType<typeof setTimeout> | null, adopted: false, typed: () => true }
   // Adopted typing is still unwritten and keeps its erase lease. No timer starts here: a render React discards must not write.
-  if (owner.text !== snapshot.text && pending) { owner.typed = pending.typed; owner.adopted = true }
+  if (owner.text !== snapshot.text && pendingValid && pending) { owner.typed = pending.typed; owner.adopted = true }
   let view: DraftView = { snapshot, text: owner.text, files: owner.files, error: failure }
   const listeners = new Set<() => void>()
   const setView = (next: DraftView | ((previous: DraftView) => DraftView)) => {
@@ -57,6 +64,8 @@ function draftOwner(key: string, scope: DraftScope, current: { current: unknown 
       }
       return snapshot
     } catch (cause) {
+      const cached = unsaved.get(key)
+      if (cached && (!cached.typed() || (sequence === owner.sequence && cached.text === requested.text))) unsaved.delete(key)
       if (sequence === owner.sequence) {
         owner.files = owner.snapshot.files
         owner.failure = cause instanceof Error ? cause.message : '草稿没有保存，请重试。'
@@ -69,7 +78,13 @@ function draftOwner(key: string, scope: DraftScope, current: { current: unknown 
   const save = () => {
     if (!owner.timer && !owner.adopted) return
     if (owner.typed()) void persist().catch(() => {})
-    else { if (owner.timer) clearTimeout(owner.timer); owner.timer = null; owner.adopted = false }
+    else {
+      if (owner.timer) clearTimeout(owner.timer)
+      owner.timer = null
+      owner.adopted = false
+      const cached = unsaved.get(key)
+      if (cached && (cached.typed === owner.typed || !cached.typed())) unsaved.delete(key)
+    }
   }
   const draft = {
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener) } },
@@ -78,7 +93,11 @@ function draftOwner(key: string, scope: DraftScope, current: { current: unknown 
     changeText(text: string) {
       owner.text = text
       if (current.current === draft) setView((previous) => ({ ...previous, snapshot: owner.snapshot, text, files: owner.files, error: '' }))
-      if (!owner.timer) { owner.typed = privateFiles.lease(); owner.timer = setTimeout(save, saveDelay) }
+      if (!owner.timer || !owner.typed()) {
+        if (owner.timer) clearTimeout(owner.timer)
+        owner.typed = privateFiles.lease()
+        owner.timer = setTimeout(save, saveDelay)
+      }
       unsaved.set(key, { text, typed: owner.typed })
     },
     async changeFiles(files: Attachment[]) { owner.files = files; await persist() },

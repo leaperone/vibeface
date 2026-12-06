@@ -437,6 +437,267 @@ fn complete_lines_from(text: &str, from_offset: usize) -> (&str, usize) {
     (&slice[..last_nl], consumed)
 }
 
+pub const MAX_DIGEST_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_DIGEST_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reads a single `\n`-terminated line from `reader` without retaining more than `max_line_bytes`
+/// in memory. Returns `(bytes_consumed, ended_with_newline, within_limit)`.
+fn read_bounded_digest_line(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> std::io::Result<(u64, bool, bool)> {
+    buf.clear();
+    let mut consumed = 0u64;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok((consumed, false, !truncated));
+        }
+        let (take, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !truncated {
+            if buf.len().saturating_add(take) <= max_line_bytes {
+                buf.extend_from_slice(&available[..take]);
+            } else {
+                buf.clear();
+                truncated = true;
+            }
+        }
+        reader.consume(take);
+        consumed = consumed.saturating_add(take as u64);
+        if found_nl {
+            return Ok((consumed, true, !truncated));
+        }
+    }
+}
+
+fn apply_codex_rollout_line(
+    line: &str,
+    session_id: &mut String,
+    cwd: &mut String,
+    update: &mut SessionDigestUpdate,
+    saw_signal: &mut bool,
+) {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    let kind = value["type"].as_str().unwrap_or_default();
+    let payload = &value["payload"];
+    match kind {
+        "session_meta" => {
+            if let Some(id) = payload["id"].as_str() {
+                *session_id = id.to_owned();
+            }
+            if let Some(dir) = payload["cwd"].as_str() {
+                *cwd = dir.to_owned();
+            }
+        }
+        "event_msg" => {
+            let msg_type = payload["type"].as_str().unwrap_or_default();
+            match msg_type {
+                "user_message" => {
+                    if let Some(message) = payload["message"]
+                        .as_str()
+                        .or_else(|| payload["text"].as_str())
+                    {
+                        let cleaned = scrub_text(message, MAX_GOAL_CHARS);
+                        if !cleaned.is_empty() {
+                            update.goal = Some(cleaned);
+                            update.status = Some(SessionDigestStatus::Running);
+                            update.clear_blockers = true;
+                            *saw_signal = true;
+                        }
+                    }
+                }
+                "agent_message" => {
+                    if let Some(message) = payload["message"]
+                        .as_str()
+                        .or_else(|| payload["text"].as_str())
+                    {
+                        let line = first_nonempty_line(message);
+                        if !line.is_empty() {
+                            update.phase = Some(line.clone());
+                            update.append_progress.push(line);
+                            *saw_signal = true;
+                        }
+                    }
+                }
+                "task_started" => {
+                    update.status = Some(SessionDigestStatus::Running);
+                    update.clear_blockers = true;
+                    *saw_signal = true;
+                }
+                "task_complete" => {
+                    update.status = Some(SessionDigestStatus::Completed);
+                    update.clear_blockers = true;
+                    if let Some(last) = payload["last_agent_message"].as_str() {
+                        let line = first_nonempty_line(last);
+                        if !line.is_empty() {
+                            update.phase = Some(line.clone());
+                            update.append_progress.push(line);
+                        }
+                    }
+                    *saw_signal = true;
+                }
+                "turn_aborted" | "error" => {
+                    let reason = payload["reason"]
+                        .as_str()
+                        .or_else(|| payload["message"].as_str())
+                        .unwrap_or("turn stopped");
+                    update.status = Some(SessionDigestStatus::Blocked);
+                    update.blockers = Some(reason.to_owned());
+                    *saw_signal = true;
+                }
+                _ => {}
+            }
+        }
+        "response_item" => {
+            let item_type = payload["type"].as_str().unwrap_or_default();
+            if item_type == "function_call"
+                && let Some(name) = payload["name"].as_str()
+            {
+                if name == "update_plan"
+                    && let Some(args) = payload["arguments"].as_str()
+                    && let Ok(parsed) = serde_json::from_str::<Value>(args)
+                    && let Some(plan) = parsed["plan"].as_array()
+                {
+                    let steps = format_plan_steps(plan);
+                    if !steps.is_empty() {
+                        update.replace_progress = Some(steps);
+                        update.status = Some(SessionDigestStatus::Running);
+                        *saw_signal = true;
+                    }
+                } else {
+                    update.phase = Some(format!("Running {name}"));
+                    update.status = Some(SessionDigestStatus::Running);
+                    *saw_signal = true;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Streams structured progress deltas directly from a Codex `rollout-*.jsonl` file starting at
+/// `from_offset`, reading only the header (when `from_offset > 0`) and bounded chunks past the
+/// persisted cursor.
+pub fn extract_codex_rollout_file_delta(
+    path: &Path,
+    from_offset: u64,
+    node: &str,
+    roots: &[PathBuf],
+    now_ms: i64,
+) -> std::io::Result<(Option<SessionDigestUpdate>, u64)> {
+    extract_codex_rollout_file_delta_with_limits(
+        path,
+        from_offset,
+        node,
+        roots,
+        now_ms,
+        MAX_DIGEST_SCAN_BYTES,
+        MAX_DIGEST_LINE_BYTES,
+    )
+}
+
+fn extract_codex_rollout_file_delta_with_limits(
+    path: &Path,
+    from_offset: u64,
+    node: &str,
+    roots: &[PathBuf],
+    now_ms: i64,
+    max_scan_bytes: u64,
+    max_line_bytes: usize,
+) -> std::io::Result<(Option<SessionDigestUpdate>, u64)> {
+    use std::io::{BufReader, Seek as _, SeekFrom};
+
+    let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let start = if from_offset > file_len {
+        0
+    } else {
+        from_offset
+    };
+    if start >= file_len {
+        return Ok((None, start));
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut session_id = String::new();
+    let mut cwd = String::new();
+
+    if start > 0 {
+        for _ in 0..8 {
+            let (consumed, ended, within_limit) =
+                read_bounded_digest_line(&mut reader, &mut buf, max_line_bytes)?;
+            if consumed == 0 {
+                break;
+            }
+            if within_limit
+                && let Ok(line) = std::str::from_utf8(&buf)
+                && let Ok(value) =
+                    serde_json::from_str::<Value>(line.trim_end_matches(['\r', '\n']))
+                && value["type"] == "session_meta"
+            {
+                let payload = &value["payload"];
+                if let Some(id) = payload["id"].as_str() {
+                    session_id = id.to_owned();
+                }
+                if let Some(dir) = payload["cwd"].as_str() {
+                    cwd = dir.to_owned();
+                }
+                break;
+            }
+            if !ended {
+                break;
+            }
+        }
+        reader.seek(SeekFrom::Start(start))?;
+    }
+
+    let mut update = SessionDigestUpdate {
+        node: node.to_owned(),
+        provider: Provider::Codex,
+        updated_at_ms: now_ms,
+        ..Default::default()
+    };
+    let mut saw_signal = false;
+    let mut pos = start;
+    let mut scanned = 0u64;
+    while scanned < max_scan_bytes {
+        let (consumed, ended, within_limit) =
+            read_bounded_digest_line(&mut reader, &mut buf, max_line_bytes)?;
+        if consumed == 0 || !ended {
+            break;
+        }
+        pos = pos.saturating_add(consumed);
+        scanned = scanned.saturating_add(consumed);
+        if within_limit && let Ok(line) = std::str::from_utf8(&buf) {
+            apply_codex_rollout_line(
+                line.trim_end_matches(['\r', '\n']),
+                &mut session_id,
+                &mut cwd,
+                &mut update,
+                &mut saw_signal,
+            );
+        }
+    }
+
+    if !saw_signal || session_id.is_empty() {
+        return Ok((None, pos));
+    }
+    update.source_cursor = Some(format!("rollout:{pos}"));
+    update.session_id = session_id;
+    if !cwd.is_empty() {
+        update.workspace_label = Some(workspace_label_from_cwd(&cwd, roots));
+    }
+    Ok((Some(update), pos))
+}
+
 /// Extracts structured progress deltas from a Codex `rollout-*.jsonl` file starting at byte offset.
 pub fn extract_codex_rollout_delta(
     text: &str,
@@ -480,104 +741,13 @@ pub fn extract_codex_rollout_delta(
     let mut saw_signal = false;
 
     for line in chunk.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let kind = value["type"].as_str().unwrap_or_default();
-        let payload = &value["payload"];
-        match kind {
-            "session_meta" => {
-                if let Some(id) = payload["id"].as_str() {
-                    session_id = id.to_owned();
-                }
-                if let Some(dir) = payload["cwd"].as_str() {
-                    cwd = dir.to_owned();
-                }
-            }
-            "event_msg" => {
-                let msg_type = payload["type"].as_str().unwrap_or_default();
-                match msg_type {
-                    "user_message" => {
-                        if let Some(message) = payload["message"]
-                            .as_str()
-                            .or_else(|| payload["text"].as_str())
-                        {
-                            let cleaned = scrub_text(message, MAX_GOAL_CHARS);
-                            if !cleaned.is_empty() {
-                                update.goal = Some(cleaned);
-                                update.status = Some(SessionDigestStatus::Running);
-                                update.clear_blockers = true;
-                                saw_signal = true;
-                            }
-                        }
-                    }
-                    "agent_message" => {
-                        if let Some(message) = payload["message"]
-                            .as_str()
-                            .or_else(|| payload["text"].as_str())
-                        {
-                            let line = first_nonempty_line(message);
-                            if !line.is_empty() {
-                                update.phase = Some(line.clone());
-                                update.append_progress.push(line);
-                                saw_signal = true;
-                            }
-                        }
-                    }
-                    "task_started" => {
-                        update.status = Some(SessionDigestStatus::Running);
-                        update.clear_blockers = true;
-                        saw_signal = true;
-                    }
-                    "task_complete" => {
-                        update.status = Some(SessionDigestStatus::Completed);
-                        update.clear_blockers = true;
-                        if let Some(last) = payload["last_agent_message"].as_str() {
-                            let line = first_nonempty_line(last);
-                            if !line.is_empty() {
-                                update.phase = Some(line.clone());
-                                update.append_progress.push(line);
-                            }
-                        }
-                        saw_signal = true;
-                    }
-                    "turn_aborted" | "error" => {
-                        let reason = payload["reason"]
-                            .as_str()
-                            .or_else(|| payload["message"].as_str())
-                            .unwrap_or("turn stopped");
-                        update.status = Some(SessionDigestStatus::Blocked);
-                        update.blockers = Some(reason.to_owned());
-                        saw_signal = true;
-                    }
-                    _ => {}
-                }
-            }
-            "response_item" => {
-                let item_type = payload["type"].as_str().unwrap_or_default();
-                if item_type == "function_call"
-                    && let Some(name) = payload["name"].as_str()
-                {
-                    if name == "update_plan"
-                        && let Some(args) = payload["arguments"].as_str()
-                        && let Ok(parsed) = serde_json::from_str::<Value>(args)
-                        && let Some(plan) = parsed["plan"].as_array()
-                    {
-                        let steps = format_plan_steps(plan);
-                        if !steps.is_empty() {
-                            update.replace_progress = Some(steps);
-                            update.status = Some(SessionDigestStatus::Running);
-                            saw_signal = true;
-                        }
-                    } else {
-                        update.phase = Some(format!("Running {name}"));
-                        update.status = Some(SessionDigestStatus::Running);
-                        saw_signal = true;
-                    }
-                }
-            }
-            _ => {}
-        }
+        apply_codex_rollout_line(
+            line,
+            &mut session_id,
+            &mut cwd,
+            &mut update,
+            &mut saw_signal,
+        );
     }
 
     if !saw_signal || session_id.is_empty() {
@@ -588,6 +758,251 @@ pub fn extract_codex_rollout_delta(
         update.workspace_label = Some(workspace_label_from_cwd(&cwd, roots));
     }
     (Some(update), next_offset)
+}
+
+fn apply_claude_transcript_line(
+    line: &str,
+    session_id: &mut String,
+    cwd: &mut String,
+    update: &mut SessionDigestUpdate,
+    saw_signal: &mut bool,
+) {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+    if session_id.is_empty()
+        && let Some(id) = value["sessionId"].as_str()
+    {
+        *session_id = id.to_owned();
+    }
+    if cwd.is_empty()
+        && let Some(dir) = value["cwd"].as_str()
+    {
+        *cwd = dir.to_owned();
+    }
+    let entry_type = value["type"].as_str().unwrap_or_default();
+    match entry_type {
+        "user" => {
+            let content = &value["message"]["content"];
+            if let Some(prompt) = content.as_str() {
+                let cleaned = scrub_text(prompt, MAX_GOAL_CHARS);
+                if !cleaned.is_empty() {
+                    update.goal = Some(cleaned);
+                    update.status = Some(SessionDigestStatus::Running);
+                    update.clear_blockers = true;
+                    *saw_signal = true;
+                }
+            } else if let Some(blocks) = content.as_array() {
+                for block in blocks {
+                    if block["type"] == "text"
+                        && let Some(prompt) = block["text"].as_str()
+                    {
+                        let cleaned = scrub_text(prompt, MAX_GOAL_CHARS);
+                        if !cleaned.is_empty() {
+                            update.goal = Some(cleaned);
+                            update.status = Some(SessionDigestStatus::Running);
+                            update.clear_blockers = true;
+                            *saw_signal = true;
+                        }
+                    } else if block["type"] == "tool_result" && block["is_error"] == true {
+                        let err_text = block["content"]
+                            .as_str()
+                            .unwrap_or("tool call returned an error");
+                        let line = first_nonempty_line(err_text);
+                        if !line.is_empty() {
+                            update.blockers = Some(line);
+                            update.status = Some(SessionDigestStatus::Blocked);
+                            *saw_signal = true;
+                        }
+                    }
+                }
+            }
+        }
+        "assistant" => {
+            let message = &value["message"];
+            let stop_reason = message["stop_reason"].as_str().unwrap_or_default();
+            let mut saw_tool_use = false;
+            if let Some(blocks) = message["content"].as_array() {
+                for block in blocks {
+                    match block["type"].as_str().unwrap_or_default() {
+                        "text" => {
+                            if let Some(text) = block["text"].as_str() {
+                                let line = first_nonempty_line(text);
+                                if !line.is_empty() {
+                                    update.phase = Some(line.clone());
+                                    update.append_progress.push(line);
+                                    *saw_signal = true;
+                                }
+                            }
+                        }
+                        "tool_use" => {
+                            saw_tool_use = true;
+                            let name = block["name"].as_str().unwrap_or("tool");
+                            if name == "TodoWrite"
+                                && let Some(todos) = block["input"]["todos"].as_array()
+                            {
+                                let steps = format_claude_todos(todos);
+                                if !steps.is_empty() {
+                                    update.replace_progress = Some(steps);
+                                }
+                            }
+                            update.phase = Some(format!("Using {name}"));
+                            update.status = Some(SessionDigestStatus::Running);
+                            *saw_signal = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !saw_tool_use && stop_reason == "end_turn" {
+                update.status = Some(SessionDigestStatus::Idle);
+                update.clear_blockers = true;
+                *saw_signal = true;
+            }
+        }
+        "result" => {
+            let is_error = value["is_error"].as_bool().unwrap_or(false);
+            update.status = Some(if is_error {
+                SessionDigestStatus::Failed
+            } else {
+                SessionDigestStatus::Completed
+            });
+            if let Some(result_text) = value["result"].as_str() {
+                let line = first_nonempty_line(result_text);
+                if !line.is_empty() {
+                    if is_error {
+                        update.blockers = Some(line);
+                    } else {
+                        update.phase = Some(line.clone());
+                        update.append_progress.push(line);
+                        update.clear_blockers = true;
+                    }
+                }
+            }
+            *saw_signal = true;
+        }
+        _ => {}
+    }
+}
+
+/// Streams structured progress deltas directly from a Claude Code `.jsonl` transcript starting at
+/// `from_offset`, reading only the header (when `from_offset > 0`) and bounded chunks past the
+/// persisted cursor.
+pub fn extract_claude_transcript_file_delta(
+    path: &Path,
+    from_offset: u64,
+    node: &str,
+    roots: &[PathBuf],
+    now_ms: i64,
+) -> std::io::Result<(Option<SessionDigestUpdate>, u64)> {
+    extract_claude_transcript_file_delta_with_limits(
+        path,
+        from_offset,
+        node,
+        roots,
+        now_ms,
+        MAX_DIGEST_SCAN_BYTES,
+        MAX_DIGEST_LINE_BYTES,
+    )
+}
+
+fn extract_claude_transcript_file_delta_with_limits(
+    path: &Path,
+    from_offset: u64,
+    node: &str,
+    roots: &[PathBuf],
+    now_ms: i64,
+    max_scan_bytes: u64,
+    max_line_bytes: usize,
+) -> std::io::Result<(Option<SessionDigestUpdate>, u64)> {
+    use std::io::{BufReader, Seek as _, SeekFrom};
+
+    let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let start = if from_offset > file_len {
+        0
+    } else {
+        from_offset
+    };
+    if start >= file_len {
+        return Ok((None, start));
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut session_id = String::new();
+    let mut cwd = String::new();
+
+    if start > 0 {
+        for _ in 0..12 {
+            let (consumed, ended, within_limit) =
+                read_bounded_digest_line(&mut reader, &mut buf, max_line_bytes)?;
+            if consumed == 0 {
+                break;
+            }
+            if within_limit
+                && let Ok(line) = std::str::from_utf8(&buf)
+                && let Ok(value) =
+                    serde_json::from_str::<Value>(line.trim_end_matches(['\r', '\n']))
+            {
+                if session_id.is_empty()
+                    && let Some(id) = value["sessionId"].as_str()
+                {
+                    session_id = id.to_owned();
+                }
+                if cwd.is_empty()
+                    && let Some(dir) = value["cwd"].as_str()
+                {
+                    cwd = dir.to_owned();
+                }
+                if !session_id.is_empty() && !cwd.is_empty() {
+                    break;
+                }
+            }
+            if !ended {
+                break;
+            }
+        }
+        reader.seek(SeekFrom::Start(start))?;
+    }
+
+    let mut update = SessionDigestUpdate {
+        node: node.to_owned(),
+        provider: Provider::Claude,
+        updated_at_ms: now_ms,
+        ..Default::default()
+    };
+    let mut saw_signal = false;
+    let mut pos = start;
+    let mut scanned = 0u64;
+    while scanned < max_scan_bytes {
+        let (consumed, ended, within_limit) =
+            read_bounded_digest_line(&mut reader, &mut buf, max_line_bytes)?;
+        if consumed == 0 || !ended {
+            break;
+        }
+        pos = pos.saturating_add(consumed);
+        scanned = scanned.saturating_add(consumed);
+        if within_limit && let Ok(line) = std::str::from_utf8(&buf) {
+            apply_claude_transcript_line(
+                line.trim_end_matches(['\r', '\n']),
+                &mut session_id,
+                &mut cwd,
+                &mut update,
+                &mut saw_signal,
+            );
+        }
+    }
+
+    if !saw_signal || session_id.is_empty() {
+        return Ok((None, pos));
+    }
+    update.source_cursor = Some(format!("transcript:{pos}"));
+    update.session_id = session_id;
+    if !cwd.is_empty() {
+        update.workspace_label = Some(workspace_label_from_cwd(&cwd, roots));
+    }
+    Ok((Some(update), pos))
 }
 
 /// Extracts structured progress deltas from a Claude Code session `.jsonl` transcript starting at
@@ -636,122 +1051,13 @@ pub fn extract_claude_transcript_delta(
     let mut saw_signal = false;
 
     for line in chunk.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if session_id.is_empty()
-            && let Some(id) = value["sessionId"].as_str()
-        {
-            session_id = id.to_owned();
-        }
-        if cwd.is_empty()
-            && let Some(dir) = value["cwd"].as_str()
-        {
-            cwd = dir.to_owned();
-        }
-        let entry_type = value["type"].as_str().unwrap_or_default();
-        match entry_type {
-            "user" => {
-                let content = &value["message"]["content"];
-                if let Some(prompt) = content.as_str() {
-                    let cleaned = scrub_text(prompt, MAX_GOAL_CHARS);
-                    if !cleaned.is_empty() {
-                        update.goal = Some(cleaned);
-                        update.status = Some(SessionDigestStatus::Running);
-                        update.clear_blockers = true;
-                        saw_signal = true;
-                    }
-                } else if let Some(blocks) = content.as_array() {
-                    for block in blocks {
-                        if block["type"] == "text"
-                            && let Some(prompt) = block["text"].as_str()
-                        {
-                            let cleaned = scrub_text(prompt, MAX_GOAL_CHARS);
-                            if !cleaned.is_empty() {
-                                update.goal = Some(cleaned);
-                                update.status = Some(SessionDigestStatus::Running);
-                                update.clear_blockers = true;
-                                saw_signal = true;
-                            }
-                        } else if block["type"] == "tool_result" && block["is_error"] == true {
-                            let err_text = block["content"]
-                                .as_str()
-                                .unwrap_or("tool call returned an error");
-                            let line = first_nonempty_line(err_text);
-                            if !line.is_empty() {
-                                update.blockers = Some(line);
-                                update.status = Some(SessionDigestStatus::Blocked);
-                                saw_signal = true;
-                            }
-                        }
-                    }
-                }
-            }
-            "assistant" => {
-                let message = &value["message"];
-                let stop_reason = message["stop_reason"].as_str().unwrap_or_default();
-                let mut saw_tool_use = false;
-                if let Some(blocks) = message["content"].as_array() {
-                    for block in blocks {
-                        match block["type"].as_str().unwrap_or_default() {
-                            "text" => {
-                                if let Some(text) = block["text"].as_str() {
-                                    let line = first_nonempty_line(text);
-                                    if !line.is_empty() {
-                                        update.phase = Some(line.clone());
-                                        update.append_progress.push(line);
-                                        saw_signal = true;
-                                    }
-                                }
-                            }
-                            "tool_use" => {
-                                saw_tool_use = true;
-                                let name = block["name"].as_str().unwrap_or("tool");
-                                if name == "TodoWrite"
-                                    && let Some(todos) = block["input"]["todos"].as_array()
-                                {
-                                    let steps = format_claude_todos(todos);
-                                    if !steps.is_empty() {
-                                        update.replace_progress = Some(steps);
-                                    }
-                                }
-                                update.phase = Some(format!("Using {name}"));
-                                update.status = Some(SessionDigestStatus::Running);
-                                saw_signal = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !saw_tool_use && stop_reason == "end_turn" {
-                    update.status = Some(SessionDigestStatus::Idle);
-                    update.clear_blockers = true;
-                    saw_signal = true;
-                }
-            }
-            "result" => {
-                let is_error = value["is_error"].as_bool().unwrap_or(false);
-                update.status = Some(if is_error {
-                    SessionDigestStatus::Failed
-                } else {
-                    SessionDigestStatus::Completed
-                });
-                if let Some(result_text) = value["result"].as_str() {
-                    let line = first_nonempty_line(result_text);
-                    if !line.is_empty() {
-                        if is_error {
-                            update.blockers = Some(line);
-                        } else {
-                            update.phase = Some(line.clone());
-                            update.append_progress.push(line);
-                            update.clear_blockers = true;
-                        }
-                    }
-                }
-                saw_signal = true;
-            }
-            _ => {}
-        }
+        apply_claude_transcript_line(
+            line,
+            &mut session_id,
+            &mut cwd,
+            &mut update,
+            &mut saw_signal,
+        );
     }
 
     if !saw_signal || session_id.is_empty() {
@@ -937,5 +1243,102 @@ mod tests {
         );
         assert_eq!(update.append_progress, vec!["WAL reads are active."]);
         assert_eq!(end, transcript.len());
+    }
+
+    #[test]
+    fn streaming_file_deltas_seek_from_offset_skip_oversized_lines_and_read_headers() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibeface-digest-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Codex incremental stream test
+        let codex_path = dir.join("rollout-stream.jsonl");
+        let c1 = json!({"type":"session_meta","payload":{"id":"codex-s1","cwd":"/repo/proj"}})
+            .to_string();
+        let c2 = json!({"type":"event_msg","payload":{"type":"user_message","message":"Stream rollout"}}).to_string();
+        let huge = format!(
+            "{{\"type\":\"response_item\",\"payload\":\"{}\"}}",
+            "x".repeat(2048)
+        );
+        let c3 = json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Finished streaming"}}).to_string();
+        let initial = format!("{c1}\n{c2}\npartial-line");
+        std::fs::write(&codex_path, &initial).unwrap();
+
+        let (u1, off1) = extract_codex_rollout_file_delta_with_limits(
+            &codex_path,
+            0,
+            "node-a",
+            &[],
+            100,
+            64 * 1024,
+            512,
+        )
+        .unwrap();
+        let u1 = u1.expect("first codex delta");
+        assert_eq!(u1.session_id, "codex-s1");
+        assert_eq!(u1.goal.as_deref(), Some("Stream rollout"));
+        assert_eq!(off1 as usize, c1.len() + 1 + c2.len() + 1);
+
+        // Append oversized line + completion line; incremental read from off1 must recover header
+        // metadata, skip oversized line, and emit completion update.
+        let full = format!("{c1}\n{c2}\n{huge}\n{c3}\n");
+        std::fs::write(&codex_path, &full).unwrap();
+        let (u2, off2) = extract_codex_rollout_file_delta_with_limits(
+            &codex_path,
+            off1,
+            "node-a",
+            &[],
+            200,
+            64 * 1024,
+            512,
+        )
+        .unwrap();
+        let u2 = u2.expect("second codex delta");
+        assert_eq!(u2.session_id, "codex-s1");
+        assert_eq!(u2.workspace_label.as_deref(), Some("proj"));
+        assert_eq!(u2.status, Some(SessionDigestStatus::Completed));
+        assert_eq!(u2.append_progress, vec!["Finished streaming"]);
+        assert_eq!(off2 as usize, full.len());
+
+        // Claude incremental stream test
+        let claude_path = dir.join("claude-stream.jsonl");
+        let l1 = json!({"type":"user","sessionId":"claude-s1","cwd":"/repo/app","message":{"content":"Start task"}}).to_string();
+        let l2 = json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"All done"}]}}).to_string();
+        std::fs::write(&claude_path, format!("{l1}\n")).unwrap();
+        let (cu1, coff1) = extract_claude_transcript_file_delta_with_limits(
+            &claude_path,
+            0,
+            "node-b",
+            &[],
+            300,
+            64 * 1024,
+            512,
+        )
+        .unwrap();
+        assert_eq!(cu1.expect("first claude delta").session_id, "claude-s1");
+        std::fs::write(&claude_path, format!("{l1}\n{huge}\n{l2}\n")).unwrap();
+        let (cu2, coff2) = extract_claude_transcript_file_delta_with_limits(
+            &claude_path,
+            coff1,
+            "node-b",
+            &[],
+            400,
+            64 * 1024,
+            512,
+        )
+        .unwrap();
+        let cu2 = cu2.expect("second claude delta");
+        assert_eq!(cu2.session_id, "claude-s1");
+        assert_eq!(cu2.workspace_label.as_deref(), Some("app"));
+        assert_eq!(cu2.status, Some(SessionDigestStatus::Idle));
+        assert_eq!(cu2.append_progress, vec!["All done"]);
+        assert_eq!(coff2 as usize, l1.len() + 1 + huge.len() + 1 + l2.len() + 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -9,12 +9,14 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /** Finds `_vibeface._udp` services on this LAN while JS listens, each resolved to its IPv4 `ip:port`. */
 class LanBrowserModule : Module() {
   private val lock = Any()
   private var discovery: NsdManager.DiscoveryListener? = null
+  private var activeNsd: NsdManager? = null
   private var multicast: WifiManager.MulticastLock? = null
   /** Resolved services by instance name, as JS gets them. */
   private val found = mutableMapOf<String, Map<String, Any>>()
@@ -27,22 +29,36 @@ class LanBrowserModule : Module() {
   private val waiting = ArrayDeque<Pair<DiscoveryLifetime.Ticket, NsdServiceInfo>>()
   private val lifetime = DiscoveryLifetime()
   private var resolving: DiscoveryLifetime.Ticket? = null
-  private val executor = Executors.newSingleThreadExecutor()
+  private var executor: ExecutorService? = null
+  private var destroyed = false
 
   override fun definition() = ModuleDefinition {
     Name("LanBrowser")
     Events("onChange")
     OnStartObserving("onChange") { start() }
     OnStopObserving("onChange") { stop() }
+    OnDestroy { destroy() }
   }
 
   private val context: Context get() = requireNotNull(appContext.reactContext).applicationContext
   private val nsd: NsdManager get() = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+  private fun currentNsd(): NsdManager? = activeNsd ?: appContext.reactContext?.applicationContext?.getSystemService(Context.NSD_SERVICE) as? NsdManager
+
+  /** Runs under `lock`. */
+  private fun ensureExecutor(): ExecutorService {
+    val existing = executor
+    if (existing != null && !existing.isShutdown) return existing
+    return Executors.newSingleThreadExecutor { task ->
+      Thread(task, "vibeface-lan-nsd").apply { isDaemon = true }
+    }.also { executor = it }
+  }
 
   private fun start() {
     synchronized(lock) {
-      if (discovery != null) return
+      if (destroyed || discovery != null) return
       // Wi-Fi drops multicast, mDNS included, unless an app holds this.
+      val manager = nsd
+      activeNsd = manager
       val wifi = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
       multicast = wifi.createMulticastLock("vibeface-lan").apply { setReferenceCounted(false); acquire() }
       val session = lifetime.start()
@@ -56,7 +72,7 @@ class LanBrowserModule : Module() {
       }
       discovery = listener
       try {
-        nsd.discoverServices("_vibeface._udp", NsdManager.PROTOCOL_DNS_SD, listener)
+        manager.discoverServices("_vibeface._udp", NsdManager.PROTOCOL_DNS_SD, listener)
       } catch (failure: RuntimeException) {
         failed(listener)
       }
@@ -65,19 +81,17 @@ class LanBrowserModule : Module() {
 
   private fun stop() {
     synchronized(lock) {
-      val listener = discovery ?: return
-      discovery = null
-      lifetime.stop()
-      runCatching { nsd.stopServiceDiscovery(listener) }
-      if (Build.VERSION.SDK_INT >= 34) callbacks.values.forEach { runCatching { nsd.unregisterServiceInfoCallback(it) } }
-      callbacks.clear()
-      waiting.clear()
-      resolving = null
-      val hadFound = found.isNotEmpty()
-      found.clear()
-      multicast?.release()
-      multicast = null
-      if (hadFound) emit()
+      if (discovery == null) return
+      stopLocked(emitClear = true)
+    }
+  }
+
+  private fun destroy() {
+    synchronized(lock) {
+      destroyed = true
+      stopLocked(emitClear = false)
+      executor?.shutdownNow()
+      executor = null
     }
   }
 
@@ -85,23 +99,32 @@ class LanBrowserModule : Module() {
   private fun failed(listener: NsdManager.DiscoveryListener) {
     synchronized(lock) {
       if (discovery !== listener) return
-      discovery = null
-      lifetime.stop()
-      runCatching { nsd.stopServiceDiscovery(listener) }
-      if (Build.VERSION.SDK_INT >= 34) callbacks.values.forEach { runCatching { nsd.unregisterServiceInfoCallback(it) } }
-      callbacks.clear()
-      waiting.clear()
-      resolving = null
-      val hadFound = found.isNotEmpty()
-      found.clear()
-      multicast?.release()
-      multicast = null
-      if (hadFound) emit()
+      stopLocked(emitClear = true)
     }
+  }
+
+  /** Runs under `lock`. */
+  private fun stopLocked(emitClear: Boolean) {
+    val listener = discovery
+    discovery = null
+    val manager = currentNsd()
+    activeNsd = null
+    lifetime.stop()
+    if (listener != null) runCatching { manager?.stopServiceDiscovery(listener) }
+    if (Build.VERSION.SDK_INT >= 34) callbacks.values.forEach { runCatching { manager?.unregisterServiceInfoCallback(it) } }
+    callbacks.clear()
+    waiting.clear()
+    resolving = null
+    val hadFound = found.isNotEmpty()
+    found.clear()
+    runCatching { multicast?.release() }
+    multicast = null
+    if (emitClear && hadFound) emit()
   }
 
   private fun resolve(session: Long, info: NsdServiceInfo) {
     synchronized(lock) {
+      if (destroyed) return
       val ticket = lifetime.find(session, info.serviceName) ?: return
       if (Build.VERSION.SDK_INT < 34) {
         waiting.addLast(ticket to info)
@@ -109,6 +132,7 @@ class LanBrowserModule : Module() {
         return
       }
       if (callbacks.containsKey(info.serviceName)) return
+      val manager = currentNsd() ?: return
       val callback = object : NsdManager.ServiceInfoCallback {
         override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
           synchronized(lock) { if (lifetime.current(ticket)) lost(session, ticket.name) }
@@ -120,7 +144,7 @@ class LanBrowserModule : Module() {
         override fun onServiceInfoCallbackUnregistered() {}
       }
       callbacks[info.serviceName] = callback
-      try { nsd.registerServiceInfoCallback(info, executor, callback) }
+      try { manager.registerServiceInfoCallback(info, ensureExecutor(), callback) }
       catch (failure: RuntimeException) { lost(session, info.serviceName) }
     }
   }
@@ -128,11 +152,12 @@ class LanBrowserModule : Module() {
   /** Runs under `lock`. */
   @Suppress("DEPRECATION")
   private fun next() {
-    if (resolving != null || discovery == null) return
+    if (destroyed || resolving != null || discovery == null) return
+    val manager = currentNsd() ?: return
     val (ticket, info) = waiting.removeFirstOrNull() ?: return
     if (!lifetime.current(ticket)) { next(); return }
     resolving = ticket
-    try { nsd.resolveService(info, object : NsdManager.ResolveListener {
+    try { manager.resolveService(info, object : NsdManager.ResolveListener {
       override fun onResolveFailed(service: NsdServiceInfo, errorCode: Int) {
         synchronized(lock) { if (lifetime.current(ticket)) lifetime.lose(ticket.session, ticket.name) }
         done(ticket)
@@ -168,7 +193,7 @@ class LanBrowserModule : Module() {
     synchronized(lock) {
       val ticket = lifetime.lose(session, name) ?: return
       waiting.removeAll { it.first == ticket }
-      if (Build.VERSION.SDK_INT >= 34) callbacks.remove(name)?.let { runCatching { nsd.unregisterServiceInfoCallback(it) } }
+      if (Build.VERSION.SDK_INT >= 34) callbacks.remove(name)?.let { callback -> runCatching { currentNsd()?.unregisterServiceInfoCallback(callback) } }
       if (found.remove(name) != null) emit()
     }
   }

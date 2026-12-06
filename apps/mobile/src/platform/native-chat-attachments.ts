@@ -5,8 +5,10 @@ import { attachmentImageType, downloadAttachment, validAttachment, verifyAttachm
 import { privateFiles } from './files'
 
 export type LocalAttachment = { uri: string; mimeType: string; image: boolean }
+const MAX_INLINE_PEEK_BYTES = 8 * 1024 * 1024
 const pending = new Set<Promise<unknown>>()
 let clearing = false, epoch = 0
+let peekQueue: Promise<void> = Promise.resolve()
 const changed = () => new Error('附件缓存正在清除，请完成后重试。')
 
 /** Media cleanup owns only this set; privateFiles.erase can wait for both without a dependency cycle. */
@@ -81,8 +83,10 @@ export async function localAttachment(scope: string, attachment: Attachment, rea
     const { directory, file } = location(scope, attachment)
     let bytes: Uint8Array | undefined
     if (file.exists) {
-      try { bytes = await verifyAttachment(attachment, await file.bytes()) }
-      catch { if (!current()) throw changed(); if (file.exists) file.delete() }
+      try {
+        if (file.size !== attachment.size) throw new Error('附件内容与消息记录不符，请重新下载。')
+        bytes = await verifyAttachment(attachment, await file.bytes())
+      } catch { if (!current()) throw changed(); if (file.exists) file.delete() }
     }
     if (!bytes) {
       if (!read) throw new Error('附件尚未下载，请连接原网络后重试。')
@@ -106,6 +110,38 @@ export async function localAttachment(scope: string, attachment: Attachment, rea
     if (!current()) throw changed()
     const mimeType = attachmentImageType(bytes)
     return { uri: file.uri, mimeType: mimeType ?? 'application/octet-stream', image: mimeType !== null }
+  })
+}
+
+/** Lightweight cache probe for passive mount: avoids loading up to 64 MiB concurrently into JS RAM. */
+export async function peekLocalAttachment(scope: string, attachment: Attachment, maxVerifyBytes = MAX_INLINE_PEEK_BYTES): Promise<LocalAttachment | null> {
+  return mediaOperation(async current => {
+    const { file } = location(scope, attachment)
+    if (!file.exists) return null
+    if (file.size !== attachment.size) {
+      if (current() && file.exists) file.delete()
+      return null
+    }
+    if (file.size > maxVerifyBytes) {
+      // Never mark unverified bytes as an image; explicit open/share runs full localAttachment verification.
+      return { uri: file.uri, mimeType: 'application/octet-stream', image: false }
+    }
+    const previous = peekQueue
+    let release!: () => void
+    peekQueue = new Promise<void>(resolve => { release = resolve })
+    await previous
+    try {
+      if (!current() || !file.exists) return null
+      if (file.size !== attachment.size) { file.delete(); return null }
+      const bytes = await verifyAttachment(attachment, await file.bytes())
+      if (!current()) throw changed()
+      const mimeType = attachmentImageType(bytes)
+      return { uri: file.uri, mimeType: mimeType ?? 'application/octet-stream', image: mimeType !== null }
+    } catch {
+      if (!current()) throw changed()
+      if (file.exists) file.delete()
+      return null
+    } finally { release() }
   })
 }
 

@@ -54,8 +54,8 @@ async fn read_control(recv: &mut RecvStream, channel: &mut Channel) -> Result<Ve
     Ok(value)
 }
 pub(super) async fn request(node: &Runtime, peer: &str, request: &ServiceRequest) -> Result<Value> {
-    let connection = node.net()?.connect(peer, net::SERVICE).await?;
-    let result = tokio::time::timeout(Duration::from_secs(120), async {
+    let connection = node.net()?.connect_once(peer, net::SERVICE).await?;
+    let outcome = tokio::time::timeout(Duration::from_secs(120), async {
         let (mut send, mut recv) = connection.open_bi().await?;
         let mut handshake = node
             .identity
@@ -81,10 +81,9 @@ pub(super) async fn request(node: &Runtime, peer: &str, request: &ServiceRequest
             .cloned()
             .context("invalid service response")
     })
-    .await
-    .context("service outcome is unknown; reconcile before retrying")?;
+    .await;
     connection.close(0u32.into(), b"service request completed");
-    result
+    outcome.context("service outcome is unknown; reconcile before retrying")?
 }
 
 impl Delivery {
