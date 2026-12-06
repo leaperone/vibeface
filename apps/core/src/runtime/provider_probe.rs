@@ -21,7 +21,9 @@ use vibeface_bridge::agent::{CursorAuthentication, CursorCatalog, CursorObservat
 use vibeface_bridge::platform::tree;
 
 const OUTPUT_LIMIT: u64 = 64 * 1024;
+const ANTIGRAVITY_OUTPUT_LIMIT: u64 = 1024 * 1024;
 const PROBE_LIMIT: Duration = Duration::from_secs(5);
+const ANTIGRAVITY_PROBE_LIMIT: Duration = Duration::from_secs(20);
 const CLAUDE_AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -642,11 +644,11 @@ async fn claude_authentication(
         let _ = finish_stderr(stderr).await;
         return Ok(None);
     };
-    let mut stdout = stdout.take(OUTPUT_LIMIT + 1);
+    let mut stdout = stdout.take(ANTIGRAVITY_OUTPUT_LIMIT + 1);
     let mut bytes = Vec::new();
-    let status = tokio::time::timeout(PROBE_LIMIT, async {
+    let status = tokio::time::timeout(ANTIGRAVITY_PROBE_LIMIT, async {
         stdout.read_to_end(&mut bytes).await.ok()?;
-        if bytes.len() > OUTPUT_LIMIT as usize {
+        if bytes.len() > ANTIGRAVITY_OUTPUT_LIMIT as usize {
             return None;
         }
         process.child.wait().await.ok()
@@ -826,7 +828,7 @@ async fn antigravity_probe(
         let _ = finish_stderr(stderr).await;
         return Err(ProbeIssue::new(ProbeStage::Launch, ProbeCode::LaunchFailed));
     };
-    let stdout = stdout.take(OUTPUT_LIMIT + 1);
+    let stdout = stdout.take(ANTIGRAVITY_OUTPUT_LIMIT + 1);
     let mut stdout = BufReader::new(stdout);
     let mut pending = false;
     let init_req = serde_json::json!({
@@ -858,7 +860,7 @@ async fn antigravity_probe(
                 let mut line = String::new();
                 let read = stdout.read_line(&mut line).await.ok()?;
                 *total += read;
-                if read == 0 || *total > OUTPUT_LIMIT as usize {
+                if read == 0 || *total > ANTIGRAVITY_OUTPUT_LIMIT as usize {
                     return None;
                 }
                 let trimmed = line.trim();
@@ -873,7 +875,7 @@ async fn antigravity_probe(
                 }
             }
         };
-    let rpc_result = tokio::time::timeout(PROBE_LIMIT, async {
+    let rpc_result = tokio::time::timeout(ANTIGRAVITY_PROBE_LIMIT, async {
         let mut init_bytes = serde_json::to_vec(&init_req).ok()?;
         init_bytes.push(b'\n');
         stdin.write_all(&init_bytes).await.ok()?;
@@ -956,11 +958,11 @@ async fn antigravity_catalog(
         let _ = finish_stderr(stderr).await;
         return None;
     };
-    let mut stdout = stdout.take(OUTPUT_LIMIT + 1);
+    let mut stdout = stdout.take(ANTIGRAVITY_OUTPUT_LIMIT + 1);
     let mut bytes = Vec::new();
-    let status = tokio::time::timeout(PROBE_LIMIT, async {
+    let status = tokio::time::timeout(ANTIGRAVITY_PROBE_LIMIT, async {
         stdout.read_to_end(&mut bytes).await.ok()?;
-        if bytes.len() > OUTPUT_LIMIT as usize {
+        if bytes.len() > ANTIGRAVITY_OUTPUT_LIMIT as usize {
             return None;
         }
         process.child.wait().await.ok()
