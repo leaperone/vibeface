@@ -2689,7 +2689,11 @@ fn ai_secret_save_reads_dedicated_secret_input(cx: &mut TestAppContext) {
         });
         view.ai_settings.providers = vec![crate::views::ai_settings::AiProviderState {
             provider: "Codex".into(),
-            env: vec![("CODEX_API_KEY".into(), false)],
+            env: vec![crate::views::ai_settings::AiEnvState {
+                name: "CODEX_API_KEY".into(),
+                set: false,
+                ..Default::default()
+            }],
             ..Default::default()
         }];
         cx.notify();
@@ -2714,6 +2718,90 @@ fn ai_secret_save_reads_dedicated_secret_input(cx: &mut TestAppContext) {
         settings.env.get("CODEX_API_KEY"),
         Some(&Some("secret-value".into()))
     );
+}
+
+#[gpui_kit::test]
+fn ai_secret_remove_writes_null_environment_value(cx: &mut TestAppContext) {
+    use vibeface_client::{ManagerSettings, Provider};
+
+    let mut snapshot = fixture();
+    snapshot.can_configure = true;
+    let mut h = open(cx, Route::Node, snapshot);
+    h.view.update(cx, |view, cx| {
+        view.ai_settings.settings = Some(vibeface_client::NodeSettings {
+            roots: vec![],
+            manager: Some(ManagerSettings {
+                provider: Provider::Codex,
+                workspace: ".".into(),
+                model: "model".into(),
+                reasoning_effort: None,
+                backup: Default::default(),
+            }),
+        });
+        view.ai_settings.selected_tool = Some(crate::views::ai_settings::AiToolDetail {
+            provider: "Codex".into(),
+            advanced: false,
+        });
+        view.ai_settings.providers = vec![crate::views::ai_settings::AiProviderState {
+            provider: "Codex".into(),
+            env: vec![crate::views::ai_settings::AiEnvState {
+                name: "CODEX_API_KEY".into(),
+                set: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        cx.notify();
+    });
+    click_scrolled(&h, cx, "ai-secret-remove-0");
+    click(&h, cx, "confirm-danger");
+    let (_, command) = scoped(h.commands.try_recv().expect("secret removal"));
+    let Command::AiProviderSettings(settings) = command else {
+        panic!("secret removal must use provider settings");
+    };
+    assert_eq!(settings.env.get("CODEX_API_KEY"), Some(&None));
+}
+
+#[gpui_kit::test]
+fn ai_current_model_outside_catalog_has_selected_chip(cx: &mut TestAppContext) {
+    use vibeface_client::{ManagerSettings, Provider};
+
+    let mut snapshot = fixture();
+    snapshot.can_configure = true;
+    let h = open(cx, Route::Node, snapshot);
+    h.view.update(cx, |view, cx| {
+        view.ai_settings.settings = Some(vibeface_client::NodeSettings {
+            roots: vec![],
+            manager: Some(ManagerSettings {
+                provider: Provider::Codex,
+                workspace: ".".into(),
+                model: "current-model".into(),
+                reasoning_effort: Some("custom-effort".into()),
+                backup: Default::default(),
+            }),
+        });
+        view.ai_settings.providers = vec![crate::views::ai_settings::AiProviderState {
+            provider: "Codex".into(),
+            models: vec![crate::views::ai_settings::AiModelChoice {
+                id: "catalog-model".into(),
+                name: "Catalog model".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        cx.notify();
+    });
+    h.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("ai-manager-model-current-model").visible());
+            assert_eq!(
+                window.find("ai-manager-model-current-model").label(),
+                Some("current-model")
+            );
+            assert!(window.find("ai-effort-custom-effort").visible());
+        })
+        .unwrap();
 }
 
 #[gpui_kit::test]

@@ -77,10 +77,18 @@ fn provider_status_label(status: &str) -> &'static str {
         "ready" => "就绪",
         "starting" => "启动中",
         "needs_setup" => "需配置",
-        "off" => "未启用",
-        "unverified" => "未验证",
+        "off" => "可用",
+        "unverified" => "可用",
         "missing" => "未安装",
-        _ => "未验证",
+        _ => "可用",
+    }
+}
+
+fn provider_status_label_with_issue(status: &str, issue: Option<&str>) -> &'static str {
+    match (status, issue) {
+        ("needs_setup", Some("env_missing")) => "缺密钥",
+        ("needs_setup", Some("sign_in_required")) => "需登录",
+        _ => provider_status_label(status),
     }
 }
 
@@ -171,6 +179,7 @@ pub struct AiProviderState {
     pub provider: String,
     pub status: String,
     pub issue: Option<String>,
+    pub authentication: Option<String>,
     pub agent: bool,
     pub execution: bool,
     pub execution_model: String,
@@ -180,8 +189,18 @@ pub struct AiProviderState {
     pub workspace: String,
     pub app_server_mode: Option<String>,
     pub socket: Option<String>,
-    pub env: Vec<(String, bool)>,
+    pub home: Option<String>,
+    pub sessions: Option<String>,
+    pub env: Vec<AiEnvState>,
     pub endpoint: Option<AiEndpointState>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AiEnvState {
+    pub name: String,
+    pub set: bool,
+    pub inherited: bool,
+    pub required: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -262,6 +281,10 @@ impl AiSettingsState {
                 .and_then(|issue| issue.get("code"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
+            state.authentication = value
+                .get("authentication")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             state.setup_command = value
                 .get("setup")
                 .and_then(|setup| setup.get("command"))
@@ -277,6 +300,11 @@ impl AiSettingsState {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            state.execution_model = value
+                .get("execution_model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             state.app_server_mode = value
                 .get("app_server")
                 .and_then(|item| item.get("mode"))
@@ -287,6 +315,14 @@ impl AiSettingsState {
                 .and_then(|item| item.get("socket"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
+            state.home = value
+                .get("home")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            state.sessions = value
+                .get("sessions")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             state.env = value
                 .get("env")
                 .and_then(serde_json::Value::as_array)
@@ -294,12 +330,21 @@ impl AiSettingsState {
                     items
                         .iter()
                         .filter_map(|item| {
-                            Some((
-                                item.get("name")?.as_str()?.to_owned(),
-                                item.get("set")
+                            Some(AiEnvState {
+                                name: item.get("name")?.as_str()?.to_owned(),
+                                set: item
+                                    .get("set")
                                     .and_then(serde_json::Value::as_bool)
                                     .unwrap_or(false),
-                            ))
+                                inherited: item
+                                    .get("inherited")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false),
+                                required: item
+                                    .get("required")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false),
+                            })
                         })
                         .collect()
                 })
@@ -419,8 +464,7 @@ impl Desktop {
                 "读取当前设置",
                 Command::AiReadSettings,
                 cx,
-            ))
-            .child(self.ask("ai-simplify", "停用", Command::AiSimplify, cx));
+            ));
 
         let (provider_choices, mut model_choices) = self.ai_primary_choices(cx);
         page = page
@@ -530,6 +574,14 @@ impl Desktop {
                         .map(|effort| Some((*effort).to_owned())),
                 );
             }
+            if let Some(current) = manager.reasoning_effort.as_deref()
+                && !current.is_empty()
+                && !options
+                    .iter()
+                    .any(|effort| effort.as_deref() == Some(current))
+            {
+                options.insert(1, Some(current.to_owned()));
+            }
             for effort in options {
                 let mut next = manager.clone();
                 next.reasoning_effort = effort.clone();
@@ -545,6 +597,38 @@ impl Desktop {
             }
         }
         page = page.child(model_choices).child(effort_choices);
+
+        let mut collaboration = div().flex().flex_wrap().gap_2();
+        collaboration = collaboration
+            .child(
+                Switch::new("ai-multi-tool-switch")
+                    .checked(multi_tool)
+                    .label("多工具协作")
+                    .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                        if !*checked && multi_tool {
+                            this.confirmation = Some(Command::AiSimplify);
+                        } else if *checked {
+                            this.ai_settings.multi_tool = true;
+                            if let Some(settings) = this.ai_settings.settings.clone()
+                                && let Some(manager) = settings.manager
+                            {
+                                this.send(
+                                    Command::AiNodeSettings(vibeface_client::NodeSettings {
+                                        roots: settings.roots,
+                                        manager: Some(manager),
+                                    }),
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(self.ask("ai-simplify", "切回单 AI", Command::AiSimplify, cx))
+            .child(self.ask("ai-disable", "停用", Command::AiDisable, cx));
+        page = page
+            .child(self.row("多工具协作", "分开选对话与执行，或设备用模型"))
+            .child(collaboration);
 
         if multi_tool
             && let Some(settings) = self.ai_settings.settings.as_ref()
@@ -739,14 +823,21 @@ impl Desktop {
         for provider in provider_ids() {
             let name = provider_name(&provider);
             let id = format!("ai-provider-{}", name.to_lowercase().replace(' ', "-"));
-            let status = self
+            let state = self
                 .ai_settings
                 .providers
                 .iter()
                 .find(|item| item.provider == name)
-                .map(|item| item.status.as_str())
-                .filter(|status| !status.is_empty())
-                .unwrap_or("尚未检查");
+                .cloned()
+                .unwrap_or_default();
+            let status = if state.status.is_empty() {
+                "尚未检查"
+            } else {
+                provider_status_label_with_issue(
+                    state.status.as_str(),
+                    state.issue.as_deref().or(state.authentication.as_deref()),
+                )
+            };
             let mut row = self.row(
                 name,
                 if multi_tool {
@@ -772,41 +863,46 @@ impl Desktop {
                 connect_local: false,
                 env: std::collections::BTreeMap::new(),
             };
-            row = row.child(
-                self.button(
-                    format!("{id}-execution"),
-                    "执行任务",
-                    Command::AiProviderSettings(settings),
-                    cx,
+            let actions = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    self.button(
+                        format!("{id}-execution"),
+                        "执行任务",
+                        Command::AiProviderSettings(settings),
+                        cx,
+                    )
+                    .primary(),
                 )
-                .primary(),
-            );
-            let detail_provider = provider.clone();
-            row = row.child(
-                Button::new(format!("{id}-detail"))
-                    .label("配置")
-                    .w_auto()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ai_settings.select_tool(detail_provider.clone(), false);
-                        this.send(
-                            Command::AiOpenTool {
-                                provider: detail_provider.clone(),
-                                advanced: false,
-                            },
-                            cx,
-                        );
-                        cx.notify();
-                    })),
-            );
-            row = row.child(self.button(
-                format!("{id}-check"),
-                "检查",
-                Command::ProviderRead {
-                    provider,
-                    probe: true,
-                },
-                cx,
-            ));
+                .child({
+                    let detail_provider = provider.clone();
+                    Button::new(format!("{id}-detail"))
+                        .label("配置")
+                        .w_auto()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ai_settings.select_tool(detail_provider.clone(), false);
+                            this.send(
+                                Command::AiOpenTool {
+                                    provider: detail_provider.clone(),
+                                    advanced: false,
+                                },
+                                cx,
+                            );
+                            cx.notify();
+                        }))
+                })
+                .child(self.button(
+                    format!("{id}-check"),
+                    "检查",
+                    Command::ProviderRead {
+                        provider,
+                        probe: true,
+                    },
+                    cx,
+                ));
+            row = row.child(actions);
             tools = tools.child(row);
         }
         page = page
@@ -862,35 +958,6 @@ impl Desktop {
                             .update(cx, |state, cx| state.set_value(String::new(), window, cx));
                     })),
             );
-        let mut collaboration = div().flex().flex_wrap().gap_2();
-        collaboration = collaboration
-            .child(
-                Switch::new("ai-multi-tool-switch")
-                    .checked(multi_tool)
-                    .label("多工具协作")
-                    .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                        if !*checked && multi_tool {
-                            this.confirmation = Some(Command::AiSimplify);
-                        } else if *checked {
-                            this.ai_settings.multi_tool = true;
-                            if let Some(settings) = this.ai_settings.settings.clone()
-                                && let Some(manager) = settings.manager
-                            {
-                                this.send(
-                                    Command::AiNodeSettings(vibeface_client::NodeSettings {
-                                        roots: settings.roots,
-                                        manager: Some(manager),
-                                    }),
-                                    cx,
-                                );
-                            }
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(self.ask("ai-disable", "停用", Command::AiDisable, cx));
-        page = page.child(self.row("多工具协作", "分开选对话与执行，或设备用模型"));
-        page = page.child(collaboration);
         if let Some(detail) = &self.ai_settings.selected_tool {
             let provider = detail.provider.clone();
             let provider_id = provider_from_name(&provider);
@@ -901,7 +968,10 @@ impl Desktop {
                 .find(|item| item.provider == provider)
                 .cloned()
                 .unwrap_or_default();
-            let status = provider_status_label(&state.status);
+            let status = provider_status_label_with_issue(
+                state.status.as_str(),
+                state.issue.as_deref().or(state.authentication.as_deref()),
+            );
             let panel = div()
                 .w(px(400.))
                 .border_l_1()
@@ -925,7 +995,7 @@ impl Desktop {
                                 })),
                         ),
                 )
-                .child(self.row("状态", state.issue.clone().unwrap_or_else(|| status.into())))
+                .child(self.row("状态", status))
                 .children(provider_id.clone().and_then(|provider_id| {
                     let manager_provider = self
                         .ai_settings
@@ -986,27 +1056,43 @@ impl Desktop {
                     "密钥",
                     if state.env.is_empty() { "" } else { "已配置" },
                 ))
-                .children(state.env.iter().enumerate().map(|(index, (name, set))| {
+                .children(state.env.iter().enumerate().filter(|(_, row)| row.name != "CODEX_HOME" && can_set_provider_environment(&provider_id.clone().unwrap_or(Provider::Codex), &row.name)).map(|(index, row)| {
                     let provider = provider_id.clone().unwrap_or(Provider::Codex);
-                    let key = name.clone();
+                    let key = row.name.clone();
+                    let set = row.set;
+                    let inherited = row.inherited;
+                    let label = if set { "已保存" } else if inherited { "沿用本机" } else { "未填" };
+                    let mut actions = div().flex().items_end().gap_2();
                     if let Some(input) = self.ai_secret_inputs.get(index) {
-                        self.row(key.clone(), if *set { "已配置" } else { "" }).child(
-                            div().flex().items_end().gap_2()
-                                .child(Input::new(input).aria_label(format!("{key} 的值")))
-                                .child(Button::new(format!("ai-secret-save-{index}")).label("保存").w_auto().on_click(cx.listener(move |this, _, _, cx| {
-                                    let value = this.ai_secret_inputs.get(index).map(|input| input.read(cx).value().to_owned()).unwrap_or_default();
-                                    if value.is_empty() { return; }
-                                    let mut env = BTreeMap::new();
-                                    env.insert(key.clone(), Some(value.to_string()));
-                                    this.send(Command::AiProviderSettings(vibeface_client::ProviderSettings {
-                                        provider: provider.clone(), bot: None, execution: None, execution_model: None, bin: None, app_server: None,
-                                        opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep, connect_local: false, env,
-                                    }), cx);
-                                })))
-                        )
-                    } else {
-                        self.row(key, if *set { "已配置" } else { "" })
+                        let save_key = key.clone();
+                        let save_provider = provider.clone();
+                        actions = actions
+                            .child(Input::new(input).aria_label(format!("{key} 的值")))
+                            .child(Button::new(format!("ai-secret-save-{index}")).label("保存").w_auto().on_click(cx.listener(move |this, _, _, cx| {
+                                let value = this.ai_secret_inputs.get(index).map(|input| input.read(cx).value().to_owned()).unwrap_or_default();
+                                if value.is_empty() { return; }
+                                let mut env = BTreeMap::new();
+                                env.insert(save_key.clone(), Some(value.to_string()));
+                                this.send(Command::AiProviderSettings(vibeface_client::ProviderSettings {
+                                    provider: save_provider.clone(), bot: None, execution: None, execution_model: None, bin: None, app_server: None,
+                                    opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep, connect_local: false, env,
+                                }), cx);
+                            })));
+                        if set {
+                            let remove_key = key.clone();
+                            let remove_provider = provider.clone();
+                            actions = actions.child(Button::new(format!("ai-secret-remove-{index}")).label("移除").w_auto().on_click(cx.listener(move |this, _, _, cx| {
+                                let mut env = BTreeMap::new();
+                                env.insert(remove_key.clone(), None);
+                                this.confirmation = Some(Command::AiProviderSettings(vibeface_client::ProviderSettings {
+                                    provider: remove_provider.clone(), bot: None, execution: None, execution_model: None, bin: None, app_server: None,
+                                    opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep, connect_local: false, env,
+                                }));
+                                cx.notify();
+                            })));
+                        }
                     }
+                    self.row(key, label).child(actions)
                 }))
                 .child({
                     let mut models = div().flex().flex_wrap().gap_2();
@@ -1028,6 +1114,23 @@ impl Desktop {
                             Command::AiProviderSettings(auto),
                             cx,
                         ));
+                        if !state.execution_model.is_empty()
+                            && !state.models.iter().any(|model| model.id == state.execution_model)
+                        {
+                            let model_id = state.execution_model.clone();
+                            let settings = vibeface_client::ProviderSettings {
+                                provider: provider_id.clone(), bot: None, execution: None,
+                                execution_model: Some(model_id.clone()), bin: None, app_server: None,
+                                opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep,
+                                connect_local: false, env: BTreeMap::new(),
+                            };
+                            models = models.child(self.button(
+                                format!("ai-execution-model-{model_id}"),
+                                model_id,
+                                Command::AiProviderSettings(settings),
+                                cx,
+                            ).primary());
+                        }
                         for model in &state.models {
                             let settings = vibeface_client::ProviderSettings {
                                 provider: provider_id.clone(),
@@ -1263,6 +1366,11 @@ impl Desktop {
                     .map(|state| state.models.clone())
                     .unwrap_or_default();
                 let mut options = vec![(String::new(), "自动".to_owned())];
+                if !manager.model.is_empty()
+                    && !catalog.iter().any(|model| model.id == manager.model)
+                {
+                    options.push((manager.model.clone(), manager.model.clone()));
+                }
                 options.extend(catalog.into_iter().map(|model| (model.id, model.name)));
                 for (id, name) in options {
                     if id.is_empty() && matches!(manager.provider, Provider::Cursor) {
@@ -1477,6 +1585,27 @@ impl Desktop {
                 } else {
                     "仅在同步回复到本地 Codex 会话时填写。"
                 });
+            if !system || state.sessions.is_some() {
+                let paths = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .children((!system).then(|| {
+                        self.row(
+                            "节点 Codex 目录",
+                            state.home.as_deref().unwrap_or("由节点自动创建"),
+                        )
+                    }))
+                    .children(
+                        state
+                            .sessions
+                            .as_ref()
+                            .map(|sessions| self.row("会话目录", sessions.clone())),
+                    );
+                advanced = advanced.child(paths);
+            }
         }
         advanced.into_any_element()
     }
@@ -1484,7 +1613,10 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{manager_after_model_pick, validate_backup_policy};
+    use super::{
+        manager_after_model_pick, provider_status_label, provider_status_label_with_issue,
+        validate_backup_policy,
+    };
     use std::path::PathBuf;
     use vibeface_client::{BackupModel, BackupPolicy, ManagerSettings, Provider};
 
@@ -1544,6 +1676,22 @@ mod tests {
                 .unwrap()
                 .reasoning_effort,
             None
+        );
+    }
+
+    #[test]
+    fn provider_status_labels_match_web() {
+        assert_eq!(provider_status_label("ready"), "就绪");
+        assert_eq!(provider_status_label("starting"), "启动中");
+        assert_eq!(provider_status_label("missing"), "未安装");
+        assert_eq!(provider_status_label("unverified"), "可用");
+        assert_eq!(
+            provider_status_label_with_issue("needs_setup", Some("env_missing")),
+            "缺密钥"
+        );
+        assert_eq!(
+            provider_status_label_with_issue("needs_setup", Some("sign_in_required")),
+            "需登录"
         );
     }
 }
