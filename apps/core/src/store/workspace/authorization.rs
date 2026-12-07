@@ -288,7 +288,7 @@ fn authorize_event_with_graphs(
     }
     match &event.body {
         EventBody::InputPosted { .. } => {
-            authorize_input_target_at_graph(connection, network, event, &graph)?
+            authorize_input_target_at_graph(connection, network, event, graph)?
         }
         EventBody::WorkspaceCommanded {
             command,
@@ -494,7 +494,7 @@ fn authorize_event_with_graphs(
                     resolved_matches,
                     "gate resolution requires the user's signed answer for the gated question"
                 );
-                let (owner, _) = owner_at(connection, network, &known, &scope)?;
+                let (owner, _) = owner_at(connection, network, known, &scope)?;
                 ensure!(
                     owner == event.author,
                     "only the task Bot owner clears a resolved gate"
@@ -564,7 +564,7 @@ fn authorize_event_with_graphs(
                             "acting assignment is no longer active"
                         );
                         let scope = bot_scope(connection, network, &assignment.bot_id)?;
-                        let (owner, epoch) = owner_at(connection, network, &known, &scope)?;
+                        let (owner, epoch) = owner_at(connection, network, known, &scope)?;
                         ensure!(
                             epoch == assignment.bot_owner_epoch
                                 && (assignment.work_id.is_some()
@@ -600,7 +600,7 @@ fn authorize_event_with_graphs(
                     } if delegated.is_none() => {
                         if let Some(task) = graph.tasks.get(task_id) {
                             let scope = bot_scope(connection, network, bot_id)?;
-                            let (owner, _) = owner_at(connection, network, &known, &scope)?;
+                            let (owner, _) = owner_at(connection, network, known, &scope)?;
                             let channel_allowed = match &task.channel_id {
                                 Some(channel_id) => graph
                                     .channel(channel_id)
@@ -633,7 +633,7 @@ fn authorize_event_with_graphs(
                 ensure!(
                     delegated.is_some()
                         || auto_owner_assign
-                        || owner_at(connection, network, &known, &cause.conversation_id)?.0
+                        || owner_at(connection, network, known, &cause.conversation_id)?.0
                             == event.author,
                     "only the request Bot's owner or its delegated assignment issues commands"
                 );
@@ -646,7 +646,7 @@ fn authorize_event_with_graphs(
                         "reply-only turns cannot issue workspace commands"
                     );
                     ensure!(
-                        command_in_task(&graph, task_id, command),
+                        command_in_task(graph, task_id, command),
                         "Bot command is outside its task"
                     );
                 }
@@ -677,7 +677,7 @@ fn authorize_event_with_graphs(
                                 .context("controlled Work is missing")?
                                 .target_node
                         }
-                        _ => owner_at(connection, network, &known, &source.scope_id)?.0,
+                        _ => owner_at(connection, network, known, &source.scope_id)?.0,
                     };
                     ensure!(
                         owner == event.author,
@@ -776,7 +776,7 @@ fn authorize_event_with_graphs(
                 } => {
                     membership_from(connection, network)?.node(execution_node)?;
                     let scope = bot_scope(connection, network, bot_id)?;
-                    let (owner, epoch) = owner_at(connection, network, &known, &scope)?;
+                    let (owner, epoch) = owner_at(connection, network, known, &scope)?;
                     ensure!(epoch == *bot_owner_epoch, "Bot owner epoch changed");
                     if let Some(work_id) = work_id {
                         let work = crate::store::reduce::work_from(connection, network, work_id)?

@@ -88,24 +88,77 @@ fn url_with_password(word: &str) -> bool {
 }
 
 pub fn redact_text(text: String, secrets: &[impl AsRef<str>]) -> String {
-    redact_prefix(&text, secrets, text.len(), 0).0
+    if secrets.is_empty() || text.is_empty() {
+        return text;
+    }
+    let mut first_mask = [0u64; 4];
+    let mut has_non_empty = false;
+    for secret in secrets {
+        if let Some(&b) = secret.as_ref().as_bytes().first() {
+            first_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            has_non_empty = true;
+        }
+    }
+    if !has_non_empty {
+        return text;
+    }
+    let bytes = text.as_bytes();
+    let mut first_hit: Option<usize> = None;
+    for (index, &b) in bytes.iter().enumerate() {
+        if (first_mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+            && text.is_char_boundary(index)
+            && secrets.iter().any(|s| {
+                let s = s.as_ref();
+                !s.is_empty() && text[index..].starts_with(s)
+            })
+        {
+            first_hit = Some(index);
+            break;
+        }
+    }
+    if first_hit.is_none() {
+        return text;
+    }
+    redact_prefix_masked(&text, secrets, text.len(), 0, &first_mask).0
 }
 
 fn redact_prefix(
     text: &str,
     secrets: &[impl AsRef<str>],
     split: usize,
+    redacted_until: usize,
+) -> (String, usize) {
+    let mut first_mask = [0u64; 4];
+    for secret in secrets {
+        if let Some(&b) = secret.as_ref().as_bytes().first() {
+            first_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+    }
+    redact_prefix_masked(text, secrets, split, redacted_until, &first_mask)
+}
+
+fn redact_prefix_masked(
+    text: &str,
+    secrets: &[impl AsRef<str>],
+    split: usize,
     mut redacted_until: usize,
+    first_mask: &[u64; 4],
 ) -> (String, usize) {
     let mut clean = String::with_capacity(split);
+    let bytes = text.as_bytes();
     for (index, ch) in text[..split].char_indices() {
-        let end = secrets
-            .iter()
-            .map(AsRef::as_ref)
-            .filter(|secret| !secret.is_empty() && text[index..].starts_with(secret))
-            .map(|secret| index + secret.len())
-            .max()
-            .unwrap_or(index);
+        let b = bytes[index];
+        let end = if (first_mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0 {
+            secrets
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|secret| !secret.is_empty() && text[index..].starts_with(secret))
+                .map(|secret| index + secret.len())
+                .max()
+                .unwrap_or(index)
+        } else {
+            index
+        };
         if end > index {
             if index >= redacted_until {
                 clean.push_str("[redacted]");
@@ -182,6 +235,9 @@ pub(crate) fn redact_stream_progress(
                 redact_prefix(&buffered.text, secrets, split, buffered.redacted_until);
             buffered.text = buffered.text[split..].to_owned();
             buffered.redacted_until = redacted_until;
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("text");
+            }
             value = redact_progress(value, secrets);
             value["text"] = json!(text);
             return value;

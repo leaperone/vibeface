@@ -139,33 +139,54 @@ pub(super) struct LogValue {
 }
 
 fn log_matches(record: &LogValue, options: &Logs, since: Option<i64>) -> bool {
+    let needle = options.grep.as_deref().map(str::to_lowercase);
+    let mut fields_buf = Vec::new();
+    log_matches_prepared(record, options, since, needle.as_deref(), &mut fields_buf)
+}
+
+fn log_matches_prepared(
+    record: &LogValue,
+    options: &Logs,
+    since: Option<i64>,
+    needle: Option<&str>,
+    fields_buf: &mut Vec<u8>,
+) -> bool {
     let same = |want: &Option<String>, have: &Option<String>| {
         want.as_ref().is_none_or(|want| have.as_ref() == Some(want))
     };
-    since.is_none_or(|since| record.ts_ms >= since)
+    if !(since.is_none_or(|since| record.ts_ms >= since)
         && options.level.is_none_or(|level| record.level >= level)
         && (options.source.is_empty() || options.source.contains(&record.source))
         && same(&options.conversation, &record.conversation_id)
         && same(&options.work, &record.work_id)
-        && same(&options.trigger, &record.trigger)
-        && options.grep.as_deref().is_none_or(|needle| {
-            let needle = needle.to_lowercase();
-            [
-                Some(&record.message),
-                Some(&record.event),
-                record.conversation_id.as_ref(),
-                record.work_id.as_ref(),
-                record.trigger.as_ref(),
-                record.thread_id.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|part| part.to_lowercase().contains(&needle))
-                || Value::Object(record.fields.clone())
-                    .to_string()
-                    .to_lowercase()
-                    .contains(&needle)
-        })
+        && same(&options.trigger, &record.trigger))
+    {
+        return false;
+    }
+    let Some(needle) = needle else {
+        return true;
+    };
+    if [
+        Some(&record.message),
+        Some(&record.event),
+        record.conversation_id.as_ref(),
+        record.work_id.as_ref(),
+        record.trigger.as_ref(),
+        record.thread_id.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|part| part.to_lowercase().contains(needle))
+    {
+        return true;
+    }
+    fields_buf.clear();
+    if serde_json::to_writer(&mut *fields_buf, &record.fields).is_err() {
+        return false;
+    }
+    std::str::from_utf8(fields_buf)
+        .ok()
+        .is_some_and(|s| s.to_lowercase().contains(needle))
 }
 
 pub(super) async fn logs(options: Logs) -> Result<()> {
@@ -188,15 +209,39 @@ pub(super) async fn logs(options: Logs) -> Result<()> {
         }
         Ok(())
     };
-    let mut records = std::collections::VecDeque::new();
-    each_record(&options.data_dir, |record| {
-        if log_matches(&record, &options, since) {
-            records.push_back(record);
-            if records.len() > options.limit.max(1) {
-                records.pop_front();
-            }
+    let limit = options.limit.max(1);
+    let needle = options.grep.as_deref().map(str::to_lowercase);
+    let mut fields_buf = Vec::new();
+    let mut records = Vec::with_capacity(limit.min(1024));
+    for path in log_files(&options.data_dir).into_iter().rev() {
+        if records.len() >= limit {
+            break;
         }
-    })?;
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        read_lines_rev(&mut file, |line| {
+            if line.len() <= MAX_LOG_RECORD
+                && let Ok(record) = serde_json::from_slice::<LogValue>(line)
+                && log_matches_prepared(
+                    &record,
+                    &options,
+                    since,
+                    needle.as_deref(),
+                    &mut fields_buf,
+                )
+            {
+                records.push(record);
+                if records.len() >= limit {
+                    return false;
+                }
+            }
+            true
+        })?;
+    }
+    records.reverse();
     for record in &records {
         print(record)?;
     }
@@ -233,6 +278,50 @@ pub(super) async fn logs(options: Logs) -> Result<()> {
             }
         }
     }
+}
+
+fn read_lines_rev(file: &mut fs::File, mut on_line: impl FnMut(&[u8]) -> bool) -> Result<bool> {
+    let mut pos = file.metadata()?.len();
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    while pos > 0 {
+        let read_len = (pos as usize).min(chunk.len());
+        pos -= read_len as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut chunk[..read_len])?;
+        let mut end = read_len;
+        while let Some(nl) = chunk[..end].iter().rposition(|&b| b == b'\n') {
+            let segment = &chunk[nl + 1..end];
+            if carry.is_empty() {
+                if !segment.is_empty() && !on_line(segment) {
+                    return Ok(false);
+                }
+            } else {
+                let mut full = Vec::with_capacity(segment.len() + carry.len());
+                full.extend_from_slice(segment);
+                full.extend_from_slice(&carry);
+                carry.clear();
+                if !on_line(&full) {
+                    return Ok(false);
+                }
+            }
+            end = nl;
+        }
+        if end > 0 {
+            if carry.is_empty() {
+                carry.extend_from_slice(&chunk[..end]);
+            } else {
+                let mut merged = Vec::with_capacity(end + carry.len());
+                merged.extend_from_slice(&chunk[..end]);
+                merged.extend_from_slice(&carry);
+                carry = merged;
+            }
+        }
+    }
+    if !carry.is_empty() && !on_line(&carry) {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Every parseable record of `node.log` and its rotated files, oldest file first.
