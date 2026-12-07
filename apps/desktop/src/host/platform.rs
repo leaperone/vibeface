@@ -301,3 +301,41 @@ impl Notifications {
             .map(|route| NativeAction::Notification { route })
     }
 }
+
+/// Title and body for an OS notification, mirroring `packages/client` (`context.tsx` notify and
+/// `system-notifications.ts` `notificationPreview`): lock-screen text never carries conversation
+/// content, paths or attachment names.
+pub fn system_notification_copy(kind: &str) -> (&'static str, &'static str) {
+    let title = match kind {
+        "question" => "Vibeface · 需要你回答",
+        "session_attributed" => "Vibeface · 接手会话",
+        _ => "Vibeface · 进展",
+    };
+    let body = if kind == "question" {
+        "Bot 有一个问题需要你查看"
+    } else {
+        "Bot 有新进展，打开查看"
+    };
+    (title, body)
+}
+
+#[cfg(test)]
+mod notification_copy_tests {
+    use super::system_notification_copy;
+
+    #[test]
+    fn system_notifications_never_carry_conversation_content() {
+        assert_eq!(
+            system_notification_copy("question"),
+            ("Vibeface · 需要你回答", "Bot 有一个问题需要你查看")
+        );
+        assert_eq!(
+            system_notification_copy("session_attributed"),
+            ("Vibeface · 接手会话", "Bot 有新进展，打开查看")
+        );
+        assert_eq!(
+            system_notification_copy("manager_response"),
+            ("Vibeface · 进展", "Bot 有新进展，打开查看")
+        );
+    }
+}

@@ -92,7 +92,7 @@
 | 键盘焦点 | 通过 | Tab 依次经过解锁方式 → 口令 → 确认按钮，AT-SPI 报告焦点一致。 |
 | 无障碍（AT-SPI） | 部分 | AT-SPI 启用后，按钮以 button、输入框以 entry / password text 暴露，名称为标签文字。标题、说明、状态文字未暴露。AT-SPI 未启用时不注册（AccessKit 按需激活，属正常）。 |
 | 历史分页 | 通过 | 61 条消息重启后首屏显示「尚有更早记录」，「读取更早记录」后变为「已读取全部历史」。因无 Provider 全部停在等待执行，滚动锚点无法在此环境判断。 |
-| 系统通知 | 未能端到端验证 | Linux 后端存在（gpui-pre-linux system_notifications），xfce4-notifyd 运行；测试 Node 无 Provider 不产生通知记录，`report --test` 也不生成通知。需在受控 Provider 夹具环境补测。 |
+| 系统通知 | 通过（2026-12-06 补测） | 受控 Codex 夹具 Provider 的测试 Node 上，窗口最小化后发消息，桌面经 `org.freedesktop.Notifications` 发出通知，xfce4-notifyd 弹出「Vibeface · 进展 / Bot 有新进展，打开查看」，不含对话内容（与 Web `notificationPreview` 一致；补测前标题是「Vibeface」、正文是消息原文，已修）。点击弹框的 default 按钮后收到 `ActionInvoked`，窗口从最小化恢复并聚焦到该 Bot 对话（补测前 Linux 上 `cx.activate` 无效、窗口不恢复，已改为激活窗口本身）。XFCE 点击弹框正文只关闭通知（reason 2），不触发打开，属通知服务行为。 |
 
 ### 验收中发现的问题（未在本 PR 修复）
 1. 系统托盘在 XFCE 不可用（ksni 需要 StatusNotifier 宿主），首页红字提示。
@@ -100,6 +100,6 @@
 3. 多条错误未本地化：`local launch refused or unavailable`、`wrong passphrase for the client key`。
 4. 成功后旧错误提示仍保留；恢复文件确认区在 Applied 后仍显示提交按钮，并跨页面常驻，且没有页面左边距。
 5. 新建 Bot 填写项目设备/目录后结果为「服务器结果未知」，页面没有查询原回执的入口。
-6. 等待队列每条五个按钮且不折叠，队列长时占满聊天页，消息与输入框不可见；默认窗口高度下输入框被截断。
+6. 等待队列每条五个按钮且不折叠。（输入框被截断已在本 PR 修复：聊天页高度改为受标题栏下方剩余空间约束，等待队列与状态卡片限高并独立滚动，输入框和发送按钮始终在窗口内。）
 7. 输入框上方有孤立的「发送」字样。
 8. 同一台机器已运行其他 Node 时无法启动 Desktop 自有 Node（产品规则，提示可更明确）。

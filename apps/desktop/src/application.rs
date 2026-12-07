@@ -240,6 +240,9 @@ pub fn run() -> Result<()> {
         cx.on_system_notification_response(move |response, cx| {
             if let Some(NativeAction::Notification{route})=notification_state.borrow_mut().respond(response.tag.as_ref()) {
                 let _ = notification_view.update(cx, |app, cx| app.open_notification_route(&route,cx));
+                // `cx.activate` is a no-op on Linux; restoring the window itself is what brings a
+                // minimized or background desktop forward after a notification click.
+                let _ = visible.update(cx, |_, window, _| window.activate_window());
                 cx.activate(true);
             }
         });

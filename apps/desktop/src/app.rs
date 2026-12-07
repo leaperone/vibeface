@@ -359,11 +359,13 @@ impl Desktop {
                             .as_ref()
                             .map(|host| host.preferences.notifications)
                             .unwrap_or(true);
+                        let (title, body) =
+                            crate::host::platform::system_notification_copy(&note.kind);
                         if let Err(error) = self.notifications.borrow_mut().submit(
                             cx,
                             enabled,
-                            "Vibeface",
-                            &note.text,
+                            title,
+                            body,
                             &format!("/notification/{}", note.notification_id),
                         ) {
                             self.notice = Some(format!("系统通知未提交：{error}"));
@@ -2727,7 +2729,9 @@ impl Render for Desktop {
             }
         }
         if matches!(self.route, Route::Chat(_) | Route::History(_)) {
-            main = main.child(content);
+            // These pages manage their own scrolling; bound them to the space left under the title
+            // and status rows so the composer is never pushed below the window.
+            main = main.child(div().flex().flex_col().flex_1().min_h_0().child(content));
         } else {
             main = main.child(
                 div()

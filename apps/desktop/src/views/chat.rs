@@ -1745,6 +1745,7 @@ impl Desktop {
             cx.processor(|this, index, _, cx| this.timeline_row(index, cx)),
         )
         .flex_1()
+        .min_h_0()
         .w_full();
         let unknown_target = self.snapshot.conversation.messages.iter().any(|message| {
             message.role == "user"
@@ -2004,15 +2005,29 @@ impl Desktop {
             .child(self.history_coverage(vibeface_protocol::history::HistorySection::Messages, cx))
             .children(self.companion_recap(cx))
             .child(timeline)
-            .child(self.queued_inputs(cx))
-            .children((!unknown_target).then(|| self.deferred_input_status(cx)))
-            .children(unknown_target.then(|| {
-                self.pending_input_status(
-                    self.selected.as_deref().unwrap_or_default(),
-                    self.selected_target.as_ref(),
-                    cx,
-                )
-            }))
+            // Queued inputs and status cards can pile up; cap them so the composer always stays
+            // inside the window instead of being pushed below it.
+            .child(
+                div()
+                    .flex_shrink(1.)
+                    .min_h_0()
+                    .max_h(relative(0.4))
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(self.queued_inputs(cx))
+                            .children((!unknown_target).then(|| self.deferred_input_status(cx)))
+                            .children(unknown_target.then(|| {
+                                self.pending_input_status(
+                                    self.selected.as_deref().unwrap_or_default(),
+                                    self.selected_target.as_ref(),
+                                    cx,
+                                )
+                            })),
+                    ),
+            )
             .child(self.handoff_strip(vibeface_protocol::now_ms() as i64, cx))
             .child(self.presence_line(vibeface_protocol::now_ms() as i64, cx))
             .child(composer);
