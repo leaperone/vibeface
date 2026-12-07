@@ -138,7 +138,7 @@ impl Request {
         scope: &str,
         mut response: Value,
     ) -> Result<Value> {
-        let (snapshot_id, response_len) = Sha256Counter::hash_and_len(&response)?;
+        let (snapshot_id, _) = Sha256Counter::hash_and_len(&response)?;
         if self.previous.as_deref() == Some(&snapshot_id) {
             return Ok(json!({"unchanged":true,"snapshot_id":snapshot_id}));
         }
@@ -202,7 +202,7 @@ impl Request {
                 )
                 .is_ok() =>
             {
-                let mut changed: Map<String, Value> = object
+                let changed: Map<String, Value> = object
                     .iter()
                     .filter(|(key, _)| prior.fields.get(*key) != receipt.fields.get(*key))
                     .map(|(key, value)| (key.clone(), value.clone()))
@@ -212,7 +212,7 @@ impl Request {
                     .keys()
                     .filter(|key| !receipt.fields.contains_key(*key))
                     .collect();
-                let messages_delta = if changed.contains_key("messages")
+                let delta = if changed.contains_key("messages")
                     && let (Some(prior_hashes), Some(hashes), Some(messages)) = (
                         prior.messages.as_ref(),
                         receipt.messages.as_ref(),
@@ -232,50 +232,51 @@ impl Request {
                         })
                         .collect();
                     let row_delta_val = json!({"rows": rows});
-                    let row_overhead = ByteCounter::json_len(&row_delta_val)? + 18;
-                    let full_messages_overhead = messages_bytes + 12;
-                    if row_overhead < full_messages_overhead {
-                        Some(row_delta_val)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(row_delta_val) = messages_delta {
-                    changed.remove("messages");
-                    Some(json!({
+                    let mut row_fields = changed.clone();
+                    row_fields.remove("messages");
+                    let row_delta = json!({
                         "snapshot_delta": true,
                         "base_snapshot_id": previous,
                         "snapshot_id": snapshot_id,
                         "snapshot_receipt": receipt,
-                        "fields": changed,
+                        "fields": row_fields,
                         "removed": removed,
                         "messages_delta": row_delta_val,
-                    }))
-                } else {
-                    Some(json!({
+                    });
+                    let full_delta = json!({
                         "snapshot_delta": true,
                         "base_snapshot_id": previous,
                         "snapshot_id": snapshot_id,
                         "snapshot_receipt": receipt,
                         "fields": changed,
                         "removed": removed,
-                    }))
-                }
+                    });
+                    if ByteCounter::json_len(&row_delta)? < ByteCounter::json_len(&full_delta)? {
+                        row_delta
+                    } else {
+                        full_delta
+                    }
+                } else {
+                    json!({
+                        "snapshot_delta": true,
+                        "base_snapshot_id": previous,
+                        "snapshot_id": snapshot_id,
+                        "snapshot_receipt": receipt,
+                        "fields": changed,
+                        "removed": removed,
+                    })
+                };
+                Some(delta)
             }
             _ => None,
         };
-        let receipt_value = serde_json::to_value(&receipt)?;
-        let full_response_len =
-            response_len + snapshot_id.len() + ByteCounter::json_len(&receipt_value)? + 40;
+        response["snapshot_id"] = json!(snapshot_id);
+        response["snapshot_receipt"] = serde_json::to_value(&receipt)?;
         if let Some(delta) = delta
-            && ByteCounter::json_len(&delta)? < full_response_len
+            && ByteCounter::json_len(&delta)? < ByteCounter::json_len(&response)?
         {
             return Ok(delta);
         }
-        response["snapshot_id"] = json!(snapshot_id);
-        response["snapshot_receipt"] = receipt_value;
         Ok(response)
     }
 }

@@ -110,26 +110,48 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
   }
 
   const asking = new Set<string>()
-  const askedMemo = new Map<string, string | undefined>()
-  // Tracks which ancestor question IDs were hit by cycles during the active DFS frame; a subtree
-  // that never hit an outer ancestor is context-independent and safe to memoize.
-  const follow = (trigger: string, hits: Set<string>): string | null | undefined => {
+  const askedMemo = new Map<string, { result: string | undefined; visited: Set<string> }>()
+  // Memoize a question's resolved request only when its entire DFS hit zero cycles, and reuse
+  // the cached entry only when none of its visited questions are currently active in `asking`.
+  const follow = (
+    trigger: string,
+    visited: Set<string>,
+    state: { hitCycle: boolean },
+  ): string | null | undefined => {
     const resolved = resolveTaskMessage(trigger)
     const source = resolved !== undefined ? byId.get(resolved) : undefined
     if (source?.role !== "user") return undefined
     if (!source.answers) return source.message_id
     if (asking.has(source.answers)) {
-      hits.add(source.answers)
+      state.hitCycle = true
       return null
     }
     const question = questionById.get(source.answers)
-    return question ? asked(question, hits) : undefined
+    return question ? asked(question, visited, state) : undefined
   }
   // Works share a session when one continues another, so a question belongs to a request only when all of them lead to it.
-  const asked = (question: RunQuestion, parentHits: Set<string>): string | undefined => {
+  const asked = (
+    question: RunQuestion,
+    parentVisited: Set<string>,
+    parentState: { hitCycle: boolean },
+  ): string | undefined => {
     const qid = question.question_id
-    if (askedMemo.has(qid)) return askedMemo.get(qid)
-    const localHits = new Set<string>()
+    const cached = askedMemo.get(qid)
+    if (cached !== undefined) {
+      let overlaps = false
+      for (const active of asking) {
+        if (cached.visited.has(active)) {
+          overlaps = true
+          break
+        }
+      }
+      if (!overlaps) {
+        for (const id of cached.visited) parentVisited.add(id)
+        return cached.result
+      }
+    }
+    const localVisited = new Set<string>([qid])
+    const localState = { hitCycle: false }
     asking.add(qid)
     let result: string | undefined
     try {
@@ -139,7 +161,7 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
         let hasAny = false
         let conflict = false
         for (let i = 0; i < sessionWorks.length; i += 1) {
-          const request = follow(sessionWorks[i].trigger, localHits)
+          const request = follow(sessionWorks[i].trigger, localVisited, localState)
           if (request !== null) {
             if (!hasAny) {
               single = request
@@ -155,17 +177,17 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
     } finally {
       asking.delete(qid)
     }
-    localHits.delete(qid)
-    if (localHits.size === 0) {
-      askedMemo.set(qid, result)
+    if (!localState.hitCycle) {
+      askedMemo.set(qid, { result, visited: localVisited })
     } else {
-      for (const h of localHits) parentHits.add(h)
+      parentState.hitCycle = true
     }
+    for (const id of localVisited) parentVisited.add(id)
     return result
   }
   const known = new Map<string, string | undefined>()
   const requestOf = (trigger: string) => {
-    if (!known.has(trigger)) known.set(trigger, follow(trigger, new Set()) ?? undefined)
+    if (!known.has(trigger)) known.set(trigger, follow(trigger, new Set(), { hitCycle: false }) ?? undefined)
     return known.get(trigger)
   }
 
@@ -196,7 +218,7 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
   }
   for (let i = questions.length - 1; i >= 0; i -= 1) {
     const question = questions[i]
-    ;(runOf(asked(question, new Set()))?.questions ?? loose.questions).push(question)
+    ;(runOf(asked(question, new Set(), { hitCycle: false }))?.questions ?? loose.questions).push(question)
   }
   // A request with nothing under it is no run, so a reply still under way only marks one that exists.
   for (const job of jobs) {

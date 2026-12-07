@@ -58,7 +58,7 @@ impl IndexedWorkspaceGraph {
 struct CachedWorkspaceGraph {
     network: String,
     encoded: String,
-    stamp: Option<(u64, i64, i64)>,
+    stamp: Option<(u64, i64, i64, i64)>,
     indexed: Arc<IndexedWorkspaceGraph>,
 }
 
@@ -178,7 +178,7 @@ impl Drop for WorkspaceBatchGuard {
 fn cache_workspace_graph(
     network: &str,
     encoded: String,
-    stamp: Option<(u64, i64, i64)>,
+    stamp: Option<(u64, i64, i64, i64)>,
     indexed: Arc<IndexedWorkspaceGraph>,
 ) {
     WORKSPACE_GRAPH_CACHE.with(|cache| {
@@ -200,7 +200,7 @@ fn cache_workspace_graph(
 fn read_indexed_graph_from_db(
     connection: &Connection,
     network: &str,
-    stamp: Option<(u64, i64, i64)>,
+    stamp: Option<(u64, i64, i64, i64)>,
 ) -> Result<Arc<IndexedWorkspaceGraph>> {
     if let Some(stamp) = stamp {
         let fast_hit = WORKSPACE_GRAPH_CACHE.with(|cache| {

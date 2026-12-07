@@ -76,16 +76,24 @@ pub struct Store {
 }
 
 impl Store {
-    pub(crate) fn snapshot_stamp(&self) -> Result<Option<(u64, i64, i64)>> {
+    pub(crate) fn snapshot_stamp(&self) -> Result<Option<(u64, i64, i64, i64)>> {
         if !self.connection.is_autocommit() {
             return Ok(None);
         }
         let data_version: i64 =
             self.connection
                 .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let schema_version: i64 =
+            self.connection
+                .pragma_query_value(None, "schema_version", |row| row.get(0))?;
         let mut stmt = self.connection.prepare_cached("SELECT total_changes()")?;
         let total_changes: i64 = stmt.query_row([], |row| row.get(0))?;
-        Ok(Some((self.store_id, data_version, total_changes)))
+        Ok(Some((
+            self.store_id,
+            data_version,
+            schema_version,
+            total_changes,
+        )))
     }
 }
 

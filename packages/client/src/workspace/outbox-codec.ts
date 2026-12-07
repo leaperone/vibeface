@@ -3,19 +3,33 @@ import { OutboxCorruptError, type OutboxItem } from '../lib/outbox.ts'
 import { record, text } from '../lib/node.ts'
 import { decodeCanonicalBase64, sha256Hex } from '../lib/byte-codec.ts'
 
-const MAX_VERIFIED_UPLOADS = 64
+const MAX_VERIFIED_UPLOADS = 32
+const MAX_VERIFIED_UPLOAD_ITEM_CHARS = 8 * 1024 * 1024
+const MAX_VERIFIED_UPLOAD_TOTAL_CHARS = 16 * 1024 * 1024
 const verifiedUploads = new Map<string, { data: string; size: number }>()
+let verifiedUploadTotalChars = 0
 function isVerifiedUpload(hash: string, size: number, data: string): boolean {
   const cached = verifiedUploads.get(hash)
   return cached !== undefined && cached.size === size && cached.data === data
 }
 function rememberVerifiedUpload(hash: string, size: number, data: string): void {
-  if (verifiedUploads.has(hash)) verifiedUploads.delete(hash)
-  else if (verifiedUploads.size >= MAX_VERIFIED_UPLOADS) {
-    const oldest = verifiedUploads.keys().next().value
-    if (oldest !== undefined) verifiedUploads.delete(oldest)
+  if (data.length > MAX_VERIFIED_UPLOAD_ITEM_CHARS) return
+  const existing = verifiedUploads.get(hash)
+  if (existing !== undefined) {
+    verifiedUploadTotalChars -= existing.data.length
+    verifiedUploads.delete(hash)
+  }
+  while (
+    verifiedUploads.size >= MAX_VERIFIED_UPLOADS
+    || verifiedUploadTotalChars + data.length > MAX_VERIFIED_UPLOAD_TOTAL_CHARS
+  ) {
+    const oldest = verifiedUploads.entries().next().value
+    if (oldest === undefined) break
+    verifiedUploadTotalChars -= oldest[1].data.length
+    verifiedUploads.delete(oldest[0])
   }
   verifiedUploads.set(hash, { data, size })
+  verifiedUploadTotalChars += data.length
 }
 import { requestKey } from '../lib/secure.ts'
 import type { SecureApi } from '../secure-api.ts'

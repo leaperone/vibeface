@@ -236,10 +236,18 @@ pub(crate) fn redact_stream_progress(
             buffered.text = buffered.text[split..].to_owned();
             buffered.redacted_until = redacted_until;
             if let Some(obj) = value.as_object_mut() {
-                obj.remove("text");
+                for (key, field) in obj.iter_mut() {
+                    if key == "text" {
+                        *field = json!(text);
+                    } else {
+                        let taken = std::mem::replace(field, Value::Null);
+                        *field = redact_progress(taken, secrets);
+                    }
+                }
+            } else {
+                value = redact_progress(value, secrets);
+                value["text"] = json!(text);
             }
-            value = redact_progress(value, secrets);
-            value["text"] = json!(text);
             return value;
         }
     }
