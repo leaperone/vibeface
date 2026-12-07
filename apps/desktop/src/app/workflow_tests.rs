@@ -3023,3 +3023,681 @@ fn ai_primary_switch_keeps_roots_and_bot_run_directory(cx: &mut TestAppContext) 
         "picking the current primary must not write"
     );
 }
+
+fn rendered_texts(h: &Harness, cx: &mut TestAppContext) -> Vec<String> {
+    h.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .filter(|text| !text.is_alternative())
+                .map(|text| text.text().to_owned())
+                .collect()
+        })
+        .unwrap()
+}
+
+#[gpui_kit::test]
+fn chat_question_cards_render_attention_label_and_browser_takeover_hint(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.nodes = vec![ui::Node {
+        device_id: "node-mac".into(),
+        name: "Mac Studio".into(),
+        online: true,
+        revoked: false,
+        local: false,
+    }];
+    snapshot.questions = vec![
+        ui::Question {
+            question_id: "q-approval".into(),
+            conversation_id: "chat-a".into(),
+            title: "审批请求".into(),
+            text: "执行命令".into(),
+            attention: Some(ui::QuestionAttention {
+                kind: "approval".into(),
+                device_id: Some("node-mac".into()),
+            }),
+            created_at_ms: 100,
+            ..Default::default()
+        },
+        ui::Question {
+            question_id: "q-takeover".into(),
+            conversation_id: "chat-a".into(),
+            title: "登录浏览器".into(),
+            text: "完成验证".into(),
+            attention: Some(ui::QuestionAttention {
+                kind: "browser_takeover".into(),
+                device_id: Some("node-mac".into()),
+            }),
+            created_at_ms: 200,
+            ..Default::default()
+        },
+        ui::Question {
+            question_id: "q-plain".into(),
+            conversation_id: "chat-a".into(),
+            title: "普通问题".into(),
+            text: "请选择".into(),
+            created_at_ms: 300,
+            ..Default::default()
+        },
+        ui::Question {
+            question_id: "q-answered".into(),
+            conversation_id: "chat-a".into(),
+            title: "已回答接管".into(),
+            text: "已完成".into(),
+            attention: Some(ui::QuestionAttention {
+                kind: "browser_takeover".into(),
+                device_id: Some("node-mac".into()),
+            }),
+            answer: Some(serde_json::json!({"text": "好了"})),
+            created_at_ms: 400,
+            ..Default::default()
+        },
+    ];
+    let h = open(cx, Route::Chat("chat-a".into()), snapshot);
+    h.view.update(cx, |view, cx| {
+        let rows = views::timeline_filter::timeline_rows(
+            &view.snapshot.conversation.messages,
+            &view.snapshot.questions,
+            "chat-a",
+        );
+        view.timeline.replace(rows, cx);
+        cx.notify();
+    });
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1400.)),
+    );
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "需要你同意 · 处理设备 Mac Studio"),
+        "{texts:?}"
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| t.as_str() == "需要接管浏览器 · 处理设备 Mac Studio")
+            .count(),
+        1,
+        "only open browser_takeover card renders attention label: {texts:?}"
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| t.as_str() == views::questions::BROWSER_TAKEOVER_HINT)
+            .count(),
+        1,
+        "only open browser_takeover card renders takeover hint: {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "需要你回答"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "已回答 · 好了"), "{texts:?}");
+}
+
+#[gpui_kit::test]
+fn work_detail_renders_web_approval_status_and_question_attention_copy(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.nodes = vec![ui::Node {
+        device_id: "node-a".into(),
+        name: "Workbox".into(),
+        online: true,
+        revoked: false,
+        local: true,
+    }];
+    snapshot.work_detail = Some(Arc::new(views::records::WorkDetail {
+        network_id: "network-fixture".into(),
+        work: views::records::WorkRecord {
+            work_id: "work-1".into(),
+            conversation_id: "chat-a".into(),
+            target_node: "node-a".into(),
+            trigger: "trig-1".into(),
+            dispatcher: "node-a".into(),
+            kind: views::records::WorkKind::Codex,
+            cwd: "/work".into(),
+            title: "部署检查".into(),
+            prompt: "检查部署".into(),
+            call_ref: "call-1".into(),
+            model: None,
+            resolved: views::records::ResolvedModel {
+                provider: views::records::Provider::Codex,
+                model: None,
+            },
+            continues: None,
+            parent: None,
+            thread: None,
+            phase: Some(views::records::WorkPhase::Running),
+            summary: String::new(),
+            thread_id: Some("thread-1".into()),
+            turn_id: Some("turn-1".into()),
+            outcome: None,
+            result_text: String::new(),
+            failure_reason: None,
+            failure: None,
+            state: views::records::WorkState::Running,
+            dispatched_at_ms: Some(100),
+            finished_at_ms: None,
+            target: Some(InputTarget::Work {
+                work_id: "work-1".into(),
+            }),
+            source_events: vec![],
+        },
+        coverage: views::records::WorkCoverage {
+            source: "共享历史".into(),
+            complete: false,
+        },
+        subagents: vec![],
+    }));
+    snapshot.questions = vec![
+        ui::Question {
+            question_id: "q-work-approval".into(),
+            conversation_id: "chat-a".into(),
+            text: "允许写入文件？".into(),
+            about: Some(ui::QuestionAbout {
+                node: "node-a".into(),
+                session_id: "thread-1".into(),
+                request_id: Some("req-1".into()),
+            }),
+            attention: Some(ui::QuestionAttention {
+                kind: "approval".into(),
+                device_id: Some("node-a".into()),
+            }),
+            ..Default::default()
+        },
+        ui::Question {
+            question_id: "q-work-takeover".into(),
+            conversation_id: "chat-a".into(),
+            text: "请完成页面登录".into(),
+            target: Some(InputTarget::Work {
+                work_id: "work-1".into(),
+            }),
+            attention: Some(ui::QuestionAttention {
+                kind: "browser_takeover".into(),
+                device_id: Some("node-a".into()),
+            }),
+            ..Default::default()
+        },
+    ];
+    let h = open(
+        cx,
+        Route::Work {
+            conversation_id: "chat-a".into(),
+            work_id: "work-1".into(),
+        },
+        snapshot,
+    );
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(2400.)),
+    );
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        !texts.iter().any(|t| t == "需要你同意或回复"),
+        "desktop-only string must be replaced: {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "需要你同意"), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t == "需要你同意 · 处理设备 Workbox"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "需要接管浏览器 · 处理设备 Workbox"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == views::questions::BROWSER_TAKEOVER_HINT),
+        "{texts:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn channel_and_history_question_cards_render_attention_and_takeover_copy(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.nodes = vec![ui::Node {
+        device_id: "node-a".into(),
+        name: "Workbox".into(),
+        online: true,
+        revoked: false,
+        local: false,
+    }];
+    snapshot.channels = vec![ui::Channel {
+        channel_id: "chan-1".into(),
+        title: "发布频道".into(),
+        purpose: "协作".into(),
+        members: vec!["bot-a".into()],
+        coordinator_bot: "bot-a".into(),
+        coordinator_node: "node-a".into(),
+        revision: 1,
+        owner_epoch: 1,
+    }];
+    snapshot.questions = vec![ui::Question {
+        question_id: "q-chan-takeover".into(),
+        conversation_id: "chat-a".into(),
+        text: "请接管频道浏览器".into(),
+        target: Some(InputTarget::ChannelTask {
+            channel_id: "chan-1".into(),
+            task_id: "task-1".into(),
+            bot_id: "bot-a".into(),
+        }),
+        attention: Some(ui::QuestionAttention {
+            kind: "browser_takeover".into(),
+            device_id: Some("node-a".into()),
+        }),
+        ..Default::default()
+    }];
+    let h = open(cx, Route::Channel("chan-1".into()), snapshot.clone());
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    let channel_texts = rendered_texts(&h, cx);
+    assert!(
+        channel_texts
+            .iter()
+            .any(|t| t == "需要接管浏览器 · 处理设备 Workbox"),
+        "{channel_texts:?}"
+    );
+    assert!(
+        channel_texts
+            .iter()
+            .any(|t| t == views::questions::BROWSER_TAKEOVER_HINT),
+        "{channel_texts:?}"
+    );
+
+    let mut history_snapshot = fixture();
+    history_snapshot.nodes = snapshot.nodes.clone();
+    let mut conversation = (*history_snapshot.conversation).clone();
+    conversation.questions = vec![
+        ui::Question {
+            question_id: "q-hist-open".into(),
+            conversation_id: "chat-a".into(),
+            title: "历史接管".into(),
+            text: "确认登录".into(),
+            attention: Some(ui::QuestionAttention {
+                kind: "browser_takeover".into(),
+                device_id: Some("node-a".into()),
+            }),
+            ..Default::default()
+        },
+        ui::Question {
+            question_id: "q-hist-done".into(),
+            conversation_id: "chat-a".into(),
+            title: "历史审批".into(),
+            text: "已处理".into(),
+            attention: Some(ui::QuestionAttention {
+                kind: "approval".into(),
+                device_id: Some("node-a".into()),
+            }),
+            answer: Some(serde_json::json!({"text": "允许"})),
+            ..Default::default()
+        },
+    ];
+    history_snapshot.conversation = Arc::new(conversation);
+    let h_hist = open(
+        cx,
+        Route::History(vibeface_protocol::history::HistorySection::Questions),
+        history_snapshot,
+    );
+    cx.simulate_window_resize(
+        h_hist.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    let hist_texts = rendered_texts(&h_hist, cx);
+    assert!(
+        hist_texts
+            .iter()
+            .any(|t| t == "需要接管浏览器 · 处理设备 Workbox"),
+        "{hist_texts:?}"
+    );
+    assert!(
+        hist_texts
+            .iter()
+            .any(|t| t == views::questions::BROWSER_TAKEOVER_HINT),
+        "{hist_texts:?}"
+    );
+    assert!(
+        !hist_texts.iter().any(|t| t.starts_with("需要你同意")),
+        "settled history question must not render open attention label: {hist_texts:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn pending_inbox_cards_and_notification_focus_lifecycle(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.nodes = vec![ui::Node {
+        device_id: "node-a".into(),
+        name: "Workbox".into(),
+        online: true,
+        revoked: false,
+        local: false,
+    }];
+    snapshot.notifications = vec![
+        ui::Notification {
+            notification_id: "n-q".into(),
+            kind: "question".into(),
+            text: "需要接管".into(),
+            conversation_id: "chat-a".into(),
+            target: Some(InputTarget::Task {
+                task_id: "task-1".into(),
+            }),
+            focus: Some("question:q-missing".into()),
+        },
+        ui::Notification {
+            notification_id: "n-msg".into(),
+            kind: "manager_response".into(),
+            text: "普通回复".into(),
+            conversation_id: "chat-a".into(),
+            target: None,
+            focus: Some("msg-1".into()),
+        },
+    ];
+    snapshot.questions = vec![ui::Question {
+        question_id: "q-inbox-takeover".into(),
+        conversation_id: "chat-a".into(),
+        text: "请完成收件箱浏览器验证".into(),
+        attention: Some(ui::QuestionAttention {
+            kind: "browser_takeover".into(),
+            device_id: Some("node-a".into()),
+        }),
+        ..Default::default()
+    }];
+    let h = open(cx, Route::Tasks, snapshot);
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+    let inbox_texts = rendered_texts(&h, cx);
+    assert!(
+        inbox_texts
+            .iter()
+            .any(|t| t == "需要接管浏览器 · 处理设备 Workbox"),
+        "{inbox_texts:?}"
+    );
+    assert!(
+        inbox_texts
+            .iter()
+            .any(|t| t == views::questions::BROWSER_TAKEOVER_HINT),
+        "{inbox_texts:?}"
+    );
+
+    click(&h, cx, "open-note-n-q");
+    h.view.read_with(cx, |view, _| {
+        assert_eq!(view.route, Route::Chat("chat-a".into()));
+        assert_eq!(view.question_focus.as_deref(), Some("question:q-missing"));
+    });
+
+    h.view.update(cx, |view, cx| {
+        view.navigate(Route::Home, cx);
+    });
+    h.view.read_with(cx, |view, _| {
+        assert_eq!(view.question_focus, None);
+    });
+
+    h.view.update(cx, |view, cx| {
+        view.open_notification_route("/notification/n-q", cx);
+    });
+    h.view.read_with(cx, |view, _| {
+        assert_eq!(view.route, Route::Chat("chat-a".into()));
+        assert_eq!(view.question_focus.as_deref(), Some("question:q-missing"));
+    });
+    let chat_texts = rendered_texts(&h, cx);
+    assert!(
+        chat_texts
+            .iter()
+            .any(|t| t == views::questions::question_focus_gone_in_scope(false)),
+        "{chat_texts:?}"
+    );
+
+    h.view.update(cx, |view, cx| {
+        view.open_notification_route("/notification/n-msg", cx);
+    });
+    h.view.read_with(cx, |view, _| {
+        assert_eq!(view.question_focus, None);
+    });
+}
+
+#[gpui_kit::test]
+fn question_focus_copy_matches_web_on_work_channel_and_task_views(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.nodes = vec![ui::Node {
+        device_id: "node-a".into(),
+        name: "Workbox".into(),
+        online: true,
+        revoked: false,
+        local: true,
+    }];
+    snapshot.work_detail = Some(Arc::new(views::records::WorkDetail {
+        network_id: "network-fixture".into(),
+        work: views::records::WorkRecord {
+            work_id: "work-1".into(),
+            conversation_id: "chat-a".into(),
+            target_node: "node-a".into(),
+            trigger: "trig-1".into(),
+            dispatcher: "node-a".into(),
+            kind: views::records::WorkKind::Codex,
+            cwd: "/work".into(),
+            title: "发布工作".into(),
+            prompt: "执行发布".into(),
+            call_ref: "call-1".into(),
+            model: None,
+            resolved: views::records::ResolvedModel {
+                provider: views::records::Provider::Codex,
+                model: None,
+            },
+            continues: None,
+            parent: None,
+            thread: None,
+            phase: Some(views::records::WorkPhase::Running),
+            summary: String::new(),
+            thread_id: Some("thread-1".into()),
+            turn_id: Some("turn-1".into()),
+            outcome: None,
+            result_text: String::new(),
+            failure_reason: None,
+            failure: None,
+            state: views::records::WorkState::Running,
+            dispatched_at_ms: Some(100),
+            finished_at_ms: None,
+            target: Some(InputTarget::Work {
+                work_id: "work-1".into(),
+            }),
+            source_events: vec![],
+        },
+        coverage: views::records::WorkCoverage {
+            source: "共享历史".into(),
+            complete: false,
+        },
+        subagents: vec![],
+    }));
+    snapshot.channels = vec![ui::Channel {
+        channel_id: "chan-1".into(),
+        title: "发布频道".into(),
+        purpose: "协作".into(),
+        members: vec!["bot-a".into()],
+        coordinator_bot: "bot-a".into(),
+        coordinator_node: "node-a".into(),
+        revision: 1,
+        owner_epoch: 1,
+    }];
+    snapshot.tasks = vec![ui::Task {
+        task_id: "task-1".into(),
+        title: "发布任务".into(),
+        owner_bot: "bot-a".into(),
+        request: "完成发布".into(),
+        expected_result: "上线".into(),
+        revision: 1,
+        state: "running".into(),
+        ..Default::default()
+    }];
+
+    // Work detail: unsynced -> sync pending; synced & online -> gone in work; present -> nothing extra
+    let mut unsynced = snapshot.clone();
+    unsynced.synced = false;
+    let h = open(
+        cx,
+        Route::Work {
+            conversation_id: "chat-a".into(),
+            work_id: "work-1".into(),
+        },
+        unsynced,
+    );
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(2400.)),
+    );
+    h.view.update(cx, |view, cx| {
+        view.question_focus = Some("question:q-work-1".into());
+        cx.notify();
+    });
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == views::questions::QUESTION_FOCUS_SYNC_PENDING),
+        "{texts:?}"
+    );
+
+    h.view.update(cx, |view, cx| {
+        view.snapshot = Arc::new(snapshot.clone());
+        cx.notify();
+    });
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == views::questions::QUESTION_FOCUS_GONE_IN_WORK),
+        "{texts:?}"
+    );
+
+    let mut with_work_q = snapshot.clone();
+    with_work_q.questions = vec![ui::Question {
+        question_id: "q-work-1".into(),
+        conversation_id: "chat-a".into(),
+        text: "确认继续？".into(),
+        target: Some(InputTarget::Work {
+            work_id: "work-1".into(),
+        }),
+        ..Default::default()
+    }];
+    h.view.update(cx, |view, cx| {
+        view.snapshot = Arc::new(with_work_q);
+        cx.notify();
+    });
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == views::questions::QUESTION_FOCUS_SYNC_PENDING
+                || t == views::questions::QUESTION_FOCUS_GONE_IN_WORK),
+        "when focused question is present, nothing extra should render: {texts:?}"
+    );
+
+    // Channel view: offline -> sync pending; synced & online -> gone in channel; present -> nothing extra
+    let mut offline_chan = snapshot.clone();
+    offline_chan.online = false;
+    h.view.update(cx, |view, cx| {
+        view.snapshot = Arc::new(offline_chan);
+        view.route = Route::Channel("chan-1".into());
+        view.question_focus = Some("question:q-chan-1".into());
+        cx.notify();
+    });
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == views::questions::QUESTION_FOCUS_SYNC_PENDING),
+        "{texts:?}"
+    );
+
+    h.view.update(cx, |view, cx| {
+        view.snapshot = Arc::new(snapshot.clone());
+        cx.notify();
+    });
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == views::questions::question_focus_gone_in_scope(true)),
+        "{texts:?}"
+    );
+
+    let mut with_chan_q = snapshot.clone();
+    with_chan_q.questions = vec![ui::Question {
+        question_id: "q-chan-1".into(),
+        conversation_id: "chat-a".into(),
+        text: "频道问题".into(),
+        target: Some(InputTarget::ChannelMember {
+            channel_id: "chan-1".into(),
+            bot_id: "bot-a".into(),
+        }),
+        ..Default::default()
+    }];
+    h.view.update(cx, |view, cx| {
+        view.snapshot = Arc::new(with_chan_q);
+        cx.notify();
+    });
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == views::questions::QUESTION_FOCUS_SYNC_PENDING
+                || t == views::questions::question_focus_gone_in_scope(true)),
+        "{texts:?}"
+    );
+
+    // Task view: unsynced -> sync pending; synced & online -> gone in task; present -> nothing extra
+    let mut unsynced_task = snapshot.clone();
+    unsynced_task.synced = false;
+    h.view.update(cx, |view, cx| {
+        view.snapshot = Arc::new(unsynced_task);
+        view.route = Route::Task("task-1".into());
+        view.question_focus = Some("question:q-task-1".into());
+        cx.notify();
+    });
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == views::questions::QUESTION_FOCUS_SYNC_PENDING),
+        "{texts:?}"
+    );
+
+    h.view.update(cx, |view, cx| {
+        view.snapshot = Arc::new(snapshot.clone());
+        cx.notify();
+    });
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == views::questions::question_focus_gone_in_scope(false)),
+        "{texts:?}"
+    );
+
+    let mut with_task_q = snapshot.clone();
+    with_task_q.questions = vec![ui::Question {
+        question_id: "q-task-1".into(),
+        conversation_id: "chat-a".into(),
+        text: "任务问题".into(),
+        target: Some(InputTarget::Task {
+            task_id: "task-1".into(),
+        }),
+        ..Default::default()
+    }];
+    h.view.update(cx, |view, cx| {
+        view.snapshot = Arc::new(with_task_q);
+        cx.notify();
+    });
+    let texts = rendered_texts(&h, cx);
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == views::questions::QUESTION_FOCUS_SYNC_PENDING
+                || t == views::questions::question_focus_gone_in_scope(false)),
+        "{texts:?}"
+    );
+}

@@ -1,9 +1,16 @@
 use crate::{
     app::Desktop,
     ui::{Scope as ConversationScope, *},
-    views::{backend::Command, history::*, questions::settled_label},
+    views::{
+        backend::Command,
+        history::*,
+        questions::{
+            approval_note, attention_line, browser_takeover_hint, question_open, settled_label,
+        },
+    },
 };
 use gpui_kit::{
+    base::TestTextExt as _,
     component::{Disableable, button::Button},
     *,
 };
@@ -608,19 +615,48 @@ impl Desktop {
             }
             S::Questions => {
                 for question in c.questions.iter().skip(index).take(1) {
-                    let mut row =
+                    let open_attention = question_open(question).then(|| {
+                        attention_line(question, &self.snapshot.nodes, &self.snapshot.members)
+                    });
+                    let mut row = if let Some(attention) = open_attention.as_ref() {
+                        let mut row = self.row(question.title.clone(), attention.clone());
+                        if let Some(note) = approval_note(question) {
+                            row = row.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(self.palette().muted)
+                                    .child(note)
+                                    .test_text(note),
+                            );
+                        }
+                        if let Some(hint) = browser_takeover_hint(question) {
+                            row = row.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(self.palette().muted)
+                                    .child(hint)
+                                    .test_text(hint),
+                            );
+                        }
+                        if !question.text.is_empty() {
+                            row = row.child(question.text.clone());
+                        }
+                        row
+                    } else {
                         self.row(question.title.clone(), question.text.clone())
-                            .child(format!(
-                                "问题 {} · {}",
-                                question.question_id,
-                                question.closed.as_deref().unwrap_or(
-                                    if question.answer.is_some() {
-                                        "已回复"
-                                    } else {
-                                        "等待回复"
-                                    }
-                                )
-                            ));
+                    };
+                    row = row.child(format!(
+                        "问题 {} · {}",
+                        question.question_id,
+                        question
+                            .closed
+                            .as_deref()
+                            .unwrap_or(if question.answer.is_some() {
+                                "已回复"
+                            } else {
+                                "等待回复"
+                            })
+                    ));
                     for choice in &question.choices {
                         row = row.child(format!("选项：{}", choice.display_label()));
                     }
@@ -643,7 +679,15 @@ impl Desktop {
                         let (label, _) = settled_label(question, text);
                         row = row.child(label);
                     }
-                    page = page.child(row);
+                    let row = row.id(SharedString::from(format!(
+                        "history-question-{}",
+                        question.question_id
+                    )));
+                    page = page.child(if let Some(attention) = open_attention {
+                        row.test_text(attention).into_any_element()
+                    } else {
+                        row.test_support().into_any_element()
+                    });
                 }
             }
             S::Sessions => {

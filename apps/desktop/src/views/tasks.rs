@@ -1,9 +1,16 @@
 use crate::{
     app::Desktop,
     ui::Route,
-    views::{backend::Command, forms::Editor, records::HistoryBody, task_actions::task_controls},
+    views::{
+        backend::Command,
+        forms::Editor,
+        questions::{question_focus_id, question_focus_notice_in_scope},
+        records::HistoryBody,
+        task_actions::task_controls,
+    },
 };
 use gpui_kit::{
+    base::TestTextExt as _,
     component::{Disableable, button::Button},
     *,
 };
@@ -37,6 +44,37 @@ impl Desktop {
             ))
             .child(self.row("任务交代", task.request.clone()))
             .child(self.row("预期结果", task.expected_result.clone()));
+        let focus_present = question_focus_id(self.question_focus.as_deref()).is_some_and(|id| {
+            self.snapshot.questions.iter().any(|q| {
+                q.question_id == id
+                    && matches!(
+                        &q.target,
+                        Some(
+                            InputTarget::Task { task_id: target_id }
+                                | InputTarget::ChannelTask {
+                                    task_id: target_id,
+                                    ..
+                                }
+                        ) if target_id == task_id
+                    )
+            })
+        });
+        if let Some(notice) = question_focus_notice_in_scope(
+            self.question_focus.as_deref(),
+            false,
+            self.snapshot.synced,
+            self.snapshot.online,
+            focus_present,
+        ) {
+            page = page.child(
+                div()
+                    .id("task-question-focus")
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(notice)
+                    .test_text(notice),
+            );
+        }
         let result_unknown = matches!(
             task.state.as_str(),
             "unknown"

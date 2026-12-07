@@ -4,12 +4,16 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
-        questions::approval_note,
+        questions::{
+            approval_note, attention_line, browser_takeover_hint, question_focus_id,
+            question_focus_notice_in_scope,
+        },
         records::{HistoryBody, RecordScope, WorkOutcome},
         work_detail::outcome_label,
     },
 };
 use gpui_kit::{
+    base::TestTextExt as _,
     component::{
         Disableable,
         button::{Button, ButtonVariants},
@@ -624,6 +628,39 @@ impl Desktop {
         } else {
             page = page.child("尚未读取当前频道的历史；不会使用其他频道的缓存。");
         }
+        let focus_present = question_focus_id(self.question_focus.as_deref()).is_some_and(|id| {
+            self.snapshot.questions.iter().any(|q| {
+                q.question_id == id
+                    && matches!(
+                        &q.target,
+                        Some(
+                            InputTarget::ChannelMember {
+                                channel_id: target_id,
+                                ..
+                            } | InputTarget::ChannelTask {
+                                channel_id: target_id,
+                                ..
+                            }
+                        ) if target_id == channel_id
+                    )
+            })
+        });
+        if let Some(notice) = question_focus_notice_in_scope(
+            self.question_focus.as_deref(),
+            true,
+            self.snapshot.synced,
+            self.snapshot.online,
+            focus_present,
+        ) {
+            page = page.child(
+                div()
+                    .id("channel-question-focus")
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(notice)
+                    .test_text(notice),
+            );
+        }
         for question in self.snapshot.questions.iter().filter(|q| {
             q.answer.is_none()
                 && q.closed.is_none()
@@ -635,10 +672,29 @@ impl Desktop {
                     _ => false,
                 }
         }) {
-            let mut row = self.row(
-                "频道任务需要你回复",
-                approval_note(question).unwrap_or(question.text.as_str()),
-            );
+            let attention = attention_line(question, &self.snapshot.nodes, &self.snapshot.members);
+            let mut row = self.row("频道任务需要你回复", attention.clone());
+            if let Some(note) = approval_note(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(note)
+                        .test_text(note),
+                );
+            }
+            if let Some(hint) = browser_takeover_hint(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(hint)
+                        .test_text(hint),
+                );
+            }
+            if !question.text.is_empty() {
+                row = row.child(question.text.clone());
+            }
             for choice in &question.choices {
                 row = row.child(
                     self.button(
@@ -657,16 +713,23 @@ impl Desktop {
                     .disabled(!self.snapshot.writable),
                 );
             }
-            page = page.child(row.child(self.open_editor(
-                SharedString::from(format!("channel-answer-text-{}", question.question_id)),
-                "输入回复",
-                Editor::Answer(
-                    question.question_id.clone(),
-                    question.conversation_id.clone(),
-                ),
-                BTreeMap::new(),
-                cx,
-            )));
+            page = page.child(
+                row.child(self.open_editor(
+                    SharedString::from(format!("channel-answer-text-{}", question.question_id)),
+                    "输入回复",
+                    Editor::Answer(
+                        question.question_id.clone(),
+                        question.conversation_id.clone(),
+                    ),
+                    BTreeMap::new(),
+                    cx,
+                ))
+                .id(SharedString::from(format!(
+                    "channel-question-{}",
+                    question.question_id
+                )))
+                .test_text(attention),
+            );
         }
         for queued in self.snapshot.inputs.iter().filter(|queued| {
             !queued.cancelled

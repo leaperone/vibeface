@@ -185,6 +185,8 @@ pub struct Question {
 pub struct QuestionAttention {
     #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Choice {
