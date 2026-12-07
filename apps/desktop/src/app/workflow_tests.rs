@@ -2657,12 +2657,10 @@ fn ai_folder_add_uses_typed_path_and_preserves_existing_roots(cx: &mut TestAppCo
         .unwrap();
     click_scrolled(&h, cx, "ai-root-add-path");
     let (_, command) = scoped(h.commands.try_recv().expect("save configured roots"));
-    let Command::AiNodeSettings(settings) = command else {
-        panic!("folder changes must use a node settings write");
+    let Command::AiRootAdd(path) = command else {
+        panic!("folder additions must use the backend read-modify-write command");
     };
-    assert_eq!(settings.roots.len(), 2);
-    assert_eq!(settings.roots[0].to_string_lossy(), "/projects/alpha");
-    assert_eq!(settings.roots[1].to_string_lossy(), "/projects/beta");
+    assert_eq!(path.to_string_lossy(), "/projects/beta");
 }
 
 #[gpui_kit::test]
@@ -2992,6 +2990,30 @@ fn cursor_credentials_cannot_be_set_as_environment() {
     assert!(can_set_provider_environment(
         &Provider::Codex,
         "CURSOR_API_KEY"
+    ));
+}
+
+#[test]
+fn ai_backup_policy_rejects_empty_model_and_cursor_env_names_are_normalized() {
+    use crate::views::ai_settings::{can_set_provider_environment, validate_backup_policy};
+    use vibeface_client::{BackupModel, BackupPolicy, Provider};
+
+    let policy = BackupPolicy {
+        automatic: false,
+        candidates: vec![BackupModel {
+            provider: Provider::Codex,
+            model: "  ".into(),
+            reasoning_effort: None,
+        }],
+    };
+    assert!(validate_backup_policy(&policy).is_err());
+    assert!(!can_set_provider_environment(
+        &Provider::Cursor,
+        "CURSOR_API_KEY"
+    ));
+    assert!(can_set_provider_environment(
+        &Provider::Cursor,
+        "HTTPS_PROXY"
     ));
 }
 

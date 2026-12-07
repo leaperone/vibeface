@@ -72,6 +72,17 @@ fn provider_from_name(name: &str) -> Option<Provider> {
         .find(|provider| provider_name(provider) == name)
 }
 
+fn provider_wire_id(provider: &Provider) -> &'static str {
+    match provider {
+        Provider::Codex => "codex",
+        Provider::Cursor => "cursor",
+        Provider::Claude => "claude",
+        Provider::Pi => "pi",
+        Provider::Opencode => "opencode",
+        Provider::Antigravity => "antigravity",
+    }
+}
+
 fn provider_status_label(status: &str) -> &'static str {
     match status {
         "ready" => "就绪",
@@ -115,17 +126,17 @@ fn provider_status_label_with_issue(status: &str, issue: Option<&str>) -> &'stat
     }
 }
 
-pub fn effort_label(effort: Option<&str>) -> &'static str {
+pub fn effort_label(effort: Option<&str>) -> String {
     match effort {
-        None | Some("") => "自动",
-        Some("none") | Some("off") => "关闭",
-        Some("minimal") => "极简",
-        Some("low") => "低",
-        Some("medium") => "中",
-        Some("high") => "高",
-        Some("xhigh") => "很高",
-        Some("max") => "最高",
-        Some(_) => "自定义",
+        None | Some("") => "自动".into(),
+        Some("none") | Some("off") => "关闭".into(),
+        Some("minimal") => "极简".into(),
+        Some("low") => "低".into(),
+        Some("medium") => "中".into(),
+        Some("high") => "高".into(),
+        Some("xhigh") => "很高".into(),
+        Some("max") => "最高".into(),
+        Some(value) => value.to_owned(),
     }
 }
 
@@ -146,6 +157,9 @@ pub fn validate_backup_policy(policy: &BackupPolicy) -> Result<(), &'static str>
     }
     let mut seen = HashSet::new();
     for candidate in &policy.candidates {
+        if candidate.model.trim().is_empty() {
+            return Err("备用策略需要 1 至 5 个不同的模型。");
+        }
         let key = format!("{}:{}", provider_name(&candidate.provider), candidate.model);
         if !seen.insert(key) {
             return Err("备用策略需要 1 至 5 个不同的模型。");
@@ -195,6 +209,7 @@ pub struct AiModelChoice {
     pub name: String,
     pub effort_options: Vec<String>,
     pub default: bool,
+    pub provider_controlled: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -259,6 +274,7 @@ pub struct AiSettingsState {
     pub backup_error: Option<String>,
     /// Unsaved Codex App Server mode picked in 高级设置 ("system" or "spawn").
     pub app_server_draft: Option<String>,
+    pub backup_drafts: Vec<vibeface_client::BackupModel>,
 }
 
 impl AiSettingsState {
@@ -268,6 +284,7 @@ impl AiSettingsState {
             .manager
             .as_ref()
             .is_some_and(|manager| !manager.backup.candidates.is_empty());
+        self.backup_drafts.clear();
         self.settings = Some(settings);
         self.needs_read = false;
         self.error = None;
@@ -311,6 +328,10 @@ impl AiSettingsState {
                 .get("authentication")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
+            if let Some(roles) = value.get("roles").and_then(serde_json::Value::as_array) {
+                state.agent = roles.iter().any(|role| role.as_str() == Some("agent"));
+                state.execution = roles.iter().any(|role| role.as_str() == Some("execution"));
+            }
             state.setup_command = value
                 .get("setup")
                 .and_then(|setup| setup.get("command"))
@@ -429,6 +450,11 @@ impl AiSettingsState {
                             .get("default")
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false),
+                        provider_controlled: model
+                            .get("effort")
+                            .and_then(|effort| effort.get("state"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("provider_controlled"),
                     })
                 })
                 .collect();
@@ -484,18 +510,42 @@ impl Desktop {
         };
         let mut page = self
             .page()
-            .child(self.row(title, description))
+            .child(self.ai_header_primary(title, description, cx))
+            .child(self.ai_default_model_effort(cx))
+            .child(self.ai_effort(cx))
+            .child(self.ai_multi_tool(multi_tool, cx));
+        if multi_tool {
+            page = page.child(self.ai_backup(multi_tool, cx));
+        }
+        page = page
+            .child(self.ai_tool_list(multi_tool, cx))
+            .child(self.ai_folders(cx));
+        if self.ai_settings.selected_tool.is_some() {
+            page = page.child(self.ai_detail_panel(cx));
+        }
+        page.into_any_element()
+    }
+
+    fn ai_header_primary(
+        &self,
+        title: &str,
+        description: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (provider_choices, _) = self.ai_primary_choices(cx);
+        self.row(title, description)
             .child(self.button(
                 "ai-settings-refresh",
-                "读取当前设置",
+                "重新读取",
                 Command::AiReadSettings,
                 cx,
-            ));
-
-        let (provider_choices, mut model_choices) = self.ai_primary_choices(cx);
-        page = page
+            ))
             .child(provider_choices)
-            .child(div().text_sm().child("默认模型"));
+            .into_any_element()
+    }
+
+    fn ai_default_model_effort(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (_, mut model_choices) = self.ai_primary_choices(cx);
         if let Some(current) = self.ai_settings.settings.as_ref()
             && let Some(manager) = current.manager.as_ref()
         {
@@ -570,6 +620,16 @@ impl Desktop {
                 );
             }
         }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_sm().child("默认模型"))
+            .child(model_choices)
+            .into_any_element()
+    }
+
+    fn ai_effort(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut effort_choices = div().flex().flex_wrap().gap_2().child("思考深度");
         if let Some(settings) = self.ai_settings.settings.as_ref()
             && let Some(manager) = settings.manager.as_ref()
@@ -611,21 +671,31 @@ impl Desktop {
             for effort in options {
                 let mut next = manager.clone();
                 next.reasoning_effort = effort.clone();
-                effort_choices = effort_choices.child(self.button(
-                    format!("ai-effort-{}", effort.as_deref().unwrap_or("auto")),
-                    effort_label(effort.as_deref()),
-                    Command::AiNodeSettings(vibeface_client::NodeSettings {
-                        roots: settings.roots.clone(),
-                        manager: Some(next),
-                    }),
-                    cx,
-                ));
+                let unchanged = manager.reasoning_effort == effort;
+                let cursor_without_model =
+                    matches!(manager.provider, Provider::Cursor) && manager.model.trim().is_empty();
+                effort_choices = effort_choices.child(
+                    self.button(
+                        format!("ai-effort-{}", effort.as_deref().unwrap_or("auto")),
+                        effort_label(effort.as_deref()),
+                        Command::AiNodeSettings(vibeface_client::NodeSettings {
+                            roots: settings.roots.clone(),
+                            manager: Some(next),
+                        }),
+                        cx,
+                    )
+                    .disabled(unchanged || cursor_without_model),
+                );
             }
         }
-        page = page.child(model_choices).child(effort_choices);
+        effort_choices.into_any_element()
+    }
 
-        let mut collaboration = div().flex().flex_wrap().gap_2();
-        collaboration = collaboration
+    fn ai_multi_tool(&self, multi_tool: bool, cx: &mut Context<Self>) -> AnyElement {
+        let collaboration = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
             .child(
                 Switch::new("ai-multi-tool-switch")
                     .checked(multi_tool)
@@ -635,27 +705,23 @@ impl Desktop {
                             this.confirmation = Some(Command::AiSimplify);
                         } else if *checked {
                             this.ai_settings.multi_tool = true;
-                            if let Some(settings) = this.ai_settings.settings.clone()
-                                && let Some(manager) = settings.manager
-                            {
-                                this.send(
-                                    Command::AiNodeSettings(vibeface_client::NodeSettings {
-                                        roots: settings.roots,
-                                        manager: Some(manager),
-                                    }),
-                                    cx,
-                                );
-                            }
                         }
                         cx.notify();
                     })),
             )
-            .child(self.ask("ai-simplify", "切回单 AI", Command::AiSimplify, cx))
+            .child(self.ask("ai-simplify", "确认", Command::AiSimplify, cx))
             .child(self.ask("ai-disable", "停用", Command::AiDisable, cx));
-        page = page
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(self.row("多工具协作", "分开选对话与执行，或设备用模型"))
-            .child(collaboration);
+            .child(collaboration)
+            .into_any_element()
+    }
 
+    fn ai_backup(&self, multi_tool: bool, cx: &mut Context<Self>) -> AnyElement {
+        let mut section = div().flex().flex_col().gap_2();
         if multi_tool
             && let Some(settings) = self.ai_settings.settings.as_ref()
             && let Some(manager) = settings.manager.as_ref()
@@ -709,6 +775,8 @@ impl Desktop {
                     next.backup.candidates[index].provider = option.clone();
                     next.backup.candidates[index].reasoning_effort = None;
                     let roots = settings.roots.clone();
+                    let current_provider =
+                        provider_name(&manager.backup.candidates[index].provider);
                     provider_buttons = provider_buttons.child(
                         Button::new(format!(
                             "ai-backup-provider-{index}-{}",
@@ -717,6 +785,9 @@ impl Desktop {
                         .label(provider_name(&option))
                         .w_auto()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if current_provider == provider_name(&option) {
+                                return;
+                            }
                             let policy = next.backup.clone();
                             if let Err(error) = validate_backup_policy(&policy) {
                                 this.ai_settings.backup_error = Some(error.into());
@@ -739,11 +810,15 @@ impl Desktop {
                     let mut next = manager.clone();
                     next.backup.candidates[index].reasoning_effort = Some((*effort).to_owned());
                     let roots = settings.roots.clone();
+                    let current_effort = manager.backup.candidates[index].reasoning_effort.clone();
                     effort_buttons = effort_buttons.child(
                         Button::new(format!("ai-backup-effort-{index}-{effort}"))
                             .label(effort_label(Some(effort)))
                             .w_auto()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if current_effort.as_deref() == Some(effort) {
+                                    return;
+                                }
                                 if let Err(error) = validate_backup_policy(&next.backup) {
                                     this.ai_settings.backup_error = Some(error.into());
                                     cx.notify();
@@ -778,6 +853,10 @@ impl Desktop {
                                 .w_auto()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let value = model_input.read(cx).value().trim().to_owned();
+                                    if model_manager.backup.candidates[index].model.trim() == value
+                                    {
+                                        return;
+                                    }
                                     let mut next = model_manager.clone();
                                     if let Some(candidate) = next.backup.candidates.get_mut(index) {
                                         candidate.model = value;
@@ -806,6 +885,15 @@ impl Desktop {
                         .label("移除")
                         .w_auto()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut next = next.clone();
+                            if next.backup.candidates.is_empty() {
+                                next.backup.automatic = false;
+                            }
+                            if let Err(error) = validate_backup_policy(&next.backup) {
+                                this.ai_settings.backup_error = Some(error.into());
+                                cx.notify();
+                                return;
+                            }
                             this.send(
                                 Command::AiNodeSettings(vibeface_client::NodeSettings {
                                     roots: roots.clone(),
@@ -818,33 +906,160 @@ impl Desktop {
                 let _ = (provider, model_value);
                 backups = backups.child(row);
             }
+            // New backup rows stay local until their explicit 保存 action.  Saving merges
+            // the draft into the manager read from the device; discarding only removes the
+            // local draft and never sends a settings command.
+            let saved_count = manager.backup.candidates.len();
+            for (draft_index, draft) in self.ai_settings.backup_drafts.iter().enumerate() {
+                let input_index = saved_count + draft_index;
+                let Some(input) = self.ai_backup_model_inputs.get(input_index) else {
+                    continue;
+                };
+                let draft_provider = draft.provider.clone();
+                let draft_effort = draft.reasoning_effort.clone();
+                let mut provider_buttons = div().flex().flex_wrap().gap_2();
+                for option in provider_ids() {
+                    let selected = provider_name(&option) == provider_name(&draft_provider);
+                    let option_for_click = option.clone();
+                    provider_buttons = provider_buttons.child(
+                        Button::new(format!(
+                            "ai-backup-draft-provider-{draft_index}-{}",
+                            provider_name(&option)
+                        ))
+                        .label(provider_name(&option))
+                        .w_auto()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(draft) = this.ai_settings.backup_drafts.get_mut(draft_index)
+                            {
+                                draft.provider = option_for_click.clone();
+                                draft.reasoning_effort = None;
+                                cx.notify();
+                            }
+                        }))
+                        .when(selected, |button| button.primary()),
+                    );
+                }
+                let mut effort_buttons = div().flex().flex_wrap().gap_2();
+                for effort in effort_options(&draft_provider) {
+                    let selected = draft_effort.as_deref() == Some(effort);
+                    let effort_for_click = (*effort).to_owned();
+                    effort_buttons = effort_buttons.child(
+                        Button::new(format!("ai-backup-draft-effort-{draft_index}-{effort}"))
+                            .label(effort_label(Some(effort)))
+                            .w_auto()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(draft) =
+                                    this.ai_settings.backup_drafts.get_mut(draft_index)
+                                {
+                                    draft.reasoning_effort = Some(effort_for_click.clone());
+                                    cx.notify();
+                                }
+                            }))
+                            .when(selected, |button| button.primary()),
+                    );
+                }
+                let model_input = input.clone();
+                let manager_for_save = manager.clone();
+                let draft_for_save = draft.clone();
+                let save = Button::new(format!("ai-backup-draft-save-{draft_index}"))
+                    .label("保存")
+                    .w_auto()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let model = model_input.read(cx).value().trim().to_owned();
+                        let mut candidate = draft_for_save.clone();
+                        candidate.model = model;
+                        let mut next = manager_for_save.clone();
+                        next.backup.candidates.push(candidate.clone());
+                        if let Err(error) = validate_backup_policy(&next.backup) {
+                            this.ai_settings.backup_error = Some(error.into());
+                            cx.notify();
+                            return;
+                        }
+                        this.ai_settings.backup_error = None;
+                        this.send(Command::AiBackupSave(candidate.clone()), cx);
+                    }));
+                let discard = Button::new(format!("ai-backup-draft-discard-{draft_index}"))
+                    .label("丢弃")
+                    .w_auto()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if draft_index < this.ai_settings.backup_drafts.len() {
+                            this.ai_settings.backup_drafts.remove(draft_index);
+                            cx.notify();
+                        }
+                    }));
+                backups = backups.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(format!("备用 AI 草稿 {}", draft_index + 1))
+                        .child(provider_buttons)
+                        .child(effort_buttons)
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap_2()
+                                .child(
+                                    Input::new(input)
+                                        .aria_label(format!("备用模型草稿 {}", draft_index + 1)),
+                                )
+                                .child(save)
+                                .child(discard),
+                        ),
+                );
+            }
             if let Some(error) = &self.ai_settings.backup_error {
                 backups =
                     backups.child(div().text_color(self.palette().danger).child(error.clone()));
             }
             if manager.backup.candidates.len() < 5 {
-                page = page.child(backups).child(self.button(
-                    "ai-backup-add",
-                    "添加",
-                    Command::AiNodeSettings(vibeface_client::NodeSettings {
-                        roots: settings.roots.clone(),
-                        manager: Some({
-                            let mut next = manager.clone();
-                            next.backup.candidates.push(vibeface_client::BackupModel {
-                                provider: Provider::Codex,
-                                model: String::new(),
-                                reasoning_effort: None,
-                            });
-                            next
-                        }),
-                    }),
-                    cx,
-                ));
+                section = section.child(backups).child(
+                    Button::new("ai-backup-add")
+                        .label("添加")
+                        .w_auto()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.ai_settings.backup_drafts.len()
+                                + this
+                                    .ai_settings
+                                    .settings
+                                    .as_ref()
+                                    .and_then(|s| s.manager.as_ref())
+                                    .map_or(0, |m| m.backup.candidates.len())
+                                >= 5
+                            {
+                                return;
+                            }
+                            let index = this.ai_settings.backup_drafts.len()
+                                + this
+                                    .ai_settings
+                                    .settings
+                                    .as_ref()
+                                    .and_then(|s| s.manager.as_ref())
+                                    .map_or(0, |m| m.backup.candidates.len());
+                            this.ai_settings
+                                .backup_drafts
+                                .push(vibeface_client::BackupModel {
+                                    provider: Provider::Codex,
+                                    model: String::new(),
+                                    reasoning_effort: None,
+                                });
+                            if let Some(input) = this.ai_backup_model_inputs.get(index) {
+                                input.update(cx, |input, cx| {
+                                    input.set_value(String::new(), window, cx)
+                                });
+                            }
+                            cx.notify();
+                        })),
+                );
             } else {
-                page = page.child(backups);
+                section = section.child(backups);
             }
         }
+        section.into_any_element()
+    }
 
+    fn ai_tool_list(&self, multi_tool: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut tools = div().flex().flex_col().gap_3().w_full();
         for provider in provider_ids() {
             let name = provider_name(&provider);
@@ -907,7 +1122,8 @@ impl Desktop {
                     Button::new(format!("{id}-detail"))
                         .label("配置")
                         .w_auto()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.seed_ai_tool_inputs(&detail_provider, window, cx);
                             this.ai_settings.select_tool(detail_provider.clone(), false);
                             this.send(
                                 Command::AiOpenTool {
@@ -931,7 +1147,10 @@ impl Desktop {
             row = row.child(actions);
             tools = tools.child(row);
         }
-        page = page
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(self.row(
                 "AI 工具",
                 if multi_tool {
@@ -940,7 +1159,11 @@ impl Desktop {
                     "点一项查看状态或配置"
                 },
             ))
-            .child(tools);
+            .child(tools)
+            .into_any_element()
+    }
+
+    fn ai_folders(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut roots = div().flex().flex_col().gap_2();
         for (index, root) in self.ai_settings.roots.iter().enumerate() {
             roots = roots.child(self.row("文件夹路径", root.display().to_string()).child(
@@ -952,7 +1175,10 @@ impl Desktop {
                 ),
             ));
         }
-        page = page
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(self.row("可用文件夹", "允许 AI 读写的项目目录"))
             .child(roots)
             .child(Input::new(&self.ai_root_input).aria_label("文件夹路径"))
@@ -965,25 +1191,26 @@ impl Desktop {
                         if value.is_empty() {
                             return;
                         }
-                        let mut roots = this.ai_settings.roots.clone();
                         let path = PathBuf::from(value);
-                        if roots.contains(&path) {
+                        if this.ai_settings.roots.contains(&path) {
                             return;
                         }
-                        roots.push(path);
-                        let settings = vibeface_client::NodeSettings {
-                            roots,
-                            manager: this
-                                .ai_settings
-                                .settings
-                                .as_ref()
-                                .and_then(|s| s.manager.clone()),
-                        };
-                        this.send(Command::AiNodeSettings(settings), cx);
+                        if this.ai_settings.settings.is_none() {
+                            return;
+                        }
+                        // Keep the read-modify-write on the backend.  Rebuilding
+                        // NodeSettings from the UI snapshot can overwrite a newer
+                        // manager value when another settings write races this one.
+                        this.send(Command::AiRootAdd(path), cx);
                         this.ai_root_input
                             .update(cx, |state, cx| state.set_value(String::new(), window, cx));
                     })),
-            );
+            )
+            .into_any_element()
+    }
+
+    fn ai_detail_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut page = div().flex().flex_col().gap_3();
         if let Some(detail) = &self.ai_settings.selected_tool {
             let provider = detail.provider.clone();
             let provider_id = provider_from_name(&provider);
@@ -1279,7 +1506,7 @@ impl Desktop {
                         BTreeMap::from([
                             (
                                 "provider",
-                                serde_json::to_string(&provider_id).unwrap_or_default(),
+                                provider_wire_id(&provider_id).to_owned(),
                             ),
                             ("bin", state.bin.clone()),
                             ("model", state.execution_model.clone()),
@@ -1357,6 +1584,8 @@ impl Desktop {
                     manager
                 });
                 let roots = current.roots.clone();
+                let can_select_cursor =
+                    !matches!(provider, Provider::Cursor) || catalog_first.is_some();
                 let button = Button::new(SharedString::from(format!(
                     "ai-primary-{}",
                     provider_name(&provider)
@@ -1364,21 +1593,33 @@ impl Desktop {
                 .label(provider_name(&provider))
                 .w_auto()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let Some(manager) = next.clone() else {
-                        return;
-                    };
-                    if selected
-                        || manager.model.is_empty() && matches!(manager.provider, Provider::Cursor)
-                    {
+                    if selected || !can_select_cursor {
                         return;
                     }
-                    this.send(
-                        Command::AiNodeSettings(vibeface_client::NodeSettings {
-                            roots: roots.clone(),
-                            manager: Some(manager),
-                        }),
-                        cx,
-                    );
+                    if let Some(manager) = next.clone() {
+                        this.send(
+                            Command::AiNodeSettings(vibeface_client::NodeSettings {
+                                roots: roots.clone(),
+                                manager: Some(manager),
+                            }),
+                            cx,
+                        );
+                    } else {
+                        this.send(
+                            Command::AiProviderSettings(vibeface_client::ProviderSettings {
+                                provider: provider.clone(),
+                                bot: Some(true),
+                                execution: Some(!this.ai_settings.multi_tool),
+                                execution_model: None,
+                                bin: None,
+                                app_server: None,
+                                opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep,
+                                connect_local: false,
+                                env: BTreeMap::new(),
+                            }),
+                            cx,
+                        );
+                    }
                 }));
                 provider_choices =
                     provider_choices.child(if selected { button.primary() } else { button });
@@ -1397,13 +1638,21 @@ impl Desktop {
                 {
                     options.push((manager.model.clone(), manager.model.clone()));
                 }
-                options.extend(catalog.into_iter().map(|model| (model.id, model.name)));
+                options.extend(
+                    catalog
+                        .iter()
+                        .map(|model| (model.id.clone(), model.name.clone())),
+                );
                 for (id, name) in options {
                     if id.is_empty() && matches!(manager.provider, Provider::Cursor) {
                         continue;
                     }
                     let selected = manager.model == id;
-                    let next = manager_after_model_pick(manager, &id, false);
+                    let provider_controlled = catalog
+                        .iter()
+                        .find(|model| model.id == id)
+                        .is_some_and(|model| model.provider_controlled);
+                    let next = manager_after_model_pick(manager, &id, provider_controlled);
                     let roots = current.roots.clone();
                     let button = Button::new(SharedString::from(format!(
                         "ai-manager-model-{}",
@@ -1443,6 +1692,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let bin_provider = provider.clone();
+        let current_bin = state.bin.clone();
         let env_provider = provider.clone();
         let server_provider = provider.clone();
         let mut advanced = div()
@@ -1459,6 +1709,9 @@ impl Desktop {
                         cx.listener(move |this, _, _, cx| {
                             let value = this.ai_bin_input.read(cx).value().trim().to_owned();
                             if value.is_empty() {
+                                return;
+                            }
+                            if value == current_bin {
                                 return;
                             }
                             let mut change = provider_change(bin_provider.clone());
@@ -1512,7 +1765,12 @@ impl Desktop {
                     .child(Input::new(&self.ai_env_value_input).aria_label("值"))
                     .child(Button::new("ai-env-save").label("保存").w_auto().on_click(
                         cx.listener(move |this, _, window, cx| {
-                            let name = this.ai_env_input.read(cx).value().trim().to_owned();
+                            let name = this
+                                .ai_env_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_ascii_uppercase();
                             let value = this.ai_env_value_input.read(cx).value().to_string();
                             if name.is_empty()
                                 || value.is_empty()
@@ -1583,7 +1841,10 @@ impl Desktop {
                                     let socket =
                                         this.ai_socket_input.read(cx).value().trim().to_owned();
                                     let system = mode == "system";
-                                    if system && socket.is_empty() {
+                                    if system
+                                        && (socket.is_empty()
+                                            || !PathBuf::from(&socket).is_absolute())
+                                    {
                                         return;
                                     }
                                     let mut change = provider_change(server_provider.clone());

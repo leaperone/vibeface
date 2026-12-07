@@ -144,6 +144,105 @@ pub struct Desktop {
     a11y_row_seq: std::cell::Cell<usize>,
 }
 impl Desktop {
+    pub(crate) fn clear_ai_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inputs = [
+            &self.ai_root_input,
+            &self.ai_model_input,
+            &self.ai_execution_input,
+            &self.ai_workspace_input,
+            &self.ai_bin_input,
+            &self.ai_socket_input,
+            &self.ai_endpoint_url_input,
+            &self.ai_endpoint_key_input,
+            &self.ai_endpoint_models_input,
+            &self.ai_env_input,
+            &self.ai_env_value_input,
+        ];
+        for input in inputs {
+            input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        }
+        for input in self
+            .ai_secret_inputs
+            .iter()
+            .chain(self.ai_backup_model_inputs.iter())
+        {
+            input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        }
+    }
+
+    pub(crate) fn seed_ai_tool_inputs(
+        &mut self,
+        provider: &vibeface_client::Provider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_ai_inputs(window, cx);
+        let name = crate::views::ai_settings::provider_name(provider);
+        let Some(state) = self
+            .ai_settings
+            .providers
+            .iter()
+            .find(|state| state.provider == name)
+            .cloned()
+        else {
+            return;
+        };
+        let set = |input: &Entity<InputState>,
+                   value: String,
+                   window: &mut Window,
+                   cx: &mut Context<Self>| {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        };
+        set(
+            &self.ai_execution_input,
+            state.execution_model.clone(),
+            window,
+            cx,
+        );
+        set(&self.ai_bin_input, state.bin.clone(), window, cx);
+        set(
+            &self.ai_workspace_input,
+            state.workspace.clone(),
+            window,
+            cx,
+        );
+        set(
+            &self.ai_socket_input,
+            state.socket.clone().unwrap_or_default(),
+            window,
+            cx,
+        );
+        if let Some(endpoint) = state.endpoint {
+            set(&self.ai_endpoint_url_input, endpoint.base_url, window, cx);
+            set(
+                &self.ai_endpoint_models_input,
+                endpoint.models.join("\n"),
+                window,
+                cx,
+            );
+        }
+        if let Some(env) = state.env.first() {
+            set(&self.ai_env_input, env.name.clone(), window, cx);
+        }
+    }
+
+    fn sync_ai_backup_inputs(
+        &mut self,
+        settings: &vibeface_client::NodeSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (index, input) in self.ai_backup_model_inputs.iter().enumerate() {
+            let value = settings
+                .manager
+                .as_ref()
+                .and_then(|manager| manager.backup.candidates.get(index))
+                .map(|candidate| candidate.model.clone())
+                .unwrap_or_default();
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+    }
+
     pub fn new(
         tx: mpsc::Sender<Command>,
         mut events: mpsc::Receiver<Event>,
@@ -168,11 +267,24 @@ impl Desktop {
         let ai_bin_input = ai_input("程序路径");
         let ai_socket_input = ai_input("本地连接文件的绝对路径");
         let ai_endpoint_url_input = ai_input("Base URL");
-        let ai_endpoint_key_input = ai_input("API 密钥");
         let ai_endpoint_models_input = ai_input("可用模型（每行或逗号分隔）");
         let ai_env_input = ai_input("HTTPS_PROXY");
-        let ai_secret_inputs = (0..12).map(|_| ai_input("密钥值")).collect();
         let ai_backup_model_inputs = (0..5).map(|_| ai_input("模型名称")).collect();
+        drop(ai_input);
+        let ai_secret_inputs = (0..12)
+            .map(|_| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("密钥值")
+                        .masked(true)
+                })
+            })
+            .collect();
+        let ai_endpoint_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API 密钥")
+                .masked(true)
+        });
         let ai_env_value_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("变量值")
@@ -797,15 +909,18 @@ impl Desktop {
             }
             Event::Detail(rows) => self.detail = rows,
             Event::AiSettingsRead(settings) => {
+                self.sync_ai_backup_inputs(&settings, window, cx);
                 self.ai_settings.reconcile(settings);
                 self.pending_action = false;
                 self.notice_is_error = false;
             }
             Event::AiToolOpened { provider, advanced } => {
+                self.seed_ai_tool_inputs(&provider, window, cx);
                 self.ai_settings.select_tool(provider, advanced);
                 self.pending_action = false;
             }
             Event::AiToolClosed => {
+                self.clear_ai_inputs(window, cx);
                 self.ai_settings.close_tool();
                 self.pending_action = false;
             }

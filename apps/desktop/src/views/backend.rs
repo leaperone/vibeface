@@ -252,7 +252,9 @@ pub enum Command {
     AiNodeSettings(vibeface_client::NodeSettings),
     AiReadSettings,
     AiProviderSettings(vibeface_client::ProviderSettings),
+    AiRootAdd(PathBuf),
     AiRootsRemove(usize),
+    AiBackupSave(vibeface_client::BackupModel),
     AiOpenTool {
         provider: Provider,
         advanced: bool,
@@ -1156,7 +1158,9 @@ impl Command {
                 | Self::AiNodeSettings(_)
                 | Self::AiReadSettings
                 | Self::AiProviderSettings(_)
+                | Self::AiRootAdd(_)
                 | Self::AiRootsRemove(_)
+                | Self::AiBackupSave(_)
                 | Self::AiSimplify
                 | Self::AiDisable
                 | Self::AiTestCodexAppServer

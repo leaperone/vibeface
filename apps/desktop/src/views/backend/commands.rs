@@ -993,6 +993,7 @@ impl Backend {
             }),
             Command::ProviderRead { provider, probe } => Box::pin(async move {
                 {
+                    let provider_for_event = provider.clone();
                     let value = self
                         .read_node(if probe {
                             ReadRequest::ProviderProbe { provider }
@@ -1022,6 +1023,13 @@ impl Backend {
                             .into(),
                     ));
                     let _ = self.emit(Event::Detail(rows)).await;
+                    let _ = self
+                        .emit(Event::AiProviderRead {
+                            provider: provider_for_event,
+                            probe,
+                            value,
+                        })
+                        .await;
                 };
                 Ok(())
             }),
@@ -1400,23 +1408,100 @@ impl Backend {
                             .unwrap_or_else(|| serde_json::json!([])),
                     )?;
                 }
-                if let (Some(next), Some(existing)) = (
-                    settings.manager.as_mut(),
-                    current
-                        .get("settings")
-                        .and_then(|value| value.get("manager")),
-                ) && next.workspace.as_os_str() == "."
-                    && let Some(workspace) = existing
-                        .get("workspace")
-                        .and_then(serde_json::Value::as_str)
-                {
-                    next.workspace = workspace.into();
+                if let Some(manager) = settings.manager.as_ref() {
+                    ensure!(
+                        manager.workspace.as_os_str() != ".",
+                        "Bot 运行目录尚未读取，暂不能保存"
+                    );
                 }
                 self.submit(Action::NodeSettings(settings)).await?;
                 Ok(())
             }),
             Command::AiProviderSettings(settings) => Box::pin(async move {
+                // Match Web's dirty checks at the backend boundary as well.  A stale
+                // desktop may still submit a value after another view already applied it;
+                // do not turn that into a second provider write.
+                let current = self.read_node(ReadRequest::NodeSettings).await?;
+                let provider_name = serde_json::to_value(&settings.provider)?;
+                let current_provider = current
+                    .get("providers")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|providers| {
+                        providers
+                            .iter()
+                            .find(|item| item.get("provider") == Some(&provider_name))
+                    });
+                let unchanged = current_provider.is_some_and(|row| {
+                    let path_matches = settings.bin.as_ref().is_none_or(|path| {
+                        row.get("bin")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|current| current == path.to_string_lossy())
+                    });
+                    let server_matches = settings.app_server.as_ref().is_none_or(|server| {
+                        let current = row.get("app_server");
+                        current.is_some_and(|value| {
+                            value.get("mode") == serde_json::to_value(&server.mode).ok().as_ref()
+                                && value.get("socket")
+                                    == serde_json::to_value(&server.socket).ok().as_ref()
+                        })
+                    });
+                    let endpoint_matches = match &settings.opencode_endpoint {
+                        vibeface_client::OpencodeEndpointChange::Keep => true,
+                        vibeface_client::OpencodeEndpointChange::Clear => {
+                            row.get("endpoint").is_none_or(serde_json::Value::is_null)
+                        }
+                        vibeface_client::OpencodeEndpointChange::Set(endpoint) => {
+                            let value = row.get("endpoint");
+                            let protocol = serde_json::to_value(&endpoint.protocol).ok();
+                            let models = serde_json::to_value(&endpoint.models).ok();
+                            value.and_then(|value| value.get("protocol")) == protocol.as_ref()
+                                && value.and_then(|value| value.get("base_url"))
+                                    == Some(&serde_json::Value::String(endpoint.base_url.clone()))
+                                && value.and_then(|value| value.get("models")) == models.as_ref()
+                                && !matches!(
+                                    &endpoint.api_key,
+                                    vibeface_client::SecretChange::Set(_)
+                                )
+                        }
+                    };
+                    path_matches
+                        && server_matches
+                        && endpoint_matches
+                        && settings.bot.is_none()
+                        && settings.execution.is_none()
+                        && settings.execution_model.is_none()
+                        && settings.env.is_empty()
+                });
+                if unchanged {
+                    return Ok(());
+                }
                 self.submit(Action::ProviderSettings(settings)).await?;
+                Ok(())
+            }),
+            Command::AiRootAdd(path) => Box::pin(async move {
+                let current = self.read_node(ReadRequest::NodeSettings).await?;
+                let mut roots: Vec<PathBuf> = serde_json::from_value(
+                    current
+                        .get("settings")
+                        .and_then(|value| value.get("roots"))
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                )?;
+                if !roots.contains(&path) {
+                    roots.push(path);
+                    let manager = current
+                        .get("settings")
+                        .and_then(|value| value.get("manager"))
+                        .filter(|value| !value.is_null())
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()?;
+                    self.submit(Action::NodeSettings(vibeface_client::NodeSettings {
+                        roots,
+                        manager,
+                    }))
+                    .await?;
+                }
                 Ok(())
             }),
             Command::AiRootsRemove(index) => Box::pin(async move {
@@ -1435,6 +1520,7 @@ impl Backend {
                     .get("settings")
                     .and_then(|v| v.get("manager"))
                     .cloned()
+                    .filter(|v| !v.is_null())
                     .map(serde_json::from_value)
                     .transpose()?;
                 self.submit(Action::NodeSettings(vibeface_client::NodeSettings {
@@ -1442,6 +1528,39 @@ impl Backend {
                     manager,
                 }))
                 .await?;
+                Ok(())
+            }),
+            Command::AiBackupSave(candidate) => Box::pin(async move {
+                let current = self.read_node(ReadRequest::NodeSettings).await?;
+                let roots: Vec<PathBuf> = serde_json::from_value(
+                    current
+                        .get("settings")
+                        .and_then(|v| v.get("roots"))
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                )?;
+                let mut manager = current
+                    .get("settings")
+                    .and_then(|v| v.get("manager"))
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .map(serde_json::from_value::<vibeface_client::ManagerSettings>)
+                    .transpose()?
+                    .context("Bot 设置尚未读取，不能保存备用策略")?;
+                manager.backup.candidates.push(candidate);
+                crate::views::ai_settings::validate_backup_policy(&manager.backup)
+                    .map_err(anyhow::Error::msg)?;
+                self.submit(Action::NodeSettings(vibeface_client::NodeSettings {
+                    roots,
+                    manager: Some(manager),
+                }))
+                .await?;
+                let value = self.read_node(ReadRequest::NodeSettings).await?;
+                if let Some(settings) = value.get("settings") {
+                    let parsed: vibeface_client::NodeSettings =
+                        serde_json::from_value(settings.clone()).context("设备响应格式无效")?;
+                    let _ = self.emit(Event::AiSettingsRead(parsed)).await;
+                }
                 Ok(())
             }),
             Command::AiOpenTool { provider, advanced } => Box::pin(async move {
@@ -1454,12 +1573,76 @@ impl Backend {
             }),
             Command::AiSimplify => Box::pin(async move {
                 let current = self.read_node(ReadRequest::NodeSettings).await?;
-                if let Some(mut manager) = current
+                let manager = current
                     .get("settings")
                     .and_then(|value| value.get("manager"))
+                    .filter(|value| !value.is_null())
                     .cloned()
                     .map(serde_json::from_value::<vibeface_client::ManagerSettings>)
-                    .transpose()?
+                    .transpose()?;
+                let providers = current
+                    .get("providers")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let keep = manager
+                    .as_ref()
+                    .map(|m| crate::views::ai_settings::provider_name(&m.provider).to_owned())
+                    .or_else(|| {
+                        providers
+                            .iter()
+                            .find(|item| {
+                                item["roles"].as_array().is_some_and(|roles| {
+                                    roles.iter().any(|role| role == "execution")
+                                })
+                            })
+                            .and_then(|item| item["provider"].as_str())
+                            .map(str::to_owned)
+                    });
+                if let Some(keep) = keep {
+                    for item in providers {
+                        let Some(name) = item["provider"].as_str() else {
+                            continue;
+                        };
+                        let roles = item["roles"].as_array().cloned().unwrap_or_default();
+                        let is_keep = name == keep;
+                        let supports_execution = item["supports"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|role| role == "execution"));
+                        if (is_keep
+                            && (!roles.iter().any(|role| role == "agent")
+                                || supports_execution
+                                    && !roles.iter().any(|role| role == "execution")))
+                            || (!is_keep && roles.iter().any(|role| role == "execution"))
+                        {
+                            let provider: Provider =
+                                serde_json::from_value(item["provider"].clone())?;
+                            self.submit(Action::ProviderSettings(
+                                vibeface_client::ProviderSettings {
+                                    provider,
+                                    bot: is_keep.then_some(true),
+                                    execution: if is_keep && supports_execution {
+                                        Some(true)
+                                    } else if !is_keep {
+                                        Some(false)
+                                    } else {
+                                        None
+                                    },
+                                    execution_model: None,
+                                    bin: None,
+                                    app_server: None,
+                                    opencode_endpoint:
+                                        vibeface_client::OpencodeEndpointChange::Keep,
+                                    connect_local: false,
+                                    env: BTreeMap::new(),
+                                },
+                            ))
+                            .await?;
+                        }
+                    }
+                }
+                if let Some(mut manager) = manager
+                    && !manager.backup.candidates.is_empty()
                 {
                     manager.backup = Default::default();
                     self.submit(Action::NodeSettings(vibeface_client::NodeSettings {
@@ -1478,18 +1661,37 @@ impl Backend {
             }),
             Command::AiDisable => Box::pin(async move {
                 let current = self.read_node(ReadRequest::NodeSettings).await?;
-                let roots = serde_json::from_value(
-                    current
-                        .get("settings")
-                        .and_then(|value| value.get("roots"))
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!([])),
-                )?;
-                self.submit(Action::NodeSettings(vibeface_client::NodeSettings {
-                    roots,
-                    manager: None,
-                }))
-                .await?;
+                for item in current
+                    .get("providers")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    let roles = item["roles"].as_array().cloned().unwrap_or_default();
+                    if !(roles.iter().any(|role| role == "agent")
+                        || roles.iter().any(|role| role == "execution"))
+                    {
+                        continue;
+                    }
+                    let provider: Provider = serde_json::from_value(item["provider"].clone())?;
+                    self.submit(Action::ProviderSettings(
+                        vibeface_client::ProviderSettings {
+                            provider,
+                            bot: roles.iter().any(|role| role == "agent").then_some(false),
+                            execution: roles
+                                .iter()
+                                .any(|role| role == "execution")
+                                .then_some(false),
+                            execution_model: None,
+                            bin: None,
+                            app_server: None,
+                            opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep,
+                            connect_local: false,
+                            env: BTreeMap::new(),
+                        },
+                    ))
+                    .await?;
+                }
                 Ok(())
             }),
             Command::AiTestCodexAppServer => Box::pin(async move {
