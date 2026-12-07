@@ -24,9 +24,9 @@ pub(crate) use input::{
 #[cfg(test)]
 pub(super) use query::assert_causal_reads_match_recursive_history;
 pub(crate) use query::{
-    apply_projection, message_target_from, rebuild_lookup_projection, refresh_question_targets,
-    refresh_reply_targets, sync_work_journal_from_projection, workspace_assignment_for_work_from,
-    workspace_assignment_from, workspace_task_from,
+    WorkspaceBatchGuard, apply_projection, message_target_from, rebuild_lookup_projection,
+    refresh_question_targets, refresh_reply_targets, sync_work_journal_from_projection,
+    workspace_assignment_for_work_from, workspace_assignment_from, workspace_task_from,
 };
 pub(crate) use resources::{assignment_resources_available_from, work_resources_available_from};
 

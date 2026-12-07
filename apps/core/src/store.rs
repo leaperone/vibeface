@@ -66,10 +66,27 @@ pub struct Ingested {
     pub rebuilt: bool,
 }
 
+static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Store {
     pub(crate) connection: Connection,
+    pub(crate) store_id: u64,
     blob_dir: PathBuf,
     process_lock: Option<Arc<std::fs::File>>,
+}
+
+impl Store {
+    pub(crate) fn snapshot_stamp(&self) -> Result<Option<(u64, i64, i64)>> {
+        if !self.connection.is_autocommit() {
+            return Ok(None);
+        }
+        let data_version: i64 =
+            self.connection
+                .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let mut stmt = self.connection.prepare_cached("SELECT total_changes()")?;
+        let total_changes: i64 = stmt.query_row([], |row| row.get(0))?;
+        Ok(Some((self.store_id, data_version, total_changes)))
+    }
 }
 
 pub(crate) struct HistoryFilter<'a> {
@@ -320,14 +337,12 @@ impl Store {
         }
         let store = Self {
             connection,
+            store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             blob_dir: blob_dir_for(path),
             process_lock: None,
         };
         if let Some(network) = store.network()? {
-            store
-                .trust_bundle(&network)?
-                .context("membership is missing")?
-                .project()?;
+            membership_view_from(&store.connection, &network)?;
         }
         store.connection.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
@@ -365,6 +380,7 @@ impl Store {
         network_from(&connection)?;
         Ok(Self {
             connection,
+            store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             blob_dir: blob_dir_for(path),
             process_lock: None,
         })
@@ -416,10 +432,13 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let view = membership_from(&tx, network_id)?;
         let mut placed = log::Placed::default();
+        let mut ws_batch = workspace::WorkspaceBatchGuard::begin(network_id);
         let statuses = envelopes
             .iter()
             .map(|envelope| log::ingest_from(&tx, &view, envelope, seen_at_ms, &mut placed))
             .collect::<Result<Vec<_>>>()?;
+        ws_batch.flush(&tx)?;
+        drop(ws_batch);
         let rebuilt = placed.stale && log::recompute(&tx, &view)?;
         tx.commit()?;
         Ok(Ingested {
@@ -1453,7 +1472,10 @@ pub(crate) fn project_arc_cached(state: &Arc<NetworkState>) -> Result<Arc<Author
     let (view, valid_from_ms, valid_until_ms) = state.project_at_with_validity(now)?;
     let view = Arc::new(view);
     if let Ok(mut guard) = cache.lock() {
-        if let Some(pos) = guard.iter().position(|entry| Arc::ptr_eq(&entry.state, state)) {
+        if let Some(pos) = guard
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.state, state))
+        {
             guard.remove(pos);
         } else if guard.len() >= 8 {
             guard.remove(0);

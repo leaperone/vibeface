@@ -3,7 +3,7 @@
 use super::PROJECTION_ANCESTORS;
 use super::{
     graph::Graph,
-    input::{queued_inputs_from, target_task},
+    input::{queued_input_from_control, queued_inputs_filtered, target_task},
 };
 use crate::{
     crypto::request_key,
@@ -18,39 +18,326 @@ use anyhow::{Context as _, Result, ensure};
 use rusqlite::{Connection, OptionalExtension as _, params};
 #[cfg(test)]
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+struct IndexedWorkspaceGraph {
+    graph: Graph,
+    inputs_by_task: HashMap<String, Vec<usize>>,
+    unscoped_inputs: Vec<usize>,
+}
+
+impl IndexedWorkspaceGraph {
+    fn from_graph(mut graph: Graph) -> Self {
+        // Transient dirty markers are #[serde(skip)] and never persist across loads.
+        graph.dirty_tasks.clear();
+        graph.dirty_assignments.clear();
+        graph.replace_lookups = false;
+        let mut inputs_by_task: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut unscoped_inputs = Vec::new();
+        for (index, message_id) in graph.queue_order.iter().enumerate() {
+            if let Some(control) = graph.inputs.get(message_id) {
+                if let Some(tid) = target_task(&control.target) {
+                    inputs_by_task
+                        .entry(tid.to_owned())
+                        .or_default()
+                        .push(index);
+                } else {
+                    unscoped_inputs.push(index);
+                }
+            }
+        }
+        Self {
+            graph,
+            inputs_by_task,
+            unscoped_inputs,
+        }
+    }
+}
+
+struct CachedWorkspaceGraph {
+    network: String,
+    encoded: String,
+    stamp: Option<(u64, i64, i64)>,
+    indexed: Arc<IndexedWorkspaceGraph>,
+}
+
+struct ActiveWorkspaceBatch {
+    network: String,
+    graph: Option<Graph>,
+    dirty: bool,
+    pending_journal_tasks: BTreeSet<String>,
+    pending_journal_assignments: BTreeSet<String>,
+    replace_journal: bool,
+}
+
+thread_local! {
+    static WORKSPACE_GRAPH_CACHE: std::cell::RefCell<Vec<CachedWorkspaceGraph>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static ACTIVE_WORKSPACE_BATCH: std::cell::RefCell<Option<ActiveWorkspaceBatch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct WorkspaceBatchGuard {
+    active: bool,
+}
+
+impl WorkspaceBatchGuard {
+    pub(crate) fn begin(network: &str) -> Self {
+        let started = ACTIVE_WORKSPACE_BATCH.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(ActiveWorkspaceBatch {
+                network: network.to_owned(),
+                graph: None,
+                dirty: false,
+                pending_journal_tasks: BTreeSet::new(),
+                pending_journal_assignments: BTreeSet::new(),
+                replace_journal: false,
+            });
+            true
+        });
+        Self { active: started }
+    }
+
+    pub(crate) fn flush(&mut self, connection: &Connection) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let batch = ACTIVE_WORKSPACE_BATCH.with(|slot| slot.borrow_mut().take());
+        self.active = false;
+        let Some(batch) = batch else {
+            return Ok(());
+        };
+        if !batch.dirty {
+            return Ok(());
+        }
+        let Some(graph) = batch.graph else {
+            return Ok(());
+        };
+        let state = serde_json::to_string(&graph)?;
+        connection.execute_batch("SAVEPOINT workspace_batch_save")?;
+        let saved = (|| {
+            let mut stmt = connection.prepare_cached(
+                "INSERT INTO workspace_projection(network_id,state) VALUES(?,?) \
+                 ON CONFLICT(network_id) DO UPDATE SET state=excluded.state",
+            )?;
+            stmt.execute(params![&batch.network, &state])?;
+            let (dt, da) = if batch.replace_journal {
+                (None, None)
+            } else {
+                (
+                    Some(&batch.pending_journal_tasks),
+                    Some(&batch.pending_journal_assignments),
+                )
+            };
+            crate::store::work_journal::sync_workspace_terminal_entries_dirty(
+                connection,
+                &batch.network,
+                &graph.tasks,
+                &graph.assignments,
+                dt,
+                da,
+                &graph.last_rank,
+            )
+        })();
+        match saved {
+            Ok(()) => {
+                connection.execute_batch("RELEASE workspace_batch_save")?;
+                cache_workspace_graph(
+                    &batch.network,
+                    state,
+                    None,
+                    Arc::new(IndexedWorkspaceGraph::from_graph(graph)),
+                );
+                Ok(())
+            }
+            Err(error) => {
+                connection.execute_batch(
+                    "ROLLBACK TO workspace_batch_save; RELEASE workspace_batch_save",
+                )?;
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for WorkspaceBatchGuard {
+    fn drop(&mut self) {
+        if self.active {
+            ACTIVE_WORKSPACE_BATCH.with(|slot| {
+                let _ = slot.borrow_mut().take();
+            });
+            self.active = false;
+        }
+    }
+}
+
+fn cache_workspace_graph(
+    network: &str,
+    encoded: String,
+    stamp: Option<(u64, i64, i64)>,
+    indexed: Arc<IndexedWorkspaceGraph>,
+) {
+    WORKSPACE_GRAPH_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries.iter().position(|entry| entry.network == network) {
+            entries.remove(pos);
+        } else if entries.len() >= 4 {
+            entries.remove(0);
+        }
+        entries.push(CachedWorkspaceGraph {
+            network: network.to_owned(),
+            encoded,
+            stamp,
+            indexed,
+        });
+    });
+}
+
+fn read_indexed_graph_from_db(
+    connection: &Connection,
+    network: &str,
+    stamp: Option<(u64, i64, i64)>,
+) -> Result<Arc<IndexedWorkspaceGraph>> {
+    if let Some(stamp) = stamp {
+        let fast_hit = WORKSPACE_GRAPH_CACHE.with(|cache| {
+            let mut entries = cache.borrow_mut();
+            if let Some(pos) = entries
+                .iter()
+                .position(|entry| entry.network == network && entry.stamp == Some(stamp))
+            {
+                let indexed = Arc::clone(&entries[pos].indexed);
+                if pos + 1 != entries.len() {
+                    let entry = entries.remove(pos);
+                    entries.push(entry);
+                }
+                return Some(indexed);
+            }
+            None
+        });
+        if let Some(indexed) = fast_hit {
+            return Ok(indexed);
+        }
+    }
+    let mut statement =
+        connection.prepare_cached("SELECT state FROM workspace_projection WHERE network_id=?")?;
+    let encoded: Option<String> = statement
+        .query_row([network], |row| row.get(0))
+        .optional()?;
+    let Some(encoded) = encoded else {
+        return Ok(Arc::new(
+            IndexedWorkspaceGraph::from_graph(Graph::default()),
+        ));
+    };
+    let hit = WORKSPACE_GRAPH_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries
+            .iter()
+            .position(|entry| entry.network == network && entry.encoded == encoded)
+        {
+            if stamp.is_some() {
+                entries[pos].stamp = stamp;
+            }
+            let indexed = Arc::clone(&entries[pos].indexed);
+            if pos + 1 != entries.len() {
+                let entry = entries.remove(pos);
+                entries.push(entry);
+            }
+            return Some(indexed);
+        }
+        None
+    });
+    if let Some(indexed) = hit {
+        return Ok(indexed);
+    }
+    let graph = serde_json::from_str::<Graph>(&encoded)?;
+    let indexed = Arc::new(IndexedWorkspaceGraph::from_graph(graph));
+    cache_workspace_graph(network, encoded, stamp, Arc::clone(&indexed));
+    Ok(indexed)
+}
+
+fn read_graph_from_db_arc(
+    connection: &Connection,
+    network: &str,
+) -> Result<Arc<IndexedWorkspaceGraph>> {
+    read_indexed_graph_from_db(connection, network, None)
+}
+
+pub(super) fn with_projected_graph<R>(
+    connection: &Connection,
+    network: &str,
+    f: impl FnOnce(&Graph) -> Result<R>,
+) -> Result<R> {
+    let batch_graph = ACTIVE_WORKSPACE_BATCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(batch) = slot.as_mut() else {
+            return Ok(None);
+        };
+        if batch.network != network {
+            return Ok(None);
+        }
+        if batch.graph.is_none() {
+            let loaded = read_graph_from_db_arc(connection, network)?.graph.clone();
+            batch.graph = Some(loaded);
+        }
+        Ok::<_, anyhow::Error>(batch.graph.take())
+    })?;
+    if let Some(graph) = batch_graph {
+        let result = f(&graph);
+        ACTIVE_WORKSPACE_BATCH.with(|slot| {
+            if let Some(batch) = slot.borrow_mut().as_mut()
+                && batch.network == network
+            {
+                batch.graph = Some(graph);
+            }
+        });
+        return result;
+    }
+    let indexed = read_graph_from_db_arc(connection, network)?;
+    f(&indexed.graph)
+}
 
 pub(super) fn read_graph(connection: &Connection, network: &str) -> Result<Graph> {
-    let encoded: Option<String> = connection
-        .query_row(
-            "SELECT state FROM workspace_projection WHERE network_id=?",
-            [network],
-            |row| row.get(0),
-        )
-        .optional()?;
-    encoded
-        .map(|encoded| serde_json::from_str(&encoded).map_err(Into::into))
-        .transpose()
-        .map(Option::unwrap_or_default)
+    with_projected_graph(connection, network, |graph| Ok(graph.clone()))
 }
 
 pub(super) fn save_graph(graph: &Graph, connection: &Connection, network: &str) -> Result<()> {
     let state = serde_json::to_string(graph)?;
     connection.execute_batch("SAVEPOINT workspace_lookup_save")?;
     let saved = (|| {
-        connection.execute("INSERT INTO workspace_projection(network_id,state) VALUES(?,?) ON CONFLICT(network_id) DO UPDATE SET state=excluded.state", params![network, state])?;
+        let mut stmt = connection.prepare_cached(
+            "INSERT INTO workspace_projection(network_id,state) VALUES(?,?) \
+             ON CONFLICT(network_id) DO UPDATE SET state=excluded.state",
+        )?;
+        stmt.execute(params![network, &state])?;
         save_lookups(graph, connection, network)?;
-        crate::store::work_journal::sync_workspace_terminal_entries(
+        let (dt, da) = if graph.replace_lookups {
+            (None, None)
+        } else {
+            (Some(&graph.dirty_tasks), Some(&graph.dirty_assignments))
+        };
+        crate::store::work_journal::sync_workspace_terminal_entries_dirty(
             connection,
             network,
             &graph.tasks,
             &graph.assignments,
+            dt,
+            da,
             &graph.last_rank,
         )
     })();
     match saved {
         Ok(()) => {
             connection.execute_batch("RELEASE workspace_lookup_save")?;
+            cache_workspace_graph(
+                network,
+                state,
+                None,
+                Arc::new(IndexedWorkspaceGraph::from_graph(graph.clone())),
+            );
             Ok(())
         }
         Err(error) => {
@@ -231,6 +518,97 @@ pub(crate) fn apply_projection(
     event: &Event,
     rank: &str,
 ) -> Result<()> {
+    let in_batch = ACTIVE_WORKSPACE_BATCH.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|batch| batch.network == network)
+    });
+    if in_batch {
+        let mut graph = ACTIVE_WORKSPACE_BATCH.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let batch = slot.as_mut().expect("active batch");
+            if let Some(graph) = batch.graph.take() {
+                Ok::<_, anyhow::Error>(graph)
+            } else {
+                Ok(read_graph_from_db_arc(connection, network)?.graph.clone())
+            }
+        })?;
+        let apply_result = (|| -> Result<Option<String>> {
+            if rank < graph.last_rank.as_str() {
+                graph = graph_at(connection, network, None)?;
+            } else {
+                let basis = projection_basis(connection, network, event, || {
+                    Ok(log::CausalClock::stored(connection, network, hash)?.version_vector())
+                })?;
+                graph.record(hash, event, rank, basis)?;
+            }
+            if graph.replace_lookups
+                || !graph.dirty_tasks.is_empty()
+                || !graph.dirty_assignments.is_empty()
+            {
+                save_lookups(&graph, connection, network)?;
+            }
+            let assign_bot = if let EventBody::WorkspaceCommanded {
+                command: WorkspaceCommand::AssignTask { assignment_id, .. },
+                ..
+            } = &event.body
+            {
+                graph
+                    .assignments
+                    .get(assignment_id)
+                    .map(|assignment| assignment.bot_id.clone())
+            } else {
+                None
+            };
+            Ok(assign_bot)
+        })();
+        let assign_bot = match apply_result {
+            Ok(bot) => bot,
+            Err(error) => {
+                ACTIVE_WORKSPACE_BATCH.with(|slot| {
+                    if let Some(batch) = slot.borrow_mut().as_mut()
+                        && batch.network == network
+                    {
+                        batch.graph = Some(graph);
+                    }
+                });
+                return Err(error);
+            }
+        };
+        ACTIVE_WORKSPACE_BATCH.with(|slot| {
+            if let Some(batch) = slot.borrow_mut().as_mut()
+                && batch.network == network
+            {
+                if graph.replace_lookups {
+                    batch.replace_journal = true;
+                } else {
+                    batch
+                        .pending_journal_tasks
+                        .extend(graph.dirty_tasks.iter().cloned());
+                    batch
+                        .pending_journal_assignments
+                        .extend(graph.dirty_assignments.iter().cloned());
+                }
+                graph.dirty_tasks.clear();
+                graph.dirty_assignments.clear();
+                graph.replace_lookups = false;
+                batch.dirty = true;
+                batch.graph = Some(graph);
+            }
+        });
+        if let (
+            Some(bot_id),
+            EventBody::WorkspaceCommanded {
+                command: WorkspaceCommand::AssignTask { assignment_id, .. },
+                ..
+            },
+        ) = (assign_bot, &event.body)
+        {
+            let scope = bot_scope(connection, network, &bot_id)?;
+            refresh_reply_targets(connection, network, &scope, assignment_id)?;
+        }
+        return Ok(());
+    }
     let mut graph = read_graph(connection, network)?;
     if rank < graph.last_rank.as_str() {
         graph = graph_at(connection, network, None)?;
@@ -596,22 +974,31 @@ impl Store {
         task_id: Option<&str>,
         limit: usize,
     ) -> Result<WorkspaceState> {
-        let graph = read_graph(&self.connection, network)?;
+        let stamp = self.snapshot_stamp()?;
+        let indexed = read_indexed_graph_from_db(&self.connection, network, stamp)?;
+        let graph = &indexed.graph;
         if let Some(channel_id) = channel_id {
             graph.channel(channel_id)?;
         }
         if let Some(task_id) = task_id {
             ensure!(graph.tasks.contains_key(task_id), "task not found");
         }
-        let all_inputs = queued_inputs_from(&self.connection, network, &graph)?;
-        let mut tasks: Vec<_> = graph
-            .tasks
-            .into_values()
-            .filter(|task| {
-                channel_id.is_none_or(|id| task.channel_id.as_deref() == Some(id))
-                    && task_id.is_none_or(|id| task.task_id == id)
-            })
-            .collect();
+        let mut tasks: Vec<_> = if let Some(tid) = task_id {
+            graph
+                .tasks
+                .get(tid)
+                .filter(|task| channel_id.is_none_or(|id| task.channel_id.as_deref() == Some(id)))
+                .cloned()
+                .into_iter()
+                .collect()
+        } else {
+            graph
+                .tasks
+                .values()
+                .filter(|task| channel_id.is_none_or(|id| task.channel_id.as_deref() == Some(id)))
+                .cloned()
+                .collect()
+        };
         tasks.sort_by(|left, right| {
             right
                 .updated_at_ms
@@ -620,10 +1007,10 @@ impl Store {
         });
         let truncated = tasks.len() > limit;
         tasks.truncate(limit);
-        let ids: BTreeSet<_> = tasks.iter().map(|task| task.task_id.as_str()).collect();
+        let ids: BTreeSet<&str> = tasks.iter().map(|task| task.task_id.as_str()).collect();
         let mut channels: Vec<_> = graph
             .channels
-            .into_values()
+            .values()
             .filter(|channel| {
                 channel_id.is_none_or(|id| channel.channel_id == id)
                     && task_id.is_none_or(|_| {
@@ -632,11 +1019,13 @@ impl Store {
                         })
                     })
             })
+            .cloned()
             .collect();
         let mut assignments: Vec<_> = graph
             .assignments
-            .into_values()
+            .values()
             .filter(|assignment| ids.contains(assignment.task_id.as_str()))
+            .cloned()
             .collect();
         channels.truncate(limit);
         assignments.sort_by(|left, right| {
@@ -644,15 +1033,57 @@ impl Store {
                 .cmp(&right.created_at_ms)
                 .then(left.assignment_id.cmp(&right.assignment_id))
         });
-        let inputs = all_inputs
-            .into_iter()
-            .filter(|input| {
-                target_task(&input.input.route.target).is_some_and(|id| ids.contains(id))
-                    || (task_id.is_none()
-                        && channel_id.is_none()
-                        && target_task(&input.input.route.target).is_none())
-            })
-            .collect();
+        let inputs = if task_id.is_some() || channel_id.is_some() {
+            let mut indices = Vec::new();
+            for tid in &ids {
+                if let Some(list) = indexed.inputs_by_task.get(*tid) {
+                    indices.extend_from_slice(list);
+                }
+            }
+            if ids.len() > 1 {
+                indices.sort_unstable();
+            }
+            let mut out = Vec::with_capacity(indices.len());
+            for index in indices {
+                let message_id = &graph.queue_order[index];
+                let control = graph
+                    .inputs
+                    .get(message_id)
+                    .context("queue input projection is missing")?;
+                out.push(queued_input_from_control(
+                    &self.connection,
+                    network,
+                    index,
+                    control,
+                )?);
+            }
+            out
+        } else if !indexed.unscoped_inputs.is_empty() || !ids.is_empty() {
+            let mut indices = indexed.unscoped_inputs.clone();
+            for tid in &ids {
+                if let Some(list) = indexed.inputs_by_task.get(*tid) {
+                    indices.extend_from_slice(list);
+                }
+            }
+            indices.sort_unstable();
+            let mut out = Vec::with_capacity(indices.len());
+            for index in indices {
+                let message_id = &graph.queue_order[index];
+                let control = graph
+                    .inputs
+                    .get(message_id)
+                    .context("queue input projection is missing")?;
+                out.push(queued_input_from_control(
+                    &self.connection,
+                    network,
+                    index,
+                    control,
+                )?);
+            }
+            out
+        } else {
+            queued_inputs_filtered(&self.connection, network, graph, |_| false)?
+        };
         Ok(WorkspaceState {
             inputs,
             channels,

@@ -277,7 +277,7 @@ pub(super) fn workspace_input_from(
     Ok(found)
 }
 
-fn queued_input_from_control(
+pub(super) fn queued_input_from_control(
     connection: &Connection,
     network: &str,
     index: usize,
@@ -314,18 +314,29 @@ pub(super) fn queued_inputs_from(
     network: &str,
     graph: &Graph,
 ) -> Result<Vec<QueuedInput>> {
-    graph
-        .queue_order
-        .iter()
-        .enumerate()
-        .map(|(index, message_id)| {
-            let control = graph
-                .inputs
-                .get(message_id)
-                .context("queue input projection is missing")?;
-            queued_input_from_control(connection, network, index, control)
-        })
-        .collect()
+    queued_inputs_filtered(connection, network, graph, |_| true)
+}
+
+pub(super) fn queued_inputs_filtered(
+    connection: &Connection,
+    network: &str,
+    graph: &Graph,
+    mut keep: impl FnMut(&InputControlState) -> bool,
+) -> Result<Vec<QueuedInput>> {
+    let mut out = Vec::new();
+    for (index, message_id) in graph.queue_order.iter().enumerate() {
+        let control = graph
+            .inputs
+            .get(message_id)
+            .context("queue input projection is missing")?;
+        if !keep(control) {
+            continue;
+        }
+        out.push(queued_input_from_control(
+            connection, network, index, control,
+        )?);
+    }
+    Ok(out)
 }
 pub(crate) fn queued_workspace_input_from(
     connection: &Connection,

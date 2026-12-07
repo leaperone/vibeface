@@ -787,7 +787,8 @@ fn pending(epochs: &[Epoch], live: usize) -> Option<usize> {
 impl NetworkState {
     /// Checks the complete signed history and returns the directory in effect at `now_ms`.
     pub fn project_at(&self, now_ms: u64) -> Result<AuthorizationView> {
-        self.project_at_with_validity(now_ms).map(|(view, _, _)| view)
+        self.project_at_with_validity(now_ms)
+            .map(|(view, _, _)| view)
     }
 
     /// Checks the complete signed history and returns `(view, valid_from_ms, valid_until_ms)`:

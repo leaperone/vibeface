@@ -113,11 +113,9 @@ impl CausalClock {
     }
 
     pub(super) fn stored(connection: &Connection, network: &str, hash: &str) -> Result<Self> {
-        let clock: String = connection.query_row(
-            "SELECT causal_clock FROM events WHERE network_id=? AND hash=?",
-            params![network, hash],
-            |row| row.get(0),
-        )?;
+        let mut statement = connection
+            .prepare_cached("SELECT causal_clock FROM events WHERE network_id=? AND hash=?")?;
+        let clock: String = statement.query_row(params![network, hash], |row| row.get(0))?;
         Ok(serde_json::from_str(&clock)?)
     }
 
@@ -127,12 +125,13 @@ impl CausalClock {
         network: &str,
         hash: &str,
     ) -> Result<()> {
-        let (chain, author, seq, clock): (String, String, u64, String) = connection
-            .query_row(
-                "SELECT causal_chain,author,seq,causal_clock FROM events WHERE network_id=? AND hash=?",
-                params![network, hash],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
+        let mut statement = connection.prepare_cached(
+            "SELECT causal_chain,author,seq,causal_clock FROM events WHERE network_id=? AND hash=?",
+        )?;
+        let (chain, author, seq, clock): (String, String, u64, String) = statement
+            .query_row(params![network, hash], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .optional()?
             .context("workspace dependency is missing")?;
         let mut parent: Self = serde_json::from_str(&clock)?;
@@ -145,18 +144,37 @@ impl CausalClock {
         self.0.get(chain).is_some_and(|point| point.seq >= seq)
     }
 
+    pub(super) fn covers_workspace_events(
+        &self,
+        connection: &Connection,
+        network: &str,
+    ) -> Result<bool> {
+        let mut statement = connection.prepare_cached(
+            "SELECT causal_chain, MAX(seq) FROM events \
+             WHERE network_id=?1 AND effective=1 AND kind IN ('workspace_commanded','input_posted') \
+             GROUP BY causal_chain",
+        )?;
+        let mut rows = statement.query([network])?;
+        while let Some(row) = rows.next()? {
+            let chain: String = row.get(0)?;
+            let max_seq: u64 = row.get(1)?;
+            if !self.covers(&chain, max_seq) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn contains(
         &self,
         connection: &Connection,
         network: &str,
         hash: &str,
     ) -> Result<bool> {
-        let point: Option<(String, u64)> = connection
-            .query_row(
-                "SELECT causal_chain,seq FROM events WHERE network_id=? AND hash=?",
-                params![network, hash],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let mut statement = connection
+            .prepare_cached("SELECT causal_chain,seq FROM events WHERE network_id=? AND hash=?")?;
+        let point: Option<(String, u64)> = statement
+            .query_row(params![network, hash], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         Ok(point.is_some_and(|(chain, seq)| self.covers(&chain, seq)))
     }
@@ -222,12 +240,10 @@ pub(crate) fn event_from(
     network: &str,
     hash: &str,
 ) -> Result<Option<Event>> {
-    let envelope: Option<String> = connection
-        .query_row(
-            "SELECT envelope FROM events WHERE network_id=? AND hash=?",
-            params![network, hash],
-            |r| r.get(0),
-        )
+    let mut statement =
+        connection.prepare_cached("SELECT envelope FROM events WHERE network_id=? AND hash=?")?;
+    let envelope: Option<String> = statement
+        .query_row(params![network, hash], |r| r.get(0))
         .optional()?;
     envelope
         .map(|envelope| {
@@ -982,13 +998,15 @@ pub(crate) fn recompute(connection: &Connection, view: &AuthorizationView) -> Re
     }
     #[cfg(test)]
     let rebuild_started = std::time::Instant::now();
-    for (hash, effective) in flips {
-        connection.execute(
-            "UPDATE events SET effective=? WHERE network_id=? AND hash=?",
-            params![effective, network, hash],
-        )?;
+    {
+        let mut update = connection
+            .prepare_cached("UPDATE events SET effective=? WHERE network_id=? AND hash=?")?;
+        for (hash, effective) in flips {
+            update.execute(params![effective, network, hash])?;
+        }
     }
     reduce::clear(connection, network)?;
+    let mut ws_batch = super::workspace::WorkspaceBatchGuard::begin(network);
     let mut statement = connection.prepare(
         "SELECT hash,lamport,created_at_ms,seen_at_ms,envelope FROM events WHERE network_id=? AND effective=1
          ORDER BY lamport,created_at_ms,hash",
@@ -1008,6 +1026,7 @@ pub(crate) fn recompute(connection: &Connection, view: &AuthorizationView) -> Re
             false,
         )?;
     }
+    ws_batch.flush(connection)?;
     #[cfg(test)]
     test_metrics::METRICS.with(|metrics| {
         let mut metrics = metrics.borrow_mut();

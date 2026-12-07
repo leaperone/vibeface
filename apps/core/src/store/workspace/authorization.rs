@@ -227,8 +227,30 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
     #[cfg(test)]
     AUTHORIZATION_ANCESTORS.with(|count| count.set(count.get() + 1));
     let known = log::CausalClock::before(connection, network, event)?;
-    let mut graph = graph_at(connection, network, Some(&known))?;
-    let projected = read_graph(connection, network)?;
+    #[cfg(test)]
+    let use_fast_path =
+        !log::test_metrics::legacy() && known.covers_workspace_events(connection, network)?;
+    #[cfg(not(test))]
+    let use_fast_path = known.covers_workspace_events(connection, network)?;
+    if use_fast_path {
+        return super::query::with_projected_graph(connection, network, |projected| {
+            authorize_event_with_graphs(connection, network, event, &known, projected, projected)
+        });
+    }
+    let graph = graph_at(connection, network, Some(&known))?;
+    super::query::with_projected_graph(connection, network, |projected| {
+        authorize_event_with_graphs(connection, network, event, &known, &graph, projected)
+    })
+}
+
+fn authorize_event_with_graphs(
+    connection: &Connection,
+    network: &str,
+    event: &Event,
+    known: &log::CausalClock,
+    graph: &Graph,
+    projected: &Graph,
+) -> Result<()> {
     match &event.body {
         EventBody::InputPosted { message_id, .. } => {
             if let Some(existing) = graph
@@ -777,7 +799,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                 | WorkspaceCommand::AssignmentProgress { .. } => {}
             }
             // Use the same reducer that records this command during projection.
-            graph.apply_command(
+            graph.validate_command_dry_run(
                 "pending",
                 event,
                 command,
