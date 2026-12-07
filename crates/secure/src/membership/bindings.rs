@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use wasm_bindgen::prelude::*;
 
 const VERIFY_CACHE_LIMIT: usize = 8;
+const VERIFY_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 struct CachedVerification {
     expected_network: String,
@@ -23,6 +24,12 @@ struct CachedVerification {
     epochs: Arc<Vec<Epoch>>,
     valid_from_ms: u64,
     valid_until_ms: Option<u64>,
+}
+
+impl CachedVerification {
+    fn approx_bytes(&self) -> usize {
+        self.expected_network.len() + self.state_json.len() + self.view_json.len()
+    }
 }
 
 static VERIFY_CACHE: LazyLock<Mutex<VecDeque<CachedVerification>>> =
@@ -111,13 +118,23 @@ pub fn verify_membership(
         let state = Arc::new(state);
         let view = Arc::new(view);
         let epochs = Arc::new(epochs);
-        if let Ok(mut cache) = VERIFY_CACHE.lock() {
+        let entry_bytes = expected_network.len() + state_json.len() + view_json.len();
+        if entry_bytes <= VERIFY_CACHE_MAX_BYTES
+            && let Ok(mut cache) = VERIFY_CACHE.lock()
+        {
             if let Some(position) = cache.iter().position(|entry| {
                 entry.expected_network == expected_network && entry.state_json == state_json
             }) {
                 cache.remove(position);
-            } else if cache.len() >= VERIFY_CACHE_LIMIT {
-                cache.pop_front();
+            }
+            let mut cached_bytes: usize = cache.iter().map(CachedVerification::approx_bytes).sum();
+            while cache.len() >= VERIFY_CACHE_LIMIT
+                || cached_bytes + entry_bytes > VERIFY_CACHE_MAX_BYTES
+            {
+                let Some(evicted) = cache.pop_front() else {
+                    break;
+                };
+                cached_bytes = cached_bytes.saturating_sub(evicted.approx_bytes());
             }
             cache.push_back(CachedVerification {
                 expected_network: expected_network.to_owned(),
