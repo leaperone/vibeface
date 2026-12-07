@@ -12,6 +12,15 @@ export type Frame = {
   ringOpacity: number; grey: number; dx: number; dy: number; rotate: number; scale: number; dots: number[]
 }
 
+const ZERO_DOTS: number[] = [0, 0, 0]
+
+function radiiChanged(next: number[], prev: number[]): boolean {
+  if (next === prev) return false
+  if (next.length !== prev.length) return true
+  for (let i = 0; i < next.length; i++) if (next[i] !== prev[i]) return true
+  return false
+}
+
 /**
  * A face's clock. A mood change blends from the pose on screen over 420 ms, easing out; `frame(null)` draws the still pose
  * and ends any blend. Each id starts at its own phase so a list of faces does not blink in step.
@@ -22,7 +31,9 @@ export function faceMotion(botId: string, mood: Mood, avatar?: Avatar | null) {
   for (const c of botId) offset = (offset * 31 + c.charCodeAt(0)) >>> 0
   offset %= 10000
   let shown = mood, from: Pose | null = null, start = -1, last: Pose | null = null
-  let radii: number[] = [], body = '', ring = ''
+  let radii: number[] = [], ringRadii: number[] = [], body = '', ring = ''
+  let left = '', right = ''
+  let lastOpen = Number.NaN, lastGazeX = Number.NaN, lastGazeY = Number.NaN, lastSquint = Number.NaN
   return {
     follow(next: Mood) {
       if (next === shown) return
@@ -41,15 +52,22 @@ export function faceMotion(botId: string, mood: Mood, avatar?: Avatar | null) {
       } else from = null
       last = p
       // Idle, waiting and asleep keep the outline still, so its path is rebuilt only when a radius moved.
-      if (p.radii.some((r, i) => r !== radii[i])) {
+      if (radiiChanged(p.radii, radii)) {
         radii = p.radii
         body = outlinePath(radii, 50, 50, BODY)
+      }
+      if (p.ring > 0 && radiiChanged(radii, ringRadii)) {
+        ringRadii = radii
         ring = outlinePath(radii, 50, 50, HALO.r)
       }
-      const [left, right] = eyePaths(face, p)
+      if (p.open !== lastOpen || p.gazeX !== lastGazeX || p.gazeY !== lastGazeY || p.squint !== lastSquint) {
+        lastOpen = p.open; lastGazeX = p.gazeX; lastGazeY = p.gazeY; lastSquint = p.squint
+        ;[left, right] = eyePaths(face, p)
+      }
+      const dots = p.dots > 0 ? thinkingDots(p, t).map((dot) => dot.opacity) : ZERO_DOTS
       return {
-        body, ring, left, right, ringOpacity: p.ring, grey: Math.min(1, Math.max(0, (1 - p.saturation) / (1 - ASLEEP))),
-        dx: p.dx, dy: p.dy, rotate: p.rotate, scale: p.scale, dots: thinkingDots(p, t).map((dot) => dot.opacity),
+        body, ring: p.ring > 0 ? ring : '', left, right, ringOpacity: p.ring, grey: Math.min(1, Math.max(0, (1 - p.saturation) / (1 - ASLEEP))),
+        dx: p.dx, dy: p.dy, rotate: p.rotate, scale: p.scale, dots,
       }
     },
   }
