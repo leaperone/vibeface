@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{
         Disableable, Sizable,
         button::{Button, ButtonVariants},
-        input::Input,
+        input::{Input, InputState},
         switch::Switch,
     },
     prelude::FluentBuilder,
@@ -72,7 +72,7 @@ fn provider_from_name(name: &str) -> Option<Provider> {
         .find(|provider| provider_name(provider) == name)
 }
 
-fn provider_wire_id(provider: &Provider) -> &'static str {
+pub(crate) fn provider_wire_id(provider: &Provider) -> &'static str {
     match provider {
         Provider::Codex => "codex",
         Provider::Cursor => "cursor",
@@ -124,6 +124,30 @@ fn provider_status_label_with_issue(status: &str, issue: Option<&str>) -> &'stat
         ("needs_setup", Some("sign_in_required")) => "需登录",
         _ => provider_status_label(status),
     }
+}
+
+fn parse_endpoint_protocol(value: &str) -> Option<vibeface_client::OpencodeProtocol> {
+    Some(match value {
+        "anthropic" => vibeface_client::OpencodeProtocol::Anthropic,
+        "openai" => vibeface_client::OpencodeProtocol::Openai,
+        "openai_compatible" => vibeface_client::OpencodeProtocol::OpenaiCompatible,
+        _ => return None,
+    })
+}
+
+fn endpoint_protocol_string(
+    endpoint: Option<&AiEndpointState>,
+    selected: Option<&vibeface_client::OpencodeProtocol>,
+) -> String {
+    selected
+        .map(|protocol| match protocol {
+            vibeface_client::OpencodeProtocol::Anthropic => "anthropic",
+            vibeface_client::OpencodeProtocol::Openai => "openai",
+            vibeface_client::OpencodeProtocol::OpenaiCompatible => "openai_compatible",
+        })
+        .or_else(|| endpoint.map(|endpoint| endpoint.protocol.as_str()))
+        .unwrap_or("openai_compatible")
+        .to_owned()
 }
 
 pub fn effort_label(effort: Option<&str>) -> String {
@@ -275,16 +299,24 @@ pub struct AiSettingsState {
     /// Unsaved Codex App Server mode picked in 高级设置 ("system" or "spawn").
     pub app_server_draft: Option<String>,
     pub backup_drafts: Vec<vibeface_client::BackupModel>,
+    pub backup_draft_ids: Vec<u64>,
+    pub next_backup_draft_id: u64,
 }
 
 impl AiSettingsState {
     pub fn reconcile(&mut self, settings: vibeface_client::NodeSettings) {
         self.roots = settings.roots.clone();
-        self.multi_tool = settings
-            .manager
-            .as_ref()
-            .is_some_and(|manager| !manager.backup.candidates.is_empty());
+        let execution_providers = self.providers.iter().filter(|item| item.execution).count();
+        self.multi_tool = settings.manager.as_ref().is_some_and(|manager| {
+            !manager.backup.candidates.is_empty()
+                || execution_providers > 1
+                || self
+                    .providers
+                    .iter()
+                    .any(|item| item.execution && item.provider != provider_name(&manager.provider))
+        }) || settings.manager.is_none() && execution_providers > 0;
         self.backup_drafts.clear();
+        self.backup_draft_ids.clear();
         self.settings = Some(settings);
         self.needs_read = false;
         self.error = None;
@@ -396,33 +428,36 @@ impl AiSettingsState {
                         .collect()
                 })
                 .unwrap_or_default();
-            state.endpoint = value.get("endpoint").map(|endpoint| AiEndpointState {
-                protocol: endpoint
-                    .get("protocol")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                base_url: endpoint
-                    .get("base_url")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                models: endpoint
-                    .get("models")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                has_api_key: endpoint
-                    .get("has_api_key")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-            });
+            state.endpoint = value
+                .get("endpoint")
+                .filter(|endpoint| endpoint.is_object())
+                .map(|endpoint| AiEndpointState {
+                    protocol: endpoint
+                        .get("protocol")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    base_url: endpoint
+                        .get("base_url")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    models: endpoint
+                        .get("models")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    has_api_key: endpoint
+                        .get("has_api_key")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                });
         } else if let Some(models) = value.get("models").and_then(serde_json::Value::as_array) {
             state.models = models
                 .iter()
@@ -599,9 +634,22 @@ impl Desktop {
                                     if typed == model {
                                         return;
                                     }
-                                    let Some(next) =
-                                        manager_after_model_pick(manager, &typed, false)
-                                    else {
+                                    let provider_controlled = this
+                                        .ai_settings
+                                        .providers
+                                        .iter()
+                                        .find(|state| {
+                                            state.provider == provider_name(&manager.provider)
+                                        })
+                                        .and_then(|state| {
+                                            state.models.iter().find(|model| model.id == typed)
+                                        })
+                                        .is_some_and(|model| model.provider_controlled);
+                                    let Some(next) = manager_after_model_pick(
+                                        manager,
+                                        &typed,
+                                        provider_controlled,
+                                    ) else {
                                         return;
                                     };
                                     this.send(
@@ -680,11 +728,20 @@ impl Desktop {
                         effort_label(effort.as_deref()),
                         Command::AiNodeSettings(vibeface_client::NodeSettings {
                             roots: settings.roots.clone(),
-                            manager: Some(next),
+                            manager: Some(next.clone()),
                         }),
                         cx,
                     )
-                    .disabled(unchanged || cursor_without_model),
+                    .disabled(
+                        self.pending_action
+                            || !Command::AiNodeSettings(vibeface_client::NodeSettings {
+                                roots: settings.roots.clone(),
+                                manager: Some(next.clone()),
+                            })
+                            .available(&self.snapshot)
+                            || unchanged
+                            || cursor_without_model,
+                    ),
                 );
             }
         }
@@ -709,7 +766,6 @@ impl Desktop {
                         cx.notify();
                     })),
             )
-            .child(self.ask("ai-simplify", "确认", Command::AiSimplify, cx))
             .child(self.ask("ai-disable", "停用", Command::AiDisable, cx));
         div()
             .flex()
@@ -784,25 +840,27 @@ impl Desktop {
                         ))
                         .label(provider_name(&option))
                         .w_auto()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if current_provider == provider_name(&option) {
-                                return;
-                            }
-                            let policy = next.backup.clone();
-                            if let Err(error) = validate_backup_policy(&policy) {
-                                this.ai_settings.backup_error = Some(error.into());
-                                cx.notify();
-                                return;
-                            }
-                            this.ai_settings.backup_error = None;
-                            this.send(
-                                Command::AiNodeSettings(vibeface_client::NodeSettings {
-                                    roots: roots.clone(),
-                                    manager: Some(next.clone()),
-                                }),
-                                cx,
-                            );
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, _window, cx| {
+                                if current_provider == provider_name(&option) {
+                                    return;
+                                }
+                                let policy = next.backup.clone();
+                                if let Err(error) = validate_backup_policy(&policy) {
+                                    this.ai_settings.backup_error = Some(error.into());
+                                    cx.notify();
+                                    return;
+                                }
+                                this.ai_settings.backup_error = None;
+                                this.send(
+                                    Command::AiNodeSettings(vibeface_client::NodeSettings {
+                                        roots: roots.clone(),
+                                        manager: Some(next.clone()),
+                                    }),
+                                    cx,
+                                );
+                            },
+                        )),
                     );
                 }
                 let mut effort_buttons = div().flex().flex_wrap().gap_2().child("思考深度");
@@ -884,7 +942,7 @@ impl Desktop {
                     Button::new(format!("ai-backup-remove-{index}"))
                         .label("移除")
                         .w_auto()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             let mut next = next.clone();
                             if next.backup.candidates.is_empty() {
                                 next.backup.automatic = false;
@@ -901,6 +959,19 @@ impl Desktop {
                                 }),
                                 cx,
                             );
+                            for position in
+                                index..this.ai_backup_model_inputs.len().saturating_sub(1)
+                            {
+                                let value = this
+                                    .ai_backup_model_inputs
+                                    .get(position + 1)
+                                    .map(|input| input.read(cx).value().to_owned())
+                                    .unwrap_or_default();
+                                if let Some(input) = this.ai_backup_model_inputs.get(position) {
+                                    input
+                                        .update(cx, |input, cx| input.set_value(value, window, cx));
+                                }
+                            }
                         })),
                 );
                 let _ = (provider, model_value);
@@ -909,12 +980,17 @@ impl Desktop {
             // New backup rows stay local until their explicit 保存 action.  Saving merges
             // the draft into the manager read from the device; discarding only removes the
             // local draft and never sends a settings command.
-            let saved_count = manager.backup.candidates.len();
-            for (draft_index, draft) in self.ai_settings.backup_drafts.iter().enumerate() {
-                let input_index = saved_count + draft_index;
-                let Some(input) = self.ai_backup_model_inputs.get(input_index) else {
+            for (draft_index, (draft_id, draft)) in self
+                .ai_settings
+                .backup_draft_ids
+                .iter()
+                .zip(self.ai_settings.backup_drafts.iter())
+                .enumerate()
+            {
+                let Some(input) = self.ai_backup_draft_inputs.get(draft_id) else {
                     continue;
                 };
+                let draft_id = *draft_id;
                 let draft_provider = draft.provider.clone();
                 let draft_effort = draft.reasoning_effort.clone();
                 let mut provider_buttons = div().flex().flex_wrap().gap_2();
@@ -929,8 +1005,15 @@ impl Desktop {
                         .label(provider_name(&option))
                         .w_auto()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(draft) = this.ai_settings.backup_drafts.get_mut(draft_index)
-                            {
+                            let Some(position) = this
+                                .ai_settings
+                                .backup_draft_ids
+                                .iter()
+                                .position(|id| *id == draft_id)
+                            else {
+                                return;
+                            };
+                            if let Some(draft) = this.ai_settings.backup_drafts.get_mut(position) {
                                 draft.provider = option_for_click.clone();
                                 draft.reasoning_effort = None;
                                 cx.notify();
@@ -948,8 +1031,16 @@ impl Desktop {
                             .label(effort_label(Some(effort)))
                             .w_auto()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(position) = this
+                                    .ai_settings
+                                    .backup_draft_ids
+                                    .iter()
+                                    .position(|id| *id == draft_id)
+                                else {
+                                    return;
+                                };
                                 if let Some(draft) =
-                                    this.ai_settings.backup_drafts.get_mut(draft_index)
+                                    this.ai_settings.backup_drafts.get_mut(position)
                                 {
                                     draft.reasoning_effort = Some(effort_for_click.clone());
                                     cx.notify();
@@ -979,11 +1070,18 @@ impl Desktop {
                         this.send(Command::AiBackupSave(candidate.clone()), cx);
                     }));
                 let discard = Button::new(format!("ai-backup-draft-discard-{draft_index}"))
-                    .label("丢弃")
+                    .label("移除")
                     .w_auto()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if draft_index < this.ai_settings.backup_drafts.len() {
-                            this.ai_settings.backup_drafts.remove(draft_index);
+                        if let Some(position) = this
+                            .ai_settings
+                            .backup_draft_ids
+                            .iter()
+                            .position(|id| *id == draft_id)
+                        {
+                            this.ai_settings.backup_drafts.remove(position);
+                            this.ai_settings.backup_draft_ids.remove(position);
+                            this.ai_backup_draft_inputs.remove(&draft_id);
                             cx.notify();
                         }
                     }));
@@ -992,7 +1090,7 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(format!("备用 AI 草稿 {}", draft_index + 1))
+                        .child(format!("备用 AI {}", draft_index + 1))
                         .child(provider_buttons)
                         .child(effort_buttons)
                         .child(
@@ -1002,7 +1100,7 @@ impl Desktop {
                                 .gap_2()
                                 .child(
                                     Input::new(input)
-                                        .aria_label(format!("备用模型草稿 {}", draft_index + 1)),
+                                        .aria_label(format!("备用模型 {}", draft_index + 1)),
                                 )
                                 .child(save)
                                 .child(discard),
@@ -1037,6 +1135,13 @@ impl Desktop {
                                     .as_ref()
                                     .and_then(|s| s.manager.as_ref())
                                     .map_or(0, |m| m.backup.candidates.len());
+                            let draft_id = this.ai_settings.next_backup_draft_id;
+                            this.ai_settings.next_backup_draft_id += 1;
+                            this.ai_settings.backup_draft_ids.push(draft_id);
+                            this.ai_backup_draft_inputs.insert(
+                                draft_id,
+                                cx.new(|cx| InputState::new(window, cx).placeholder("模型名称")),
+                            );
                             this.ai_settings
                                 .backup_drafts
                                 .push(vibeface_client::BackupModel {
@@ -1122,8 +1227,7 @@ impl Desktop {
                     Button::new(format!("{id}-detail"))
                         .label("配置")
                         .w_auto()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.seed_ai_tool_inputs(&detail_provider, window, cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.ai_settings.select_tool(detail_provider.clone(), false);
                             this.send(
                                 Command::AiOpenTool {
@@ -1242,13 +1346,14 @@ impl Desktop {
                             Button::new("ai-detail-close")
                                 .label("关闭")
                                 .small()
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_ai_detail_inputs(window, cx);
                                     this.ai_settings.close_tool();
                                     cx.notify();
                                 })),
                         ),
                 )
-                .child(self.row("状态", status))
+                .child(self.row("模型可用性", status))
                 .children(provider_id.clone().and_then(|provider_id| {
                     let manager_provider = self
                         .ai_settings
@@ -1262,24 +1367,37 @@ impl Desktop {
                         None
                     } else {
                         self.ai_settings.settings.as_ref().map(|settings| {
-                            let mut manager = settings.manager.clone().unwrap_or(ManagerSettings {
-                                provider: provider_id.clone(),
-                                workspace: PathBuf::from("."),
-                                model: String::new(),
-                                reasoning_effort: None,
-                                backup: BackupPolicy::default(),
-                            });
-                            manager.provider = provider_id.clone();
-                            self.button(
-                                "ai-set-primary",
-                                "设为主力",
-                                Command::AiNodeSettings(vibeface_client::NodeSettings {
-                                    roots: settings.roots.clone(),
-                                    manager: Some(manager),
-                                }),
-                                cx,
-                            )
-                            .primary()
+                            if let Some(mut manager) = settings.manager.clone() {
+                                manager.provider = provider_id.clone();
+                                manager.model.clear();
+                                manager.reasoning_effort = None;
+                                self.button(
+                                    "ai-set-primary",
+                                    "设为主力",
+                                    Command::AiNodeSettings(vibeface_client::NodeSettings {
+                                        roots: settings.roots.clone(),
+                                        manager: Some(manager),
+                                    }),
+                                    cx,
+                                ).primary().disabled(matches!(provider_id, Provider::Cursor) && state.models.is_empty())
+                            } else {
+                                self.button(
+                                    "ai-set-primary",
+                                    "设为主力",
+                                    Command::AiProviderSettings(vibeface_client::ProviderSettings {
+                                        provider: provider_id.clone(),
+                                        bot: Some(true),
+                                        execution: (!self.ai_settings.multi_tool).then_some(true),
+                                        execution_model: None,
+                                        bin: None,
+                                        app_server: None,
+                                        opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep,
+                                        connect_local: false,
+                                        env: BTreeMap::new(),
+                                    }),
+                                    cx,
+                                ).primary().disabled(matches!(provider_id, Provider::Cursor) && state.models.is_empty())
+                            }
                         })
                     }
                 }))
@@ -1307,7 +1425,7 @@ impl Desktop {
                 }))
                 .child(self.row(
                     "密钥",
-                    if state.env.is_empty() { "" } else { "已配置" },
+                    if state.env.is_empty() { "" } else { "已保存" },
                 ))
                 .children(state.env.iter().enumerate().filter(|(_, row)| row.name != "CODEX_HOME" && can_set_provider_environment(&provider_id.clone().unwrap_or(Provider::Codex), &row.name)).map(|(index, row)| {
                     let provider = provider_id.clone().unwrap_or(Provider::Codex);
@@ -1321,15 +1439,18 @@ impl Desktop {
                         let save_provider = provider.clone();
                         actions = actions
                             .child(Input::new(input).aria_label(format!("{key} 的值")))
-                            .child(Button::new(format!("ai-secret-save-{index}")).label("保存").w_auto().on_click(cx.listener(move |this, _, _, cx| {
+                            .child(Button::new(format!("ai-secret-save-{index}")).label("保存").w_auto().on_click(cx.listener(move |this, _, window, cx| {
                                 let value = this.ai_secret_inputs.get(index).map(|input| input.read(cx).value().to_owned()).unwrap_or_default();
                                 if value.is_empty() { return; }
                                 let mut env = BTreeMap::new();
                                 env.insert(save_key.clone(), Some(value.to_string()));
-                                this.send(Command::AiProviderSettings(vibeface_client::ProviderSettings {
+                                    this.send(Command::AiProviderSettings(vibeface_client::ProviderSettings {
                                     provider: save_provider.clone(), bot: None, execution: None, execution_model: None, bin: None, app_server: None,
                                     opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep, connect_local: false, env,
                                 }), cx);
+                                if let Some(input) = this.ai_secret_inputs.get(index) {
+                                    input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                                }
                             })));
                         if set {
                             let remove_key = key.clone();
@@ -1366,7 +1487,7 @@ impl Desktop {
                             "自动",
                             Command::AiProviderSettings(auto),
                             cx,
-                        ));
+                        ).disabled(state.execution_model.is_empty()));
                         if !state.execution_model.is_empty()
                             && !state.models.iter().any(|model| model.id == state.execution_model)
                         {
@@ -1379,10 +1500,10 @@ impl Desktop {
                             };
                             models = models.child(self.button(
                                 format!("ai-execution-model-{model_id}"),
-                                model_id,
+                                model_id.clone(),
                                 Command::AiProviderSettings(settings),
                                 cx,
-                            ).primary());
+                            ).primary().disabled(state.execution_model == model_id));
                         }
                         for model in &state.models {
                             let settings = vibeface_client::ProviderSettings {
@@ -1401,7 +1522,7 @@ impl Desktop {
                                 model.name.clone(),
                                 Command::AiProviderSettings(settings),
                                 cx,
-                            ));
+                            ).disabled(state.execution_model == model.id));
                         }
                         models = models.child(
                             Button::new("ai-execution-manual")
@@ -1432,6 +1553,8 @@ impl Desktop {
                                         cx.listener(move |this, _, window, cx| {
                                             let typed = this.ai_execution_input.read(cx).value().trim().to_owned();
                                             if typed.is_empty() { return; }
+                                            let current = this.ai_settings.providers.iter().find(|state| state.provider == provider_name(&execution_provider)).map(|state| state.execution_model.as_str()).unwrap_or_default();
+                                            if typed == current { return; }
                                             let settings = vibeface_client::ProviderSettings {
                                                 provider: execution_provider.clone(),
                                                 bot: None,
@@ -1463,7 +1586,11 @@ impl Desktop {
                     let endpoint = state.endpoint.clone();
                     let save_provider = provider_id.clone();
                     let delete_provider = provider_id.clone();
-                    let protocol = endpoint.as_ref().map(|endpoint| endpoint.protocol.clone()).unwrap_or_else(|| "openai_compatible".into());
+                    let protocol = self.ai_settings.endpoint_protocol.as_ref().map(|protocol| match protocol {
+                        vibeface_client::OpencodeProtocol::Anthropic => "anthropic",
+                        vibeface_client::OpencodeProtocol::Openai => "openai",
+                        vibeface_client::OpencodeProtocol::OpenaiCompatible => "openai_compatible",
+                    }).map(str::to_owned).or_else(|| endpoint.as_ref().map(|endpoint| endpoint.protocol.clone())).unwrap_or_else(|| "openai_compatible".into());
                     let mut protocols = div().flex().flex_wrap().gap_2().child("协议");
                     for (value, label) in [("openai_compatible", "OpenAI 兼容"), ("anthropic", "Anthropic"), ("openai", "OpenAI")] {
                         let selected = protocol == value;
@@ -1484,15 +1611,16 @@ impl Desktop {
                         .child(Input::new(&self.ai_endpoint_models_input).aria_label("可用模型（每行或逗号分隔）"))
                         .child(format!("模型名填 custom/{}", "<模型名>"))
                         .child(div().flex().gap_2()
-                            .child(Button::new("ai-opencode-save").label("保存").w_auto().on_click(cx.listener(move |this, _, _, cx| {
+                            .child(Button::new("ai-opencode-save").label("保存").w_auto().on_click(cx.listener({ let endpoint = endpoint.clone(); move |this, _, window, cx| {
                                 let base_url = this.ai_endpoint_url_input.read(cx).value().trim().to_owned();
                                 let models = this.ai_endpoint_models_input.read(cx).value().split([',', '，', '\n']).map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned).collect::<Vec<_>>();
                                 if base_url.is_empty() || models.is_empty() { return; }
-                                let protocol = this.ai_settings.endpoint_protocol.clone().unwrap_or(vibeface_client::OpencodeProtocol::OpenaiCompatible);
+                                let protocol = this.ai_settings.endpoint_protocol.clone().or_else(|| endpoint.as_ref().and_then(|value| parse_endpoint_protocol(&value.protocol))).unwrap_or(vibeface_client::OpencodeProtocol::OpenaiCompatible);
                                 let api_key = this.ai_endpoint_key_input.read(cx).value().trim().to_owned();
                                 let endpoint = vibeface_client::OpencodeEndpoint { protocol, base_url, models, api_key: if api_key.is_empty() { vibeface_client::SecretChange::Keep } else { vibeface_client::SecretChange::Set(api_key) } };
                                 this.send(Command::AiProviderSettings(vibeface_client::ProviderSettings { provider: save_provider.clone(), bot: None, execution: None, execution_model: None, bin: None, app_server: None, opencode_endpoint: vibeface_client::OpencodeEndpointChange::Set(endpoint), connect_local: false, env: BTreeMap::new() }), cx);
-                            })))
+                                this.ai_endpoint_key_input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                            }})))
                             .children(endpoint.map(|_| Button::new("ai-opencode-delete").label("删除").w_auto().on_click(cx.listener(move |this, _, _, cx| {
                                 this.send(Command::AiProviderSettings(vibeface_client::ProviderSettings { provider: delete_provider.clone(), bot: None, execution: None, execution_model: None, bin: None, app_server: None, opencode_endpoint: vibeface_client::OpencodeEndpointChange::Clear, connect_local: false, env: BTreeMap::new() }), cx);
                             }))))
@@ -1531,7 +1659,13 @@ impl Desktop {
                                 "ai-opencode-endpoint-editor",
                                 "自定义模型服务",
                                 Editor::OpencodeEndpoint,
-                                BTreeMap::new(),
+                                BTreeMap::from([
+                                    ("protocol", endpoint_protocol_string(state.endpoint.as_ref(), self.ai_settings.endpoint_protocol.as_ref())),
+                                    ("base_url", state.endpoint.as_ref().map(|endpoint| endpoint.base_url.clone()).unwrap_or_default()),
+                                    ("models", state.endpoint.as_ref().map(|endpoint| endpoint.models.join("\n")).unwrap_or_default()),
+                                    ("_endpoint_configured", state.endpoint.is_some().to_string()),
+                                    ("_endpoint_has_api_key", state.endpoint.as_ref().is_some_and(|endpoint| endpoint.has_api_key).to_string()),
+                                ]),
                                 cx,
                             )
                         }),
@@ -1593,7 +1727,12 @@ impl Desktop {
                 .label(provider_name(&provider))
                 .w_auto()
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if selected || !can_select_cursor {
+                    if selected {
+                        return;
+                    }
+                    if !can_select_cursor {
+                        this.ai_settings.error = Some("模型列表暂不可用，可手填模型名。".into());
+                        cx.notify();
                         return;
                     }
                     if let Some(manager) = next.clone() {
@@ -1650,7 +1789,13 @@ impl Desktop {
                     let selected = manager.model == id;
                     let provider_controlled = catalog
                         .iter()
-                        .find(|model| model.id == id)
+                        .find(|model| {
+                            if id.is_empty() {
+                                model.default
+                            } else {
+                                model.id == id
+                            }
+                        })
                         .is_some_and(|model| model.provider_controlled);
                     let next = manager_after_model_pick(manager, &id, provider_controlled);
                     let roots = current.roots.clone();
@@ -1670,7 +1815,7 @@ impl Desktop {
                         this.send(
                             Command::AiNodeSettings(vibeface_client::NodeSettings {
                                 roots: roots.clone(),
-                                manager: Some(next),
+                                manager: Some(next.clone()),
                             }),
                             cx,
                         );
@@ -1901,8 +2046,8 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::{
-        manager_after_model_pick, provider_status_label, provider_status_label_with_issue,
-        validate_backup_policy,
+        AiSettingsState, manager_after_model_pick, provider_status_label,
+        provider_status_label_with_issue, provider_wire_id, validate_backup_policy,
     };
     use std::path::PathBuf;
     use vibeface_client::{BackupModel, BackupPolicy, ManagerSettings, Provider};
@@ -1964,6 +2109,48 @@ mod tests {
                 .reasoning_effort,
             None
         );
+    }
+
+    #[test]
+    fn primary_switch_resets_model_and_effort() {
+        let value = manager(Provider::Codex, "old");
+        let next = manager_after_model_pick(&value, "new", true).unwrap();
+        assert_eq!(next.reasoning_effort, None);
+        assert_eq!(provider_wire_id(&Provider::Claude), "claude");
+    }
+
+    #[test]
+    fn endpoint_null_is_not_configured() {
+        let mut state = AiSettingsState::default();
+        state.apply_provider_read(
+            Provider::Opencode,
+            true,
+            &serde_json::json!({"endpoint": null}),
+        );
+        assert!(state.providers[0].endpoint.is_none());
+    }
+
+    #[test]
+    fn backup_draft_ids_are_stable_across_removal() {
+        let mut state = AiSettingsState {
+            backup_draft_ids: vec![4, 9],
+            backup_drafts: vec![
+                BackupModel {
+                    provider: Provider::Codex,
+                    model: "a".into(),
+                    reasoning_effort: None,
+                },
+                BackupModel {
+                    provider: Provider::Codex,
+                    model: "b".into(),
+                    reasoning_effort: None,
+                },
+            ],
+            ..Default::default()
+        };
+        state.backup_draft_ids.remove(0);
+        state.backup_drafts.remove(0);
+        assert_eq!(state.backup_draft_ids, vec![9]);
     }
 
     #[test]

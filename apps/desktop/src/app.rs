@@ -91,6 +91,8 @@ pub struct Desktop {
     pub ai_env_value_input: Entity<InputState>,
     pub ai_secret_inputs: Vec<Entity<InputState>>,
     pub ai_backup_model_inputs: Vec<Entity<InputState>>,
+    pub ai_backup_draft_inputs: BTreeMap<u64, Entity<InputState>>,
+    pub ai_backup_draft_next_id: u64,
     pub log_view: crate::views::log_entries::LogViewState,
     pub form: Option<Form>,
     _form_events: Vec<Subscription>,
@@ -144,10 +146,8 @@ pub struct Desktop {
     a11y_row_seq: std::cell::Cell<usize>,
 }
 impl Desktop {
-    pub(crate) fn clear_ai_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reset_ai_detail_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let inputs = [
-            &self.ai_root_input,
-            &self.ai_model_input,
             &self.ai_execution_input,
             &self.ai_workspace_input,
             &self.ai_bin_input,
@@ -161,11 +161,7 @@ impl Desktop {
         for input in inputs {
             input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
         }
-        for input in self
-            .ai_secret_inputs
-            .iter()
-            .chain(self.ai_backup_model_inputs.iter())
-        {
+        for input in &self.ai_secret_inputs {
             input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
         }
     }
@@ -176,7 +172,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.clear_ai_inputs(window, cx);
+        self.reset_ai_detail_inputs(window, cx);
         let name = crate::views::ai_settings::provider_name(provider);
         let Some(state) = self
             .ai_settings
@@ -187,6 +183,18 @@ impl Desktop {
         else {
             return;
         };
+        self.ai_settings.endpoint_protocol =
+            state
+                .endpoint
+                .as_ref()
+                .and_then(|endpoint| match endpoint.protocol.as_str() {
+                    "anthropic" => Some(vibeface_client::OpencodeProtocol::Anthropic),
+                    "openai" => Some(vibeface_client::OpencodeProtocol::Openai),
+                    "openai_compatible" => {
+                        Some(vibeface_client::OpencodeProtocol::OpenaiCompatible)
+                    }
+                    _ => None,
+                });
         let set = |input: &Entity<InputState>,
                    value: String,
                    window: &mut Window,
@@ -272,13 +280,7 @@ impl Desktop {
         let ai_backup_model_inputs = (0..5).map(|_| ai_input("模型名称")).collect();
         drop(ai_input);
         let ai_secret_inputs = (0..12)
-            .map(|_| {
-                cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("密钥值")
-                        .masked(true)
-                })
-            })
+            .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("密钥").masked(true)))
             .collect();
         let ai_endpoint_key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -411,6 +413,8 @@ impl Desktop {
             ai_env_value_input,
             ai_secret_inputs,
             ai_backup_model_inputs,
+            ai_backup_draft_inputs: BTreeMap::new(),
+            ai_backup_draft_next_id: 0,
             log_view,
             form: None,
             _form_events: Vec::new(),
@@ -911,6 +915,7 @@ impl Desktop {
             Event::AiSettingsRead(settings) => {
                 self.sync_ai_backup_inputs(&settings, window, cx);
                 self.ai_settings.reconcile(settings);
+                self.ai_backup_draft_inputs.clear();
                 self.pending_action = false;
                 self.notice_is_error = false;
             }
@@ -920,7 +925,7 @@ impl Desktop {
                 self.pending_action = false;
             }
             Event::AiToolClosed => {
-                self.clear_ai_inputs(window, cx);
+                self.reset_ai_detail_inputs(window, cx);
                 self.ai_settings.close_tool();
                 self.pending_action = false;
             }

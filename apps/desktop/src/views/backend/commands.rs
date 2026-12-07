@@ -1397,21 +1397,11 @@ impl Backend {
                 Ok(())
             }),
             Command::AiNodeSettings(settings) => Box::pin(async move {
-                let current = self.read_node(ReadRequest::NodeSettings).await?;
-                let mut settings = settings;
-                if settings.roots.is_empty() {
-                    settings.roots = serde_json::from_value(
-                        current
-                            .get("settings")
-                            .and_then(|value| value.get("roots"))
-                            .cloned()
-                            .unwrap_or_else(|| serde_json::json!([])),
-                    )?;
-                }
+                let settings = settings;
                 if let Some(manager) = settings.manager.as_ref() {
                     ensure!(
                         manager.workspace.as_os_str() != ".",
-                        "Bot 运行目录尚未读取，暂不能保存"
+                        "上次修改结果未确认，重新读取后再试。"
                     );
                 }
                 self.submit(Action::NodeSettings(settings)).await?;
@@ -1469,7 +1459,12 @@ impl Backend {
                         && endpoint_matches
                         && settings.bot.is_none()
                         && settings.execution.is_none()
-                        && settings.execution_model.is_none()
+                        && settings.execution_model.as_ref().is_none_or(|model| {
+                            current_provider
+                                .and_then(|row| row.get("execution_model"))
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|current| current == model)
+                        })
                         && settings.env.is_empty()
                 });
                 if unchanged {
@@ -1546,7 +1541,7 @@ impl Backend {
                     .cloned()
                     .map(serde_json::from_value::<vibeface_client::ManagerSettings>)
                     .transpose()?
-                    .context("Bot 设置尚未读取，不能保存备用策略")?;
+                    .context("上次修改结果未确认，重新读取后再试。")?;
                 manager.backup.candidates.push(candidate);
                 crate::views::ai_settings::validate_backup_policy(&manager.backup)
                     .map_err(anyhow::Error::msg)?;
@@ -1587,7 +1582,7 @@ impl Backend {
                     .unwrap_or_default();
                 let keep = manager
                     .as_ref()
-                    .map(|m| crate::views::ai_settings::provider_name(&m.provider).to_owned())
+                    .map(|m| crate::views::ai_settings::provider_wire_id(&m.provider).to_owned())
                     .or_else(|| {
                         providers
                             .iter()
@@ -1696,12 +1691,7 @@ impl Backend {
             }),
             Command::AiTestCodexAppServer => Box::pin(async move {
                 let value = self.read_node(ReadRequest::TestCodexAppServer).await?;
-                let _ = self
-                    .emit(Event::Notice(format!(
-                        "Codex App Server 测试结果：{}",
-                        value
-                    )))
-                    .await;
+                let _ = self.emit(Event::Notice(format!("{}", value))).await;
                 Ok(())
             }),
             Command::ReadLogs { query } => Box::pin(async move {

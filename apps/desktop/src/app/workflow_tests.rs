@@ -2716,6 +2716,9 @@ fn ai_secret_save_reads_dedicated_secret_input(cx: &mut TestAppContext) {
         settings.env.get("CODEX_API_KEY"),
         Some(&Some("secret-value".into()))
     );
+    h.view.read_with(cx, |view, cx| {
+        assert_eq!(view.ai_secret_inputs[0].read(cx).value(), "");
+    });
 }
 
 #[gpui_kit::test]
@@ -2807,7 +2810,8 @@ fn ai_multi_tool_disable_requires_confirmation_before_write(cx: &mut TestAppCont
     let mut snapshot = fixture();
     snapshot.can_configure = true;
     let mut h = open(cx, Route::Node, snapshot);
-    click(&h, cx, "ai-simplify");
+    click(&h, cx, "ai-multi-tool-switch");
+    click(&h, cx, "ai-multi-tool-switch");
     assert!(
         h.commands.try_recv().is_err(),
         "multi-tool change must not write before confirmation"
