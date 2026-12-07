@@ -108,19 +108,118 @@ export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now
 
 /** Keep every delta available to terminal records; only the display waits for a burst. */
 export function progressDisplay(publish: (items: LiveProgress[]) => void) {
-  let items: LiveProgress[] = []
+  let snapshot: LiveProgress[] = []
+  let dirty = false
+  type BufferedItem = {
+    entry: LiveProgress
+    itemChunks: Map<string, string[]>
+    itemOrder: string[]
+    textDirty: boolean
+  }
+  const byKey = new Map<string, BufferedItem>()
+  const keyOrder: string[] = []
   let timer: ReturnType<typeof setTimeout> | null = null
   const cancel = () => { if (timer !== null) clearTimeout(timer); timer = null }
+  const materialize = (): LiveProgress[] => {
+    if (!dirty) return snapshot
+    const out: LiveProgress[] = new Array(keyOrder.length)
+    for (let i = 0; i < keyOrder.length; i += 1) {
+      const buf = byKey.get(keyOrder[i])!
+      if (buf.textDirty) {
+        const items: { item_id: string; text: string }[] = new Array(buf.itemOrder.length)
+        const parts: string[] = new Array(buf.itemOrder.length)
+        for (let j = 0; j < buf.itemOrder.length; j += 1) {
+          const item_id = buf.itemOrder[j]
+          const chunks = buf.itemChunks.get(item_id)!
+          const text = chunks.length === 1 ? chunks[0] : chunks.join('')
+          if (chunks.length > 1) buf.itemChunks.set(item_id, [text])
+          items[j] = { item_id, text }
+          parts[j] = text
+        }
+        buf.entry = { ...buf.entry, items, text: parts.join('\n\n') }
+        buf.textDirty = false
+      }
+      out[i] = buf.entry
+    }
+    snapshot = out
+    dirty = false
+    return out
+  }
+  const syncFrom = (next: LiveProgress[]) => {
+    byKey.clear()
+    keyOrder.length = 0
+    for (const item of next) {
+      const itemChunks = new Map<string, string[]>()
+      const itemOrder: string[] = []
+      for (const part of item.items) {
+        itemChunks.set(part.item_id, [part.text])
+        itemOrder.push(part.item_id)
+      }
+      byKey.set(item.key, { entry: item, itemChunks, itemOrder, textDirty: false })
+      keyOrder.push(item.key)
+    }
+    snapshot = next
+    dirty = false
+  }
   return {
-    read: () => items,
+    read: () => materialize(),
     cancel,
-    replace(next: LiveProgress[]) { cancel(); items = next; publish(items) },
+    replace(next: LiveProgress[]) { cancel(); syncFrom(next); publish(next) },
     push(event: ChangedEvent) {
-      const previous = items
-      items = mergeProgress(items, event)
-      if (items === previous) return false
-      timer ??= setTimeout(() => { timer = null; publish(items) }, 50)
-      return items.some(item => item.needsRefresh && !previous.find(prior => prior.key === item.key)?.needsRefresh)
+      if (event.type === 'resync' || event.type === 'invalidate' || event.type === 'records' || event.type === 'session_digest') return false
+      const key = event.type === 'manager_progress'
+        ? JSON.stringify(['manager', event.conversation_id, event.source_node, event.trigger])
+        : JSON.stringify(['native', event.conversation_id, event.target_node, event.work_id])
+      const current = byKey.get(key)
+      const prevEntry = current?.entry
+      const existing = event.type === 'manager_progress' && prevEntry?.kind === 'manager' && prevEntry.invocation_id !== event.invocation_id ? undefined : prevEntry
+      if (existing && event.sequence <= existing.sequence) return false
+      const hadRefresh = Boolean(prevEntry?.needsRefresh)
+      const gapped = event.sequence > (existing?.sequence ?? 0) + 1
+      const needsRefresh = Boolean(existing?.needsRefresh || gapped)
+      const now = Date.now()
+      const fields: LiveProgressFields = {
+        key, conversation_id: event.conversation_id,
+        sequence: event.sequence, text: existing?.text ?? '', items: existing?.items ?? [],
+        status: existing?.status, tools: gapped ? [] : existing?.tools ?? [], at: now,
+        needsRefresh,
+      }
+      const next: LiveProgress = event.type === 'manager_progress'
+        ? { ...fields, kind: 'manager', trigger: event.trigger, source_node: event.source_node, invocation_id: event.invocation_id }
+        : { ...fields, kind: 'native', work_id: event.work_id, target_node: event.target_node }
+      let buf: BufferedItem
+      if (current && existing) {
+        buf = current
+        buf.entry = next
+      } else {
+        buf = { entry: next, itemChunks: new Map(), itemOrder: [], textDirty: false }
+        if (!current) keyOrder.push(key)
+        byKey.set(key, buf)
+      }
+      const progress = event.progress
+      if (progress.type === 'text_snapshot' || progress.type === 'text_delta') {
+        const item_id = progress.item_id ?? 'message'
+        const chunks = buf.itemChunks.get(item_id)
+        if (progress.type === 'text_snapshot') {
+          if (!chunks) buf.itemOrder.push(item_id)
+          buf.itemChunks.set(item_id, [progress.text])
+        } else if (chunks) {
+          chunks.push(progress.text)
+        } else {
+          buf.itemOrder.push(item_id)
+          buf.itemChunks.set(item_id, [progress.text])
+        }
+        buf.textDirty = true
+      } else if (progress.type === 'status' || progress.type === 'tool') {
+        next.status = progress.text ?? progress.status ?? progress.name
+        if (progress.type === 'tool') {
+          const item_id = progress.item_id ?? progress.name ?? 'tool', ended = ['completed', 'failed', 'cancelled', 'declined'].includes(progress.status ?? '')
+          next.tools = [...next.tools.filter(tool => tool.item_id !== item_id), ...(ended ? [] : [{ item_id, name: progress.name ?? 'tool' }])]
+        }
+      }
+      dirty = true
+      timer ??= setTimeout(() => { timer = null; publish(materialize()) }, 50)
+      return needsRefresh && !hadRefresh
     },
   }
 }

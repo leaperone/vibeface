@@ -116,9 +116,8 @@ impl Authority {
             }
             ClientAuthorityState::Unavailable => bail!("client authority is unavailable"),
         };
-        let view = state
-            .context("personal network is not initialized")?
-            .project()?;
+        let state = state.context("personal network is not initialized")?;
+        let view = crate::store::project_arc_cached(&state)?;
         let node_id = node.identity.device_id()?;
         let principal = if let Some(member) = member_principal(&view, &node_id, session)? {
             member

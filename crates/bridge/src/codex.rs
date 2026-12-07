@@ -1465,7 +1465,8 @@ pub struct DirectSession {
     /// are not resumed.
     started: HashSet<String>,
     /// Notifications that arrived while a request waited for its answer, oldest first.
-    arrived: VecDeque<Value>,
+    arrived: VecDeque<(Value, usize)>,
+    arrived_bytes: usize,
     poisoned: bool,
     /// The `userAgent` the App Server answered `initialize` with.
     pub user_agent: String,
@@ -1479,6 +1480,7 @@ impl DirectSession {
             next_id: 0,
             started: HashSet::new(),
             arrived: VecDeque::new(),
+            arrived_bytes: 0,
             poisoned: false,
             user_agent: String::new(),
         };
@@ -1566,12 +1568,9 @@ impl DirectSession {
                 continue;
             }
             if message["method"].is_string() {
-                let retained = self.arrived.iter().fold(0usize, |bytes, value| {
-                    bytes.saturating_add(transport::value_bytes(value))
-                });
+                let message_bytes = transport::value_bytes(&message);
                 if self.arrived.len() >= transport::QUEUE_ITEMS
-                    || transport::value_bytes(&message)
-                        > transport::QUEUE_BYTES.saturating_sub(retained)
+                    || message_bytes > transport::QUEUE_BYTES.saturating_sub(self.arrived_bytes)
                 {
                     self.poisoned = true;
                     let _ = timeout(Duration::from_secs(1), self.stream.close(None)).await;
@@ -1580,7 +1579,8 @@ impl DirectSession {
                             .into(),
                     ));
                 }
-                self.arrived.push_back(message);
+                self.arrived_bytes = self.arrived_bytes.saturating_add(message_bytes);
+                self.arrived.push_back((message, message_bytes));
                 continue;
             }
             if message
@@ -1605,7 +1605,8 @@ impl DirectSession {
         if self.poisoned {
             return Err(rejected("Codex connection needs a fresh readback session"));
         }
-        if let Some(message) = self.arrived.pop_front() {
+        if let Some((message, message_bytes)) = self.arrived.pop_front() {
+            self.arrived_bytes = self.arrived_bytes.saturating_sub(message_bytes);
             return Ok(message);
         }
         loop {

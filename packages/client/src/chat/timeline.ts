@@ -27,9 +27,16 @@ export function mergedOutcomes(jobs: readonly Pick<ManagerJob, "message_id" | "s
 
 /** Reply turns that failed or were rejected without a reply of their own in the history, by the shown message they answered. */
 export function unrepliedFailures<J extends Pick<ManagerJob, "message_id" | "reply_message_id" | "state">>(jobs: readonly J[], messages: readonly { message_id: string }[]) {
-  const shown = new Set(messages.map((message) => message.message_id))
+  const shown = new Set<string>()
+  for (const message of messages) shown.add(message.message_id)
   const failures = new Map<string, J[]>()
-  for (const job of jobs) if ((job.state === 'failed' || job.state === 'rejected') && job.message_id && shown.has(job.message_id) && !shown.has(job.reply_message_id ?? '')) failures.set(job.message_id, [...failures.get(job.message_id) ?? [], job])
+  for (const job of jobs) {
+    if ((job.state === 'failed' || job.state === 'rejected') && job.message_id && shown.has(job.message_id) && !shown.has(job.reply_message_id ?? '')) {
+      const list = failures.get(job.message_id)
+      if (list) list.push(job)
+      else failures.set(job.message_id, [job])
+    }
+  }
   return failures
 }
 
@@ -52,18 +59,36 @@ export function byRank<T extends Pick<TranscriptMessage, "rank">>(messages: read
  * running, so it sits before that reply, after the message it answers.
  */
 export function threadReplies<T extends Pick<TranscriptMessage, "message_id" | "role" | "in_reply_to">>(messages: readonly T[], joined: { has(id: string): boolean } = new Set()): T[] {
-  const ids = new Set(messages.map((message) => message.message_id))
+  const ids = new Set<string>()
+  for (const message of messages) ids.add(message.message_id)
   const first = new Map<string, T>(), merged = new Map<string, T[]>(), moved = new Set<string>()
   let head: string | null = null
   for (const message of messages) {
     const to = message.role === "assistant" && message.in_reply_to !== undefined && ids.has(message.in_reply_to) ? message.in_reply_to : null
     if (to) { if (!first.has(to)) { first.set(to, message); moved.add(message.message_id) } }
-    else if (head && joined.has(message.message_id)) { merged.set(head, [...merged.get(head) ?? [], message]); moved.add(message.message_id) }
-    else head = message.message_id
+    else if (head && joined.has(message.message_id)) {
+      const list = merged.get(head)
+      if (list) list.push(message)
+      else merged.set(head, [message])
+      moved.add(message.message_id)
+    } else head = message.message_id
   }
-  const reply = (message: T): T[] => first.has(message.message_id) ? [first.get(message.message_id)!] : []
-  return messages.flatMap((message) => moved.has(message.message_id) ? []
-    : [message, ...(merged.get(message.message_id) ?? []).flatMap((item) => [item, ...reply(item)]), ...reply(message)])
+  const out: T[] = []
+  for (const message of messages) {
+    if (moved.has(message.message_id)) continue
+    out.push(message)
+    const joinedItems = merged.get(message.message_id)
+    if (joinedItems) {
+      for (const item of joinedItems) {
+        out.push(item)
+        const itemReply = first.get(item.message_id)
+        if (itemReply) out.push(itemReply)
+      }
+    }
+    const msgReply = first.get(message.message_id)
+    if (msgReply) out.push(msgReply)
+  }
+  return out
 }
 
 /**

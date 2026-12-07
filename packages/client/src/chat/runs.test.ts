@@ -80,6 +80,26 @@ test("a work the bot starts after an answer continues the request that asked", (
   assert.deepEqual(shape(requestRuns({ ...none, messages, works: loop, questions })), { runs: [], loose: [["only"], [], ["settings", "q1"]] })
 })
 
+test("cyclic cross-session question chains resolve identically regardless of work order", () => {
+  const messages = [message("m0"), message("a-q1", { answers: "q1" }), message("a-q2", { answers: "q2" })]
+  const wa = work("wa", "message:m0", { thread_id: "s1" })
+  const wb = work("wb", "message:a-q1", { thread_id: "s2" })
+  const wc = work("wc", "message:a-q2", { thread_id: "s1" })
+  const questions = [question("q1", "s1"), question("q2", "s2")]
+  for (const ordered of [
+    [wa, wb, wc],
+    [wb, wa, wc],
+    [wc, wb, wa],
+    [wa, wc, wb],
+    [wc, wa, wb],
+    [wb, wc, wa],
+  ]) {
+    const result = shape(requestRuns({ ...none, messages, works: ordered, questions }))
+    assert.deepEqual(result.runs.map(([id, , , qs]) => [id, qs]), [["m0", ["q2"]]])
+    assert.deepEqual(result.loose[2], ["q1"])
+  }
+})
+
 test("a run is active while a reply or a work of it is really under way", () => {
   const messages = [message("m1"), reply("r1", "m1"), message("m2"), message("m3")]
   const works = [work("done", "message:m1"), work("other", "message:m2")]

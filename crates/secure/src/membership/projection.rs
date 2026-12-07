@@ -787,7 +787,33 @@ fn pending(epochs: &[Epoch], live: usize) -> Option<usize> {
 impl NetworkState {
     /// Checks the complete signed history and returns the directory in effect at `now_ms`.
     pub fn project_at(&self, now_ms: u64) -> Result<AuthorizationView> {
+        self.project_at_with_validity(now_ms)
+            .map(|(view, _, _)| view)
+    }
+
+    /// Checks the complete signed history and returns `(view, valid_from_ms, valid_until_ms)`:
+    /// `view` is exact for every wall-clock timestamp `t` with `t >= valid_from_ms` and
+    /// `valid_until_ms.is_none_or(|until| t < until)`.
+    pub fn project_at_with_validity(
+        &self,
+        now_ms: u64,
+    ) -> Result<(AuthorizationView, u64, Option<u64>)> {
         let mut epochs = self.epochs(now_ms)?;
+        let mut valid_from_ms = 0u64;
+        let mut valid_until_ms: Option<u64> = None;
+        for epoch in epochs.iter().skip(1) {
+            if epoch.stopped || epoch.incomplete || epoch.rotation {
+                continue;
+            }
+            let threshold = epoch
+                .approved_at_ms
+                .map_or(epoch.effective_at_ms, |at| at.min(epoch.effective_at_ms));
+            if threshold <= now_ms {
+                valid_from_ms = valid_from_ms.max(threshold);
+            } else {
+                valid_until_ms = Some(valid_until_ms.map_or(threshold, |cur| cur.min(threshold)));
+            }
+        }
         let live = live(&epochs);
         let pending = pending(&epochs, live).map(|index| PendingRecovery {
             checkpoint: epochs[index].checkpoint.clone().unwrap_or_default(),
@@ -822,19 +848,23 @@ impl NetworkState {
             .filter(|device| epochs[live].view.revoked.contains_key(device))
             .collect();
         let current = epochs.swap_remove(live);
-        Ok(AuthorizationView {
-            network_id: self.genesis.network_id.clone(),
-            epoch: live as u64 + 1,
-            recovery_key: current.key,
-            heads: current.view.heads,
-            members: current.view.members.into_values().collect(),
-            revoked: current.view.revoked.into_values().collect(),
-            attesters: attesters.into_iter().collect(),
-            pending,
-            stopped,
-            signed_removals: signed_removals.into_iter().collect(),
-            historical_nodes: historical_nodes.into_iter().collect(),
-        })
+        Ok((
+            AuthorizationView {
+                network_id: self.genesis.network_id.clone(),
+                epoch: live as u64 + 1,
+                recovery_key: current.key,
+                heads: current.view.heads,
+                members: current.view.members.into_values().collect(),
+                revoked: current.view.revoked.into_values().collect(),
+                attesters: attesters.into_iter().collect(),
+                pending,
+                stopped,
+                signed_removals: signed_removals.into_iter().collect(),
+                historical_nodes: historical_nodes.into_iter().collect(),
+            },
+            valid_from_ms,
+            valid_until_ms,
+        ))
     }
 
     /// Only standing depends on wall time; signed history and frozen vote cuts do not.

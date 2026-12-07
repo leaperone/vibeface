@@ -110,11 +110,14 @@ export function openQuestions(questions: readonly Question[]): Question[] {
  * `answers`: question ID to the answer text. `hidden`: messages answering a question on screen.
  */
 export function foldAnswers(messages: readonly Pick<TranscriptMessage, "message_id" | "text" | "answers">[], questions: readonly Question[]) {
-  const answers = new Map<string, string>(), hidden = new Set<string>()
-  for (const question of questions) if (question.answer) answers.set(question.question_id, question.answer.text)
+  const answers = new Map<string, string>(), hidden = new Set<string>(), questionIds = new Set<string>()
+  for (const question of questions) {
+    questionIds.add(question.question_id)
+    if (question.answer) answers.set(question.question_id, question.answer.text)
+  }
   for (const message of messages) {
     const asked = message.answers
-    if (!asked || !questions.some((question) => question.question_id === asked)) continue
+    if (!asked || !questionIds.has(asked)) continue
     hidden.add(message.message_id)
     if (!answers.has(asked)) answers.set(asked, message.text)
   }

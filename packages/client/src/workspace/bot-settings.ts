@@ -223,21 +223,46 @@ export function scheduleName(scheduleId: string, bot: BotSettings | undefined, c
  */
 export function placeChanges(messages: readonly Pick<TranscriptMessage, "message_id" | "role" | "in_reply_to" | "created_at_ms">[], changes: readonly BotChangeRecord[]) {
   const anchor = new Map<string, string>()
+  let monotonic = true
+  let prevTime = -Infinity
   for (const message of messages) {
+    if (message.created_at_ms < prevTime) monotonic = false
+    prevTime = message.created_at_ms
     if (message.role === "user") anchor.set(message.message_id, message.message_id)
     else if (message.in_reply_to && anchor.has(message.in_reply_to)) anchor.set(message.in_reply_to, message.message_id)
   }
   const turns = new Map<string, BotChangeRecord[]>()
   for (const record of changes) {
     const cause = record.cause?.message_id ?? record.change_id
-    turns.set(cause, [...turns.get(cause) ?? [], record])
+    const bucket = turns.get(cause)
+    if (bucket) bucket.push(record)
+    else turns.set(cause, [record])
+  }
+  const lastAtOrBefore = (time: number): string | undefined => {
+    if (messages.length === 0) return undefined
+    if (monotonic) {
+      let lo = 0, hi = messages.length - 1, hit = -1
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        if (messages[mid].created_at_ms <= time) { hit = mid; lo = mid + 1 }
+        else hi = mid - 1
+      }
+      return hit >= 0 ? messages[hit].message_id : undefined
+    }
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].created_at_ms <= time) return messages[i].message_id
+    }
+    return undefined
   }
   const after = new Map<string, BotChangeRecord[][]>()
   const first: BotChangeRecord[][] = []
   for (const [cause, items] of turns) {
-    const at = anchor.get(cause) ?? messages.filter((message) => message.created_at_ms <= items[0].created_at_ms).at(-1)?.message_id
-    if (at) after.set(at, [...after.get(at) ?? [], items])
-    else first.push(items)
+    const at = anchor.get(cause) ?? lastAtOrBefore(items[0].created_at_ms)
+    if (at) {
+      const bucket = after.get(at)
+      if (bucket) bucket.push(items)
+      else after.set(at, [items])
+    } else first.push(items)
   }
   return { after, first }
 }

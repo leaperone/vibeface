@@ -5,9 +5,9 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     fs,
-    io::{BufRead, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
@@ -185,33 +185,176 @@ impl Record {
     }
 }
 
-/// Blanks known secrets, invite tickets and bearer credentials. Every log line passes here.
-pub fn redact(text: &str, secrets: &[String]) -> String {
-    let mut text = text.to_owned();
+struct PrefixGroup {
+    prefix: String,
+    indices: Vec<usize>,
+}
+
+struct PatternFilter {
+    /// Patterns grouped by 2-byte longest-common prefix so `str::find` uses SIMD Two-Way search.
+    groups: Vec<PrefixGroup>,
+    min_len: usize,
+}
+
+impl PatternFilter {
+    fn build(patterns: &[String], min_len: usize) -> Self {
+        let mut by_prefix2: HashMap<[u8; 2], Vec<usize>> = HashMap::new();
+        for (idx, pat) in patterns.iter().enumerate() {
+            let bytes = pat.as_bytes();
+            if bytes.len() < min_len || bytes.len() < 2 {
+                continue;
+            }
+            by_prefix2
+                .entry([bytes[0], bytes[1]])
+                .or_default()
+                .push(idx);
+        }
+        let mut groups = Vec::with_capacity(by_prefix2.len());
+        for (_, indices) in by_prefix2 {
+            let first = patterns[indices[0]].as_str();
+            let first_bytes = first.as_bytes();
+            let mut lcp_len = first.len();
+            for &idx in &indices[1..] {
+                let other = patterns[idx].as_bytes();
+                let mut common = 0;
+                let max = lcp_len.min(other.len());
+                while common < max && first_bytes[common] == other[common] {
+                    common += 1;
+                }
+                lcp_len = common;
+            }
+            while lcp_len > 0 && !first.is_char_boundary(lcp_len) {
+                lcp_len -= 1;
+            }
+            groups.push(PrefixGroup {
+                prefix: first[..lcp_len].to_owned(),
+                indices,
+            });
+        }
+        Self { groups, min_len }
+    }
+
+    fn replace_all<'a>(
+        &self,
+        text: &'a str,
+        patterns: &[String],
+        replacement: &str,
+    ) -> std::borrow::Cow<'a, str> {
+        if self.groups.is_empty() || text.len() < self.min_len {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let mut matched: Vec<usize> = Vec::new();
+        for group in &self.groups {
+            if group.indices.len() == 1 {
+                let pat_idx = group.indices[0];
+                if text.contains(patterns[pat_idx].as_str()) {
+                    matched.push(pat_idx);
+                }
+                continue;
+            }
+            let prefix = group.prefix.as_str();
+            let mut offset = 0;
+            while let Some(rel) = text[offset..].find(prefix) {
+                let pos = offset + rel;
+                let rest = &text[pos..];
+                for &pat_idx in &group.indices {
+                    if rest.starts_with(patterns[pat_idx].as_str()) && !matched.contains(&pat_idx) {
+                        matched.push(pat_idx);
+                    }
+                }
+                offset = pos + 1;
+                while offset < text.len() && !text.is_char_boundary(offset) {
+                    offset += 1;
+                }
+                if offset >= text.len() {
+                    break;
+                }
+            }
+        }
+        if matched.is_empty() {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        matched.sort_unstable();
+        let mut owned = text.to_owned();
+        for pat_idx in matched {
+            owned = owned.replace(patterns[pat_idx].as_str(), replacement);
+        }
+        std::borrow::Cow::Owned(owned)
+    }
+}
+
+thread_local! {
+    static REDACT_FILTER_CACHE: std::cell::RefCell<Option<(Vec<String>, PatternFilter)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_cached_filter<R>(secrets: &[String], f: impl FnOnce(&PatternFilter) -> R) -> R {
+    REDACT_FILTER_CACHE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let needs_rebuild = match slot.as_ref() {
+            Some((cached, _)) => cached.as_slice() != secrets,
+            None => true,
+        };
+        if needs_rebuild {
+            let filter = PatternFilter::build(secrets, 8);
+            *slot = Some((secrets.to_vec(), filter));
+        }
+        let (_, filter) = slot.as_ref().expect("filter populated");
+        f(filter)
+    })
+}
+
+fn redact_with_filter(text: &str, secrets: &[String], secret_filter: &PatternFilter) -> String {
+    let mut cow = std::borrow::Cow::Borrowed(text);
     // Registered paths are absolute, including their JSON-escaped forms.
-    if text.contains(['/', '\\'])
+    if cow.contains(['/', '\\'])
         && let Some(paths) = PRIVATE_PATHS.get()
     {
-        for path in paths.read().expect("private paths").iter() {
-            text = text.replace(path, "[local-path]");
+        let paths = paths.read().expect("private paths");
+        for path in paths.iter() {
+            if cow.contains(path.as_str()) {
+                cow = std::borrow::Cow::Owned(cow.replace(path, "[local-path]"));
+            }
         }
     }
-    let mut text = blank_credentials(&text, secrets);
-    blank_after(&mut text, "vibeface1", false, "[invite]", |c| {
-        c.is_ascii_alphanumeric()
-    });
-    text
+    let replaced = secret_filter.replace_all(&cow, secrets, "[redacted]");
+    if let std::borrow::Cow::Owned(owned) = replaced {
+        cow = std::borrow::Cow::Owned(owned);
+    }
+    if cow.contains("Bearer ") {
+        let mut owned = cow.into_owned();
+        blank_after(&mut owned, "Bearer ", true, "[redacted]", |c| {
+            c.is_ascii_alphanumeric() || "-._~+/=".contains(c)
+        });
+        cow = std::borrow::Cow::Owned(owned);
+    }
+    if cow.contains("vibeface1") {
+        let mut owned = cow.into_owned();
+        blank_after(&mut owned, "vibeface1", false, "[invite]", |c| {
+            c.is_ascii_alphanumeric()
+        });
+        cow = std::borrow::Cow::Owned(owned);
+    }
+    cow.into_owned()
+}
+
+/// Blanks known secrets, invite tickets and bearer credentials. Every log line passes here.
+pub fn redact(text: &str, secrets: &[String]) -> String {
+    with_cached_filter(secrets, |filter| redact_with_filter(text, secrets, filter))
 }
 
 fn blank_credentials(text: &str, credentials: &[String]) -> String {
-    let mut text = text.to_owned();
-    for credential in credentials.iter().filter(|value| value.len() >= 8) {
-        text = text.replace(credential.as_str(), "[redacted]");
-    }
-    blank_after(&mut text, "Bearer ", true, "[redacted]", |c| {
-        c.is_ascii_alphanumeric() || "-._~+/=".contains(c)
+    let mut cow = with_cached_filter(credentials, |filter| {
+        filter.replace_all(text, credentials, "[redacted]")
     });
-    text
+    if cow.contains("Bearer ") {
+        let mut owned = cow.into_owned();
+        blank_after(&mut owned, "Bearer ", true, "[redacted]", |c| {
+            c.is_ascii_alphanumeric() || "-._~+/=".contains(c)
+        });
+        cow = std::borrow::Cow::Owned(owned);
+    }
+    cow.into_owned()
 }
 
 fn blank_after(
@@ -282,11 +425,28 @@ impl Rotating {
 
 /// A record written within the last [`REPEAT_WINDOW_MS`] and the copies of it that came since.
 struct Repeat {
+    /// Fingerprint of the record's fixed scalar fields for fast repeat rejection.
+    hash: u64,
     /// As first written; `ts_ms` is when its window opened.
     record: Record,
     count: u64,
     first_ms: i64,
     last_ms: i64,
+}
+
+fn repeat_hash(record: &Record) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(&record.level).hash(&mut hasher);
+    std::mem::discriminant(&record.source).hash(&mut hasher);
+    record.event.hash(&mut hasher);
+    record.message.hash(&mut hasher);
+    record.conversation_id.hash(&mut hasher);
+    record.work_id.hash(&mut hasher);
+    record.thread_id.hash(&mut hasher);
+    record.trigger.hash(&mut hasher);
+    record.fields.len().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Maximum runtime secrets/credentials retained for redaction beyond startup environment secrets.
@@ -313,10 +473,15 @@ fn push_secret(secrets: &mut Vec<String>, pinned: usize, secret: &str, max: usiz
     secrets.push(secret.to_owned());
 }
 
+struct SecretStore {
+    values: Vec<String>,
+    filter: PatternFilter,
+}
+
 /// The Node's log file and the secrets it must never contain.
 pub struct Sink {
     file: Mutex<Rotating>,
-    secrets: RwLock<Vec<String>>,
+    secrets: RwLock<SecretStore>,
     pinned_secrets: usize,
     repeats: Mutex<Vec<Repeat>>,
 }
@@ -332,6 +497,7 @@ impl Sink {
         let len = file.metadata()?.len();
         let env_secrets = environment_secrets();
         let pinned_secrets = env_secrets.len();
+        let filter = PatternFilter::build(&env_secrets, 8);
         Ok(Self {
             file: Mutex::new(Rotating {
                 dir: dir.to_owned(),
@@ -340,7 +506,10 @@ impl Sink {
                 max_bytes,
                 keep,
             }),
-            secrets: RwLock::new(env_secrets),
+            secrets: RwLock::new(SecretStore {
+                values: env_secrets,
+                filter,
+            }),
             pinned_secrets,
             repeats: Mutex::default(),
         })
@@ -348,11 +517,18 @@ impl Sink {
 
     pub fn add_secret(&self, secret: &str) {
         let mut secrets = self.secrets.write().expect("log secrets");
-        push_secret(&mut secrets, self.pinned_secrets, secret, MAX_SECRETS);
+        push_secret(
+            &mut secrets.values,
+            self.pinned_secrets,
+            secret,
+            MAX_SECRETS,
+        );
+        secrets.filter = PatternFilter::build(&secrets.values, 8);
     }
 
     fn redact(&self, text: &str) -> String {
-        redact(text, &self.secrets.read().expect("log secrets"))
+        let secrets = self.secrets.read().expect("log secrets");
+        redact_with_filter(text, &secrets.values, &secrets.filter)
     }
 
     #[cfg(test)]
@@ -378,9 +554,10 @@ impl Sink {
             }
             return;
         }
+        let hash = repeat_hash(record);
         if let Some(repeat) = repeats
             .iter_mut()
-            .find(|repeat| repeat.record.repeats(record))
+            .find(|repeat| repeat.hash == hash && repeat.record.repeats(record))
         {
             if repeat.count == 0 {
                 repeat.first_ms = record.ts_ms;
@@ -402,6 +579,7 @@ impl Sink {
                 self.write_count(&oldest, record.ts_ms);
             }
             repeats.push(Repeat {
+                hash,
                 record: record.clone(),
                 count: 0,
                 first_ms: 0,
@@ -836,12 +1014,23 @@ pub struct Filter {
 
 impl Filter {
     pub fn matches(&self, record: &Record) -> bool {
+        let lower_text = self.text.as_deref().map(str::to_lowercase);
+        let mut fields_buf = Vec::new();
+        self.matches_prepared(record, lower_text.as_deref(), &mut fields_buf)
+    }
+
+    fn matches_prepared(
+        &self,
+        record: &Record,
+        lower_text: Option<&str>,
+        fields_buf: &mut Vec<u8>,
+    ) -> bool {
         let same = |wanted: &Option<String>, have: &Option<String>| {
             wanted
                 .as_ref()
                 .is_none_or(|wanted| have.as_ref() == Some(wanted))
         };
-        self.since_ms.is_none_or(|since| record.ts_ms >= since)
+        if !(self.since_ms.is_none_or(|since| record.ts_ms >= since)
             && self.until_ms.is_none_or(|until| record.ts_ms <= until)
             && self.level.is_none_or(|level| record.level >= level)
             && (self.sources.is_empty() || self.sources.contains(&record.source))
@@ -851,31 +1040,150 @@ impl Filter {
             && self
                 .event
                 .as_ref()
-                .is_none_or(|event| *event == record.event)
-            && self.text.as_deref().is_none_or(|text| {
-                let text = text.to_lowercase();
-                [
-                    Some(&record.message),
-                    Some(&record.event),
-                    record.conversation_id.as_ref(),
-                    record.work_id.as_ref(),
-                    record.trigger.as_ref(),
-                    record.thread_id.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|part| part.to_lowercase().contains(&text))
-                    || (!record.fields.is_empty()
-                        && Value::Object(record.fields.clone())
-                            .to_string()
-                            .to_lowercase()
-                            .contains(&text))
-            })
+                .is_none_or(|event| *event == record.event))
+        {
+            return false;
+        }
+        let Some(needle) = lower_text else {
+            return true;
+        };
+        let contains_needle = |haystack: &str| {
+            if needle.is_ascii() && haystack.is_ascii() {
+                contains_ascii_ci(haystack.as_bytes(), needle.as_bytes())
+            } else {
+                haystack.to_lowercase().contains(needle)
+            }
+        };
+        if [
+            Some(&record.message),
+            Some(&record.event),
+            record.conversation_id.as_ref(),
+            record.work_id.as_ref(),
+            record.trigger.as_ref(),
+            record.thread_id.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|part| contains_needle(part))
+        {
+            return true;
+        }
+        if record.fields.is_empty() {
+            return false;
+        }
+        fields_buf.clear();
+        if serde_json::to_writer(&mut *fields_buf, &record.fields).is_err() {
+            return false;
+        }
+        if needle.is_ascii() && fields_buf.is_ascii() {
+            contains_ascii_ci(fields_buf, needle.as_bytes())
+        } else {
+            std::str::from_utf8(fields_buf)
+                .ok()
+                .is_some_and(|s| s.to_lowercase().contains(needle))
+        }
     }
 
     fn limit(&self) -> usize {
         self.limit.unwrap_or(1000).clamp(1, MAX_READ)
     }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - needle_lower.len();
+    for i in 0..=last_start {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + needle_lower.len()]
+                .iter()
+                .zip(needle_lower.iter())
+                .all(|(h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_raw_needle(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\' && b != b'[' && b != b']')
+        && !"[redacted]".contains(s)
+        && !"[local-path]".contains(s)
+        && !"[invite]".contains(s)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    let last_start = haystack.len() - needle.len();
+    while i <= last_start {
+        if haystack[i] == first && haystack[i..i + needle.len()] == *needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn read_file_lines_rev(file: &mut fs::File, mut on_line: impl FnMut(&[u8]) -> bool) -> Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut pos = file.metadata()?.len();
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    while pos > 0 {
+        let read_len = (pos as usize).min(chunk.len());
+        pos -= read_len as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut chunk[..read_len])?;
+        let mut end = read_len;
+        while let Some(nl) = chunk[..end].iter().rposition(|&b| b == b'\n') {
+            let segment = &chunk[nl + 1..end];
+            if carry.is_empty() {
+                if !segment.is_empty() && !on_line(segment) {
+                    return Ok(());
+                }
+            } else {
+                let mut full = Vec::with_capacity(segment.len() + carry.len());
+                full.extend_from_slice(segment);
+                full.extend_from_slice(&carry);
+                carry.clear();
+                if !on_line(&full) {
+                    return Ok(());
+                }
+            }
+            end = nl;
+        }
+        if end > 0 {
+            if carry.is_empty() {
+                carry.extend_from_slice(&chunk[..end]);
+            } else {
+                let mut merged = Vec::with_capacity(end + carry.len());
+                merged.extend_from_slice(&chunk[..end]);
+                merged.extend_from_slice(&carry);
+                carry = merged;
+            }
+        }
+    }
+    if !carry.is_empty() {
+        let _ = on_line(&carry);
+    }
+    Ok(())
 }
 
 /// `node.log` and its rotations in `dir`, oldest first.
@@ -893,25 +1201,64 @@ pub fn files(dir: &Path) -> Vec<PathBuf> {
 /// a text log from before this format, are skipped.
 pub fn read(dir: &Path, filter: &Filter) -> Result<Vec<Record>> {
     let limit = filter.limit();
-    let mut kept = VecDeque::new();
-    for path in files(dir) {
-        let Ok(file) = fs::File::open(&path) else {
-            continue;
-        };
-        for line in std::io::BufReader::new(file).split(b'\n') {
-            let text = String::from_utf8_lossy(&line?).into_owned();
-            let Ok(record) = serde_json::from_str::<Record>(&scrub(&text)) else {
-                continue;
-            };
-            if filter.matches(&record) {
-                if kept.len() == limit {
-                    kept.pop_front();
-                }
-                kept.push_back(record);
-            }
+    let lower_text = filter.text.as_deref().map(str::to_lowercase);
+    let mut raw_needles: Vec<&[u8]> = Vec::new();
+    for field in [
+        filter.event.as_deref(),
+        filter.trigger.as_deref(),
+        filter.conversation_id.as_deref(),
+        filter.work_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if is_safe_raw_needle(field) {
+            raw_needles.push(field.as_bytes());
         }
     }
-    Ok(kept.into())
+    let fallback_secrets = if SINK.get().is_none() {
+        let vals = environment_secrets();
+        let pat = PatternFilter::build(&vals, 8);
+        Some((vals, pat))
+    } else {
+        None
+    };
+    let mut kept = Vec::with_capacity(limit.min(1024));
+    let mut fields_buf = Vec::new();
+    for path in files(dir).into_iter().rev() {
+        if kept.len() >= limit {
+            break;
+        }
+        let Ok(mut file) = fs::File::open(&path) else {
+            continue;
+        };
+        read_file_lines_rev(&mut file, |line| {
+            if !raw_needles
+                .iter()
+                .all(|needle| contains_bytes(line, needle))
+            {
+                return true;
+            }
+            let text = String::from_utf8_lossy(line);
+            let scrubbed = match (SINK.get(), &fallback_secrets) {
+                (Some(sink), _) => sink.redact(&text),
+                (None, Some((vals, pat))) => redact_with_filter(&text, vals, pat),
+                (None, None) => unreachable!(),
+            };
+            let Ok(record) = serde_json::from_str::<Record>(&scrubbed) else {
+                return true;
+            };
+            if filter.matches_prepared(&record, lower_text.as_deref(), &mut fields_buf) {
+                kept.push(record);
+                if kept.len() >= limit {
+                    return false;
+                }
+            }
+            true
+        })?;
+    }
+    kept.reverse();
+    Ok(kept)
 }
 
 /// A record from a browser, the CLI or the coordination Agent, before the Node accepts it.
