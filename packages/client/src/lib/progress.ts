@@ -70,24 +70,62 @@ export function parseChanged(value: unknown): ChangedEvent {
   } catch { return { type: 'invalidate' } }
 }
 
-export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now = Date.now()): LiveProgress[] {
-  if (event.type === 'resync' || event.type === 'invalidate' || event.type === 'records' || event.type === 'session_digest') return previous
-  const key = event.type === 'manager_progress'
+type ProgressEvent = ManagerProgressEvent | NativeProgressEvent
+
+function isProgressEvent(event: ChangedEvent): event is ProgressEvent {
+  return event.type === 'manager_progress' || event.type === 'native_progress'
+}
+
+function progressStreamKey(event: ProgressEvent): string {
+  return event.type === 'manager_progress'
     ? JSON.stringify(['manager', event.conversation_id, event.source_node, event.trigger])
     : JSON.stringify(['native', event.conversation_id, event.target_node, event.work_id])
-  const current = previous.find(item => item.key === key)
-  const existing = event.type === 'manager_progress' && current?.kind === 'manager' && current.invocation_id !== event.invocation_id ? undefined : current
-  if (existing && event.sequence <= existing.sequence) return previous
-  const fields: LiveProgressFields = {
-    key, conversation_id: event.conversation_id,
+}
+
+function progressIdentity(event: ProgressEvent):
+  | { kind: 'manager'; trigger: string; source_node: string; invocation_id?: string }
+  | { kind: 'native'; work_id: string; target_node: string } {
+  return event.type === 'manager_progress'
+    ? { kind: 'manager', trigger: event.trigger, source_node: event.source_node, invocation_id: event.invocation_id }
+    : { kind: 'native', work_id: event.work_id, target_node: event.target_node }
+}
+
+function existingProgress(event: ProgressEvent, current: LiveProgress | undefined): LiveProgress | undefined {
+  return event.type === 'manager_progress' && current?.kind === 'manager' && current.invocation_id !== event.invocation_id
+    ? undefined
+    : current
+}
+
+function startProgress(event: ProgressEvent, existing: LiveProgress | undefined, now: number): LiveProgress {
+  const gapped = event.sequence > (existing?.sequence ?? 0) + 1
+  return {
+    key: progressStreamKey(event), conversation_id: event.conversation_id,
     sequence: event.sequence, text: existing?.text ?? '', items: existing?.items ?? [],
     // A missed event may have been a tool's ending, so a gap forgets the tools known before it; those reported after it count again.
-    status: existing?.status, tools: event.sequence > (existing?.sequence ?? 0) + 1 ? [] : existing?.tools ?? [], at: now,
-    needsRefresh: Boolean(existing?.needsRefresh || event.sequence > (existing?.sequence ?? 0) + 1),
+    status: existing?.status, tools: gapped ? [] : existing?.tools ?? [], at: now,
+    needsRefresh: Boolean(existing?.needsRefresh || gapped),
+    ...progressIdentity(event),
   }
-  const next: LiveProgress = event.type === 'manager_progress'
-    ? { ...fields, kind: 'manager', trigger: event.trigger, source_node: event.source_node, invocation_id: event.invocation_id }
-    : { ...fields, kind: 'native', work_id: event.work_id, target_node: event.target_node }
+}
+
+function applyNonTextProgress(next: LiveProgress, progress: ProgressUpdate): void {
+  if (progress.type !== 'status' && progress.type !== 'tool') return
+  next.status = progress.text ?? progress.status ?? progress.name
+  if (progress.type === 'tool') {
+    // Providers word a running tool differently (running, in_progress, pending); only an ending is said the same way.
+    const item_id = progress.item_id ?? progress.name ?? 'tool'
+    const ended = ['completed', 'failed', 'cancelled', 'declined'].includes(progress.status ?? '')
+    next.tools = [...next.tools.filter(tool => tool.item_id !== item_id), ...(ended ? [] : [{ item_id, name: progress.name ?? 'tool' }])]
+  }
+}
+
+export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now = Date.now()): LiveProgress[] {
+  if (!isProgressEvent(event)) return previous
+  const key = progressStreamKey(event)
+  const current = previous.find(item => item.key === key)
+  const existing = existingProgress(event, current)
+  if (existing && event.sequence <= existing.sequence) return previous
+  const next = startProgress(event, existing, now)
   const progress = event.progress
   if (progress.type === 'text_snapshot' || progress.type === 'text_delta') {
     const item_id = progress.item_id ?? 'message'
@@ -95,13 +133,8 @@ export function mergeProgress(previous: LiveProgress[], event: ChangedEvent, now
     const replacement = { item_id, text: progress.type === 'text_snapshot' ? progress.text : (item?.text ?? '') + progress.text }
     next.items = item ? next.items.map(item => item.item_id === item_id ? replacement : item) : [...next.items, replacement]
     next.text = next.items.map(item => item.text).join('\n\n')
-  } else if (progress.type === 'status' || progress.type === 'tool') {
-    next.status = progress.text ?? progress.status ?? progress.name
-    if (progress.type === 'tool') {
-      // Providers word a running tool differently (running, in_progress, pending); only an ending is said the same way.
-      const item_id = progress.item_id ?? progress.name ?? 'tool', ended = ['completed', 'failed', 'cancelled', 'declined'].includes(progress.status ?? '')
-      next.tools = [...next.tools.filter(tool => tool.item_id !== item_id), ...(ended ? [] : [{ item_id, name: progress.name ?? 'tool' }])]
-    }
+  } else {
+    applyNonTextProgress(next, progress)
   }
   return current ? previous.map(item => item.key === key ? next : item) : [...previous, next]
 }
@@ -166,27 +199,14 @@ export function progressDisplay(publish: (items: LiveProgress[]) => void) {
     cancel,
     replace(next: LiveProgress[]) { cancel(); syncFrom(next); publish(next) },
     push(event: ChangedEvent) {
-      if (event.type === 'resync' || event.type === 'invalidate' || event.type === 'records' || event.type === 'session_digest') return false
-      const key = event.type === 'manager_progress'
-        ? JSON.stringify(['manager', event.conversation_id, event.source_node, event.trigger])
-        : JSON.stringify(['native', event.conversation_id, event.target_node, event.work_id])
+      if (!isProgressEvent(event)) return false
+      const key = progressStreamKey(event)
       const current = byKey.get(key)
       const prevEntry = current?.entry
-      const existing = event.type === 'manager_progress' && prevEntry?.kind === 'manager' && prevEntry.invocation_id !== event.invocation_id ? undefined : prevEntry
+      const existing = existingProgress(event, prevEntry)
       if (existing && event.sequence <= existing.sequence) return false
       const hadRefresh = Boolean(prevEntry?.needsRefresh)
-      const gapped = event.sequence > (existing?.sequence ?? 0) + 1
-      const needsRefresh = Boolean(existing?.needsRefresh || gapped)
-      const now = Date.now()
-      const fields: LiveProgressFields = {
-        key, conversation_id: event.conversation_id,
-        sequence: event.sequence, text: existing?.text ?? '', items: existing?.items ?? [],
-        status: existing?.status, tools: gapped ? [] : existing?.tools ?? [], at: now,
-        needsRefresh,
-      }
-      const next: LiveProgress = event.type === 'manager_progress'
-        ? { ...fields, kind: 'manager', trigger: event.trigger, source_node: event.source_node, invocation_id: event.invocation_id }
-        : { ...fields, kind: 'native', work_id: event.work_id, target_node: event.target_node }
+      const next = startProgress(event, existing, Date.now())
       let buf: BufferedItem
       if (current && existing) {
         buf = current
@@ -210,16 +230,12 @@ export function progressDisplay(publish: (items: LiveProgress[]) => void) {
           buf.itemChunks.set(item_id, [progress.text])
         }
         buf.textDirty = true
-      } else if (progress.type === 'status' || progress.type === 'tool') {
-        next.status = progress.text ?? progress.status ?? progress.name
-        if (progress.type === 'tool') {
-          const item_id = progress.item_id ?? progress.name ?? 'tool', ended = ['completed', 'failed', 'cancelled', 'declined'].includes(progress.status ?? '')
-          next.tools = [...next.tools.filter(tool => tool.item_id !== item_id), ...(ended ? [] : [{ item_id, name: progress.name ?? 'tool' }])]
-        }
+      } else {
+        applyNonTextProgress(next, progress)
       }
       dirty = true
       timer ??= setTimeout(() => { timer = null; publish(materialize()) }, 50)
-      return needsRefresh && !hadRefresh
+      return next.needsRefresh && !hadRefresh
     },
   }
 }

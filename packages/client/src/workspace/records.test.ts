@@ -4,7 +4,7 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
-import { confirmText, taskAgent } from "./labels.ts"
+import { confirmText, recentRecordsNotice, taskAgent } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { answeredLimit, knownWorksLimit, mergeConversation, mergeWorkspaceState, pruneAnswered, pruneDismissedQuestions, pruneSettledAnswered, recordAnswered, rememberBounded, workspaceStateLimits } from "./records.ts"
@@ -465,6 +465,13 @@ test("pending check copy names the device and a short cause", () => {
   assert.equal(confirmText({ reason: "unverified", detail: "restarted mid-turn" }, "Mac"), "设备重启了")
   assert.equal(confirmText({ reason: "unverified", detail: "stream closed" }, "Mac"), "连接断了")
   assert.equal(confirmText({ reason: "unverified", detail: "unknown" }, "Mac"), "结果没法自动确认")
+})
+
+test('recent records notice names the disconnected and unread-first-pass cases', () => {
+  assert.equal(recentRecordsNotice(false, false), '连接已断开，显示最近记录；当前状态未知。')
+  assert.equal(recentRecordsNotice(false, true), '连接已断开，显示最近记录；当前状态未知。')
+  assert.equal(recentRecordsNotice(true, false), '当前连接尚未完成首读，显示已知记录。')
+  assert.equal(recentRecordsNotice(true, true), null)
 })
 
 

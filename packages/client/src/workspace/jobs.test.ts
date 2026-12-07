@@ -118,8 +118,16 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'login rail copy comes from deviceCopy.ai', pattern: /在节点终端运行命令登录 Cursor|完成后刷新状态/ },
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'App Server socket copy comes from deviceCopy.ai', pattern: /填写节点电脑上的绝对路径|本地连接文件的绝对路径/ },
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'probe catalog copy comes from deviceCopy.ai', pattern: /模型列表可能不完整，可手填|模型列表暂不可用，可手填模型名/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/context.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'recent-records copy comes from recentRecordsNotice', pattern: /连接已断开，显示最近记录；当前状态未知|当前连接尚未完成首读，显示已知记录/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))
   assert.deepEqual(offenders, [], 'workspace screens import the shared copy instead of keeping their own')
+})
+
+test('UTF-8 cache sizing uses utf8ByteLength instead of a local loop', () => {
+  const root = fileURLToPath(new URL('../../../../', import.meta.url))
+  const files = ['packages/client/src/workspace/conversation-cache.ts', 'apps/mobile/src/platform/workspace-history-cache.ts']
+  const offenders = files.filter((path) => /code < 0x80/.test(readFileSync(join(root, path), 'utf8')))
+  assert.deepEqual(offenders, [], 'conversation and workspace-history caches import utf8ByteLength')
 })
