@@ -57,7 +57,20 @@ function parseIndex(raw: string | null): IndexMeta[] {
 
 const sameScope = (item: ConversationCacheScope, scope: ConversationCacheScope) => item.networkId === scope.networkId && item.deviceId === scope.deviceId
 const sameKey = (item: ConversationCacheKey, key: ConversationCacheKey) => sameScope(item, key) && item.conversationId === key.conversationId
-const bytes = (value: string) => new TextEncoder().encode(value).length
+function bytes(value: string): number {
+  let total = 0
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code < 0x80) total += 1
+    else if (code < 0x800) total += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) { total += 4; i += 1 }
+      else total += 3
+    } else total += 3
+  }
+  return total
+}
 // A slot never changes content under one revision, so cache instances over the same storage share what they parsed.
 const parsedSlots = new WeakMap<KeyValue, Map<number, Stored>>()
 

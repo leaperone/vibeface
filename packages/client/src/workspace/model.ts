@@ -623,8 +623,11 @@ export function withDeliveries(works: WorkRecord[], value: unknown): WorkRecord[
     const { stop: _, ...withoutStop } = item
     return withoutStop
   })
+  const existingIds = new Set<string>()
+  for (const row of rows) existingIds.add(row.work_id)
   for (const data of deliveries) {
-    if (!('cwd' in data) || rows.some((row) => row.work_id === data.work_id)) continue
+    if (!('cwd' in data) || existingIds.has(data.work_id)) continue
+    existingIds.add(data.work_id)
     rows.push({ work_id: data.work_id, trigger: data.trigger ?? '', target_node: data.target_node, cwd: data.cwd, title: data.title ?? '', prompt: data.prompt ?? '', state: data.state, summary: '', outcome: null, result_text: '', failure_reason: data.reason ?? null, ...(data.failure ? { failure: data.failure } : {}) })
   }
   return rows
@@ -663,7 +666,13 @@ export function workChecks(works: readonly OpenWorkCard[], nodes: readonly NodeI
   })
   const held = (check: WorkCheck) => check.reason !== "unverified" ? `device:${check.target_node}:${check.reason}` : null
   const grouped = new Map<string, WorkCheck[]>()
-  for (const check of checks) { const key = held(check); if (key) grouped.set(key, [...grouped.get(key) ?? [], check]) }
+  for (const check of checks) {
+    const key = held(check)
+    if (!key) continue
+    const list = grouped.get(key)
+    if (list) list.push(check)
+    else grouped.set(key, [check])
+  }
   return checks.flatMap((check): PendingCheck[] => {
     const key = held(check), same = key ? grouped.get(key)! : [check]
     if (same.length < 2) return [check]
