@@ -396,6 +396,174 @@ fn restarted_bot_request_remains_queryable_in_the_shared_status_card(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn memory_completion_is_bound_to_its_operation_when_completions_arrive_out_of_order(
+    cx: &mut TestAppContext,
+) {
+    let h = open(cx, Route::Chat("chat-a".into()), fixture());
+    h.view.update(cx, |view, _| {
+        view.memory_preference = Some(ui::MemoryPreferenceDraft {
+            conversation_id: "chat-a".into(),
+            message_id: "message-a".into(),
+            memory_id: "memory-a".into(),
+            base: None,
+            loaded: true,
+            text: "草稿".into(),
+            pending_operation: Some("memory-op".into()),
+            unknown: true,
+            result: None,
+        });
+    });
+    h.events
+        .try_send(Event::FeedbackReceipt {
+            operation_id: "other-op".into(),
+            message_id: "other-message".into(),
+            state: vibeface_client::OperationState::Accepted,
+        })
+        .unwrap();
+    h.events
+        .try_send(Event::MemoryReceipt {
+            conversation_id: "chat-a".into(),
+            memory_id: "memory-a".into(),
+            operation_id: "other-op".into(),
+            state: vibeface_client::OperationState::Accepted,
+            result: Some(serde_json::json!({"state":"applied"})),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.view.read_with(cx, |view, _| {
+        let draft = view
+            .memory_preference
+            .as_ref()
+            .expect("unmatched completion keeps draft");
+        assert_eq!(draft.pending_operation.as_deref(), Some("memory-op"));
+        assert_eq!(draft.text, "草稿");
+    });
+    h.events
+        .try_send(Event::MemoryReceipt {
+            conversation_id: "chat-a".into(),
+            memory_id: "memory-a".into(),
+            operation_id: "memory-op".into(),
+            state: vibeface_client::OperationState::Accepted,
+            result: Some(serde_json::json!({
+                "state":"applied",
+                "current": {"text":"已保存","metadata": {
+                    "epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "control_revision":1,"source_event_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }}
+            })),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.view
+        .read_with(cx, |view, _| assert!(view.memory_preference.is_none()));
+}
+
+#[gpui_kit::test]
+fn memory_gate_blocks_until_authoritative_receipt_releases_the_operation(cx: &mut TestAppContext) {
+    let h = open(cx, Route::Chat("chat-a".into()), fixture());
+    h.view.update(cx, |view, _| {
+        view.memory_preference = Some(ui::MemoryPreferenceDraft {
+            conversation_id: "chat-a".into(),
+            message_id: "message-a".into(),
+            memory_id: "memory-a".into(),
+            base: None,
+            loaded: true,
+            text: "草稿".into(),
+            pending_operation: None,
+            unknown: false,
+            result: None,
+        });
+    });
+    h.events
+        .try_send(Event::MemoryPending {
+            conversation_id: "chat-a".into(),
+            operation_id: "memory-op-a".into(),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.view.read_with(cx, |view, _| {
+        let draft = view.memory_preference.as_ref().expect("gate keeps draft");
+        assert_eq!(draft.pending_operation.as_deref(), Some("memory-op-a"));
+        assert!(draft.unknown);
+    });
+    h.events
+        .try_send(Event::MemoryReceipt {
+            conversation_id: "chat-a".into(),
+            memory_id: "memory-a".into(),
+            operation_id: "memory-op-a".into(),
+            state: vibeface_client::OperationState::Accepted,
+            result: Some(serde_json::json!({
+                "state":"already_recorded",
+                "current": {"text":"已记录","metadata": {
+                    "epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "control_revision":1,"source_event_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }}
+            })),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.view
+        .read_with(cx, |view, _| assert!(view.memory_preference.is_none()));
+}
+
+#[gpui_kit::test]
+fn memory_preference_gate_unlocks_only_after_authoritative_receipt(cx: &mut TestAppContext) {
+    let h = open(cx, Route::Chat("chat-a".into()), fixture());
+    h.view.update(cx, |view, _| {
+        view.memory_preference = Some(ui::MemoryPreferenceDraft {
+            conversation_id: "chat-a".into(),
+            message_id: "message-a".into(),
+            memory_id: "memory-a".into(),
+            base: None,
+            loaded: true,
+            text: "草稿".into(),
+            pending_operation: None,
+            unknown: false,
+            result: None,
+        });
+    });
+    h.events
+        .try_send(Event::MemoryPending {
+            conversation_id: "chat-a".into(),
+            operation_id: "memory-op".into(),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.view.read_with(cx, |view, _| {
+        let draft = view
+            .memory_preference
+            .as_ref()
+            .expect("draft remains gated");
+        assert_eq!(draft.pending_operation.as_deref(), Some("memory-op"));
+        assert!(draft.unknown);
+    });
+    h.events
+        .try_send(Event::MemoryReceipt {
+            conversation_id: "chat-a".into(),
+            memory_id: "memory-a".into(),
+            operation_id: "memory-op".into(),
+            state: vibeface_client::OperationState::Rejected,
+            result: Some(serde_json::json!({
+                "state": "superseded",
+                "current": {"text":"当前版本", "metadata": {
+                    "epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "control_revision":2,"source_event_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }}
+            })),
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.view.read_with(cx, |view, _| {
+        let draft = view
+            .memory_preference
+            .as_ref()
+            .expect("superseded keeps draft");
+        assert!(draft.pending_operation.is_none());
+        assert!(!draft.unknown);
+    });
+}
+
+#[gpui_kit::test]
 fn task_correction_opens_two_step_editor_with_expected_revision(cx: &mut TestAppContext) {
     let h = open(cx, Route::Task("task-b".into()), task_actions_fixture());
     cx.simulate_window_resize(

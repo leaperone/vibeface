@@ -290,6 +290,10 @@ pub enum Event {
         current: Option<crate::ui::MemoryReadState>,
         receipt: Option<String>,
     },
+    MemoryPending {
+        conversation_id: String,
+        operation_id: String,
+    },
     Error(String),
     Detail(Vec<(String, String)>),
     Logs {
@@ -420,7 +424,6 @@ pub struct Backend {
     out: mpsc::Sender<Event>,
     snapshots: watch::Sender<Arc<Snapshot>>,
     attachments: BTreeMap<String, Vec<vibeface_protocol::workspace::Attachment>>,
-    memory_context: Option<(String, String)>,
     memory_operations: BTreeMap<String, (String, String)>,
     pending_special_inputs: BTreeMap<String, PendingSpecialInput>,
 }
@@ -493,7 +496,6 @@ impl Backend {
                 out,
                 snapshots,
                 attachments: BTreeMap::new(),
-                memory_context: None,
                 memory_operations: BTreeMap::new(),
                 pending_special_inputs: BTreeMap::new(),
             };
@@ -598,11 +600,9 @@ impl Backend {
                         self.pending_special_inputs.remove(&operation.id);
                     }
                 }
-                if let Some((conversation_id, memory_id)) = self.memory_context.take() {
-                    self.memory_operations.insert(
-                        operation.id.clone(),
-                        (conversation_id.clone(), memory_id.clone()),
-                    );
+                if let Some((conversation_id, memory_id)) =
+                    self.memory_operations.get(&operation.id).cloned()
+                {
                     let _ = self
                         .emit(Event::MemoryReceipt {
                             conversation_id,
@@ -842,7 +842,22 @@ impl Backend {
     }
 
     async fn refresh(&mut self) -> Result<()> {
-        self.start_refresh().await
+        self.start_refresh().await?;
+        if let Some(conversation_id) = self.conversation.clone()
+            && let Some(operation) = self
+                .client()?
+                .pending_memory_operations(&conversation_id)
+                .await?
+                .into_iter()
+                .next()
+        {
+            self.emit(Event::MemoryPending {
+                conversation_id,
+                operation_id: operation.id,
+            })
+            .await?;
+        }
+        Ok(())
     }
 }
 fn memory_base(metadata: &MemoryMetadata) -> Result<MemoryBase> {

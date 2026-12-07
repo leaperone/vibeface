@@ -1421,6 +1421,31 @@ impl Client {
         })
         .await
     }
+    /// Returns unresolved durable memory operations for a conversation.
+    pub async fn pending_memory_operations(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<OperationSnapshot>> {
+        let conversation_id = conversation_id.to_owned();
+        self.stored(move |db| {
+            let mut pending = Vec::new();
+            for operation in db.operations()? {
+                if operation.snapshot.state == OperationState::Accepted {
+                    continue;
+                }
+                if let Reconciliation::Memory {
+                    conversation_id: scope,
+                    ..
+                } = &operation.reconciliation
+                    && scope == &conversation_id
+                {
+                    pending.push(operation.snapshot);
+                }
+            }
+            Ok(pending)
+        })
+        .await
+    }
     pub async fn read_notification_record(
         &self,
         notification_id: String,

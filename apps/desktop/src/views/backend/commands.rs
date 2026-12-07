@@ -633,16 +633,18 @@ impl Backend {
                 Ok(())
             }),
             Command::QueryInput(id) => Box::pin(async move {
-                self.client()?.query_input(&id).await?;
+                let queried = self.client()?.query_input(&id).await;
                 if let Some(special) = self.pending_special_inputs.get(&id).cloned() {
-                    let state = self
-                        .client()?
-                        .pending()
-                        .await?
-                        .into_iter()
-                        .find(|operation| operation.id == id)
-                        .map(|operation| operation.state)
-                        .unwrap_or(vibeface_client::OperationState::Unknown);
+                    let state = match queried.as_ref() {
+                        Ok(value) if value["code"] == "input_not_saved" => {
+                            vibeface_client::OperationState::Rejected
+                        }
+                        Ok(value) if value["stage"] == "unknown" => {
+                            vibeface_client::OperationState::Unknown
+                        }
+                        Ok(_) => vibeface_client::OperationState::Accepted,
+                        Err(_) => vibeface_client::OperationState::Unknown,
+                    };
                     let event = match special {
                         PendingSpecialInput::Feedback { message_id } => Event::FeedbackReceipt {
                             operation_id: id.clone(),
@@ -662,6 +664,7 @@ impl Backend {
                         self.pending_special_inputs.remove(&id);
                     }
                 }
+                queried?;
                 self.refresh().await?;
                 self.emit(Event::Notice("输入回执已更新。".into())).await?;
                 Ok(())
@@ -707,14 +710,28 @@ impl Backend {
                 base,
                 after,
             } => Box::pin(async move {
-                self.memory_context = Some((conversation_id.clone(), memory_id.clone()));
-                self.submit(Action::Memory {
-                    conversation_id,
-                    memory_id,
+                let pending = self
+                    .client()?
+                    .pending_memory_operations(&conversation_id)
+                    .await?;
+                if let Some(operation) = pending.into_iter().next() {
+                    self.emit(Event::MemoryPending {
+                        conversation_id,
+                        operation_id: operation.id,
+                    })
+                    .await?;
+                    return Ok(());
+                }
+                let action = Action::Memory {
+                    conversation_id: conversation_id.clone(),
+                    memory_id: memory_id.clone(),
                     base,
                     after: Some(after),
-                })
-                .await?;
+                };
+                let staged = self.client()?.stage(action.clone()).await?;
+                self.memory_operations
+                    .insert(staged.id.clone(), (conversation_id, memory_id));
+                self.submit(action).await?;
                 Ok(())
             }),
             Command::Schedule {
@@ -1100,6 +1117,20 @@ impl Backend {
                 conversation_id,
                 memory_id,
             } => Box::pin(async move {
+                if let Some(operation) = self
+                    .client()?
+                    .pending_memory_operations(&conversation_id)
+                    .await?
+                    .into_iter()
+                    .next()
+                {
+                    self.emit(Event::MemoryPending {
+                        conversation_id,
+                        operation_id: operation.id,
+                    })
+                    .await?;
+                    return Ok(());
+                }
                 {
                     let value = self
                         .client()?

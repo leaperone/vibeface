@@ -535,6 +535,10 @@ impl Desktop {
                 if let Some(draft) = self.memory_preference.as_mut()
                     && draft.conversation_id == conversation_id
                     && draft.memory_id == memory_id
+                    && draft
+                        .pending_operation
+                        .as_deref()
+                        .is_none_or(|pending| pending == operation_id)
                 {
                     let memory_result_state = result
                         .as_ref()
@@ -719,6 +723,16 @@ impl Desktop {
                 });
                 self.pending_action = false;
                 self.notice_is_error = false;
+                cx.notify();
+            }
+            Event::MemoryPending { operation_id, .. } => {
+                self.pending_action = false;
+                self.notice = Some(format!("记忆操作结果未知，请先查询原回执：{operation_id}"));
+                self.notice_is_error = true;
+                if let Some(draft) = self.memory_preference.as_mut() {
+                    draft.pending_operation = Some(operation_id);
+                    draft.unknown = true;
+                }
                 cx.notify();
             }
             Event::Detail(rows) => self.detail = rows,

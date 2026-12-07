@@ -1120,6 +1120,32 @@ mod tests {
     }
 
     #[test]
+    fn memory_operation_gate_survives_outbox_reopen() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "native-memory-gate-reopen-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut db = Outbox::open(&dir, "network-a", "client-a")?;
+        let mut original = operation("memory-op-a");
+        original.reconciliation = Reconciliation::Memory {
+            conversation_id: "chat-a".into(),
+            memory_id: "memory-a".into(),
+        };
+        original.snapshot.state = OperationState::Unknown;
+        db.prepare(&original)?;
+        drop(db);
+        let reopened = Outbox::open(&dir, "network-a", "client-a")?;
+        let pending = reopened
+            .operations()?
+            .into_iter()
+            .find(|operation| matches!(operation.reconciliation, Reconciliation::Memory { ref conversation_id, .. } if conversation_id == "chat-a"))
+            .expect("memory gate survives restart");
+        assert_ne!(pending.snapshot.state, OperationState::Accepted);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_retry_claim_has_one_sender() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("native-claim-retry-{}", uuid::Uuid::new_v4()));
         let mut db = Outbox::open(&dir, "network-a", "client-a")?;
