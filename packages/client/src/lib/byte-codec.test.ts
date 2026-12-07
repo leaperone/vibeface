@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
-import { base64ToBytes, bytesToBase64, bytesToHex, sha256Hex } from './byte-codec.ts'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeCanonicalBase64, sha256Hex } from './byte-codec.ts'
 import { recoveryCode, requestKey } from './secure.ts'
 
 test('base64 matches literal empty, text, Unicode bytes and binary vectors', () => {
@@ -27,6 +27,13 @@ test('base64 matches literal empty, text, Unicode bytes and binary vectors', () 
 test('base64 retains runtime permissiveness and propagates malformed input errors', () => {
   for (const encoded of ['Zg', ' Zg==\n', 'Zh==']) assert.deepEqual(base64ToBytes(encoded), new Uint8Array([102]))
   for (const encoded of ['A', 'Zg===', '*', '_w==', '中']) assert.throws(() => base64ToBytes(encoded), { name: 'InvalidCharacterError' })
+  for (const nonCanonical of ['Zg', ' Zg==\n', 'Zh==', 'Zm9=', 'A', 'Zg===', '*', '_w==', '中', 'Zg=a']) {
+    assert.equal(decodeCanonicalBase64(nonCanonical), null)
+  }
+  assert.deepEqual(decodeCanonicalBase64(''), new Uint8Array(0))
+  assert.deepEqual(decodeCanonicalBase64('Zg=='), new Uint8Array([102]))
+  assert.deepEqual(decodeCanonicalBase64('Zm8='), new Uint8Array([102, 111]))
+  assert.deepEqual(decodeCanonicalBase64('Zm9v'), new Uint8Array([102, 111, 111]))
 })
 
 test('base64 block edges and multi-megabyte attachments agree with an independent encoder', () => {

@@ -1,7 +1,22 @@
 import { validTarget } from '../lib/transport.ts'
 import { OutboxCorruptError, type OutboxItem } from '../lib/outbox.ts'
 import { record, text } from '../lib/node.ts'
-import { base64ToBytes, bytesToBase64, sha256Hex } from '../lib/byte-codec.ts'
+import { decodeCanonicalBase64, sha256Hex } from '../lib/byte-codec.ts'
+
+const MAX_VERIFIED_UPLOADS = 64
+const verifiedUploads = new Map<string, { data: string; size: number }>()
+function isVerifiedUpload(hash: string, size: number, data: string): boolean {
+  const cached = verifiedUploads.get(hash)
+  return cached !== undefined && cached.size === size && cached.data === data
+}
+function rememberVerifiedUpload(hash: string, size: number, data: string): void {
+  if (verifiedUploads.has(hash)) verifiedUploads.delete(hash)
+  else if (verifiedUploads.size >= MAX_VERIFIED_UPLOADS) {
+    const oldest = verifiedUploads.keys().next().value
+    if (oldest !== undefined) verifiedUploads.delete(oldest)
+  }
+  verifiedUploads.set(hash, { data, size })
+}
 import { requestKey } from '../lib/secure.ts'
 import type { SecureApi } from '../secure-api.ts'
 import { attachmentLimit, parseInputReceipt, parseWorkspaceCommandNotSaved } from './model.ts'
@@ -83,8 +98,12 @@ function decode(value: unknown, physicalKey: unknown, nested = false): OutboxIte
       for (const file of result.uploads) {
         const raw = record(file); keys(raw, ['hash', 'size', 'name', 'data'])
         attachment({ hash: file.hash, size: file.size, name: file.name })
-        const bytes = base64ToBytes(text(file.data))
-        if (bytes.length !== file.size || bytesToBase64(bytes) !== file.data || hashes.has(file.hash) || !files.some(signed => signed.hash === file.hash && signed.size === file.size && signed.name === file.name)) fail()
+        const data = text(file.data)
+        if (!isVerifiedUpload(file.hash, file.size, data)) {
+          const bytes = decodeCanonicalBase64(data)
+          if (bytes === null || bytes.length !== file.size) fail()
+        }
+        if (hashes.has(file.hash) || !files.some(signed => signed.hash === file.hash && signed.size === file.size && signed.name === file.name)) fail()
         hashes.add(file.hash)
       }
     }
@@ -127,7 +146,12 @@ export async function verifyOutbox(items: OutboxItem[], secure: Pick<SecureApi, 
       if (item.method === 'control_memory' && await requestKey(payload, client) !== item.params.operation_id) fail()
       if (item.method === 'workspace_command' && await requestKey(secure.attestationPayload(network, 'workspace', JSON.stringify({ type: 'workspace_commanded', command: item.params.command })), client) !== item.params.command_id) fail()
       if (item.method === 'message') {
-        for (const file of item.uploads ?? []) if (await sha256Hex(base64ToBytes(file.data)) !== file.hash) fail()
+        for (const file of item.uploads ?? []) {
+          if (isVerifiedUpload(file.hash, file.size, file.data)) continue
+          const bytes = decodeCanonicalBase64(file.data)
+          if (bytes === null || bytes.length !== file.size || await sha256Hex(bytes) !== file.hash) fail()
+          rememberVerifiedUpload(file.hash, file.size, file.data)
+        }
         if (item.prerequisite) await verifyOutbox([item.prerequisite], secure)
         if (item.release_command_id !== undefined) {
           const release = { kind: 'control_input', message_id: item.params.message_id, expected_event: item.release_expected_event, action: { kind: 'release' } }
