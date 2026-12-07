@@ -5505,6 +5505,17 @@ impl Store {
             tx.commit()?;
             return Ok(None);
         };
+        // A row from an older build has no acceptance time (0). Date it now, behind the jobs
+        // already waiting, so it gets the same launch grace as a new one instead of failing as
+        // soon as the first launch is slow.
+        let mut job = job;
+        if job.accepted_at_ms == 0 {
+            job.accepted_at_ms = accept_time_from(&tx)?;
+            tx.execute(
+                "UPDATE scheduler_jobs SET accepted_at_ms=? WHERE conversation_id=? AND trigger=? AND accepted_at_ms=0",
+                params![job.accepted_at_ms, job.conversation_id, job.trigger],
+            )?;
+        }
         let waiting =
             waiting && at.saturating_sub(job.accepted_at_ms) < crate::scheduling::LAUNCH_WAIT_MS;
         let failures = tx.query_row(

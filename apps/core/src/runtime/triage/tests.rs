@@ -12,20 +12,23 @@ mod work_dispatch;
 mod work_lifecycle;
 
 #[test]
-fn rollout_discovery_is_capped_before_scan_dispatch() -> Result<()> {
+fn rollout_discovery_keeps_the_most_recently_modified_files_when_capped() -> Result<()> {
     let root = std::env::temp_dir().join(format!("vibeface-rollouts-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root)?;
-    for index in 0..260 {
-        std::fs::write(root.join(format!("rollout-{index}.jsonl")), "{}\n")?;
+    let epoch = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for index in 0..260u64 {
+        let path = root.join(format!("rollout-{index}.jsonl"));
+        let file = std::fs::File::create(&path)?;
+        file.set_modified(epoch + std::time::Duration::from_secs(index))?;
     }
-    let discovered = super::rollouts(&root, 0);
-    assert!(discovered.len() >= 260);
-    assert_eq!(
-        discovered
-            .into_iter()
-            .take(super::MAX_ROLLOUT_FILES)
-            .count(),
-        256
+    assert!(super::rollouts(&root, 0).len() >= 260);
+    let kept = super::newest_rollouts(&root, 0);
+    assert_eq!(kept.len(), super::MAX_ROLLOUT_FILES);
+    assert_eq!(kept[0], root.join("rollout-259.jsonl"));
+    assert!(kept.contains(&root.join("rollout-4.jsonl")));
+    assert!(
+        !kept.contains(&root.join("rollout-3.jsonl")),
+        "the oldest files are the ones left out"
     );
     std::fs::remove_dir_all(root)?;
     Ok(())

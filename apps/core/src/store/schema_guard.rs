@@ -546,7 +546,7 @@ fn schema_mismatches(connection: &Connection, allow_missing_derived: bool) -> Re
 // | ------------------------------------ | -------------------------------- | ------------------------------------ |
 // | `messages.quotes`                    | `TEXT NULL`                      | NULL: the message quotes nothing     |
 // | `scheduler_sessions.parked_at`       | `TEXT NULL`                      | NULL: no parked cursor to resume     |
-// | `scheduler_jobs.accepted_at_ms`      | `INTEGER NOT NULL DEFAULT 0`     | 0: no acceptance time recorded; the first ordering sets it (`accept_time_from`) |
+// | `scheduler_jobs.accepted_at_ms`      | `INTEGER NOT NULL DEFAULT 0`     | 0: no acceptance time recorded; such a queued job sorts first, and the first slow launch dates it (`settle_failed_start`) so it gets the normal launch wait |
 // | `scheduler_jobs.retry_at_ms`         | `INTEGER NOT NULL DEFAULT 0`     | 0: no retry wait                     |
 // | `scheduler_jobs.start_failures`      | `INTEGER NOT NULL DEFAULT 0`     | 0: no start failure recorded         |
 // | `scheduler_native_sessions` (table)  | created empty                    | empty: no saved parked native session |
@@ -649,7 +649,12 @@ fn backup_before_repair(connection: &Connection, database: &Path) -> Result<Path
         .file_name()
         .context("database path has no file name")?
         .to_owned();
-    name.push(format!(".pre-schema-repair-{stamp}.bak"));
+    // The random suffix keeps two repairs within one millisecond from colliding, because
+    // `VACUUM INTO` refuses to overwrite.
+    name.push(format!(
+        ".pre-schema-repair-{stamp}-{}.bak",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
     let backup = database.with_file_name(name);
     let target = backup.to_str().context("backup path is not valid UTF-8")?;
     connection

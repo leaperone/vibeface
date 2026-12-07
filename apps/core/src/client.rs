@@ -71,10 +71,24 @@ const QUEUED_FRAMES: usize = 4;
 pub(crate) static CLIENT_SOCKETS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(crate::api::MAX_CLIENT_SOCKETS)));
 
+/// Slots only this device's own browsers and CLI may take: members' forwarded streams stop at
+/// `MAX_CLIENT_SOCKETS - LOCAL_CLIENT_RESERVE`, so they cannot lock the owner out.
+const LOCAL_CLIENT_RESERVE: usize = 32;
+
 pub(crate) fn try_client_slot(
     semaphore: &Arc<tokio::sync::Semaphore>,
 ) -> Option<tokio::sync::OwnedSemaphorePermit> {
     semaphore.clone().try_acquire_owned().ok()
+}
+
+fn try_forwarded_slot(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    reserve: usize,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if semaphore.available_permits() <= reserve {
+        return None;
+    }
+    try_client_slot(semaphore)
 }
 /// Sessions from devices that are not members yet (joining, recovering) share a few slots and
 /// close after `GUEST_LIFETIME`, longer than an invite lives.
@@ -603,7 +617,7 @@ impl Pace {
 /// The target side of `vibeface/client/1`: each stream is one forwarded client session.
 pub async fn serve_forwarded(node: Arc<Runtime>, connection: Connection) -> Result<()> {
     while let Ok((mut send, recv)) = connection.accept_bi().await {
-        let Some(permit) = try_client_slot(&CLIENT_SOCKETS) else {
+        let Some(permit) = try_forwarded_slot(&CLIENT_SOCKETS, LOCAL_CLIENT_RESERVE) else {
             let _ = send.reset(0u32.into());
             continue;
         };
@@ -2807,6 +2821,23 @@ mod tests {
         assert!(super::try_client_slot(&semaphore).is_none());
         drop(permit);
         assert!(super::try_client_slot(&semaphore).is_some());
+    }
+
+    #[test]
+    fn forwarded_streams_leave_a_reserve_for_local_sessions() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let held: Vec<_> = (0..2)
+            .map(|_| super::try_forwarded_slot(&semaphore, 2).expect("below the forwarded limit"))
+            .collect();
+        assert!(
+            super::try_forwarded_slot(&semaphore, 2).is_none(),
+            "the last two slots are not for forwarded streams"
+        );
+        let local: Vec<_> = (0..2)
+            .map(|_| super::try_client_slot(&semaphore).expect("the reserve is for local sessions"))
+            .collect();
+        assert!(super::try_client_slot(&semaphore).is_none());
+        drop((held, local));
     }
 
     async fn dispatch_wire_fixture(

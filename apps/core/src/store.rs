@@ -288,7 +288,18 @@ impl Store {
                 } else {
                     schema_guard::repair_additive_drift(&mut connection, path)?
                 };
-                schema_guard::install_derived_objects(&connection)?;
+                let installed = schema_guard::install_derived_objects(&connection);
+                if let Some(backup) = &repaired {
+                    // The repair is committed already; say where the way back is.
+                    installed.with_context(|| {
+                        format!(
+                            "the additive schema repair was committed but installing derived objects failed; the pre-repair backup is {}",
+                            backup.display()
+                        )
+                    })?;
+                } else {
+                    installed?;
+                }
                 if let Some(backup) = repaired {
                     schema_guard::validate_application_schema(&connection).with_context(|| {
                         format!(

@@ -2544,10 +2544,7 @@ impl Runtime {
             .codex_sessions
             .as_ref()
             .context("codex_sessions is required")?;
-        for path in rollouts(root, now_ms() - SCAN_WINDOW_MS)
-            .into_iter()
-            .take(MAX_ROLLOUT_FILES)
-        {
+        for path in newest_rollouts(root, now_ms() - SCAN_WINDOW_MS) {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
@@ -3056,6 +3053,20 @@ fn modified_ms(path: &Path) -> i64 {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// At most `MAX_ROLLOUT_FILES` rollouts, the most recently modified first, so files that have
+/// stopped changing never crowd out the ones that are still growing.
+fn newest_rollouts(root: &Path, since_ms: i64) -> Vec<PathBuf> {
+    let mut found: Vec<_> = rollouts(root, since_ms)
+        .into_iter()
+        .map(|path| (modified_ms(&path), path))
+        .collect();
+    found.sort_by(|(a_time, a_path), (b_time, b_path)| {
+        b_time.cmp(a_time).then_with(|| a_path.cmp(b_path))
+    });
+    found.truncate(MAX_ROLLOUT_FILES);
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 /// `rollout-*.jsonl` under `root` modified after `since_ms`.

@@ -1088,12 +1088,20 @@ impl Mesh {
         if !self.pulling.lock().expect("mesh pulls").insert(peer) {
             return;
         }
+        struct Pulling(Arc<Mesh>, EndpointId);
+        impl Drop for Pulling {
+            fn drop(&mut self) {
+                if let Ok(mut pulling) = self.0.pulling.lock() {
+                    pulling.remove(&self.1);
+                }
+            }
+        }
         let mesh = self.clone();
         tokio::spawn(async move {
+            let _pulling = Pulling(mesh.clone(), peer);
             if let Err(error) = mesh.pull(peer).await {
                 tracing::debug!(event = "mesh.pull_failed", peer = %peer.fmt_short(), %error);
             }
-            mesh.pulling.lock().expect("mesh pulls").remove(&peer);
         });
     }
 
