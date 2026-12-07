@@ -138,6 +138,7 @@ pub struct Desktop {
     pub(crate) feedback_error: Option<String>,
     pub(crate) feedback_pending_message: Option<String>,
     pub(crate) bot_request_operation: Option<String>,
+    pub question_focus: Option<String>,
 }
 impl Desktop {
     pub fn new(
@@ -344,6 +345,7 @@ impl Desktop {
             feedback_error: None,
             feedback_pending_message: None,
             bot_request_operation: None,
+            question_focus: None,
         }
     }
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -1315,6 +1317,7 @@ impl Desktop {
         );
         self.selected_target = None;
         self.target_revision = None;
+        self.question_focus = None;
         self.confirmation = None;
         self.detail.clear();
         match &route {
@@ -1562,6 +1565,7 @@ impl Desktop {
         };
         let conversation_id = note.conversation_id.clone();
         self.navigate(Route::Chat(conversation_id.clone()), cx);
+        self.question_focus = note.focus.filter(|focus| focus.starts_with("question:"));
         if let Some(target) = note.target {
             self.target_kind = match target {
                 InputTarget::BotMain { .. } => 0,

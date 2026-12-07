@@ -4,11 +4,12 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
-        questions::approval_note,
+        questions::{approval_note, attention_line, browser_takeover_hint},
         task_actions::{task_controls, task_editor},
     },
 };
 use gpui_kit::{
+    base::TestTextExt as _,
     component::{Disableable, button::Button, input::Textarea},
     *,
 };
@@ -582,18 +583,40 @@ impl Desktop {
                         .label("打开目标对话")
                         .on_click({
                             let id = note.conversation_id.clone();
+                            let focus = note
+                                .focus
+                                .clone()
+                                .filter(|focus| focus.starts_with("question:"));
                             cx.listener(move |this, _, _, cx| {
-                                this.navigate(Route::Chat(id.clone()), cx)
+                                this.navigate(Route::Chat(id.clone()), cx);
+                                this.question_focus = focus.clone();
+                                cx.notify();
                             })
                         }),
                     ),
             );
         }
         for question in questions {
-            let mut row = self.row(
-                question.text.clone(),
-                approval_note(question).unwrap_or("等待你的回复。重复确认使用同一问题标识。"),
-            );
+            let attention = attention_line(question, &self.snapshot.nodes, &self.snapshot.members);
+            let mut row = self.row(question.text.clone(), attention.clone());
+            if let Some(note) = approval_note(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(note)
+                        .test_text(note),
+                );
+            }
+            if let Some(hint) = browser_takeover_hint(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(hint)
+                        .test_text(hint),
+                );
+            }
             for choice in &question.choices {
                 row = row.child(self.button(
                     SharedString::from(format!("q-{}-{}", question.question_id, choice.label)),
@@ -606,16 +629,23 @@ impl Desktop {
                     cx,
                 ));
             }
-            page = page.child(row.child(self.open_editor(
-                SharedString::from(format!("answer-{}", question.question_id)),
-                "输入回复",
-                Editor::Answer(
-                    question.question_id.clone(),
-                    question.conversation_id.clone(),
-                ),
-                BTreeMap::new(),
-                cx,
-            )));
+            page = page.child(
+                row.child(self.open_editor(
+                    SharedString::from(format!("answer-{}", question.question_id)),
+                    "输入回复",
+                    Editor::Answer(
+                        question.question_id.clone(),
+                        question.conversation_id.clone(),
+                    ),
+                    BTreeMap::new(),
+                    cx,
+                ))
+                .id(SharedString::from(format!(
+                    "pending-question-{}",
+                    question.question_id
+                )))
+                .test_text(attention),
+            );
         }
         for draft in &self.snapshot.drafts {
             page = page.child(

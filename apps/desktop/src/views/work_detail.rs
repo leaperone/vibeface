@@ -4,11 +4,15 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
-        questions::approval_note,
+        questions::{
+            approval_note, attention_line, browser_takeover_hint, question_focus_id,
+            question_focus_notice_in_work,
+        },
         records::{HistoryBody, WorkOutcome, WorkState},
     },
 };
 use gpui_kit::{
+    base::TestTextExt as _,
     component::{Disableable, button::Button},
     *,
 };
@@ -74,21 +78,24 @@ impl Desktop {
                             && about.request_id.as_deref().is_some_and(|id| !id.is_empty())
                     })
             });
+        let work_status: SharedString = if uncertain {
+            "执行结果待核实".into()
+        } else if approval_pending {
+            "需要你同意".into()
+        } else {
+            format!(
+                "{} · {}",
+                work_state_label(work.state),
+                work.outcome.map(outcome_label).unwrap_or("尚无终态")
+            )
+            .into()
+        };
         page = page
-            .child(self.row(
-                work.title.clone(),
-                if uncertain {
-                    "执行结果待核实".into()
-                } else if approval_pending {
-                    "需要你同意或回复".into()
-                } else {
-                    format!(
-                        "{} · {}",
-                        work_state_label(work.state),
-                        work.outcome.map(outcome_label).unwrap_or("尚无终态")
-                    )
-                },
-            ))
+            .child(
+                self.row(work.title.clone(), work_status.clone())
+                    .id("work-detail-header")
+                    .test_text(work_status),
+            )
             .child(format!(
                 "来源：{}。完整执行历史{}。",
                 detail.coverage.source,
@@ -531,6 +538,34 @@ impl Desktop {
                 }
             }
         }
+        let focus_present = question_focus_id(self.question_focus.as_deref()).is_some_and(|id| {
+            self.snapshot.questions.iter().any(|q| {
+                q.question_id == id
+                    && q.conversation_id == *conversation_id
+                    && (matches!(&q.target, Some(InputTarget::Work { work_id: target_id }) if target_id == work_id)
+                        || (active
+                            && q.about.as_ref().is_some_and(|about| {
+                                about.node == work.target_node
+                                    && Some(about.session_id.as_str()) == work.thread_id.as_deref()
+                                    && about.request_id.as_deref().is_some_and(|req| !req.is_empty())
+                            })))
+            })
+        });
+        if let Some(notice) = question_focus_notice_in_work(
+            self.question_focus.as_deref(),
+            self.snapshot.synced,
+            self.snapshot.online,
+            focus_present,
+        ) {
+            page = page.child(
+                div()
+                    .id("work-question-focus")
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(notice)
+                    .test_text(notice),
+            );
+        }
         for question in self.snapshot.questions.iter().filter(|q| {
             q.conversation_id == *conversation_id
                 && q.answer.is_none()
@@ -543,10 +578,29 @@ impl Desktop {
                                 && about.request_id.as_deref().is_some_and(|id| !id.is_empty())
                         })))
         }) {
-            let mut row = self.row(
-                "工作需要你回复",
-                approval_note(question).unwrap_or(question.text.as_str()),
-            );
+            let attention = attention_line(question, &self.snapshot.nodes, &self.snapshot.members);
+            let mut row = self.row("工作需要你回复", attention.clone());
+            if let Some(note) = approval_note(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(note)
+                        .test_text(note),
+                );
+            }
+            if let Some(hint) = browser_takeover_hint(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(hint)
+                        .test_text(hint),
+                );
+            }
+            if !question.text.is_empty() {
+                row = row.child(question.text.clone());
+            }
             for choice in &question.choices {
                 row = row.child(
                     self.button(
@@ -575,7 +629,12 @@ impl Desktop {
                         cx,
                     )
                     .disabled(uncertain),
-                ),
+                )
+                .id(SharedString::from(format!(
+                    "work-question-{}",
+                    question.question_id
+                )))
+                .test_text(attention),
             );
         }
         let mut tail = page.child(self.record_artifact_preview(cx));

@@ -5,6 +5,7 @@ use crate::{
 };
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
+    base::TestTextExt as _,
     component::{
         Disableable, Sizable,
         button::{Button, ButtonVariants},
@@ -1997,6 +1998,35 @@ impl Desktop {
                     .text_color(self.palette().muted)
                     .child(format!("{} 个附件", self.attachments.len())),
             );
+        let question_focus_notice = crate::views::questions::question_focus_id(
+            self.question_focus.as_deref(),
+        )
+        .and_then(|focus_id| {
+            let conversation_id = self.conversation_id().unwrap_or_default();
+            let present = self.snapshot.questions.iter().any(|question| {
+                question.conversation_id == conversation_id && question.question_id == focus_id
+            }) || self.snapshot.conversation.questions.iter().any(|question| {
+                question.conversation_id == conversation_id && question.question_id == focus_id
+            });
+            if present {
+                return None;
+            }
+            if !self.snapshot.synced || !self.snapshot.online {
+                return Some(crate::views::questions::QUESTION_FOCUS_SYNC_PENDING);
+            }
+            match self.selected_target.as_ref() {
+                Some(InputTarget::Work { .. }) => {
+                    Some(crate::views::questions::QUESTION_FOCUS_GONE_IN_WORK)
+                }
+                Some(InputTarget::ChannelMember { .. } | InputTarget::ChannelTask { .. }) => {
+                    Some(crate::views::questions::question_focus_gone_in_scope(true))
+                }
+                Some(InputTarget::Task { .. }) => {
+                    Some(crate::views::questions::question_focus_gone_in_scope(false))
+                }
+                _ => None,
+            }
+        });
         let body = div()
             .flex()
             .flex_col()
@@ -2004,6 +2034,16 @@ impl Desktop {
             .min_h_0()
             .child(self.history_coverage(vibeface_protocol::history::HistorySection::Messages, cx))
             .children(self.companion_recap(cx))
+            .children(question_focus_notice.map(|notice| {
+                div()
+                    .id("chat-question-focus")
+                    .px_6()
+                    .py_2()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(notice)
+                    .test_text(notice)
+            }))
             .child(timeline)
             // Queued inputs and status cards can pile up; cap them so the composer always stays
             // inside the window instead of being pushed below it.
@@ -2420,6 +2460,10 @@ impl Desktop {
 
     fn question_card(&self, question: &crate::ui::Question, cx: &mut Context<Self>) -> AnyElement {
         let mut card = div()
+            .id(SharedString::from(format!(
+                "question-card-{}",
+                question.question_id
+            )))
             .flex()
             .flex_col()
             .gap_2()
@@ -2443,7 +2487,8 @@ impl Desktop {
                 div()
                     .text_sm()
                     .text_color(self.palette().muted)
-                    .child(label),
+                    .child(label.clone())
+                    .test_text(label),
             );
         } else if question.closed.is_some() {
             card = card.child(
@@ -2453,6 +2498,36 @@ impl Desktop {
                     .child("已失效"),
             );
         } else {
+            let attention = crate::views::questions::attention_line(
+                question,
+                &self.snapshot.nodes,
+                &self.snapshot.members,
+            );
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(attention.clone())
+                    .test_text(attention),
+            );
+            if let Some(note) = crate::views::questions::approval_note(question) {
+                card = card.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(note)
+                        .test_text(note),
+                );
+            }
+            if let Some(hint) = crate::views::questions::browser_takeover_hint(question) {
+                card = card.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(hint)
+                        .test_text(hint),
+                );
+            }
             for choice in &question.choices {
                 let conversation_id = question.conversation_id.clone();
                 let question_id = question.question_id.clone();
@@ -2476,7 +2551,7 @@ impl Desktop {
                 );
             }
         }
-        card.into_any_element()
+        card.test_support().into_any_element()
     }
 
     fn can_remember_message(&self, message: &Message) -> bool {
