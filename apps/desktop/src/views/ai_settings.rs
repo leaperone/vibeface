@@ -1380,7 +1380,7 @@ impl Desktop {
                         None
                     } else {
                         self.ai_settings.settings.as_ref().map(|_| {
-                            let command = Command::AiSetPrimary(provider_id.clone());
+                            let command = Command::AiSetPrimary(provider_id.clone(), self.ai_settings.multi_tool);
                             let disabled = self.pending_action
                                 || !command.available(&self.snapshot)
                                 || matches!(provider_id, Provider::Cursor) && state.models.is_empty();
@@ -1725,7 +1725,8 @@ impl Desktop {
                         cx.notify();
                         return;
                     }
-                    this.send(Command::AiSetPrimary(provider.clone()), cx);
+                    let multi_tool = this.ai_settings.multi_tool;
+                    this.send(Command::AiSetPrimary(provider.clone(), multi_tool), cx);
                 }));
                 provider_choices =
                     provider_choices.child(if selected { button.primary() } else { button });

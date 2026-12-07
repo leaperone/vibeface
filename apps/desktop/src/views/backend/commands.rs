@@ -81,61 +81,53 @@ fn ai_primary_applied(current: &Value, target: &Provider, cleared: &[Provider]) 
         })
 }
 
+/// Mirrors Web's `selectCoordinator` / `selectSimplePrimary` (ai-settings.tsx ~540-600, 834-845)
+/// with `multi_tool` being the screen's mode. An empty plan means nothing to write.
 fn ai_primary_plan(
     current: &Value,
     target: &Provider,
+    multi_tool: bool,
 ) -> Result<Vec<vibeface_client::ProviderSettings>> {
-    let settings = current.get("settings").context("设备响应缺少 Node 设置")?;
+    let settings = current.get("settings").context("设备响应格式无效")?;
     let providers = current
         .get("providers")
         .and_then(Value::as_array)
-        .context("设备响应缺少 AI 提供方")?;
+        .context("设备响应格式无效")?;
     let target_value = serde_json::to_value(target)?;
     let target_row = providers
         .iter()
         .find(|provider| provider.get("provider") == Some(&target_value))
-        .context("目标 AI 提供方状态缺失")?;
+        .context("设备响应格式无效")?;
     let supports_execution = provider_supports_execution(target_row);
     let manager = settings.get("manager").filter(|value| !value.is_null());
     let previous = manager.and_then(|value| value.get("provider")).cloned();
-    let execution_providers: Vec<&Value> = providers
-        .iter()
-        .filter(|provider| provider_has_execution_role(provider))
-        .collect();
-    let multi_tool = manager.is_some_and(|manager| {
-        manager
-            .get("backup")
-            .and_then(|backup| backup.get("candidates"))
-            .and_then(Value::as_array)
-            .is_some_and(|candidates| !candidates.is_empty())
-            || execution_providers.len() > 1
-            || {
-                let manager_provider = manager.get("provider");
-                let expects_execution = providers
-                    .iter()
-                    .find(|provider| provider.get("provider") == manager_provider)
-                    .is_none_or(provider_supports_execution);
-                if expects_execution {
-                    execution_providers.len() != 1
-                        || execution_providers[0].get("provider") != manager_provider
-                } else {
-                    !execution_providers.is_empty()
-                }
-            }
-    }) || manager.is_none() && !execution_providers.is_empty();
-    let first = manager.is_none()
-        && settings
-            .get("roots")
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-        && !providers.iter().any(provider_has_execution_role);
+    let already_primary = previous.as_ref() == Some(&target_value);
+    if multi_tool {
+        if already_primary {
+            return Ok(Vec::new());
+        }
+        // botOnChange: a device not set up yet also runs tasks on its first bot.
+        let first = manager.is_none()
+            && settings
+                .get("roots")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            && !providers.iter().any(provider_has_execution_role);
+        return Ok(vec![provider_change(
+            target.clone(),
+            Some(true),
+            (first && supports_execution).then_some(true),
+        )]);
+    }
+    if already_primary && (!supports_execution || provider_has_execution_role(target_row)) {
+        return Ok(Vec::new());
+    }
     let mut plan = vec![provider_change(
         target.clone(),
         Some(true),
-        (supports_execution && (!multi_tool || first)).then_some(true),
+        supports_execution.then_some(true),
     )];
-    if !multi_tool
-        && let Some(previous) = previous
+    if let Some(previous) = previous
         && previous != target_value
         && let Some(previous_row) = providers
             .iter()
@@ -153,7 +145,7 @@ fn ai_settings_from_response(current: &Value) -> Result<vibeface_client::NodeSet
         current
             .get("settings")
             .cloned()
-            .context("设备响应缺少 Node 设置")?,
+            .context("设备响应格式无效")?,
     )
     .context("设备响应格式无效")
 }
@@ -1688,9 +1680,9 @@ impl Backend {
                 self.submit(Action::ProviderSettings(settings)).await?;
                 Ok(())
             }),
-            Command::AiSetPrimary(target) => Box::pin(async move {
+            Command::AiSetPrimary(target, multi_tool) => Box::pin(async move {
                 let current = self.read_node(ReadRequest::NodeSettings).await?;
-                let plan = ai_primary_plan(&current, &target)?;
+                let plan = ai_primary_plan(&current, &target, multi_tool)?;
                 // Providers whose execution the plan turns off (the previous primary).
                 let previous_execution: Vec<Provider> = plan
                     .iter()
@@ -2216,12 +2208,31 @@ mod tests {
     }
 
     #[test]
-    fn primary_plan_targets_bot_and_respects_multi_tool_roles() {
-        let plan = ai_primary_plan(&sample(), &Provider::Claude).unwrap();
+    fn primary_plan_follows_the_screen_mode_like_web() {
+        // Multi-tool (对话协调): only the bot moves.
+        let plan = ai_primary_plan(&sample(), &Provider::Claude, true).unwrap();
         assert_eq!(plan.len(), 1);
         assert!(matches!(plan[0].provider, Provider::Claude));
         assert_eq!(plan[0].bot, Some(true));
         assert_eq!(plan[0].execution, None);
+        // Simple (主力 AI): the target runs bot and execution, the previous primary stops executing.
+        let plan = ai_primary_plan(&sample(), &Provider::Claude, false).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].bot, Some(true));
+        assert_eq!(plan[0].execution, Some(true));
+        assert!(matches!(plan[1].provider, Provider::Codex));
+        assert_eq!(plan[1].execution, Some(false));
+        // Picking the current primary writes nothing in either mode.
+        assert!(
+            ai_primary_plan(&sample(), &Provider::Codex, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ai_primary_plan(&sample(), &Provider::Codex, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

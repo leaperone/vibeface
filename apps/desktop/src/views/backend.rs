@@ -252,7 +252,8 @@ pub enum Command {
     AiNodeSettings(vibeface_client::NodeSettings),
     AiReadSettings,
     AiProviderSettings(vibeface_client::ProviderSettings),
-    AiSetPrimary(Provider),
+    /// Target provider and whether the screen is in multi-tool mode.
+    AiSetPrimary(Provider, bool),
     AiRootAdd(PathBuf),
     AiRootsRemove(usize),
     AiBackupSave(vibeface_client::BackupModel),
@@ -1171,7 +1172,7 @@ impl Command {
                 | Self::AiNodeSettings(_)
                 | Self::AiReadSettings
                 | Self::AiProviderSettings(_)
-                | Self::AiSetPrimary(_)
+                | Self::AiSetPrimary(..)
                 | Self::AiRootAdd(_)
                 | Self::AiRootsRemove(_)
                 | Self::AiBackupSave(_)

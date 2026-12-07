@@ -3052,7 +3052,7 @@ fn ai_primary_switch_keeps_roots_and_bot_run_directory(cx: &mut TestAppContext) 
     });
     click_scrolled(&h, cx, "ai-primary-Claude Code");
     let (_, command) = scoped(h.commands.try_recv().expect("primary switch"));
-    let Command::AiSetPrimary(provider) = command else {
+    let Command::AiSetPrimary(provider, _) = command else {
         panic!("primary switch must use the backend primary command");
     };
     assert!(matches!(provider, vibeface_client::Provider::Claude));
