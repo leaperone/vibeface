@@ -742,7 +742,7 @@ pub async fn run(
     scope: SessionScope,
 ) -> Result<Option<Value>> {
     use tracing::Instrument as _;
-    let span = tracing::info_span!("agent_turn", conversation_id = %conversation, work_id = tracing::field::Empty);
+    let span = tracing::info_span!("agent_turn", conversation_id = %conversation, work_id = tracing::field::Empty, trigger = tracing::field::Empty);
     turn(node, network, conversation, scope)
         .instrument(span)
         .await

@@ -893,6 +893,7 @@ struct LogQuery {
     source: Option<Source>,
     event: Option<String>,
     conversation_id: Option<String>,
+    trigger: Option<String>,
     grep: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
@@ -948,6 +949,7 @@ pub(crate) fn read_logs(dir: &Path, args: &Value) -> Result<Value> {
         sources: query.source.into_iter().collect(),
         event: query.event,
         conversation_id: query.conversation_id,
+        trigger: query.trigger,
         text: query.grep,
         // One more than a page, so a page cut at `limit` still gets a cursor.
         limit: Some(
@@ -1979,6 +1981,7 @@ mod tests {
                 message: format!("line {index} Bearer secret-token-value"),
                 conversation_id: Some(if index < 150 { "c1" } else { "c2" }.into()),
                 work_id: None,
+                trigger: None,
                 thread_id: None,
                 fields: Default::default(),
             };
@@ -2031,6 +2034,7 @@ mod tests {
                 message: format!("{index} "),
                 conversation_id: None,
                 work_id: None,
+                trigger: None,
                 thread_id: None,
                 fields: Default::default(),
             };
