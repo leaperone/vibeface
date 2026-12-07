@@ -933,7 +933,7 @@ impl UserAction {
                 "user action"
             ),
             Err(error) => {
-                let error: String = format!("{error:#}").chars().take(300).collect();
+                let error = format!("{error:#}");
                 tracing::warn!(
                     event = "user.action",
                     method,

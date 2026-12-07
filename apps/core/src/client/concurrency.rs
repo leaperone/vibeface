@@ -438,6 +438,7 @@ impl Calls {
         let guest_method = policy.guest;
         let fenced = lane != Lane::Ordered || (!guest_method && !policy.transition);
         let display = policy.consistency == ReadConsistency::CommittedDisplay;
+        let action = UserAction::of(&request.input);
         self.active.insert(
             request.id.clone(),
             Active {
@@ -481,6 +482,9 @@ impl Calls {
                     .await
                 }
             };
+            if let Some(action) = action {
+                action.log(&request_session, &result);
+            }
             let effect = match policy.effect {
                 SessionEffect::Subscribe => Some(Effect::Subscribe(
                     request_session.subscribed,

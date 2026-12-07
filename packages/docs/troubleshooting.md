@@ -132,10 +132,10 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 | `node.stopping`、`node.stopped` | Node 开始停止和停止完成。`reason` 是 `stop_requested`（收到停止信号）、`parent_closed`（桌面 App 退出）、`rejoin`、`api` 或 `maintenance`，出错停止时为 error 级并带 `error`。有 `node.started` 却没有 `node.stopped`，说明进程被强制结束或崩溃 |
 | `input.accepted`、`input.rejected` | 收下或拒收一条发来的消息，带 `conversation_id`、`message_id`；收下时 `state` 是排队结果，拒收时 `code` 和 `error` 是原因 |
 | `input.admitted` | 当时没排上队的消息重试后排上了 |
-| `user.action` | 网页、手机、桌面 App 或命令行发来的一次写操作（只读请求不记）：`method` 是请求名，`command` 是工作区命令的类型（如审批、回答），`device` 是发起设备，`operator` 表示经本机维护 socket，`outcome` 是 `ok` 或 `error`（带 `error`），`duration_ms` 是 Node 处理耗时。不记参数和消息正文 |
-| `agent.turn.started` | 一轮回复开始执行，`queued_ms` 是从消息收下到开始的排队时间 |
+| `user.action` | 网页、手机、桌面 App 或命令行发来的一次写操作（只读请求不记）：`method` 是请求名，`command` 是工作区命令的类型（如 `create_task`、`control_task`、`post_channel_message`），`device` 是发起设备，`operator` 表示经本机维护 socket，`outcome` 是 `ok` 或 `error`（带 `error`），`duration_ms` 是 Node 处理耗时。不记参数和消息正文 |
+| `agent.turn.started` | 调度领取一个作业后协调 Agent 一轮开始执行，带 `attempt`、`provider`，`queued_ms` 是从消息收下到开始的排队时间 |
 | `agent.turn.first_output` | 这一轮第一次有文字输出，`elapsed_ms` 从开始执行算起 |
-| `agent.turn.finished`、`agent.turn.held` | 一轮结束或因当天额度用完留在队列，`duration_ms` 是执行耗时，`total_ms` 是从消息收下算起的总耗时 |
+| `agent.turn.finished`、`agent.turn.held` | 一轮结束（带 `state`，没回复时带 `failure`）或因当天额度用完留在队列，`duration_ms` 是执行耗时，`total_ms` 是从消息收下算起的总耗时 |
 | `provider.stage.finished` | Provider 的一个阶段（`stage`，如启动、开会话、执行）结束，`elapsed_ms` 是这一阶段的耗时 |
 | `input.delivered` | 另一台 Node（`origin`）转来的消息或任务结果已排队，`trigger` 是它的触发编号 |
 | `schedule.fired` | 定时任务到点，已排队 |
@@ -155,7 +155,6 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 | `work.dispatched`、`work.dispatch_rejected` | 工作被接纳或派发被拒绝，带 `work_id` 和原因 |
 | `work.turn_started`、`work.start_failed`、`work.start_unknown` | Codex 回合开始、被拒绝或结果未知 |
 | `work.state` | 工作状态变化，结束时带 `outcome` |
-| `agent.turn.started`、`agent.turn.finished` | 调度领取一个作业后协调 Agent 一轮开始（带 `trigger`、`attempt`、`provider`），和这轮的结果（`state`，没回复时带 `failure`） |
 | `agent.tool`、`agent.tool_failed` | 协调 Agent 调用的工具 |
 | `codex.call`、`codex.call_failed` | Agent 经命令行向 Codex App Server 发的请求 |
 | `codex.app_server.stderr` | Codex App Server 的标准错误 |
