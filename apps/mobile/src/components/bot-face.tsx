@@ -1,5 +1,5 @@
 import { useFocusEffect } from 'expo-router'
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { AccessibilityInfo, AppState, View } from 'react-native'
 import Animated, { useAnimatedProps, useAnimatedStyle, useSharedValue } from 'react-native-reanimated'
 import Svg, { Circle, Path } from 'react-native-svg'
@@ -54,31 +54,47 @@ export function ScreenFaces({ children }: { children: ReactNode }) {
 /** Who a face belongs to: its id gives what `avatar` leaves out. */
 export type FaceBot = Pick<BotRecord, 'bot_id' | 'avatar'>
 
-/** A bot's face, picked by its id and avatar and moving with its mood. Hidden from screen readers: the row says the mood. */
-export function BotFace({ bot, mood, size, still }: { bot: FaceBot; mood: Mood; size: number; still?: boolean }) {
-  const { theme } = useUniwind()
-  const dark = theme === 'dark'
-  const { bot_id: botId, avatar } = bot
+const THOUGHT_DOTS = thinkingDots(pose(faceOf(''), 'thinking', 0), 0)
+
+type Palette = { awake: ReturnType<typeof colors>; asleep: ReturnType<typeof colors> }
+
+function StaticBotFace({ botId, avatar, mood, size, palette }: { botId: string; avatar: FaceBot['avatar']; mood: Mood; size: number; palette: Palette }) {
   const look = avatar ? `${avatar.outline}:${avatar.eyes}:${avatar.hue}` : ''
-  const face = useMemo(() => faceOf(botId, avatar), [botId, look])
-  const palette = useMemo(() => ({ awake: colors(face, dark, 1), asleep: colors(face, dark, ASLEEP) }), [face, dark])
-  const reducedMotion = useReduced()
-  const motionOff = useContext(Covered) || reducedMotion || still === true
+  const f = useMemo(() => faceMotion(botId, mood, avatar).frame(null), [botId, look, mood])
+  const ink = mood === 'asleep' ? palette.asleep.ink : palette.awake.ink
+  const hasDots = f.dots[0] > 0 || f.dots[1] > 0 || f.dots[2] > 0
+  return <View importantForAccessibility="no-hide-descendants" accessibilityElementsHidden style={{ width: size, height: size }}>
+    <View style={{ position: 'absolute', inset: 0, transform: [{ translateX: f.dx * size / 100 }, { translateY: f.dy * size / 100 }, { rotate: `${f.rotate}deg` }, { scale: f.scale }] }}>
+      <Svg viewBox="0 0 100 100" width={size} height={size}>
+        {f.ringOpacity > 0 ? <Path d={f.ring} opacity={f.ringOpacity} fill="none" stroke={palette.awake.ring} strokeWidth={HALO.width} /> : null}
+        <Path d={f.body} fill={f.grey >= 1 ? palette.asleep.base : palette.awake.base} />
+        {f.grey > 0 && f.grey < 1 ? <Path d={f.body} opacity={f.grey} fill={palette.asleep.base} /> : null}
+        <Path d={f.left} fill={ink} />
+        <Path d={f.right} fill={ink} />
+      </Svg>
+    </View>
+    {hasDots ? <Svg viewBox="0 0 100 100" width={size} height={size} style={{ position: 'absolute' }}>
+      {THOUGHT_DOTS.map((dot, i) => <Circle key={i} opacity={f.dots[i]} cx={dot.x} cy={dot.y} r={dot.r} fill={palette.awake.thought} />)}
+    </Svg> : null}
+  </View>
+}
+
+function AnimatedBotFace({ botId, avatar, mood, size, palette }: { botId: string; avatar: FaceBot['avatar']; mood: Mood; size: number; palette: Palette }) {
+  const look = avatar ? `${avatar.outline}:${avatar.eyes}:${avatar.hue}` : ''
   const motion = useMemo(() => faceMotion(botId, mood, avatar), [botId, look])
   const frame = useSharedValue<Frame>(useState(() => motion.frame(null))[0])
 
   useEffect(() => {
     const draw = (now: number | null) => { frame.value = motion.frame(now) }
-    draw(motionOff ? null : performance.now())
-    if (motionOff) return
+    draw(performance.now())
     ticks.add(draw)
     kick()
     return () => { ticks.delete(draw) }
-  }, [motion, motionOff, frame])
+  }, [motion, frame])
   useEffect(() => {
     motion.follow(mood)
-    if (motionOff || !active) frame.value = motion.frame(null)
-  }, [motion, mood, motionOff, frame])
+    if (!active) frame.value = motion.frame(null)
+  }, [motion, mood, frame])
 
   const bodyStyle = useAnimatedStyle(() => {
     const f = frame.value
@@ -92,7 +108,6 @@ export function BotFace({ bot, mood, size, still }: { bot: FaceBot; mood: Mood; 
   const dot0 = useAnimatedProps(() => ({ opacity: frame.value.dots[0] }))
   const dot1 = useAnimatedProps(() => ({ opacity: frame.value.dots[1] }))
   const dot2 = useAnimatedProps(() => ({ opacity: frame.value.dots[2] }))
-  const dots = useMemo(() => thinkingDots(pose(face, 'thinking', 0), 0), [face])
   const ink = mood === 'asleep' ? palette.asleep.ink : palette.awake.ink
 
   return <View importantForAccessibility="no-hide-descendants" accessibilityElementsHidden style={{ width: size, height: size }}>
@@ -106,10 +121,30 @@ export function BotFace({ bot, mood, size, still }: { bot: FaceBot; mood: Mood; 
       </Svg>
     </Animated.View>
     <Svg viewBox="0 0 100 100" width={size} height={size} style={{ position: 'absolute' }}>
-      {[dot0, dot1, dot2].map((props, i) => <AnimatedCircle key={i} animatedProps={props} cx={dots[i].x} cy={dots[i].y} r={dots[i].r} fill={palette.awake.thought} />)}
+      {[dot0, dot1, dot2].map((props, i) => <AnimatedCircle key={i} animatedProps={props} cx={THOUGHT_DOTS[i].x} cy={THOUGHT_DOTS[i].y} r={THOUGHT_DOTS[i].r} fill={palette.awake.thought} />)}
     </Svg>
   </View>
 }
+
+/** A bot's face, picked by its id and avatar and moving with its mood. Hidden from screen readers: the row says the mood. */
+export const BotFace = memo(function BotFace({ bot, mood, size, still }: { bot: FaceBot; mood: Mood; size: number; still?: boolean }) {
+  const { theme } = useUniwind()
+  const dark = theme === 'dark'
+  const { bot_id: botId, avatar } = bot
+  const look = avatar ? `${avatar.outline}:${avatar.eyes}:${avatar.hue}` : ''
+  const face = useMemo(() => faceOf(botId, avatar), [botId, look])
+  const palette = useMemo(() => ({ awake: colors(face, dark, 1), asleep: colors(face, dark, ASLEEP) }), [face, dark])
+  const reducedMotion = useReduced()
+  const motionOff = useContext(Covered) || reducedMotion || still === true
+  if (motionOff) return <StaticBotFace botId={botId} avatar={avatar} mood={mood} size={size} palette={palette} />
+  return <AnimatedBotFace botId={botId} avatar={avatar} mood={mood} size={size} palette={palette} />
+}, (prev, next) => prev.mood === next.mood
+  && prev.size === next.size
+  && prev.still === next.still
+  && prev.bot.bot_id === next.bot.bot_id
+  && prev.bot.avatar?.outline === next.bot.avatar?.outline
+  && prev.bot.avatar?.eyes === next.bot.avatar?.eyes
+  && prev.bot.avatar?.hue === next.bot.avatar?.hue)
 
 /**
  * What a bot's face shows: the open chat knows whether a reply is streaming and whether its device is offline; any

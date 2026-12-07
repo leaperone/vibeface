@@ -3,10 +3,11 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { AccessibilityInfo } from 'react-native'
 
 type CopyState = { kind: 'idle' } | { kind: 'pending'; key: string } | { kind: 'copied'; key: string } | { kind: 'failed' }
+const IDLE: CopyState = { kind: 'idle' }
 
 /** Feedback belongs to the displayed source and the latest copy, including its reset timer. */
 export function useClipboardAction(source: unknown, duration = 1500) {
-  const [state, setState] = useState<CopyState>({ kind: 'idle' })
+  const [state, setState] = useState<CopyState>(IDLE)
   const scope = useRef(source)
   const mounted = useRef(false)
   const sequence = useRef(0)
@@ -15,7 +16,7 @@ export function useClipboardAction(source: unknown, duration = 1500) {
     sequence.current++
     clearTimeout(timer.current)
     timer.current = undefined
-    if (mounted.current) setState({ kind: 'idle' })
+    if (mounted.current) setState(IDLE)
   }
   useLayoutEffect(() => {
     scope.current = source
@@ -47,14 +48,14 @@ export function useClipboardAction(source: unknown, duration = 1500) {
     AccessibilityInfo.announceForAccessibility('已复制')
     timer.current = setTimeout(() => {
       if (current()) {
-        setState({ kind: 'idle' })
+        setState(IDLE)
         timer.current = undefined
       }
     }, duration)
     return true
   }
 
-  const visible: CopyState = scope.current === source ? state : { kind: 'idle' }
+  const visible: CopyState = scope.current === source ? state : IDLE
   return {
     busy: visible.kind === 'pending',
     copied: visible.kind === 'copied' ? visible.key : null,

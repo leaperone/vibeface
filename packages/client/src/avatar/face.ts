@@ -22,6 +22,10 @@ export const EYES: readonly Eyes[] = ['dot', 'pill', 'oval', 'wide']
 export const HUES = [20, 45, 100, 130, 155, 180, 205, 230, 255, 285, 315, 345] as const
 const YELLOW = 100
 const ANGLES = Array.from({ length: SAMPLES }, (_, i) => 2 * Math.PI * i / SAMPLES)
+const COS = Float64Array.from(ANGLES, Math.cos)
+const SIN = Float64Array.from(ANGLES, Math.sin)
+const OUTLINE_XS = new Float64Array(SAMPLES)
+const OUTLINE_YS = new Float64Array(SAMPLES)
 
 export function faceOf(id: string, avatar?: Avatar | null): Face {
   let hash = 2166136261
@@ -52,6 +56,9 @@ const BASE = Object.fromEntries(OUTLINES.map(outline => {
   const k = 1 / Math.sqrt(raw.reduce((sum, r) => sum + r * r, 0) / SAMPLES)
   return [outline, raw.map(r => r * k)]
 })) as Record<Outline, number[]>
+const BASE_CLAMPED = Object.fromEntries(
+  OUTLINES.map(outline => [outline, BASE[outline].map(r => clamp(r, 0.85, 1.15))]),
+) as Record<Outline, number[]>
 
 type Motion = Omit<Pose, 'radii' | 'rotate'> & { lean: number; ripple?: (a: number) => number }
 const still = { dx: 0, dy: 0, scale: 1, lean: 0, open: 1, gazeX: 0, gazeY: 0, squint: 0, saturation: 1, ring: 0, dots: 0 }
@@ -79,15 +86,24 @@ const moods: Record<Mood, (t: number, seed: number) => Motion> = {
 
 export function pose(face: Face, mood: Mood, t: number): Pose {
   const { lean, ripple, ...motion } = moods[mood](t, face.seed)
-  const base = BASE[face.outline]
-  const radii = ripple ? base.map((r, i) => clamp(r + ripple(ANGLES[i]), 0.85, 1.15)) : base.map(r => clamp(r, 0.85, 1.15))
+  let radii: number[]
+  if (ripple) {
+    const base = BASE[face.outline]
+    radii = new Array<number>(SAMPLES)
+    for (let i = 0; i < SAMPLES; i++) radii[i] = clamp(base[i] + ripple(ANGLES[i]), 0.85, 1.15)
+  } else {
+    radii = BASE_CLAMPED[face.outline]
+  }
   return { ...motion, radii, rotate: face.tilt + lean }
 }
 
 export function mix(a: Pose, b: Pose, k: number): Pose {
   const l = (x: number, y: number) => x + (y - x) * k
+  const n = a.radii.length
+  const radii = new Array<number>(n)
+  for (let i = 0; i < n; i++) radii[i] = a.radii[i] + (b.radii[i] - a.radii[i]) * k
   return {
-    radii: a.radii.map((r, i) => l(r, b.radii[i])),
+    radii,
     dx: l(a.dx, b.dx), dy: l(a.dy, b.dy), scale: l(a.scale, b.scale), rotate: l(a.rotate, b.rotate),
     open: l(a.open, b.open), gazeX: l(a.gazeX, b.gazeX), gazeY: l(a.gazeY, b.gazeY), squint: l(a.squint, b.squint),
     saturation: l(a.saturation, b.saturation), ring: l(a.ring, b.ring), dots: l(a.dots, b.dots),
@@ -95,7 +111,15 @@ export function mix(a: Pose, b: Pose, k: number): Pose {
 }
 
 export function outlinePath(radii: number[], cx: number, cy: number, r: number): string {
-  return closedPath(radii.map((rho, i) => [cx + r * rho * Math.cos(ANGLES[i]), cy + r * rho * Math.sin(ANGLES[i])]))
+  const n = radii.length
+  const xs = n === SAMPLES ? OUTLINE_XS : new Float64Array(n)
+  const ys = n === SAMPLES ? OUTLINE_YS : new Float64Array(n)
+  for (let i = 0; i < n; i++) {
+    const scaled = r * radii[i]
+    xs[i] = cx + scaled * COS[i]
+    ys[i] = cy + scaled * SIN[i]
+  }
+  return closedPathXY(xs, ys, n)
 }
 
 const THOUGHT = [[82, 15, 4.4], [90, 7.5, 3.4], [95.5, 2.6, 2.5]]
@@ -116,6 +140,21 @@ const contours: Record<Eyes, number[][]> = {
 const happy: Record<Eyes, number[][]> = {
   dot: crescent(5.9), pill: crescent(5.3), oval: crescent(7), wide: crescent(7.3),
 }
+const toAxis = (src: Record<Eyes, number[][]>, axis: 0 | 1) => Object.fromEntries(
+  EYES.map(e => [e, Float64Array.from(src[e], p => p[axis])]),
+) as Record<Eyes, Float64Array>
+const CONTOUR_X = toAxis(contours, 0), CONTOUR_Y = toAxis(contours, 1)
+const HAPPY_X = toAxis(happy, 0), HAPPY_Y = toAxis(happy, 1)
+const CONTOUR_HALF = Object.fromEntries(
+  EYES.map(e => [e, Math.max(...contours[e].map(([, y]) => Math.abs(y)))]),
+) as Record<Eyes, number>
+const WIDE_HIGHLIGHT = ellipse(2, 2).reverse()
+const WIDE_HL_X = Float64Array.from(WIDE_HIGHLIGHT, p => p[0])
+const WIDE_HL_Y = Float64Array.from(WIDE_HIGHLIGHT, p => p[1])
+const SCRATCH_CX = new Float64Array(EYE_POINTS)
+const SCRATCH_CY = new Float64Array(EYE_POINTS)
+const SCRATCH_EX = new Float64Array(EYE_POINTS)
+const SCRATCH_EY = new Float64Array(EYE_POINTS)
 // A shut eye still reads as a line, not as nothing.
 const LID = 1.2
 
@@ -123,17 +162,49 @@ const LID = 1.2
 export function eyePaths(face: Face, p: Pose): string[] {
   const open = clamp(p.open, 0, 1.2)
   const squint = clamp(p.squint, 0, 1)
-  const contour = contours[face.eyes].map(([x, y], i) => [x + (happy[face.eyes][i][0] - x) * squint, y + (happy[face.eyes][i][1] - y) * squint])
-  const half = Math.max(...contour.map(([, y]) => Math.abs(y)))
+  const baseX = CONTOUR_X[face.eyes], baseY = CONTOUR_Y[face.eyes]
+  let cxArr: Float64Array, cyArr: Float64Array, half: number
+  if (squint === 0) {
+    cxArr = baseX
+    cyArr = baseY
+    half = CONTOUR_HALF[face.eyes]
+  } else {
+    const hx = HAPPY_X[face.eyes], hy = HAPPY_Y[face.eyes]
+    half = 0
+    for (let i = 0; i < EYE_POINTS; i++) {
+      SCRATCH_CX[i] = baseX[i] + (hx[i] - baseX[i]) * squint
+      const y = baseY[i] + (hy[i] - baseY[i]) * squint
+      SCRATCH_CY[i] = y
+      const ay = Math.abs(y)
+      if (ay > half) half = ay
+    }
+    cxArr = SCRATCH_CX
+    cyArr = SCRATCH_CY
+  }
   const k = Math.max(open, LID / half)
   const cy = 46 + p.gazeY
-  return [-1, 1].map(side => {
-    const cx = 50 + side * face.gap + p.gazeX
-    const body = closedPath(contour.map(([x, y]) => [cx + x, cy + y * k]))
-    if (face.eyes !== 'wide' || open < 0.6 || squint > 0.3) return body
-    // Wound against the eye so the nonzero fill leaves a highlight hole.
-    return `${body}${closedPath(ellipse(2, 2).reverse().map(([x, y]) => [cx + 2.5 + x, cy - 2.8 * k + y]))}`
-  })
+  const hasHighlight = face.eyes === 'wide' && open >= 0.6 && squint <= 0.3
+  const out = new Array<string>(2)
+  for (let s = 0; s < 2; s++) {
+    const cx = 50 + (s === 0 ? -1 : 1) * face.gap + p.gazeX
+    for (let i = 0; i < EYE_POINTS; i++) {
+      SCRATCH_EX[i] = cx + cxArr[i]
+      SCRATCH_EY[i] = cy + cyArr[i] * k
+    }
+    const body = closedPathXY(SCRATCH_EX, SCRATCH_EY, EYE_POINTS)
+    if (!hasHighlight) {
+      out[s] = body
+    } else {
+      const hx0 = cx + 2.5, hy0 = cy - 2.8 * k
+      for (let i = 0; i < EYE_POINTS; i++) {
+        SCRATCH_EX[i] = hx0 + WIDE_HL_X[i]
+        SCRATCH_EY[i] = hy0 + WIDE_HL_Y[i]
+      }
+      // Wound against the eye so the nonzero fill leaves a highlight hole.
+      out[s] = body + closedPathXY(SCRATCH_EX, SCRATCH_EY, EYE_POINTS)
+    }
+  }
+  return out
 }
 
 /** Body gradient stops (radial, centred at 38% 30%), ink and the warning halo, all at one perceived lightness. */
@@ -202,13 +273,31 @@ function crescent(w: number) {
   })
 }
 
-function closedPath(points: number[][]) {
-  const n = points.length
-  const f = (v: number) => Math.round(v * 100) / 100
-  let d = `M${f(points[0][0])} ${f(points[0][1])}`
+const FMT_OFFSET = 2000
+const FMT_SIZE = 14001
+const FMT = new Array<string>(FMT_SIZE)
+function fmt2(v: number): string {
+  const n = Math.round(v * 100)
+  const idx = n + FMT_OFFSET
+  if (idx >= 0 && idx < FMT_SIZE) {
+    let s = FMT[idx]
+    if (s === undefined) {
+      s = String(n / 100)
+      FMT[idx] = s
+    }
+    return s
+  }
+  return String(n / 100)
+}
+
+function closedPathXY(xs: Float64Array, ys: Float64Array, n: number): string {
+  let d = `M${fmt2(xs[0])} ${fmt2(ys[0])}`
   for (let i = 0; i < n; i++) {
-    const [p0, p1, p2, p3] = [points[(i + n - 1) % n], points[i], points[(i + 1) % n], points[(i + 2) % n]]
-    d += `C${f(p1[0] + (p2[0] - p0[0]) / 6)} ${f(p1[1] + (p2[1] - p0[1]) / 6)} ${f(p2[0] - (p3[0] - p1[0]) / 6)} ${f(p2[1] - (p3[1] - p1[1]) / 6)} ${f(p2[0])} ${f(p2[1])}`
+    const i0 = i === 0 ? n - 1 : i - 1
+    const i2 = i + 1 < n ? i + 1 : 0
+    const i3 = i + 2 < n ? i + 2 : i + 2 - n
+    const x1 = xs[i], y1 = ys[i], x2 = xs[i2], y2 = ys[i2]
+    d += `C${fmt2(x1 + (x2 - xs[i0]) / 6)} ${fmt2(y1 + (y2 - ys[i0]) / 6)} ${fmt2(x2 - (xs[i3] - x1) / 6)} ${fmt2(y2 - (ys[i3] - y1) / 6)} ${fmt2(x2)} ${fmt2(y2)}`
   }
   return `${d}Z`
 }

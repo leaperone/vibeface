@@ -2,8 +2,32 @@ import type { WorkspaceHistory, WorkspaceHistoryItem } from '@vibeface/client/wo
 
 /** Inputs already carry the server's total event order; wall-clock timestamps cannot sort them. */
 function appendUnique(older: WorkspaceHistoryItem[], newer: WorkspaceHistoryItem[]) {
-  const incoming = new Set(newer.map(event => event.event_hash))
-  return [...older.filter(event => !incoming.has(event.event_hash)), ...newer]
+  const incoming = new Set<string>()
+  for (let i = 0; i < newer.length; i += 1) incoming.add(newer[i].event_hash)
+  const merged: WorkspaceHistoryItem[] = []
+  for (let i = 0; i < older.length; i += 1) {
+    if (!incoming.has(older[i].event_hash)) merged.push(older[i])
+  }
+  for (let i = 0; i < newer.length; i += 1) merged.push(newer[i])
+  return merged
+}
+
+function mergePagesNewestFirst(pagesNewestFirst: WorkspaceHistory[]): WorkspaceHistoryItem[] {
+  if (pagesNewestFirst.length === 1) return pagesNewestFirst[0].events
+  const seen = new Set<string>()
+  const reversed: WorkspaceHistoryItem[] = []
+  for (let p = 0; p < pagesNewestFirst.length; p += 1) {
+    const events = pagesNewestFirst[p].events
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i]
+      if (!seen.has(event.event_hash)) {
+        seen.add(event.event_hash)
+        reversed.push(event)
+      }
+    }
+  }
+  reversed.reverse()
+  return reversed
 }
 
 export const MAX_WORKSPACE_HISTORY_EVENTS = 2048
@@ -41,21 +65,47 @@ export async function refreshWorkspaceHistory({ current, first, readOlder, isCur
 }): Promise<WorkspaceHistory | null> {
   if (!isCurrent()) return null
   if (current && current.history_authority !== first.history_authority) return trimNewest(first, maxEvents)
-  let fresh = first
-  const known = new Set(current?.events.map(event => event.event_hash) ?? [])
+  if (!current) return trimNewest(first, maxEvents)
+  // Fast check: when first page already ends at current's tail with identical references, skip allocations.
+  if (!first.complete && first.events.length > 0 && first.events.length <= current.events.length) {
+    const offset = current.events.length - first.events.length
+    let identicalTail = true
+    for (let i = 0; i < first.events.length; i += 1) {
+      if (current.events[offset + i] !== first.events[i]) { identicalTail = false; break }
+    }
+    if (identicalTail) return trimNewest(current, maxEvents)
+  }
+  const known = new Set<string>()
+  for (let i = 0; i < current.events.length; i += 1) known.add(current.events[i].event_hash)
   const visited = new Set<string>()
-  while (current && !fresh.complete && fresh.events.length < maxEvents && !fresh.events.some(event => known.has(event.event_hash))) {
+  const pagesNewestFirst: WorkspaceHistory[] = [first]
+  const freshSeen = new Set<string>()
+  let overlap = false
+  for (let i = 0; i < first.events.length; i += 1) {
+    const hash = first.events[i].event_hash
+    freshSeen.add(hash)
+    if (known.has(hash)) overlap = true
+  }
+  let oldestPage = first
+  while (!oldestPage.complete && freshSeen.size < maxEvents && !overlap) {
     if (!isCurrent()) return null
-    const cursor = fresh.next_cursor
+    const cursor = oldestPage.next_cursor
     if (!cursor || visited.has(cursor)) throw new Error('历史分页未能继续，请重新加载记录。')
     visited.add(cursor)
     const page = await readOlder(cursor)
-    if (fresh.history_authority !== page.history_authority) throw new Error('历史已经变化，请重新加载记录。')
-    fresh = { ...page, events: appendUnique(page.events, fresh.events) }
+    if (oldestPage.history_authority !== page.history_authority) throw new Error('历史已经变化，请重新加载记录。')
+    pagesNewestFirst.push(page)
+    oldestPage = page
+    for (let i = 0; i < page.events.length; i += 1) {
+      const hash = page.events[i].event_hash
+      freshSeen.add(hash)
+      if (known.has(hash)) overlap = true
+    }
   }
   if (!isCurrent()) return null
-  if (!current || fresh.complete || !fresh.events.some(event => known.has(event.event_hash))) return trimNewest(fresh, maxEvents)
-  return trimNewest({ ...current, events: appendUnique(current.events, fresh.events) }, maxEvents)
+  const freshEvents = mergePagesNewestFirst(pagesNewestFirst)
+  if (oldestPage.complete || !overlap) return trimNewest({ ...oldestPage, events: freshEvents }, maxEvents)
+  return trimNewest({ ...current, events: appendUnique(current.events, freshEvents) }, maxEvents)
 }
 
 /** Search destinations are real message IDs (or an explicit event hash), never a work/task ID. */

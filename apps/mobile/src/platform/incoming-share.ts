@@ -104,22 +104,39 @@ export function incomingShares(storage: KeyValue, newId: () => string = () => gl
     return state
   }
   function write(next: Inbox) {
-    storage.setItem(storageKey, JSON.stringify(next))
-    raw = undefined
-    read()
+    const encoded = JSON.stringify(next)
+    storage.setItem(storageKey, encoded)
+    if (storage.getItem(storageKey) === encoded && next.items.length <= 20 && next.items.every(share)) {
+      raw = encoded
+      state = next
+    } else {
+      raw = undefined
+      read()
+    }
     for (const listener of listeners) listener()
   }
   function replace(id: string, change: (item: IncomingShare) => IncomingShare) {
     const current = read()
-    if (!current.items.some(item => item.material.id === id)) throw new Error('分享资料已变更或清除，请重新查看。')
-    write({ ...current, items: current.items.map(item => item.material.id === id ? change(item) : item) })
+    let found = false
+    const items = current.items.map(item => {
+      if (item.material.id !== id) return item
+      found = true
+      return change(item)
+    })
+    if (!found) throw new Error('分享资料已变更或清除，请重新查看。')
+    write({ ...current, items })
   }
   function saved(id: string, messageId: string) {
-    if (!read().items.some(item => item.material.id === id)) return
-    replace(id, item => {
+    const current = read()
+    let found = false
+    const items = current.items.map(item => {
+      if (item.material.id !== id) return item
+      found = true
       if (item.kind === 'draft' || item.messageId !== messageId) throw new Error('本地消息编号不匹配，请查看原对话。')
-      return { ...item, kind: 'saved' }
+      return { ...item, kind: 'saved' as const }
     })
+    if (!found) return
+    write({ ...current, items })
   }
   return {
     read: () => read().items,

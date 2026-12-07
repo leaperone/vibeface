@@ -1,5 +1,5 @@
 import { Check, CircleAlert, CircleX, Copy, RefreshCw, ScrollText } from 'lucide-react-native'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import type { LogFilter, LogLevel, LogRecord, LogSource } from '@vibeface/client/lib/web-log.ts'
 import { nodeName } from '@vibeface/client/workspace/labels.ts'
@@ -64,8 +64,9 @@ function titleOf(record: LogRecord) {
   return /[一-鿿]/.test(record.message) ? record.message.split(/\r?\n/)[0] || '设备日志' : '收到一条设备日志'
 }
 
+const LOG_TIME_FORMATTER = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 function timeOf(ms: number) {
-  return new Date(ms).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+  return LOG_TIME_FORMATTER.format(ms)
 }
 
 export default function Logs() {
@@ -85,9 +86,15 @@ export default function Logs() {
     if (!allowed || !shared) return
     void run('load', async () => setRecords((await readLogs({ limit: 100 })).reverse()))
   }, [allowed, shared?.generation])
+  const botByConv = useMemo(() => new Map((shared?.bots ?? []).map((item) => [item.conversation_id, item.name])), [shared?.bots])
+  const workById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const item of shared?.openWorks ?? []) map.set(item.work_id, item.title)
+    for (const item of shared?.data?.works ?? []) if (!map.has(item.work_id)) map.set(item.work_id, item.title)
+    return map
+  }, [shared?.openWorks, shared?.data?.works])
   if (!shared) return <EmptyState icon={ScrollText} title="设备暂时离线" className="flex-1 justify-center" />
   if (!allowed) return <EmptyState icon={ScrollText} title="只有管理设备能看日志" className="flex-1 justify-center" />
-  const works = [...shared.openWorks, ...(shared.data?.works ?? [])]
   return <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-3 p-4 pb-10">
     <View className="flex-row items-center justify-between gap-3">
       <Text className="text-sm text-muted">只读显示最近 100 条</Text>
@@ -98,8 +105,8 @@ export default function Logs() {
     {error ? <ErrorText error={error} /> : null}
     {records === null ? error ? null : <View className="gap-2"><Skeleton className="h-16 rounded-panel" /><Skeleton className="h-16 rounded-panel" /><Skeleton className="h-16 rounded-panel" /></View>
       : records.length ? records.map((record, index) => {
-        const bot = record.conversation_id ? shared.bots.find((item) => item.conversation_id === record.conversation_id)?.name : undefined
-        const work = record.work_id ? works.find((item) => item.work_id === record.work_id)?.title : undefined
+        const bot = record.conversation_id ? botByConv.get(record.conversation_id) : undefined
+        const work = record.work_id ? workById.get(record.work_id) : undefined
         const target = textField(record.fields, ['target', 'target_node', 'device_id'])
         const computer = target ? nodeName(target, { nodes: shared.nodes, directory: device.directory }) : undefined
         return <LogRow key={`${record.ts_ms}:${index}`} record={record} bot={bot} work={work} computer={computer} />
@@ -107,11 +114,16 @@ export default function Logs() {
   </ScrollView>
 }
 
-function LogRow({ record, bot, work, computer }: { record: LogRecord; bot?: string; work?: string; computer?: string }) {
+function LogFields({ fields }: { fields: Record<string, unknown> }) {
+  const formatted = useMemo(() => JSON.stringify(fields, null, 2), [fields])
+  return <Text selectable className="max-h-64 rounded-control bg-surface-muted p-3 font-mono text-sm">{formatted}</Text>
+}
+
+const LogRow = memo(function LogRow({ record, bot, work, computer }: { record: LogRecord; bot?: string; work?: string; computer?: string }) {
   const title = titleOf(record)
   const quiet = external(record)
   const message = record.message !== title && /[一-鿿]/.test(record.message) ? record.message : undefined
-  const fields = record.fields && Object.keys(record.fields).length ? JSON.stringify(record.fields, null, 2) : ''
+  const hasFields = Boolean(record.fields && Object.keys(record.fields).length)
   const { busy, copied, copy } = useClipboardAction(record)
   return <View className="rounded-panel border border-border bg-surface  ">
     <View className="flex-row items-start">
@@ -142,8 +154,8 @@ function LogRow({ record, bot, work, computer }: { record: LogRecord; bot?: stri
         {record.conversation_id ? <Text selectable className="font-mono text-sm text-muted">对话 · {record.conversation_id}</Text> : null}
         {record.work_id ? <Text selectable className="font-mono text-sm text-muted">任务 · {record.work_id}</Text> : null}
         {record.thread_id ? <Text selectable className="font-mono text-sm text-muted">会话 · {record.thread_id}</Text> : null}
-        {fields ? <Text selectable className="max-h-64 rounded-control bg-surface-muted p-3 font-mono text-sm">{fields}</Text> : null}
+        {hasFields && record.fields ? <LogFields fields={record.fields} /> : null}
       </View>
     </Details>
   </View>
-}
+})

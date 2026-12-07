@@ -519,14 +519,29 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     clearTimeout(reconnectTimer.current); reconnectTimer.current = null; setRetryAt(null)
     scheduleReconnect(true)
   }
+  const lanTagCache = useRef<{ hour: number; entries: Map<string, boolean> }>({ hour: -1, entries: new Map() })
   /** Which of `nodes`, members of `networkId`, advertise in `sightings` and where they listen; none without a LAN. */
   function lanSeen(networkId: string, nodes: string[], sightings = lanSightings.current): Map<string, string[]> | undefined {
     const { lan } = platform
     if (!lan) return undefined
+    const hour = Math.floor(Date.now() / 3_600_000)
+    if (lanTagCache.current.hour !== hour) lanTagCache.current = { hour, entries: new Map() }
+    const cache = lanTagCache.current.entries
+    const uniqueNodes = nodes.length > 1 ? [...new Set(nodes)] : nodes
     const seen = new Map<string, string[]>()
     for (const { tag, addrs } of sightings) {
-      const node = nodes.find(id => lan.names(tag, networkId, id))
-      if (node) seen.set(node, [...seen.get(node) ?? [], ...addrs])
+      let matched: string | undefined
+      for (const id of uniqueNodes) {
+        const key = `${networkId}\0${id}\0${tag}`
+        let ok = cache.get(key)
+        if (ok === undefined) {
+          ok = lan.names(tag, networkId, id)
+          if (cache.size >= 256) cache.clear()
+          cache.set(key, ok)
+        }
+        if (ok) { matched = id; break }
+      }
+      if (matched) seen.set(matched, [...seen.get(matched) ?? [], ...addrs])
     }
     return seen
   }
@@ -1692,7 +1707,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       const response = record(await connection.request('directory'))
       const state = record(response.state), now = nodeNow(response)
       verified = verifyState(state, opened.networkId, now)
-      if (verifiedView(state, opened.networkId, now).recovery_key !== opened.root.deviceId()) throw superseded()
+      if (parseView(JSON.parse(verified.viewJson())).recovery_key !== opened.root.deviceId()) throw superseded()
       const next = Identity.generate()
       let checkpoints: unknown[]
       try {

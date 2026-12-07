@@ -336,7 +336,7 @@ impl Handshake {
             })
             .map_err(|_| "Noise identity payload encoding failed")?
         };
-        let mut output = vec![0; MAX_MESSAGE];
+        let mut output = vec![0; payload.len().saturating_add(128).min(MAX_MESSAGE)];
         let size = inner
             .write_message(&payload, &mut output)
             .map_err(|_| "Noise handshake write failed")?;
@@ -350,7 +350,7 @@ impl Handshake {
             return Err("Noise handshake message too large".into());
         }
         let inner = self.inner.as_mut().ok_or("Noise handshake closed")?;
-        let mut output = vec![0; MAX_MESSAGE];
+        let mut output = vec![0; message.len()];
         let size = inner
             .read_message(message, &mut output)
             .map_err(|_| "Noise handshake rejected")?;
@@ -433,13 +433,17 @@ impl Channel {
         if payload.len() > MAX_APPLICATION_MESSAGE {
             return Err("application message too large".into());
         }
-        let mut frame = Vec::with_capacity(payload.len() + 4);
-        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        frame.extend_from_slice(payload);
-        frame
-            .chunks(RECORD_PLAINTEXT)
-            .map(|record| self.seal(record))
-            .collect()
+        let total = payload.len() + 4;
+        let mut records = Vec::with_capacity(total.div_ceil(RECORD_PLAINTEXT));
+        let first_payload = payload.len().min(RECORD_PLAINTEXT - 4);
+        let mut first = Vec::with_capacity(4 + first_payload);
+        first.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        first.extend_from_slice(&payload[..first_payload]);
+        records.push(self.seal(&first)?);
+        for chunk in payload[first_payload..].chunks(RECORD_PLAINTEXT) {
+            records.push(self.seal(chunk)?);
+        }
+        Ok(records)
     }
 
     pub fn open_record(&mut self, record: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -453,6 +457,30 @@ impl Channel {
     }
 
     fn open_record_inner(&mut self, record: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(expected) = self.incoming_len {
+            if record.len() < 16 || record.len() > MAX_MESSAGE {
+                return Err("invalid Noise ciphertext size".into());
+            }
+            let max_plain = record.len() - 16;
+            let start = self.incoming.len();
+            let remaining = expected - start;
+            if max_plain <= remaining && max_plain <= RECORD_PLAINTEXT {
+                let inner = self.inner.as_mut().ok_or("Noise channel closed")?;
+                self.incoming.resize(start + max_plain, 0);
+                let size = inner
+                    .read_message(record, &mut self.incoming[start..])
+                    .map_err(|_| "Noise ciphertext authentication failed")?;
+                self.incoming.truncate(start + size);
+                if size == 0 || size > RECORD_PLAINTEXT {
+                    return Err("invalid application record size".into());
+                }
+                if self.incoming.len() == expected {
+                    self.incoming_len = None;
+                    return Ok(Some(std::mem::take(&mut self.incoming)));
+                }
+                return Ok(None);
+            }
+        }
         let plain = self.open(record)?;
         if plain.is_empty() || plain.len() > RECORD_PLAINTEXT {
             return Err("invalid application record size".into());
@@ -467,8 +495,16 @@ impl Channel {
             if length > MAX_APPLICATION_MESSAGE {
                 return Err("application message too large".into());
             }
+            let body = &plain[4..];
+            if body.len() > length {
+                return Err("application message has trailing bytes".into());
+            }
+            if body.len() == length {
+                return Ok(Some(body.to_vec()));
+            }
             self.incoming_len = Some(length);
-            &plain[4..]
+            self.incoming.reserve(length.min(1024 * 1024));
+            body
         } else {
             plain.as_slice()
         };

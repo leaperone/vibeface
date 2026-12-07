@@ -4,7 +4,7 @@ use super::records::{device_id, ensure_not_root, verify_payload};
 use super::{
     GOVERNANCE_DOMAIN, GovernanceAction, GovernanceEvent, IDENTITY_VERSION, IdentityKind,
     MAX_CHECKPOINT_RECORDS, MAX_GOVERNANCE_EVENTS, MAX_MANAGEMENT_DEPTH, MAX_PARENTS,
-    MAX_SCOPE_PARENTS, Member, NetworkState, Revocation, validate_hash,
+    MAX_SCOPE_PARENTS, Member, NetworkState, RECOVERY_DOMAIN, Revocation, validate_hash,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,14 +106,20 @@ impl NetworkState {
                     .all(|epoch| epoch.key != checkpoint.recovery_key),
                 "a recovery key cannot be used twice"
             );
-            let parent = (0..epochs.len())
-                .rev()
-                .find(|parent| {
+            let parent = if checkpoint.network_id == self.genesis.network_id
+                && checkpoint.validate_shape().is_ok()
+            {
+                let signing = checkpoint.signing_bytes()?;
+                let message = crate::signing_message(RECOVERY_DOMAIN, &signing)?;
+                (0..epochs.len()).rev().find(|parent| {
                     checkpoint
-                        .verify(&self.genesis, &epochs[*parent].key)
+                        .verify_with_message(&self.genesis, &epochs[*parent].key, &message)
                         .is_ok()
                 })
-                .context("recovery checkpoint is not signed by a recovery key of this network")?;
+            } else {
+                None
+            }
+            .context("recovery checkpoint is not signed by a recovery key of this network")?;
             let (scope, mut lineage, base, retired) = match &checkpoint.directory {
                 Some(directory) => (
                     index + 1,

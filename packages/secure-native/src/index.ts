@@ -32,6 +32,9 @@ function call<T>(run: () => T): T {
 }
 
 function toBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes.buffer
+  }
   return new Uint8Array(bytes).buffer
 }
 
