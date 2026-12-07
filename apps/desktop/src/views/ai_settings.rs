@@ -420,87 +420,12 @@ impl Desktop {
                 Command::AiReadSettings,
                 cx,
             ))
-            .child(self.ask("ai-simplify", "停用", Command::AiSimplify, cx))
-            .child(self.row("默认模型", "默认模型"));
+            .child(self.ask("ai-simplify", "停用", Command::AiSimplify, cx));
 
-        let mut model_choices = div().flex().flex_wrap().gap_2();
-        for provider in provider_ids() {
-            let label = format!("{} {}", provider_name(&provider), "自动");
-            let settings = vibeface_client::NodeSettings {
-                roots: vec![],
-                manager: Some(ManagerSettings {
-                    provider: provider.clone(),
-                    workspace: PathBuf::from("."),
-                    model: String::new(),
-                    reasoning_effort: None,
-                    backup: BackupPolicy::default(),
-                }),
-            };
-            model_choices = model_choices.child(
-                self.button(
-                    format!("ai-model-{}", provider_name(&provider)),
-                    label,
-                    Command::AiNodeSettings(settings),
-                    cx,
-                )
-                .primary(),
-            );
-            if let Some(state) = self
-                .ai_settings
-                .providers
-                .iter()
-                .find(|item| item.provider == provider_name(&provider))
-                && let Some(current) = self.ai_settings.settings.as_ref()
-            {
-                for model in &state.models {
-                    let manager = current.manager.clone().unwrap_or(ManagerSettings {
-                        provider: provider.clone(),
-                        workspace: PathBuf::from("."),
-                        model: String::new(),
-                        reasoning_effort: None,
-                        backup: BackupPolicy::default(),
-                    });
-                    let mut next = manager.clone();
-                    next.provider = provider.clone();
-                    next.model = model.id.clone();
-                    model_choices = model_choices.child(self.button(
-                        format!("ai-manager-model-{}-{}", provider_name(&provider), model.id),
-                        model.name.clone(),
-                        Command::AiNodeSettings(vibeface_client::NodeSettings {
-                            roots: current.roots.clone(),
-                            manager: Some(next),
-                        }),
-                        cx,
-                    ));
-                }
-            }
-            if let Some(state) = self
-                .ai_settings
-                .providers
-                .iter()
-                .find(|item| item.provider == provider_name(&provider))
-            {
-                for model in &state.models {
-                    let settings = vibeface_client::ProviderSettings {
-                        provider: provider.clone(),
-                        bot: None,
-                        execution: None,
-                        execution_model: Some(model.id.clone()),
-                        bin: None,
-                        app_server: None,
-                        opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep,
-                        connect_local: false,
-                        env: BTreeMap::new(),
-                    };
-                    model_choices = model_choices.child(self.button(
-                        format!("ai-execution-model-{}", model.id),
-                        model.name.clone(),
-                        Command::AiProviderSettings(settings),
-                        cx,
-                    ));
-                }
-            }
-        }
+        let (provider_choices, mut model_choices) = self.ai_primary_choices(cx);
+        page = page
+            .child(provider_choices)
+            .child(div().text_sm().child("默认模型"));
         if let Some(current) = self.ai_settings.settings.as_ref()
             && let Some(manager) = current.manager.as_ref()
         {
@@ -1267,6 +1192,112 @@ impl Desktop {
             page = page.child(panel);
         }
         page.into_any_element()
+    }
+
+    /// Primary AI provider row and the default-model option row for the current primary. Split
+    /// out of `ai_settings` so the element tree is boxed here (debug test-thread stack).
+    fn ai_primary_choices(&self, cx: &mut Context<Self>) -> (AnyElement, Div) {
+        // Primary AI: pick the provider only. The rest of the node settings (roots, Bot 运行目录,
+        // backups) is carried over unchanged; a provider switch starts on its automatic model.
+        let mut provider_choices = div().flex().flex_wrap().gap_2();
+        let mut model_choices = div().flex().flex_wrap().gap_2();
+        if let Some(current) = self.ai_settings.settings.as_ref() {
+            let active = current
+                .manager
+                .as_ref()
+                .map(|manager| manager.provider.clone());
+            for provider in provider_ids() {
+                let selected = active
+                    .as_ref()
+                    .is_some_and(|active| provider_name(active) == provider_name(&provider));
+                let catalog_first = self
+                    .ai_settings
+                    .providers
+                    .iter()
+                    .find(|item| item.provider == provider_name(&provider))
+                    .and_then(|state| state.models.first())
+                    .map(|model| model.id.clone());
+                let next = current.manager.clone().map(|mut manager| {
+                    manager.provider = provider.clone();
+                    manager.model = if matches!(provider, Provider::Cursor) {
+                        catalog_first.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    manager.reasoning_effort = None;
+                    manager
+                });
+                let roots = current.roots.clone();
+                let button = Button::new(SharedString::from(format!(
+                    "ai-primary-{}",
+                    provider_name(&provider)
+                )))
+                .label(provider_name(&provider))
+                .w_auto()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let Some(manager) = next.clone() else {
+                        return;
+                    };
+                    if selected
+                        || manager.model.is_empty() && matches!(manager.provider, Provider::Cursor)
+                    {
+                        return;
+                    }
+                    this.send(
+                        Command::AiNodeSettings(vibeface_client::NodeSettings {
+                            roots: roots.clone(),
+                            manager: Some(manager),
+                        }),
+                        cx,
+                    );
+                }));
+                provider_choices =
+                    provider_choices.child(if selected { button.primary() } else { button });
+            }
+            if let Some(manager) = current.manager.as_ref() {
+                let catalog = self
+                    .ai_settings
+                    .providers
+                    .iter()
+                    .find(|item| item.provider == provider_name(&manager.provider))
+                    .map(|state| state.models.clone())
+                    .unwrap_or_default();
+                let mut options = vec![(String::new(), "自动".to_owned())];
+                options.extend(catalog.into_iter().map(|model| (model.id, model.name)));
+                for (id, name) in options {
+                    if id.is_empty() && matches!(manager.provider, Provider::Cursor) {
+                        continue;
+                    }
+                    let selected = manager.model == id;
+                    let next = manager_after_model_pick(manager, &id, false);
+                    let roots = current.roots.clone();
+                    let button = Button::new(SharedString::from(format!(
+                        "ai-manager-model-{}",
+                        if id.is_empty() { "auto" } else { id.as_str() }
+                    )))
+                    .label(name)
+                    .w_auto()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let Some(next) = next.clone() else {
+                            return;
+                        };
+                        if selected {
+                            return;
+                        }
+                        this.send(
+                            Command::AiNodeSettings(vibeface_client::NodeSettings {
+                                roots: roots.clone(),
+                                manager: Some(next),
+                            }),
+                            cx,
+                        );
+                    }));
+                    model_choices =
+                        model_choices.child(if selected { button.primary() } else { button });
+                }
+            }
+        }
+        (provider_choices.into_any_element(), model_choices)
     }
 
     /// 高级设置 for one provider. Kept out of `ai_settings` so the element tree is boxed at this

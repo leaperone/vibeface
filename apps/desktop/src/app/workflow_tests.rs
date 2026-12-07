@@ -2602,18 +2602,6 @@ fn ai_settings_model_execution_and_detail_controls_send_expected_commands(cx: &m
         gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
     );
 
-    click(&h, cx, "ai-model-Codex");
-    let (generation, command) = scoped(h.commands.try_recv().expect("AI model selection"));
-    assert_eq!(generation, 7);
-    let Command::AiNodeSettings(settings) = command else {
-        panic!("model preset must write node settings");
-    };
-    let manager = settings.manager.expect("preset includes manager settings");
-    assert!(matches!(manager.provider, Provider::Codex));
-    assert_eq!(manager.model, "");
-    assert_eq!(manager.workspace, std::path::PathBuf::from("."));
-    assert!(h.commands.try_recv().is_err());
-
     click(&h, cx, "ai-provider-codex-execution");
     let (generation, command) = scoped(h.commands.try_recv().expect("AI execution toggle"));
     assert_eq!(generation, 7);
@@ -2917,4 +2905,33 @@ fn cursor_credentials_cannot_be_set_as_environment() {
         &Provider::Codex,
         "CURSOR_API_KEY"
     ));
+}
+
+#[gpui_kit::test]
+fn ai_primary_switch_keeps_roots_and_bot_run_directory(cx: &mut TestAppContext) {
+    let mut h = open_codex_advanced(cx);
+    h.view.update(cx, |view, cx| {
+        view.ai_settings.advanced_open = false;
+        view.ai_settings.selected_tool = None;
+        cx.notify();
+    });
+    click_scrolled(&h, cx, "ai-primary-Claude Code");
+    let (_, command) = scoped(h.commands.try_recv().expect("primary switch"));
+    let Command::AiNodeSettings(settings) = command else {
+        panic!("primary switch must be a node settings write");
+    };
+    assert_eq!(settings.roots.len(), 1, "allowed folders must be preserved");
+    let manager = settings.manager.expect("manager");
+    assert!(matches!(
+        manager.provider,
+        vibeface_client::Provider::Claude
+    ));
+    assert_eq!(manager.workspace.to_string_lossy(), "/work/old");
+    assert!(manager.model.is_empty());
+
+    click_scrolled(&h, cx, "ai-primary-Codex");
+    assert!(
+        h.commands.try_recv().is_err(),
+        "picking the current primary must not write"
+    );
 }
