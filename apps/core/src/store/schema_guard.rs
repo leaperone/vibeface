@@ -1,6 +1,7 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension as _};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -469,6 +470,19 @@ pub(crate) fn install_derived_objects(connection: &Connection) -> Result<()> {
 }
 
 fn validate_schema(connection: &Connection, allow_missing_derived: bool) -> Result<()> {
+    let mismatches = schema_mismatches(connection, allow_missing_derived)?;
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "data_schema_mismatch: database user_version matches the current data epoch but schema metadata does not match this Core build. \
+Keep a backup of the Node data directory and its identity. This database needs offline repair before this Core can start; do not wipe identity or change the data epoch.\n{}",
+        mismatches.join("\n")
+    );
+}
+
+/// Sorted, human-readable list of every way `connection` differs from this Core's schema.
+fn schema_mismatches(connection: &Connection, allow_missing_derived: bool) -> Result<Vec<String>> {
     let expected = expected_application_shape()?;
     let actual = application_shape(connection)?;
     let mut mismatches = Vec::new();
@@ -517,15 +531,225 @@ fn validate_schema(connection: &Connection, allow_missing_derived: bool) -> Resu
         }
     }
 
-    if mismatches.is_empty() {
-        return Ok(());
-    }
     mismatches.sort();
-    bail!(
-        "data_schema_mismatch: database user_version matches the current data epoch but schema metadata does not match this Core build. \
-Keep a backup of the Node data directory and its identity. This database needs offline repair before this Core can start; do not wipe identity or change the data epoch.\n{}",
-        mismatches.join("\n")
+    Ok(mismatches)
+}
+
+// ---------------------------------------------------------------------------------------------
+// One-time additive repair of databases created by an older build.
+//
+// `1_initial.sql` was edited in place between `core-v0.0.1-hourly.2026112117` and later builds
+// while `DATA_EPOCH` stayed 1, so such databases are refused with `data_schema_mismatch`.
+// Cunky approved (2026-12-07, direction 2) a repair that is strictly additive and nothing else:
+//
+// | object                               | added as                         | meaning of the value an old row gets |
+// | ------------------------------------ | -------------------------------- | ------------------------------------ |
+// | `messages.quotes`                    | `TEXT NULL`                      | NULL: the message quotes nothing     |
+// | `scheduler_sessions.parked_at`       | `TEXT NULL`                      | NULL: no parked cursor to resume     |
+// | `scheduler_jobs.accepted_at_ms`      | `INTEGER NOT NULL DEFAULT 0`     | 0: no acceptance time recorded; the first ordering sets it (`accept_time_from`) |
+// | `scheduler_jobs.retry_at_ms`         | `INTEGER NOT NULL DEFAULT 0`     | 0: no retry wait                     |
+// | `scheduler_jobs.start_failures`      | `INTEGER NOT NULL DEFAULT 0`     | 0: no start failure recorded         |
+// | `scheduler_native_sessions` (table)  | created empty                    | empty: no saved parked native session |
+//
+// Derived objects (`session_digests`, `work_journal` and their indexes) are not handled here:
+// `install_derived_objects` already rebuilds them from the signed events, so they stay a
+// derived-object concern. Any other difference, including a whitelisted object that exists with
+// a different shape, is not repaired and the database is still refused untouched.
+// ---------------------------------------------------------------------------------------------
+
+/// New nullable or defaulted columns the repair may add to an existing table.
+const ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+    ("messages", "quotes"),
+    ("scheduler_sessions", "parked_at"),
+    ("scheduler_jobs", "accepted_at_ms"),
+    ("scheduler_jobs", "retry_at_ms"),
+    ("scheduler_jobs", "start_failures"),
+];
+
+/// New tables the repair may create empty, together with their indexes.
+const ADDITIVE_TABLES: &[&str] = &["scheduler_native_sessions"];
+
+/// DDL that adds exactly the whitelisted missing objects, or `None` when the database already
+/// matches or differs in any other way (those are left to the normal refusal).
+fn additive_repair_plan(connection: &Connection) -> Result<Option<Vec<String>>> {
+    let mismatches = schema_mismatches(connection, true)?;
+    if mismatches.is_empty() {
+        return Ok(None);
+    }
+    let mut allowed: BTreeSet<String> = ADDITIVE_COLUMNS
+        .iter()
+        .map(|(table, column)| format!("{table}.{column}: missing column"))
+        .collect();
+    allowed.extend(
+        ADDITIVE_TABLES
+            .iter()
+            .map(|table| format!("{table}: missing table")),
     );
+    if mismatches
+        .iter()
+        .any(|mismatch| !allowed.contains(mismatch))
+    {
+        return Ok(None);
+    }
+    let expected = expected_application_shape()?;
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch(super::INITIAL_SCHEMA)?;
+    let mut statements = Vec::new();
+    for &(table, column) in ADDITIVE_COLUMNS {
+        if !mismatches.contains(&format!("{table}.{column}: missing column")) {
+            continue;
+        }
+        let shape = expected
+            .get(table)
+            .and_then(|table| table.columns.get(column))
+            .with_context(|| format!("{table}.{column} is not in the current schema"))?;
+        // SQLite cannot add a NOT NULL column without a default, or a primary key column.
+        if shape.pk != 0 || (shape.notnull && shape.default_value.is_none()) {
+            bail!("{table}.{column} cannot be added without rewriting existing rows");
+        }
+        let mut statement = format!(
+            "ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {}",
+            shape.type_name
+        );
+        if shape.notnull {
+            statement.push_str(" NOT NULL");
+        }
+        if let Some(default) = &shape.default_value {
+            statement.push_str(&format!(" DEFAULT {default}"));
+        }
+        statements.push(statement);
+    }
+    for &table in ADDITIVE_TABLES {
+        if !mismatches.contains(&format!("{table}: missing table")) {
+            continue;
+        }
+        let sql: String = reference.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",
+            [table],
+            |row| row.get(0),
+        )?;
+        statements.push(sql);
+        let mut indexes = reference.prepare(
+            "SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name=? AND sql IS NOT NULL ORDER BY name",
+        )?;
+        for sql in indexes.query_map([table], |row| row.get::<_, String>(0))? {
+            statements.push(sql?);
+        }
+    }
+    Ok(Some(statements))
+}
+
+/// Takes a consistent copy of the database next to it with `VACUUM INTO` and checks it.
+fn backup_before_repair(connection: &Connection, database: &Path) -> Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let mut name = database
+        .file_name()
+        .context("database path has no file name")?
+        .to_owned();
+    name.push(format!(".pre-schema-repair-{stamp}.bak"));
+    let backup = database.with_file_name(name);
+    let target = backup.to_str().context("backup path is not valid UTF-8")?;
+    connection
+        .execute("VACUUM INTO ?1", [target])
+        .with_context(|| format!("back up the database to {}", backup.display()))?;
+    let verified = (|| -> Result<()> {
+        vibeface_bridge::platform::privatefs::restrict_file(&backup)?;
+        let copy =
+            Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let check: String = copy.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        ensure!(check == "ok", "backup failed its integrity check: {check}");
+        let original: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let copied: u32 = copy.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure!(original == copied, "backup has a different user_version");
+        Ok(())
+    })();
+    if let Err(error) = verified {
+        let _ = std::fs::remove_file(&backup);
+        return Err(error.context("verify the pre-repair backup"));
+    }
+    Ok(backup)
+}
+
+/// Repairs a database from an older build when, and only when, every difference from this Core's
+/// schema is one of the whitelisted additive objects (or a derived object).
+///
+/// Order: plan, consistent backup (path logged), then one `BEGIN IMMEDIATE` transaction that runs
+/// all DDL and revalidates the schema before committing; any error rolls everything back. Returns
+/// the backup path when it repaired something and `None` when there was nothing to do (which makes
+/// repeated runs a no-op), so the caller can revalidate completely after installing derived
+/// objects.
+pub(crate) fn repair_additive_drift(
+    connection: &mut Connection,
+    database: &Path,
+) -> Result<Option<PathBuf>> {
+    repair_additive_drift_with(connection, database, &mut |_| Ok(()))
+}
+
+fn repair_additive_drift_with(
+    connection: &mut Connection,
+    database: &Path,
+    after_statement: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<Option<PathBuf>> {
+    let Some(plan) = additive_repair_plan(connection)? else {
+        return Ok(None);
+    };
+    tracing::warn!(
+        event = "store.schema_repair.planned",
+        statements = plan.len(),
+        "database predates this schema; additive repair planned"
+    );
+    let backup = backup_before_repair(connection, database)?;
+    tracing::info!(
+        event = "store.schema_repair.backup",
+        path = %backup.display(),
+        "consistent pre-repair backup written"
+    );
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let applied = (|| -> Result<usize> {
+        // Another process may have repaired it between the plan and the lock.
+        let Some(plan) = additive_repair_plan(&tx)? else {
+            return Ok(0);
+        };
+        for (index, statement) in plan.iter().enumerate() {
+            tx.execute_batch(statement)
+                .with_context(|| format!("run repair statement: {statement}"))?;
+            after_statement(index + 1)?;
+        }
+        validate_schema(&tx, true).context("schema is still invalid after the repair")?;
+        Ok(plan.len())
+    })();
+    match applied {
+        Ok(0) => {
+            tx.rollback()?;
+            Ok(None)
+        }
+        Ok(count) => {
+            tx.commit()?;
+            tracing::info!(
+                event = "store.schema_repair.committed",
+                statements = count,
+                backup = %backup.display(),
+                "additive schema repair committed"
+            );
+            Ok(Some(backup))
+        }
+        Err(error) => {
+            drop(tx);
+            tracing::error!(
+                event = "store.schema_repair.rolled_back",
+                backup = %backup.display(),
+                %error,
+                "additive schema repair failed and was rolled back"
+            );
+            Err(error.context(format!(
+                "additive schema repair rolled back; the database is unchanged and the pre-repair backup is {}",
+                backup.display()
+            )))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -818,6 +1042,285 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
         drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    // ----- one-time additive repair -----
+
+    const OLD_SCHEMA: &str =
+        include_str!("../../tests/fixtures/schema/core-v0.0.1-hourly.2026112117.sql");
+
+    fn old_database(dir: &Path) -> Result<PathBuf> {
+        crate::config::private_dir(dir)?;
+        let path = dir.join("node.sqlite3");
+        let db = Connection::open(&path)?;
+        db.execute_batch(OLD_SCHEMA)?;
+        db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        db.execute_batch(
+            "INSERT INTO identity_meta(key,value) VALUES('device','old-device');
+             INSERT INTO messages(network_id,conversation_id,message_id,event_hash,rank,author,role,text,created_at_ms,attachments)
+               VALUES('net','conv','m1','h1','r1','author','user','hello from the old build',1700000000000,'[]');
+             INSERT INTO scheduler_sessions(conversation_id,scope,next_sequence,covers,owner_epoch,permission_version,shown)
+               VALUES('conv','main',7,'[]',3,1,'[]');
+             INSERT INTO scheduler_jobs(conversation_id,trigger,kind,sequence,basis,reply_to,message_id,state,tool_calls)
+               VALUES('conv','t1','turn',1,'b','r','m1','queued',2);",
+        )?;
+        Ok(path)
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vibeface-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn backups(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".pre-schema-repair-"))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn exists(db: &Connection, kind: &str, name: &str) -> bool {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=? AND name=?)",
+            [kind, name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn has_column(db: &Connection, table: &str, column: &str) -> bool {
+        db.prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.unwrap() == column)
+    }
+
+    #[test]
+    fn the_whitelist_is_exactly_what_the_real_old_schema_lacks() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(OLD_SCHEMA)?;
+        let plan = additive_repair_plan(&db)?.expect("the old schema is repairable");
+        assert_eq!(
+            plan,
+            [
+                "ALTER TABLE \"messages\" ADD COLUMN \"quotes\" TEXT",
+                "ALTER TABLE \"scheduler_sessions\" ADD COLUMN \"parked_at\" TEXT",
+                "ALTER TABLE \"scheduler_jobs\" ADD COLUMN \"accepted_at_ms\" INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE \"scheduler_jobs\" ADD COLUMN \"retry_at_ms\" INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE \"scheduler_jobs\" ADD COLUMN \"start_failures\" INTEGER NOT NULL DEFAULT 0",
+                "CREATE TABLE `scheduler_native_sessions` (`conversation_id` text NOT NULL, `scope` text NOT NULL, `provider` text NOT NULL, `native_id` text NOT NULL, `native_token` text NULL, `covers` text NOT NULL, `shown` text NOT NULL, `stable_fingerprint` text NOT NULL, `runtime_fingerprint` text NOT NULL, `parked_at` text NOT NULL, PRIMARY KEY (`conversation_id`, `scope`, `provider`))",
+            ]
+        );
+        // Everything else the old schema lacks is a derived object the existing logic rebuilds.
+        let mut derived = schema_mismatches(&db, true)?;
+        derived.retain(|mismatch| {
+            !ADDITIVE_COLUMNS
+                .iter()
+                .any(|(table, column)| *mismatch == format!("{table}.{column}: missing column"))
+                && !ADDITIVE_TABLES
+                    .iter()
+                    .any(|table| *mismatch == format!("{table}: missing table"))
+        });
+        assert!(derived.is_empty(), "{derived:?}");
+        for table in ["session_digests", "work_journal"] {
+            assert!(DERIVED_TABLES.contains(&table));
+            assert!(!exists(&db, "table", table));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_real_old_database_is_repaired_started_and_keeps_its_data() -> Result<()> {
+        let dir = scratch("schema-repair");
+        let path = old_database(&dir)?;
+        assert!(
+            Store::open_readonly(&path).is_err(),
+            "read-only open never repairs"
+        );
+
+        let store = Store::open(&path)?;
+        validate_application_schema(&store.connection)?;
+        let c = &store.connection;
+        let device: String = c.query_row(
+            "SELECT value FROM identity_meta WHERE key='device'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(device, "old-device");
+        let (text, quotes): (String, Option<String>) = c.query_row(
+            "SELECT text, quotes FROM messages WHERE message_id='m1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((text.as_str(), quotes), ("hello from the old build", None));
+        let (next, parked): (i64, Option<String>) = c.query_row(
+            "SELECT next_sequence, parked_at FROM scheduler_sessions",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((next, parked), (7, None));
+        let job: (i64, i64, i64, i64) = c.query_row(
+            "SELECT tool_calls, accepted_at_ms, retry_at_ms, start_failures FROM scheduler_jobs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(job, (2, 0, 0, 0));
+        let parked_sessions: i64 =
+            c.query_row("SELECT count(*) FROM scheduler_native_sessions", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(parked_sessions, 0);
+        for table in ["session_digests", "work_journal"] {
+            assert!(exists(c, "table", table), "{table} was not installed");
+        }
+        let version: u32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(store);
+
+        let saved = backups(&dir);
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        let backup =
+            Connection::open_with_flags(&saved[0], rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert!(!has_column(&backup, "messages", "quotes"));
+        assert!(!exists(&backup, "table", "scheduler_native_sessions"));
+        let kept: String =
+            backup.query_row("SELECT text FROM messages WHERE message_id='m1'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(kept, "hello from the old build");
+        drop(backup);
+
+        // Starting again changes nothing and takes no second backup.
+        drop(Store::open(&path)?);
+        drop(Store::open_readonly(&path)?);
+        assert_eq!(backups(&dir), saved);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn any_difference_outside_the_whitelist_is_still_refused_untouched() -> Result<()> {
+        for (label, extra, diagnostic) in [
+            (
+                "renamed column",
+                "ALTER TABLE messages RENAME COLUMN target TO missing_target;",
+                "messages.target",
+            ),
+            ("dropped index", "DROP INDEX events_main;", "events_main"),
+            (
+                "whitelisted column with another shape",
+                "ALTER TABLE scheduler_jobs ADD COLUMN retry_at_ms TEXT;",
+                "scheduler_jobs.retry_at_ms",
+            ),
+            (
+                "whitelisted table with another shape",
+                "CREATE TABLE scheduler_native_sessions (conversation_id text NOT NULL);",
+                "scheduler_native_sessions",
+            ),
+            (
+                "unrelated missing table",
+                "DROP TABLE triage_queue;",
+                "triage_queue",
+            ),
+        ] {
+            let dir = scratch("schema-extra");
+            let path = old_database(&dir)?;
+            Connection::open(&path)?.execute_batch(extra)?;
+            let before = std::fs::read(&path)?;
+            let error = match Store::open(&path) {
+                Ok(_) => panic!("{label}: accepted"),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(error.contains("data_schema_mismatch"), "{label}: {error}");
+            assert!(error.contains(diagnostic), "{label}: {error}");
+            assert_eq!(
+                std::fs::read(&path)?,
+                before,
+                "{label}: database was modified"
+            );
+            assert!(backups(&dir).is_empty(), "{label}: a backup was taken");
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_repair_runs_are_idempotent() -> Result<()> {
+        let dir = scratch("schema-idempotent");
+        let path = old_database(&dir)?;
+        let mut db = Connection::open(&path)?;
+        let backup = repair_additive_drift(&mut db, &path)?.expect("first run repairs");
+        assert!(backup.exists());
+        let shape = application_shape(&db)?;
+        assert_eq!(repair_additive_drift(&mut db, &path)?, None);
+        assert_eq!(repair_additive_drift(&mut db, &path)?, None);
+        assert_eq!(application_shape(&db)?, shape);
+        assert_eq!(backups(&dir), vec![backup]);
+
+        let mut current = Connection::open_in_memory()?;
+        init_current_db(&current)?;
+        assert_eq!(
+            repair_additive_drift(&mut current, Path::new("unused"))?,
+            None
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failure_in_the_middle_of_the_repair_rolls_everything_back() -> Result<()> {
+        let dir = scratch("schema-rollback");
+        let path = old_database(&dir)?;
+        let before = std::fs::read(&path)?;
+        let mut db = Connection::open(&path)?;
+        let mut applied = 0;
+        let error = repair_additive_drift_with(&mut db, &path, &mut |step| {
+            applied = step;
+            if step == 4 {
+                bail!("injected failure");
+            }
+            Ok(())
+        })
+        .expect_err("the injected failure must surface");
+        assert_eq!(applied, 4, "DDL ran before the failure");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("injected failure") && message.contains("rolled back"),
+            "{message}"
+        );
+        for (table, column) in ADDITIVE_COLUMNS {
+            assert!(
+                !has_column(&db, table, column),
+                "{table}.{column} survived the rollback"
+            );
+        }
+        assert!(!exists(&db, "table", "scheduler_native_sessions"));
+        drop(db);
+        assert_eq!(
+            std::fs::read(&path)?,
+            before,
+            "rollback left the database changed"
+        );
+        let saved = backups(&dir);
+        assert_eq!(
+            saved.len(),
+            1,
+            "the backup exists even though the repair failed"
+        );
+        assert!(message.contains(saved[0].to_str().unwrap()));
+
+        // The same database repairs normally afterwards.
+        drop(Store::open(&path)?);
+        assert_eq!(backups(&dir).len(), 2);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

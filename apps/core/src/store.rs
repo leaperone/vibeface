@@ -261,7 +261,7 @@ fn blob_dir_for(path: &Path) -> PathBuf {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let connection = if path == Path::new(":memory:") {
+        let mut connection = if path == Path::new(":memory:") {
             Connection::open_in_memory()?
         } else {
             private_file_connection(path)?
@@ -281,7 +281,27 @@ impl Store {
                 ))?;
             }
             SCHEMA_VERSION => {
+                // A database from an older build gets the whitelisted additive objects (see
+                // `schema_guard::repair_additive_drift`); everything else is validated as before.
+                let repaired = if path == Path::new(":memory:") {
+                    None
+                } else {
+                    schema_guard::repair_additive_drift(&mut connection, path)?
+                };
                 schema_guard::install_derived_objects(&connection)?;
+                if let Some(backup) = repaired {
+                    schema_guard::validate_application_schema(&connection).with_context(|| {
+                        format!(
+                            "schema is invalid after the additive repair; restore {} to roll back",
+                            backup.display()
+                        )
+                    })?;
+                    tracing::info!(
+                        event = "store.schema_repair.validated",
+                        backup = %backup.display(),
+                        "schema fully revalidated after the additive repair"
+                    );
+                }
             }
             _ => bail!(
                 "unsupported database schema version {version}; initialize a fresh Node data directory"
