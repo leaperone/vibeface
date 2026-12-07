@@ -136,7 +136,7 @@ macro_rules! client_commands {
             }
         }
         impl ClientCommand {
-            fn name(&self) -> ClientName {
+            pub(crate) fn name(&self) -> ClientName {
                 match self { $( Self::$variant(_) => ClientName::$variant, )* }
             }
             pub(crate) fn policy(&self) -> ClientPolicy {
@@ -220,6 +220,9 @@ macro_rules! business_commands {
         #[derive(Debug, Clone)]
         pub(crate) enum BusinessCommand { $( $variant(BusinessParams), )* }
         impl BusinessCommand {
+            pub(crate) fn wire_name(&self) -> &'static str {
+                match self { $( Self::$variant(_) => $wire, )* }
+            }
             fn decode(name: &str, params: BusinessParams) -> BusinessInput {
                 match name { $( $wire => Ok(Self::$variant(params)), )*
                     _ => Err(BusinessRejection::UnsupportedName { params }), }

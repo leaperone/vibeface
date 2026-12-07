@@ -930,7 +930,11 @@ const RECOVERY_DUE: &str = "this recovery is about to take effect and can no lon
 const RECOVERY_READ_DOMAIN: &str = "identity-recovery-read";
 
 async fn dispatch(node: &Arc<Runtime>, session: &mut Session, input: ClientInput) -> Result<Value> {
-    if command::client_policy(&input).consistency == ReadConsistency::CommittedDisplay {
+    // Join requests also come through here from devices not yet in the network; they are not
+    // the owner's actions and must not let a stranger fill the log.
+    let action = session.operator.then(|| UserAction::of(&input)).flatten();
+    let result = if command::client_policy(&input).consistency == ReadConsistency::CommittedDisplay
+    {
         let authority = Authority::initialize(node, session, node.local_access.subscribe()).await?;
         let principal = authority.display_principal(node, session).await?;
         let result = dispatch_inner(node, session, input, Some(principal.clone())).await;
@@ -938,6 +942,116 @@ async fn dispatch(node: &Arc<Runtime>, session: &mut Session, input: ClientInput
         result
     } else {
         dispatch_inner(node, session, input, None).await
+    };
+    if let Some(action) = action {
+        action.log(session, &result);
+    }
+    result
+}
+
+/// Reads and plumbing outside the Read lane, which `user.action` would otherwise log on every poll.
+const NOT_ACTIONS: &[&str] = &[
+    "log",
+    "logs",
+    "subscribe",
+    "authenticate",
+    "info",
+    "conversation",
+    "confirm_writable",
+    "diagnostics",
+    "provider_models",
+    "provider_probe",
+    "join_check",
+    "join_status",
+    "recovery_state",
+    "node_join_status",
+    "node_join_check",
+];
+
+/// A write from any client, logged by name only: never its params or message text.
+struct UserAction {
+    method: &'static str,
+    command: Option<String>,
+    conversation_id: Option<String>,
+    started: std::time::Instant,
+}
+
+impl UserAction {
+    fn of(input: &ClientInput) -> Option<Self> {
+        let started = std::time::Instant::now();
+        let Ok(command) = input else {
+            return Some(Self {
+                method: "unknown",
+                command: None,
+                conversation_id: None,
+                started,
+            });
+        };
+        let business = match command {
+            ClientCommand::Rpc(Ok(business)) => Some(business),
+            _ => None,
+        };
+        let method = business.map_or_else(|| command.name().wire_name(), |b| b.wire_name());
+        if command.policy().lane == Lane::Read || NOT_ACTIONS.contains(&method) {
+            return None;
+        }
+        let Some(business) = business else {
+            return Some(Self {
+                method,
+                command: None,
+                conversation_id: None,
+                started,
+            });
+        };
+        let params = business.params().value();
+        let field = |value: &Value| value.as_str().map(str::to_owned);
+        Some(Self {
+            method,
+            command: matches!(business, BusinessCommand::WorkspaceCommand(_))
+                .then(|| field(&params["command"]["kind"]))
+                .flatten(),
+            conversation_id: field(&params["conversation_id"]),
+            started,
+        })
+    }
+
+    fn log(self, session: &Session, result: &Result<Value>) {
+        let Self {
+            method,
+            command,
+            conversation_id,
+            started,
+        } = self;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (device, operator) = (session.device_id.as_str(), session.operator);
+        match result {
+            Ok(_) => tracing::info!(
+                event = "user.action",
+                method,
+                command = command.as_deref(),
+                conversation_id = conversation_id.as_deref(),
+                device,
+                operator,
+                outcome = "ok",
+                duration_ms,
+                "user action"
+            ),
+            Err(error) => {
+                let error = format!("{error:#}");
+                tracing::warn!(
+                    event = "user.action",
+                    method,
+                    command = command.as_deref(),
+                    conversation_id = conversation_id.as_deref(),
+                    device,
+                    operator,
+                    outcome = "error",
+                    duration_ms,
+                    error,
+                    "user action"
+                )
+            }
+        }
     }
 }
 
@@ -4536,6 +4650,7 @@ mod tests {
             message: format!("Missing environment variable after {codex_key} and {cursor_key}"),
             conversation_id: None,
             work_id: None,
+            trigger: None,
             thread_id: None,
             fields: Default::default(),
         });
