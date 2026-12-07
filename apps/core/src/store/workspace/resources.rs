@@ -95,9 +95,17 @@ pub(super) fn resource_conflicts_from(
                         && bot_scope(connection, network, &assignment.bot_id)
                             .is_ok_and(|scope| scope == work.conversation_id)
                 });
+        let local_unconfirmed = connection
+            .query_row(
+                "SELECT state FROM work_runs WHERE work_id=?1",
+                [&work.work_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|state| state != "finished");
         if work.target_node == node
             && !own_assignment_work
-            && work.state != WorkStatus::Finished
+            && (work.state != WorkStatus::Finished || local_unconfirmed)
             && Some(work.work_id.as_str()) != except_work
         {
             let reservation: Option<String> = connection
@@ -196,9 +204,11 @@ fn resource_work_candidates(
 ) -> Result<Vec<WorkProjection>> {
     let mut statement=connection.prepare(
         "SELECT w.work_id,json_extract(w.dispatch,'$.cwd'),r.value IS NOT NULL,json_extract(r.value,'$.native_cwd')
-         FROM works w LEFT JOIN identity_meta r ON r.key='work-native-submission:'||w.work_id
+         FROM works w
+         LEFT JOIN identity_meta r ON r.key='work-native-submission:'||w.work_id
+         LEFT JOIN work_runs lr ON lr.work_id=w.work_id
          WHERE w.network_id=?1 AND w.target_node=?2 AND w.dispatch IS NOT NULL
-            AND (w.finish IS NULL OR json_extract(w.finish,'$.outcome')='unverified')")?;
+            AND (w.finish IS NULL OR json_extract(w.finish,'$.outcome')='unverified' OR (lr.work_id IS NOT NULL AND lr.state<>'finished'))")?;
     let mut rows = statement.query(params![network, node])?;
     let mut candidates = Vec::new();
     while let Some(row) = rows.next()? {

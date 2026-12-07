@@ -809,6 +809,9 @@ async fn a_live_workspace_task_gets_its_one_approval_without_a_slot_or_another_t
             source_events: vec![],
             dependencies: vec![],
             reply_only: false,
+            provider: None,
+            model: None,
+            cwd: None,
         };
         let signed = admin.attest(
             &network,
@@ -1244,6 +1247,9 @@ async fn held_work_approvals_recheck_current_assignment_and_hold_the_input_lease
                         source_events: vec![],
                         dependencies: vec![],
                         reply_only: false,
+                        provider: None,
+                        model: None,
+                        cwd: None,
                     },
                 )
                 .await?;

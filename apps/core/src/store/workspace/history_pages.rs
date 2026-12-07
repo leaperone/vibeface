@@ -194,6 +194,8 @@ impl Store {
             "search query must contain 1-1024 bytes of text"
         );
         let graph = read_graph(&self.connection, network)?;
+        // Literal Unicode text matching; JSON keys, IDs, attachment names, prompts,
+        // metadata and control commands never participate in matching.
         let query = request.query.to_lowercase();
         let mut candidates = Vec::new();
         let conversation = match &request.scope {
@@ -351,9 +353,6 @@ impl Store {
                 String::new()
             }
         };
-        // Literal Unicode text matching; JSON keys, IDs, attachment names, prompts,
-        // metadata and control commands never participate in matching.
-        let query = request.query.to_lowercase();
         candidates.retain(|(_, item)| item.text.to_lowercase().contains(&query));
         candidates.sort_by(|(a, _), (b, _)| a.cmp(b));
         let authority = if conversation.is_empty() {

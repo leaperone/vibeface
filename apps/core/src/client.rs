@@ -503,11 +503,15 @@ async fn forward_slot(
 
 async fn open_forward(node: &Runtime, target: &str) -> Result<ClientSocket> {
     let opened = async {
-        let connection = node.net()?.connect(target, net::CLIENT).await?;
-        let (send, recv) = connection
-            .open_bi()
-            .await
-            .map_err(|error| anyhow!("target connection closed: {error}"))?;
+        let net = node.net()?;
+        let connection = net.connect(target, net::CLIENT).await?;
+        let (send, recv) = match connection.open_bi().await {
+            Ok(streams) => streams,
+            Err(error) => {
+                net.drop_connection(&connection, net::CLIENT, b"target stream failed");
+                bail!("target connection closed: {error}");
+            }
+        };
         Ok::<_, anyhow::Error>(ClientSocket::forwarded(send, recv))
     };
     match tokio::time::timeout(FORWARD_DIAL_TIMEOUT, opened).await {
@@ -635,26 +639,71 @@ fn decode_join_request(request: Value) -> Result<ClientCommand> {
     }
 }
 
+/// Maximum byte size of an unauthenticated `vibeface/join/1` request frame.
+const JOIN_MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// Per-stream timeout for unauthenticated `vibeface/join/1` requests.
+const JOIN_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
+const JOIN_MAX_CONCURRENT_STREAMS: usize = 32;
+const JOIN_MAX_PEER_STREAMS: usize = 4;
+
+pub(crate) struct JoinLimits {
+    open: Arc<tokio::sync::Semaphore>,
+    peers: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
+    >,
+}
+
+impl Default for JoinLimits {
+    fn default() -> Self {
+        Self {
+            open: Arc::new(tokio::sync::Semaphore::new(JOIN_MAX_CONCURRENT_STREAMS)),
+            peers: Default::default(),
+        }
+    }
+}
+
+impl JoinLimits {
+    fn for_peer(&self, remote: &str) -> net::StreamLimit {
+        let mut peers = self.peers.lock().expect("join stream limits");
+        peers.retain(|_, limit| limit.strong_count() > 0);
+        let peer = peers
+            .get(remote)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| {
+                let limit = Arc::new(tokio::sync::Semaphore::new(JOIN_MAX_PEER_STREAMS));
+                peers.insert(remote.into(), Arc::downgrade(&limit));
+                limit
+            });
+        (self.open.clone(), peer, JOIN_STREAM_TIMEOUT)
+    }
+}
+
 /// `vibeface/join/1` admits join_check, join, join_status and join_withdraw.
 /// QUIC proves the caller's key, so the session's device is the connection's remote ID.
 pub async fn serve_join(node: Arc<Runtime>, connection: Connection, remote: String) -> Result<()> {
-    net::serve_streams(connection, move |request: Value| {
-        let (node, remote) = (node.clone(), remote.clone());
-        async move {
-            let command = decode_join_request(request)?;
-            let mut session = Session {
-                device_id: remote,
-                transport: None,
-                cookie: None,
-                subscribed: None,
-                replay: Default::default(),
-                observation: None,
-                operator: false,
-            };
-            let result = dispatch(&node, &mut session, Ok(command)).await?;
-            Ok(json!({"result":result}))
-        }
-    })
+    let limit = node.join_limits.for_peer(&remote);
+    net::serve_streams_within(
+        connection,
+        Some(limit),
+        JOIN_MAX_REQUEST_BYTES,
+        move |request: Value| {
+            let (node, remote) = (node.clone(), remote.clone());
+            async move {
+                let command = decode_join_request(request)?;
+                let mut session = Session {
+                    device_id: remote,
+                    transport: None,
+                    cookie: None,
+                    subscribed: None,
+                    replay: Default::default(),
+                    observation: None,
+                    operator: false,
+                };
+                let result = dispatch(&node, &mut session, Ok(command)).await?;
+                Ok(json!({"result":result}))
+            }
+        },
+    )
     .await;
     Ok(())
 }

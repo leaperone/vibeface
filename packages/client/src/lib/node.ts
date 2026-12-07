@@ -54,17 +54,17 @@ export type LocalSetup = { kind: 'uninitialized'; entry: ConnectionEntry; capabi
 export type BackupPolicy = { automatic: boolean; candidates: { provider: ProviderId; model: string; reasoning_effort: string | null }[] }
 export type ManagerSettings = { provider: ProviderId; workspace: string; model: string; reasoning_effort: string | null; backup: BackupPolicy }
 export type NodeSettings = { roots: string[]; manager: ManagerSettings | null }
-export type ProviderId = 'codex' | 'cursor' | 'claude' | 'pi' | 'opencode'
-export const providerNames: Record<ProviderId, string> = { codex: 'Codex', cursor: 'Cursor', claude: 'Claude Code', pi: 'pi', opencode: 'opencode' }
-export const localProviderIds = ['codex', 'claude', 'cursor'] as const satisfies readonly ProviderId[]
+export type ProviderId = 'codex' | 'cursor' | 'claude' | 'pi' | 'opencode' | 'antigravity'
+export const providerNames: Record<ProviderId, string> = { codex: 'Codex', cursor: 'Cursor', claude: 'Claude Code', pi: 'pi', opencode: 'opencode', antigravity: 'Antigravity' }
+export const localProviderIds = ['codex', 'claude', 'cursor', 'antigravity'] as const satisfies readonly ProviderId[]
 const authenticationSources = ['environment', 'imported_cli_login', 'private_login', 'local_cli_login', 'system_server', 'provider_default'] as const
 export const authenticationSourceLabels: Record<typeof authenticationSources[number], string> = {
-  environment: '使用已配置的环境认证', imported_cli_login: '已复用本机 CLI 登录，凭据由节点私有保存',
-  private_login: '使用节点独立登录', local_cli_login: '使用本机 Cursor CLI 登录', system_server: '使用所选 App Server 的登录', provider_default: '使用程序默认认证',
+  environment: '使用已配置的环境变量认证', imported_cli_login: '已复用本机 CLI 登录',
+  private_login: '使用节点独立登录', local_cli_login: '使用本机 CLI 登录', system_server: '使用外部 Codex 服务登录', provider_default: '使用程序默认认证',
 }
 type ProviderRole = 'agent' | 'execution'
 export type ProviderIssue = { code: 'bin_missing'; path: string } | { code: 'env_missing'; name: string } | { code: 'launch_failed'; detail: string } | { code: 'config_invalid' }
-  | { code: 'app_server_not_found' } | { code: 'app_server_unreachable'; detail: string }
+  | { code: 'app_server_not_found' } | { code: 'app_server_unreachable'; detail: string } | { code: 'workspace_missing'; path: string }
 /** The Codex App Server as the device sees it, live or from a fresh handshake. */
 export type AppServerLink = { state: 'off' } | { state: 'starting' } | { state: 'connected'; socket: string; user_agent: string }
   | { state: 'not_found'; candidates: string[] } | { state: 'handshake_failed'; socket: string; reason: string } | { state: 'launch_failed'; reason: string }
@@ -78,6 +78,15 @@ export type ProviderChange = {
 }
 const endpointProtocols = ['openai_compatible', 'anthropic', 'openai'] as const
 export type EndpointProtocol = typeof endpointProtocols[number]
+export const endpointProtocolLabels: Record<EndpointProtocol, string> = {
+  openai_compatible: 'OpenAI 兼容',
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+}
+/** Split an OpenCode model list: commas, Chinese commas, or newlines, trimmed and de-duplicated. */
+export function parseEndpointModelLines(modelText: string): string[] {
+  return [...new Set(modelText.split(/[,，\n]/).map((model) => model.trim()).filter(Boolean))]
+}
 /** opencode's custom model service; its models run as `custom/<model>`. The token never comes back, only whether one is stored. */
 export type ProviderEndpoint = { protocol: EndpointProtocol; base_url: string; models: string[]; has_api_key: boolean }
 export function canSetProviderEnvironment(provider: ProviderId, name: string): boolean {
@@ -263,10 +272,105 @@ export function availability(item: Pick<ProviderStatus, 'app_server' | 'state' |
   return 'unverified'
 }
 
-/** Providers in use or on the device get a row; the others fold away until someone looks for one. */
+/** Providers in use, installed, or configured to connect to an external App Server get a row; others fold away. */
 export function providerGroups(providers: readonly ProviderStatus[]): { shown: ProviderStatus[]; folded: ProviderStatus[] } {
-  const shown = providers.filter((item) => item.installed || item.roles.length > 0)
+  const shown = providers.filter((item) => item.installed || item.roles.length > 0 || item.app_server?.mode === 'system')
   return { shown, folded: providers.filter((item) => !shown.includes(item)) }
+}
+
+/** True when the device uses split Bot/Execution tools, multiple execution tools, or backup models. */
+export function usesMultiToolMode(response: Pick<NodeSettingsResponse, 'settings' | 'providers'>): boolean {
+  const manager = response.settings.manager
+  const execution = response.providers.filter((item) => item.roles.includes('execution'))
+  if (manager && manager.backup.candidates.length > 0) return true
+  if (execution.length > 1) return true
+  if (!manager) return execution.length > 0
+  const managerProvider = response.providers.find((item) => item.provider === manager.provider)
+  const expectsExecution = managerProvider?.supports.includes('execution') ?? true
+  return expectsExecution ? execution.length !== 1 || execution[0].provider !== manager.provider : execution.length > 0
+}
+
+const keyServices: Record<string, string> = { OPENAI_API_KEY: 'OpenAI', ANTHROPIC_API_KEY: 'Anthropic', GEMINI_API_KEY: 'Gemini' }
+/** A required key variable named after its service when recognized. */
+export const providerKeyName = (name: string) => keyServices[name] ? `${keyServices[name]} 密钥` : name
+
+const effortLabels: Record<string, string> = { none: '关闭', off: '关闭', minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高' }
+/** Human-readable label for a reasoning effort level. */
+export const effortLabel = (effort: string | null) => !effort ? '自动' : effortLabels[effort] ?? effort
+
+export function providerIssueText(provider: ProviderId, issue: ProviderIssue, subject: 'computer' | 'node' = 'computer'): string {
+  const name = providerNames[provider]
+  const where = subject === 'node' ? '这个节点' : '这台电脑'
+  switch (issue.code) {
+    case 'bin_missing': return `找不到 ${name} 程序`
+    case 'env_missing': return `缺少 ${providerKeyName(issue.name)}`
+    case 'launch_failed': return `${name} 没能启动`
+    case 'config_invalid': return `${name} 的配置文件读不了`
+    case 'app_server_not_found': return `没找到${where}上运行的 Codex`
+    case 'app_server_unreachable': return `连不上${where}上的 Codex`
+    case 'workspace_missing': return 'Bot 运行目录不存在'
+  }
+}
+
+/** The first actionable setup issue for a provider, skipping environment keys that the provider forbids setting. */
+export function providerPrimaryIssue(item: ProviderStatus): ProviderIssue | undefined {
+  if (item.state === 'needs_setup') {
+    const reported = item.issues.find((issue) => issue.code !== 'env_missing' || canSetProviderEnvironment(item.provider, issue.name))
+    if (reported) return reported
+  }
+  const launches = item.app_server?.mode !== 'system'
+  if (launches && !item.installed) return { code: 'bin_missing', path: item.bin }
+  const missingKey = launches ? item.env.find((row) => row.required && !row.set && !row.inherited && canSetProviderEnvironment(item.provider, row.name)) : undefined
+  if (missingKey) return { code: 'env_missing', name: missingKey.name }
+  return undefined
+}
+
+export const providerNeedsLogin = (item: ProviderStatus) => Boolean(item.setup && item.probe.authentication === 'sign_in_required')
+
+/** One concise 2–3 char status badge and optional short detail for a provider row. */
+export function providerStatusSummary(item: ProviderStatus, subject: 'computer' | 'node' = 'computer'): { state: Availability; label: string; detail: string | null } {
+  const state = availability(item)
+  const issue = providerPrimaryIssue(item)
+  if (state === 'ready') return { state, label: '就绪', detail: null }
+  if (state === 'starting') return { state, label: '启动中', detail: '等待服务启动' }
+  if (state === 'missing') return { state, label: '未安装', detail: null }
+  if (state === 'needs_setup') {
+    if (issue?.code === 'env_missing') return { state, label: '缺密钥', detail: providerIssueText(item.provider, issue, subject) }
+    if (providerNeedsLogin(item)) return { state, label: '需登录', detail: item.provider === 'cursor' ? '需登录 Cursor 订阅' : `需登录 ${providerNames[item.provider]}` }
+    if (issue) return { state, label: '需配置', detail: providerIssueText(item.provider, issue, subject) }
+    const readiness = summaryReadiness(item)
+    return { state, label: '需配置', detail: 'issue' in readiness ? probeIssueText(item.provider, readiness.issue) : null }
+  }
+  return { state, label: '可用', detail: null }
+}
+
+/** State-driven single row action (OpenBot pattern): surfaces the one action that unblocks this provider. */
+export function providerRowAction(item: ProviderStatus): { kind: 'key' | 'login' | 'spawn' | 'config'; label: string } {
+  const issue = providerPrimaryIssue(item)
+  if (issue?.code === 'env_missing') return { kind: 'key', label: '填密钥' }
+  if (providerNeedsLogin(item)) return { kind: 'login', label: '登录' }
+  if ((issue?.code === 'app_server_not_found' || issue?.code === 'app_server_unreachable') && item.app_server?.mode === 'system') {
+    return { kind: 'spawn', label: '改用内置' }
+  }
+  return { kind: 'config', label: '配置' }
+}
+
+/** High-level summary of a node's Bot and Execution configuration for device overview cards. */
+export function nodeAiOverview(response: NodeSettingsResponse, subject: 'computer' | 'node' = 'computer') {
+  const manager = response.settings.manager
+  const primary = manager ? response.providers.find((item) => item.provider === manager.provider) ?? null : null
+  const executionProviders = response.providers.filter((item) => item.roles.includes('execution'))
+  const multiTool = usesMultiToolMode(response)
+  const backupCount = manager?.backup.candidates.length ?? 0
+  const activeProviders = response.providers.filter((item) => item.roles.length > 0)
+  const problemProvider = activeProviders.find((item) => {
+    const state = availability(item)
+    return state === 'needs_setup' || state === 'missing'
+  }) ?? null
+  const problem = problemProvider
+    ? providerStatusSummary(problemProvider, subject).detail ?? `找不到 ${providerNames[problemProvider.provider]} 程序`
+    : null
+  return { primary, executionProviders, multiTool, backupCount, folderCount: response.settings.roots.length, installedCount: response.providers.filter((item) => item.installed).length, problem }
 }
 
 export function parseNodeSettings(value: unknown): NodeSettingsResponse {
@@ -311,7 +415,7 @@ export function parseRelaySettings(value: unknown): RelaySettings {
     status, error: optional(v.error),
   }
 }
-export const providerIds: readonly ProviderId[] = ['codex', 'cursor', 'claude', 'pi', 'opencode']
+export const providerIds: readonly ProviderId[] = ['codex', 'cursor', 'claude', 'pi', 'opencode', 'antigravity']
 /** A provider named by a peer's capabilities, or null when it names none this client knows. */
 export const asProvider = (value: unknown): ProviderId | null => providerIds.includes(value as ProviderId) ? value as ProviderId : null
 const providerRoles: ProviderRole[] = ['agent', 'execution']
@@ -330,6 +434,7 @@ function parseIssue(value: unknown): ProviderIssue {
     case 'config_invalid': return { code: v.code }
     case 'app_server_not_found': return { code: v.code }
     case 'app_server_unreachable': return { code: v.code, detail: text(v.detail) }
+    case 'workspace_missing': return { code: v.code, path: text(v.path) }
     default: throw new Error('AI 状态格式不对。')
   }
 }
@@ -377,6 +482,7 @@ export function effortOptions(provider: ProviderId): string[] {
     case 'codex': return ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
     case 'claude': return ['low', 'medium', 'high', 'max']
     case 'pi': return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']
+    case 'antigravity': return ['low', 'medium', 'high', 'xhigh', 'max']
     case 'cursor': case 'opencode': return []
   }
 }
@@ -390,6 +496,26 @@ export function probeIssueText(provider: ProviderId, issue: ProbeIssue): string 
     model_unverified: `${name} 尚未确认这个模型，可发送消息或先检查可用性`, model_unavailable: `${name} 无法使用所选模型，请检查模型设置`,
   }
   return messages[issue.code]
+}
+export const appServerLinkLabels: Record<AppServerLink['state'], string> = {
+  connected: '已连接',
+  starting: '连接中',
+  off: '未启用',
+  not_found: '未找到',
+  handshake_failed: '连不上',
+  launch_failed: '未启动',
+}
+/** Apply a model pick to the bot manager, dropping reasoning effort when that model is provider-controlled. */
+export function managerAfterModelPick(
+  manager: ManagerSettings,
+  models: readonly ModelChoice[] | null,
+  nextModel: string,
+): ManagerSettings | null {
+  if (nextModel === manager.model) return null
+  if (manager.provider === 'cursor' && !nextModel.trim()) return null
+  const nextChoice = models?.find((item) => (nextModel ? item.id === nextModel : item.default))
+  const nextEffort = nextChoice?.effort.state === 'provider_controlled' ? null : manager.reasoning_effort
+  return { ...manager, model: nextModel, reasoning_effort: nextEffort }
 }
 export function parseAppServerLink(value: unknown): AppServerLink {
   const v = record(value, 'App Server 状态')

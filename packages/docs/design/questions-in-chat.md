@@ -2,7 +2,7 @@
 
 ## 0. 用户交互
 
-- 选项一行一个、按顺序编号，点一下就发送完整选项文字。不预选，也不把顺序当作推荐。
+- 选项一行一个、按顺序编号，点一下就发送完整选项文字。不预选，也不把顺序当作推荐；普通决策卡可显式标注至多一个推荐项（`recommended: true`）、可选说明（`description`）和风险等级（`low` / `medium` / `high`），但审批卡禁止标注推荐项。
 - 最后一行常驻单行输入框，随内容增高，写完点旁边的发送键提交；无选项时只有这一行。数字按原文字发送，Enter 和输入法确认都不发送。
 - 每张卡片都有编号选项和输入行，网页和手机结构相同，卡片上没有“忽略”按钮。用户不回答卡片、直接在聊天输入框向同一目标（Bot 主聊天或同一任务；Bot 主聊天也包括没有标明目标的卡片）发新消息时，客户端在消息通过校验、即将保存时，先对该目标下每张未答卡片逐一提交一条固定文字“忽略”的回答，再保存这条消息；“新任务”消息、其他任务和其他 Bot 的卡片不受影响，问题反馈、结果反馈和任务修订等非输入框发送也不忽略卡片。“忽略”回答结果未知时留在本机待重试，消息仍照常保存，因此断线时 Bot 可能先读到消息。卡片按已回答收起并显示“已忽略”。普通问题被忽略后不为它运行 Bot 回合，Bot 在下一轮的历史里读到这条回答。只接受选项的原生请求收不到可用答案，按超时后备处理。
 - 挂起的原生审批也用同一结构：编号选项是 Node 给出的“允许本次”（原请求支持时）和“拒绝”。“忽略”（含发新消息带来的忽略）和自己写的回答都拒绝这次请求，分别显示“已忽略”和“已拒绝 · <原文>”。自己写的话只是拒绝理由，留在这条回答里，不另发给会话或 Bot。卡片只在原请求支持“允许本次”时说明“只允许这一次；自己写回答或直接发新消息都算拒绝。”
@@ -69,6 +69,9 @@ Subject {                             // 问题所涉的设备、项目和 sessi
 Choice {
 	label: String,                    // 1-120 字符，同一问题内唯一
 	action: Option<QuestionAction>,   // 可信原请求生成的 allow_once 或 deny；普通选项为空
+	description: Option<String>,      // 可选依据或影响说明，1-240 字符
+	recommended: bool,                // 普通决策卡至多 1 项为 true；审批卡恒为 false
+	risk: Option<ChoiceRisk>,         // 可选 low | medium | high
 }
 
 QuestionAsked {                       // 写在拥有该 session 的 Bot 会话
@@ -130,7 +133,7 @@ QuestionClosed {                      // 提问设备写在问题所在会话：
 
 Agent 侧（CLI → `/api/triage`）：
 
-- `vibeface triage raise --event-id ID --severity S --question TEXT [--choice LABEL]... [--request-id R] [--attention-kind question|approval|browser-takeover]`：写入拥有该 session 的 Bot 会话。不带 `--request-id` 时必须给 2 到 3 个互不相同、不叫“忽略”的选项；挂起的审批忽略 `--choice`，改用 Node 的“允许本次”和“拒绝”。同一 session 同一请求已有未答问题时返回原问题。需要本人在事件设备的浏览器继续操作时指定 `browser-takeover`；不传时根据挂起请求推断提问或审批。卡片类型不授予操作权限，也不能改变接管设备。带 `--request-id` 时请求挂起到回答为止，回答沿独立私有控制递交原请求；失效 transport 和未知发送结果不自动重放。
+- `vibeface triage raise --event-id ID --severity S --question TEXT [--choice LABEL | --choice-json JSON]... [--recommended LABEL_OR_INDEX] [--request-id R] [--attention-kind question|approval|browser-takeover]`：写入拥有该 session 的 Bot 会话。不带 `--request-id` 时必须给 2 到 3 个互不相同、不叫“忽略”的选项；支持通过 `--choice-json` 或 `--recommended` 传入结构化说明、风险和至多一个推荐项；挂起的审批忽略 `--choice` 与推荐标记，改用 Node 的“允许本次”和“拒绝”。同一 session 同一请求已有未答问题时返回原问题。需要本人在事件设备的浏览器继续操作时指定 `browser-takeover`；不传时根据挂起请求推断提问或审批。卡片类型不授予操作权限，也不能改变接管设备。带 `--request-id` 时请求挂起到回答为止，回答沿独立私有控制递交原请求；失效 transport 和未知发送结果不自动重放。
 - `vibeface triage dismiss --event-id ID`：不变。
 - `vibeface respond REQUEST_ID RESULT_JSON [--node DEVICE]`：不带 attempt 的回答（本机或经 `--node` 转发到持有请求的设备）只能回答仍在待处理队列、未被认领、且没有已提问 `question_id` 的请求，首个回答生效，之后只读回；带 `VIBEFACE_TRIAGE_ATTEMPT` 的回答只用于该 attempt 领取的私有回答控制。本机 Node 地址参数为 `--node-url`。
 - 协调工具 `hand_over_session { node, session_id, version, to? | stop_following? }`：Bot 把名下的会话转给 `to`（Bot 的会话 ID 或名称），或不再关注；`version` 是 `bot.sessions` 里的版本，即最后改动归属的事件 hash 前 16 位。返回 `{node, session_id, conversation_id, muted, version, changed}`，状态已成立时 `changed = false`、不写事件；版本已变时拒绝。

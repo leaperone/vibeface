@@ -54,7 +54,7 @@ Bot 模型和执行任务默认模型是两个独立设置。执行任务在 Nod
 
 已接纳的远端 Task 只有在当前 Bot 仍使用同一 Provider 时才可启动。Bot 关闭或换用其他 Provider 时，尚未启动的 Task 记为明确失败，执行证据为 `NotStarted`，保留原 Provider 和模型。此收尾不启动 SDK、不改变其他活跃回合，也不将已启动或结果未知的工作降为未启动。已有接纳请求仍回读原记录，启动中继续等待，配置失败不保留 claimed job。
 
-Codex 默认使用 Node-owned `<data-dir>/providers/codex`、sessions 和 hook 根，并由 Node 启动独立 App Server。Claude 使用 Node-owned `CLAUDE_CONFIG_DIR`、transcript 和 hook 根。Codex system 只有通过显式 socket 才接入外部服务，并共享该服务的会话。pi 只固定 `<data-dir>/providers/pi/sessions`，保留本机认证配置。OpenCode 使用 `<data-dir>/providers/opencode` 中的私有 XDG 数据、配置、状态和缓存，强制数据库与配置目录；外部 config override 和项目配置不参与该服务。启动和 session Shell 环境使用相同根。
+Codex 默认使用 Node-owned `<data-dir>/providers/codex`、sessions 和 hook 根，并由 Node 启动独立 App Server。Claude 直接使用宿主机配置目录（默认 `~/.claude`）及其中 transcript 与登录状态。Codex system 只有通过显式 socket 才接入外部服务，并共享该服务的会话。pi 只固定 `<data-dir>/providers/pi/sessions`，保留本机认证配置。OpenCode 使用 `<data-dir>/providers/opencode` 中的私有 XDG 数据、配置、状态和缓存，强制数据库与配置目录；外部 config override 和项目配置不参与该服务。启动和 session Shell 环境使用相同根。
 
 Codex 通过只读账户和模型接口检查，Claude Code 通过无 prompt 的登录状态命令检查，pi 通过无会话、无工具的 RPC 提供模型建议。Cursor 通过官方 CLI 的 `status` 检查登录，再用 ACP `initialize` 和 `session/new` 读取模型目录，不发送 prompt。OpenCode 缺少已核实的账户查询时显示未确认。目录不完整时保留手填模型，不因某个模型未出现在列表中而阻止发送。
 

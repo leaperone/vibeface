@@ -275,6 +275,13 @@ def client_cutoff(created_at):
     return slot.astimezone(datetime.timezone.utc)
 
 
+def client_batch_cutoff(created_at, event):
+    if event == 'schedule':
+        return client_cutoff(created_at)
+    release_format.require(event == 'workflow_dispatch', 'clients require the daily schedule or manual dispatch')
+    return created_at.astimezone(datetime.timezone.utc)
+
+
 def client_source(cutoff, batch):
     # A forced CI rerun can change which runs the API reports as green at the cutoff.
     # Each generated tag records the main parent selected when the batch began.
@@ -298,23 +305,47 @@ def client_source(cutoff, batch):
     return sources.pop() if sources else green_main(cutoff)
 
 
+def client_core_pin(batch, base, previous):
+    for tag in release_context.git('tag', '--list', f'cli-v*-hourly.{batch}').splitlines():
+        _, version, _ = release_format.parse_tag(tag)
+        if version.rsplit('.', 1)[1] != batch:
+            continue
+        source = release_context.git('rev-parse', tag + '^{commit}')
+        try:
+            parent, generated_batch = release_source.verify(source, 'cli')
+        except ValueError:
+            continue
+        if generated_batch != batch or parent != base:
+            continue
+        recorded = json.loads(release_context.blob(source, 'releases/cli.json')).get('core')
+        release_format.validate_pin('core', recorded)
+        pin = published_pin(recorded['tag'])
+        release_format.require(pin == recorded, 'recorded Core dependency pin differs from published release')
+        return pin
+    release_format.require('core' in previous, 'no complete Core release at the daily cutoff')
+    return published_pin(previous['core'])
+
+
 def run_clients():
     require_coordinator_context()
-    release_format.require(os.environ.get('GITHUB_EVENT_NAME') == 'schedule', 'clients require the daily schedule')
+    event = os.environ.get('GITHUB_EVENT_NAME')
+    release_format.require(event in ('schedule', 'workflow_dispatch'), 'clients require the daily schedule or manual dispatch')
     run = api('actions/runs/' + os.environ['GITHUB_RUN_ID'])
-    cutoff = client_cutoff(datetime.datetime.fromisoformat(run['created_at']))
-    recent = api(f"actions/workflows/{run['workflow_id']}/runs?branch=main&event=schedule&per_page=1")['workflow_runs']
-    if recent:
-        latest_cutoff = client_cutoff(datetime.datetime.fromisoformat(recent[0]['created_at']))
-        release_format.require(latest_cutoff <= cutoff, 'a newer scheduled client batch exists')
+    cutoff = client_batch_cutoff(datetime.datetime.fromisoformat(run['created_at']), event)
     batch = cutoff.strftime('%Y%m%d%H')
+    recent = api(f"actions/workflows/{run['workflow_id']}/runs?branch=main&per_page=100")['workflow_runs']
+    for candidate in recent:
+        candidate_event = candidate.get('event')
+        if candidate_event not in ('schedule', 'workflow_dispatch'):
+            continue
+        latest_cutoff = client_batch_cutoff(datetime.datetime.fromisoformat(candidate['created_at']), candidate_event)
+        release_format.require(latest_cutoff <= cutoff, 'a newer client batch exists')
     release_context.git('fetch', '--quiet', 'origin', 'main', '--tags')
     base = client_source(cutoff, batch)
     previous = latest_release_tags(('core', *CLIENT_APPS), core_cutoff=cutoff)
     ready, outcomes, active = {}, {}, {}
     try:
-        release_format.require('core' in previous, 'no complete Core release at the daily cutoff')
-        ready['core'] = published_pin(previous['core'])
+        ready['core'] = client_core_pin(batch, base, previous)
     except (ValueError, subprocess.SubprocessError) as error:
         outcomes['core_dependency'] = {'status': 'failed', 'error': str(error)}
 

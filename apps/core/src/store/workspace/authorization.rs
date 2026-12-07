@@ -435,6 +435,48 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                         _ => bail!("invalid assignment execution evidence"),
                     }
                 }
+            } else if let WorkspaceCommand::SetTaskGate {
+                task_id,
+                question_id: None,
+                resolution_event: Some(resolution_event),
+                ..
+            } = command
+                && attestation.is_none()
+                && cause.is_none()
+                && acting_assignment.is_none()
+            {
+                let task = graph.tasks.get(task_id).context("gated task is missing")?;
+                let gate_qid = task
+                    .gate_question_id
+                    .as_deref()
+                    .context("task has no active gate to clear")?;
+                ensure!(
+                    direct_parent(event, resolution_event),
+                    "gate resolution must be a direct dependency"
+                );
+                let resolved = known
+                    .event(connection, network, resolution_event)?
+                    .context("gate resolution event is missing")?;
+                let scope = bot_scope(connection, network, &task.owner_bot)?;
+                let resolved_matches = resolved.scope_id == scope
+                    && matches!(
+                        &resolved.body,
+                        EventBody::MessagePosted {
+                            role: Role::User,
+                            answers: Some(answer_qid),
+                            attestation: Some(_),
+                            ..
+                        } if answer_qid == gate_qid
+                    );
+                ensure!(
+                    resolved_matches,
+                    "gate resolution requires the user's signed answer for the gated question"
+                );
+                let (owner, _) = owner_at(connection, network, &known, &scope)?;
+                ensure!(
+                    owner == event.author,
+                    "only the task Bot owner clears a resolved gate"
+                );
             } else if attestation.is_some() {
                 ensure!(
                     cause.is_none() && acting_assignment.is_none(),
@@ -447,8 +489,12 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                         WorkspaceCommand::CreateChannel { .. }
                             | WorkspaceCommand::ConfigureChannel { .. }
                             | WorkspaceCommand::ControlInput { .. }
+                            | WorkspaceCommand::SetTaskGate {
+                                question_id: None,
+                                ..
+                            }
                     ),
-                    "only the user configures channels"
+                    "only the user configures channels or clears a task gate"
                 );
                 let cause = cause
                     .as_ref()
@@ -521,13 +567,57 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                 let acting_task = delegated
                     .map(|assignment| assignment.task_id.as_str())
                     .or(source_task);
+                let auto_owner_assign = match command {
+                    WorkspaceCommand::AssignTask {
+                        task_id,
+                        bot_id,
+                        execution_node,
+                        work_id: None,
+                        automatic: true,
+                        ..
+                    } if delegated.is_none() => {
+                        if let Some(task) = graph.tasks.get(task_id) {
+                            let scope = bot_scope(connection, network, bot_id)?;
+                            let (owner, _) = owner_at(connection, network, &known, &scope)?;
+                            let channel_allowed = match &task.channel_id {
+                                Some(channel_id) => graph
+                                    .channel(channel_id)
+                                    .is_ok_and(|ch| ch.members.contains(bot_id)),
+                                None => true,
+                            };
+                            let mut has_cause = task.source_events.iter().any(|h| h == cause_hash);
+                            let mut cursor = task.parent_task_id.as_deref();
+                            while !has_cause && let Some(parent_id) = cursor {
+                                if let Some(parent) = graph.tasks.get(parent_id) {
+                                    has_cause =
+                                        parent.source_events.iter().any(|h| h == cause_hash);
+                                    cursor = parent.parent_task_id.as_deref();
+                                } else {
+                                    break;
+                                }
+                            }
+                            !task.reply_only
+                                && channel_allowed
+                                && task.owner_bot == *bot_id
+                                && *execution_node == event.author
+                                && owner == event.author
+                                && has_cause
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
                 ensure!(
                     delegated.is_some()
+                        || auto_owner_assign
                         || owner_at(connection, network, &known, &cause.conversation_id)?.0
                             == event.author,
                     "only the request Bot's owner or its delegated assignment issues commands"
                 );
-                if let Some(task_id) = acting_task {
+                if let Some(task_id) = acting_task
+                    && !auto_owner_assign
+                {
                     let task = graph.tasks.get(task_id).context("source task not found")?;
                     ensure!(
                         !task.reply_only,
@@ -683,6 +773,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                 WorkspaceCommand::PostChannelMessage { .. }
                 | WorkspaceCommand::ReviseTask { .. }
                 | WorkspaceCommand::ControlTask { .. }
+                | WorkspaceCommand::SetTaskGate { .. }
                 | WorkspaceCommand::AssignmentProgress { .. } => {}
             }
             // Use the same reducer that records this command during projection.
@@ -725,6 +816,9 @@ pub(super) fn command_in_task(graph: &Graph, task_id: &str, command: &WorkspaceC
             task_id: target, ..
         }
         | WorkspaceCommand::ControlTask {
+            task_id: target, ..
+        }
+        | WorkspaceCommand::SetTaskGate {
             task_id: target, ..
         }
         | WorkspaceCommand::AssignTask {
@@ -858,8 +952,19 @@ pub(crate) fn additional_dependencies(
                     }
                 }
                 WorkspaceCommand::AssignTask {
-                    bot_id, work_id, ..
+                    task_id,
+                    bot_id,
+                    work_id,
+                    ..
                 } => {
+                    if let Some(channel_id) = graph
+                        .tasks
+                        .get(task_id)
+                        .and_then(|task| task.channel_id.as_deref())
+                        && let Some(channel) = graph.channels.get(channel_id)
+                    {
+                        hashes.insert(channel.event_hash.clone());
+                    }
                     scopes.insert(bot_scope(connection, network, bot_id)?);
                     if let Some(work) = work_id {
                         let mut statement=connection.prepare("SELECT hash FROM events WHERE network_id=? AND subject=? AND kind IN ('work_dispatched','work_progress','work_finished') AND effective=1")?;
@@ -869,6 +974,17 @@ pub(crate) fn additional_dependencies(
                                 .collect::<rusqlite::Result<Vec<_>>>()?,
                         );
                     }
+                }
+                WorkspaceCommand::SetTaskGate {
+                    task_id,
+                    resolution_event,
+                    ..
+                } => {
+                    add_task(&graph, &mut hashes, task_id);
+                    if let Some(task) = graph.tasks.get(task_id) {
+                        scopes.insert(bot_scope(connection, network, &task.owner_bot)?);
+                    }
+                    hashes.extend(resolution_event.iter().cloned());
                 }
                 WorkspaceCommand::AssignmentProgress {
                     assignment_id,

@@ -26,7 +26,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -49,30 +48,7 @@ const WORK_PROMPT_BYTES: usize = 2000;
 const SCAN_EVERY: Duration = Duration::from_secs(300);
 const SCAN_WINDOW_MS: i64 = 24 * 3600 * 1000;
 const MAX_ROLLOUT_FILES: usize = 256;
-const MAX_ROLLOUT_READ_BYTES: u64 = 32 * 1024 * 1024;
 const SEEN_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
-
-fn rollout_window(
-    path: &Path,
-    offset: Option<usize>,
-    started_ms: i64,
-) -> Result<Option<(String, usize)>> {
-    let metadata = std::fs::metadata(path)?;
-    let start = offset.unwrap_or(0);
-    if offset.is_none() && modified_ms(path) < started_ms {
-        return Ok(None);
-    }
-    if metadata.len().saturating_sub(start as u64) > MAX_ROLLOUT_READ_BYTES {
-        return Ok(Some((String::new(), start)));
-    }
-    let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(start as u64))?;
-    let mut text = String::new();
-    file.take(MAX_ROLLOUT_READ_BYTES)
-        .read_to_string(&mut text)?;
-    Ok(Some((text, start)))
-}
-const THREAD_MESSAGE_LIMIT: usize = 16 * 1024;
 /// The session of an App Server request that belongs to no thread.
 const NO_THREAD: &str = "app-server";
 /// How long a held App Server request waits for the coordination Agent before the fallback answer.
@@ -119,6 +95,22 @@ pub(crate) struct TriageState {
     mutations: tokio::sync::Mutex<()>,
 }
 
+impl TriageState {
+    pub(crate) fn shift_held_requests_after_sleep(&self, sleep_ms: i64) -> usize {
+        if sleep_ms <= 0 {
+            return 0;
+        }
+        let mut count = 0;
+        for held in lock(&self.requests).values_mut() {
+            if let Some(by) = &mut held.answer_by_ms {
+                *by = by.saturating_add(sleep_ms);
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
 #[derive(Default)]
 struct ThreadMetadata {
     cwd: String,
@@ -153,13 +145,6 @@ fn trim_threads(threads: &mut HashMap<String, ThreadMetadata>) {
             })
             .min_by_key(|(_, entry)| entry.touched_ms)
             .map(|(id, _)| id.clone())
-            .or_else(|| {
-                threads
-                    .iter()
-                    .filter(|(_, entry)| entry.pending == 0 && entry.last_message.is_empty())
-                    .min_by_key(|(_, entry)| entry.touched_ms)
-                    .map(|(id, _)| id.clone())
-            })
         else {
             break;
         };
@@ -1690,6 +1675,16 @@ impl Runtime {
             }
             lost
         };
+        {
+            let mut threads = lock(&self.triage.threads);
+            for entry in threads.values_mut() {
+                if entry.pending == 0 {
+                    entry.completed = true;
+                    entry.last_message.clear();
+                }
+            }
+            trim_threads(&mut threads);
+        }
         self.store.call("triage.drop_requests", move |store| {
             for id in lost {
                 tracing::info!(event = "request.lost", request = %id, "App Server request lost with its connection");
@@ -1756,9 +1751,13 @@ impl Runtime {
                     .as_str()
                     .unwrap_or_default()
                     .chars()
-                    .take(THREAD_MESSAGE_LIMIT)
+                    .take(triage::MAX_MESSAGE)
                     .collect();
                 entry.completed = false;
+            }
+            "thread/closed" | "thread/deleted" => {
+                entry.completed = true;
+                entry.last_message.clear();
             }
             "turn/completed" => {
                 let ended = vibeface_bridge::turn::turn_snapshot(&params["turn"]);
@@ -1807,7 +1806,7 @@ impl Runtime {
                     }
                     let mut threads = lock(&node.triage.threads);
                     if let Some(metadata) = threads.get_mut(&session_id) {
-                        metadata.pending -= 1;
+                        metadata.pending = metadata.pending.saturating_sub(1);
                     }
                     trim_threads(&mut threads);
                 }) {
@@ -1818,8 +1817,15 @@ impl Runtime {
             _ => {}
         }
         let digest_cwd = entry.cwd.clone();
+        let closed_thread = matches!(
+            event["method"].as_str(),
+            Some("thread/closed" | "thread/deleted")
+        );
         trim_threads(&mut threads);
         drop(threads);
+        if closed_thread {
+            self.unbind_work_shell(&thread);
+        }
         self.record_app_server_digest(event, &digest_cwd);
     }
 
@@ -2311,7 +2317,19 @@ impl Runtime {
             .into_iter()
             .flatten()
             .enumerate()
-            .map(|(index, choice)| json!({"index":index,"label":choice["label"]}))
+            .map(|(index, choice)| {
+                let mut item = json!({"index": index, "label": choice["label"]});
+                if let Some(desc) = choice.get("description").filter(|v| v.is_string()) {
+                    item["description"] = desc.clone();
+                }
+                if choice["recommended"] == true {
+                    item["recommended"] = json!(true);
+                }
+                if let Some(risk) = choice.get("risk").filter(|v| v.is_string()) {
+                    item["risk"] = risk.clone();
+                }
+                item
+            })
             .collect();
         let body = json!({
             "schema_version":triage::SCHEMA_VERSION, "type":"question", "event_id":question_id,
@@ -2530,8 +2548,12 @@ impl Runtime {
             .into_iter()
             .take(MAX_ROLLOUT_FILES)
         {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let file_len = meta.len();
             let rollout = crate::crypto::digest(path.to_string_lossy().as_bytes());
-            let mark: Option<usize> = {
+            let mark: Option<u64> = {
                 let rollout = rollout.clone();
                 self.store
                     .call("triage.scan_mark", move |store| {
@@ -2540,89 +2562,38 @@ impl Runtime {
                             .query_row(
                                 "SELECT scanned_to FROM triage_scans WHERE rollout=?",
                                 [&rollout],
-                                |r| r.get(0),
+                                |r| r.get::<_, i64>(0),
                             )
-                            .optional()?)
+                            .optional()?
+                            .and_then(|v| u64::try_from(v).ok()))
                     })
                     .await?
             };
-            if let Some(mark) = mark
-                && std::fs::metadata(&path).is_ok_and(|meta| meta.len() == mark as u64)
-            {
+            if mark == Some(file_len) {
                 continue;
             }
-            let Ok(metadata) = std::fs::metadata(&path) else {
-                continue;
-            };
-            let offset = match mark {
-                Some(mark) => mark,
-                None if modified_ms(&path) < self.triage.started_ms => {
-                    let end = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-                    self.store.call("triage.scan_mark", move |store| {
-                        store.connection.execute("INSERT INTO triage_scans(rollout,scanned_to) VALUES(?,?) ON CONFLICT(rollout) DO UPDATE SET scanned_to=excluded.scanned_to", params![rollout, end])?;
-                        Ok(())
-                    }).await?;
-                    continue;
+            let (events, end) = match mark {
+                None if modified_ms(&path) < self.triage.started_ms => (Vec::new(), file_len),
+                _ => {
+                    let offset = mark.unwrap_or(0);
+                    let Ok(scanned) = triage::scan_rollout_file(&path, offset) else {
+                        continue;
+                    };
+                    scanned
                 }
-                None => 0,
             };
-            if rollout_window(&path, Some(offset), self.triage.started_ms)?
-                .is_some_and(|(text, _)| text.is_empty())
-            {
-                continue;
-            }
-            if metadata.len().saturating_sub(offset as u64) > MAX_ROLLOUT_READ_BYTES {
-                continue;
-            }
-            let Ok(mut file) = std::fs::File::open(&path) else {
-                continue;
-            };
-            let mut metadata_bytes = Vec::new();
-            if file
-                .by_ref()
-                .take(128 * 1024)
-                .read_to_end(&mut metadata_bytes)
-                .is_err()
-            {
-                continue;
-            }
-            if file.seek(SeekFrom::Start(offset as u64)).is_err() {
-                continue;
-            }
-            let mut chunk = String::new();
-            if file
-                .take(MAX_ROLLOUT_READ_BYTES)
-                .read_to_string(&mut chunk)
-                .is_err()
-            {
-                continue;
-            }
-            let metadata_line = metadata_bytes
-                .split(|byte| *byte == b'\n')
-                .next()
-                .unwrap_or_default();
-            let prefix = String::from_utf8_lossy(metadata_line);
-            let (text, local_offset) = if offset == 0 {
-                (chunk, 0)
-            } else {
-                let mut text = prefix.into_owned();
-                let local_offset = text.len();
-                text.push_str(&chunk);
-                (text, local_offset)
-            };
-            let (events, local_end) = triage::scan_rollout(&text, local_offset);
-            let end = offset.saturating_add(local_end.saturating_sub(local_offset));
             for event in events {
                 if let Err(error) = self.ingest_agent_event(event).await {
                     tracing::debug!(%error, "scanned turn was not triaged");
                 }
             }
+            let end_i64 = i64::try_from(end).unwrap_or(i64::MAX);
             self.store
                 .call("triage.record_scan", move |store| {
                     store.connection.execute(
                         "INSERT INTO triage_scans(rollout,scanned_to) VALUES(?,?)
                      ON CONFLICT(rollout) DO UPDATE SET scanned_to=excluded.scanned_to",
-                        params![rollout, end],
+                        params![rollout, end_i64],
                     )?;
                     Ok(())
                 })

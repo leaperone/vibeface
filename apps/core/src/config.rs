@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 pub use vibeface_control::DATA_EPOCH;
 /// SHA-256 of the Core and delivery initial SQL schemas.
 pub const DATA_EPOCH_SCHEMA_SHA256: &str =
-    "a4ce8d922d88eb718e4feccf142c46c3e61befc21be15d7de3247f5352bb61b6";
+    "12017c3e655bfad1cfc674311a193cf6ab663ea79c7dc4ca9393a037d9584712";
 pub fn data_epoch_marker() -> Vec<u8> {
     format!(r#"{{"data_epoch":{DATA_EPOCH}}}"#).into_bytes()
 }
@@ -101,6 +101,167 @@ impl Forwarding {
     }
 }
 
+fn default_precheck_timeout_secs() -> u64 {
+    60
+}
+
+/// Local-only zero-token gate command for a scheduled routine.
+///
+/// Stored exclusively in `config.json` (never writable by Bots or replicated over DAG sync).
+/// Every run re-checks that `cwd` is still inside this Node's `roots` and executes `argv`
+/// directly without a shell; exit 0 admits the LLM turn and non-zero skips the slot cleanly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulePrecheck {
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    #[serde(default = "default_precheck_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl SchedulePrecheck {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.argv.is_empty() && self.argv.len() <= 64,
+            "schedule precheck argv must have 1 to 64 entries"
+        );
+        ensure!(
+            !self.argv[0].trim().is_empty(),
+            "schedule precheck program must not be empty"
+        );
+        for arg in &self.argv {
+            ensure!(
+                !crate::model::looks_secret(arg),
+                "schedule precheck args must not contain secrets"
+            );
+        }
+        ensure!(
+            self.cwd.is_absolute(),
+            "schedule precheck cwd must be an absolute path"
+        );
+        ensure!(
+            (1..=600).contains(&self.timeout_secs),
+            "schedule precheck timeout_secs must be between 1 and 600"
+        );
+        Ok(())
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_worktree_copy_budget_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
+}
+
+fn default_worktree_copy_budget_entries() -> usize {
+    50_000
+}
+
+/// Validates a relative path used for worktree materialization (`shared_directories`, `copy_paths`,
+/// or `.worktreeinclude`). Rejects absolute paths, drive prefixes, traversal, `.git`, and globs.
+pub fn validate_relative_worktree_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "worktree path must not be empty");
+    ensure!(
+        trimmed.len() <= 512,
+        "worktree path exceeds maximum length (512 bytes)"
+    );
+    ensure!(
+        !trimmed.starts_with('/') && !trimmed.starts_with('\\'),
+        "worktree path must be relative: {trimmed:?}"
+    );
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        anyhow::bail!("worktree path must not include a Windows drive prefix: {trimmed:?}");
+    }
+    ensure!(
+        !trimmed.contains(['*', '?', '!', '[', ']']) && !trimmed.contains('\0'),
+        "worktree path must be a literal path without glob characters: {trimmed:?}"
+    );
+    let normalized = trimmed.replace('\\', "/");
+    let normalized = normalized.trim_end_matches('/');
+    ensure!(
+        !normalized.is_empty(),
+        "worktree path must not resolve to repository root"
+    );
+    for segment in normalized.split('/') {
+        ensure!(
+            !segment.is_empty() && segment != "." && segment != "..",
+            "worktree path contains invalid segment: {trimmed:?}"
+        );
+        ensure!(
+            !segment.eq_ignore_ascii_case(".git"),
+            "worktree path must not reference .git: {trimmed:?}"
+        );
+    }
+    Ok(normalized.to_owned())
+}
+
+/// Local worktree materialization settings for `isolation: "worktree"` dispatches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeConfig {
+    /// Gitignored directories shared into worktrees via symlink (Unix) / junction (Windows).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_directories: Vec<String>,
+    /// Additional gitignored literal relative paths CoW-cloned or copied into each worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_paths: Vec<String>,
+    /// Prefer zero-copy CoW clone (macOS same-volume APFS / Linux reflink) before budgeted copy.
+    #[serde(default = "default_true")]
+    pub cow_clone: bool,
+    /// Maximum bytes copied during non-CoW fallback materialization.
+    #[serde(default = "default_worktree_copy_budget_bytes")]
+    pub copy_budget_bytes: u64,
+    /// Maximum filesystem entries materialized per worktree.
+    #[serde(default = "default_worktree_copy_budget_entries")]
+    pub copy_budget_entries: usize,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            shared_directories: Vec::new(),
+            copy_paths: Vec::new(),
+            cow_clone: true,
+            copy_budget_bytes: default_worktree_copy_budget_bytes(),
+            copy_budget_entries: default_worktree_copy_budget_entries(),
+        }
+    }
+}
+
+impl WorktreeConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.shared_directories.len() <= 100,
+            "worktree.shared_directories supports at most 100 entries"
+        );
+        ensure!(
+            self.copy_paths.len() <= 1000,
+            "worktree.copy_paths supports at most 1000 entries"
+        );
+        for path in &self.shared_directories {
+            validate_relative_worktree_path(path)?;
+        }
+        for path in &self.copy_paths {
+            validate_relative_worktree_path(path)?;
+        }
+        ensure!(
+            self.copy_budget_bytes <= 16 * 1024 * 1024 * 1024,
+            "worktree.copy_budget_bytes must be at most 16 GiB"
+        );
+        ensure!(
+            self.copy_budget_entries <= 500_000,
+            "worktree.copy_budget_entries must be at most 500000"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -130,6 +291,12 @@ pub struct Config {
     /// Where triaged local sessions go; the webhook secret is a separate private file.
     #[serde(default)]
     pub triage: crate::triage::TriageConfig,
+    /// Local-only zero-token precheck commands keyed by schedule_id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub schedule_prechecks: std::collections::BTreeMap<String, SchedulePrecheck>,
+    /// Local worktree dependency sharing & CoW materialization settings.
+    #[serde(default)]
+    pub worktree: WorktreeConfig,
     /// Which local providers are on and the roles each serves.
     #[serde(default)]
     pub providers: crate::providers::Providers,
@@ -168,6 +335,8 @@ impl Config {
             daily_decision_limit: 20,
             scheduling: Default::default(),
             triage: Default::default(),
+            schedule_prechecks: Default::default(),
+            worktree: Default::default(),
             providers: Default::default(),
             provider_env: Default::default(),
             codex_config: None,
@@ -201,6 +370,9 @@ impl Config {
         }
         for project in &self.triage.projects {
             crate::logging::add_private_path(Path::new(&project.prefix));
+        }
+        for precheck in self.schedule_prechecks.values() {
+            crate::logging::add_private_path(&precheck.cwd);
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -238,6 +410,14 @@ impl Config {
             ensure!(root.is_absolute(), "project root must be an absolute path");
         }
         self.triage.validate()?;
+        for (schedule_id, precheck) in &self.schedule_prechecks {
+            ensure!(
+                vibeface_protocol::valid_business_id(schedule_id),
+                "invalid schedule_prechecks key {schedule_id:?}"
+            );
+            precheck.validate()?;
+        }
+        self.worktree.validate()?;
         self.providers.validate(
             self.manager
                 .as_ref()

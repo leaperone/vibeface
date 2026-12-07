@@ -357,6 +357,15 @@ fn validate_attestation(event: &Event) -> Result<()> {
             command: crate::workspace::WorkspaceCommand::AssignmentProgress { .. },
             ..
         }
+        | EventBody::WorkspaceCommanded {
+            command:
+                crate::workspace::WorkspaceCommand::SetTaskGate {
+                    question_id: None,
+                    resolution_event: Some(_),
+                    ..
+                },
+            ..
+        }
         | EventBody::WorkspaceCommanded { cause: Some(_), .. } => UserSignature::Forbidden,
         EventBody::WorkspaceCommanded { .. } => UserSignature::Required,
         // The web signs an answer; one that comes through a decision token is the Node's own.
@@ -804,6 +813,8 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
                 "browser takeover requires its running device"
             );
             ensure!(choices.len() <= 8, "at most 8 choices");
+            let has_action = choices.iter().any(|c| c.action.is_some());
+            let mut recommended_count = 0usize;
             for (index, choice) in choices.iter().enumerate() {
                 ensure!(
                     !choice.label.trim().is_empty()
@@ -811,7 +822,24 @@ pub fn validate_event_shape(event: &Event) -> Result<()> {
                         && choices[..index].iter().all(|c| c.label != choice.label),
                     "choice labels are 1-120 characters and unique"
                 );
+                if let Some(description) = &choice.description {
+                    ensure!(
+                        !description.trim().is_empty() && description.chars().count() <= 240,
+                        "choice descriptions are 1-240 characters"
+                    );
+                }
+                if choice.recommended {
+                    recommended_count += 1;
+                    ensure!(
+                        attention.kind != crate::model::AttentionKind::Approval && !has_action,
+                        "approval cards cannot mark a recommended choice"
+                    );
+                }
             }
+            ensure!(
+                recommended_count <= 1,
+                "at most one choice may be marked recommended"
+            );
         }
         EventBody::QuestionClosed {
             question_id: question,
@@ -1373,6 +1401,103 @@ mod tests {
             .context("body")?
             .remove("resolved");
         assert!(serde_json::from_value::<Event>(missing).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn question_choices_enforce_single_recommendation_and_forbid_approval_recommendation()
+    -> Result<()> {
+        let identity = LocalIdentity::generate();
+        let network = identity.fixture_network_id()?;
+        let device = identity.device_id()?;
+        let make = |kind: AttentionKind, choices: Vec<Choice>| Event {
+            version: WIRE_VERSION,
+            network_id: network.clone(),
+            scope_id: "conversation".into(),
+            author: device.clone(),
+            seq: 1,
+            prev: None,
+            deps: vec![],
+            created_at_ms: 0,
+            body: EventBody::QuestionAsked {
+                question_id: "q-structured1".into(),
+                target: None,
+                attention: AttentionRequest {
+                    kind,
+                    device_id: Some(device.clone()),
+                },
+                severity: Severity::Attention,
+                text: "Pick rollout path".into(),
+                choices,
+                about: Subject {
+                    node: device.clone(),
+                    agent: Some(Provider::Codex),
+                    session_id: "sess-1".into(),
+                    cwd: "workspace".into(),
+                    summary: "deploy".into(),
+                    request_id: None,
+                },
+            },
+            blobs: vec![],
+        };
+        let valid = make(
+            AttentionKind::Question,
+            vec![
+                Choice {
+                    label: "Canary first".into(),
+                    action: None,
+                    description: Some("Roll out to 10% traffic first".into()),
+                    recommended: true,
+                    risk: Some(ChoiceRisk::Low),
+                },
+                Choice {
+                    label: "Full rollout".into(),
+                    action: None,
+                    description: Some("Immediate 100% cutover".into()),
+                    recommended: false,
+                    risk: Some(ChoiceRisk::High),
+                },
+            ],
+        );
+        identity.sign_event(valid)?;
+
+        // Two recommended choices -> rejected.
+        let double_rec = make(
+            AttentionKind::Question,
+            vec![
+                Choice {
+                    label: "A".into(),
+                    action: None,
+                    description: None,
+                    recommended: true,
+                    risk: None,
+                },
+                Choice {
+                    label: "B".into(),
+                    action: None,
+                    description: None,
+                    recommended: true,
+                    risk: None,
+                },
+            ],
+        );
+        assert!(identity.sign_event(double_rec).is_err());
+
+        // Recommended on Approval card -> strictly rejected.
+        let approval_rec = make(
+            AttentionKind::Approval,
+            vec![
+                Choice {
+                    label: "允许本次".into(),
+                    action: Some(QuestionAction::AllowOnce),
+                    description: None,
+                    recommended: true,
+                    risk: None,
+                },
+                Choice::with_action("拒绝", QuestionAction::Deny),
+            ],
+        );
+        assert!(identity.sign_event(approval_rec).is_err());
         Ok(())
     }
 }

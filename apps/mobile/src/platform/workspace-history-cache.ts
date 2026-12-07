@@ -84,6 +84,12 @@ export function createWorkspaceHistoryCache({ storage, now = Date.now, maxBytes 
       const encoded = JSON.stringify(records)
       storage.setItem(storageKey, encoded)
       if (storage.getItem(storageKey) !== encoded) throw new Error('本地历史缓存尚未清除，请重试。')
+      previousRaw = undefined
+      previousRecords = []
+    },
+    reset() {
+      previousRaw = undefined
+      previousRecords = []
     },
     stats(scope: Pick<WorkspaceHistoryCacheScope, 'networkId' | 'deviceId'>) {
       const records = all().filter(record => record.networkId === scope.networkId && record.deviceId === scope.deviceId)

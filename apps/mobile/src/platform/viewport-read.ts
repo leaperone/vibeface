@@ -37,18 +37,27 @@ const fingerprint = (notification: NotificationRecord) => JSON.stringify([notifi
 /** Dwell and signed-ack ownership live outside scroll callbacks; callbacks only update the observation. */
 export function createViewportRead(options: {
   dwellMs?: number
+  maxFinished?: number
   now?: () => number
   schedule?: (work: () => void, delay: number) => () => void
 } = {}) {
-  const dwell = options.dwellMs ?? 600, now = options.now ?? Date.now
+  const dwell = options.dwellMs ?? 600, maxFinished = options.maxFinished ?? 512, now = options.now ?? Date.now
   const schedule = options.schedule ?? ((work, delay) => { const timer = setTimeout(work, delay); return () => clearTimeout(timer) })
   let observation: Observation | null = null, version = 0, running = false
   let cancelTimer: (() => void) | null = null, deadline: number | null = null
   const since = new Map<string, number>(), fingerprints = new Map<string, string>()
   const attempted = new Set<string>(), finished = new Set<string>(), inFlight = new Set<string>()
   function cancel() { cancelTimer?.(); cancelTimer = null; deadline = null }
+  function recordFinished(key: string) {
+    finished.delete(key)
+    if (finished.size >= maxFinished) {
+      const oldest = finished.values().next().value
+      if (oldest !== undefined) finished.delete(oldest)
+    }
+    finished.add(key)
+  }
   function invalidate() {
-    version++; observation = null; since.clear(); fingerprints.clear(); attempted.clear(); cancel()
+    version++; observation = null; since.clear(); fingerprints.clear(); attempted.clear(); finished.clear(); cancel()
   }
   function plan() {
     const read = observation
@@ -80,7 +89,7 @@ export function createViewportRead(options: {
           // This is the final check immediately before each signed operation, including after a prior await.
           if (startedVersion !== version || !read.current()) return
           await read.acknowledge(notification)
-          finished.add(key)
+          if (startedVersion === version) recordFinished(key)
         } catch { /* Retry only after visibility or notification content changes; never spin a signed-write loop. */ }
         finally { inFlight.delete(key) }
       }

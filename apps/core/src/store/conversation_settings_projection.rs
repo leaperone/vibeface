@@ -9,36 +9,70 @@ enum Saw {
     Version(Option<String>),
 }
 
-fn provider_number(provider: Provider) -> i64 {
+fn model_setting_number(provider: Provider) -> i64 {
     match provider {
-        Provider::Codex => 0,
-        Provider::Cursor => 1,
-        Provider::Claude => 2,
-        Provider::Pi => 3,
-        Provider::Opencode => 4,
+        Provider::Codex => 4,
+        Provider::Cursor => 5,
+        Provider::Claude => 6,
+        Provider::Pi => 7,
+        Provider::Opencode => 8,
+        Provider::Antigravity => 14,
+    }
+}
+
+fn effort_setting_number(provider: Provider) -> i64 {
+    match provider {
+        Provider::Codex => 9,
+        Provider::Cursor => 10,
+        Provider::Claude => 11,
+        Provider::Pi => 12,
+        Provider::Opencode => 13,
+        Provider::Antigravity => 15,
     }
 }
 
 pub(super) fn setting(number: i64) -> Result<bot_settings::Setting> {
     use bot_settings::Setting;
-    let provider = |number| match number {
-        0 => Ok(Provider::Codex),
-        1 => Ok(Provider::Cursor),
-        2 => Ok(Provider::Claude),
-        3 => Ok(Provider::Pi),
-        4 => Ok(Provider::Opencode),
-        _ => bail!("invalid setting provider"),
-    };
     Ok(match number {
         0 => Setting::Name,
         1 => Setting::Instructions,
         2 => Setting::Skills,
         3 => Setting::Avatar,
-        4..=8 => Setting::Model {
-            provider: provider(number - 4)?,
+        4 => Setting::Model {
+            provider: Provider::Codex,
         },
-        9..=13 => Setting::ReasoningEffort {
-            provider: provider(number - 9)?,
+        5 => Setting::Model {
+            provider: Provider::Cursor,
+        },
+        6 => Setting::Model {
+            provider: Provider::Claude,
+        },
+        7 => Setting::Model {
+            provider: Provider::Pi,
+        },
+        8 => Setting::Model {
+            provider: Provider::Opencode,
+        },
+        14 => Setting::Model {
+            provider: Provider::Antigravity,
+        },
+        9 => Setting::ReasoningEffort {
+            provider: Provider::Codex,
+        },
+        10 => Setting::ReasoningEffort {
+            provider: Provider::Cursor,
+        },
+        11 => Setting::ReasoningEffort {
+            provider: Provider::Claude,
+        },
+        12 => Setting::ReasoningEffort {
+            provider: Provider::Pi,
+        },
+        13 => Setting::ReasoningEffort {
+            provider: Provider::Opencode,
+        },
+        15 => Setting::ReasoningEffort {
+            provider: Provider::Antigravity,
         },
         _ => bail!("invalid setting projection"),
     })
@@ -116,7 +150,7 @@ pub(super) fn apply_projection(
             }
             if let Some(edit) = model {
                 writes.push((
-                    4 + provider_number(edit.provider),
+                    model_setting_number(edit.provider),
                     Some(change_id),
                     Saw::Value(serde_json::to_value(&edit.before)?),
                     serde_json::to_value(&edit.after)?,
@@ -124,7 +158,7 @@ pub(super) fn apply_projection(
             }
             if let Some(edit) = reasoning_effort {
                 writes.push((
-                    9 + provider_number(edit.provider),
+                    effort_setting_number(edit.provider),
                     Some(change_id),
                     Saw::Value(serde_json::to_value(&edit.before)?),
                     serde_json::to_value(&edit.after)?,

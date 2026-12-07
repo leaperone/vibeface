@@ -110,7 +110,10 @@ fn notes_refuse_secrets_and_sync() -> Result<()> {
         "c",
         "message:m1",
         "k3",
-        ChangeRequest::Forget { memory_id },
+        ChangeRequest::Forget {
+            memory_id,
+            expected_revision: None,
+        },
         Provider::Codex,
         11,
     )?;
@@ -847,6 +850,8 @@ fn memory_user_operations_keep_stable_identity_across_carriers_and_rebuild() -> 
                 text: record.entry.text,
                 epoch: record.epoch,
                 revision: record.revision,
+                origin: Some(record.origin),
+                user_controlled: record.user_controlled,
             })
             .collect())
     };
@@ -1410,6 +1415,7 @@ fn staged_memory_capacity_is_rechecked_at_completion() -> Result<()> {
                 "delete-seed",
                 ChangeRequest::Forget {
                     memory_id: memory_id.clone(),
+                    expected_revision: None,
                 },
                 Provider::Codex,
                 5,

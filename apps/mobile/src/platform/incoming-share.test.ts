@@ -238,3 +238,12 @@ test('unsupported payloads and corrupt local records fail closed without overwri
   assert.throws(() => f.inbox.read(), /暂停发送/)
   assert.equal(f.values.get('vibeface.incoming-shares'), '{broken')
 })
+
+test('reset drops cached in-memory raw payload and state so subsequent reads observe cleared storage', () => {
+  const f = fixture()
+  f.inbox.receive(payload)
+  assert.equal(f.inbox.read().length, 1)
+  f.values.clear()
+  f.inbox.reset()
+  assert.deepEqual(f.inbox.read(), [])
+})

@@ -1634,7 +1634,7 @@ mod tests {
             let listed:Value=call(json!({"jsonrpc":"2.0","id":6,"method":"tools/list"})).await?.json().await?;
             let listed=listed["result"]["tools"].as_array().context("listed tools")?;
             let names:Vec<&str>=listed.iter().filter_map(|tool|tool["name"].as_str()).collect();
-            assert_eq!(names,["call_lookup","context","dispatch_work","read_skill","tool_call","tool_describe","tool_search"]);
+            assert_eq!(names,["call_lookup","context","delegate_task","dispatch_work","plan_tasks","read_skill","task_gate","tool_call","tool_describe","tool_search","workspace_state"]);
             let dispatch=listed.iter().find(|tool|tool["name"]=="dispatch_work").context("dispatch_work")?;
             assert_eq!(dispatch["inputSchema"],crate::tools::Tool::DispatchWork.input_schema().context("schema")?);
             assert_eq!(dispatch["description"],crate::tools::Tool::DispatchWork.schema().context("schema")?.0);

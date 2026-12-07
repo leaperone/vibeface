@@ -96,9 +96,9 @@ vibeface join '<加入链接>' --name '<设备显示名称>'
 
 ## 为 Node 私有目录登录
 
-Codex spawn、Claude Code 和 OpenCode 的本机 CLI 已登录，不代表 Node 的私有目录已登录。打开设备 **AI** 设置，复制对应服务的认证命令，在运行该 Node 的电脑上执行，再点**检查可用性**。命令包含实际程序与私有目录的绝对路径，不包含凭证。
+Codex spawn 和 OpenCode 的本机 CLI 已登录，不代表 Node 的私有目录已登录。打开设备 **AI** 设置，复制对应服务的认证命令，在运行该 Node 的电脑上执行，再点**检查可用性**。命令包含实际程序与私有目录的绝对路径，不包含凭证。
 
-Codex 命令设置 `<data-dir>/providers/codex` 的 `CODEX_HOME` 后执行 `codex login`。Claude Code 设置 `<data-dir>/providers/claude` 的 `CLAUDE_CONFIG_DIR` 后执行 `claude auth login`。OpenCode 命令固定 `<data-dir>/providers/opencode` 内的 XDG 与数据库路径，清除外部 config override，再执行 `opencode --standalone auth login`，防止登录到用户已有后台服务。Codex 和 Claude Code 自动接入可从官方 CLI store 准备访问令牌镜像，已有私有登录优先；不复制个人会话，不消费源刷新令牌。Codex 仅有 Keychain 的登录、Claude 自定义目录的 Keychain 登录需独立登录。镜像不会替原 CLI 刷新，源无新访问令牌且过期时需重新检查或独立登录。详见[接入边界](design/local-provider-onboarding.md)。
+Codex 命令设置 `<data-dir>/providers/codex` 的 `CODEX_HOME` 后执行 `codex login`。OpenCode 命令固定 `<data-dir>/providers/opencode` 内的 XDG 与数据库路径，清除外部 config override，再执行 `opencode --standalone auth login`，防止登录到用户已有后台服务。Codex 自动接入可从官方 CLI store 准备访问令牌镜像，已有私有登录优先；不复制个人会话，不消费源刷新令牌。Codex 仅有 Keychain 的登录需独立登录。镜像不会替原 CLI 刷新，源无新访问令牌且过期时需重新检查或独立登录。Claude Code 直接沿用宿主机现有 CLI 登录、配置、插件与会话（未登录时直接执行 `claude auth login`）。详见[接入边界](design/local-provider-onboarding.md)。
 
 pi 的认证目录不变，只有 session 目录固定为 `<data-dir>/providers/pi/sessions`。OpenCode 的数据、配置、状态和缓存分别位于私有根的 `data`、`config`、`state` 和 `cache`，项目配置不会覆盖此运行配置。使用 Codex `system` 模式时，按外部服务的登录步骤操作。
 

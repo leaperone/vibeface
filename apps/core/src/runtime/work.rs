@@ -1264,16 +1264,20 @@ impl Runtime {
             self.publish_changed(network, &request.conversation, Changed::Work(&work_id));
             return Ok(());
         };
-        // pi may still wait for get_state before it has a turn to interrupt.
+        // pi and Antigravity may still wait for handshake/open before they have a turn to interrupt.
         if record.state.handle().is_none() {
-            if record.kind == WorkKind::Agent(Provider::Pi) && self.stop_attempt_due(&work_id) {
+            if matches!(
+                record.kind,
+                WorkKind::Agent(Provider::Pi | Provider::Antigravity)
+            ) && self.stop_attempt_due(&work_id)
+            {
                 let _input = self.work_input_lock(&work_id).await.write_owned().await;
                 tokio::time::timeout(
                     STOP_ATTEMPT_TIMEOUT,
                     self.work_executor(&record)?.interrupt(&record),
                 )
                 .await
-                .context("pi preparation stop timed out")??;
+                .context("provider preparation stop timed out")??;
             }
             return Ok(());
         }
@@ -1672,10 +1676,11 @@ impl Runtime {
             .store
             .call("work.stop_ended", move |store| {
                 Ok(store.work(&call_network, &call_work)?.is_some_and(|work| {
-                    work.conversation_id == conversation && work.outcome.is_some()
+                    work.conversation_id == conversation
+                        && work.outcome.is_some_and(WorkOutcome::is_provably_destroyed)
                 }) || store
                     .dispatch(&call_work)?
-                    .is_some_and(|dispatch| dispatch.state.ended()))
+                    .is_some_and(|dispatch| dispatch.state.is_provably_destroyed()))
             })
             .await?;
         if !ended && !request.timed_out && now_ms() >= request.deadline_ms {

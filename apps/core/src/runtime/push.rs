@@ -8,13 +8,8 @@ const EXPO_ENDPOINT: &str = "https://exp.host/--/api/v2/push/send";
 const LEASE_MS: i64 = 30 * 24 * 60 * 60_000;
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const BATCH_LIMIT: usize = 50;
-const HANDLED_LIMIT: usize = 4096;
-
-fn bound_handled(handled: &mut BTreeSet<String>) {
-    while handled.len() > HANDLED_LIMIT {
-        handled.pop_first();
-    }
-}
+/// Safety cap on handled tombstones per subscription even if thousands of notifications stay unread.
+const MAX_HANDLED_TOMBSTONES: usize = 4096;
 
 #[derive(Default, Serialize, Deserialize)]
 struct PushState {
@@ -32,10 +27,69 @@ struct Subscription {
     sound: bool,
     badge: bool,
     muted: BTreeSet<String>,
-    // Includes the initial unread baseline and deliberately suppressed notifications. Keep
-    // tombstones across projection rebuilds, preference/token changes and unregistering.
+    // Includes the initial unread baseline and deliberately suppressed notifications while they
+    // remain pending; pruned once acknowledged or superseded by `handled_through_rank`.
     handled: BTreeSet<String>,
+    /// Rank watermark: any pending notification with `rank <= handled_through_rank` fell behind
+    /// the `MAX_HANDLED_TOMBSTONES` active window and is permanently treated as handled so
+    /// >4096 unread notifications never trigger a duplicate push loop.
+    #[serde(default)]
+    handled_through_rank: Option<String>,
     retries: BTreeMap<String, Retry>,
+}
+
+impl Subscription {
+    fn deactivate(&mut self) {
+        self.token = None;
+        self.retries.clear();
+        self.handled.clear();
+        self.handled_through_rank = None;
+    }
+
+    fn is_behind_watermark(&self, rank: &str) -> bool {
+        self.handled_through_rank
+            .as_deref()
+            .is_some_and(|watermark| rank <= watermark)
+    }
+
+    /// Restricts `ranked` (ordered ascending by `rank`) to the active push window of at most
+    /// `MAX_HANDLED_TOMBSTONES` newest entries past `handled_through_rank`, advancing the
+    /// watermark over any older overflow and pruning `handled`/`retries` to the active window.
+    fn advance_window<'a>(
+        &mut self,
+        ranked: &'a [(String, Notification)],
+    ) -> (bool, &'a [(String, Notification)]) {
+        let after_watermark = match self.handled_through_rank.as_deref() {
+            Some(watermark) => ranked.partition_point(|(rank, _)| rank.as_str() <= watermark),
+            None => 0,
+        };
+        let mut window = &ranked[after_watermark..];
+        let mut changed = false;
+        if window.len() > MAX_HANDLED_TOMBSTONES {
+            let drop_count = window.len() - MAX_HANDLED_TOMBSTONES;
+            let new_watermark = &window[drop_count - 1].0;
+            if self
+                .handled_through_rank
+                .as_deref()
+                .is_none_or(|old| new_watermark.as_str() > old)
+            {
+                self.handled_through_rank = Some(new_watermark.clone());
+                changed = true;
+            }
+            window = &window[drop_count..];
+        }
+        let window_ids: std::collections::HashSet<&str> = window
+            .iter()
+            .map(|(_, n)| n.notification_id.as_str())
+            .collect();
+        let before_retries = self.retries.len();
+        self.retries
+            .retain(|id, _| window_ids.contains(id.as_str()));
+        let before_handled = self.handled.len();
+        self.handled.retain(|id| window_ids.contains(id.as_str()));
+        changed |= self.retries.len() != before_retries || self.handled.len() != before_handled;
+        (changed, window)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -204,27 +258,22 @@ impl Store {
             if subscription.expires_at_ms <= now
                 || !self.push_authorized(&subscription.network, &subscription.device, node)?
             {
-                subscription.token = None;
-                subscription.retries.clear();
+                subscription.deactivate();
                 changed = true;
                 continue;
             }
-            let pending =
-                self.pending_notifications(&subscription.network, &subscription.device)?;
-            let retry_count = subscription.retries.len();
-            subscription
-                .retries
-                .retain(|id, _| pending.iter().any(|n| &n.notification_id == id));
-            changed |= subscription.retries.len() != retry_count;
-            for notification in pending {
+            let ranked =
+                self.pending_notifications_ranked(&subscription.network, &subscription.device)?;
+            let (pruned, window) = subscription.advance_window(&ranked);
+            changed |= pruned;
+            for (_, notification) in window {
                 if subscription.handled.contains(&notification.notification_id) {
                     continue;
                 }
-                if !self.push_visible(subscription, &notification)? {
+                if !self.push_visible(subscription, notification)? {
                     subscription
                         .handled
                         .insert(notification.notification_id.clone());
-                    bound_handled(&mut subscription.handled);
                     subscription.retries.remove(&notification.notification_id);
                     changed = true;
                     continue;
@@ -239,7 +288,7 @@ impl Store {
                         network: subscription.network.clone(),
                         device: subscription.device.clone(),
                         generation: subscription.generation.clone(),
-                        notification,
+                        notification: notification.clone(),
                     });
                 }
             }
@@ -278,16 +327,17 @@ impl Store {
         let Some(token) = &subscription.token else {
             return Ok(None);
         };
+        let ranked = self.pending_notifications_ranked(&job.network, &job.device)?;
         if subscription.expires_at_ms <= now
             || !self.push_authorized(&job.network, &job.device, node)?
             || subscription
                 .handled
                 .contains(&job.notification.notification_id)
             || !self.push_visible(subscription, &job.notification)?
-            || !self
-                .pending_notifications(&job.network, &job.device)?
-                .iter()
-                .any(|n| n.notification_id == job.notification.notification_id)
+            || !ranked.iter().any(|(rank, n)| {
+                n.notification_id == job.notification.notification_id
+                    && !subscription.is_behind_watermark(rank)
+            })
         {
             return Ok(None);
         }
@@ -312,8 +362,8 @@ impl Store {
         if subscription.badge {
             // Count only this device's visible unread notifications; pushing never acks them.
             let mut count = 0;
-            for notification in self.pending_notifications(&job.network, &job.device)? {
-                if self.push_visible(subscription, &notification)? {
+            for (_, notification) in &ranked {
+                if self.push_visible(subscription, notification)? {
                     count += 1;
                 }
             }
@@ -337,14 +387,12 @@ impl Store {
                 subscription
                     .handled
                     .insert(job.notification.notification_id.clone());
-                bound_handled(&mut subscription.handled);
                 subscription
                     .retries
                     .remove(&job.notification.notification_id);
             }
             Some(Delivery::DeviceNotRegistered) => {
-                subscription.token = None;
-                subscription.retries.clear();
+                subscription.deactivate();
             }
             None => {
                 let retry = subscription
@@ -396,8 +444,7 @@ impl Runtime {
                     if other.token.as_deref() == Some(&token)
                         && (other.network != network || other.device != device)
                     {
-                        other.token = None;
-                        other.retries.clear();
+                        other.deactivate();
                     }
                 }
                 let subscription = if let Some(index) = state
@@ -407,11 +454,6 @@ impl Runtime {
                 {
                     &mut state.subscriptions[index]
                 } else {
-                    let handled = store
-                        .pending_notifications(&network, &device)?
-                        .into_iter()
-                        .map(|n| n.notification_id)
-                        .collect();
                     state.subscriptions.push(Subscription {
                         network,
                         device,
@@ -421,16 +463,18 @@ impl Runtime {
                         sound,
                         badge,
                         muted: BTreeSet::new(),
-                        handled,
+                        handled: BTreeSet::new(),
+                        handled_through_rank: None,
                         retries: BTreeMap::new(),
                     });
                     state.subscriptions.last_mut().expect("just inserted")
                 };
                 let inactive =
                     subscription.token.is_none() || subscription.expires_at_ms <= now_ms();
-                for notification in
-                    store.pending_notifications(&subscription.network, &subscription.device)?
-                {
+                let ranked = store
+                    .pending_notifications_ranked(&subscription.network, &subscription.device)?;
+                let (_, window) = subscription.advance_window(&ranked);
+                for (_, notification) in window {
                     // Freeze the previous muted period even if preferences change before the
                     // worker's next poll. Re-enabling also baselines time spent unregistered.
                     if inactive
@@ -440,7 +484,6 @@ impl Runtime {
                         subscription
                             .handled
                             .insert(notification.notification_id.clone());
-                        bound_handled(&mut subscription.handled);
                         subscription.retries.remove(&notification.notification_id);
                     }
                 }
@@ -474,8 +517,7 @@ impl Runtime {
                     .iter_mut()
                     .find(|s| s.network == network && s.device == device)
                 {
-                    subscription.token = None;
-                    subscription.retries.clear();
+                    subscription.deactivate();
                 }
                 store.keep_push_state(&state)
             })
@@ -562,18 +604,6 @@ mod tests {
     use crate::identity::{GovernanceEvent, Member, Revocation};
     use std::collections::VecDeque;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    #[test]
-    fn handled_notification_ids_are_bounded() {
-        let mut handled = BTreeSet::new();
-        for id in 0..(HANDLED_LIMIT + 17) {
-            handled.insert(format!("{id:08}"));
-            bound_handled(&mut handled);
-        }
-        assert_eq!(handled.len(), HANDLED_LIMIT);
-        assert!(!handled.contains("00000000"));
-        assert!(handled.contains(&format!("{:08}", HANDLED_LIMIT + 16)));
-    }
 
     #[derive(Default)]
     struct FixtureTransport {
@@ -1114,5 +1144,128 @@ mod tests {
         assert_eq!(error.to_string(), "push service refused request");
         handle.await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn push_handled_tombstones_are_pruned_once_notifications_are_acked() -> Result<()> {
+        let (node, admin, dir) = test_support::node().await?;
+        let network = node.network_id().await?;
+        let device = admin.device_id()?;
+        rpc(&node, access(&network), registration(&device)).await?;
+        notification(&node, &network, "n1", "bot", "manager_response").await?;
+        notification(&node, &network, "n2", "bot", "manager_response").await?;
+        let transport = FixtureTransport::default();
+        node.deliver_pushes(&transport, now_ms()).await?;
+        assert_eq!(transport.payloads.lock().unwrap().len(), 2);
+
+        // Ack n1; leave n2 unread.
+        let ack_network = network.clone();
+        let ack_device = device.clone();
+        node.store
+            .call("push.test.ack", move |store| {
+                store.connection.execute(
+                    "INSERT INTO notification_acks(network_id,notification_id,client_id) VALUES(?,?,?)",
+                    rusqlite::params![ack_network, "n1", ack_device],
+                )?;
+                Ok(())
+            })
+            .await?;
+
+        // Next delivery pass prunes n1 from handled while retaining n2 (still unread, not re-pushed).
+        node.deliver_pushes(&transport, now_ms() + 1000).await?;
+        assert_eq!(transport.payloads.lock().unwrap().len(), 2);
+        let check_device = device.clone();
+        node.store
+            .call("push.test.pruned", move |store| {
+                let state = store.push_state()?;
+                let sub = state
+                    .subscriptions
+                    .iter()
+                    .find(|s| s.device == check_device)
+                    .unwrap();
+                assert!(!sub.handled.contains("n1"));
+                assert!(sub.handled.contains("n2"));
+                Ok(())
+            })
+            .await?;
+        finish(node, dir).await
+    }
+
+    #[tokio::test]
+    async fn push_over_cap_unread_notifications_never_loop_or_repush_after_ack() -> Result<()> {
+        let (node, admin, dir) = test_support::node().await?;
+        let network = node.network_id().await?;
+        let device = admin.device_id()?;
+        // Seed MAX_HANDLED_TOMBSTONES + 5 unread notifications before registering (baseline).
+        let total = MAX_HANDLED_TOMBSTONES + 5;
+        let seed_network = network.clone();
+        node.store
+            .call("push.test.seed_many", move |store| {
+                let tx = store.connection.unchecked_transaction()?;
+                for i in 0..total {
+                    let id = format!("n-{i:05}");
+                    tx.execute(
+                        "INSERT INTO notifications(network_id,notification_id,conversation_id,kind,text,rank) VALUES(?,?,?,?,?,?)",
+                        rusqlite::params![seed_network, id, "bot", "manager_response", "body", id],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+
+        rpc(&node, access(&network), registration(&device)).await?;
+        let transport = FixtureTransport::default();
+        // Baseline notifications must not be pushed, even with > MAX_HANDLED_TOMBSTONES unread.
+        node.deliver_pushes(&transport, now_ms()).await?;
+        assert!(transport.payloads.lock().unwrap().is_empty());
+
+        // Add 3 brand-new notifications pushing the window forward past the cap.
+        for i in 0..3 {
+            let id = format!("n-{:05}", total + i);
+            notification(&node, &network, &id, "bot", "manager_response").await?;
+        }
+        node.deliver_pushes(&transport, now_ms() + 1000).await?;
+        assert_eq!(transport.payloads.lock().unwrap().len(), 3);
+
+        // Repeated delivery passes must NOT re-push evicted older notifications.
+        for step in 2..=4 {
+            node.deliver_pushes(&transport, now_ms() + step * 1000)
+                .await?;
+        }
+        assert_eq!(transport.payloads.lock().unwrap().len(), 3);
+
+        // Acking the newest notification must NOT cause an older overflowed notification to re-push.
+        let ack_network = network.clone();
+        let ack_device = device.clone();
+        let newest = format!("n-{:05}", total + 2);
+        node.store
+            .call("push.test.ack_newest", move |store| {
+                store.connection.execute(
+                    "INSERT INTO notification_acks(network_id,notification_id,client_id) VALUES(?,?,?)",
+                    rusqlite::params![ack_network, newest, ack_device],
+                )?;
+                Ok(())
+            })
+            .await?;
+        node.deliver_pushes(&transport, now_ms() + 5000).await?;
+        assert_eq!(transport.payloads.lock().unwrap().len(), 3);
+
+        // Handled tombstone set stays strictly capped at MAX_HANDLED_TOMBSTONES.
+        let check_device = device.clone();
+        node.store
+            .call("push.test.cap_check", move |store| {
+                let state = store.push_state()?;
+                let sub = state
+                    .subscriptions
+                    .iter()
+                    .find(|s| s.device == check_device)
+                    .unwrap();
+                assert!(sub.handled.len() <= MAX_HANDLED_TOMBSTONES);
+                assert!(sub.handled_through_rank.is_some());
+                Ok(())
+            })
+            .await?;
+        finish(node, dir).await
     }
 }

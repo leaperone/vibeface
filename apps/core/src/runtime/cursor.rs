@@ -169,6 +169,8 @@ pub(crate) async fn probe_recorded_reply(
 /// Process groups of the running bridges, with the program each one runs.
 pub(super) const PIDFILE: &str = "cursor-agent.pid";
 const WORK_OWNERS: &str = "cursor/work-owners.json";
+const MAX_OWNER_WORKS: usize = 512;
+const MAX_OWNER_AGENTS: usize = 512;
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -178,6 +180,8 @@ struct WorkOwner {
     root_work: String,
     workspace: PathBuf,
     agent_id: Option<String>,
+    #[serde(default)]
+    updated_at_ms: i64,
 }
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -185,6 +189,41 @@ struct WorkOwner {
 struct OwnerJournal {
     works: BTreeMap<String, WorkOwner>,
     agents: BTreeMap<String, WorkOwner>,
+}
+
+impl OwnerJournal {
+    fn prune(
+        &mut self,
+        max_works: usize,
+        max_agents: usize,
+        keep_work: Option<&str>,
+        keep_agent: Option<&str>,
+    ) {
+        while self.works.len() > max_works {
+            let Some(victim) = self
+                .works
+                .iter()
+                .filter(|(id, _)| Some(id.as_str()) != keep_work)
+                .min_by_key(|(id, owner)| (owner.updated_at_ms, id.as_str()))
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.works.remove(&victim);
+        }
+        while self.agents.len() > max_agents {
+            let Some(victim) = self
+                .agents
+                .iter()
+                .filter(|(id, _)| Some(id.as_str()) != keep_agent)
+                .min_by_key(|(id, owner)| (owner.updated_at_ms, id.as_str()))
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.agents.remove(&victim);
+        }
+    }
 }
 
 struct LiveWork {
@@ -244,13 +283,14 @@ impl CursorExecutor {
         timeout_secs: u64,
     ) -> Result<Self> {
         let owner_file = data_dir.join(WORK_OWNERS);
-        let owners = match std::fs::read(&owner_file) {
+        let mut owners: OwnerJournal = match std::fs::read(&owner_file) {
             Ok(bytes) => {
                 serde_json::from_slice(&bytes).context("Cursor task owner journal is invalid")?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => OwnerJournal::default(),
             Err(error) => return Err(error.into()),
         };
+        owners.prune(MAX_OWNER_WORKS, MAX_OWNER_AGENTS, None, None);
         Ok(Self {
             bridge,
             providers,
@@ -267,15 +307,17 @@ impl CursorExecutor {
         &self.owner_file
     }
 
-    fn save_owner(&self, work_id: &str, owner: WorkOwner) -> Result<()> {
+    fn save_owner(&self, work_id: &str, mut owner: WorkOwner) -> Result<()> {
         crate::config::private_dir(
             self.owner_file()
                 .parent()
                 .context("Cursor owner file has no parent")?,
         )?;
+        owner.updated_at_ms = crate::clock::now_ms();
         let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = owners.clone();
         next.works.insert(work_id.into(), owner);
+        next.prune(MAX_OWNER_WORKS, MAX_OWNER_AGENTS, Some(work_id), None);
         let bytes = serde_json::to_vec(&next)?;
         crate::config::private_write(self.owner_file(), &bytes)?;
         *owners = next;
@@ -285,13 +327,21 @@ impl CursorExecutor {
     fn remember_agent(&self, work_id: &str, agent_id: &str) -> Result<()> {
         let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = owners.clone();
+        let now = crate::clock::now_ms();
         let owner = next
             .works
             .get_mut(work_id)
             .context("Cursor task owner is not journaled")?;
         owner.agent_id = Some(agent_id.into());
+        owner.updated_at_ms = now;
         let owner = owner.clone();
         next.agents.insert(agent_id.into(), owner);
+        next.prune(
+            MAX_OWNER_WORKS,
+            MAX_OWNER_AGENTS,
+            Some(work_id),
+            Some(agent_id),
+        );
         let bytes = serde_json::to_vec(&next)?;
         crate::config::private_write(self.owner_file(), &bytes)?;
         *owners = next;
@@ -433,6 +483,7 @@ impl CursorExecutor {
             root_work: root,
             workspace,
             agent_id: None,
+            updated_at_ms: crate::clock::now_ms(),
         })
     }
 
@@ -1939,6 +1990,37 @@ mod tests {
         node.shutdown().await;
         drop(node);
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn owner_journal_prunes_oldest_entries_and_deserializes_legacy_records() -> Result<()> {
+        // Legacy JSON without `updated_at_ms` must still deserialize cleanly.
+        let legacy = br#"{"works":{"w-legacy":{"network":"n","conversation":"c","root_work":"w-legacy","workspace":"/tmp","agent_id":null}},"agents":{}}"#;
+        let mut journal: OwnerJournal = serde_json::from_slice(legacy)?;
+        assert_eq!(journal.works["w-legacy"].updated_at_ms, 0);
+
+        for i in 0..10 {
+            let owner = WorkOwner {
+                network: "n".into(),
+                conversation: "c".into(),
+                root_work: format!("w-{i:02}"),
+                workspace: PathBuf::from("/tmp"),
+                agent_id: Some(format!("a-{i:02}")),
+                updated_at_ms: 100 + i,
+            };
+            journal.works.insert(format!("w-{i:02}"), owner.clone());
+            journal.agents.insert(format!("a-{i:02}"), owner);
+        }
+        journal.prune(4, 3, Some("w-legacy"), Some("a-00"));
+        assert_eq!(journal.works.len(), 4);
+        assert_eq!(journal.agents.len(), 3);
+        assert!(journal.works.contains_key("w-legacy"));
+        assert!(journal.works.contains_key("w-09"));
+        assert!(!journal.works.contains_key("w-00"));
+        assert!(journal.agents.contains_key("a-00"));
+        assert!(journal.agents.contains_key("a-09"));
+        assert!(!journal.agents.contains_key("a-01"));
         Ok(())
     }
 }

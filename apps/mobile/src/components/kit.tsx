@@ -2,7 +2,7 @@ import { WizardStep } from '@/components/arc/wizard'
 import { ToastNotice } from '@/components/arc/feedback'
 export { Skeleton } from '@/components/arc/feedback'
 import { Link, type Href } from 'expo-router'
-import { Asterisk, Braces, Check, ChevronRight, CircleAlert, CircleCheck, Copy, Info, MousePointer2, Pi, SquareTerminal, TriangleAlert, Wifi, WifiOff, type LucideIcon } from 'lucide-react-native'
+import { Asterisk, Braces, Check, ChevronRight, CircleAlert, CircleCheck, Copy, Info, MousePointer2, Orbit, Pi, SquareTerminal, TriangleAlert, Wifi, WifiOff, type LucideIcon } from 'lucide-react-native'
 import { Children, Fragment, isValidElement, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { AccessibilityInfo, Pressable, View } from 'react-native'
 import Animated, { LayoutAnimationConfig, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated'
@@ -109,7 +109,7 @@ export function CopyableId({ value, label }: { value: string; label: string }) {
   </View><ErrorText error={error} /></View>
 }
 
-export const providerIcons: Record<ProviderId, LucideIcon> = { codex: SquareTerminal, cursor: MousePointer2, claude: Asterisk, pi: Pi, opencode: Braces }
+export const providerIcons: Record<ProviderId, LucideIcon> = { codex: SquareTerminal, cursor: MousePointer2, claude: Asterisk, pi: Pi, opencode: Braces, antigravity: Orbit }
 
 /** Technical detail folded away by default, as the web's <Details>. Only an open by press fades in; one open from the start just shows. */
 export function Details({ children, label = '详细信息', open: initial = false, keepMounted = false }: { children: ReactNode; label?: string; open?: boolean; keepMounted?: boolean }) {

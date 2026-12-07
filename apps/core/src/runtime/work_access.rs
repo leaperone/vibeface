@@ -15,6 +15,8 @@ const MAX_QUESTIONS: usize = 5;
 const QUESTION_INTERVAL_MS: i64 = 30_000;
 /// A call that beats the Node's record of the turn's start waits this long for it.
 const START_WAIT: Duration = Duration::from_secs(3);
+/// Maximum remembered Codex work thread shells for follow-up token rebinding.
+const MAX_WORK_SHELLS: usize = 512;
 
 struct WorkGrant {
     token: String,
@@ -25,13 +27,46 @@ struct WorkGrant {
     questions: Vec<(String, i64)>,
 }
 
+struct ShellBinding {
+    token: String,
+    touched: u64,
+}
+
 #[derive(Default)]
 pub(super) struct WorkGrants {
     live: HashMap<String, WorkGrant>,
     /// The token each Codex work thread's Shell started with. Codex fixes a thread's Shell
     /// environment when it starts, so a later work in the thread is bound to the same token
     /// for as long as that work runs.
-    shells: HashMap<String, String>,
+    shells: HashMap<String, ShellBinding>,
+    next_shell_seq: u64,
+}
+
+impl WorkGrants {
+    fn touch_seq(&mut self) -> u64 {
+        self.next_shell_seq = self.next_shell_seq.wrapping_add(1);
+        self.next_shell_seq
+    }
+
+    fn trim_shells(&mut self, max_shells: usize) {
+        while self.shells.len() > max_shells {
+            let live_tokens: std::collections::HashSet<&str> = self
+                .live
+                .values()
+                .map(|grant| grant.token.as_str())
+                .collect();
+            let victim = self
+                .shells
+                .iter()
+                .filter(|(_, binding)| !live_tokens.contains(binding.token.as_str()))
+                .min_by_key(|(_, binding)| binding.touched)
+                .map(|(thread, _)| thread.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.shells.remove(&victim);
+        }
+    }
 }
 
 /// What a provider gives the work it starts: its token's Shell environment and the guide.
@@ -96,10 +131,17 @@ impl Runtime {
         }
         let (token, fresh) = match (provider, thread) {
             (Provider::Cursor, _) => return,
-            (Provider::Codex, Some(thread)) => match self.work_grants().shells.get(thread) {
-                Some(token) => (token.clone(), false),
-                None => return,
-            },
+            (Provider::Codex, Some(thread)) => {
+                let mut grants = self.work_grants();
+                let seq = grants.touch_seq();
+                match grants.shells.get_mut(thread) {
+                    Some(binding) => {
+                        binding.touched = seq;
+                        (binding.token.clone(), false)
+                    }
+                    None => return,
+                }
+            }
             _ => (uuid::Uuid::new_v4().to_string(), true),
         };
         {
@@ -156,13 +198,37 @@ impl Runtime {
             .filter(|grant| grant.fresh)
             .map(|grant| grant.token.clone())
         {
-            grants.shells.insert(thread.into(), token);
+            let touched = grants.touch_seq();
+            grants
+                .shells
+                .insert(thread.into(), ShellBinding { token, touched });
+            grants.trim_shells(MAX_WORK_SHELLS);
+        }
+    }
+
+    /// Releases a remembered Codex work thread shell once the thread itself is closed/deleted
+    /// and no work is actively using its token.
+    pub(super) fn unbind_work_shell(&self, thread: &str) {
+        let mut grants = self.work_grants();
+        let in_use = grants.shells.get(thread).is_some_and(|binding| {
+            grants
+                .live
+                .values()
+                .any(|grant| grant.token == binding.token)
+        });
+        if !in_use {
+            grants.shells.remove(thread);
         }
     }
 
     /// Ends the access of a work that ended or never started.
     pub(super) async fn revoke_work_access(&self, work_id: &str) {
-        let Some(grant) = self.work_grants().live.remove(work_id) else {
+        let Some(grant) = ({
+            let mut grants = self.work_grants();
+            let removed = grants.live.remove(work_id);
+            grants.trim_shells(MAX_WORK_SHELLS);
+            removed
+        }) else {
             return;
         };
         let mut tokens = self.agent_tokens.lock().await;
@@ -351,5 +417,47 @@ impl Runtime {
         Ok(Execution::Applied.result(json!({"work_id":work_id,"question_id":question_id,
             "asked":true,"delivery":receipt,
             "next":"The bot that dispatched this work was asked. Its answer arrives later as a new message in this session. Go on with what you can, or end your turn saying what you wait for."})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_grants_trims_inactive_shells_without_evicting_live_ones() {
+        let mut grants = WorkGrants::default();
+        grants.live.insert(
+            "w-live".into(),
+            WorkGrant {
+                token: "tok-live".into(),
+                fresh: true,
+                note_at_ms: 0,
+                questions: vec![],
+            },
+        );
+        let seq = grants.touch_seq();
+        grants.shells.insert(
+            "t-live".into(),
+            ShellBinding {
+                token: "tok-live".into(),
+                touched: seq,
+            },
+        );
+        for i in 0..10 {
+            let seq = grants.touch_seq();
+            grants.shells.insert(
+                format!("t-{i:02}"),
+                ShellBinding {
+                    token: format!("tok-{i:02}"),
+                    touched: seq,
+                },
+            );
+        }
+        grants.trim_shells(4);
+        assert_eq!(grants.shells.len(), 4);
+        assert!(grants.shells.contains_key("t-live"));
+        assert!(grants.shells.contains_key("t-09"));
+        assert!(!grants.shells.contains_key("t-00"));
     }
 }

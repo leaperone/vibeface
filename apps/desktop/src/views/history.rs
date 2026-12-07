@@ -260,6 +260,21 @@ fn parse_rows(
         })
         .collect()
 }
+pub const MAX_SECTION_ROWS: usize = 512;
+
+fn bound_section_rows(section: HistorySection, rows: &mut Vec<HistoryRecord>) -> bool {
+    if rows.len() <= MAX_SECTION_ROWS {
+        return false;
+    }
+    if matches!(section, HistorySection::Skills | HistorySection::Schedules) {
+        rows.truncate(MAX_SECTION_ROWS);
+    } else {
+        let excess = rows.len() - MAX_SECTION_ROWS;
+        rows.drain(..excess);
+    }
+    true
+}
+
 fn sort_rows(section: HistorySection, rows: &mut [HistoryRecord]) {
     if matches!(section, HistorySection::Skills | HistorySection::Schedules) {
         rows.sort_by(|a, b| {
@@ -327,6 +342,10 @@ impl HistoryState {
     }
     pub fn begin_page(&self, section: HistorySection) -> Result<PageTicket> {
         let state = self.section(section);
+        ensure!(
+            state.rows.len() < MAX_SECTION_ROWS,
+            "该历史分区已达到本机保留上限。"
+        );
         let coverage = state
             .coverage
             .as_ref()
@@ -414,14 +433,17 @@ impl HistoryState {
                 }
             }
             sort_rows(section, &mut rows);
+            let evicted = bound_section_rows(section, &mut rows);
             state.rows = rows;
             // A complete authoritative replacement also fences concurrent earlier snapshots.
             if replace {
                 state.replacement_revision = revision;
                 state.traversal += 1;
+            } else if evicted {
+                state.traversal += 1;
             }
-            // Preserve a continuation already advanced by loading older pages.
-            if replace || state.coverage.is_none() || state.traversal == 0 {
+            // Preserve a continuation already advanced by loading older pages unless eviction dropped older rows.
+            if replace || evicted || state.coverage.is_none() || state.traversal == 0 {
                 state.coverage = Some(coverage);
             }
         }
@@ -486,6 +508,10 @@ impl HistoryState {
                 }
             }
             sort_rows(section, &mut state.rows);
+            if bound_section_rows(section, &mut state.rows) {
+                state.traversal += 1;
+                state.coverage = None;
+            }
         }
         Ok(if reset {
             ApplyResult::AuthorityReset
@@ -529,8 +555,9 @@ impl HistoryState {
         });
         incoming.append(&mut state.rows);
         sort_rows(page.section, &mut incoming);
+        let evicted = bound_section_rows(page.section, &mut incoming);
         state.rows = incoming;
-        state.coverage = Some(coverage);
+        state.coverage = if evicted { None } else { Some(coverage) };
         state.traversal += 1;
         Ok(ApplyResult::Applied)
     }
@@ -582,6 +609,8 @@ impl HistoryState {
                     &["history", &section_name(*section)],
                     serde_json::to_value(coverage).expect("coverage contains only wire fields"),
                 );
+            } else if let Some(history) = result.get_mut("history").and_then(Value::as_object_mut) {
+                history.remove(&section_name(*section));
             }
         }
         if let Some(authority) = &self.authority {
@@ -664,6 +693,7 @@ pub enum ChangeProvider {
     Cursor,
     Opencode,
     Pi,
+    Antigravity,
 }
 #[derive(Clone, Debug, serde::Deserialize, Serialize)]
 pub struct ChangeAvatar {

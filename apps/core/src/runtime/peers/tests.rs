@@ -15,16 +15,6 @@ mod relay;
 mod sync;
 mod work_delivery;
 
-#[test]
-fn tail_file_returns_only_the_requested_suffix() -> Result<()> {
-    let path = std::env::temp_dir().join(format!("vibeface-tail-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&path, "0123456789")?;
-    assert_eq!(super::tail_file(&path, 4), "6789");
-    assert_eq!(super::tail_file(&path, 64), "0123456789");
-    std::fs::remove_file(path)?;
-    Ok(())
-}
-
 // The slow-test runner selects this exact module path.
 /// A round that leaves events waiting on other authors past the pending limit is followed
 /// by another one right away instead of the next Hello a minute later.

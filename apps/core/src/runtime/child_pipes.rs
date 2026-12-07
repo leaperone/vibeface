@@ -57,6 +57,10 @@ impl PipedChild {
         self.tree.root()
     }
 
+    pub(super) fn is_alive(&mut self) -> bool {
+        !self.reaped && matches!(tree::try_observe_exit(&mut self.child), Ok(None))
+    }
+
     pub(super) fn take_pipes(&mut self) -> Option<(ChildStdin, ChildStdout)> {
         let (Some(stdin), Some(stdout), Some(stderr)) = (
             self.child.stdin.take(),

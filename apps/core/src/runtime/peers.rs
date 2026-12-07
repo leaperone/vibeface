@@ -15,7 +15,7 @@ use iroh::{
     endpoint::{Connection, ConnectionError},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
-use std::{io::Read, sync::Weak};
+use std::sync::Weak;
 
 mod peer_delivery;
 
@@ -163,6 +163,8 @@ pub(super) struct PeerSync {
     failures: u32,
     running: bool,
     rerun: bool,
+    blob_running: bool,
+    blob_rerun: bool,
     boot: Option<String>,
     synced_ms: Option<i64>,
     /// The last pair of differing fork digests that woke a sync, so evidence one side cannot
@@ -1165,7 +1167,7 @@ impl Runtime {
                 let network = network.clone();
                 let tracked_peer = peer.clone();
                 if let Err(error) = self.background_tasks.spawn(async move {
-                    let result = node.sync_peer(&network, &peer).await;
+                    let result = node.sync_peer_events(&network, &peer).await;
                     let (rerun, presence_changed) = {
                         let mut states = node.sync_peers.lock().expect("sync peers");
                         let entry = states.entry(peer.clone()).or_default();
@@ -1208,6 +1210,8 @@ impl Runtime {
                     }
                     if result.is_ok() {
                         node.outbox_wakeup.notify_one();
+                        node.schedule_wakeup.notify_one();
+                        node.spawn_peer_blob_fetch(&network, &peer);
                     }
                     if result.is_err() {
                         node.align(&network).await;
@@ -1222,10 +1226,72 @@ impl Runtime {
         }
     }
 
-    /// One `Hello` round with `peer`: align membership, swap address books, then pull every
-    /// author range the peer has beyond ours. Returns whether the round made progress and left
-    /// history the next round can still pull.
+    /// Runs attachment blob catch-up for `peer` asynchronously without blocking event sync or
+    /// scheduler/outbox wakeups. At most one blob fetcher runs per peer at a time.
+    fn spawn_peer_blob_fetch(self: &Arc<Self>, network: &str, peer: &str) {
+        {
+            let mut states = self.sync_peers.lock().expect("sync peers");
+            let entry = states.entry(peer.to_owned()).or_default();
+            if entry.blob_running {
+                entry.blob_rerun = true;
+                return;
+            }
+            entry.blob_running = true;
+            entry.blob_rerun = false;
+        }
+        let node = self.clone();
+        let network = network.to_owned();
+        let peer = peer.to_owned();
+        let tracked_peer = peer.clone();
+        if let Err(error) = self.background_tasks.spawn(async move {
+            loop {
+                if let Err(error) = node.fetch_blobs(&network, &peer).await {
+                    tracing::debug!(%peer, %error, "attachment download pending");
+                }
+                let rerun = {
+                    let mut states = node.sync_peers.lock().expect("sync peers");
+                    let entry = states.entry(peer.clone()).or_default();
+                    if entry.blob_rerun {
+                        entry.blob_rerun = false;
+                        true
+                    } else {
+                        entry.blob_running = false;
+                        false
+                    }
+                };
+                if !rerun {
+                    break;
+                }
+            }
+        }) {
+            let mut states = self.sync_peers.lock().expect("sync peers");
+            if let Some(entry) = states.get_mut(&tracked_peer) {
+                entry.blob_running = false;
+                entry.blob_rerun = false;
+            }
+            tracing::debug!(%tracked_peer, %error, "background attachment fetch skipped during shutdown");
+        }
+    }
+
+    /// One `Hello` round with `peer`: align membership, swap address books, pull events, and fetch
+    /// missing blobs. Used by tests; `sync_loop` calls `sync_peer_events` and runs `fetch_blobs`
+    /// asynchronously.
+    #[cfg(test)]
     pub(super) async fn sync_peer(self: &Arc<Self>, network: &str, peer: &str) -> Result<bool> {
+        let more = self.sync_peer_events(network, peer).await?;
+        if let Err(error) = self.fetch_blobs(network, peer).await {
+            tracing::debug!(%peer, %error, "attachment download pending");
+        }
+        Ok(more)
+    }
+
+    /// One `Hello` round with `peer`: align membership, swap address books, then pull every
+    /// author range the peer has beyond ours without blocking on network-wide blob downloads.
+    pub(super) async fn sync_peer_events(
+        self: &Arc<Self>,
+        network: &str,
+        peer: &str,
+    ) -> Result<bool> {
         let net = self.net()?.clone();
         let ours = self.hello(network).await?;
         let theirs = match net.request(peer, net::SYNC, &ours, PROBE_TIMEOUT).await {
@@ -1386,9 +1452,6 @@ impl Runtime {
             .iter()
             .any(|(author, (seq, _))| heads.get(author).map_or(0, |head| head.0) < *seq);
         self.check_own_log(network, peer, &vector).await?;
-        if let Err(error) = self.fetch_blobs(network, peer).await {
-            tracing::debug!(%peer, %error, "attachment download pending");
-        }
         Ok(forks_left || (behind && heads != before))
     }
 
@@ -1842,19 +1905,18 @@ impl Runtime {
             ..Default::default()
         };
         let dir = self.data_dir.clone();
-        let records =
-            tokio::task::spawn_blocking(move || crate::logging::read(&dir, &filter)).await??;
         let secrets: Vec<String> = self.relay_tokens().cloned().collect();
-        let stderr_text = tail_file(&self.data_dir.join("service.stderr.log"), 2 * 1024 * 1024);
-        let stderr: Vec<String> = stderr_text
-            .lines()
-            .rev()
-            .take(50)
-            .map(|line| crate::logging::redact(line, &secrets))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let (records, stderr) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let records = crate::logging::read(&dir, &filter)?;
+            let stderr = read_tail_lines(
+                &dir.join("service.stderr.log"),
+                MAX_STDERR_TAIL_BYTES,
+                50,
+                &secrets,
+            );
+            Ok((records, stderr))
+        })
+        .await??;
         let settings = self.settings_snapshot();
         let peers: Vec<Value> = self.peer_health().await.into_iter().map(|peer| {
             json!({"device_id":peer.device_id,"reachable":peer.reachable,"synced_ms":peer.synced_ms,
@@ -2137,8 +2199,12 @@ impl Runtime {
     pub(super) async fn forget_revoked(&self, view: &AuthorizationView) {
         for revoked in &view.revoked {
             if let Ok(net) = self.net() {
-                net.forget(&revoked.device_id);
+                net.forget(&revoked.device_id).await;
             }
+            self.sync_peers
+                .lock()
+                .expect("sync peers")
+                .remove(&revoked.device_id);
             let _ = {
                 let arg0 = (revoked.device_id).to_owned();
                 self.store
@@ -2741,25 +2807,55 @@ impl Runtime {
     }
 }
 
-fn tail_file(path: &Path, max_bytes: u64) -> String {
+const MAX_STDERR_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Reads at most the final `max_bytes` of `path` and returns up to `max_lines` redacted tail lines
+/// in chronological order, avoiding loading an unrotated stderr log into RAM.
+fn read_tail_lines(
+    path: &Path,
+    max_bytes: u64,
+    max_lines: usize,
+    secrets: &[String],
+) -> Vec<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if max_bytes == 0 || max_lines == 0 {
+        return Vec::new();
+    }
     let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
+        return Vec::new();
     };
-    let Ok(length) = file.metadata().map(|meta| meta.len()) else {
-        return String::new();
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
     };
-    let start = length.saturating_sub(max_bytes);
-    if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).is_err() {
-        return String::new();
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Vec::new();
     }
-    let mut bytes = Vec::new();
-    if std::io::Read::take(file, max_bytes)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return String::new();
+    let start = file_len.saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    let mut bytes = Vec::with_capacity((file_len - start) as usize);
+    if file.take(max_bytes).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let slice = if start > 0 {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(nl) => &bytes[nl + 1..],
+            None => &bytes[..],
+        }
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    text.lines()
+        .rev()
+        .take(max_lines)
+        .map(|line| crate::logging::redact(line, secrets))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 /// Refuses a new download once 64 objects or 256 MiB are already staged.
@@ -2776,6 +2872,38 @@ pub(super) fn staging_room_for(dir: &Path, size: u64, new_object: bool) -> Resul
         "attachment staging is full"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod stderr_tail_tests {
+    use super::*;
+
+    #[test]
+    fn read_tail_lines_reads_only_bounded_tail_and_redacts_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibeface-stderr-tail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("service.stderr.log");
+        let mut content = String::new();
+        for i in 0..200 {
+            content.push_str(&format!("line-{i:03} token=supersecret123456\n"));
+        }
+        std::fs::write(&path, &content).unwrap();
+
+        let lines = read_tail_lines(&path, 512, 5, &["supersecret123456".into()]);
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("line-195 "));
+        assert!(lines[4].starts_with("line-199 "));
+        assert!(lines.iter().all(|line| !line.contains("supersecret123456")));
+
+        assert!(read_tail_lines(&dir.join("missing.log"), 512, 5, &[]).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]

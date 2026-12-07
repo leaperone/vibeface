@@ -12,7 +12,7 @@ import { Link,useNavigate } from "@tanstack/react-router"
 import { useAvatarPick } from "@vibeface/client/avatar/use-avatar-pick.ts"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { asProvider,messageOf,providerNames } from "@vibeface/client/lib/node.ts"
-import { botCopy,botModelRows,folderLabels,formatIn,formatWhen,projectChoices,projectKey,projectPlace,scheduleDetail,scheduleFrequency,sortSchedules } from "@vibeface/client/workspace/bot-settings.ts"
+import { botCopy,botModelRows,folderLabels,formatWhen,projectChoices,projectKey,projectPlace,scheduleDetail,scheduleFrequency,scheduleNextRunCaption,scheduleNextRunPending,sortSchedules } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { contactCopy,quietScheduleRequest } from '@vibeface/client/chat/contact.ts'
 import { notificationPreferences,watchNotificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
@@ -172,7 +172,7 @@ export function BotPanelButton() {
                 label={<span title={name}>{name}</span>}
                 description={<span className="flex flex-wrap items-center gap-x-1.5 tabular-nums">
                   {!schedule.enabled ? <span className="inline-flex items-center gap-1"><CirclePause aria-hidden="true" className="size-3.5" />已暂停</span>
-                    : schedule.next_run_at_ms !== null ? <time dateTime={new Date(schedule.next_run_at_ms).toISOString()} title={formatWhen(schedule.next_run_at_ms)}>下次 {formatWhen(schedule.next_run_at_ms)} · {formatIn(schedule.next_run_at_ms)}</time> : <span>下次时刻待确认</span>}
+                    : schedule.next_run_at_ms !== null ? <time dateTime={new Date(schedule.next_run_at_ms).toISOString()} title={formatWhen(schedule.next_run_at_ms)}>{scheduleNextRunCaption(schedule.next_run_at_ms)}</time> : <span>{scheduleNextRunPending}</span>}
                   {!schedule.enabled || schedule.next_run_at_ms !== null ? <span aria-hidden="true">·</span> : null}<span>{scheduleFrequency(schedule)}</span>
                   {detail ? <span className="basis-full truncate" title={detail}>{detail}</span> : null}
                   <span className="basis-full">按已保存的约定触发。{once ? contactCopy.once : contactCopy.recurring}</span>

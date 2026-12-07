@@ -39,7 +39,14 @@ pub(super) fn save_graph(graph: &Graph, connection: &Connection, network: &str) 
     connection.execute_batch("SAVEPOINT workspace_lookup_save")?;
     let saved = (|| {
         connection.execute("INSERT INTO workspace_projection(network_id,state) VALUES(?,?) ON CONFLICT(network_id) DO UPDATE SET state=excluded.state", params![network, state])?;
-        save_lookups(graph, connection, network)
+        save_lookups(graph, connection, network)?;
+        crate::store::work_journal::sync_workspace_terminal_entries(
+            connection,
+            network,
+            &graph.tasks,
+            &graph.assignments,
+            &graph.last_rank,
+        )
     })();
     match saved {
         Ok(()) => {
@@ -109,6 +116,20 @@ fn save_lookups(graph: &Graph, connection: &Connection, network: &str) -> Result
         }
     }
     Ok(())
+}
+
+pub(crate) fn sync_work_journal_from_projection(
+    connection: &Connection,
+    network: &str,
+) -> Result<()> {
+    let graph = read_graph(connection, network)?;
+    crate::store::work_journal::sync_workspace_terminal_entries(
+        connection,
+        network,
+        &graph.tasks,
+        &graph.assignments,
+        &graph.last_rank,
+    )
 }
 
 #[cfg(test)]

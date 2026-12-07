@@ -33,6 +33,7 @@ import { useChatDraft } from '@/features/chat/use-chat-draft'
 import { chatDrafts } from '@/platform/native-chat-drafts'
 import { privateFiles } from '@/platform/files'
 import { createWorkspaceSendActivity, prependWorkspaceHistory, refreshWorkspaceHistory, workspaceHistoryMatchesMessage } from '@/platform/workspace-history'
+import { TaskDagSummary } from './task-dag'
 import { Markdown } from '@/features/chat/markdown'
 import { QuestionCard } from '@/features/chat/question-card'
 import { mobilePlatform } from '@/platform'
@@ -40,6 +41,7 @@ import { useRun } from '@/lib/use-run'
 import { cn } from '@/lib/utils'
 
 const workspaceSendActivity = createWorkspaceSendActivity()
+const MAX_LOCATE_PAGES = 8
 
 export function ScopeSources({ context }: { context: ContextProjection }) {
   return <Card className="gap-3">
@@ -268,6 +270,8 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   const [history, setHistory] = useState<WorkspaceHistory | null>(null)
   const historyRef = useRef(history)
   const historyConfirmed = useRef(false)
+  const tailTrimmed = useRef(false)
+  const [locatePages, setLocatePages] = useState(0)
   const viewportRows = useRef(new Map<string, MessageRowLayout>())
   const viewport = useRef({ top: 0, height: 0, insetTop: 0, insetBottom: 0 })
   const viewportRead = useRef(createViewportRead()).current
@@ -315,7 +319,14 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
     if (!live || !current()) { viewportRead.invalidate(); return }
     viewportRead.observe({ scope: viewportScope, current, notifications: visibleWorkspaceNotifications({ events: renderedHistoryEvents, rows: viewportRows.current, viewport: viewport.current, notifications: live.notifications }), acknowledge: notification => live.ackNotification(notification) })
   }
-  useEffect(() => { viewportRead.invalidate(); reportViewport.current() }, [history, historyQuery, locatedMessage])
+  useEffect(() => {
+    const active = new Set(renderedHistoryEvents.map(item => item.event_hash))
+    for (const key of viewportRows.current.keys()) if (!active.has(key)) viewportRows.current.delete(key)
+    viewportRead.invalidate()
+    reportViewport.current()
+  }, [history, historyQuery, locatedMessage])
+  useEffect(() => () => { viewportRows.current.clear(); viewportRead.invalidate() }, [viewportRead])
+  useEffect(() => { setLocatePages(0) }, [locatedMessage])
   useEffect(() => { reportViewport.current() }, [shared?.notifications, shared?.writable])
   const target: InputTarget = task ? task.channel_id ? { kind: 'channel_task', channel_id: task.channel_id, task_id: task.task_id, bot_id: task.owner_bot } : { kind: 'task', task_id: task.task_id } : taskId && pendingTask ? pendingTask.target : selectedTaskId && channelId ? { kind: 'channel_task', channel_id: channelId, task_id: selectedTaskId, bot_id: bot?.bot_id ?? '' } : { kind: 'channel_member', channel_id: channelId ?? '', bot_id: bot?.bot_id ?? '' }
   const targetKey = inputTargetKey(target), conversationId = bot?.conversation_id ?? ''
@@ -332,14 +343,15 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   const [quoteState, setQuoteState] = useState<{ scope: string; message: ChatMessage } | null>(null)
   const quoting = quoteState?.scope === draftKey ? quoteState.message : null
   const preparationState = phase === 'saving' ? { kind: 'saving' } satisfies SendPreparationState : phase === 'preparing' ? preparation?.scope === draftKey ? preparation.state : { kind: 'preparing' } satisfies SendPreparationState : null
-  const read = async (mode: 'refresh' | 'older' | 'reload' = 'refresh') => {
+  const read = async (mode: 'refresh' | 'older' | 'reload' = 'refresh', options?: { locating?: boolean }) => {
     const live = latest.current
     if (!live || !ready || !routeActive.current || AppState.currentState !== 'active' || request.current) return false
     const token = {}
     request.current = token
     const current = () => request.current === token && routeActive.current && AppState.currentState === 'active' && live.isCurrent()
     const filter = channelId ? { channel_id: channelId } : { task_id: taskId }
-    if (mode === 'reload') { historyConfirmed.current = false; viewportRead.invalidate() }
+    if (mode === 'reload') { historyConfirmed.current = false; tailTrimmed.current = false; setLocatePages(0); viewportRows.current.clear(); viewportRead.invalidate() }
+    if (mode === 'older' && options?.locating) setLocatePages(count => count + 1)
     setReading(mode)
     try {
       let result: WorkspaceHistory | null
@@ -349,13 +361,18 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
         if (!loaded?.next_cursor) return false
         const page = await live.readWorkspaceHistory(filter, loaded.next_cursor)
         result = current() ? prependWorkspaceHistory(loaded, page) : null
+        if (result && loaded.events.length > 0 && result.events.at(-1)?.event_hash !== loaded.events.at(-1)?.event_hash) tailTrimmed.current = true
       } else {
         metadata = await live.readWorkspaceState(filter)
         if (!current()) return false
         const first = await live.readWorkspaceHistory(filter)
         result = await refreshWorkspaceHistory({ current: mode === 'reload' ? null : historyRef.current, first, readOlder: cursor => live.readWorkspaceHistory(filter, cursor), isCurrent: current })
+        if (result) tailTrimmed.current = false
       }
       if (!result || !current()) return false
+      if (historyRef.current && historyRef.current.history_authority !== result.history_authority) viewportRows.current.clear()
+      const retained = new Set(result.events.map(event => event.event_hash))
+      for (const key of viewportRows.current.keys()) if (!retained.has(key)) viewportRows.current.delete(key)
       historyRef.current = result
       historyConfirmed.current = true
       setHistory(result); setHistoryError(''); setPageError('')
@@ -386,7 +403,7 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   readRef.current = read
   useFocusEffect(useCallback(() => {
     routeActive.current = true
-    const refresh = () => { if (AppState.currentState === 'active') void readRef.current() }
+    const refresh = () => { if (AppState.currentState === 'active' && !tailTrimmed.current) void readRef.current() }
     refresh(); reportViewport.current()
     const timer = setInterval(refresh, 3000)
     const listener = AppState.addEventListener('change', state => {
@@ -399,9 +416,12 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   const focusQuestion = locatedMessage.startsWith('question:') ? locatedMessage.slice(9) : null
   const scopedQuestions = shared?.questions.filter(question => question.target && (channelId ? (question.target.kind === 'channel_task' || question.target.kind === 'channel_member') && question.target.channel_id === channelId : sameTarget(question.target, target))) ?? []
   const foundLocation = focusQuestion ? scopedQuestions.some((question) => question.question_id === focusQuestion) : Boolean(locatedMessage && history?.events.some(matchesLocation))
+  const locateExhausted = Boolean(locatedMessage && !focusQuestion && history && !foundLocation && !history.complete && (!history.next_cursor || locatePages >= MAX_LOCATE_PAGES))
   useEffect(() => {
-    if (locatedMessage && !focusQuestion && history && !foundLocation && !history.complete && !reading && !pageError && !historyError) void readRef.current('older')
-  }, [locatedMessage, focusQuestion, history, foundLocation, reading, pageError, historyError])
+    if (locatedMessage && !focusQuestion && history && !foundLocation && !history.complete && history.next_cursor && locatePages < MAX_LOCATE_PAGES && !reading && !pageError && !historyError) {
+      void readRef.current('older', { locating: true })
+    }
+  }, [locatedMessage, focusQuestion, history, foundLocation, locatePages, reading, pageError, historyError])
   if (!shared || !bot || taskId && !task && !pendingTask || channelId && !channel) return <View className="flex-1"><EmptyState icon={ListChecks} title={historyError || (shared?.workspaceState ? '尚未读到这个任务、频道或 Bot' : '正在读取')} className="flex-1 justify-center" action={<Button variant="secondary" disabled={Boolean(reading)} onPress={() => void read()}><Text>重新读取</Text></Button>} /></View>
   const expectedRevision = task?.revision ?? pendingTask?.expected_revision
   const label = `${bot.name} · ${task?.title ?? (selectedTaskId ? '已保存的任务' : '新频道任务')}`
@@ -464,11 +484,11 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   return <View className="flex-1"><Stack.Screen options={{ title: channel?.title ?? task?.title ?? '正在创建任务', headerRight: () => <View className="flex-row items-center gap-1"><Link href={channelId ? `/search?channel=${encodeURIComponent(channelId)}` : `/search?task=${encodeURIComponent(taskId ?? '')}`} asChild><Button variant="ghost" iconOnly accessibilityLabel={channelId ? '搜索完整频道历史' : '搜索完整任务历史'}><Icon as={Search} /></Button></Link>{channel ? <Link href={`/channel/${channel.channel_id}/settings`} asChild><Button variant="ghost" iconOnly accessibilityLabel="频道设置"><Icon as={Settings} /></Button></Link> : task ? <Link href={`/task/${task.task_id}/context`} asChild><Button variant="ghost" iconOnly accessibilityLabel="任务上下文和历史"><Icon as={BrainCircuit} /></Button></Link> : null}</View> }} />
     {!task && pendingTask && taskId ? <Text role="status" className="px-4 pt-3 text-sm text-muted">任务已在本地保存，正在读取任务记录。后续补充保留在这个任务。</Text> : null}
     <KeyboardAwareScrollView ref={scroll} scrollEventThrottle={100} onLayout={layout => { viewport.current.height = Math.max(0, layout.nativeEvent.layout.height - viewport.current.insetTop - viewport.current.insetBottom); reportViewport.current() }} onScroll={({ nativeEvent }) => { const { contentOffset, contentInset, layoutMeasurement } = nativeEvent; viewport.current = { top: contentOffset.y + contentInset.top, height: Math.max(0, layoutMeasurement.height - contentInset.top - contentInset.bottom), insetTop: contentInset.top, insetBottom: contentInset.bottom }; reportViewport.current() }} onContentSizeChange={() => reportViewport.current()} bottomOffset={16} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-6">
-      {channel ? <View className="gap-2"><Text className="text-sm text-muted">{channel.purpose}</Text><Text className="text-sm text-muted">{channel.members.map((id) => shared.bots.find((item) => item.bot_id === id)?.name ?? id).join('、')} · 默认协调 {shared.bots.find((item) => item.bot_id === channel.coordinator_bot)?.name ?? 'Bot 未加载'}</Text><Details label={`频道任务 · ${tasks.length}`}><View className="gap-3">{tasks.map((item) => <WorkspaceTaskRow key={item.task_id} task={item} />)}</View></Details></View> : task ? <View className="gap-2"><Text className="text-sm text-muted">{bot.name} · 第 {task.revision} 版 · {workspaceTaskStateDescriptor[task.state].label}</Text>{task.waiting_reason ? <Text role="status" className="text-sm text-warning">{task.waiting_reason}</Text> : null}<View className="flex-row flex-wrap gap-2"><Button variant="secondary" disabled={Boolean(actionBusy)} onPress={() => void control('continue')}><Text>继续任务</Text></Button><Button variant="secondary" disabled={Boolean(actionBusy)} onPress={() => void control('defer')}><Text>稍后处理</Text></Button><Button variant="ghost" disabled={Boolean(actionBusy)} onPress={() => void control('cancel')}><Text>取消任务</Text></Button></View></View> : null}
+      {channel ? <View className="gap-2"><Text className="text-sm text-muted">{channel.purpose}</Text><Text className="text-sm text-muted">{channel.members.map((id) => shared.bots.find((item) => item.bot_id === id)?.name ?? id).join('、')} · 默认协调 {shared.bots.find((item) => item.bot_id === channel.coordinator_bot)?.name ?? 'Bot 未加载'}</Text><Details label={`频道任务 · ${tasks.length}`}>{tasks.length ? <TaskDagSummary tasks={tasks} activeTaskId={selectedTaskId} title="频道任务进度" /> : <Text className="text-sm text-muted">发送第一条交代，创建频道任务。</Text>}</Details></View> : task ? <View className="gap-2"><Text className="text-sm text-muted">{bot.name} · 第 {task.revision} 版 · {workspaceTaskStateDescriptor[task.state].label}</Text>{task.waiting_reason ? <Text role="status" className="text-sm text-warning">{task.waiting_reason}</Text> : null}<View className="flex-row flex-wrap gap-2"><Button variant="secondary" disabled={Boolean(actionBusy)} onPress={() => void control('continue')}><Text>继续任务</Text></Button><Button variant="secondary" disabled={Boolean(actionBusy)} onPress={() => void control('defer')}><Text>稍后处理</Text></Button><Button variant="ghost" disabled={Boolean(actionBusy)} onPress={() => void control('cancel')}><Text>取消任务</Text></Button></View>{(shared.workspaceState?.tasks.filter((item) => item.root_task_id === task.root_task_id).length ?? 0) > 1 ? <TaskDagSummary tasks={shared.workspaceState?.tasks ?? []} rootTaskId={task.root_task_id} activeTaskId={task.task_id} /> : null}</View> : null}
       <View className="gap-2"><Text nativeID="scope-history-search" className="text-sm text-muted">{channelId ? '搜索当前频道已加载的记录' : '搜索当前任务已加载的记录'}</Text><Input accessibilityLabel={channelId ? '搜索当前频道已加载的记录' : '搜索当前任务已加载的记录'} accessibilityLabelledBy="scope-history-search" value={historyQuery} onChangeText={setHistoryQuery} placeholder="输入关键词" /></View>
       {history?.next_cursor ? <Button variant="secondary" disabled={Boolean(reading)} onPress={() => void read('older')}><Text>{reading === 'older' ? '正在读取更早记录' : '读取更早记录'}</Text></Button> : null}
       {pageError || historyError ? <View accessibilityLiveRegion="polite" className="gap-2"><ErrorText error={pageError || historyError} /><Text className="text-sm text-muted">连接或历史依据可能已改变。重新加载可重新读取历史，草稿会保留。</Text><Button variant="secondary" disabled={Boolean(reading)} onPress={() => void read('reload')}><Text>重新加载历史</Text></Button></View> : null}
-      {locatedMessage ? <Text accessibilityLiveRegion="polite" className="text-sm text-muted">{focusQuestion ? !shared.synced || !shared.connectionOnline ? '最近记录尚未同步完，原问题状态待确认。' : foundLocation ? '已定位原问题。' : `原问题已不在当前${channelId ? '频道' : '任务'}的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。` : foundLocation ? '已定位搜索结果。' : history?.complete ? '这条搜索结果已不在当前历史中，请重新搜索。' : '正在读取更早记录以定位搜索结果。'}</Text> : null}
+      {locatedMessage ? <Text accessibilityLiveRegion="polite" className="text-sm text-muted">{focusQuestion ? !shared.synced || !shared.connectionOnline ? '最近记录尚未同步完，原问题状态待确认。' : foundLocation ? '已定位原问题。' : `原问题已不在当前${channelId ? '频道' : '任务'}的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。` : foundLocation ? '已定位搜索结果。' : history?.complete ? '这条搜索结果已不在当前历史中，请重新搜索。' : locateExhausted ? (history?.next_cursor ? '这条搜索结果超出自动定位范围，可手动读取更早记录或重新搜索。' : '这条搜索结果不在当前已保留的历史记录中，请重新加载或重新搜索。') : '正在读取更早记录以定位搜索结果。'}</Text> : null}
       {renderedHistoryEvents.map(event => {
         const body = event.body
         const actor = event.speaker
@@ -495,6 +515,7 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
           }
           if (command.kind === 'create_task') { const item = tasks.find(task => task.task_id === command.task_id); if (item) content = <WorkspaceTaskRow task={item} /> }
           if (command.kind === 'revise_task') content = <Text className="text-sm text-muted">任务交代已更新为第 {command.expected_revision + 1} 版。</Text>
+          if (command.kind === 'set_task_gate') content = <Text className="text-sm text-muted">{command.question_id ? '任务已暂停，等待你的确认。' : '确认已完成，任务继续推进。'}</Text>
         }
         return content ? <View key={event.event_hash} className={highlighted ? 'gap-2 rounded-control border border-accent p-3' : undefined} onLayout={layout => { const row = layout.nativeEvent.layout; viewportRows.current.set(event.event_hash, { y: row.y, height: row.height }); reportViewport.current(); if (highlighted && located.current !== locatedMessage) { located.current = locatedMessage; const y = Math.max(0, row.y - 16); requestAnimationFrame(() => scroll.current?.scrollTo({ y, animated: false })) } }}>{highlighted ? <Text className="text-sm font-medium">搜索结果</Text> : null}{content}</View> : null
       })}

@@ -84,6 +84,7 @@ const eventTitles: Record<string, string | ((fields: Fields, name: (device?: str
   'opencode.work_update_pending': 'opencode 任务进度稍后确认',
   'opencode.send_unknown': '不确定 opencode 是否接下任务',
   'pi.work_report_pending': 'pi 任务进度稍后确认',
+  'antigravity.work_report_pending': 'Antigravity 任务进度稍后确认',
   'providers.missing': '没找到 AI 工具的程序',
   'request.received': '收到 Codex 的请求',
   'request.asked_again': 'Codex 再次发来请求',

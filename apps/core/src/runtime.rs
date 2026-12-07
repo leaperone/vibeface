@@ -26,6 +26,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use vibeface_protocol::valid_business_id;
 
 pub(crate) mod agent_tools;
+pub mod antigravity;
 mod bots;
 mod chat_controls;
 mod child_pipes;
@@ -43,6 +44,7 @@ pub mod opencode;
 mod peers;
 mod permission_fences;
 pub mod pi;
+pub(crate) mod precheck;
 mod provider_adapter;
 mod provider_probe;
 mod push;
@@ -233,20 +235,26 @@ impl AgentAccess {
 
 type BackgroundFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-enum BackgroundCommand {
-    Spawn(BackgroundFuture),
-    Stop,
-}
+const BACKGROUND_QUEUE_CAPACITY: usize = 256;
+const BACKGROUND_MAX_TASKS: usize = 512;
 
-/// Owns the Runtime's long-lived tasks and continuously reaps completed jobs.
+/// Owns the Runtime's long-lived tasks and continuously reaps completed jobs, with a bounded
+/// submission queue and concurrency cap so event bursts cannot spawn unbounded tasks.
 struct BackgroundTasks {
-    commands: std::sync::Mutex<Option<mpsc::UnboundedSender<BackgroundCommand>>>,
+    commands: std::sync::Mutex<Option<mpsc::Sender<BackgroundFuture>>>,
+    stop: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl BackgroundTasks {
     fn new() -> Self {
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        Self::with_limits(BACKGROUND_QUEUE_CAPACITY, BACKGROUND_MAX_TASKS)
+    }
+
+    fn with_limits(queue_capacity: usize, max_tasks: usize) -> Self {
+        let (sender, mut receiver) = mpsc::channel::<BackgroundFuture>(queue_capacity.max(1));
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let max_tasks = max_tasks.max(1);
         let supervisor = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             let mut stopping = false;
@@ -255,16 +263,21 @@ impl BackgroundTasks {
                     break;
                 }
                 tokio::select! {
-                    command = receiver.recv(), if !stopping => match command {
-                        Some(BackgroundCommand::Spawn(task)) => { tasks.spawn(task); }
-                        Some(BackgroundCommand::Stop) | None => {
-                            stopping = true;
-                            tasks.abort_all();
-                        }
-                    },
+                    biased;
+                    _ = &mut stop_rx, if !stopping => {
+                        stopping = true;
+                        tasks.abort_all();
+                    }
                     result = tasks.join_next(), if !tasks.is_empty() => {
                         if let Some(Err(error)) = result && !error.is_cancelled() {
                             tracing::warn!(event = "runtime.background_task", %error, "background task failed");
+                        }
+                    }
+                    command = receiver.recv(), if !stopping && tasks.len() < max_tasks => match command {
+                        Some(task) => { tasks.spawn(task); }
+                        None => {
+                            stopping = true;
+                            tasks.abort_all();
                         }
                     },
                 }
@@ -272,6 +285,7 @@ impl BackgroundTasks {
         });
         Self {
             commands: std::sync::Mutex::new(Some(sender)),
+            stop: std::sync::Mutex::new(Some(stop_tx)),
             supervisor: Mutex::new(Some(supervisor)),
         }
     }
@@ -285,22 +299,30 @@ impl BackgroundTasks {
             .as_ref()
             .context("Node background tasks are shutting down")?;
         sender
-            .send(BackgroundCommand::Spawn(Box::pin(future)))
-            .map_err(|_| anyhow::anyhow!("Node background task supervisor stopped"))
+            .try_send(Box::pin(future))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    anyhow::anyhow!("Node background task queue is full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    anyhow::anyhow!("Node background task supervisor stopped")
+                }
+            })
     }
 
     async fn shutdown(&self) {
-        if let Some(sender) = self
+        let _ = self
             .commands
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(stop) = self
+            .stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            && sender.send(BackgroundCommand::Stop).is_err()
         {
-            tracing::warn!(
-                event = "runtime.background_task",
-                "background task supervisor stopped before shutdown"
-            );
+            let _ = stop.send(());
         }
         if let Some(supervisor) = self.supervisor.lock().await.take()
             && let Err(error) = supervisor.await
@@ -382,6 +404,8 @@ pub struct Runtime {
     /// Provider paths a bot proposed, by the question that asks the user; kept until restart.
     pub(crate) provider_proposals: Mutex<HashMap<String, settings::Proposal>>,
     provider_probes: std::sync::Mutex<BTreeMap<Provider, provider_probe::CachedProviderProbe>>,
+    claude_auth_cache: std::sync::Mutex<Option<provider_probe::CachedClaudeLogin>>,
+    claude_auth_cache_gen: std::sync::atomic::AtomicU64,
     provider_probe_locks: BTreeMap<Provider, Mutex<()>>,
     pub(crate) pending_provider_launches: std::sync::atomic::AtomicBool,
     pub(crate) config_save: Mutex<()>,
@@ -397,6 +421,7 @@ pub struct Runtime {
     sync_peers: std::sync::Mutex<HashMap<String, peers::PeerSync>>,
     peer_delivery_locks: peers::PeerDeliveryLocks,
     removed_sync_limits: peers::RemovedSyncLimits,
+    pub(crate) join_limits: crate::client::JoinLimits,
     /// Downloads and local uploads of the same attachment share one staging file.
     blob_locks: peers::BlobLocks,
     /// Serializes staging quota admission without serializing active transfers.
@@ -430,6 +455,7 @@ pub struct Runtime {
     pub(crate) claude: claude::Claude,
     pub(crate) pi: Arc<pi::Pi>,
     pub(crate) opencode: Arc<opencode::Opencode>,
+    pub(crate) antigravity: Arc<antigravity::Antigravity>,
     progress_sequence: std::sync::atomic::AtomicU64,
     /// Attempts made and the next one's time for each held stop. Only pacing lives here: the
     /// stop and its deadline are stored, so a restart retries at once.
@@ -450,6 +476,8 @@ pub struct Runtime {
     /// Budget of records browsers and local processes may add to the log.
     pub(crate) log_intake: crate::logging::RateLimit,
     health: std::sync::Mutex<health::HealthState>,
+    pub(crate) power: Arc<crate::power::PowerMonitor>,
+    precheck_outputs: std::sync::Mutex<HashMap<String, String>>,
 }
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     let s = v[key]
@@ -494,8 +522,6 @@ impl Runtime {
         for directory in [
             provider_roots.codex_home.as_path(),
             provider_roots.codex_sessions.as_path(),
-            provider_roots.claude_config.as_path(),
-            provider_roots.claude_projects.as_path(),
             provider_roots.pi_sessions.as_path(),
             provider_roots.opencode.as_path(),
         ] {
@@ -504,7 +530,9 @@ impl Runtime {
         let forwards = crate::client::Forwards::new(&config.forwarding);
         let identity = config::identity(dir)?;
         let have_wakeup = Arc::new(tokio::sync::Notify::new());
-        let mut store = StoreActor::open(dir.join("node.sqlite3"), process_lock, |store| {
+        let bootstrap_path = dir.join("bootstrap.json");
+        let mut store = StoreActor::open(dir.join("node.sqlite3"), process_lock, move |store| {
+            store.ensure_bootstrap_capability_file(&bootstrap_path)?;
             store.recover_triage()?;
             Ok(())
         })
@@ -549,7 +577,12 @@ impl Runtime {
         } else {
             None
         };
-        for provider in [Provider::Codex, Provider::Claude, Provider::Cursor] {
+        for provider in [
+            Provider::Codex,
+            Provider::Claude,
+            Provider::Cursor,
+            Provider::Antigravity,
+        ] {
             let enabled = if provider == Provider::Codex {
                 local.switches.app_server_used(codex_agent)
             } else {
@@ -666,6 +699,8 @@ impl Runtime {
             host,
             provider_proposals: Mutex::new(HashMap::new()),
             provider_probes: std::sync::Mutex::new(BTreeMap::new()),
+            claude_auth_cache: std::sync::Mutex::new(None),
+            claude_auth_cache_gen: std::sync::atomic::AtomicU64::new(0),
             provider_probe_locks: Provider::ALL
                 .into_iter()
                 .map(|provider| (provider, Mutex::new(())))
@@ -684,6 +719,7 @@ impl Runtime {
             sync_peers: std::sync::Mutex::new(HashMap::new()),
             peer_delivery_locks: peers::PeerDeliveryLocks::default(),
             removed_sync_limits: peers::RemovedSyncLimits::default(),
+            join_limits: crate::client::JoinLimits::default(),
             blob_locks: peers::BlobLocks::default(),
             staging_room_lock: Mutex::new(()),
             boot: uuid::Uuid::new_v4().simple().to_string(),
@@ -712,6 +748,7 @@ impl Runtime {
             claude,
             pi: Arc::new(pi::Pi::new(dir).await),
             opencode,
+            antigravity: Arc::new(antigravity::Antigravity::new(dir).await),
             progress_sequence: std::sync::atomic::AtomicU64::new(0),
             stop_retries: std::sync::Mutex::new(HashMap::new()),
             live_probe_at: std::sync::atomic::AtomicI64::new(now_ms()),
@@ -726,6 +763,8 @@ impl Runtime {
             rejoin: tokio::sync::Notify::new(),
             log_intake: Default::default(),
             health: std::sync::Mutex::new(health::HealthState::new(now_ms())),
+            power: Arc::new(crate::power::PowerMonitor::new()),
+            precheck_outputs: std::sync::Mutex::new(HashMap::new()),
         };
         node.start_authority_projection_timer()?;
         for token in node.relay_tokens() {
@@ -1003,11 +1042,67 @@ impl Runtime {
     /// Work, scheduling and observation append to the log, so they wait for `writable`.
     /// Later authority loss fences execution while readers and stop delivery remain alive.
     fn start_writers(self: &Arc<Self>, events: vibeface_bridge::codex::EventReceiver) {
+        self.start_power_monitor();
         self.start_codex(events);
         self.start_schedule_delivery();
         self.start_observation_worker();
         self.start_triage();
         self.start_health();
+    }
+
+    fn start_power_monitor(self: &Arc<Self>) {
+        let node = self.clone();
+        if let Err(error) = self.background_tasks.spawn(async move {
+            let mut tick = tokio::time::interval(crate::power::HEARTBEAT_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Some(wake) = node.power.sample_now() {
+                    node.handle_system_wake(wake).await;
+                }
+            }
+        }) {
+            tracing::debug!(%error, "power monitor skipped while the Node is shutting down");
+        }
+    }
+
+    pub(crate) async fn handle_system_wake(&self, wake: crate::power::WakeEvent) {
+        let now = now_ms();
+        self.health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_system_wake(now);
+        let held_shifted = self.triage.shift_held_requests_after_sleep(wake.sleep_ms);
+        self.opencode.shift_after_sleep(wake.sleep_ms);
+        match self
+            .store
+            .call("power.shift_deadlines", move |store| {
+                store.shift_active_deadlines_after_sleep(wake.sleep_ms)
+            })
+            .await
+        {
+            Ok((work_runs, work_stops, scheduler_jobs)) => {
+                tracing::info!(
+                    event = "power.system_wake",
+                    wake_epoch = wake.epoch,
+                    sleep_ms = wake.sleep_ms,
+                    work_runs,
+                    work_stops,
+                    scheduler_jobs,
+                    held_requests = held_shifted,
+                    "host woke from sleep; active deadlines shifted by slept duration"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "power.shift_deadlines_failed",
+                    wake_epoch = wake.epoch,
+                    sleep_ms = wake.sleep_ms,
+                    %error,
+                    "failed to shift persisted deadlines after host sleep"
+                );
+            }
+        }
     }
     pub(crate) async fn maintenance_idle(&self) -> Result<()> {
         self.store
@@ -1022,12 +1117,34 @@ impl Runtime {
     ) -> Result<()> {
         self.background_tasks.spawn(task)
     }
+    pub(crate) fn store_precheck_output(&self, trigger: String, output: String) {
+        if output.is_empty() {
+            return;
+        }
+        let mut map = self
+            .precheck_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= 64
+            && let Some(oldest) = map.keys().next().cloned()
+        {
+            map.remove(&oldest);
+        }
+        map.insert(trigger, output);
+    }
+    pub(crate) fn take_precheck_output(&self, trigger: &str) -> Option<String> {
+        self.precheck_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(trigger)
+    }
     pub async fn authorize_bearer(&self, token: &str) -> Option<AgentAccess> {
         self.agent_tokens.lock().await.get(token).cloned()
     }
     /// Stops the managed App Server, the Claude Code, pi and opencode processes and the Cursor
     /// bridge; the Node calls this on SIGTERM before exiting.
     pub async fn shutdown(&self) {
+        self.power.shutdown();
         self.delivery.shutdown().await;
         self.background_tasks.shutdown().await;
         self.stop_network().await;
@@ -1038,6 +1155,7 @@ impl Runtime {
         self.claude.stop().await;
         self.pi.stop().await;
         self.opencode.stop().await;
+        self.antigravity.stop().await;
         if let Some(bridge) = self.cursor.get() {
             bridge.stop().await;
         }
@@ -1792,5 +1910,130 @@ impl Runtime {
             .context("execution path does not exist")?;
         path.authorize_work(&self.data_dir, &self.settings_snapshot().roots)
             .map_err(anyhow::Error::from)
+    }
+}
+
+#[cfg(test)]
+mod background_task_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn background_tasks_caps_concurrency_and_queue_and_shuts_down_cleanly() {
+        let tasks = BackgroundTasks::with_limits(2, 2);
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        // Fill the 2 active slots.
+        for _ in 0..2 {
+            let started = started.clone();
+            let release = release.clone();
+            tasks
+                .spawn(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    release.notified().await;
+                })
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Fill the 2 queued slots; the 3rd queued submission must be rejected immediately.
+        for _ in 0..2 {
+            let release = release.clone();
+            tasks
+                .spawn(async move {
+                    release.notified().await;
+                })
+                .unwrap();
+        }
+        let overflow = tasks.spawn(async {});
+        assert!(overflow.is_err(), "queue overflow must be rejected");
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+
+        // Shutdown must still abort and join cleanly even when the queue is full.
+        tokio::time::timeout(Duration::from_secs(2), tasks.shutdown())
+            .await
+            .expect("shutdown must not deadlock on a full queue");
+    }
+}
+
+#[cfg(test)]
+mod reset_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runtime_open_recreates_matching_bootstrap_capability_after_state_reset() -> Result<()>
+    {
+        let dir =
+            std::env::temp_dir().join(format!("vibeface-runtime-reset-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let identity = crate::crypto::LocalIdentity::generate();
+        let expected_device = identity.device_id()?;
+        crate::config::private_write(
+            &dir.join("identity.json"),
+            &serde_json::to_vec_pretty(&identity)?,
+        )?;
+        crate::config::private_write(
+            &dir.join("config.json"),
+            &serde_json::to_vec_pretty(&Config::local("127.0.0.1:0".parse()?, vec![], false))?,
+        )?;
+        crate::config::private_write(
+            &dir.join("data-epoch.json"),
+            &crate::config::data_epoch_marker(),
+        )?;
+
+        let runtime = Runtime::open(&dir).await?;
+        assert_eq!(runtime.identity.device_id()?, expected_device);
+        let bytes = vibeface_bridge::platform::privatefs::read_private_bounded(
+            &dir.join("bootstrap.json"),
+            4096,
+            "the bootstrap capability",
+        )?;
+        let capability: crate::identity::local::BootstrapCapability =
+            serde_json::from_slice(&bytes)?;
+        let verified = capability.capability.clone();
+        runtime
+            .store
+            .call("verify_recreated_bootstrap", move |store| {
+                store.verify_bootstrap_capability(&verified)
+            })
+            .await?;
+        drop(runtime);
+
+        // Reopening is idempotent and keeps the exact same bootstrap.json.
+        let second = Runtime::open(&dir).await?;
+        assert_eq!(std::fs::read(dir.join("bootstrap.json"))?, bytes);
+        drop(second);
+
+        // Deleting bootstrap.json after capability issuance must never re-issue a second capability.
+        std::fs::remove_file(dir.join("bootstrap.json"))?;
+        let third = Runtime::open(&dir).await?;
+        assert!(!dir.join("bootstrap.json").exists());
+        drop(third);
+
+        // A dangling symlink at bootstrap.json fails closed without writing a capability hash.
+        std::fs::remove_file(dir.join("node.sqlite3"))?;
+        let _ = std::fs::remove_file(dir.join("node.sqlite3-wal"));
+        let _ = std::fs::remove_file(dir.join("node.sqlite3-shm"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("bootstrap.json"))?;
+            let error = Runtime::open(&dir).await.err().context("expected error")?;
+            assert!(error.to_string().contains("must not be a symlink"));
+            std::fs::remove_file(dir.join("bootstrap.json"))?;
+            // Because the symlink failure aborted before committing a hash, removing it recovers cleanly.
+            let recovered = Runtime::open(&dir).await?;
+            assert!(dir.join("bootstrap.json").is_file());
+            drop(recovered);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

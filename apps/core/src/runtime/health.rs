@@ -327,6 +327,13 @@ impl HealthState {
 
     /// Whether this is the first idle stall of `hash` since it last moved on.
     pub(crate) fn blob_stalled(&mut self, hash: &str) -> bool {
+        const MAX_STALLED_BLOBS: usize = 256;
+        if self.stalled_blobs.contains(hash) {
+            return false;
+        }
+        while self.stalled_blobs.len() >= MAX_STALLED_BLOBS {
+            self.stalled_blobs.pop_first();
+        }
         self.stalled_blobs.insert(hash.to_owned())
     }
 
@@ -372,17 +379,22 @@ impl HealthState {
         }
     }
 
+    /// Resets transient stall baselines when the unified power monitor detects host wake from sleep.
+    pub(super) fn on_system_wake(&mut self, now: i64) {
+        self.checked_ms = Some(now);
+        self.baseline_ms = now;
+        self.pending.clear();
+        self.running_since.clear();
+        self.tools.clear();
+        self.app_server_missed = None;
+    }
+
     /// After a gap of over `ASLEEP_MS` since the last round, as when the computer slept, moves
     /// the baseline to `now` and forgets what the last round found; that round judges nothing.
     fn woke(&mut self, now: i64) -> bool {
         let asleep = self.checked_ms.is_some_and(|last| now - last > ASLEEP_MS);
         if asleep {
-            self.checked_ms = Some(now);
-            self.baseline_ms = now;
-            self.pending.clear();
-            self.running_since.clear();
-            self.tools.clear();
-            self.app_server_missed = None;
+            self.on_system_wake(now);
         }
         asleep
     }
@@ -2348,6 +2360,7 @@ mod tests {
             (Provider::Cursor, false),
             (Provider::Pi, false),
             (Provider::Opencode, false),
+            (Provider::Antigravity, false),
         ] {
             assert_eq!(super::runs_health_turns(provider), runs, "{provider:?}");
         }
@@ -2372,5 +2385,17 @@ mod tests {
             serde_json::from_value::<Vec<Problem>>(wire).unwrap()[0].check,
             Check::JobStalled
         );
+    }
+
+    #[test]
+    fn stalled_blobs_set_stays_bounded() {
+        let mut state = HealthState::new(0);
+        for i in 0..300 {
+            assert!(state.blob_stalled(&format!("blob-{i:04}")));
+        }
+        assert!(state.stalled_blobs.len() <= 256);
+        assert!(!state.blob_stalled("blob-0299"));
+        state.blob_progressed("peer", "blob-0299", 10);
+        assert!(state.blob_stalled("blob-0299"));
     }
 }

@@ -48,9 +48,25 @@ enum EventConclusion<'a> {
     Unknown,
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(untagged)]
+enum ChoiceSpec {
+    Label(String),
+    Structured {
+        label: String,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        recommended: bool,
+        #[serde(default)]
+        risk: Option<crate::model::ChoiceRisk>,
+    },
+}
+
 struct RaiseQuestion<'a> {
     severity: Result<Severity>,
-    choices: Result<Vec<String>>,
+    choices: Result<Vec<ChoiceSpec>>,
+    recommended: Option<&'a str>,
     request_id: Option<&'a str>,
     text: Result<&'a str>,
     attention: Result<Option<AttentionKind>>,
@@ -84,10 +100,24 @@ impl<'a> TriageCommand<'a> {
                     "raise" => EventConclusion::Raise(RaiseQuestion {
                         severity: serde_json::from_value(input["severity"].clone())
                             .context("severity must be info, attention or urgent"),
-                        choices: serde_json::from_value(
-                            input.get("choices").cloned().unwrap_or(json!([])),
-                        )
-                        .context("choices must be labels"),
+                        choices: (|| -> Result<Vec<ChoiceSpec>> {
+                            let mut all: Vec<ChoiceSpec> = serde_json::from_value(
+                                input.get("choices").cloned().unwrap_or(json!([])),
+                            )
+                            .context("choices must be labels or structured choice objects")?;
+                            if let Some(extra) = input.get("choice_json") {
+                                let structured: Vec<ChoiceSpec> =
+                                    serde_json::from_value(extra.clone())
+                                        .context("choice_json must be structured choice objects")?;
+                                all.extend(structured);
+                            }
+                            Ok(all)
+                        })(),
+                        recommended: input
+                            .get("recommended")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
                         request_id: input["request_id"].as_str(),
                         text: field(input, "question"),
                         attention: match input["attention_kind"].as_str() {
@@ -399,29 +429,57 @@ impl Runtime {
             Some(allow_once) => {
                 let mut choices = Vec::new();
                 if allow_once {
-                    choices.push(Choice {
-                        label: "允许本次".into(),
-                        action: Some(QuestionAction::AllowOnce),
-                    });
+                    choices.push(Choice::with_action("允许本次", QuestionAction::AllowOnce));
                 }
-                choices.push(Choice {
-                    label: "拒绝".into(),
-                    action: Some(QuestionAction::Deny),
-                });
+                choices.push(Choice::with_action("拒绝", QuestionAction::Deny));
                 choices
             }
             None => {
+                let mut built: Vec<Choice> = labels
+                    .into_iter()
+                    .map(|spec| match spec {
+                        ChoiceSpec::Label(label) => Choice::plain(crate::logging::scrub(&label)),
+                        ChoiceSpec::Structured {
+                            label,
+                            description,
+                            recommended,
+                            risk,
+                        } => Choice {
+                            label: crate::logging::scrub(&label),
+                            action: None,
+                            description: description
+                                .map(|text| crate::logging::scrub(text.trim()))
+                                .filter(|text| !text.is_empty()),
+                            recommended,
+                            risk,
+                        },
+                    })
+                    .collect();
+                if let Some(rec) = question.recommended {
+                    let matched_index = if let Ok(one_based) = rec.parse::<usize>()
+                        && one_based >= 1
+                        && one_based <= built.len()
+                    {
+                        Some(one_based - 1)
+                    } else {
+                        built.iter().position(|choice| choice.label.trim() == rec)
+                    };
+                    let idx = matched_index.with_context(|| {
+                        format!("recommended choice {rec:?} did not match any provided choice")
+                    })?;
+                    built[idx].recommended = true;
+                }
                 // A plain question offers two or three real alternatives; the card adds a written
                 // answer and a new chat message sets it aside as 忽略. A held request keeps the
                 // labels its own question needs.
                 if request_id.is_none() {
                     ensure!(
-                        (2..=3).contains(&labels.len()),
+                        (2..=3).contains(&built.len()),
                         "give two or three choices; the card already has a line for the user's own answer"
                     );
                     let mut seen = std::collections::HashSet::new();
-                    for label in &labels {
-                        let label = label.trim();
+                    for choice in &built {
+                        let label = choice.label.trim();
                         ensure!(
                             label != crate::store::triage::IGNORED_ANSWER,
                             "忽略 is what a new chat message answers; give real alternatives"
@@ -432,30 +490,36 @@ impl Runtime {
                         );
                     }
                 }
-                labels
-                    .into_iter()
-                    .map(|label| Choice {
-                        label: crate::logging::scrub(&label),
-                        action: None,
-                    })
-                    .collect()
+                let rec_count = built.iter().filter(|choice| choice.recommended).count();
+                ensure!(
+                    rec_count <= 1,
+                    "at most one choice may be marked recommended"
+                );
+                built
             }
         };
+        let attention_kind = if approval.is_some() {
+            AttentionKind::Approval
+        } else {
+            question.attention?.unwrap_or(
+                if event.observation().hold == Some(RequestKind::Permission) {
+                    AttentionKind::Approval
+                } else {
+                    AttentionKind::Question
+                },
+            )
+        };
+        if attention_kind == AttentionKind::Approval {
+            ensure!(
+                !choices.iter().any(|choice| choice.recommended),
+                "approval cards cannot mark a recommended choice"
+            );
+        }
         Ok(EventBody::QuestionAsked {
             question_id: triage::question_id(event.node(), event.event_id()),
             target: None,
             attention: AttentionRequest {
-                kind: if approval.is_some() {
-                    AttentionKind::Approval
-                } else {
-                    question.attention?.unwrap_or(
-                        if event.observation().hold == Some(RequestKind::Permission) {
-                            AttentionKind::Approval
-                        } else {
-                            AttentionKind::Question
-                        },
-                    )
-                },
+                kind: attention_kind,
                 device_id: Some(event.node().clone()),
             },
             severity,

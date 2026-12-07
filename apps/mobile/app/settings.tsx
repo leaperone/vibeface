@@ -20,6 +20,7 @@ import { useWorkspace } from '@/data/context'
 import type { Member } from '@/data/types'
 import { deviceIcon } from '@/features/devices/device-icon'
 import { JoinRequests } from '@/features/devices/join-requests'
+import { RecoveryPendingCard, RotateHintCard } from '@/features/recovery/recovery'
 import { useNodeScreen } from '@/features/devices/node-connection'
 import { self } from '@/platform'
 import { factoryReset } from '@/lib/factory-reset'
@@ -49,13 +50,15 @@ export default function Settings() {
   return <ScrollView ref={scroll} onContentSizeChange={() => { if (reveal.current) { reveal.current = false; scroll.current?.scrollToEnd() } }} contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
     {/* The home header already shows the connection; only a computer that does not answer is called out here, above the devices. */}
     <OfflineBar />
+    <RecoveryPendingCard />
+    <RotateHintCard />
     <JoinRequests />
     {workspace.members.length || manager ? <View onLayout={(event) => { devicesAt.current = event.nativeEvent.layout.y }}><SettingsGroup title="我的设备">
       {orderedMembers.map((member) => <MemberRow key={member.device_id} member={member} diagnostics={member.kind === 'node' ? nodeScreen.describe(member) : undefined} />)}
       {manager ? <SettingsRow href="/add-device" icon={Plus} label="添加设备" />
         : device.ready ? <SettingsRow disabled icon={Crown} label={addOnManager(workspace.members.filter((member) => member.admin).map((member) => member.name))} /> : null}
     </SettingsGroup></View> : null}
-    {manager ? <SecurityStatus toDevices={() => scroll.current?.scrollTo({ y: Math.max(0, devicesAt.current - 16), animated: true })} /> : null}
+    {manager ? <SecurityStatus toDevices={() => scroll.current?.scrollTo({ y: Math.max(0, devicesAt.current - 16), animated: true })} toTop={() => scroll.current?.scrollTo({ y: 0, animated: true })} /> : null}
     {/* As on the web: a computer's bots live in its detail above, and a session that waits for you reaches you here. */}
     {device.ready ? <SettingsGroup title={waitingCopy.title}>
       <NotificationSettings />
@@ -118,8 +121,8 @@ function CurrentRecoveryFile() {
 }
 
 /** 安全 in one group, as on the web: management devices, a waiting recovery (also after 是我 hid it), the recovery file and password. */
-function SecurityStatus({ toDevices }: { toDevices(): void }) {
-  const { directory, recoverySince, nodeClockOffset } = useDevice()
+function SecurityStatus({ toDevices, toTop }: { toDevices(): void; toTop(): void }) {
+  const { directory, pendingRecovery, recoverySince, nodeClockOffset } = useDevice()
   const managers = directory?.members.filter((member) => member.manage).length ?? 0
   const pending = directory?.pending
   const tabular = { fontVariant: ['tabular-nums' as const] }
@@ -132,7 +135,7 @@ function SecurityStatus({ toDevices }: { toDevices(): void }) {
         <Icon as={ChevronUp} className="text-muted" />
       </View>
     </SettingsRow>
-    {pending ? <SettingsRow href="/" icon={ShieldAlert} tone="danger" label={securityCopy.recovery}>
+    {pending ? <SettingsRow onPress={pendingRecovery ? toTop : undefined} icon={ShieldAlert} tone="danger" label={securityCopy.recovery}>
       <Text className="text-sm text-danger" style={tabular}>{securityCopy.recoveryIn(pending.effective_at_ms - nodeClockOffset)}</Text>
     </SettingsRow> : <SettingsRow icon={ShieldCheck} label={securityCopy.recovery}><Text className="text-sm text-muted">{securityCopy.noRecovery}</Text></SettingsRow>}</> : null}
     <CurrentRecoveryFile />

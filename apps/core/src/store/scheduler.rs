@@ -2743,7 +2743,10 @@ fn stage_memory_from(
                     .is_none_or(|record| record.metadata.essential),
             )
         }
-        ChangeRequest::Forget { memory_id } => {
+        ChangeRequest::Forget {
+            memory_id,
+            expected_revision,
+        } => {
             let record = super::bot_settings::memory_state_from(
                 connection,
                 network,
@@ -2755,6 +2758,13 @@ fn stage_memory_from(
                 !record.metadata.user_controlled,
                 "this note is user-controlled; change it directly"
             );
+            if let Some(expected) = expected_revision.as_deref() {
+                ensure!(
+                    record.metadata.revision == expected,
+                    "note revision changed (expected {expected}, current {}); recall before forgetting",
+                    record.metadata.revision
+                );
+            }
             (
                 memory_id,
                 Some(record.text.context("note not found for this bot")?),
@@ -3951,15 +3961,32 @@ fn taken_over_at(
 /// a later time before it saw the handover can still deliver its claim.
 /// A schedule waits while its previous run is still queued. Returns `(conversation, trigger)`
 /// per job.
+/// A claimed schedule slot awaiting a local zero-token precheck before LLM admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSchedulePrecheck {
+    pub conversation_id: String,
+    pub schedule_id: String,
+    pub slot_ms: i64,
+    pub trigger: String,
+}
+
+/// Result of claiming due schedules on the owning Node.
+#[derive(Debug, Default)]
+pub struct DueSchedules {
+    pub admitted: Vec<(String, String)>,
+    pub pending_precheck: Vec<PendingSchedulePrecheck>,
+}
+
 fn admit_due_schedules_from(
     connection: &Connection,
     blob_dir: &Path,
     identity: &LocalIdentity,
     network: &str,
     now: i64,
-) -> Result<Vec<(String, String)>> {
+    precheck_ids: &std::collections::BTreeSet<String>,
+) -> Result<DueSchedules> {
     let local = identity.device_id()?;
-    let mut admitted = Vec::new();
+    let mut due = DueSchedules::default();
     for entry in super::bot_settings::schedules_from(connection, network, None)? {
         let conversation = entry.conversation_id.as_str();
         let Some(slot) = latest_slot(&entry.schedule, now)
@@ -4022,6 +4049,15 @@ fn admit_due_schedules_from(
             continue;
         }
         let trigger = schedule_trigger(&entry.schedule_id, slot);
+        if precheck_ids.contains(&entry.schedule_id) {
+            due.pending_precheck.push(PendingSchedulePrecheck {
+                conversation_id: conversation.to_owned(),
+                schedule_id: entry.schedule_id.clone(),
+                slot_ms: slot,
+                trigger,
+            });
+            continue;
+        }
         admit_from(
             connection,
             network,
@@ -4030,9 +4066,9 @@ fn admit_due_schedules_from(
             TriggerKind::Schedule,
             &trigger,
         )?;
-        admitted.push((conversation.to_owned(), trigger));
+        due.admitted.push((conversation.to_owned(), trigger));
     }
-    Ok(admitted)
+    Ok(due)
 }
 
 /// Whether this Node holds the claim of the schedule time a queued job runs.
@@ -4841,12 +4877,69 @@ impl Store {
         network: &str,
         now: i64,
     ) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .claim_due_schedules(identity, network, now, &std::collections::BTreeSet::new())?
+            .admitted)
+    }
+
+    pub fn claim_due_schedules(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        now: i64,
+        precheck_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<DueSchedules> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let admitted = admit_due_schedules_from(&tx, &self.blob_dir, identity, network, now)?;
+        let due =
+            admit_due_schedules_from(&tx, &self.blob_dir, identity, network, now, precheck_ids)?;
         tx.commit()?;
-        Ok(admitted)
+        Ok(due)
+    }
+
+    /// Admits a previously claimed schedule slot after its local precheck passed, re-verifying
+    /// that the schedule is still active, this Node still owns the conversation, and this Node
+    /// holds the schedule claim for `(conversation, schedule_id, slot_ms)`.
+    pub fn admit_prechecked_schedule(
+        &mut self,
+        network: &str,
+        conversation: &str,
+        schedule_id: &str,
+        slot_ms: i64,
+        trigger: &str,
+        local_id: &str,
+    ) -> Result<bool> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active = super::bot_settings::schedules_from(&tx, network, Some(conversation))?
+            .into_iter()
+            .find(|entry| entry.schedule_id == schedule_id)
+            .is_some_and(|entry| entry.schedule.enabled);
+        let still_owner = conversation_from(&tx, network, conversation)?
+            .is_some_and(|c| c.owner.as_deref() == Some(local_id));
+        let claim_author: Option<String> = tx
+            .query_row(
+                "SELECT author FROM schedule_claims WHERE network_id=? AND conversation_id=? AND schedule_id=? AND slot_ms=?",
+                params![network, conversation, schedule_id, slot_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if !active || !still_owner || claim_author.as_deref() != Some(local_id) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        admit_from(
+            &tx,
+            network,
+            conversation,
+            trigger,
+            TriggerKind::Schedule,
+            trigger,
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn scheduler_job(&self, conversation: &str, trigger: &str) -> Result<Option<SchedulerJob>> {

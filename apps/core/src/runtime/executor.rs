@@ -218,6 +218,7 @@ impl Runtime {
             Provider::Pi => Ok(self.pi.as_ref()),
             Provider::Opencode => Ok(self.opencode.as_ref()),
             Provider::Cursor => Ok(&self.cursor_executor),
+            Provider::Antigravity => Ok(self.antigravity.as_ref()),
         }
     }
 

@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     session_digest::{
         MAX_SYNC_DIGESTS, SessionDigest, SessionDigestStatus, SessionDigestUpdate,
-        extract_claude_transcript_delta, extract_codex_rollout_delta, format_plan_steps,
+        extract_claude_transcript_file_delta, extract_codex_rollout_file_delta, format_plan_steps,
         workspace_label_from_cwd,
     },
     triage::{AgentObservation, ProgramState, TerminalStatusReport, infer_provider},
@@ -21,7 +21,6 @@ use std::time::UNIX_EPOCH;
 pub(super) const DIGEST_SCAN_EVERY: Duration = Duration::from_secs(30);
 const DIGEST_SCAN_WINDOW_MS: i64 = 24 * 3600 * 1000;
 const MAX_CLAUDE_FILES_PER_SCAN: usize = 32;
-const MAX_SCAN_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const PEER_DIGEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn file_modified_ms(path: &Path) -> i64 {
@@ -53,7 +52,7 @@ fn collect_recent_files(
                 stack.push(path);
                 continue;
             }
-            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SCAN_FILE_BYTES {
+            if !meta.is_file() || meta.len() == 0 {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -79,14 +78,18 @@ fn collect_recent_files(
 
 fn claude_projects_roots(node: &Runtime) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    // Node-private Claude config dir always exists under the node data dir.
-    let private_projects = ProviderRoots::new(&node.data_dir)
-        .claude_config
-        .join("projects");
-    if private_projects.is_dir() {
-        dirs.push(private_projects);
+    if let Some(configured) = node
+        .providers()
+        .launch_env(Provider::Claude)
+        .get("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+    {
+        let configured_projects = PathBuf::from(configured).join("projects");
+        if configured_projects.is_dir() {
+            dirs.push(configured_projects);
+        }
     }
-    // Outside unit tests, also discover the user's local Claude CLI projects directory.
+    // Outside unit tests, discover the user's host Claude CLI projects directory.
     if !cfg!(test) {
         let host = crate::discovery::Host::current();
         if let Some(base) = host
@@ -606,7 +609,7 @@ impl Runtime {
         let Ok(meta) = std::fs::metadata(path) else {
             return Ok(());
         };
-        if meta.len() == 0 || meta.len() > MAX_SCAN_FILE_BYTES {
+        if meta.len() == 0 {
             return Ok(());
         }
         let scan_key = format!(
@@ -614,7 +617,7 @@ impl Runtime {
             provider.name(),
             crate::crypto::digest(path.to_string_lossy().as_bytes())
         );
-        let mark: Option<usize> = {
+        let mark: Option<u64> = {
             let key = scan_key.clone();
             self.store
                 .read("session_digests.scan_mark", move |store| {
@@ -623,41 +626,53 @@ impl Runtime {
                         .query_row(
                             "SELECT scanned_to FROM triage_scans WHERE rollout=?",
                             [&key],
-                            |row| row.get::<_, usize>(0),
+                            |row| row.get::<_, i64>(0),
                         )
-                        .optional()?)
+                        .optional()?
+                        .and_then(|v| u64::try_from(v).ok()))
                 })
                 .await?
         };
-        if let Some(mark) = mark
-            && meta.len() == mark as u64
-        {
+        if mark == Some(meta.len()) {
             return Ok(());
         }
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Ok(());
-        };
-        let offset = mark.unwrap_or(0).min(text.len());
+        let offset = mark.filter(|&m| m <= meta.len()).unwrap_or(0);
         let observed_ms = file_modified_ms(path).max(now_ms());
-        let (update, end) = match provider {
-            Provider::Codex => {
-                extract_codex_rollout_delta(&text, offset, local_node, roots, observed_ms)
-            }
-            Provider::Claude => {
-                extract_claude_transcript_delta(&text, offset, local_node, roots, observed_ms)
-            }
-            _ => return Ok(()),
+        let scan_path = path.to_path_buf();
+        let scan_node = local_node.to_owned();
+        let scan_roots = roots.to_vec();
+        let Ok(Ok((update, end))) = tokio::task::spawn_blocking(move || match provider {
+            Provider::Codex => extract_codex_rollout_file_delta(
+                &scan_path,
+                offset,
+                &scan_node,
+                &scan_roots,
+                observed_ms,
+            ),
+            Provider::Claude => extract_claude_transcript_file_delta(
+                &scan_path,
+                offset,
+                &scan_node,
+                &scan_roots,
+                observed_ms,
+            ),
+            _ => Ok((None, offset)),
+        })
+        .await
+        else {
+            return Ok(());
         };
         if let Some(update) = update {
             let _ = self.record_session_digest(network, update).await;
         }
-        if end > offset || mark.is_none() {
+        if end != offset || mark.is_none() {
+            let end_i64 = i64::try_from(end).unwrap_or(i64::MAX);
             self.store
                 .call("session_digests.record_scan", move |store| {
                     store.connection.execute(
                         "INSERT INTO triage_scans(rollout,scanned_to) VALUES(?,?)
                          ON CONFLICT(rollout) DO UPDATE SET scanned_to=excluded.scanned_to",
-                        params![scan_key, end],
+                        params![scan_key, end_i64],
                     )?;
                     Ok(())
                 })
