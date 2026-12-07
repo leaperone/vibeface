@@ -317,6 +317,10 @@ impl CodexClient {
         self.cache.read().await.snapshot()
     }
 
+    pub async fn connection_state(&self) -> Value {
+        self.cache.read().await.connection.clone()
+    }
+
     /// What the web shows: connection, each thread's status, plan, reasoning summary and token
     /// usage, and rate limits. Commands, output, diffs and changed files stay out.
     pub async fn status(&self) -> Value {
@@ -784,7 +788,7 @@ impl Cache {
             "thread/settings/updated" => state.settings = bounded(&params["threadSettings"]),
             "thread/goal/updated" => state.goal = bounded(&params["goal"]),
             "thread/goal/cleared" => state.goal = Value::Null,
-            "thread/tokenUsage/updated" => state.token_usage = params["tokenUsage"].clone(),
+            "thread/tokenUsage/updated" => state.token_usage = bounded(&params["tokenUsage"]),
             "turn/started" => {
                 state.status = json!({"type":"active","activeFlags":[]});
                 state.begin_turn(&params["turn"]);
@@ -2596,6 +2600,22 @@ mod tests {
             "params":{"threadId":"active-thread","status":{"type":"active"}}
         }));
         assert!(cache.threads.contains_key("active-thread"));
+    }
+
+    #[test]
+    #[ignore = "manual cache memory comparison workload"]
+    fn cache_thread_workload_measurement() {
+        let mut cache = Cache::default();
+        for id in 0..5000 {
+            cache.observe_event(&json!({"method":"thread/started","params":{"thread":{"id":format!("measure-{id}"),"status":{"type":"idle"}}}}));
+        }
+        let status: Vec<Value> = cache.threads.iter().map(|(id, thread)| json!({"thread_id":id,"name":thread.name,"status":thread.status,"cwd":thread.cwd,"plan":thread.plan,"reasoning":thread.reasoning,"token_usage":thread.token_usage})).collect();
+        println!(
+            "cache_measurement threads={} status_bytes={}",
+            cache.threads.len(),
+            serde_json::to_vec(&status).unwrap().len()
+        );
+        assert!(cache.threads.len() <= THREAD_CACHE_LIMIT);
     }
 
     #[test]

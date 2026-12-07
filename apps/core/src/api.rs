@@ -26,9 +26,9 @@ use tokio::net::TcpListener;
 use static_assets::{DEFAULT_CONTENT_SECURITY_POLICY, StaticAssets};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_CLIENT_SOCKETS: usize = 256;
 /// The scoped CLI posts tool calls to this private path.
 pub const TOOL_PATH: &str = "/sdk.v1.SdkCustomToolCallbackService/CallCustomTool";
-pub(crate) const MAX_CLIENT_SOCKETS: usize = 256;
 const MAX_DECISIONS: usize = 16;
 const DECISIONS_PER_MINUTE: u32 = 12;
 const MAX_DECISION_SOURCES: usize = 256;
@@ -44,7 +44,6 @@ const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
 struct App {
     node: Arc<Runtime>,
     sites: Vec<Site>,
-    clients: Arc<tokio::sync::Semaphore>,
     decisions: Arc<DecisionLimit>,
     /// The `/api/client` connections each browser address holds, counted on `listen` alone.
     addresses: Option<crate::net::Shares>,
@@ -57,7 +56,6 @@ impl App {
         Self {
             node,
             sites,
-            clients: Arc::new(tokio::sync::Semaphore::new(MAX_CLIENT_SOCKETS)),
             decisions: Arc::new(DecisionLimit::default()),
             addresses: None,
             assets,
@@ -1241,7 +1239,7 @@ async fn client_gateway(
         }
         _ => None,
     };
-    let Ok(permit) = app.clients.clone().try_acquire_owned() else {
+    let Some(permit) = crate::client::try_client_slot(&crate::client::CLIENT_SOCKETS) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "too many client connections",

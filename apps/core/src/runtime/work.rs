@@ -1429,14 +1429,18 @@ impl Runtime {
             .store
             .call("work.children", move |store| {
                 let network = call_network.as_str();
-                let work_id = call_work.as_str();
                 let mut children = Vec::new();
-                for work in store.works(network, &conversation)? {
-                    if work.parent.as_deref() == Some(work_id)
-                        && store
-                            .work_record(&work.work_id)?
-                            .is_some_and(|child| live(&child))
+                for work_id in store.work_ids(network, &conversation)? {
+                    if !store
+                        .work_record(&work_id)?
+                        .is_some_and(|child| live(&child))
                     {
+                        continue;
+                    }
+                    let Some(work) = store.work(network, &work_id)? else {
+                        continue;
+                    };
+                    if work.parent.as_deref() == Some(call_work.as_str()) {
                         children.push(work.work_id);
                     }
                 }

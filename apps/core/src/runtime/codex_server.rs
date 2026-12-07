@@ -165,7 +165,7 @@ impl CodexServer {
         self.client.status().await
     }
     pub(crate) async fn capability(&self) -> Value {
-        json!({"connected":self.client.status().await["connection"]["state"] == "connected"})
+        json!({"connected":self.client.connection_state().await["state"] == "connected"})
     }
     pub(crate) async fn interrupt(&self, thread: &str, turn: &str) -> Result<(), CodexError> {
         let params = json!({"threadId":thread,"turnId":turn});
@@ -962,7 +962,7 @@ impl Inner {
         {
             self.point(None);
             let disconnected = tokio::time::timeout(READY_WAIT, async {
-                while self.client.status().await["connection"]["state"] == "connected" {
+                while self.client.connection_state().await["state"] == "connected" {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -1083,7 +1083,7 @@ impl Inner {
             if self.wait(1).await {
                 return true;
             }
-            let connection = self.client.status().await["connection"].clone();
+            let connection = self.client.connection_state().await;
             if connection["state"] == "connected" {
                 away = 0;
                 continue;
@@ -1203,7 +1203,7 @@ impl CodexServer {
         let up = async {
             loop {
                 let connected = self.connected.notified();
-                if self.client.status().await["connection"]["state"] == "connected" {
+                if self.client.connection_state().await["state"] == "connected" {
                     return;
                 }
                 connected.await;
@@ -1350,7 +1350,7 @@ impl CodexServer {
     }
 
     async fn models(&self) -> ModelCatalog {
-        if self.client.status().await["connection"]["state"] != "connected" {
+        if self.client.connection_state().await["state"] != "connected" {
             return ModelCatalog::default();
         }
         let mut models = vec![];

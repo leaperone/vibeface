@@ -661,12 +661,38 @@ impl Store {
             coverage: WorkspaceCoverage { limit, truncated },
         })
     }
-    pub(super) fn workspace_history_events(
+    /// Whether `reply` answers a user input, steered into it, that targets a task in scope.
+    /// `role='user' AND target IS NOT NULL` is the predicate of the partial index
+    /// `messages_steered`, so only those inputs are read.
+    fn reply_to_input_in_scope(
+        &self,
+        network: &str,
+        conversation: &str,
+        reply: &str,
+        task_matches: impl Fn(&str) -> bool,
+    ) -> Result<bool> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT target FROM messages WHERE network_id=? AND conversation_id=? AND steered_into=? AND role='user' AND target IS NOT NULL",
+        )?;
+        let mut rows = statement.query(params![network, conversation, reply])?;
+        while let Some(row) = rows.next()? {
+            let target: InputTarget = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if target_task(&target).is_some_and(&task_matches) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    pub(super) fn workspace_history_events_limited(
         &self,
         network: &str,
         channel_id: Option<&str>,
         task_id: Option<&str>,
+        before: Option<&str>,
+        max_items: usize,
+        query: Option<&str>,
     ) -> Result<Vec<(String, WorkspaceHistoryItem)>> {
+        const BATCH: usize = 128;
         let graph = read_graph(&self.connection, network)?;
         if let Some(channel_id) = channel_id {
             graph.channel(channel_id)?;
@@ -684,125 +710,152 @@ impl Store {
                     && channel_id.is_none_or(|wanted| task.channel_id.as_deref() == Some(wanted))
             })
         };
-        let mut statement=self.connection.prepare("SELECT hash,envelope,lamport FROM events WHERE network_id=? AND effective=1 AND kind IN ('workspace_commanded','input_posted','message_posted','work_dispatched','work_progress','work_finished') ORDER BY lamport,created_at_ms,hash")?;
-        let rows = statement.query_map([network], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-            ))
-        })?;
-        let mut all = Vec::new();
-        for row in rows {
-            let (hash, envelope, lamport) = row?;
-            let envelope: SignedEvent = serde_json::from_str(&envelope)?;
-            let event: Event = serde_json::from_str(&envelope.canonical_body)?;
-            all.push((
-                crate::store::rank(lamport, event.created_at_ms, &hash),
-                hash,
-                event,
-            ));
-        }
-        let input_ids: BTreeSet<_> = all
-            .iter()
-            .filter_map(|(_, _, event)| match &event.body {
-                EventBody::InputPosted {
-                    message_id, target, ..
-                } if target_task(target).is_some_and(task_matches) => {
-                    Some((event.scope_id.clone(), message_id.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        let mut reply_ids = BTreeSet::new();
-        for (scope, input) in &input_ids {
-            let steered:Option<String>=self.connection.query_row("SELECT steered_into FROM messages WHERE network_id=? AND conversation_id=? AND message_id=?",params![network,scope,input],|row|row.get(0)).optional()?.flatten();
-            if let Some(reply) = steered {
-                reply_ids.insert((scope.clone(), reply));
-            }
-        }
         let work_ids: BTreeSet<_> = graph
             .assignments
             .values()
             .filter(|assignment| task_matches(&assignment.task_id))
             .filter_map(|assignment| assignment.work_id.as_deref())
             .collect();
+        let mut statement = self.connection.prepare("SELECT hash,envelope,lamport FROM events WHERE network_id=?1 AND effective=1 AND kind IN ('workspace_commanded','input_posted','message_posted','work_dispatched','work_progress','work_finished') ORDER BY lamport DESC,created_at_ms DESC,hash DESC LIMIT ?2 OFFSET ?3")?;
+        let mut offset = 0usize;
         let mut events = Vec::new();
-        for (rank, hash, event) in all {
-            let matches = match &event.body {
-                EventBody::InputPosted { target, .. } => {
-                    target_task(target).is_some_and(task_matches)
-                }
-                EventBody::MessagePosted { message_id, .. } => {
-                    message_target_from(&self.connection, network, &event.scope_id, message_id)?
-                        .as_ref()
-                        .and_then(target_task)
-                        .is_some_and(task_matches)
-                        || reply_ids.contains(&(event.scope_id.clone(), message_id.clone()))
-                }
-                EventBody::WorkspaceCommanded {
-                    command,
-                    command_id,
-                    ..
-                } => {
-                    let effective = graph
-                        .commands
-                        .get(command_id)
-                        .is_some_and(|result| result.event_hash == hash && result.error.is_none());
-                    effective
-                        && match command {
-                            WorkspaceCommand::ControlInput { message_id, .. } => {
-                                graph.inputs.get(message_id).is_some_and(|input| {
-                                    target_task(&input.target).is_some_and(task_matches)
-                                })
-                            }
-                            WorkspaceCommand::AssignmentProgress { assignment_id, .. } => graph
-                                .assignments
-                                .get(assignment_id)
-                                .is_some_and(|assignment| task_matches(&assignment.task_id)),
-                            _ => {
-                                if let Some(task) = command.task_id() {
-                                    task_matches(task)
-                                } else {
-                                    task_id.is_none()
-                                        && channel_id
-                                            .is_none_or(|id| command.channel_id() == Some(id))
-                                }
-                            }
-                        }
-                }
-                body => {
-                    if let Some(id) = body.work_id()
-                        && self
-                            .work(network, id)?
-                            .is_some_and(|work| work.conversation_id == event.scope_id)
-                    {
-                        work_ids.contains(id)
-                            || self
-                                .work_input_target(network, &event.scope_id, id)?
-                                .as_ref()
-                                .and_then(target_task)
-                                .is_some_and(task_matches)
-                    } else {
-                        false
+        let mut boundary_seen = before.is_none();
+        'batches: loop {
+            let mut rows =
+                statement.query(rusqlite::params![network, BATCH as u64, offset as u64])?;
+            let mut count = 0usize;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                let hash: String = row.get(0)?;
+                let envelope: String = row.get(1)?;
+                let lamport: u64 = row.get(2)?;
+                let envelope: SignedEvent = serde_json::from_str(&envelope)?;
+                let event: Event = serde_json::from_str(&envelope.canonical_body)?;
+                let rank = crate::store::rank(lamport, event.created_at_ms, &hash);
+                if let Some(before) = before {
+                    if rank == before {
+                        boundary_seen = true;
+                        continue;
+                    }
+                    if !boundary_seen {
+                        continue;
                     }
                 }
-            };
-            if matches {
-                let speaker = history_speaker(&self.connection, network, &graph, &event)?;
-                events.push((
-                    rank,
-                    WorkspaceHistoryItem {
+                let matches = match &event.body {
+                    EventBody::InputPosted { target, .. } => {
+                        target_task(target).is_some_and(task_matches)
+                    }
+                    EventBody::MessagePosted { message_id, .. } => {
+                        message_target_from(&self.connection, network, &event.scope_id, message_id)?
+                            .as_ref()
+                            .and_then(target_task)
+                            .is_some_and(task_matches)
+                            || self.reply_to_input_in_scope(
+                                network,
+                                &event.scope_id,
+                                message_id,
+                                task_matches,
+                            )?
+                    }
+                    EventBody::WorkspaceCommanded {
+                        command,
+                        command_id,
+                        ..
+                    } => {
+                        let effective = graph.commands.get(command_id).is_some_and(|result| {
+                            result.event_hash == hash && result.error.is_none()
+                        });
+                        effective
+                            && match command {
+                                WorkspaceCommand::ControlInput { message_id, .. } => {
+                                    graph.inputs.get(message_id).is_some_and(|input| {
+                                        target_task(&input.target).is_some_and(task_matches)
+                                    })
+                                }
+                                WorkspaceCommand::AssignmentProgress { assignment_id, .. } => graph
+                                    .assignments
+                                    .get(assignment_id)
+                                    .is_some_and(|assignment| task_matches(&assignment.task_id)),
+                                _ => {
+                                    if let Some(task) = command.task_id() {
+                                        task_matches(task)
+                                    } else {
+                                        task_id.is_none()
+                                            && channel_id
+                                                .is_none_or(|id| command.channel_id() == Some(id))
+                                    }
+                                }
+                            }
+                    }
+                    body => {
+                        if let Some(id) = body.work_id() {
+                            let conversation: Option<String> = self
+                            .connection
+                            .query_row(
+                                "SELECT conversation_id FROM works WHERE network_id=? AND work_id=?",
+                                params![network, id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                            if conversation.as_deref() != Some(event.scope_id.as_str()) {
+                                false
+                            } else {
+                                work_ids.contains(id)
+                                    || self
+                                        .work_input_target(network, &event.scope_id, id)?
+                                        .as_ref()
+                                        .and_then(target_task)
+                                        .is_some_and(task_matches)
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if matches {
+                    let speaker = history_speaker(&self.connection, network, &graph, &event)?;
+                    let item = WorkspaceHistoryItem {
                         speaker,
                         event_hash: hash,
                         created_at_ms: event.created_at_ms,
                         scope_id: event.scope_id,
                         kind: event.body.kind().into(),
                         body: event.body,
-                    },
-                ));
+                    };
+                    let visible = match &item.body {
+                        EventBody::InputPosted { message_id, .. }
+                        | EventBody::MessagePosted { message_id, .. } => self
+                            .message(network, &item.scope_id, message_id)?
+                            .is_some_and(|message| message.event_hash == item.event_hash),
+                        _ => true,
+                    };
+                    let matches_query = query.is_none_or(|query| {
+                        let text = match &item.body {
+                            EventBody::InputPosted { text, .. }
+                            | EventBody::MessagePosted { text, .. }
+                            | EventBody::WorkspaceCommanded {
+                                command: WorkspaceCommand::PostChannelMessage { text, .. },
+                                ..
+                            } => text,
+                            _ => return false,
+                        };
+                        text.to_lowercase().contains(query)
+                    });
+                    if visible && matches_query {
+                        events.push((rank, item));
+                        if events.len() >= max_items {
+                            break 'batches;
+                        }
+                    }
+                }
             }
+            if count < BATCH {
+                break;
+            }
+            offset += count;
         }
+        ensure!(boundary_seen, "history changed; refresh history");
+        events.reverse();
         Ok(events)
     }
 }
@@ -902,4 +955,81 @@ pub(super) fn history_speaker(
         },
         |bot_id| WorkspaceSpeaker::Bot { bot_id },
     ))
+}
+
+#[cfg(test)]
+mod steered_scope_tests {
+    use super::*;
+    use crate::store::Store;
+    use vibeface_protocol::workspace::InputTarget;
+
+    fn input(
+        store: &Store,
+        id: &str,
+        steered_into: &str,
+        target: Option<InputTarget>,
+    ) -> Result<()> {
+        store.connection.execute(
+            "INSERT INTO messages(network_id,conversation_id,message_id,event_hash,rank,author,role,text,created_at_ms,attachments,steered_into,target)
+             VALUES('net','conv',?1,?1,?1,'author','user','text',1,'[]',?2,?3)",
+            params![id, steered_into, target.map(|t| serde_json::to_string(&t).unwrap())],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_steered_reply_belongs_only_to_the_scope_of_the_input_steered_into_it() -> Result<()> {
+        let store = Store::open(":memory:")?;
+        input(
+            &store,
+            "in-one",
+            "reply-one",
+            Some(InputTarget::Task {
+                task_id: "task-one".into(),
+            }),
+        )?;
+        input(
+            &store,
+            "in-two",
+            "reply-two",
+            Some(InputTarget::Task {
+                task_id: "task-two".into(),
+            }),
+        )?;
+        input(
+            &store,
+            "in-main",
+            "reply-main",
+            Some(InputTarget::BotMain {
+                bot_id: "bot".into(),
+            }),
+        )?;
+        input(&store, "in-none", "reply-none", None)?;
+        let in_task_one = |id: &str| id == "task-one";
+        let reply = |reply: &str| store.reply_to_input_in_scope("net", "conv", reply, in_task_one);
+        assert!(reply("reply-one")?);
+        assert!(
+            !reply("reply-two")?,
+            "another task's steered reply must not leak in"
+        );
+        assert!(
+            !reply("reply-main")?,
+            "a reply to a bot-main input is not a task reply"
+        );
+        assert!(
+            !reply("reply-none")?,
+            "an input without a target has no scope"
+        );
+        assert!(!reply("reply-unknown")?);
+        assert!(
+            !store.reply_to_input_in_scope(
+                "net",
+                "other-conversation",
+                "reply-one",
+                in_task_one
+            )?,
+            "the conversation is part of the key"
+        );
+        Ok(())
+    }
 }

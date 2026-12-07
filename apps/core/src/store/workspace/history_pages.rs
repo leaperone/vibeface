@@ -82,12 +82,6 @@ fn page<T: Serialize>(
     limit: usize,
 ) -> Result<(Vec<T>, Option<String>)> {
     let before = read_cursor(cursor, binding)?;
-    if let Some(before) = &before {
-        ensure!(
-            candidates.iter().any(|(rank, _)| rank == before),
-            "history changed; refresh history"
-        );
-    }
     let mut items = Vec::new();
     let mut bytes = 0;
     let mut boundary = None;
@@ -140,20 +134,6 @@ impl Store {
         ))?))
     }
 
-    fn workspace_history_item_visible(
-        &self,
-        network: &str,
-        event: &WorkspaceHistoryItem,
-    ) -> Result<bool> {
-        match &event.body {
-            EventBody::InputPosted { message_id, .. }
-            | EventBody::MessagePosted { message_id, .. } => Ok(self
-                .message(network, &event.scope_id, message_id)?
-                .is_some_and(|message| message.event_hash == event.event_hash)),
-            _ => Ok(true),
-        }
-    }
-
     pub fn workspace_history(
         &self,
         network: &str,
@@ -171,12 +151,14 @@ impl Store {
             task_id,
             &authority,
         ))?);
-        let mut visible = Vec::new();
-        for (rank, event) in self.workspace_history_events(network, channel_id, task_id)? {
-            if self.workspace_history_item_visible(network, &event)? {
-                visible.push((rank, event));
-            }
-        }
+        let visible = self.workspace_history_events_limited(
+            network,
+            channel_id,
+            task_id,
+            read_cursor(cursor, &binding)?.as_deref(),
+            limit.saturating_add(1),
+            None,
+        )?;
         let (events, next_cursor) = page(visible, &binding, cursor, limit)?;
         let complete = next_cursor.is_none();
         Ok(WorkspaceHistory {
@@ -228,28 +210,98 @@ impl Store {
                     )
                     .optional()?
                     .context("Bot not found")?;
-                for message in self.main_messages(network, &conversation)? {
-                    if !message.text.to_lowercase().contains(&query) {
-                        continue;
+                let authority = self.conversation_history_authority(network, &conversation)?;
+                let binding = crate::crypto::digest(&serde_json::to_vec(&(
+                    "message_search",
+                    network,
+                    &request.scope,
+                    &request.query,
+                    &authority,
+                ))?);
+                let before = read_cursor(request.cursor.as_deref(), &binding)?;
+                let mut offset = 0usize;
+                let mut boundary_seen = before.is_none();
+                let mut candidates = Vec::new();
+                while candidates.len() < request.limit.saturating_add(1) {
+                    let messages = self.messages_desc_batch(network, &conversation, 128, offset)?;
+                    if messages.is_empty() {
+                        break;
                     }
-                    let event = log::event_from(&self.connection, network, &message.event_hash)?
-                        .context("message event not found")?;
-                    candidates.push((
-                        message.rank.clone(),
-                        MessageSearchItem {
-                            speaker: history_speaker(&self.connection, network, &graph, &event)?,
-                            event_hash: message.event_hash,
-                            message_id: message.message_id,
-                            conversation_id: conversation.clone(),
-                            rank: message.rank,
-                            created_at_ms: message.created_at_ms,
-                            text: message.text,
-                        },
-                    ));
+                    let batch_len = messages.len();
+                    offset += batch_len;
+                    for message in messages {
+                        if let Some(before) = before.as_deref() {
+                            if message.rank == before {
+                                boundary_seen = true;
+                                continue;
+                            }
+                            if !boundary_seen {
+                                continue;
+                            }
+                        }
+                        if !message.text.to_lowercase().contains(&query)
+                            || !self.message_is_main(network, &conversation, &message.message_id)?
+                        {
+                            continue;
+                        }
+                        let event =
+                            log::event_from(&self.connection, network, &message.event_hash)?
+                                .context("message event not found")?;
+                        candidates.push((
+                            message.rank.clone(),
+                            MessageSearchItem {
+                                speaker: history_speaker(
+                                    &self.connection,
+                                    network,
+                                    &graph,
+                                    &event,
+                                )?,
+                                event_hash: message.event_hash,
+                                message_id: message.message_id,
+                                conversation_id: conversation.clone(),
+                                rank: message.rank,
+                                created_at_ms: message.created_at_ms,
+                                text: message.text,
+                            },
+                        ));
+                        if candidates.len() >= request.limit.saturating_add(1) {
+                            break;
+                        }
+                    }
+                    if batch_len < 128 {
+                        break;
+                    }
                 }
-                conversation
+                ensure!(boundary_seen, "history changed; refresh history");
+                candidates.reverse();
+                let (items, next_cursor) = page(
+                    candidates,
+                    &binding,
+                    request.cursor.as_deref(),
+                    request.limit,
+                )?;
+                return Ok(MessageSearchPage {
+                    scope: request.scope.clone(),
+                    query: request.query.clone(),
+                    items,
+                    complete: next_cursor.is_none(),
+                    next_cursor,
+                    coverage: MessageSearchCoverage {
+                        source: MessageSearchSource::CommittedServerHistory,
+                        limit: request.limit,
+                    },
+                });
             }
             scope => {
+                let authority = self.workspace_projection_authority(network)?;
+                let binding = crate::crypto::digest(&serde_json::to_vec(&(
+                    "message_search",
+                    network,
+                    &request.scope,
+                    &request.query,
+                    &authority,
+                ))?);
+                let before = read_cursor(request.cursor.as_deref(), &binding)?;
                 let (channel, task) = match scope {
                     MessageSearchScope::Task { task_id } => {
                         valid_id(task_id)?;
@@ -261,10 +313,14 @@ impl Store {
                     }
                     MessageSearchScope::BotMain { .. } => unreachable!(),
                 };
-                for (rank, event) in self.workspace_history_events(network, channel, task)? {
-                    if !self.workspace_history_item_visible(network, &event)? {
-                        continue;
-                    }
+                for (rank, event) in self.workspace_history_events_limited(
+                    network,
+                    channel,
+                    task,
+                    before.as_deref(),
+                    request.limit.saturating_add(1),
+                    Some(&query),
+                )? {
                     let (message_id, text) = match event.body {
                         EventBody::InputPosted {
                             message_id, text, ..
@@ -281,9 +337,6 @@ impl Store {
                         } => (message_id, text),
                         _ => continue,
                     };
-                    if !text.to_lowercase().contains(&query) {
-                        continue;
-                    }
                     candidates.push((
                         rank.clone(),
                         MessageSearchItem {
@@ -300,6 +353,7 @@ impl Store {
                 String::new()
             }
         };
+        candidates.retain(|(_, item)| item.text.to_lowercase().contains(&query));
         candidates.sort_by(|(a, _), (b, _)| a.cmp(b));
         let authority = if conversation.is_empty() {
             self.workspace_projection_authority(network)?

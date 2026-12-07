@@ -1746,6 +1746,48 @@ fn a_preparation_waiting_on_a_provider_launch_retries_without_counting_a_failure
 }
 
 #[test]
+fn a_job_from_an_older_build_without_an_acceptance_time_still_gets_the_launch_wait() -> Result<()> {
+    use crate::scheduling::{SessionKey, SessionScope, start_retry_delay_ms};
+    use crate::store::scheduler::StartSettlement;
+    let net = net()?;
+    let (mut store, _) = bot_with_message(&net)?;
+    say(&mut store, &net, "held", true)?;
+    // What the additive schema repair leaves on a queued job of an older build.
+    store
+        .connection
+        .execute("UPDATE scheduler_jobs SET accepted_at_ms=0", [])?;
+    let limits = crate::config::SchedulingLimits::default();
+    let at = crate::clock::now_ms();
+    let Some(StartSettlement::Retrying { retry_at_ms, .. }) = store.settle_failed_start(
+        &net.a,
+        &net.network,
+        &SessionKey {
+            conversation_id: "c".into(),
+            scope: SessionScope::Main,
+        },
+        "boot",
+        (Provider::Codex, "generation".into()),
+        &limits,
+        None,
+        true,
+        "the provider launch change is pending",
+        at,
+    )?
+    else {
+        bail!("a job waiting on a launch change is retried, not ended");
+    };
+    assert_eq!(retry_at_ms - at, start_retry_delay_ms(1));
+    let (accepted, failures): (i64, u32) = store.connection.query_row(
+        "SELECT accepted_at_ms,start_failures FROM scheduler_jobs WHERE trigger='message:held'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(failures, 0, "the wait is not counted as a failed start");
+    assert!(accepted > 0, "the job now has an acceptance time");
+    Ok(())
+}
+
+#[test]
 fn a_preparation_that_cannot_heal_ends_only_the_job_next_in_line() -> Result<()> {
     use crate::scheduling::{SessionKey, SessionScope};
     use crate::store::scheduler::StartSettlement;

@@ -603,6 +603,46 @@ pub(crate) fn works_from(
     )
 }
 
+/// IDs only for hot paths that inspect each work separately. This avoids loading prompt/result
+/// JSON for every historical work merely to decide which IDs need a follow-up lookup.
+pub(crate) fn work_ids_from(
+    connection: &Connection,
+    network: &str,
+    scope: &str,
+) -> Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT work_id FROM works WHERE network_id=? AND conversation_id=? AND dispatch IS NOT NULL ORDER BY dispatch_rank",
+    )?;
+    Ok(statement
+        .query_map(params![network, scope], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn work_outcome_from(
+    connection: &Connection,
+    network: &str,
+    work_id: &str,
+) -> Result<Option<WorkOutcome>> {
+    let finish: Option<String> = connection
+        .query_row(
+            "SELECT finish FROM works WHERE network_id=? AND work_id=?",
+            params![network, work_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    finish
+        .map(|finish| {
+            let event: EventBody = serde_json::from_str(&finish)?;
+            match event {
+                EventBody::WorkFinished { outcome, .. } => Ok(Some(outcome)),
+                _ => Ok(None),
+            }
+        })
+        .transpose()
+        .map(|outcome| outcome.flatten())
+}
+
 /// One conversation's works, or every conversation's when `scope` is `None`, that want the user:
 /// those with no result yet or one only they can settle, and the newest ended work when it failed
 /// and nothing has followed it up. A later work ending, a completed bot reply after it, or the
