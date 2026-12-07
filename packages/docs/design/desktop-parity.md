@@ -91,7 +91,7 @@
 | 输入法（fcitx5 拼音，XIM） | 通过 | 组字时候选框定位在输入框下方，空格上屏「测试」正确。预编辑文字显示在 fcitx5 弹框而非输入框内（XIM 限制）。 |
 | Enter / Shift+Enter | 通过 | Shift+Enter 换行保留在消息里；Enter 发送并清空输入框。 |
 | 键盘焦点 | 通过 | Tab 依次经过解锁方式 → 口令 → 确认按钮，AT-SPI 报告焦点一致。 |
-| 无障碍（AT-SPI） | 部分 | AT-SPI 启用后，按钮以 button、输入框以 entry / password text 暴露，名称为标签文字。标题、说明、状态文字未暴露。AT-SPI 未启用时不注册（AccessKit 按需激活，属正常）。 |
+| 无障碍（AT-SPI） | 通过（2026-12-07 修复后复测） | AT-SPI 启用后，按钮以 button、输入框以 entry / password text 暴露，名称为标签文字。首次验收时标题、说明、状态文字未暴露；已修复：页面标题为 heading（级别 1），卡片标题为 heading（级别 2），卡片说明为 label，连接状态为 status，名称即可见文字。复测在「连接个人网络」页用 pyatspi 读到 3 个 heading（连接个人网络、个人网络档案、默认个人网络）与 2 个带全文的 label。AT-SPI 未启用时不注册（AccessKit 按需激活，属正常）。 |
 | 历史分页 | 通过 | 61 条消息重启后首屏显示「尚有更早记录」，「读取更早记录」后变为「已读取全部历史」。因无 Provider 全部停在等待执行，滚动锚点无法在此环境判断。 |
 | 系统通知 | 通过（2026-12-06 补测） | 受控 Codex 夹具 Provider 的测试 Node 上，窗口最小化后发消息，桌面经 `org.freedesktop.Notifications` 发出通知，xfce4-notifyd 弹出「Vibeface · 进展 / Bot 有新进展，打开查看」，不含对话内容（与 Web `notificationPreview` 一致；补测前标题是「Vibeface」、正文是消息原文，已修）。点击弹框的 default 按钮后收到 `ActionInvoked`，窗口从最小化恢复并聚焦到该 Bot 对话（补测前 Linux 上 `cx.activate` 无效、窗口不恢复，已改为激活窗口本身）。XFCE 点击弹框正文只关闭通知（reason 2），不触发打开，属通知服务行为。 |
 

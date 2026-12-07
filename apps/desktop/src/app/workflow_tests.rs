@@ -3701,3 +3701,31 @@ fn question_focus_copy_matches_web_on_work_channel_and_task_views(cx: &mut TestA
         "{texts:?}"
     );
 }
+
+#[gpui_kit::test]
+fn page_titles_card_headings_descriptions_and_status_are_exposed_to_assistive_tech(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::Role;
+    let mut snapshot = fixture();
+    snapshot.can_configure = true;
+    let h = open(cx, Route::Node, snapshot);
+    h.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("a11y-page-title").role(), Some(Role::Heading));
+            assert_eq!(
+                window.find("a11y-connection-status").role(),
+                Some(Role::Status)
+            );
+            assert_eq!(window.find("a11y-row-0-title").role(), Some(Role::Heading));
+            assert_eq!(
+                window.find("a11y-row-0-description").role(),
+                Some(Role::Label)
+            );
+            // A second frame keeps the same ids: the sequence restarts every render.
+            window.render_frame(cx);
+            assert_eq!(window.find("a11y-row-0-title").role(), Some(Role::Heading));
+        })
+        .unwrap();
+}

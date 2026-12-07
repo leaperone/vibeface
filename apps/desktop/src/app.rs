@@ -139,6 +139,9 @@ pub struct Desktop {
     pub(crate) feedback_pending_message: Option<String>,
     pub(crate) bot_request_operation: Option<String>,
     pub question_focus: Option<String>,
+    /// Per-frame sequence for accessibility node ids of `row` cards; reset at the start of
+    /// `render` so ids are unique within a frame and stable while the page layout is unchanged.
+    a11y_row_seq: std::cell::Cell<usize>,
 }
 impl Desktop {
     pub fn new(
@@ -346,6 +349,7 @@ impl Desktop {
             feedback_pending_message: None,
             bot_request_operation: None,
             question_focus: None,
+            a11y_row_seq: std::cell::Cell::new(0),
         }
     }
     fn receive(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -2243,6 +2247,8 @@ impl Desktop {
     ) -> Div {
         let title: SharedString = title.into();
         let subtitle: SharedString = subtitle.into();
+        let seq = self.a11y_row_seq.get();
+        self.a11y_row_seq.set(seq + 1);
         div()
             .flex()
             .flex_col()
@@ -2258,15 +2264,25 @@ impl Desktop {
             .bg(self.palette().surface)
             .child(
                 div()
+                    .id(SharedString::from(format!("a11y-row-{seq}-title")))
+                    .role(Role::Heading)
+                    .aria_level(2)
+                    .aria_label(title.clone())
                     .font_family("Geist")
                     .font_weight(FontWeight::MEDIUM)
-                    .child(title),
+                    .child(title)
+                    .test_support(),
             )
             .child(
                 div()
+                    .id(SharedString::from(format!("a11y-row-{seq}-description")))
+                    .role(Role::Label)
+                    .aria_label(subtitle.clone())
+                    .aria_value(subtitle.clone())
                     .text_sm()
                     .text_color(self.palette().muted)
-                    .child(subtitle),
+                    .child(subtitle)
+                    .test_support(),
             )
     }
 
@@ -2397,6 +2413,7 @@ impl Desktop {
 }
 impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.a11y_row_seq.set(0);
         if matches!(self.route, Route::Chat(_)) {
             self.ensure_presence_timer(cx);
         }
@@ -2639,15 +2656,24 @@ impl Render for Desktop {
                     .border_color(p.border)
                     .child(
                         div()
+                            .id("a11y-page-title")
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .aria_label(SharedString::from(self.route.title()))
                             .text_lg()
                             .font_family("Geist")
                             .font_weight(FontWeight::MEDIUM)
-                            .child(self.route.title()),
+                            .child(self.route.title())
+                            .test_support(),
                     )
                     .child(self.button("refresh", "刷新", Command::Refresh, cx)),
             )
             .child(
                 div()
+                    .id("a11y-connection-status")
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(self.snapshot.status.clone()))
+                    .aria_value(SharedString::from(self.snapshot.status.clone()))
                     .px_8()
                     .py_3()
                     .max_w(px(768.))
@@ -2655,7 +2681,8 @@ impl Render for Desktop {
                     .w_full()
                     .text_sm()
                     .text_color(p.text_muted)
-                    .child(self.snapshot.status.clone()),
+                    .child(self.snapshot.status.clone())
+                    .test_support(),
             );
         if self.snapshot.cached {
             main=main.child(self.row("离线缓存",format!("本机缓存时间 {}，省略 {} 项历史。当前设备、进度与结果尚未重新确认，缓存不会授予实时写入权限。",self.snapshot.cached_at_ms.map(|at|at.to_string()).unwrap_or_else(||"未知".into()),self.snapshot.cache_omitted)));
