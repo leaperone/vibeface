@@ -2273,7 +2273,10 @@ impl Desktop {
                     .child(title)
                     .test_support(),
             )
-            .child(
+            .child(if subtitle.trim().is_empty() {
+                // An empty description is not announced: no role, so no empty node.
+                div().into_any_element()
+            } else {
                 div()
                     .id(SharedString::from(format!("a11y-row-{seq}-description")))
                     .role(Role::Label)
@@ -2282,8 +2285,9 @@ impl Desktop {
                     .text_sm()
                     .text_color(self.palette().muted)
                     .child(subtitle)
-                    .test_support(),
-            )
+                    .test_support()
+                    .into_any_element()
+            })
     }
 
     pub(crate) fn page(&self) -> Div {
