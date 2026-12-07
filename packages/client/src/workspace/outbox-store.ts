@@ -3,7 +3,7 @@ import type { SecureApi } from '../secure-api.ts'
 import { decodeOutbox, verifyOutbox } from './outbox-codec.ts'
 
 export class OutboxChangedError extends Error {}
-export type RawOutboxEntry = { key: unknown; value: unknown }
+export type RawOutboxEntry = { key: unknown; value: unknown; raw?: string }
 export type OutboxLifecycle = {
   run<T>(operation: (current: () => boolean) => Promise<T>): Promise<T>
   lease(): () => boolean
@@ -15,8 +15,9 @@ export function validatedOutbox(raw: {
 }, secure: Pick<SecureApi, 'verify' | 'attestationPayload'>, lifecycle?: OutboxLifecycle): OutboxStore & { reset(): void } {
   let corrupt = false
   const listeners = new Set<() => void>()
+  const verifiedByKey = new Map<string, { raw: string; item: OutboxItem }>()
   const guard = () => { if (corrupt) throw new OutboxCorruptError() }
-  const stop = (): never => { corrupt = true; for (const listener of listeners) listener(); throw new OutboxCorruptError() }
+  const stop = (): never => { corrupt = true; verifiedByKey.clear(); for (const listener of listeners) listener(); throw new OutboxCorruptError() }
   const lease = () => {
     const current = lifecycle?.lease() ?? (() => true)
     return () => { if (!current()) throw new Error('应用内数据已切换，请重新打开工作区。'); guard() }
@@ -34,16 +35,45 @@ export function validatedOutbox(raw: {
   const batch = async (check: () => void) => {
     try {
       const entries = await raw.read(); check()
-      const items = entries.map(entry => decodeOutbox(entry.value, entry.key))
-      if (new Set(items.map(item => item.key)).size !== items.length) throw new OutboxCorruptError()
-      await verifyOutbox(items, secure); check()
+      const items: OutboxItem[] = new Array(entries.length)
+      const unverified: { index: number; raw?: string; item: OutboxItem }[] = []
+      const seenKeys = new Set<string>()
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i]
+        if (typeof entry.key === 'string' && typeof entry.raw === 'string') {
+          const cached = verifiedByKey.get(entry.key)
+          if (cached !== undefined && cached.raw === entry.raw) {
+            if (seenKeys.has(cached.item.key)) throw new OutboxCorruptError()
+            seenKeys.add(cached.item.key)
+            items[i] = cached.item
+            continue
+          }
+        }
+        const decoded = decodeOutbox(entry.value, entry.key)
+        if (seenKeys.has(decoded.key)) throw new OutboxCorruptError()
+        seenKeys.add(decoded.key)
+        items[i] = decoded
+        unverified.push({ index: i, raw: entry.raw, item: decoded })
+      }
+      if (unverified.length > 0) {
+        await verifyOutbox(unverified.map(u => u.item), secure); check()
+        for (let i = 0; i < unverified.length; i += 1) {
+          const entry = unverified[i]
+          if (typeof entry.raw === 'string') verifiedByKey.set(entry.item.key, { raw: entry.raw, item: entry.item })
+        }
+      }
+      if (verifiedByKey.size > seenKeys.size) {
+        for (const key of verifiedByKey.keys()) {
+          if (!seenKeys.has(key)) verifiedByKey.delete(key)
+        }
+      }
       return { entries, items }
     } catch { check(); return stop() }
   }
   return {
     guard, lease, corrupt: stop,
     watch(listener) { listeners.add(listener); return () => listeners.delete(listener) },
-    reset() { corrupt = false; for (const listener of listeners) listener() },
+    reset() { corrupt = false; verifiedByKey.clear(); for (const listener of listeners) listener() },
     all: () => run(async check => (await batch(check)).items),
     put: item => run(async check => {
       for (;;) {
