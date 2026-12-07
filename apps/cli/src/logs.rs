@@ -280,7 +280,7 @@ pub(super) async fn logs(options: Logs) -> Result<()> {
     }
 }
 
-fn read_lines_rev(file: &mut fs::File, mut on_line: impl FnMut(&[u8]) -> bool) -> Result<bool> {
+fn read_lines_rev(file: &mut fs::File, mut on_line: impl FnMut(&[u8]) -> bool) -> Result<()> {
     let mut pos = file.metadata()?.len();
     let mut carry: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
@@ -294,7 +294,7 @@ fn read_lines_rev(file: &mut fs::File, mut on_line: impl FnMut(&[u8]) -> bool) -
             let segment = &chunk[nl + 1..end];
             if carry.is_empty() {
                 if !segment.is_empty() && !on_line(segment) {
-                    return Ok(false);
+                    return Ok(());
                 }
             } else {
                 let mut full = Vec::with_capacity(segment.len() + carry.len());
@@ -302,7 +302,7 @@ fn read_lines_rev(file: &mut fs::File, mut on_line: impl FnMut(&[u8]) -> bool) -
                 full.extend_from_slice(&carry);
                 carry.clear();
                 if !on_line(&full) {
-                    return Ok(false);
+                    return Ok(());
                 }
             }
             end = nl;
@@ -318,10 +318,10 @@ fn read_lines_rev(file: &mut fs::File, mut on_line: impl FnMut(&[u8]) -> bool) -
             }
         }
     }
-    if !carry.is_empty() && !on_line(&carry) {
-        return Ok(false);
+    if !carry.is_empty() {
+        let _ = on_line(&carry);
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Every parseable record of `node.log` and its rotated files, oldest file first.

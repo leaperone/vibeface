@@ -958,7 +958,7 @@ impl Store {
         Ok(self.conversation(network_id, scope_id)?.is_some())
     }
     pub fn messages(&self, network_id: &str, scope_id: &str) -> Result<Vec<Message>> {
-        let mut statement = self.connection.prepare(&format!(
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} WHERE m.network_id=? AND m.conversation_id=? ORDER BY m.rank"
         ))?;
         statement
@@ -967,31 +967,67 @@ impl Store {
             .collect()
     }
     pub fn main_messages(&self, network_id: &str, scope_id: &str) -> Result<Vec<Message>> {
-        let mut messages = Vec::new();
-        for message in self.messages(network_id, scope_id)? {
-            if scope_projection::message_is_main_from(
-                &self.connection,
-                network_id,
-                scope_id,
-                &message.message_id,
-            )? {
+        let all = self.messages(network_id, scope_id)?;
+        let mut messages = Vec::with_capacity(all.len());
+        for message in all {
+            let is_main = match &message.target {
+                Some(crate::workspace::InputTarget::BotMain { .. }) => true,
+                Some(_) => false,
+                None => scope_projection::message_is_main_from(
+                    &self.connection,
+                    network_id,
+                    scope_id,
+                    &message.message_id,
+                )?,
+            };
+            if is_main {
                 messages.push(message);
             }
         }
         Ok(messages)
     }
-    pub(crate) fn messages_desc_batch(
+    pub(crate) fn message_rank_exists(
         &self,
         network_id: &str,
         scope_id: &str,
+        rank: &str,
+    ) -> Result<bool> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE network_id=?1 AND conversation_id=?2 AND rank=?3)",
+        )?;
+        Ok(statement.query_row(params![network_id, scope_id, rank], |row| row.get(0))?)
+    }
+    pub(crate) fn messages_desc_before(
+        &self,
+        network_id: &str,
+        scope_id: &str,
+        before_rank: Option<&str>,
+        ascii_like_pattern: Option<&str>,
         limit: usize,
-        offset: usize,
     ) -> Result<Vec<Message>> {
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} WHERE m.network_id=?1 AND m.conversation_id=?2 ORDER BY m.rank DESC LIMIT ?3 OFFSET ?4"
+        if let Some(pattern) = ascii_like_pattern {
+            let mut statement = self.connection.prepare_cached(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} \
+                 WHERE m.network_id=?1 AND m.conversation_id=?2 AND (?3 IS NULL OR m.rank<?3) \
+                 AND (m.text LIKE ?4 ESCAPE '\\' OR m.text GLOB '*[^ -~]*') \
+                 ORDER BY m.rank DESC LIMIT ?5"
+            ))?;
+            return statement
+                .query_map(
+                    params![network_id, scope_id, before_rank, pattern, limit],
+                    message_row,
+                )?
+                .map(|row| row?)
+                .collect();
+        }
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} WHERE m.network_id=?1 AND m.conversation_id=?2 AND (?3 IS NULL OR m.rank<?3) ORDER BY m.rank DESC LIMIT ?4"
         ))?;
         statement
-            .query_map(params![network_id, scope_id, limit, offset], message_row)?
+            .query_map(
+                params![network_id, scope_id, before_rank, limit],
+                message_row,
+            )?
             .map(|row| row?)
             .collect()
     }
@@ -1339,6 +1375,25 @@ const MESSAGE_COLUMNS: &str = "m.message_id,m.role,m.text,m.event_hash,m.author,
 /// Messages as `m`, each joined to the message it quotes as `q` when this device has it.
 const MESSAGES_FROM: &str = "messages m LEFT JOIN messages q ON q.network_id=m.network_id AND q.conversation_id=m.conversation_id AND q.message_id=m.quotes";
 
+fn parse_role_fast(role: String) -> Result<Role> {
+    match role.as_str() {
+        "user" => Ok(Role::User),
+        "assistant" => Ok(Role::Assistant),
+        "bot" => Ok(Role::Bot),
+        _ => Ok(serde_json::from_value(Value::String(role))?),
+    }
+}
+
+fn parse_reply_status_fast(status: String) -> Result<ReplyStatus> {
+    match status.as_str() {
+        "completed" => Ok(ReplyStatus::Completed),
+        "stopped" => Ok(ReplyStatus::Stopped),
+        "interrupted" => Ok(ReplyStatus::Interrupted),
+        "failed" => Ok(ReplyStatus::Failed),
+        _ => Ok(serde_json::from_value(Value::String(status))?),
+    }
+}
+
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Message>> {
     let role: String = r.get(1)?;
     let status: Option<String> = r.get(7)?;
@@ -1362,27 +1417,29 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Message>> {
         Ok(Message {
             message_id,
             target: optional_json(target)?,
-            role: serde_json::from_value(Value::String(role))?,
+            role: parse_role_fast(role)?,
             text,
             event_hash,
             author,
             created_at_ms,
             in_reply_to,
-            status: status
-                .map(|status| serde_json::from_value(Value::String(status)))
-                .transpose()?,
+            status: status.map(parse_reply_status_fast).transpose()?,
             failure: failure
                 .map(|failure| serde_json::from_value(Value::String(failure)))
                 .transpose()?,
             report_results,
             answers,
             sender: optional_json(sender)?,
-            attachments: serde_json::from_str(&attachments)?,
+            attachments: if attachments == "[]" {
+                Vec::new()
+            } else {
+                serde_json::from_str(&attachments)?
+            },
             rank,
             quotes,
             quoted: match (quoted_role, quoted_text) {
                 (Some(role), Some(text)) => Some(QuotedMessage {
-                    role: serde_json::from_value(Value::String(role))?,
+                    role: parse_role_fast(role)?,
                     text,
                 }),
                 _ => None,

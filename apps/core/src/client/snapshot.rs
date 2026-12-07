@@ -1,6 +1,8 @@
 //! Conditional conversation reads authenticate the full response before omitting any fields.
 
-use crate::crypto::{LocalIdentity, digest, verify_payload};
+#[cfg(test)]
+use crate::crypto::digest;
+use crate::crypto::{LocalIdentity, verify_payload};
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -30,6 +32,62 @@ fn valid_digest(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+struct Sha256Counter {
+    hasher: sha2::Sha256,
+    len: usize,
+}
+
+impl Sha256Counter {
+    fn new() -> Self {
+        Self {
+            hasher: <sha2::Sha256 as sha2::Digest>::new(),
+            len: 0,
+        }
+    }
+
+    fn hash_and_len(value: &impl Serialize) -> Result<(String, usize)> {
+        let mut w = Self::new();
+        serde_json::to_writer(&mut w, value)?;
+        Ok((
+            hex::encode(<sha2::Sha256 as sha2::Digest>::finalize(w.hasher)),
+            w.len,
+        ))
+    }
+}
+
+impl std::io::Write for Sha256Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        <sha2::Sha256 as sha2::Digest>::update(&mut self.hasher, buf);
+        self.len += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ByteCounter(usize);
+
+impl ByteCounter {
+    fn json_len(value: &impl Serialize) -> Result<usize> {
+        let mut counter = Self(0);
+        serde_json::to_writer(&mut counter, value)?;
+        Ok(counter.0)
+    }
+}
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Request {
@@ -80,26 +138,31 @@ impl Request {
         scope: &str,
         mut response: Value,
     ) -> Result<Value> {
-        let snapshot_id = digest(&serde_json::to_vec(&response)?);
+        let (snapshot_id, response_len) = Sha256Counter::hash_and_len(&response)?;
         if self.previous.as_deref() == Some(&snapshot_id) {
             return Ok(json!({"unchanged":true,"snapshot_id":snapshot_id}));
         }
         let object = response
             .as_object()
             .context("conversation snapshot must be an object")?;
-        let hashes = object
-            .iter()
-            .map(|(key, value)| Ok((key.clone(), digest(&serde_json::to_vec(value)?))))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut messages_bytes = 0usize;
+        let mut hashes = BTreeMap::new();
+        for (key, value) in object {
+            let (hash, len) = Sha256Counter::hash_and_len(value)?;
+            if key == "messages" {
+                messages_bytes = len;
+            }
+            hashes.insert(key.clone(), hash);
+        }
         let messages = match response["messages"].as_array() {
             Some(messages)
                 if messages.len() <= MAX_MESSAGE_ROWS
-                    && serde_json::to_vec(messages)?.len() > messages.len() * 68 + 256 =>
+                    && messages_bytes > messages.len() * 68 + 256 =>
             {
                 Some(
                     messages
                         .iter()
-                        .map(|message| Ok(digest(&serde_json::to_vec(message)?)))
+                        .map(|message| Ok(Sha256Counter::hash_and_len(message)?.0))
                         .collect::<Result<Vec<_>>>()?,
                 )
             }
@@ -110,7 +173,7 @@ impl Request {
             messages,
             signature: String::new(),
         };
-        if serde_json::to_vec(&receipt)?.len() + 128 > MAX_RECEIPT_BYTES {
+        if ByteCounter::json_len(&receipt)? + 128 > MAX_RECEIPT_BYTES {
             receipt.messages = None;
         }
         receipt.signature = identity.sign_payload(
@@ -139,7 +202,7 @@ impl Request {
                 )
                 .is_ok() =>
             {
-                let changed: Map<String, Value> = object
+                let mut changed: Map<String, Value> = object
                     .iter()
                     .filter(|(key, _)| prior.fields.get(*key) != receipt.fields.get(*key))
                     .map(|(key, value)| (key.clone(), value.clone()))
@@ -149,47 +212,70 @@ impl Request {
                     .keys()
                     .filter(|key| !receipt.fields.contains_key(*key))
                     .collect();
-                let mut delta = json!({"snapshot_delta":true,"base_snapshot_id":previous,
-                    "snapshot_id":snapshot_id,"snapshot_receipt":receipt,
-                    "fields":changed,"removed":removed});
-                if delta["fields"].get("messages").is_some()
+                let messages_delta = if changed.contains_key("messages")
                     && let (Some(prior_hashes), Some(hashes), Some(messages)) = (
                         prior.messages.as_ref(),
                         receipt.messages.as_ref(),
                         response["messages"].as_array(),
-                    )
-                {
+                    ) {
+                    let mut prior_index =
+                        std::collections::HashMap::with_capacity(prior_hashes.len());
+                    for (index, hash) in prior_hashes.iter().enumerate() {
+                        prior_index.entry(hash.as_str()).or_insert(index);
+                    }
                     let rows: Vec<_> = hashes
                         .iter()
                         .zip(messages)
-                        .map(|(hash, message)| {
-                            match prior_hashes.iter().position(|previous| previous == hash) {
-                                Some(index) => json!({"previous":index}),
-                                None => json!({"value":message}),
-                            }
+                        .map(|(hash, message)| match prior_index.get(hash.as_str()) {
+                            Some(&index) => json!({"previous":index}),
+                            None => json!({"value":message}),
                         })
                         .collect();
-                    let mut row_delta = delta.clone();
-                    row_delta["fields"]
-                        .as_object_mut()
-                        .context("changed snapshot fields")?
-                        .remove("messages");
-                    row_delta["messages_delta"] = json!({"rows":rows});
-                    if serde_json::to_vec(&row_delta)?.len() < serde_json::to_vec(&delta)?.len() {
-                        delta = row_delta;
+                    let row_delta_val = json!({"rows": rows});
+                    let row_overhead = ByteCounter::json_len(&row_delta_val)? + 18;
+                    let full_messages_overhead = messages_bytes + 12;
+                    if row_overhead < full_messages_overhead {
+                        Some(row_delta_val)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(row_delta_val) = messages_delta {
+                    changed.remove("messages");
+                    Some(json!({
+                        "snapshot_delta": true,
+                        "base_snapshot_id": previous,
+                        "snapshot_id": snapshot_id,
+                        "snapshot_receipt": receipt,
+                        "fields": changed,
+                        "removed": removed,
+                        "messages_delta": row_delta_val,
+                    }))
+                } else {
+                    Some(json!({
+                        "snapshot_delta": true,
+                        "base_snapshot_id": previous,
+                        "snapshot_id": snapshot_id,
+                        "snapshot_receipt": receipt,
+                        "fields": changed,
+                        "removed": removed,
+                    }))
                 }
-                Some(delta)
             }
             _ => None,
         };
-        response["snapshot_id"] = json!(snapshot_id);
-        response["snapshot_receipt"] = serde_json::to_value(receipt)?;
+        let receipt_value = serde_json::to_value(&receipt)?;
+        let full_response_len =
+            response_len + snapshot_id.len() + ByteCounter::json_len(&receipt_value)? + 40;
         if let Some(delta) = delta
-            && serde_json::to_vec(&delta)?.len() < serde_json::to_vec(&response)?.len()
+            && ByteCounter::json_len(&delta)? < full_response_len
         {
             return Ok(delta);
         }
+        response["snapshot_id"] = json!(snapshot_id);
+        response["snapshot_receipt"] = receipt_value;
         Ok(response)
     }
 }

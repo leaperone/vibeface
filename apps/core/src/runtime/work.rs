@@ -1768,6 +1768,9 @@ impl Runtime {
         let Some(thread) = turn.thread else {
             return Ok(());
         };
+        if !turn.boundary && turn.turn.is_none() {
+            return Ok(());
+        }
         let call_thread = thread.to_owned();
         let records = self
             .store
@@ -1831,6 +1834,7 @@ impl Runtime {
             // before the client reports its threads observed.
             node.observe_live_threads().await;
             node.codex.start();
+            let mut cached_network: Option<String> = None;
             while let Some(event) = events.recv().await {
                 let applied = match event {
                     ExecEvent::Request(request) => {
@@ -1842,7 +1846,15 @@ impl Runtime {
                     ExecEvent::Disconnected => node.on_connection(false).await,
                     ExecEvent::Message(message) => {
                         node.triage_app_server(&message);
-                        let network = node.store.call("work.network", |store| store.network()).await;
+                        let network = if let Some(ref net) = cached_network {
+                            Ok(Some(net.clone()))
+                        } else {
+                            let loaded = node.store.call("work.network", |store| store.network()).await;
+                            if let Ok(Some(ref net)) = loaded {
+                                cached_network = Some(net.clone());
+                            }
+                            loaded
+                        };
                         match network {
                             Ok(Some(network)) => node.route_turn_event(&network, message).await,
                             other => other.map(|_| ()),

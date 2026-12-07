@@ -1,5 +1,5 @@
 //! Scope-bound, authenticated cursors. Reads never mutate projections or replay events.
-use super::query::{history_speaker, read_graph};
+use super::query::{history_speaker, with_projected_graph};
 use crate::workspace::validation::valid_id;
 use crate::{
     model::EventBody,
@@ -117,6 +117,46 @@ fn page<T: Serialize>(
     Ok((items, next_cursor))
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - needle_lower.len();
+    for i in 0..=last_start {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + needle_lower.len()]
+                .iter()
+                .zip(needle_lower.iter())
+                .all(|(h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn ascii_like_pattern(query: &str) -> Option<String> {
+    if !query.is_ascii() {
+        return None;
+    }
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    Some(pattern)
+}
+
 impl Store {
     fn workspace_projection_authority(&self, network: &str) -> Result<String> {
         let authority = self.conversation_history_authority(network, "")?;
@@ -193,7 +233,6 @@ impl Store {
             !request.query.trim().is_empty() && request.query.len() <= 1024,
             "search query must contain 1-1024 bytes of text"
         );
-        let graph = read_graph(&self.connection, network)?;
         // Literal Unicode text matching; JSON keys, IDs, attachment names, prompts,
         // metadata and control commands never participate in matching.
         let query = request.query.to_lowercase();
@@ -203,11 +242,10 @@ impl Store {
                 valid_id(bot_id)?;
                 let conversation: String = self
                     .connection
-                    .query_row(
+                    .prepare_cached(
                         "SELECT conversation_id FROM bots WHERE network_id=? AND bot_id=?",
-                        params![network, bot_id],
-                        |row| row.get(0),
-                    )
+                    )?
+                    .query_row(params![network, bot_id], |row| row.get(0))
                     .optional()?
                     .context("Bot not found")?;
                 let authority = self.conversation_history_authority(network, &conversation)?;
@@ -219,60 +257,80 @@ impl Store {
                     &authority,
                 ))?);
                 let before = read_cursor(request.cursor.as_deref(), &binding)?;
-                let mut offset = 0usize;
-                let mut boundary_seen = before.is_none();
+                if let Some(before_rank) = before.as_deref() {
+                    ensure!(
+                        self.message_rank_exists(network, &conversation, before_rank)?,
+                        "history changed; refresh history"
+                    );
+                }
+                let like_pattern = ascii_like_pattern(&query);
+                let mut cursor_rank = before;
                 let mut candidates = Vec::new();
-                while candidates.len() < request.limit.saturating_add(1) {
-                    let messages = self.messages_desc_batch(network, &conversation, 128, offset)?;
-                    if messages.is_empty() {
-                        break;
-                    }
-                    let batch_len = messages.len();
-                    offset += batch_len;
-                    for message in messages {
-                        if let Some(before) = before.as_deref() {
-                            if message.rank == before {
-                                boundary_seen = true;
+                with_projected_graph(&self.connection, network, |graph| {
+                    while candidates.len() < request.limit.saturating_add(1) {
+                        let messages = self.messages_desc_before(
+                            network,
+                            &conversation,
+                            cursor_rank.as_deref(),
+                            like_pattern.as_deref(),
+                            128,
+                        )?;
+                        if messages.is_empty() {
+                            break;
+                        }
+                        let batch_len = messages.len();
+                        cursor_rank = messages.last().map(|m| m.rank.clone());
+                        for message in messages {
+                            let matches_query = if query.is_ascii() && message.text.is_ascii() {
+                                contains_ascii_ci(message.text.as_bytes(), query.as_bytes())
+                            } else {
+                                message.text.to_lowercase().contains(&query)
+                            };
+                            if !matches_query {
                                 continue;
                             }
-                            if !boundary_seen {
-                                continue;
-                            }
-                        }
-                        if !message.text.to_lowercase().contains(&query)
-                            || !self.message_is_main(network, &conversation, &message.message_id)?
-                        {
-                            continue;
-                        }
-                        let event =
-                            log::event_from(&self.connection, network, &message.event_hash)?
-                                .context("message event not found")?;
-                        candidates.push((
-                            message.rank.clone(),
-                            MessageSearchItem {
-                                speaker: history_speaker(
-                                    &self.connection,
+                            let is_main = match &message.target {
+                                Some(InputTarget::BotMain { .. }) => true,
+                                Some(_) => false,
+                                None => self.message_is_main(
                                     network,
-                                    &graph,
-                                    &event,
+                                    &conversation,
+                                    &message.message_id,
                                 )?,
-                                event_hash: message.event_hash,
-                                message_id: message.message_id,
-                                conversation_id: conversation.clone(),
-                                rank: message.rank,
-                                created_at_ms: message.created_at_ms,
-                                text: message.text,
-                            },
-                        ));
-                        if candidates.len() >= request.limit.saturating_add(1) {
+                            };
+                            if !is_main {
+                                continue;
+                            }
+                            let event =
+                                log::event_from(&self.connection, network, &message.event_hash)?
+                                    .context("message event not found")?;
+                            candidates.push((
+                                message.rank.clone(),
+                                MessageSearchItem {
+                                    speaker: history_speaker(
+                                        &self.connection,
+                                        network,
+                                        graph,
+                                        &event,
+                                    )?,
+                                    event_hash: message.event_hash,
+                                    message_id: message.message_id,
+                                    conversation_id: conversation.clone(),
+                                    rank: message.rank,
+                                    created_at_ms: message.created_at_ms,
+                                    text: message.text,
+                                },
+                            ));
+                            if candidates.len() >= request.limit.saturating_add(1) {
+                                break;
+                            }
+                        }
+                        if batch_len < 128 {
                             break;
                         }
                     }
-                    if batch_len < 128 {
-                        break;
-                    }
-                }
-                ensure!(boundary_seen, "history changed; refresh history");
+                    Ok(())
+                })?;
                 candidates.reverse();
                 let (items, next_cursor) = page(
                     candidates,

@@ -1141,10 +1141,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn read_file_lines_rev(
-    file: &mut fs::File,
-    mut on_line: impl FnMut(&[u8]) -> bool,
-) -> Result<bool> {
+fn read_file_lines_rev(file: &mut fs::File, mut on_line: impl FnMut(&[u8]) -> bool) -> Result<()> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let mut pos = file.metadata()?.len();
     let mut carry: Vec<u8> = Vec::new();
@@ -1159,7 +1156,7 @@ fn read_file_lines_rev(
             let segment = &chunk[nl + 1..end];
             if carry.is_empty() {
                 if !segment.is_empty() && !on_line(segment) {
-                    return Ok(false);
+                    return Ok(());
                 }
             } else {
                 let mut full = Vec::with_capacity(segment.len() + carry.len());
@@ -1167,7 +1164,7 @@ fn read_file_lines_rev(
                 full.extend_from_slice(&carry);
                 carry.clear();
                 if !on_line(&full) {
-                    return Ok(false);
+                    return Ok(());
                 }
             }
             end = nl;
@@ -1183,10 +1180,10 @@ fn read_file_lines_rev(
             }
         }
     }
-    if !carry.is_empty() && !on_line(&carry) {
-        return Ok(false);
+    if !carry.is_empty() {
+        let _ = on_line(&carry);
     }
-    Ok(true)
+    Ok(())
 }
 
 /// `node.log` and its rotations in `dir`, oldest first.

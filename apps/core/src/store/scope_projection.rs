@@ -367,6 +367,27 @@ pub(crate) fn question_input_target_from(
     .target())
 }
 
+pub(crate) fn question_target_from_body(
+    connection: &Connection,
+    network: &str,
+    conversation: &str,
+    body: &str,
+    rank: &str,
+) -> Result<Option<InputTarget>> {
+    let EventBody::QuestionAsked { target, about, .. } = serde_json::from_str(body)? else {
+        return Ok(None);
+    };
+    let target = match target {
+        Some(target) => Some(target),
+        None => {
+            attributed_session_target_from(connection, network, conversation, &about, Some(rank))?
+        }
+    };
+    Ok(target
+        .map(Destination::from_target)
+        .and_then(Destination::target))
+}
+
 pub(crate) fn question_event_input_target_from(
     connection: &Connection,
     network: &str,
