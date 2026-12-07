@@ -16,6 +16,7 @@ pub mod questions;
 pub mod records;
 pub mod settings;
 mod task_actions;
+pub mod task_dag;
 pub mod tasks;
 pub mod timeline_filter;
 pub mod work_detail;

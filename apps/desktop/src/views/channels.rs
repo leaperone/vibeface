@@ -147,6 +147,29 @@ impl Desktop {
             .iter()
             .filter(|task| task.channel_id.as_ref() == Some(channel_id))
             .collect::<Vec<_>>();
+        let active_task_id = match self.selected_target.as_ref() {
+            Some(InputTarget::ChannelTask {
+                channel_id: id,
+                task_id,
+                ..
+            }) if id == channel_id => Some(task_id.as_str()),
+            _ => None,
+        };
+        if tasks.is_empty() {
+            page = page.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("发送第一条交代，创建频道任务。"),
+            );
+        } else {
+            let channel_tasks: Vec<_> = tasks.iter().copied().cloned().collect();
+            if let Some(dag_panel) =
+                self.task_dag_panel(&channel_tasks, None, active_task_id, "频道任务进度", cx)
+            {
+                page = page.child(dag_panel);
+            }
+        }
         for task in &tasks {
             let task_route = Route::Task(task.task_id.clone());
             let generation = self.snapshot.generation;

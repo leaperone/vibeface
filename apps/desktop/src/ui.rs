@@ -242,6 +242,10 @@ pub struct Task {
     pub revision: u64,
     #[serde(default)]
     pub state: String,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 impl From<WorkspaceTask> for Task {
     fn from(task: WorkspaceTask) -> Self {
@@ -276,6 +280,8 @@ impl From<WorkspaceTask> for Task {
             dependencies: task.dependencies,
             revision: task.revision,
             state: state.into(),
+            created_at_ms: task.created_at_ms,
+            provider: task.provider,
         }
     }
 }

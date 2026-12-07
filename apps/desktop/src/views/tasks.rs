@@ -135,6 +135,24 @@ impl Desktop {
                     .disabled(result_unknown),
             );
         }
+        if !task.root_task_id.is_empty()
+            && self
+                .snapshot
+                .tasks
+                .iter()
+                .filter(|item| item.root_task_id == task.root_task_id)
+                .count()
+                > 1
+            && let Some(dag_panel) = self.task_dag_panel(
+                &self.snapshot.tasks,
+                Some(task.root_task_id.as_str()),
+                Some(task.task_id.as_str()),
+                "任务协作进度",
+                cx,
+            )
+        {
+            page = page.child(dag_panel);
+        }
         for assignment in self
             .snapshot
             .assignments
