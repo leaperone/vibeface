@@ -78,6 +78,19 @@ pub struct Desktop {
     startup_local_attempted: bool,
     pub history_query: Entity<InputState>,
     _history_query_events: Subscription,
+    pub ai_root_input: Entity<InputState>,
+    pub ai_model_input: Entity<InputState>,
+    pub ai_execution_input: Entity<InputState>,
+    pub ai_workspace_input: Entity<InputState>,
+    pub ai_bin_input: Entity<InputState>,
+    pub ai_socket_input: Entity<InputState>,
+    pub ai_endpoint_url_input: Entity<InputState>,
+    pub ai_endpoint_key_input: Entity<InputState>,
+    pub ai_endpoint_models_input: Entity<InputState>,
+    pub ai_env_input: Entity<InputState>,
+    pub ai_env_value_input: Entity<InputState>,
+    pub ai_secret_inputs: Vec<Entity<InputState>>,
+    pub ai_backup_model_inputs: Vec<Entity<InputState>>,
     pub log_view: crate::views::log_entries::LogViewState,
     pub form: Option<Form>,
     _form_events: Vec<Subscription>,
@@ -140,6 +153,26 @@ impl Desktop {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
+        });
+        let mut ai_input = |placeholder: &'static str| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let ai_model_input = ai_input("模型名称");
+        let ai_root_input = ai_input("文件夹路径");
+        let ai_execution_input = ai_input("自动");
+        let ai_workspace_input = ai_input("Bot 运行目录");
+        let ai_bin_input = ai_input("程序路径");
+        let ai_socket_input = ai_input("本地连接文件的绝对路径");
+        let ai_endpoint_url_input = ai_input("Base URL");
+        let ai_endpoint_key_input = ai_input("API 密钥");
+        let ai_endpoint_models_input = ai_input("可用模型（每行或逗号分隔）");
+        let ai_env_input = ai_input("HTTPS_PROXY");
+        let ai_secret_inputs = (0..12).map(|_| ai_input("密钥值")).collect();
+        let ai_backup_model_inputs = (0..5).map(|_| ai_input("模型名称")).collect();
+        let ai_env_value_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("变量值")
+                .masked(true)
         });
         let log_view = crate::views::log_entries::LogViewState::new(window, cx);
         let composer = cx.new(|cx| {
@@ -249,6 +282,19 @@ impl Desktop {
             startup_local_attempted: false,
             history_query,
             _history_query_events: history_events,
+            ai_root_input,
+            ai_model_input,
+            ai_execution_input,
+            ai_workspace_input,
+            ai_bin_input,
+            ai_socket_input,
+            ai_endpoint_url_input,
+            ai_endpoint_key_input,
+            ai_endpoint_models_input,
+            ai_env_input,
+            ai_env_value_input,
+            ai_secret_inputs,
+            ai_backup_model_inputs,
             log_view,
             form: None,
             _form_events: Vec::new(),
@@ -2734,6 +2780,7 @@ impl Render for Desktop {
                     Command::ResolveWork { .. } => "仅记录你已经核实的结果，不重新执行工作。".into(),
                     Command::ConfirmIdentityBackup(_) => "请确认新恢复文件已保存，并核对显示的路径与摘要。".into(),
                     Command::DeliveryConfirm(_) => "按已显示的文件、费用与截止时间确认。结果未知时先查询原订单。".into(),
+                    Command::AiSimplify => "切回单 AI？保留当前主力，关闭其余执行与备用模型".into(),
                     _ => "请确认此操作。删除或撤销可能无法恢复。".into(),
                 };
                 main =

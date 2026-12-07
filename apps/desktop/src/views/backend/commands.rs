@@ -1492,6 +1492,16 @@ impl Backend {
                 .await?;
                 Ok(())
             }),
+            Command::AiTestCodexAppServer => Box::pin(async move {
+                let value = self.read_node(ReadRequest::TestCodexAppServer).await?;
+                let _ = self
+                    .emit(Event::Notice(format!(
+                        "Codex App Server 测试结果：{}",
+                        value
+                    )))
+                    .await;
+                Ok(())
+            }),
             Command::ReadLogs { query } => Box::pin(async move {
                 {
                     let value = self

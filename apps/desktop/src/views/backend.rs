@@ -260,6 +260,7 @@ pub enum Command {
     AiCloseTool,
     AiSimplify,
     AiDisable,
+    AiTestCodexAppServer,
     ReadLogs {
         query: crate::views::log_entries::LogQuery,
     },
@@ -1158,6 +1159,7 @@ impl Command {
                 | Self::AiRootsRemove(_)
                 | Self::AiSimplify
                 | Self::AiDisable
+                | Self::AiTestCodexAppServer
                 | Self::ReadLogs { .. }
                 | Self::CopyLogs { .. }
                 | Self::DiagnosticsSave(_)

@@ -100,6 +100,48 @@ fn click(h: &Harness, cx: &mut TestAppContext, id: &str) {
         .unwrap();
     cx.run_until_parked();
 }
+/// Click a control that may sit below the fold of the page scroller, scrolling it into view first
+/// with a native wheel event on a visible button.
+fn click_scrolled(h: &Harness, cx: &mut TestAppContext, id: &str) {
+    use gpui_kit::{Role, ScrollDelta, point, px};
+    let id = gpui_kit::SharedString::from(id.to_owned());
+    h.window
+        .update(cx, |_, window, cx| {
+            window.render_frame(cx);
+            let target = window.find(id.clone());
+            if !target.visible() {
+                assert!(
+                    target.path().contains(&"page-scroll".into()),
+                    "offscreen control is outside the page scroller: {id}"
+                );
+                let delta = px(350.) - target.bounds().center().y;
+                let viewport = window.viewport_size();
+                let mut page = window.within("page-scroll");
+                let anchor = page
+                    .elements()
+                    .into_iter()
+                    .find(|element| {
+                        let center = element.bounds().center();
+                        element.visible()
+                            && element.role() == Some(Role::Button)
+                            && center.x > px(0.)
+                            && center.x < viewport.width
+                            && center.y > px(0.)
+                            && center.y < viewport.height
+                    })
+                    .expect("visible page control to receive the native wheel event");
+                page.scroll(
+                    anchor.path().last().unwrap().clone(),
+                    ScrollDelta::Pixels(point(px(0.), delta)),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            window.click(id, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
 fn scoped(command: Command) -> (u64, Command) {
     match command {
         Command::Scoped {
@@ -2605,7 +2647,7 @@ fn ai_settings_model_execution_and_detail_controls_send_expected_commands(cx: &m
 }
 
 #[gpui_kit::test]
-fn ai_folder_add_writes_all_configured_roots(cx: &mut TestAppContext) {
+fn ai_folder_add_uses_typed_path_and_preserves_existing_roots(cx: &mut TestAppContext) {
     let mut snapshot = fixture();
     snapshot.can_configure = true;
     let mut h = open(cx, Route::Node, snapshot);
@@ -2616,13 +2658,74 @@ fn ai_folder_add_writes_all_configured_roots(cx: &mut TestAppContext) {
         }))
         .unwrap();
     cx.run_until_parked();
-    click(&h, cx, "ai-root-add");
+    h.window
+        .update(cx, |_, window, cx| {
+            h.view.update(cx, |view, cx| {
+                view.ai_root_input.update(cx, |input, cx| {
+                    input.set_value(" /projects/beta ", window, cx)
+                });
+            })
+        })
+        .unwrap();
+    click_scrolled(&h, cx, "ai-root-add-path");
     let (_, command) = scoped(h.commands.try_recv().expect("save configured roots"));
     let Command::AiNodeSettings(settings) = command else {
         panic!("folder changes must use a node settings write");
     };
-    assert!(settings.roots.len() >= 2);
+    assert_eq!(settings.roots.len(), 2);
     assert_eq!(settings.roots[0].to_string_lossy(), "/projects/alpha");
+    assert_eq!(settings.roots[1].to_string_lossy(), "/projects/beta");
+}
+
+#[gpui_kit::test]
+fn ai_secret_save_reads_dedicated_secret_input(cx: &mut TestAppContext) {
+    use vibeface_client::{ManagerSettings, Provider};
+
+    let mut snapshot = fixture();
+    snapshot.can_configure = true;
+    let mut h = open(cx, Route::Node, snapshot);
+    h.view.update(cx, |view, cx| {
+        view.ai_settings.settings = Some(vibeface_client::NodeSettings {
+            roots: vec![],
+            manager: Some(ManagerSettings {
+                provider: Provider::Codex,
+                workspace: ".".into(),
+                model: "model-before-secret".into(),
+                reasoning_effort: None,
+                backup: Default::default(),
+            }),
+        });
+        view.ai_settings.selected_tool = Some(crate::views::ai_settings::AiToolDetail {
+            provider: "Codex".into(),
+            advanced: false,
+        });
+        view.ai_settings.providers = vec![crate::views::ai_settings::AiProviderState {
+            provider: "Codex".into(),
+            env: vec![("CODEX_API_KEY".into(), false)],
+            ..Default::default()
+        }];
+        cx.notify();
+    });
+    h.window
+        .update(cx, |_, window, cx| {
+            h.view.update(cx, |view, cx| {
+                view.ai_model_input
+                    .update(cx, |input, cx| input.set_value("model-secret", window, cx));
+                view.ai_secret_inputs[0]
+                    .update(cx, |input, cx| input.set_value("secret-value", window, cx));
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    click_scrolled(&h, cx, "ai-secret-save-0");
+    let (_, command) = scoped(h.commands.try_recv().expect("secret save"));
+    let Command::AiProviderSettings(settings) = command else {
+        panic!("secret save must use provider settings");
+    };
+    assert_eq!(
+        settings.env.get("CODEX_API_KEY"),
+        Some(&Some("secret-value".into()))
+    );
 }
 
 #[gpui_kit::test]
@@ -2679,4 +2782,139 @@ fn ai_execution_model_preset_writes_provider_settings(cx: &mut TestAppContext) {
         unreachable!()
     };
     assert_eq!(settings.execution_model.as_deref(), Some("codex-mini"));
+}
+
+fn open_codex_advanced(cx: &mut TestAppContext) -> Harness {
+    use vibeface_client::{ManagerSettings, Provider};
+
+    let mut snapshot = fixture();
+    snapshot.can_configure = true;
+    let h = open(cx, Route::Node, snapshot);
+    h.view.update(cx, |view, cx| {
+        view.ai_settings.settings = Some(vibeface_client::NodeSettings {
+            roots: vec!["/projects/alpha".into()],
+            manager: Some(ManagerSettings {
+                provider: Provider::Codex,
+                workspace: "/work/old".into(),
+                model: "m".into(),
+                reasoning_effort: None,
+                backup: Default::default(),
+            }),
+        });
+        view.ai_settings.selected_tool = Some(crate::views::ai_settings::AiToolDetail {
+            provider: "Codex".into(),
+            advanced: true,
+        });
+        view.ai_settings.providers = vec![crate::views::ai_settings::AiProviderState {
+            provider: "Codex".into(),
+            ..Default::default()
+        }];
+        view.ai_settings.advanced_open = true;
+        cx.notify();
+    });
+    h
+}
+
+fn type_into(
+    h: &Harness,
+    cx: &mut TestAppContext,
+    pick: impl Fn(&app::Desktop) -> Entity<gpui_kit::component::input::InputState>,
+    value: &'static str,
+) {
+    h.window
+        .update(cx, |_, window, cx| {
+            h.view.update(cx, |view, cx| {
+                pick(view).update(cx, |input, cx| input.set_value(value, window, cx));
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn ai_advanced_program_path_and_workspace_saves_write_settings(cx: &mut TestAppContext) {
+    let mut h = open_codex_advanced(cx);
+    type_into(&h, cx, |view| view.ai_bin_input.clone(), " /opt/codex ");
+    click_scrolled(&h, cx, "ai-bin-save");
+    let (_, command) = scoped(h.commands.try_recv().expect("program path save"));
+    let Command::AiProviderSettings(settings) = command else {
+        panic!("program path must be a provider settings write");
+    };
+    assert_eq!(settings.bin.unwrap().to_string_lossy(), "/opt/codex");
+    assert!(settings.env.is_empty() && settings.app_server.is_none());
+
+    type_into(&h, cx, |view| view.ai_workspace_input.clone(), "/work/new");
+    click_scrolled(&h, cx, "ai-workspace-save");
+    let (_, command) = scoped(h.commands.try_recv().expect("workspace save"));
+    let Command::AiNodeSettings(settings) = command else {
+        panic!("Bot 运行目录 must be a node settings write");
+    };
+    assert_eq!(settings.roots.len(), 1);
+    assert_eq!(
+        settings.manager.unwrap().workspace.to_string_lossy(),
+        "/work/new"
+    );
+}
+
+#[gpui_kit::test]
+fn ai_advanced_environment_variable_and_app_server_saves(cx: &mut TestAppContext) {
+    let mut h = open_codex_advanced(cx);
+    type_into(&h, cx, |view| view.ai_env_input.clone(), "HTTPS_PROXY");
+    type_into(
+        &h,
+        cx,
+        |view| view.ai_env_value_input.clone(),
+        "http://proxy:8080",
+    );
+    click_scrolled(&h, cx, "ai-env-save");
+    let (_, command) = scoped(h.commands.try_recv().expect("environment save"));
+    let Command::AiProviderSettings(settings) = command else {
+        panic!("environment must be a provider settings write");
+    };
+    assert_eq!(
+        settings.env.get("HTTPS_PROXY"),
+        Some(&Some("http://proxy:8080".into()))
+    );
+
+    click_scrolled(&h, cx, "ai-app-server-system");
+    click_scrolled(&h, cx, "ai-app-server-save");
+    assert!(
+        h.commands.try_recv().is_err(),
+        "system mode without a socket path must not write"
+    );
+    type_into(
+        &h,
+        cx,
+        |view| view.ai_socket_input.clone(),
+        "/run/codex.sock",
+    );
+    click_scrolled(&h, cx, "ai-app-server-save");
+    let (_, command) = scoped(h.commands.try_recv().expect("app server save"));
+    let Command::AiProviderSettings(settings) = command else {
+        panic!("app server must be a provider settings write");
+    };
+    let server = settings.app_server.expect("app server change");
+    assert!(matches!(
+        server.mode,
+        vibeface_client::AppServerMode::System
+    ));
+    assert_eq!(server.socket.unwrap().to_string_lossy(), "/run/codex.sock");
+}
+
+#[test]
+fn cursor_credentials_cannot_be_set_as_environment() {
+    use crate::views::ai_settings::can_set_provider_environment;
+    use vibeface_client::Provider;
+    assert!(!can_set_provider_environment(
+        &Provider::Cursor,
+        "CURSOR_API_KEY"
+    ));
+    assert!(can_set_provider_environment(
+        &Provider::Cursor,
+        "HTTPS_PROXY"
+    ));
+    assert!(can_set_provider_environment(
+        &Provider::Codex,
+        "CURSOR_API_KEY"
+    ));
 }
