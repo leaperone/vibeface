@@ -84,6 +84,29 @@ fn provider_status_label(status: &str) -> &'static str {
     }
 }
 
+/// Mirrors `availability` (`packages/client/src/lib/node.ts`) for a provider that reports `off`:
+/// an external App Server is unverified, a missing program is 未安装, a required key that is not
+/// set or inherited needs setup, otherwise unverified.
+pub fn provider_availability(state: &AiProviderState) -> &str {
+    if state.status != "off" {
+        return &state.status;
+    }
+    if state.app_server_mode.as_deref() == Some("system") {
+        return "unverified";
+    }
+    if state.installed == Some(false) {
+        return "missing";
+    }
+    if state
+        .env
+        .iter()
+        .any(|row| row.required && !row.set && !row.inherited)
+    {
+        return "needs_setup";
+    }
+    "unverified"
+}
+
 fn provider_status_label_with_issue(status: &str, issue: Option<&str>) -> &'static str {
     match (status, issue) {
         ("needs_setup", Some("env_missing")) => "缺密钥",
@@ -178,6 +201,8 @@ pub struct AiModelChoice {
 pub struct AiProviderState {
     pub provider: String,
     pub status: String,
+    /// Whether the node found the provider program (`installed` on the status read).
+    pub installed: Option<bool>,
     pub issue: Option<String>,
     pub authentication: Option<String>,
     pub agent: bool,
@@ -276,6 +301,7 @@ impl AiSettingsState {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unverified")
                 .to_owned();
+            state.installed = value.get("installed").and_then(serde_json::Value::as_bool);
             state.issue = value
                 .get("issue")
                 .and_then(|issue| issue.get("code"))
@@ -834,7 +860,7 @@ impl Desktop {
                 "尚未检查"
             } else {
                 provider_status_label_with_issue(
-                    state.status.as_str(),
+                    provider_availability(&state),
                     state.issue.as_deref().or(state.authentication.as_deref()),
                 )
             };
@@ -969,7 +995,7 @@ impl Desktop {
                 .cloned()
                 .unwrap_or_default();
             let status = provider_status_label_with_issue(
-                state.status.as_str(),
+                provider_availability(&state),
                 state.issue.as_deref().or(state.authentication.as_deref()),
             );
             let panel = div()
@@ -1677,6 +1703,29 @@ mod tests {
                 .reasoning_effort,
             None
         );
+    }
+
+    #[test]
+    fn off_providers_follow_web_availability() {
+        use super::{AiEnvState, AiProviderState, provider_availability};
+        let mut state = AiProviderState {
+            status: "off".into(),
+            installed: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(provider_availability(&state), "missing");
+        state.installed = Some(true);
+        state.env = vec![AiEnvState {
+            name: "CODEX_API_KEY".into(),
+            required: true,
+            ..Default::default()
+        }];
+        assert_eq!(provider_availability(&state), "needs_setup");
+        state.env[0].inherited = true;
+        assert_eq!(provider_availability(&state), "unverified");
+        state.app_server_mode = Some("system".into());
+        state.installed = Some(false);
+        assert_eq!(provider_availability(&state), "unverified");
     }
 
     #[test]
