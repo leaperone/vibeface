@@ -28,15 +28,26 @@ export function notificationOpenings(storage: KeyValue, options: {
   let again = false
   let pending: Opening[] = []
   let completed: string[] = []
+  let pendingKeys = new Set<string>()
+  let completedSet = new Set<string>()
+  const rebuildPendingKeys = () => {
+    pendingKeys = new Set()
+    for (let i = 0; i < pending.length; i += 1) pendingKeys.add(pending[i].key)
+  }
   const prunePending = (items: Opening[]) => {
     const cutoff = now() - pendingTtlMs
-    return items.filter(item => item.receivedAt >= cutoff).slice(-maxPending)
+    const kept: Opening[] = []
+    for (let i = 0; i < items.length; i += 1) {
+      if (items[i].receivedAt >= cutoff) kept.push(items[i])
+    }
+    return kept.length > maxPending ? kept.slice(-maxPending) : kept
   }
   const persist = () => storage.setItem(storageKey, JSON.stringify({ pending, completed }))
   try {
     const saved: unknown = JSON.parse(storage.getItem(storageKey) ?? '{}')
     if (saved && typeof saved === 'object' && 'completed' in saved && Array.isArray(saved.completed)) {
       completed = saved.completed.filter((key): key is string => typeof key === 'string').slice(-1000)
+      completedSet = new Set(completed)
     }
     if (saved && typeof saved === 'object' && 'pending' in saved && Array.isArray(saved.pending)) {
       const loaded: Opening[] = []
@@ -55,6 +66,7 @@ export function notificationOpenings(storage: KeyValue, options: {
         loaded.push({ key: item.key, destination: target, receivedAt })
       }
       pending = prunePending(loaded)
+      rebuildPendingKeys()
       if (mutated || pending.length !== loaded.length) persist()
     }
   } catch { /* Malformed local state cannot supply a navigation target. */ }
@@ -65,7 +77,10 @@ export function notificationOpenings(storage: KeyValue, options: {
     try {
       const beforePrune = pending.length
       pending = prunePending(pending)
-      if (pending.length !== beforePrune) persist()
+      if (pending.length !== beforePrune) {
+        rebuildPendingKeys()
+        persist()
+      }
       for (const item of [...pending]) {
         const consumer = listener
         if (!consumer) break
@@ -73,8 +88,15 @@ export function notificationOpenings(storage: KeyValue, options: {
         try { consumed = await consumer(item.destination) } catch {}
         if (version !== epoch) break
         if (!consumed) continue
-        pending = pending.filter(candidate => candidate.key !== item.key)
-        completed = [...completed, item.key].slice(-1000)
+        const idx = pending.findIndex(candidate => candidate.key === item.key)
+        if (idx >= 0) pending.splice(idx, 1)
+        pendingKeys.delete(item.key)
+        completed.push(item.key)
+        completedSet.add(item.key)
+        if (completed.length > 1000) {
+          const evicted = completed.shift()
+          if (evicted !== undefined && !completed.includes(evicted)) completedSet.delete(evicted)
+        }
         persist()
       }
     } finally {
@@ -88,11 +110,18 @@ export function notificationOpenings(storage: KeyValue, options: {
       if (!target) return
       const beforePrune = pending.length
       pending = prunePending(pending)
-      if (completed.includes(key) || pending.some(item => item.key === key)) {
+      if (pending.length !== beforePrune) rebuildPendingKeys()
+      if (completedSet.has(key) || pendingKeys.has(key)) {
         if (pending.length !== beforePrune) persist()
         return
       }
-      pending = prunePending([...pending, { key, destination: target, receivedAt: now() }])
+      pending.push({ key, destination: target, receivedAt: now() })
+      if (pending.length > maxPending) {
+        pending = pending.slice(-maxPending)
+        rebuildPendingKeys()
+      } else {
+        pendingKeys.add(key)
+      }
       persist()
       void flush()
     },
@@ -102,6 +131,6 @@ export function notificationOpenings(storage: KeyValue, options: {
       return () => { if (listener === consumer) listener = null }
     },
     flush,
-    clear() { epoch++; listener = null; pending = []; completed = []; persist() },
+    clear() { epoch++; listener = null; pending = []; completed = []; pendingKeys.clear(); completedSet.clear(); persist() },
   }
 }
