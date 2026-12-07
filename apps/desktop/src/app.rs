@@ -172,7 +172,6 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reset_ai_detail_inputs(window, cx);
         let name = crate::views::ai_settings::provider_name(provider);
         let Some(state) = self
             .ai_settings
@@ -912,6 +911,7 @@ impl Desktop {
                 cx.notify();
             }
             Event::Detail(rows) => self.detail = rows,
+            Event::AiRolesRead(roles) => self.ai_settings.apply_roles(roles),
             Event::AiSettingsRead(settings) => {
                 self.sync_ai_backup_inputs(&settings, window, cx);
                 self.ai_settings.reconcile(settings);
@@ -920,8 +920,13 @@ impl Desktop {
                 self.notice_is_error = false;
             }
             Event::AiToolOpened { provider, advanced } => {
-                self.seed_ai_tool_inputs(&provider, window, cx);
-                self.ai_settings.select_tool(provider, advanced);
+                let selected = self.ai_settings.selected_tool.as_ref().is_some_and(|tool| {
+                    tool.provider == crate::views::ai_settings::provider_name(&provider)
+                        && tool.advanced == advanced
+                });
+                if selected {
+                    self.seed_ai_tool_inputs(&provider, window, cx);
+                }
                 self.pending_action = false;
             }
             Event::AiToolClosed => {
@@ -936,6 +941,7 @@ impl Desktop {
             } => {
                 self.ai_settings
                     .apply_provider_read(provider, probe, &value);
+                self.ai_settings.recompute_multi_tool();
             }
             Event::Logs { records, query } => {
                 self.log_view.apply_loaded(records, query);
@@ -2935,7 +2941,7 @@ impl Render for Desktop {
                     Command::ResolveWork { .. } => "仅记录你已经核实的结果，不重新执行工作。".into(),
                     Command::ConfirmIdentityBackup(_) => "请确认新恢复文件已保存，并核对显示的路径与摘要。".into(),
                     Command::DeliveryConfirm(_) => "按已显示的文件、费用与截止时间确认。结果未知时先查询原订单。".into(),
-                    Command::AiSimplify => "切回单 AI？保留当前主力，关闭其余执行与备用模型".into(),
+                    Command::AiSimplify => "保留主力 AI，关闭其余执行与备用？".into(),
                     _ => "请确认此操作。删除或撤销可能无法恢复。".into(),
                 };
                 main =

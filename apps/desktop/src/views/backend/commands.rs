@@ -1,7 +1,218 @@
 use super::*;
 use std::{future::Future, pin::Pin};
 
+fn provider_supports_execution(provider: &Value) -> bool {
+    provider
+        .get("supports")
+        .and_then(Value::as_array)
+        .is_some_and(|supports| supports.iter().any(|role| role == "execution"))
+}
+
+fn provider_has_execution_role(provider: &Value) -> bool {
+    provider
+        .get("roles")
+        .and_then(Value::as_array)
+        .is_some_and(|roles| roles.iter().any(|role| role == "execution"))
+}
+
+fn provider_change(
+    provider: Provider,
+    bot: Option<bool>,
+    execution: Option<bool>,
+) -> vibeface_client::ProviderSettings {
+    vibeface_client::ProviderSettings {
+        provider,
+        bot,
+        execution,
+        execution_model: None,
+        bin: None,
+        app_server: None,
+        opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep,
+        connect_local: false,
+        env: BTreeMap::new(),
+    }
+}
+
+/// Whether a node settings read shows the primary switch applied: the manager runs `target` and
+/// no provider the plan turned off still holds the execution role.
+/// Each provider's bot and execution roles from a node settings response, keyed like
+/// `AiSettingsState::providers` (display name), so the screen never shows stale roles.
+fn ai_roles_from_response(current: &Value) -> Vec<(String, bool, bool)> {
+    current
+        .get("providers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let provider: Provider = serde_json::from_value(row.get("provider")?.clone()).ok()?;
+            let roles = row.get("roles").and_then(Value::as_array);
+            let has = |role: &str| roles.is_some_and(|roles| roles.iter().any(|item| item == role));
+            Some((
+                crate::views::ai_settings::provider_name(&provider).to_owned(),
+                has("agent"),
+                has("execution"),
+            ))
+        })
+        .collect()
+}
+
+fn ai_primary_applied(current: &Value, target: &Provider, cleared: &[Provider]) -> bool {
+    let Ok(target_value) = serde_json::to_value(target) else {
+        return false;
+    };
+    let manager_matches = current
+        .get("settings")
+        .and_then(|settings| settings.get("manager"))
+        .and_then(|manager| manager.get("provider"))
+        == Some(&target_value);
+    let providers = current
+        .get("providers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    manager_matches
+        && cleared.iter().all(|provider| {
+            let Ok(id) = serde_json::to_value(provider) else {
+                return false;
+            };
+            !providers
+                .iter()
+                .any(|row| row.get("provider") == Some(&id) && provider_has_execution_role(row))
+        })
+}
+
+fn ai_primary_plan(
+    current: &Value,
+    target: &Provider,
+) -> Result<Vec<vibeface_client::ProviderSettings>> {
+    let settings = current.get("settings").context("设备响应缺少 Node 设置")?;
+    let providers = current
+        .get("providers")
+        .and_then(Value::as_array)
+        .context("设备响应缺少 AI 提供方")?;
+    let target_value = serde_json::to_value(target)?;
+    let target_row = providers
+        .iter()
+        .find(|provider| provider.get("provider") == Some(&target_value))
+        .context("目标 AI 提供方状态缺失")?;
+    let supports_execution = provider_supports_execution(target_row);
+    let manager = settings.get("manager").filter(|value| !value.is_null());
+    let previous = manager.and_then(|value| value.get("provider")).cloned();
+    let execution_providers: Vec<&Value> = providers
+        .iter()
+        .filter(|provider| provider_has_execution_role(provider))
+        .collect();
+    let multi_tool = manager.is_some_and(|manager| {
+        manager
+            .get("backup")
+            .and_then(|backup| backup.get("candidates"))
+            .and_then(Value::as_array)
+            .is_some_and(|candidates| !candidates.is_empty())
+            || execution_providers.len() > 1
+            || {
+                let manager_provider = manager.get("provider");
+                let expects_execution = providers
+                    .iter()
+                    .find(|provider| provider.get("provider") == manager_provider)
+                    .is_none_or(provider_supports_execution);
+                if expects_execution {
+                    execution_providers.len() != 1
+                        || execution_providers[0].get("provider") != manager_provider
+                } else {
+                    !execution_providers.is_empty()
+                }
+            }
+    }) || manager.is_none() && !execution_providers.is_empty();
+    let first = manager.is_none()
+        && settings
+            .get("roots")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && !providers.iter().any(provider_has_execution_role);
+    let mut plan = vec![provider_change(
+        target.clone(),
+        Some(true),
+        (supports_execution && (!multi_tool || first)).then_some(true),
+    )];
+    if !multi_tool
+        && let Some(previous) = previous
+        && previous != target_value
+        && let Some(previous_row) = providers
+            .iter()
+            .find(|provider| provider.get("provider") == Some(&previous))
+        && provider_has_execution_role(previous_row)
+    {
+        let previous = serde_json::from_value(previous)?;
+        plan.push(provider_change(previous, None, Some(false)));
+    }
+    Ok(plan)
+}
+
+fn ai_settings_from_response(current: &Value) -> Result<vibeface_client::NodeSettings> {
+    serde_json::from_value(
+        current
+            .get("settings")
+            .cloned()
+            .context("设备响应缺少 Node 设置")?,
+    )
+    .context("设备响应格式无效")
+}
+
+fn ai_backup_remove_plan(
+    current: &Value,
+    index: usize,
+) -> Result<Option<vibeface_client::NodeSettings>> {
+    let settings = ai_settings_from_response(current)?;
+    let Some(mut manager) = settings.manager.clone() else {
+        return Ok(None);
+    };
+    if index >= manager.backup.candidates.len() {
+        return Ok(None);
+    }
+    manager.backup.candidates.remove(index);
+    if manager.backup.candidates.is_empty() {
+        manager.backup.automatic = false;
+    }
+    crate::views::ai_settings::validate_backup_policy(&manager.backup)
+        .map_err(anyhow::Error::msg)?;
+    Ok(Some(vibeface_client::NodeSettings {
+        roots: settings.roots,
+        manager: Some(manager),
+    }))
+}
+
+fn ai_roots_remove_plan(
+    current: &Value,
+    index: usize,
+) -> Result<Option<vibeface_client::NodeSettings>> {
+    let settings = ai_settings_from_response(current)?;
+    if index >= settings.roots.len() {
+        return Ok(None);
+    }
+    let mut roots = settings.roots;
+    roots.remove(index);
+    Ok(Some(vibeface_client::NodeSettings {
+        roots,
+        manager: settings.manager,
+    }))
+}
+
 impl Backend {
+    /// Re-read node settings and hand roles and settings to the AI settings screen. Errors are
+    /// ignored: the screen keeps its last read and the user can 重新读取.
+    pub(crate) async fn reread_ai_settings(&mut self) {
+        let Ok(value) = self.read_node(ReadRequest::NodeSettings).await else {
+            return;
+        };
+        let Ok(settings) = ai_settings_from_response(&value) else {
+            return;
+        };
+        let _ = self
+            .emit(Event::AiRolesRead(ai_roles_from_response(&value)))
+            .await;
+        let _ = self.emit(Event::AiSettingsRead(settings)).await;
+    }
+
     pub(super) async fn run(&mut self, command: Command) -> Result<()> {
         #[cfg(test)]
         Self::test_phase("run-enter");
@@ -1351,10 +1562,14 @@ impl Backend {
                 Ok(())
             }),
             Command::AiReadSettings => Box::pin(async move {
+                self.ai_settings_open = true;
                 let value = self.read_node(ReadRequest::NodeSettings).await?;
                 if let Some(settings) = value.get("settings") {
                     let parsed: vibeface_client::NodeSettings =
                         serde_json::from_value(settings.clone()).context("设备响应格式无效")?;
+                    let _ = self
+                        .emit(Event::AiRolesRead(ai_roles_from_response(&value)))
+                        .await;
                     let _ = self.emit(Event::AiSettingsRead(parsed)).await;
                 }
                 for provider in [
@@ -1473,6 +1688,46 @@ impl Backend {
                 self.submit(Action::ProviderSettings(settings)).await?;
                 Ok(())
             }),
+            Command::AiSetPrimary(target) => Box::pin(async move {
+                let current = self.read_node(ReadRequest::NodeSettings).await?;
+                let plan = ai_primary_plan(&current, &target)?;
+                // Providers whose execution the plan turns off (the previous primary).
+                let previous_execution: Vec<Provider> = plan
+                    .iter()
+                    .filter(|change| change.execution == Some(false))
+                    .map(|change| change.provider.clone())
+                    .collect();
+                for settings in plan {
+                    if let Err(error) = self.submit(Action::ProviderSettings(settings)).await {
+                        if let Ok(value) = self.read_node(ReadRequest::NodeSettings).await
+                            && let Ok(settings) = ai_settings_from_response(&value)
+                        {
+                            let _ = self
+                                .emit(Event::AiRolesRead(ai_roles_from_response(&value)))
+                                .await;
+                            let _ = self.emit(Event::AiSettingsRead(settings)).await;
+                        }
+                        return Err(error);
+                    }
+                }
+                // Writes are acknowledged at entry and applied asynchronously, so an immediate
+                // read can still show the old primary. Re-read until the node reports the
+                // planned state (bounded), then show whatever it reports.
+                let mut value = self.read_node(ReadRequest::NodeSettings).await?;
+                for _ in 0..30 {
+                    if ai_primary_applied(&value, &target, &previous_execution) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    value = self.read_node(ReadRequest::NodeSettings).await?;
+                }
+                let settings = ai_settings_from_response(&value)?;
+                let _ = self
+                    .emit(Event::AiRolesRead(ai_roles_from_response(&value)))
+                    .await;
+                let _ = self.emit(Event::AiSettingsRead(settings)).await;
+                Ok(())
+            }),
             Command::AiRootAdd(path) => Box::pin(async move {
                 let current = self.read_node(ReadRequest::NodeSettings).await?;
                 let mut roots: Vec<PathBuf> = serde_json::from_value(
@@ -1501,28 +1756,16 @@ impl Backend {
             }),
             Command::AiRootsRemove(index) => Box::pin(async move {
                 let current = self.read_node(ReadRequest::NodeSettings).await?;
-                let mut roots: Vec<PathBuf> = serde_json::from_value(
-                    current
-                        .get("settings")
-                        .and_then(|v| v.get("roots"))
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::json!([])),
-                )?;
-                if index < roots.len() {
-                    roots.remove(index);
-                }
-                let manager = current
-                    .get("settings")
-                    .and_then(|v| v.get("manager"))
-                    .cloned()
-                    .filter(|v| !v.is_null())
-                    .map(serde_json::from_value)
-                    .transpose()?;
-                self.submit(Action::NodeSettings(vibeface_client::NodeSettings {
-                    roots,
-                    manager,
-                }))
-                .await?;
+                let Some(settings) = ai_roots_remove_plan(&current, index)? else {
+                    if let Ok(settings) = ai_settings_from_response(&current) {
+                        let _ = self
+                            .emit(Event::AiRolesRead(ai_roles_from_response(&current)))
+                            .await;
+                        let _ = self.emit(Event::AiSettingsRead(settings)).await;
+                    }
+                    return Ok(());
+                };
+                self.submit(Action::NodeSettings(settings)).await?;
                 Ok(())
             }),
             Command::AiBackupSave(candidate) => Box::pin(async move {
@@ -1554,8 +1797,31 @@ impl Backend {
                 if let Some(settings) = value.get("settings") {
                     let parsed: vibeface_client::NodeSettings =
                         serde_json::from_value(settings.clone()).context("设备响应格式无效")?;
+                    let _ = self
+                        .emit(Event::AiRolesRead(ai_roles_from_response(&value)))
+                        .await;
                     let _ = self.emit(Event::AiSettingsRead(parsed)).await;
                 }
+                Ok(())
+            }),
+            Command::AiBackupRemove(index) => Box::pin(async move {
+                let current = self.read_node(ReadRequest::NodeSettings).await?;
+                let Some(settings) = ai_backup_remove_plan(&current, index)? else {
+                    if let Ok(settings) = ai_settings_from_response(&current) {
+                        let _ = self
+                            .emit(Event::AiRolesRead(ai_roles_from_response(&current)))
+                            .await;
+                        let _ = self.emit(Event::AiSettingsRead(settings)).await;
+                    }
+                    return Ok(());
+                };
+                self.submit(Action::NodeSettings(settings)).await?;
+                let value = self.read_node(ReadRequest::NodeSettings).await?;
+                let settings = ai_settings_from_response(&value)?;
+                let _ = self
+                    .emit(Event::AiRolesRead(ai_roles_from_response(&value)))
+                    .await;
+                let _ = self.emit(Event::AiSettingsRead(settings)).await;
                 Ok(())
             }),
             Command::AiOpenTool { provider, advanced } => Box::pin(async move {
@@ -1928,5 +2194,87 @@ impl Backend {
             }),
             Command::Scoped { .. } => Box::pin(async move { anyhow::bail!("操作封装无效") }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Value {
+        serde_json::json!({
+            "settings": {"roots": ["/work"], "manager": {
+                "provider": "codex", "workspace": "/work", "model": "m",
+                "reasoning_effort": null,
+                "backup": {"automatic": true, "candidates": [{"provider": "codex", "model": "b", "reasoning_effort": null}]}
+            }},
+            "providers": [
+                {"provider": "codex", "supports": ["execution"], "roles": ["agent", "execution"]},
+                {"provider": "claude", "supports": ["execution"], "roles": []}
+            ]
+        })
+    }
+
+    #[test]
+    fn primary_plan_targets_bot_and_respects_multi_tool_roles() {
+        let plan = ai_primary_plan(&sample(), &Provider::Claude).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert!(matches!(plan[0].provider, Provider::Claude));
+        assert_eq!(plan[0].bot, Some(true));
+        assert_eq!(plan[0].execution, None);
+    }
+
+    #[test]
+    fn backup_remove_plan_clears_automatic_for_last_candidate() {
+        let mut current = sample();
+        current["settings"]["manager"]["backup"]["candidates"] = serde_json::json!([
+            {"provider": "codex", "model": "b", "reasoning_effort": null}
+        ]);
+        let next = ai_backup_remove_plan(&current, 0).unwrap().unwrap();
+        assert!(!next.manager.unwrap().backup.automatic);
+        assert!(ai_backup_remove_plan(&current, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn roots_remove_plan_rejects_out_of_range() {
+        assert!(ai_roots_remove_plan(&sample(), 1).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod ai_primary_applied_tests {
+    use super::ai_primary_applied;
+    use serde_json::json;
+    use vibeface_client::Provider;
+
+    #[test]
+    fn waits_for_the_new_primary_and_the_cleared_execution_role() {
+        let stale = json!({
+            "settings": {"roots": [], "manager": {"provider": "codex"}},
+            "providers": [{"provider": "codex", "roles": ["agent", "execution"]}]
+        });
+        assert!(!ai_primary_applied(
+            &stale,
+            &Provider::Claude,
+            &[Provider::Codex]
+        ));
+        let half = json!({
+            "settings": {"roots": [], "manager": {"provider": "claude"}},
+            "providers": [{"provider": "codex", "roles": ["execution"]}]
+        });
+        assert!(!ai_primary_applied(
+            &half,
+            &Provider::Claude,
+            &[Provider::Codex]
+        ));
+        let done = json!({
+            "settings": {"roots": [], "manager": {"provider": "claude"}},
+            "providers": [{"provider": "codex", "roles": []}, {"provider": "claude", "roles": ["agent", "execution"]}]
+        });
+        assert!(ai_primary_applied(
+            &done,
+            &Provider::Claude,
+            &[Provider::Codex]
+        ));
     }
 }

@@ -252,9 +252,11 @@ pub enum Command {
     AiNodeSettings(vibeface_client::NodeSettings),
     AiReadSettings,
     AiProviderSettings(vibeface_client::ProviderSettings),
+    AiSetPrimary(Provider),
     AiRootAdd(PathBuf),
     AiRootsRemove(usize),
     AiBackupSave(vibeface_client::BackupModel),
+    AiBackupRemove(usize),
     AiOpenTool {
         provider: Provider,
         advanced: bool,
@@ -311,6 +313,8 @@ pub enum Event {
     Error(String),
     Detail(Vec<(String, String)>),
     AiSettingsRead(vibeface_client::NodeSettings),
+    /// (provider display name, bot role, execution role) from the same node settings read.
+    AiRolesRead(Vec<(String, bool, bool)>),
     AiToolOpened {
         provider: Provider,
         advanced: bool,
@@ -429,6 +433,9 @@ pub struct Backend {
     retired_clients: BTreeMap<String, ProfileClient>,
     active_record: ActiveRecord,
     last_record_read: tokio::time::Instant,
+    /// Set once the AI settings screen has read node settings; accepted operations then re-read
+    /// them so the screen follows writes the node applies after their entry receipt.
+    pub(crate) ai_settings_open: bool,
     form_id: Option<String>,
     form_owner: Option<String>,
     reconnect: Option<ReconnectTarget>,
@@ -501,6 +508,7 @@ impl Backend {
                 retired_clients: BTreeMap::new(),
                 active_record: ActiveRecord::None,
                 last_record_read: tokio::time::Instant::now(),
+                ai_settings_open: false,
                 form_id: None,
                 form_owner: None,
                 reconnect: None,
@@ -701,6 +709,11 @@ impl Backend {
                             "原操作已保存，工作区重新读取失败：{error}"
                         )))
                         .await;
+                }
+                if self.ai_settings_open
+                    && matches!(operation.state, vibeface_client::OperationState::Accepted)
+                {
+                    self.reread_ai_settings().await;
                 }
                 if (completed.delivery
                     || !self.state.delivery.orders.is_empty()
@@ -1158,9 +1171,11 @@ impl Command {
                 | Self::AiNodeSettings(_)
                 | Self::AiReadSettings
                 | Self::AiProviderSettings(_)
+                | Self::AiSetPrimary(_)
                 | Self::AiRootAdd(_)
                 | Self::AiRootsRemove(_)
                 | Self::AiBackupSave(_)
+                | Self::AiBackupRemove(_)
                 | Self::AiSimplify
                 | Self::AiDisable
                 | Self::AiTestCodexAppServer

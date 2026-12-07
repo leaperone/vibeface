@@ -2624,6 +2624,27 @@ fn ai_settings_model_execution_and_detail_controls_send_expected_commands(cx: &m
         }
     ));
     assert!(h.commands.try_recv().is_err());
+    h.window
+        .update(cx, |_, window, cx| {
+            h.view.update(cx, |view, cx| {
+                view.ai_secret_inputs[0].update(cx, |input, cx| {
+                    input.set_value("stale-codex-secret", window, cx)
+                });
+            });
+        })
+        .unwrap();
+    click(&h, cx, "ai-provider-claude-code-detail");
+    let (_, command) = scoped(h.commands.try_recv().expect("second AI provider detail"));
+    assert!(matches!(
+        command,
+        Command::AiOpenTool {
+            provider: Provider::Claude,
+            advanced: false,
+        }
+    ));
+    h.view.read_with(cx, |view, cx| {
+        assert_eq!(view.ai_secret_inputs[0].read(cx).value(), "")
+    });
     h.view.update(cx, |view, cx| {
         view.ai_settings.select_tool(Provider::Codex, false);
         cx.notify();
@@ -3031,17 +3052,10 @@ fn ai_primary_switch_keeps_roots_and_bot_run_directory(cx: &mut TestAppContext) 
     });
     click_scrolled(&h, cx, "ai-primary-Claude Code");
     let (_, command) = scoped(h.commands.try_recv().expect("primary switch"));
-    let Command::AiNodeSettings(settings) = command else {
-        panic!("primary switch must be a node settings write");
+    let Command::AiSetPrimary(provider) = command else {
+        panic!("primary switch must use the backend primary command");
     };
-    assert_eq!(settings.roots.len(), 1, "allowed folders must be preserved");
-    let manager = settings.manager.expect("manager");
-    assert!(matches!(
-        manager.provider,
-        vibeface_client::Provider::Claude
-    ));
-    assert_eq!(manager.workspace.to_string_lossy(), "/work/old");
-    assert!(manager.model.is_empty());
+    assert!(matches!(provider, vibeface_client::Provider::Claude));
 
     click_scrolled(&h, cx, "ai-primary-Codex");
     assert!(
