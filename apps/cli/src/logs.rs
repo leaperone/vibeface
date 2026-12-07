@@ -16,7 +16,7 @@ const MAX_LOG_RECORD: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
-enum LogLevel {
+pub(super) enum LogLevel {
     Trace,
     Debug,
     Info,
@@ -89,6 +89,9 @@ pub(super) struct Logs {
     /// Work ID.
     #[arg(long)]
     work: Option<String>,
+    /// Turn trigger, such as message:<id>.
+    #[arg(long)]
+    trigger: Option<String>,
     /// Keep records containing this text.
     #[arg(long)]
     grep: Option<String>,
@@ -117,20 +120,22 @@ pub(super) async fn log_record(options: LogRecord) -> Result<()> {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct LogValue {
-    ts_ms: i64,
-    level: LogLevel,
+pub(super) struct LogValue {
+    pub(super) ts_ms: i64,
+    pub(super) level: LogLevel,
     source: LogSource,
-    event: String,
+    pub(super) event: String,
     message: String,
     #[serde(default)]
-    conversation_id: Option<String>,
+    pub(super) conversation_id: Option<String>,
     #[serde(default)]
     work_id: Option<String>,
     #[serde(default)]
+    pub(super) trigger: Option<String>,
+    #[serde(default)]
     thread_id: Option<String>,
     #[serde(default)]
-    fields: serde_json::Map<String, Value>,
+    pub(super) fields: serde_json::Map<String, Value>,
 }
 
 fn log_matches(record: &LogValue, options: &Logs, since: Option<i64>) -> bool {
@@ -142,6 +147,7 @@ fn log_matches(record: &LogValue, options: &Logs, since: Option<i64>) -> bool {
         && (options.source.is_empty() || options.source.contains(&record.source))
         && same(&options.conversation, &record.conversation_id)
         && same(&options.work, &record.work_id)
+        && same(&options.trigger, &record.trigger)
         && options.grep.as_deref().is_none_or(|needle| {
             let needle = needle.to_lowercase();
             [
@@ -149,6 +155,7 @@ fn log_matches(record: &LogValue, options: &Logs, since: Option<i64>) -> bool {
                 Some(&record.event),
                 record.conversation_id.as_ref(),
                 record.work_id.as_ref(),
+                record.trigger.as_ref(),
                 record.thread_id.as_ref(),
             ]
             .into_iter()
@@ -182,23 +189,14 @@ pub(super) async fn logs(options: Logs) -> Result<()> {
         Ok(())
     };
     let mut records = std::collections::VecDeque::new();
-    for path in log_files(&options.data_dir) {
-        let file = fs::File::open(path)?;
-        for line in std::io::BufReader::new(file).split(b'\n') {
-            let line = line?;
-            if line.len() > MAX_LOG_RECORD {
-                continue;
-            }
-            if let Ok(record) = serde_json::from_slice::<LogValue>(&line)
-                && log_matches(&record, &options, since)
-            {
-                records.push_back(record);
-                if records.len() > options.limit.max(1) {
-                    records.pop_front();
-                }
+    each_record(&options.data_dir, |record| {
+        if log_matches(&record, &options, since) {
+            records.push_back(record);
+            if records.len() > options.limit.max(1) {
+                records.pop_front();
             }
         }
-    }
+    })?;
     for record in &records {
         print(record)?;
     }
@@ -237,6 +235,26 @@ pub(super) async fn logs(options: Logs) -> Result<()> {
     }
 }
 
+/// Every parseable record of `node.log` and its rotated files, oldest file first.
+pub(super) fn each_record(dir: &Path, mut visit: impl FnMut(LogValue)) -> Result<()> {
+    for path in log_files(dir) {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for line in std::io::BufReader::new(file).split(b'\n') {
+            let line = line?;
+            if line.len() <= MAX_LOG_RECORD
+                && let Ok(record) = serde_json::from_slice::<LogValue>(&line)
+            {
+                visit(record);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn log_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for index in (1..=4).rev() {
@@ -262,6 +280,7 @@ fn log_line(record: &LogValue) -> String {
         ("conversation", &record.conversation_id),
         ("work", &record.work_id),
         ("thread", &record.thread_id),
+        ("trigger", &record.trigger),
     ] {
         if let Some(id) = id {
             line.push_str(&format!(" {name}={id}"));
@@ -294,7 +313,7 @@ fn utc_time(ms: i64) -> String {
     )
 }
 
-fn since_ms(text: &str) -> Result<i64> {
+pub(super) fn since_ms(text: &str) -> Result<i64> {
     let trimmed = text.trim();
     let number_end = trimmed.trim_end_matches(char::is_alphabetic).len();
     let (number, unit) = trimmed.split_at(number_end);
@@ -324,6 +343,7 @@ mod tests {
             source: Vec::new(),
             conversation: None,
             work: None,
+            trigger: None,
             grep: None,
             limit: 200,
             follow: false,
@@ -351,6 +371,7 @@ mod tests {
             message: "Hello world".into(),
             conversation_id: Some("conversation-1".into()),
             work_id: Some("work-1".into()),
+            trigger: None,
             thread_id: None,
             fields: serde_json::Map::from_iter([(String::from("attempt"), Value::from(2))]),
         };
@@ -364,5 +385,30 @@ mod tests {
             log_line(&record),
             "1970-01-01T00:00:00.000Z ERROR cli    request Hello world conversation=conversation-1 work=work-1 {\"attempt\":2}"
         );
+    }
+
+    #[test]
+    fn grep_matches_trigger_and_each_record_skips_missing_files() {
+        let record = LogValue {
+            ts_ms: 0,
+            level: LogLevel::Info,
+            source: LogSource::Node,
+            event: "agent.turn.started".into(),
+            message: "started".into(),
+            conversation_id: None,
+            work_id: None,
+            trigger: Some("message:m-42".into()),
+            thread_id: None,
+            fields: serde_json::Map::new(),
+        };
+        let mut filters = options();
+        filters.grep = Some("M-42".into());
+        assert!(log_matches(&record, &filters, None));
+
+        let missing =
+            std::env::temp_dir().join(format!("vibeface-missing-{}", uuid::Uuid::new_v4()));
+        let mut seen = 0;
+        each_record(&missing, |_| seen += 1).unwrap();
+        assert_eq!(seen, 0);
     }
 }

@@ -89,11 +89,12 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 | `event` | 事件名，例如 `work.dispatched` |
 | `message` | 说明 |
 | `conversation_id`、`work_id`、`thread_id` | 知道时才有 |
+| `trigger` | 一轮回复的触发编号，例如 `message:<消息 ID>`。调度领取这一轮之后记的日志都带它，包括 Provider 各阶段的耗时；领取之前的准备日志不带 |
 | `fields` | 其余字段 |
 
 默认级别是 Vibeface 的 info 和依赖库的 warn；启动 Node 和 `update` 之外的命令不显示依赖库日志。iroh 的连接处理（`iroh::protocol`）和 gossip 网络层（`iroh_gossip::net`，含拨号、发送队列满和解码失败，`iroh_gossip::net::util` 除外）只记 error：陌生设备握手失败、对端不在线都属常态，对端和邻居的上下线看 `peer.*` 与 `mesh.*`，Vibeface 自己处理连入连接时出的错记为 `net.accept_failed`。可用 `RUST_LOG` 环境变量调整，例如 `RUST_LOG=warn,vibeface=debug`；要看回这两类握手告警，用 `RUST_LOG=warn,vibeface=info,vibeface_bridge=info`。前台在终端运行时日志同时以文本打印到终端。`node.log` 写到 8 MiB 时改名为 `node.log.1`，旧文件依次后移，共保留 5 个。
 
-重复的记录会合并。来源、级别、事件、说明、三个 ID 和 `fields` 都相同的记录，60 秒内再次出现时不再逐条写入；只在状态变化时记的 `peer.online`、`peer.offline`、`mesh.neighbor_up`、`mesh.neighbor_down`、`sync.write_state`、`work.state` 和健康检查的 `*.stalled`、`*.unresponsive`、`*.recovered` 不合并，每次变化都立即写入。窗口结束时补一条同样的记录，`fields` 多出三项：
+重复的记录会合并。来源、级别、事件、说明、四个 ID（含 `trigger`）和 `fields` 都相同的记录，60 秒内再次出现时不再逐条写入；只在状态变化时记的 `peer.online`、`peer.offline`、`mesh.neighbor_up`、`mesh.neighbor_down`、`sync.write_state`、`work.state` 和健康检查的 `*.stalled`、`*.unresponsive`、`*.recovered` 不合并，每次变化都立即写入。窗口结束时补一条同样的记录，`fields` 多出三项：
 
 | 字段 | 含义 |
 |---|---|
@@ -115,7 +116,8 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 
 查看日志：
 
-- 命令行：`vibeface logs` 读本机数据目录，支持 `--since 30m`、`--level warn`、`--source web` 或 `--source mobile`（可重复）、`--conversation`、`--work`、`--grep`、`--limit`、`--json` 和 `-f` 持续跟踪；
+- 命令行：`vibeface logs` 读本机数据目录，支持 `--since 30m`、`--level warn`、`--source web` 或 `--source mobile`（可重复）、`--conversation`、`--work`、`--trigger`、`--grep`、`--limit`、`--json` 和 `-f` 持续跟踪；
+- 命令行：`vibeface trace <触发编号或消息 ID>` 按时间列出这一轮的全部记录，每行带距开头和距上一条的毫秒数，最后给出状态、排队、执行、总耗时、首次输出时间和最慢的 Provider 阶段；还没结束时给出最后一条记录和它距现在多久，用来看卡在哪一步。不带参数时汇总 `--since`（默认 24 小时）内的回合：排队、首次输出、执行和总耗时的 p50、p90 和最大值，按 p90 从高到低排列的各 Provider 阶段耗时，最慢的 5 轮，以及开始后超过 1 分钟没有新记录且未结束的回合。`--json` 输出同样的内容；
 - 网页：**设置**的**问题排查**里点**日志**，可按级别、来源和关键词筛选，展开一条后能复制它、整个会话或整个任务的全部记录。管理设备和本机会话可以查看。
 
 作为后台服务运行时，标准错误不是终端，日志只写 `node.log`。macOS 的 `service.stderr.log` 和 Linux 用户 journal 里只剩崩溃输出。更新器的完整输出在 `update.stdout.log` 和 `update.stderr.log`，Node 在运行时结果另记入 `node.log`。
@@ -130,6 +132,11 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 | `node.stopping`、`node.stopped` | Node 开始停止和停止完成。`reason` 是 `stop_requested`（收到停止信号）、`parent_closed`（桌面 App 退出）、`rejoin`、`api` 或 `maintenance`，出错停止时为 error 级并带 `error`。有 `node.started` 却没有 `node.stopped`，说明进程被强制结束或崩溃 |
 | `input.accepted`、`input.rejected` | 收下或拒收一条发来的消息，带 `conversation_id`、`message_id`；收下时 `state` 是排队结果，拒收时 `code` 和 `error` 是原因 |
 | `input.admitted` | 当时没排上队的消息重试后排上了 |
+| `user.action` | 网页、手机、桌面 App 或命令行发来的一次写操作（只读请求、轮询和尚未加入网络的设备发来的加入请求不记）：`method` 是请求名，`command` 是工作区命令的类型（如 `create_task`、`control_task`、`post_channel_message`），`device` 是发起设备，`operator` 表示经本机维护 socket，`outcome` 是 `ok` 或 `error`（带 `error`），`duration_ms` 是 Node 处理耗时。不记参数和消息正文 |
+| `agent.turn.started` | 调度领取一个作业后协调 Agent 一轮开始执行，带 `attempt`、`provider`，`queued_ms` 是从消息收下到这次开始的时间，重试或额度用完后重新领取时包含之前的尝试和等待 |
+| `agent.turn.first_output` | 这一轮第一次有文字输出，`elapsed_ms` 从开始执行算起 |
+| `agent.turn.finished`、`agent.turn.held` | 一轮结束（带 `state`，没回复时带 `failure`）或因当天额度用完留在队列，`duration_ms` 是执行耗时，`total_ms` 是从消息收下算起的总耗时 |
+| `provider.stage.finished` | Provider 的一个阶段（`stage`，如启动、开会话、执行）结束，`elapsed_ms` 是这一阶段的耗时 |
 | `input.delivered` | 另一台 Node（`origin`）转来的消息或任务结果已排队，`trigger` 是它的触发编号 |
 | `schedule.fired` | 定时任务到点，已排队 |
 | `triage.queued` | 收到一条会话动态，等协调 Agent 分诊，带 `provider`、`kind`、`origin` 和 `thread_id` |
@@ -148,7 +155,6 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 | `work.dispatched`、`work.dispatch_rejected` | 工作被接纳或派发被拒绝，带 `work_id` 和原因 |
 | `work.turn_started`、`work.start_failed`、`work.start_unknown` | Codex 回合开始、被拒绝或结果未知 |
 | `work.state` | 工作状态变化，结束时带 `outcome` |
-| `agent.turn.started`、`agent.turn.finished` | 调度领取一个作业后协调 Agent 一轮开始（带 `trigger`、`attempt`、`provider`），和这轮的结果（`state`，没回复时带 `failure`） |
 | `agent.tool`、`agent.tool_failed` | 协调 Agent 调用的工具 |
 | `codex.call`、`codex.call_failed` | Agent 经命令行向 Codex App Server 发的请求 |
 | `codex.app_server.stderr` | Codex App Server 的标准错误 |

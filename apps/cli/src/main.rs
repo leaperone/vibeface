@@ -30,6 +30,7 @@ mod logs;
 mod manage;
 mod service;
 mod terminal;
+mod trace;
 mod triage;
 mod tui;
 mod update;
@@ -149,6 +150,8 @@ enum Action {
     Log(logs::LogRecord),
     /// Read or follow structured Node logs.
     Logs(logs::Logs),
+    /// Trace a turn and summarize bottlenecks.
+    Trace(trace::Trace),
 }
 
 #[derive(Args)]
@@ -905,6 +908,7 @@ async fn run_cli() -> Result<()> {
         }
         Some(Action::Log(options)) => logs::log_record(options).await,
         Some(Action::Logs(options)) => logs::logs(options).await,
+        Some(Action::Trace(options)) => trace::trace(options).await,
         Some(Action::Service(options)) => crate::service::run(options).await,
         Some(Action::Update(options)) => crate::update::run(options).await,
         Some(Action::DesktopNode(options)) => crate::desktop_node::run(options).await,

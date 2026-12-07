@@ -139,6 +139,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub fields: Map<String, Value>,
@@ -155,6 +157,7 @@ impl Record {
             message,
             conversation_id,
             work_id,
+            trigger,
             thread_id,
             fields,
         } = self;
@@ -166,6 +169,7 @@ impl Record {
             conversation_id,
             work_id,
             thread_id,
+            trigger,
             fields,
         ) == (
             &other.level,
@@ -175,6 +179,7 @@ impl Record {
             &other.conversation_id,
             &other.work_id,
             &other.thread_id,
+            &other.trigger,
             &other.fields,
         )
     }
@@ -657,6 +662,7 @@ struct Tags {
     event: Option<String>,
     conversation_id: Option<String>,
     work_id: Option<String>,
+    trigger: Option<String>,
     thread_id: Option<String>,
 }
 
@@ -667,6 +673,7 @@ impl Tags {
             (&mut self.event, &outer.event),
             (&mut self.conversation_id, &outer.conversation_id),
             (&mut self.work_id, &outer.work_id),
+            (&mut self.trigger, &outer.trigger),
             (&mut self.thread_id, &outer.thread_id),
         ] {
             if mine.is_none() {
@@ -694,6 +701,7 @@ impl Collect<'_> {
             "event" => self.tags.event = Some(text()),
             "conversation_id" => self.tags.conversation_id = Some(text()),
             "work_id" => self.tags.work_id = Some(text()),
+            "trigger" => self.tags.trigger = Some(text()),
             "thread_id" => self.tags.thread_id = Some(text()),
             _ => {
                 if let Some(fields) = self.fields.as_deref_mut() {
@@ -799,6 +807,7 @@ where
             message,
             conversation_id: tags.conversation_id,
             work_id: tags.work_id,
+            trigger: tags.trigger,
             thread_id: tags.thread_id,
             fields,
         });
@@ -817,6 +826,7 @@ pub struct Filter {
     pub sources: Vec<Source>,
     pub conversation_id: Option<String>,
     pub work_id: Option<String>,
+    pub trigger: Option<String>,
     pub event: Option<String>,
     /// Case-insensitive, in the message, event, ids or fields.
     pub text: Option<String>,
@@ -837,6 +847,7 @@ impl Filter {
             && (self.sources.is_empty() || self.sources.contains(&record.source))
             && same(&self.conversation_id, &record.conversation_id)
             && same(&self.work_id, &record.work_id)
+            && same(&self.trigger, &record.trigger)
             && self
                 .event
                 .as_ref()
@@ -848,6 +859,7 @@ impl Filter {
                     Some(&record.event),
                     record.conversation_id.as_ref(),
                     record.work_id.as_ref(),
+                    record.trigger.as_ref(),
                     record.thread_id.as_ref(),
                 ]
                 .into_iter()
@@ -973,6 +985,7 @@ fn submitted(source: Source, sender: &str, value: &Value, now_ms: i64) -> Result
         message: input.message,
         conversation_id: input.conversation_id,
         work_id: input.work_id,
+        trigger: None,
         thread_id: input.thread_id,
         fields,
     })
@@ -1194,6 +1207,7 @@ mod tests {
             message: message.into(),
             conversation_id: None,
             work_id: None,
+            trigger: None,
             thread_id: None,
             fields: Map::new(),
         }
@@ -1512,6 +1526,35 @@ mod tests {
                 "node.started"
             ]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_turn_span_tags_every_line_with_its_trigger() {
+        use tracing_subscriber::prelude::*;
+        let dir = scratch("log-trigger-span");
+        let sink = Arc::new(Sink::open(&dir, MAX_FILE_BYTES, 2).unwrap());
+        let subscriber = tracing_subscriber::registry().with(Layer { sink });
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("agent_turn", trigger = tracing::field::Empty);
+            let _entered = span.enter();
+            span.record("trigger", "message:m1");
+            tracing::info!(
+                event = "provider.stage.finished",
+                elapsed_ms = 3.0,
+                "inside"
+            );
+            drop(_entered);
+            tracing::info!(event = "outside", "outside");
+        });
+        let filter = Filter {
+            trigger: Some("message:m1".into()),
+            ..Filter::default()
+        };
+        let records = read(&dir, &filter).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event, "provider.stage.finished");
+        assert!(!records[0].fields.contains_key("trigger"));
         fs::remove_dir_all(dir).unwrap();
     }
 
