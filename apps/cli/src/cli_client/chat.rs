@@ -5,7 +5,7 @@ use clap::{Args, ValueEnum};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::{BufRead, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
@@ -23,6 +23,113 @@ use vibeface_client::{
 
 const MAX_TEXT: usize = 65_536;
 const MAX_ATTACHMENT: u64 = 64 * 1024 * 1024;
+const MAX_SEEN_MESSAGES: usize = 2048;
+const MAX_PROGRESS_SEQUENCES: usize = 512;
+
+#[derive(Default)]
+struct SeenMessages {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl SeenMessages {
+    fn insert(&mut self, id: String) -> bool {
+        if !self.ids.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.ids.len() > MAX_SEEN_MESSAGES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.ids.remove(&oldest);
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProgressKey {
+    kind: String,
+    source_node: Option<String>,
+    target_node: Option<String>,
+    trigger: Option<String>,
+    work_id: Option<String>,
+    invocation_id: Option<String>,
+}
+
+impl ProgressKey {
+    fn from_payload(payload: &Value) -> Self {
+        let field = |name: &str| payload[name].as_str().map(str::to_owned);
+        Self {
+            kind: payload["type"].as_str().unwrap_or("").to_owned(),
+            source_node: field("source_node"),
+            target_node: field("target_node"),
+            trigger: field("trigger"),
+            work_id: field("work_id"),
+            invocation_id: field("invocation_id"),
+        }
+    }
+
+    fn is_correlated(&self, pending: &BTreeMap<String, Pending>) -> bool {
+        match self.kind.as_str() {
+            "manager_progress" => self
+                .trigger
+                .as_deref()
+                .and_then(|trigger| trigger.strip_prefix("message:"))
+                .is_some_and(|id| pending.contains_key(id)),
+            "native_progress" => self.work_id.as_deref().is_some_and(|work_id| {
+                pending
+                    .values()
+                    .any(|item| item.observation.work_ids.iter().any(|id| id == work_id))
+            }),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProgressSequences {
+    sequences: HashMap<ProgressKey, u64>,
+    order: VecDeque<ProgressKey>,
+}
+
+impl ProgressSequences {
+    fn clear(&mut self) {
+        self.sequences.clear();
+        self.order.clear();
+    }
+
+    fn prune(&mut self, pending: &BTreeMap<String, Pending>) {
+        if pending.is_empty() {
+            self.clear();
+            return;
+        }
+        self.sequences.retain(|key, _| key.is_correlated(pending));
+        self.order.retain(|key| self.sequences.contains_key(key));
+    }
+
+    fn record(&mut self, key: ProgressKey, sequence: u64) -> bool {
+        if self
+            .sequences
+            .get(&key)
+            .is_some_and(|last| *last >= sequence)
+        {
+            return false;
+        }
+        if !self.sequences.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.sequences.insert(key, sequence);
+        while self.sequences.len() > MAX_PROGRESS_SEQUENCES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.sequences.remove(&oldest);
+        }
+        true
+    }
+}
 const HELP: &str = "/help                 Show commands\n/attach PATH          Attach a file to the next message\n/questions            List open questions\n/answer ID TEXT       Answer a question\n/stop-work ID         Request an explicit work stop\n/stop-reply TRIGGER   Request an explicit reply stop, e.g. message:ID\n/history              Show recent messages\n/quit                 Detach from the chat";
 
 #[derive(Args)]
@@ -490,7 +597,7 @@ async fn add_history(
     let mut cursor = snapshot["history"][&name]["next_cursor"]
         .as_str()
         .map(str::to_owned);
-    let mut seen = HashSet::new();
+    let mut seen = SeenMessages::default();
     while let Some(current) = cursor {
         ensure!(
             seen.insert(current.clone()),
@@ -628,7 +735,7 @@ fn show_message(profile: &Profile, message: &Value) -> Result<()> {
 fn show_history(
     profile: &Profile,
     snapshot: &Value,
-    seen: &mut HashSet<String>,
+    seen: &mut SeenMessages,
     initial: bool,
 ) -> Result<()> {
     if initial && profile.json {
@@ -724,41 +831,20 @@ fn progress_update<'a>(
     event: &'a Value,
     conversation: &str,
     pending: &BTreeMap<String, Pending>,
-    sequences: &mut HashMap<String, u64>,
+    sequences: &mut ProgressSequences,
 ) -> Option<&'a Value> {
     let payload = event_payload(event);
     if payload["conversation_id"] != conversation {
         return None;
     }
-    let correlated = match payload["type"].as_str() {
-        Some("manager_progress") => pending
-            .keys()
-            .any(|id| payload["trigger"] == format!("message:{id}")),
-        Some("native_progress") => pending.values().any(|item| {
-            item.observation
-                .work_ids
-                .iter()
-                .any(|id| payload["work_id"] == *id)
-        }),
-        _ => false,
-    };
-    if !correlated {
+    let key = ProgressKey::from_payload(payload);
+    if !key.is_correlated(pending) {
         return None;
     }
     let sequence = payload["sequence"].as_u64().filter(|value| *value > 0)?;
-    let key = json!([
-        payload["type"],
-        payload["source_node"],
-        payload["target_node"],
-        payload["trigger"],
-        payload["work_id"],
-        payload["invocation_id"]
-    ])
-    .to_string();
-    if sequences.get(&key).is_some_and(|last| *last >= sequence) {
+    if !sequences.record(key, sequence) {
         return None;
     }
-    sequences.insert(key, sequence);
     Some(payload)
 }
 
@@ -775,7 +861,7 @@ fn show_progress(
     event: &ClientEvent,
     conversation: &str,
     pending: &BTreeMap<String, Pending>,
-    sequences: &mut HashMap<String, u64>,
+    sequences: &mut ProgressSequences,
 ) -> Result<()> {
     let Some(payload) = progress_update(&event.payload, conversation, pending, sequences) else {
         return Ok(());
@@ -979,7 +1065,7 @@ async fn wait_for_reply(
     events: &mut broadcast::Receiver<ClientEvent>,
 ) -> Result<()> {
     let mut pending = BTreeMap::from([(message_id.to_owned(), Pending::new(seconds)?)]);
-    let mut sequences = HashMap::new();
+    let mut sequences = ProgressSequences::default();
     let mut printed = None;
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     let deadline = pending[message_id].deadline;
@@ -1142,7 +1228,7 @@ async fn interactive_chat(
     events: &mut broadcast::Receiver<ClientEvent>,
     terminal: bool,
 ) -> Result<()> {
-    let mut seen = HashSet::new();
+    let mut seen = SeenMessages::default();
     show_history(
         profile,
         &snapshot(reader, &bot.conversation).await?,
@@ -1157,7 +1243,7 @@ async fn interactive_chat(
     let mut lines = input_lines();
     let mut attachments = options.attachments.clone();
     let mut pending = BTreeMap::<String, Pending>::new();
-    let mut sequences = HashMap::new();
+    let mut sequences = ProgressSequences::default();
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     let mut dirty = false;
     prompt(terminal);
@@ -1237,7 +1323,10 @@ async fn interactive_chat(
                             finished.push(id.clone());
                         }
                     }
-                    for id in finished { pending.remove(&id); }
+                    for id in finished {
+                        pending.remove(&id);
+                    }
+                    sequences.prune(&pending);
                     Ok::<_, anyhow::Error>(())
                 };
                 let result = tokio::select! {
@@ -1278,7 +1367,7 @@ async fn slash(
     line: &str,
     attachments: &mut Vec<PathBuf>,
     reader: &ClientReader,
-    seen: &mut HashSet<String>,
+    seen: &mut SeenMessages,
 ) -> Result<()> {
     let (command, argument) = line
         .split_once(char::is_whitespace)
@@ -1465,7 +1554,7 @@ mod tests {
     #[test]
     fn wrapped_manager_progress_keeps_original_trigger_and_sequence() {
         let pending = BTreeMap::from([("input".to_owned(), Pending::new(0).unwrap())]);
-        let mut sequences = HashMap::new();
+        let mut sequences = ProgressSequences::default();
         let mut event = json!({"type":"changed","payload":{
             "type":"manager_progress","conversation_id":"chat","trigger":"message:input",
             "source_node":"owner","invocation_id":"attempt","sequence":1,
@@ -1497,7 +1586,7 @@ mod tests {
         let mut item = Pending::new(0).unwrap();
         item.observation.work_ids.push("work".to_owned());
         let pending = BTreeMap::from([("input".to_owned(), item)]);
-        let mut sequences = HashMap::new();
+        let mut sequences = ProgressSequences::default();
         let mut event = json!({"type":"changed","payload":{
             "type":"native_progress","conversation_id":"chat","work_id":"unrelated",
             "target_node":"worker","sequence":1,"progress":{"type":"status","text":"running"}
@@ -1587,5 +1676,77 @@ mod tests {
                 trigger: "schedule:daily:1".into()
             })
         );
+    }
+
+    #[test]
+    fn seen_messages_and_progress_sequences_are_bounded_and_pruned() {
+        let mut seen = SeenMessages::default();
+        for i in 0..(MAX_SEEN_MESSAGES + 50) {
+            assert!(seen.insert(format!("msg-{i}")));
+        }
+        assert_eq!(seen.ids.len(), MAX_SEEN_MESSAGES);
+        assert_eq!(seen.order.len(), MAX_SEEN_MESSAGES);
+        assert!(!seen.ids.contains("msg-0"));
+        assert!(
+            seen.ids
+                .contains(&format!("msg-{}", MAX_SEEN_MESSAGES + 49))
+        );
+
+        let mut item_a = Pending::new(0).unwrap();
+        item_a.observation.work_ids.push("work-a".to_owned());
+        let mut item_b = Pending::new(0).unwrap();
+        item_b.observation.work_ids.push("work-b".to_owned());
+        let mut pending =
+            BTreeMap::from([("msg-a".to_owned(), item_a), ("msg-b".to_owned(), item_b)]);
+        let mut sequences = ProgressSequences::default();
+        for (kind, trigger, work_id) in [
+            ("manager_progress", Some("message:msg-a"), None),
+            ("manager_progress", Some("message:msg-b"), None),
+            ("native_progress", None, Some("work-a")),
+            ("native_progress", None, Some("work-b")),
+        ] {
+            let event = json!({
+                "type": kind,
+                "conversation_id": "chat",
+                "source_node": "owner",
+                "target_node": "worker",
+                "trigger": trigger,
+                "work_id": work_id,
+                "invocation_id": "inv-1",
+                "sequence": 1,
+                "progress": {"type": "status", "text": "running"}
+            });
+            assert!(progress_update(&event, "chat", &pending, &mut sequences).is_some());
+        }
+        assert_eq!(sequences.sequences.len(), 4);
+
+        pending.remove("msg-a");
+        sequences.prune(&pending);
+        assert_eq!(
+            sequences.sequences.len(),
+            2,
+            "completed pending message must prune its manager and native progress keys"
+        );
+        assert_eq!(sequences.order.len(), 2);
+
+        for i in 0..(MAX_PROGRESS_SEQUENCES + 25) {
+            let event = json!({
+                "type": "manager_progress",
+                "conversation_id": "chat",
+                "source_node": "owner",
+                "trigger": "message:msg-b",
+                "invocation_id": format!("inv-{i}"),
+                "sequence": 1,
+                "progress": {"type": "status", "text": "running"}
+            });
+            assert!(progress_update(&event, "chat", &pending, &mut sequences).is_some());
+        }
+        assert_eq!(sequences.sequences.len(), MAX_PROGRESS_SEQUENCES);
+        assert_eq!(sequences.order.len(), MAX_PROGRESS_SEQUENCES);
+
+        pending.remove("msg-b");
+        sequences.prune(&pending);
+        assert!(sequences.sequences.is_empty());
+        assert!(sequences.order.is_empty());
     }
 }

@@ -14,25 +14,72 @@ const UPLOAD_CHUNK: usize = 1024 * 1024;
 /// Raw pages for downloads; base64 of 512 KiB stays under one forwarded frame.
 const BINARY_PAGE: usize = 512 * 1024;
 
-fn artifact_page(hash: &str, bytes: &[u8], offset: u64, limit: u64) -> Result<Value> {
+fn is_utf8_continuation(byte: u8) -> bool {
+    (byte & 0b1100_0000) == 0b1000_0000
+}
+
+/// Checks whether `prefix` ends with an incomplete valid UTF-8 sequence that continues into `chunk`.
+fn straddles_utf8_char(prefix: &[u8], chunk: &[u8]) -> bool {
+    if prefix.is_empty() || chunk.is_empty() || !is_utf8_continuation(chunk[0]) {
+        return false;
+    }
+    let mut joined = Vec::with_capacity(prefix.len() + chunk.len().min(3));
+    joined.extend_from_slice(prefix);
+    joined.extend_from_slice(&chunk[..chunk.len().min(3)]);
+    for start in 0..prefix.len() {
+        let candidate = &joined[start..];
+        match std::str::from_utf8(candidate) {
+            Ok(_) => return true,
+            Err(error) if error.valid_up_to() > prefix.len() - start => return true,
+            Err(_) => continue,
+        }
+    }
+    false
+}
+
+fn artifact_range_page(
+    hash: &str,
+    size: u64,
+    offset: u64,
+    limit: u64,
+    prefix_len: usize,
+    raw: &[u8],
+) -> Result<Value> {
     ensure!(
         (4..=ARTIFACT_PAGE as u64).contains(&limit),
         "artifact limit must be between 4 and 65536 bytes"
     );
-    let text = std::str::from_utf8(bytes).context("artifact is not UTF-8 text")?;
-    let start = usize::try_from(offset).context("artifact offset is out of range")?;
     ensure!(
-        start <= bytes.len() && text.is_char_boundary(start),
+        offset <= size,
         "artifact offset is not a valid UTF-8 boundary"
     );
-    let mut end = start.saturating_add(limit as usize).min(bytes.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    if offset == size {
+        return Ok(
+            json!({"blob_hash":hash,"text":"","offset":offset,"next_offset":None::<u64>,"size":size}),
+        );
     }
-    let next = (end < bytes.len()).then_some(end);
-    Ok(
-        json!({"blob_hash":hash,"text":&text[start..end],"offset":offset,"next_offset":next,"size":bytes.len()}),
-    )
+    ensure!(
+        raw.len() > prefix_len,
+        "artifact offset is not a valid UTF-8 boundary"
+    );
+    let prefix = &raw[..prefix_len];
+    let chunk = &raw[prefix_len..];
+    if is_utf8_continuation(chunk[0]) {
+        if offset > 0 && straddles_utf8_char(prefix, chunk) {
+            bail!("artifact offset is not a valid UTF-8 boundary");
+        }
+        bail!("artifact is not UTF-8 text");
+    }
+    let at_eof = offset.saturating_add(chunk.len() as u64) >= size;
+    let valid_len = match std::str::from_utf8(chunk) {
+        Ok(_) => chunk.len(),
+        Err(error) if error.error_len().is_none() && !at_eof => error.valid_up_to(),
+        Err(_) => bail!("artifact is not UTF-8 text"),
+    };
+    let text = std::str::from_utf8(&chunk[..valid_len]).context("artifact is not UTF-8 text")?;
+    let end = offset.saturating_add(valid_len as u64);
+    let next = (end < size).then_some(end);
+    Ok(json!({"blob_hash":hash,"text":text,"offset":offset,"next_offset":next,"size":size}))
 }
 
 impl Runtime {
@@ -112,22 +159,26 @@ impl Runtime {
                 "next_offset":(end < size).then_some(end),
                 "data":base64::engine::general_purpose::STANDARD.encode(&bytes)}));
         }
-        let (_, bytes) = {
+        let offset = input["offset"].as_u64().unwrap_or(0);
+        let limit = input["limit"].as_u64().unwrap_or(ARTIFACT_PAGE as u64);
+        ensure!(
+            (4..=ARTIFACT_PAGE as u64).contains(&limit),
+            "artifact limit must be between 4 and 65536 bytes"
+        );
+        let back = offset.min(3);
+        let read_start = offset - back;
+        let read_len = (back as usize).saturating_add(limit as usize);
+        let (size, raw) = {
             let network_id = access.network_id().to_owned();
             let scope = scope.to_owned();
             let hash = hash.to_owned();
             self.store
-                .read("chat_controls.read_blob", move |store| {
-                    store.read_blob(&network_id, &scope, &hash)
+                .read("chat_controls.read_blob_range", move |store| {
+                    store.read_blob_range(&network_id, &scope, &hash, read_start, read_len)
                 })
                 .await
         }?;
-        artifact_page(
-            hash,
-            &bytes,
-            input["offset"].as_u64().unwrap_or(0),
-            input["limit"].as_u64().unwrap_or(ARTIFACT_PAGE as u64),
-        )
+        artifact_range_page(hash, size, offset, limit, back as usize, &raw)
     }
 
     /// One chunk of an attachment the user is sending. Bytes synced to disk survive a restart;
@@ -949,6 +1000,33 @@ mod attachment_tests {
         drop(node);
         std::fs::remove_dir_all(directory)?;
         result
+    }
+
+    #[test]
+    fn artifact_range_page_preserves_utf8_boundaries_without_full_read() -> Result<()> {
+        let data = "a😀bc你好".as_bytes();
+        let size = data.len() as u64;
+        // First page of 4 bytes splits '😀' (4 bytes starting at offset 1) -> returns "a", next=1.
+        let p1 = artifact_range_page("h", size, 0, 4, 0, &data[0..4])?;
+        assert_eq!(p1["text"], "a");
+        assert_eq!(p1["next_offset"], 1);
+        // Second page starts at offset 1 with limit 4 -> reads full '😀'.
+        let p2 = artifact_range_page("h", size, 1, 4, 1, &data[0..5])?;
+        assert_eq!(p2["text"], "😀");
+        assert_eq!(p2["next_offset"], 5);
+        // Mid-codepoint offset 2 must fail with boundary error.
+        let mid = artifact_range_page("h", size, 2, 4, 2, &data[0..6]);
+        assert!(mid.is_err());
+        assert!(mid.unwrap_err().to_string().contains("UTF-8 boundary"));
+        // Invalid UTF-8 bytes must fail as non-UTF-8.
+        let bad = artifact_range_page("h", 4, 0, 4, 0, &[0xff, 0xfe, 0x00, 0x01]);
+        assert!(bad.is_err());
+        assert!(bad.unwrap_err().to_string().contains("not UTF-8"));
+        // Offset at EOF returns empty text and next_offset = null.
+        let eof = artifact_range_page("h", size, size, 4, 3, &data[data.len() - 3..])?;
+        assert_eq!(eof["text"], "");
+        assert!(eof["next_offset"].is_null());
+        Ok(())
     }
 }
 

@@ -350,6 +350,7 @@ struct Reconnected {
 struct Completed {
     generation: String,
     input: Option<InputAck>,
+    sent_attachments: Option<(String, Vec<vibeface_protocol::workspace::Attachment>)>,
     form_id: Option<String>,
     copy_token: bool,
     delivery: bool,
@@ -624,6 +625,18 @@ impl Backend {
                         self.memory_operations.remove(&operation.id);
                     }
                 }
+                if let Some((scope, sent)) = completed.sent_attachments
+                    && operation.state != vibeface_client::OperationState::Rejected
+                    && self.clear_sent_attachments(&scope, &sent)
+                {
+                    let attachments = self.attachments.get(&scope).cloned().unwrap_or_default();
+                    let _ = self
+                        .emit(Event::Attachments {
+                            conversation_id: scope,
+                            attachments,
+                        })
+                        .await;
+                }
                 if operation.state == vibeface_client::OperationState::Accepted {
                     if let Err(error) = self.finish_accepted_draft(&operation.id).await {
                         let _ = self
@@ -761,6 +774,19 @@ impl Backend {
         );
         let copy_token = matches!(&action, Action::CreateDecisionToken { .. });
         let delivery = matches!(&action, Action::Delivery(_));
+        let sent_attachments = match &action {
+            Action::Workspace {
+                command:
+                    WorkspaceCommand::PostChannelMessage {
+                        channel_id,
+                        attachments,
+                        ..
+                    },
+            } if !attachments.is_empty() => {
+                Some((format!("channel-post:{channel_id}"), attachments.clone()))
+            }
+            _ => None,
+        };
         let input = if let Action::Input {
             conversation_id,
             input,
@@ -791,6 +817,7 @@ impl Backend {
                 .send(Completed {
                     generation,
                     input,
+                    sent_attachments,
                     form_id,
                     copy_token,
                     delivery,

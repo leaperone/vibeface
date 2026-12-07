@@ -41,6 +41,7 @@ impl Backend {
                             .send(Completed {
                                 generation,
                                 input: None,
+                                sent_attachments: None,
                                 form_id: None,
                                 copy_token: false,
                                 delivery: false,
@@ -255,8 +256,18 @@ impl Backend {
             } => Box::pin(async move {
                 let result: Result<String> = async {
                     draft.validate().map_err(anyhow::Error::msg)?;
-                    self.send_draft(conversation_id, draft, None, owner.clone())
-                        .await
+                    let clear_scope = owner
+                        .as_ref()
+                        .and_then(|owner| owner.attachment_scope.clone())
+                        .unwrap_or_else(|| conversation_id.clone());
+                    self.send_draft(
+                        conversation_id,
+                        draft,
+                        None,
+                        owner.clone(),
+                        Some(clear_scope),
+                    )
+                    .await
                 }
                 .await;
                 if let Err(error) = result {
@@ -299,6 +310,7 @@ impl Backend {
                             },
                             None,
                             None,
+                            None,
                         )
                         .await?;
                     self.pending_special_inputs.insert(
@@ -335,21 +347,23 @@ impl Backend {
             } => Box::pin(async move {
                 let result: Result<String> = async {
                     draft.validate().map_err(anyhow::Error::msg)?;
-                    let message_id = self.send_draft(conversation_id, draft, None, None).await?;
+                    let operation_id = self
+                        .send_draft(conversation_id, draft, None, None, None)
+                        .await?;
                     self.pending_special_inputs.insert(
-                        message_id.clone(),
+                        operation_id.clone(),
                         PendingSpecialInput::BotRequest {
-                            message_id: message_id.clone(),
+                            message_id: operation_id.clone(),
                         },
                     );
                     let _ = self
                         .emit(Event::BotRequestReceipt {
-                            operation_id: message_id.clone(),
-                            message_id: message_id.clone(),
+                            operation_id: operation_id.clone(),
+                            message_id: operation_id.clone(),
                             state: vibeface_client::OperationState::Prepared,
                         })
                         .await;
-                    Ok(message_id)
+                    Ok(operation_id)
                 }
                 .await;
                 match result {
@@ -429,6 +443,7 @@ impl Backend {
                         },
                         None,
                         None,
+                        None,
                     )
                     .await?;
                 };
@@ -449,6 +464,7 @@ impl Backend {
                             quotes: None,
                         },
                         Some(saved),
+                        None,
                         None,
                     )
                     .await?;
@@ -1498,6 +1514,9 @@ impl Backend {
                 {
                     if let Some(files) = self.attachments.get_mut(&conversation_id) {
                         files.retain(|file| file.hash != hash);
+                        if files.is_empty() {
+                            self.attachments.remove(&conversation_id);
+                        }
                     }
                     let attachments = self
                         .attachments

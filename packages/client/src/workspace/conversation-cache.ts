@@ -61,6 +61,11 @@ const bytes = (value: string) => new TextEncoder().encode(value).length
 // A slot never changes content under one revision, so cache instances over the same storage share what they parsed.
 const parsedSlots = new WeakMap<KeyValue, Map<number, Stored>>()
 
+/** Drops all in-memory parsed conversation snapshots cached for `storage` without modifying persisted data. */
+export function clearConversationCacheMemory(storage: KeyValue): void {
+  parsedSlots.get(storage)?.clear()
+}
+
 /** Display-only snapshots. No connection, write permission, outbox settlement or notification receipt is stored. */
 export function createConversationCache(options: { storage: KeyValue; maxBytes?: number; maxConversations?: number; now?: () => number }) {
   const maxBytes = options.maxBytes ?? conversationCacheLimits.maxBytes
@@ -170,8 +175,17 @@ export function createConversationCache(options: { storage: KeyValue; maxBytes?:
       // A crash between a slot write and the index leaves an unindexed slot; slots are reused lowest first, so they stay below this bound.
       const kept = new Set(indexed)
       for (let slot = 0; slot <= maxConversations + 1; slot += 1) {
-        if (!kept.has(slot) && options.storage.getItem(conversationSlotKey(slot))) options.storage.setItem(conversationSlotKey(slot), '')
+        if (!kept.has(slot)) {
+          parsed.delete(slot)
+          if (options.storage.getItem(conversationSlotKey(slot))) options.storage.setItem(conversationSlotKey(slot), '')
+        }
       }
+    },
+    reset(): void {
+      parsed.clear()
+      previousRaw = undefined
+      metas = []
+      indexed = []
     },
     stats(scope: ConversationCacheScope) {
       const items = loadIndex().filter((item) => sameScope(item, scope))

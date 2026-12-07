@@ -33,6 +33,9 @@ export function JoinRequests({ inviteId, manage = false, onAllowed }: { inviteId
   const list = useRef<HTMLElement>(null)
   const held = useRef<{ id: string; index: number; title: HTMLElement | null } | null>(null)
   const ids = joins.map((request) => request.join_id).join("\n")
+  useEffect(() => {
+    pruneStartedJoins(joins.map((request) => request.join_id))
+  }, [ids])
   useLayoutEffect(() => {
     const last = held.current
     if (!last || joins.some((request) => request.join_id === last.id)) return
@@ -58,7 +61,26 @@ export function JoinRequests({ inviteId, manage = false, onAllowed }: { inviteId
 }
 
 // The same request can show in the sheet, the page and the inbox at once; start it only once per page.
+const MAX_STARTED_JOINS = 128
 const started = new Set<string>()
+
+function rememberStartedJoin(joinId: string) {
+  started.delete(joinId)
+  started.add(joinId)
+  while (started.size > MAX_STARTED_JOINS) {
+    const oldest = started.values().next().value
+    if (oldest === undefined) break
+    started.delete(oldest)
+  }
+}
+
+function pruneStartedJoins(activeIds: readonly string[]) {
+  if (!started.size) return
+  const active = new Set(activeIds)
+  for (const id of started) {
+    if (!active.has(id)) started.delete(id)
+  }
+}
 
 /**
  * Starting the comparison claims the request for this admin, so only the page that issued the link does it
@@ -71,7 +93,7 @@ export function JoinCard({ request, auto = false, manage: asManager = false, onA
   const manage = manageChoice ?? asManager
   const asking = request.status === "pending"
   const start = () => {
-    started.add(request.join_id)
+    rememberStartedJoin(request.join_id)
     void action.run("start", () => device.startApproval(request.join_id))
   }
   // Opening the card is the admin's commitment; the new device then reveals and both sides show the code.
@@ -90,9 +112,9 @@ export function JoinCard({ request, auto = false, manage: asManager = false, onA
     title={<span className="flex min-w-0"><span className="truncate" title={request.name || undefined}>{request.name || "新设备"}</span><span className="shrink-0">&nbsp;想加入</span></span>}
     meta={formName[deviceForm(request.kind, request.name)]}
     actions={<>
-      <Button type="button" variant="ghost" disabled={busy} onClick={() => void action.run("reject", async () => { await device.rejectJoin(request.join_id); toast(deviceCopy.rejected(request.name || "新设备"), { icon: CircleX }) })}>拒绝</Button>
+      <Button type="button" variant="ghost" disabled={busy} onClick={() => void action.run("reject", async () => { await device.rejectJoin(request.join_id); started.delete(request.join_id); toast(deviceCopy.rejected(request.name || "新设备"), { icon: CircleX }) })}>拒绝</Button>
       {asking ? <Button type="button" disabled={busy || elsewhere} onClick={start}>{action.busy === "start" ? "处理中" : "显示安全码"}</Button>
-      : <Button ref={allow} type="button" disabled={!request.code || busy || elsewhere} onClick={() => void action.run("allow", async () => { await device.approveJoin(request.join_id, request.kind === "client" && manage); onAllowed?.({ id: request.device_id, kind: request.kind, name: request.name || "新设备", manage: request.kind === "client" && manage }, request.invite_id) }, onAllowed ? undefined : manage && request.kind === "client" ? deviceCopy.addedManager(request.name || "新设备") : "已允许加入")}>{action.busy === "allow" ? "处理中" : "一致，允许"}</Button>}
+      : <Button ref={allow} type="button" disabled={!request.code || busy || elsewhere} onClick={() => void action.run("allow", async () => { await device.approveJoin(request.join_id, request.kind === "client" && manage); started.delete(request.join_id); onAllowed?.({ id: request.device_id, kind: request.kind, name: request.name || "新设备", manage: request.kind === "client" && manage }, request.invite_id) }, onAllowed ? undefined : manage && request.kind === "client" ? deviceCopy.addedManager(request.name || "新设备") : "已允许加入")}>{action.busy === "allow" ? "处理中" : "一致，允许"}</Button>}
     </>}
   >
     <p role="status" className="text-sm text-secondary">{elsewhere ? "正在另一台管理设备上处理" : asking && action.busy !== "start" ? deviceCopy.startCode : request.code ? deviceCopy.compareCode : deviceCopy.waitForCode}</p>

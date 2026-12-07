@@ -696,18 +696,58 @@ impl SignedAddress {
     }
 }
 
+const MAX_MEMBER_RELAYS: usize = 64;
+
+#[derive(Default)]
+struct RelaySet {
+    /// Relays configured at startup or explicitly inserted via `insert_relay`.
+    configured: HashSet<RelayUrl>,
+    /// Volunteer relays advertised by member Nodes, keyed by member `EndpointId` with LRU sequence.
+    members: HashMap<EndpointId, (RelayUrl, u64)>,
+    next_seq: u64,
+}
+
+impl RelaySet {
+    fn from_configured(configured: HashSet<RelayUrl>) -> Self {
+        Self {
+            configured,
+            members: HashMap::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn contains(&self, url: &RelayUrl) -> bool {
+        self.configured.contains(url) || self.members.values().any(|(known, _)| known == url)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &RelayUrl> {
+        self.configured
+            .iter()
+            .chain(self.members.values().map(|(url, _)| url))
+    }
+
+    fn touch_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+}
+
+type ConnectionKey = (EndpointId, &'static [u8]);
+type ConnectionCache = Arc<Mutex<HashMap<ConnectionKey, Connection>>>;
+
 pub struct Net {
     pub endpoint: Endpoint,
     lookup: MemoryLookup,
     lan: OnceLock<lan::Lan>,
     mesh: OnceLock<Arc<mesh::Mesh>>,
     /// Relays configured, run here or by member Nodes, which stay in the relay map.
-    relays: Arc<tokio::sync::Mutex<HashSet<RelayUrl>>>,
+    relays: Arc<tokio::sync::Mutex<RelaySet>>,
     /// The bootstrap nodes' relays, which stay in the relay map while they are bootstrap nodes.
     bootstrap: tokio::sync::Mutex<HashSet<RelayUrl>>,
     /// Open relays the mesh announces, adopted while they rank among the best.
     adopted: tokio::sync::Mutex<HashSet<RelayUrl>>,
-    connections: Mutex<HashMap<(EndpointId, &'static [u8]), Connection>>,
+    connections: ConnectionCache,
     /// Path switches and closed connections per peer since this process started.
     links: Arc<Mutex<HashMap<EndpointId, LinkCounts>>>,
     /// `network.mesh.advertise`, listed first in the node link.
@@ -774,7 +814,7 @@ impl Net {
             known.insert(url.clone());
             map.insert(url.clone(), Arc::new(relay_config(url, token)));
         }
-        let known = Arc::new(tokio::sync::Mutex::new(known));
+        let known = Arc::new(tokio::sync::Mutex::new(RelaySet::from_configured(known)));
         let lookup = MemoryLookup::new();
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&seed))
@@ -812,7 +852,7 @@ impl Net {
             relays: known,
             bootstrap: Default::default(),
             adopted: Default::default(),
-            connections: Mutex::new(HashMap::new()),
+            connections: Arc::new(Mutex::new(HashMap::new())),
             links: Default::default(),
             advertise: config.mesh.advertise.clone(),
             changes: tokio::sync::watch::Sender::new(None),
@@ -855,19 +895,65 @@ impl Net {
         }
     }
 
-    /// Learns a member Node's record and adds the relay it runs, which admits members.
+    /// Learns a member Node's record and updates the volunteer relay it runs, removing any
+    /// superseded or evicted member relay URL from the endpoint once no member/config uses it.
     pub async fn learn_member(&self, record: &AddressRecord) {
         self.learn(&record.endpoint).await;
-        let Some(url) = record.relay.as_deref().and_then(|url| relay_url(url).ok()) else {
-            return;
-        };
+        let member_id = record.endpoint.id;
+        let next_url = record.relay.as_deref().and_then(|url| relay_url(url).ok());
         let mut relays = self.relays.lock().await;
-        self.bootstrap.lock().await.remove(&url);
-        self.adopted.lock().await.remove(&url);
-        if relays.insert(url.clone()) {
+        let mut bootstrap = self.bootstrap.lock().await;
+        let mut adopted = self.adopted.lock().await;
+
+        let mut to_remove = Vec::new();
+        let mut to_insert = None;
+
+        let prev_url = relays.members.get(&member_id).map(|(url, _)| url.clone());
+        match next_url {
+            Some(url) => {
+                let already_known = relays.contains(&url);
+                let seq = relays.touch_seq();
+                relays.members.insert(member_id, (url.clone(), seq));
+                let was_dynamic = bootstrap.remove(&url) | adopted.remove(&url);
+                if !already_known && !was_dynamic {
+                    to_insert = Some(url.clone());
+                }
+                if let Some(old) = prev_url
+                    && old != url
+                {
+                    to_remove.push(old);
+                }
+                while relays.members.len() > MAX_MEMBER_RELAYS {
+                    let Some(victim) = relays
+                        .members
+                        .iter()
+                        .filter(|(id, _)| **id != member_id)
+                        .min_by_key(|(_, (_, seq))| *seq)
+                        .map(|(id, _)| *id)
+                    else {
+                        break;
+                    };
+                    if let Some((evicted_url, _)) = relays.members.remove(&victim) {
+                        to_remove.push(evicted_url);
+                    }
+                }
+            }
+            None => {
+                if let Some((old, _)) = relays.members.remove(&member_id) {
+                    to_remove.push(old);
+                }
+            }
+        }
+
+        if let Some(url) = to_insert {
             self.endpoint
                 .insert_relay(url.clone(), Arc::new(relay_config(url, None)))
                 .await;
+        }
+        for url in to_remove {
+            if !relays.contains(&url) && !bootstrap.contains(&url) && !adopted.contains(&url) {
+                self.endpoint.remove_relay(&url).await;
+            }
         }
     }
 
@@ -882,7 +968,7 @@ impl Net {
     /// relay, so this comes before the first dial through it.
     pub async fn insert_relay(&self, url: RelayUrl, token: Option<String>) {
         let mut relays = self.relays.lock().await;
-        relays.insert(url.clone());
+        relays.configured.insert(url.clone());
         self.bootstrap.lock().await.remove(&url);
         self.adopted.lock().await.remove(&url);
         self.endpoint
@@ -891,8 +977,13 @@ impl Net {
     }
 
     pub async fn remove_relay(&self, url: &RelayUrl) {
-        self.relays.lock().await.remove(url);
-        self.endpoint.remove_relay(url).await;
+        let mut relays = self.relays.lock().await;
+        let bootstrap = self.bootstrap.lock().await;
+        let adopted = self.adopted.lock().await;
+        relays.configured.remove(url);
+        if !relays.contains(url) && !bootstrap.contains(url) && !adopted.contains(url) {
+            self.endpoint.remove_relay(url).await;
+        }
     }
 
     /// Makes `urls` the bootstrap nodes' relays: new ones join the relay map and stay there
@@ -1036,6 +1127,9 @@ impl Net {
             .lock()
             .expect("connection cache")
             .retain(|(_, alpn), connection| {
+                if connection.close_reason().is_some() {
+                    return false;
+                }
                 let keep = !redialed_on_change(alpn);
                 if !keep {
                     closed.push(connection.clone());
@@ -1054,10 +1148,21 @@ impl Net {
         }));
     }
 
-    pub fn forget(&self, device_id: &str) {
+    pub async fn forget(&self, device_id: &str) {
         if let Ok(id) = endpoint_id(device_id) {
             self.lookup.remove_endpoint_info(id);
             self.close_connections(id, b"revoked");
+            self.links.lock().expect("link counts").remove(&id);
+            let mut relays = self.relays.lock().await;
+            let bootstrap = self.bootstrap.lock().await;
+            let adopted = self.adopted.lock().await;
+            if let Some((url, _)) = relays.members.remove(&id)
+                && !relays.contains(&url)
+                && !bootstrap.contains(&url)
+                && !adopted.contains(&url)
+            {
+                self.endpoint.remove_relay(&url).await;
+            }
         }
     }
 
@@ -1079,7 +1184,7 @@ impl Net {
         }
     }
 
-    fn drop_connection(&self, connection: &Connection, alpn: &'static [u8], reason: &[u8]) {
+    pub fn drop_connection(&self, connection: &Connection, alpn: &'static [u8], reason: &[u8]) {
         let key = (connection.remote_id(), alpn);
         let mut connections = self.connections.lock().expect("connection cache");
         if connections
@@ -1090,6 +1195,19 @@ impl Net {
         }
         drop(connections);
         connection.close(0u32.into(), reason);
+    }
+
+    /// Removes any closed connection handles from the cache.
+    pub fn prune_closed_connections(&self) {
+        self.connections
+            .lock()
+            .expect("connection cache")
+            .retain(|_, connection| connection.close_reason().is_none());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_connection_count(&self) -> usize {
+        self.connections.lock().expect("connection cache").len()
     }
 
     fn close_connections(&self, id: EndpointId, reason: &[u8]) {
@@ -1103,20 +1221,13 @@ impl Net {
         });
     }
 
-    /// Reuses an open connection; otherwise dials through the address book within `DIAL_TIMEOUT`.
-    pub async fn connect(&self, device_id: &str, alpn: &'static [u8]) -> Result<Connection> {
-        let id = endpoint_id(device_id)?;
-        ensure!(id != self.endpoint.id(), "a Node does not dial itself");
-        if let Some(connection) = self
-            .connections
-            .lock()
-            .expect("connection cache")
-            .get(&(id, alpn))
-            .filter(|connection| connection.close_reason().is_none())
-        {
-            return Ok(connection.clone());
-        }
-        let connection = tokio::time::timeout(DIAL_TIMEOUT, async {
+    async fn dial(
+        &self,
+        id: EndpointId,
+        device_id: &str,
+        alpn: &'static [u8],
+    ) -> Result<Connection> {
+        tokio::time::timeout(DIAL_TIMEOUT, async {
             let mut addresses = self
                 .lookup
                 .get_endpoint_info(id)
@@ -1130,11 +1241,37 @@ impl Net {
         })
         .await
         .map_err(|_| Unanswered::error("peer did not answer in time".into()))?
-        .map_err(|error| Unanswered::error(format!("peer is unreachable: {error}")))?;
-        self.connections
-            .lock()
-            .expect("connection cache")
-            .insert((id, alpn), connection.clone());
+        .map_err(|error| Unanswered::error(format!("peer is unreachable: {error}")))
+    }
+
+    /// Dials a fresh connection without caching it, for one-shot protocols that close on completion.
+    pub async fn connect_once(&self, device_id: &str, alpn: &'static [u8]) -> Result<Connection> {
+        let id = endpoint_id(device_id)?;
+        ensure!(id != self.endpoint.id(), "a Node does not dial itself");
+        self.prune_closed_connections();
+        self.dial(id, device_id, alpn).await
+    }
+
+    /// Reuses an open connection; otherwise dials through the address book within `DIAL_TIMEOUT`.
+    pub async fn connect(&self, device_id: &str, alpn: &'static [u8]) -> Result<Connection> {
+        let id = endpoint_id(device_id)?;
+        ensure!(id != self.endpoint.id(), "a Node does not dial itself");
+        {
+            let mut connections = self.connections.lock().expect("connection cache");
+            connections.retain(|_, connection| connection.close_reason().is_none());
+            if let Some(connection) = connections.get(&(id, alpn)) {
+                return Ok(connection.clone());
+            }
+        }
+        let connection = self.dial(id, device_id, alpn).await?;
+        let key = (id, alpn);
+        let stable_id = connection.stable_id();
+        {
+            let mut connections = self.connections.lock().expect("connection cache");
+            connections.retain(|_, cached| cached.close_reason().is_none());
+            connections.insert(key, connection.clone());
+        }
+        self.reap_on_close(key, stable_id, &connection);
         if alpn == SYNC {
             self.links
                 .lock()
@@ -1147,6 +1284,30 @@ impl Net {
         Ok(connection)
     }
 
+    /// Evicts a cached connection entry as soon as the QUIC connection closes, without holding a
+    /// strong reference to either the connection or the cache map.
+    fn reap_on_close(
+        &self,
+        key: (EndpointId, &'static [u8]),
+        stable_id: usize,
+        connection: &Connection,
+    ) {
+        let weak_map = Arc::downgrade(&self.connections);
+        let closed = connection.weak_handle().closed();
+        tokio::spawn(async move {
+            let _ = closed.await;
+            if let Some(connections) = weak_map.upgrade() {
+                let mut connections = connections.lock().expect("connection cache");
+                if connections
+                    .get(&key)
+                    .is_some_and(|cached| cached.stable_id() == stable_id)
+                {
+                    connections.remove(&key);
+                }
+            }
+        });
+    }
+
     /// Counts the times this dialed SYNC connection switches to another path, direct addresses
     /// and relays alike, and its close unless this Node closed or dropped it. Only SYNC counts, so one outage counts once
     /// per peer. The task holds no strong reference: the connection still closes when the last
@@ -1154,7 +1315,9 @@ impl Net {
     fn count_link(&self, id: EndpointId, connection: &Connection) {
         let links = self.links.clone();
         let bump = move |change: fn(&mut LinkCounts)| {
-            change(links.lock().expect("link counts").entry(id).or_default());
+            if let Some(counts) = links.lock().expect("link counts").get_mut(&id) {
+                change(counts);
+            }
         };
         let weak = connection.weak_handle();
         // Subscribed while a strong reference exists, so neither misses the close.
@@ -2173,6 +2336,158 @@ mod tests {
         net.close().await;
         bare.close().await;
         relay.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closed_connections_and_one_shot_dials_do_not_leak_cache_entries() -> Result<()> {
+        let config = NetworkConfig {
+            bind: Some("127.0.0.1:0".parse()?),
+            ..Default::default()
+        };
+        let client_net = Net::bind(
+            &crate::crypto::LocalIdentity::generate().secret_key_hex,
+            &config,
+            0,
+            vec![],
+        )
+        .await?;
+        let server_net = Net::bind(
+            &crate::crypto::LocalIdentity::generate().secret_key_hex,
+            &config,
+            0,
+            vec![],
+        )
+        .await?;
+        let server_peer = device_id(&server_net.endpoint.id());
+        client_net.learn(&server_net.addr()).await;
+
+        let accept_task = tokio::spawn({
+            let endpoint = server_net.endpoint.clone();
+            async move {
+                let mut accepted = Vec::new();
+                for _ in 0..3 {
+                    if let Some(incoming) = endpoint.accept().await
+                        && let Ok(conn) = incoming.await
+                    {
+                        accepted.push(conn);
+                    }
+                }
+                accepted
+            }
+        });
+
+        // One-shot SERVICE dial is never cached.
+        let service_conn = client_net.connect_once(&server_peer, SERVICE).await?;
+        assert_eq!(client_net.cached_connection_count(), 0);
+        service_conn.close(0u32.into(), b"done");
+
+        // Cached CLIENT connection is evicted automatically once closed.
+        let client_conn = client_net.connect(&server_peer, CLIENT).await?;
+        assert_eq!(client_net.cached_connection_count(), 1);
+        client_conn.close(0u32.into(), b"session ended");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while client_net.cached_connection_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("closed CLIENT connection should be reaped from Net.connections")?;
+
+        // Cached SYNC connection + links entry are both removed by forget().
+        let _sync_conn = client_net.connect(&server_peer, SYNC).await?;
+        assert_eq!(client_net.cached_connection_count(), 1);
+        assert!(
+            client_net
+                .links
+                .lock()
+                .expect("links")
+                .contains_key(&server_net.endpoint.id())
+        );
+        client_net.forget(&server_peer).await;
+        assert_eq!(client_net.cached_connection_count(), 0);
+        assert!(
+            !client_net
+                .links
+                .lock()
+                .expect("links")
+                .contains_key(&server_net.endpoint.id())
+        );
+
+        let _ = accept_task.await;
+        client_net.close().await;
+        server_net.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn member_relays_prune_on_rotation_forget_and_cap() -> Result<()> {
+        let config = NetworkConfig {
+            bind: Some("127.0.0.1:0".parse()?),
+            ..Default::default()
+        };
+        let net = Net::bind(
+            &crate::crypto::LocalIdentity::generate().secret_key_hex,
+            &config,
+            0,
+            vec![],
+        )
+        .await?;
+        let make_record =
+            |id: &crate::crypto::LocalIdentity, url: Option<&str>| -> Result<AddressRecord> {
+                let seed = id.seed()?;
+                let key = SecretKey::from_bytes(&seed);
+                let ep = EndpointAddr::from_parts(key.public(), vec![]);
+                Ok(AddressRecord {
+                    version: 1,
+                    network_id: "net".into(),
+                    device_id: device_id(&ep.id),
+                    seq: 1,
+                    endpoint: ep,
+                    gateway_url: None,
+                    relay: url.map(str::to_owned),
+                })
+            };
+
+        let member_a = crate::crypto::LocalIdentity::generate();
+        let member_b = crate::crypto::LocalIdentity::generate();
+        let url_a1 = relay_url("https://relay-a1.example/")?;
+        let url_a2 = relay_url("https://relay-a2.example/")?;
+
+        // Both members share url_a1.
+        net.learn_member(&make_record(&member_a, Some(url_a1.as_str()))?)
+            .await;
+        net.learn_member(&make_record(&member_b, Some(url_a1.as_str()))?)
+            .await;
+        assert!(net.knows_relay(&url_a1).await);
+
+        // Rotating member_a to url_a2 keeps url_a1 (still used by member_b) and adds url_a2.
+        net.learn_member(&make_record(&member_a, Some(url_a2.as_str()))?)
+            .await;
+        assert!(net.knows_relay(&url_a1).await);
+        assert!(net.knows_relay(&url_a2).await);
+
+        // Forgetting member_b removes url_a1; forgetting member_a removes url_a2.
+        net.forget(&member_b.device_id()?).await;
+        assert!(!net.knows_relay(&url_a1).await);
+        assert!(net.knows_relay(&url_a2).await);
+        net.forget(&member_a.device_id()?).await;
+        assert!(!net.knows_relay(&url_a2).await);
+
+        // Exceeding MAX_MEMBER_RELAYS evicts the oldest member relay.
+        let mut urls = Vec::new();
+        for i in 0..(MAX_MEMBER_RELAYS + 5) {
+            let member = crate::crypto::LocalIdentity::generate();
+            let url = relay_url(&format!("https://relay-{i:03}.example/"))?;
+            net.learn_member(&make_record(&member, Some(url.as_str()))?)
+                .await;
+            urls.push(url);
+        }
+        assert_eq!(net.relays.lock().await.members.len(), MAX_MEMBER_RELAYS);
+        assert!(!net.knows_relay(&urls[0]).await);
+        assert!(net.knows_relay(urls.last().unwrap()).await);
+
+        net.close().await;
         Ok(())
     }
 }

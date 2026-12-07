@@ -5,6 +5,8 @@ import { readValidatedSnapshot, type ValidatedSnapshot, type SnapshotCondition }
 import { mergeConversationSnapshot } from './history.ts'
 import type { ConversationPayload } from './types.ts'
 
+export const observedMessagesLimit = 1024
+
 /** Owns the active read, independently of the slower workspace metadata refresh. */
 export class ConversationReadOwner {
   private sequence = 0
@@ -23,7 +25,16 @@ export class ConversationReadOwner {
   confirm(messages: readonly TranscriptMessage[], replace = false) {
     if (replace) this.observed.clear()
     this.read = true
-    for (const message of messages) this.observed.set(message.message_id, message.event_hash)
+    for (const message of messages) {
+      this.observed.delete(message.message_id)
+      this.observed.set(message.message_id, message.event_hash)
+    }
+    const limit = Math.max(observedMessagesLimit, messages.length)
+    while (this.observed.size > limit) {
+      const oldest = this.observed.keys().next().value
+      if (oldest === undefined) break
+      this.observed.delete(oldest)
+    }
   }
   /** A visible stable ID acknowledges only the exact event this connection actually returned. */
   notificationsForMessages(input: { messageIds: readonly string[]; messages: readonly TranscriptMessage[]; notifications: readonly NotificationRecord[]; conversationId: string }): NotificationRecord[] {

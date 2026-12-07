@@ -235,20 +235,26 @@ impl AgentAccess {
 
 type BackgroundFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-enum BackgroundCommand {
-    Spawn(BackgroundFuture),
-    Stop,
-}
+const BACKGROUND_QUEUE_CAPACITY: usize = 256;
+const BACKGROUND_MAX_TASKS: usize = 512;
 
-/// Owns the Runtime's long-lived tasks and continuously reaps completed jobs.
+/// Owns the Runtime's long-lived tasks and continuously reaps completed jobs, with a bounded
+/// submission queue and concurrency cap so event bursts cannot spawn unbounded tasks.
 struct BackgroundTasks {
-    commands: std::sync::Mutex<Option<mpsc::UnboundedSender<BackgroundCommand>>>,
+    commands: std::sync::Mutex<Option<mpsc::Sender<BackgroundFuture>>>,
+    stop: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl BackgroundTasks {
     fn new() -> Self {
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        Self::with_limits(BACKGROUND_QUEUE_CAPACITY, BACKGROUND_MAX_TASKS)
+    }
+
+    fn with_limits(queue_capacity: usize, max_tasks: usize) -> Self {
+        let (sender, mut receiver) = mpsc::channel::<BackgroundFuture>(queue_capacity.max(1));
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let max_tasks = max_tasks.max(1);
         let supervisor = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             let mut stopping = false;
@@ -257,16 +263,21 @@ impl BackgroundTasks {
                     break;
                 }
                 tokio::select! {
-                    command = receiver.recv(), if !stopping => match command {
-                        Some(BackgroundCommand::Spawn(task)) => { tasks.spawn(task); }
-                        Some(BackgroundCommand::Stop) | None => {
-                            stopping = true;
-                            tasks.abort_all();
-                        }
-                    },
+                    biased;
+                    _ = &mut stop_rx, if !stopping => {
+                        stopping = true;
+                        tasks.abort_all();
+                    }
                     result = tasks.join_next(), if !tasks.is_empty() => {
                         if let Some(Err(error)) = result && !error.is_cancelled() {
                             tracing::warn!(event = "runtime.background_task", %error, "background task failed");
+                        }
+                    }
+                    command = receiver.recv(), if !stopping && tasks.len() < max_tasks => match command {
+                        Some(task) => { tasks.spawn(task); }
+                        None => {
+                            stopping = true;
+                            tasks.abort_all();
                         }
                     },
                 }
@@ -274,6 +285,7 @@ impl BackgroundTasks {
         });
         Self {
             commands: std::sync::Mutex::new(Some(sender)),
+            stop: std::sync::Mutex::new(Some(stop_tx)),
             supervisor: Mutex::new(Some(supervisor)),
         }
     }
@@ -287,22 +299,30 @@ impl BackgroundTasks {
             .as_ref()
             .context("Node background tasks are shutting down")?;
         sender
-            .send(BackgroundCommand::Spawn(Box::pin(future)))
-            .map_err(|_| anyhow::anyhow!("Node background task supervisor stopped"))
+            .try_send(Box::pin(future))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    anyhow::anyhow!("Node background task queue is full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    anyhow::anyhow!("Node background task supervisor stopped")
+                }
+            })
     }
 
     async fn shutdown(&self) {
-        if let Some(sender) = self
+        let _ = self
             .commands
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(stop) = self
+            .stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            && sender.send(BackgroundCommand::Stop).is_err()
         {
-            tracing::warn!(
-                event = "runtime.background_task",
-                "background task supervisor stopped before shutdown"
-            );
+            let _ = stop.send(());
         }
         if let Some(supervisor) = self.supervisor.lock().await.take()
             && let Err(error) = supervisor.await
@@ -401,6 +421,7 @@ pub struct Runtime {
     sync_peers: std::sync::Mutex<HashMap<String, peers::PeerSync>>,
     peer_delivery_locks: peers::PeerDeliveryLocks,
     removed_sync_limits: peers::RemovedSyncLimits,
+    pub(crate) join_limits: crate::client::JoinLimits,
     /// Downloads and local uploads of the same attachment share one staging file.
     blob_locks: peers::BlobLocks,
     /// Serializes staging quota admission without serializing active transfers.
@@ -698,6 +719,7 @@ impl Runtime {
             sync_peers: std::sync::Mutex::new(HashMap::new()),
             peer_delivery_locks: peers::PeerDeliveryLocks::default(),
             removed_sync_limits: peers::RemovedSyncLimits::default(),
+            join_limits: crate::client::JoinLimits::default(),
             blob_locks: peers::BlobLocks::default(),
             staging_room_lock: Mutex::new(()),
             boot: uuid::Uuid::new_v4().simple().to_string(),
@@ -1888,6 +1910,56 @@ impl Runtime {
             .context("execution path does not exist")?;
         path.authorize_work(&self.data_dir, &self.settings_snapshot().roots)
             .map_err(anyhow::Error::from)
+    }
+}
+
+#[cfg(test)]
+mod background_task_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn background_tasks_caps_concurrency_and_queue_and_shuts_down_cleanly() {
+        let tasks = BackgroundTasks::with_limits(2, 2);
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        // Fill the 2 active slots.
+        for _ in 0..2 {
+            let started = started.clone();
+            let release = release.clone();
+            tasks
+                .spawn(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    release.notified().await;
+                })
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Fill the 2 queued slots; the 3rd queued submission must be rejected immediately.
+        for _ in 0..2 {
+            let release = release.clone();
+            tasks
+                .spawn(async move {
+                    release.notified().await;
+                })
+                .unwrap();
+        }
+        let overflow = tasks.spawn(async {});
+        assert!(overflow.is_err(), "queue overflow must be rejected");
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+
+        // Shutdown must still abort and join cleanly even when the queue is full.
+        tokio::time::timeout(Duration::from_secs(2), tasks.shutdown())
+            .await
+            .expect("shutdown must not deadlock on a full queue");
     }
 }
 

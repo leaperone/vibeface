@@ -212,6 +212,9 @@ impl Store {
             "search query must contain 1-1024 bytes of text"
         );
         let graph = read_graph(&self.connection, network)?;
+        // Literal Unicode text matching; JSON keys, IDs, attachment names, prompts,
+        // metadata and control commands never participate in matching.
+        let query = request.query.to_lowercase();
         let mut candidates = Vec::new();
         let conversation = match &request.scope {
             MessageSearchScope::BotMain { bot_id } => {
@@ -226,6 +229,9 @@ impl Store {
                     .optional()?
                     .context("Bot not found")?;
                 for message in self.main_messages(network, &conversation)? {
+                    if !message.text.to_lowercase().contains(&query) {
+                        continue;
+                    }
                     let event = log::event_from(&self.connection, network, &message.event_hash)?
                         .context("message event not found")?;
                     candidates.push((
@@ -275,6 +281,9 @@ impl Store {
                         } => (message_id, text),
                         _ => continue,
                     };
+                    if !text.to_lowercase().contains(&query) {
+                        continue;
+                    }
                     candidates.push((
                         rank.clone(),
                         MessageSearchItem {
@@ -291,10 +300,6 @@ impl Store {
                 String::new()
             }
         };
-        // Literal Unicode text matching; JSON keys, IDs, attachment names, prompts,
-        // metadata and control commands never participate in matching.
-        let query = request.query.to_lowercase();
-        candidates.retain(|(_, item)| item.text.to_lowercase().contains(&query));
         candidates.sort_by(|(a, _), (b, _)| a.cmp(b));
         let authority = if conversation.is_empty() {
             self.workspace_projection_authority(network)?

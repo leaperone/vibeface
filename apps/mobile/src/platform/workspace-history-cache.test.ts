@@ -102,3 +102,23 @@ test('storage controls count and clear only the selected network and device', ()
   assert.ok(cache.read(otherNetwork))
   assert.ok(cache.read(otherDevice))
 })
+
+test('clear and reset drop cached in-memory records so reads re-read storage cleanly', () => {
+  const { cache, records } = setup()
+  let reads = 0
+  const instrumented = createWorkspaceHistoryCache({
+    storage: {
+      getItem: (key: string) => { reads++; return records.get(key) ?? null },
+      setItem: (key: string, value: string) => { records.set(key, value) },
+    },
+  })
+  instrumented.write(scope, input())
+  assert.ok(instrumented.read(scope))
+  records.clear()
+  instrumented.reset()
+  assert.equal(instrumented.read(scope), null)
+  assert.ok(reads > 0)
+  cache.write(scope, input())
+  cache.clear(scope)
+  assert.equal(cache.read(scope), null)
+})

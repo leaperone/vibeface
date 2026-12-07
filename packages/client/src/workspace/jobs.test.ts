@@ -114,6 +114,10 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'next-run copy comes from scheduleNextRunCaption', pattern: /下次时刻待确认|下次 \$\{formatWhen/ },
     { files: ['apps/app/src/features/chat/elements/result-feedback.tsx', 'apps/mobile/src/features/chat/result-feedback.tsx'], rule: 'feedback status comes from feedbackSavedStatus', pattern: /反馈尚未保存，草稿已保留|反馈已保存在/ },
     { files: ['apps/app/src/features/workspace/workspace-chat.tsx', 'apps/app/src/features/workspace/channels.tsx'], rule: 'channel coordinator copy comes from presentation helpers', pattern: /默认协调 \$\{/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'unsaved-read copy comes from deviceCopy.ai', pattern: /上次修改结果未确认，重新读取后再试/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'login rail copy comes from deviceCopy.ai', pattern: /在节点终端运行命令登录 Cursor|完成后刷新状态/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'App Server socket copy comes from deviceCopy.ai', pattern: /填写节点电脑上的绝对路径|本地连接文件的绝对路径/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'probe catalog copy comes from deviceCopy.ai', pattern: /模型列表可能不完整，可手填|模型列表暂不可用，可手填模型名/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

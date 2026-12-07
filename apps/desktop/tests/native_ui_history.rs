@@ -620,3 +620,152 @@ fn empty_owner_coverage_never_fabricates_an_owner_observation() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn section_rows_stay_bounded_across_long_lived_pushes_snapshots_and_pages() -> Result<()> {
+    let mut history = state();
+    let max = history::MAX_SECTION_ROWS;
+    load(
+        &mut history,
+        snapshot(
+            "a",
+            S::Messages,
+            json!([{"message_id":"m-000000","rank":"000000","text":"first"}]),
+            Some("older-0"),
+        ),
+    )?;
+    // Capture an in-flight page ticket before push eviction occurs.
+    let stale_before_push_evict = history.begin_page(S::Messages)?;
+    for i in 1..=(max + 40) {
+        let id = format!("m-{i:06}");
+        let rank = format!("{i:06}");
+        history.apply_push(json!({
+            "conversation_id": "conversation",
+            "history_authority": "a",
+            "messages": [{"message_id": id, "rank": rank, "text": "push"}]
+        }))?;
+    }
+    let msg_rows = &history.section(S::Messages).rows;
+    assert_eq!(msg_rows.len(), max);
+    assert_eq!(
+        msg_rows.first().unwrap().value["message_id"],
+        format!("m-{:06}", 41)
+    );
+    assert_eq!(
+        msg_rows.last().unwrap().value["message_id"],
+        format!("m-{:06}", max + 40)
+    );
+    assert!(
+        history.section(S::Messages).coverage.is_none(),
+        "push eviction must clear stale coverage instead of claiming complete or keeping an outdated cursor"
+    );
+    assert!(
+        history.materialize()["history"]["messages"].is_null(),
+        "materialized snapshot must not leak stale base coverage after push eviction"
+    );
+    assert_eq!(
+        history.apply_page(
+            &stale_before_push_evict,
+            page(
+                "a",
+                S::Messages,
+                json!([{"message_id":"m-stale","rank":"000000","text":"stale"}]),
+                None,
+            ),
+        )?,
+        ApplyResult::Stale,
+        "push eviction must bump traversal to fence in-flight page tickets"
+    );
+
+    // Snapshot deltas keep newest rows bounded and restore fresh authoritative coverage.
+    let newest_id = format!("m-{:06}", max + 41);
+    let newest_rank = format!("{:06}", max + 41);
+    load(
+        &mut history,
+        snapshot(
+            "a",
+            S::Messages,
+            json!([{"message_id": newest_id, "rank": newest_rank, "text": "snap"}]),
+            Some("older-after-evict"),
+        ),
+    )?;
+    let msg_rows = &history.section(S::Messages).rows;
+    assert_eq!(msg_rows.len(), max);
+    assert_eq!(msg_rows.last().unwrap().value["message_id"], newest_id);
+    assert_eq!(
+        history
+            .section(S::Messages)
+            .coverage
+            .as_ref()
+            .and_then(|c| c.next_cursor.as_deref()),
+        Some("older-after-evict")
+    );
+    assert!(
+        history.begin_page(S::Messages).is_err(),
+        "begin_page refuses paging past MAX_SECTION_ROWS instead of truncating the newest tail"
+    );
+
+    // Paging near the cap keeps ALL newest rows intact (no middle gap) and live pushes attach cleanly.
+    let mut paged = state();
+    let initial_start = 100usize;
+    let initial_count = max - 5;
+    let initial_rows: Vec<Value> = (initial_start..(initial_start + initial_count))
+        .map(|i| json!({"message_id": format!("m-{i:06}"), "rank": format!("{i:06}"), "text": "init"}))
+        .collect();
+    load(
+        &mut paged,
+        snapshot(
+            "a",
+            S::Messages,
+            Value::Array(initial_rows),
+            Some("c-older"),
+        ),
+    )?;
+    let ticket = paged.begin_page(S::Messages)?;
+    let older_rows: Vec<Value> = (80..100)
+        .map(|i| json!({"message_id": format!("m-{i:06}"), "rank": format!("{i:06}"), "text": "older"}))
+        .collect();
+    assert_eq!(
+        paged.apply_page(
+            &ticket,
+            page("a", S::Messages, Value::Array(older_rows), None)
+        )?,
+        ApplyResult::Applied
+    );
+    let msg_rows = &paged.section(S::Messages).rows;
+    assert_eq!(msg_rows.len(), max);
+    // Oldest 15 rows from the page were dropped, keeping contiguous [95 .. initial_start + initial_count).
+    assert_eq!(msg_rows.first().unwrap().value["message_id"], "m-000095");
+    assert_eq!(
+        msg_rows.last().unwrap().value["message_id"],
+        format!("m-{:06}", initial_start + initial_count - 1)
+    );
+    assert!(
+        paged.section(S::Messages).coverage.is_none(),
+        "when apply_page drops older rows to stay under MAX_SECTION_ROWS it must not report complete"
+    );
+    // Live push appends directly after the intact newest row with zero middle gap.
+    let next_idx = initial_start + initial_count;
+    paged.apply_push(json!({
+        "conversation_id": "conversation",
+        "history_authority": "a",
+        "messages": [{"message_id": format!("m-{next_idx:06}"), "rank": format!("{next_idx:06}"), "text": "live"}]
+    }))?;
+    let msg_rows = &paged.section(S::Messages).rows;
+    assert_eq!(msg_rows.len(), max);
+    assert_eq!(msg_rows.first().unwrap().value["message_id"], "m-000096");
+    assert_eq!(
+        msg_rows.last().unwrap().value["message_id"],
+        format!("m-{next_idx:06}")
+    );
+    for pair in msg_rows.windows(2) {
+        let a: usize = pair[0].value["rank"].as_str().unwrap().parse().unwrap();
+        let b: usize = pair[1].value["rank"].as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            b,
+            a + 1,
+            "chronological rows must stay contiguous with no middle gap"
+        );
+    }
+    Ok(())
+}

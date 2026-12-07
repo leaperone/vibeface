@@ -16,6 +16,11 @@ struct TransferTerms {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     budget_id: Option<String>,
 }
+const MAX_TRANSFER_INTENTS_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TRANSFER_INTENTS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TRANSFER_INTENTS: usize = 512;
+const TRANSFER_INTENT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TransferIntent {
@@ -24,6 +29,8 @@ struct TransferIntent {
     client_id: String,
     target_node: String,
     terms: TransferTerms,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recorded_at_ms: Option<u64>,
 }
 impl Backend {
     pub(super) async fn refresh_delivery(&mut self) -> Result<()> {
@@ -45,6 +52,12 @@ impl Backend {
             .as_str();
         ensure!(delivery.node_peer == target, "文件传输状态不属于当前设备");
         delivery.orders = decode_list(&list, "orders")?;
+        let intents_path = self.client_directory()?.join("delivery-intents.json");
+        let mut intents = if delivery.orders.iter().any(|order| order.role == "sender") {
+            Some(read_intents(intents_path.clone()).await?)
+        } else {
+            None
+        };
         for order in &delivery.orders {
             validate_transfer_order(order)?;
             ensure!(
@@ -56,7 +69,31 @@ impl Backend {
                 },
                 "订单不属于当前设备角色"
             );
-            self.validate_quote(order).await?;
+            if let Some(entries) = intents.as_ref() {
+                self.validate_quote_with_intents(order, entries)?;
+            }
+        }
+        if let Some(mut entries) = intents.take() {
+            let client = self.client()?;
+            let network_id = client.network_id().to_owned();
+            let client_id = client.client_id().to_owned();
+            let target_node = target.to_owned();
+            if let Some(encoded) = prune_and_encode_delivery_intents(
+                &mut entries,
+                &network_id,
+                &client_id,
+                &target_node,
+                &delivery.orders,
+                now_ms(),
+                MAX_TRANSFER_INTENTS,
+                MAX_TRANSFER_INTENTS_BYTES,
+            )? {
+                let path = intents_path;
+                tokio::task::spawn_blocking(move || {
+                    vibeface_bridge::platform::privatefs::write_atomic(&path, &encoded)
+                })
+                .await??;
+            }
         }
         delivery.providers = decode_list(&providers, "providers")?;
         match budgets {
@@ -257,8 +294,18 @@ impl Backend {
         if order.role != "sender" {
             return Ok(());
         }
-        let client = self.client()?;
         let entries = read_intents(self.client_directory()?.join("delivery-intents.json")).await?;
+        self.validate_quote_with_intents(order, &entries)
+    }
+    fn validate_quote_with_intents(
+        &self,
+        order: &TransferOrder,
+        entries: &BTreeMap<String, TransferIntent>,
+    ) -> Result<()> {
+        if order.role != "sender" {
+            return Ok(());
+        }
+        let client = self.client()?;
         let Some(intent) = entries
             .values()
             .find(|intent| intent.intent_id == order.intent_id)
@@ -304,10 +351,162 @@ fn read_intents_now(path: &Path) -> Result<BTreeMap<String, TransferIntent>> {
     }
     let bytes = vibeface_bridge::platform::privatefs::read_private_bounded(
         path,
-        4 * 1024 * 1024,
+        MAX_TRANSFER_INTENTS_FILE_BYTES as u64,
         "文件传输意图",
     )?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+fn is_intent_expired(intent: &TransferIntent, now: u64) -> bool {
+    intent
+        .recorded_at_ms
+        .is_some_and(|recorded| now.saturating_sub(recorded) > TRANSFER_INTENT_TTL_MS)
+}
+fn is_completed_non_restartable_sender_order(order: &TransferOrder) -> bool {
+    order.role == "sender"
+        && order.acceptance != "recoverable"
+        && matches!(
+            order.phase.as_str(),
+            "paid" | "refunded" | "failed" | "completed"
+        )
+        && !transfer_settlement_uncertain(order)
+}
+struct ProtectedIntents<'a> {
+    fingerprint: Option<&'a str>,
+    scope: Option<(&'a str, &'a str, &'a str)>,
+    active_intent_ids: &'a std::collections::HashSet<&'a str>,
+}
+impl ProtectedIntents<'_> {
+    fn is_protected(&self, key: &str, intent: &TransferIntent) -> bool {
+        if self.fingerprint == Some(key) {
+            return true;
+        }
+        if let Some((network_id, client_id, target_node)) = self.scope
+            && intent.network_id == network_id
+            && intent.client_id == client_id
+            && intent.target_node == target_node
+            && self.active_intent_ids.contains(intent.intent_id.as_str())
+        {
+            return true;
+        }
+        false
+    }
+}
+fn active_order_intent_ids(orders: &[TransferOrder]) -> std::collections::HashSet<&str> {
+    orders
+        .iter()
+        .filter(|order| order.role == "sender" && !is_completed_non_restartable_sender_order(order))
+        .map(|order| order.intent_id.as_str())
+        .collect()
+}
+fn prune_intents_for_orders(
+    entries: &mut BTreeMap<String, TransferIntent>,
+    network_id: &str,
+    client_id: &str,
+    target_node: &str,
+    orders: &[TransferOrder],
+    now: u64,
+) -> bool {
+    let active_intent_ids = active_order_intent_ids(orders);
+    let completed_intent_ids: std::collections::HashSet<&str> = orders
+        .iter()
+        .filter(|order| is_completed_non_restartable_sender_order(order))
+        .map(|order| order.intent_id.as_str())
+        .collect();
+    let before = entries.len();
+    entries.retain(|_, intent| {
+        let same_scope = intent.network_id == network_id
+            && intent.client_id == client_id
+            && intent.target_node == target_node;
+        if same_scope && completed_intent_ids.contains(intent.intent_id.as_str()) {
+            return false;
+        }
+        if is_intent_expired(intent, now)
+            && !(same_scope && active_intent_ids.contains(intent.intent_id.as_str()))
+        {
+            return false;
+        }
+        true
+    });
+    entries.len() != before
+}
+#[allow(clippy::too_many_arguments)]
+fn prune_and_encode_delivery_intents(
+    entries: &mut BTreeMap<String, TransferIntent>,
+    network_id: &str,
+    client_id: &str,
+    target_node: &str,
+    orders: &[TransferOrder],
+    now: u64,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    let pruned = prune_intents_for_orders(entries, network_id, client_id, target_node, orders, now);
+    let over_cap = entries.len() > max_entries;
+    if !pruned && !over_cap {
+        return Ok(None);
+    }
+    let active_ids = active_order_intent_ids(orders);
+    let protected = ProtectedIntents {
+        fingerprint: None,
+        scope: Some((network_id, client_id, target_node)),
+        active_intent_ids: &active_ids,
+    };
+    Ok(Some(bound_transfer_intents(
+        entries,
+        &protected,
+        now,
+        max_entries,
+        max_bytes,
+    )?))
+}
+fn evict_oldest_intent(
+    entries: &mut BTreeMap<String, TransferIntent>,
+    protected: &ProtectedIntents<'_>,
+) -> bool {
+    let victim = entries
+        .iter()
+        .filter(|(key, intent)| !protected.is_protected(key.as_str(), intent))
+        .min_by_key(|(key, intent)| (intent.recorded_at_ms.unwrap_or(0), key.as_str()))
+        .map(|(key, _)| key.clone());
+    if let Some(key) = victim {
+        entries.remove(&key);
+        true
+    } else {
+        false
+    }
+}
+fn bound_transfer_intents(
+    entries: &mut BTreeMap<String, TransferIntent>,
+    protected: &ProtectedIntents<'_>,
+    now: u64,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    entries.retain(|key, intent| {
+        protected.is_protected(key.as_str(), intent) || !is_intent_expired(intent, now)
+    });
+    while entries.len() > max_entries {
+        if !evict_oldest_intent(entries, protected) {
+            break;
+        }
+    }
+    let mut encoded = serde_json::to_vec(entries)?;
+    while encoded.len() > max_bytes && entries.len() > 1 {
+        if !evict_oldest_intent(entries, protected) {
+            break;
+        }
+        encoded = serde_json::to_vec(entries)?;
+    }
+    ensure!(
+        encoded.len() <= MAX_TRANSFER_INTENTS_FILE_BYTES,
+        "文件传输意图记录超过本机存储上限"
+    );
+    Ok(encoded)
 }
 async fn read_intents(path: PathBuf) -> Result<BTreeMap<String, TransferIntent>> {
     tokio::task::spawn_blocking(move || read_intents_now(&path)).await?
@@ -395,6 +594,32 @@ async fn remember_transfer_intent(
     terms: TransferTerms,
     restart: Option<TransferOrder>,
 ) -> Result<String> {
+    remember_transfer_intent_bounded(
+        path,
+        network,
+        client,
+        target,
+        terms,
+        restart,
+        now_ms(),
+        MAX_TRANSFER_INTENTS,
+        MAX_TRANSFER_INTENTS_BYTES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remember_transfer_intent_bounded(
+    path: PathBuf,
+    network: String,
+    client: String,
+    target: String,
+    terms: TransferTerms,
+    restart: Option<TransferOrder>,
+    now: u64,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<String> {
     // The single Backend actor owns this profile. Compare and replace in one storage
     // operation so no await separates its existing-ID check from the atomic private write.
     tokio::task::spawn_blocking(move || {
@@ -405,6 +630,13 @@ async fn remember_transfer_intent(
             )?)
         );
         let mut entries = read_intents_now(&path)?;
+        if restart.is_none()
+            && entries
+                .get(&fingerprint)
+                .is_some_and(|intent| is_intent_expired(intent, now))
+        {
+            entries.remove(&fingerprint);
+        }
         if let Some(intent) = entries.get(&fingerprint) {
             ensure!(
                 intent.network_id == network
@@ -426,16 +658,25 @@ async fn remember_transfer_intent(
         }
         let intent_id = uuid::Uuid::new_v4().to_string();
         entries.insert(
-            fingerprint,
+            fingerprint.clone(),
             TransferIntent {
                 intent_id: intent_id.clone(),
                 network_id: network,
                 client_id: client,
                 target_node: target,
                 terms,
+                recorded_at_ms: Some(now),
             },
         );
-        vibeface_bridge::platform::privatefs::write_atomic(&path, &serde_json::to_vec(&entries)?)?;
+        let empty_active = std::collections::HashSet::new();
+        let protected = ProtectedIntents {
+            fingerprint: Some(&fingerprint),
+            scope: None,
+            active_intent_ids: &empty_active,
+        };
+        let encoded =
+            bound_transfer_intents(&mut entries, &protected, now, max_entries, max_bytes)?;
+        vibeface_bridge::platform::privatefs::write_atomic(&path, &encoded)?;
         Ok(intent_id)
     })
     .await?
@@ -897,6 +1138,7 @@ mod restart_tests {
             client_id: "client".into(),
             target_node: "a".repeat(64),
             terms: terms(),
+            recorded_at_ms: None,
         };
         validate_restart_intent(&intent, &order, "network", "client", &"a".repeat(64))?;
         for invalid in [
@@ -1128,5 +1370,204 @@ mod restart_tests {
         let mut changed = order;
         changed.acceptance = "strict".into();
         assert!(!can_restart_transfer(&changed));
+    }
+
+    #[tokio::test]
+    async fn delivery_intents_prune_expired_completed_and_enforce_count_and_byte_caps() -> Result<()>
+    {
+        let root = std::env::temp_dir().join(format!(
+            "native-delivery-intents-bound-{}",
+            uuid::Uuid::new_v4()
+        ));
+        vibeface_bridge::platform::privatefs::create_dir(&root)?;
+        let path = root.join("delivery-intents.json");
+        let target = "a".repeat(64);
+        let base_time = 10_000_000_000u64;
+
+        let mut old_terms = terms();
+        old_terms.name = "expired.bin".into();
+        let expired_id = remember_transfer_intent_bounded(
+            path.clone(),
+            "network".into(),
+            "client".into(),
+            target.clone(),
+            old_terms,
+            None,
+            base_time,
+            4,
+            MAX_TRANSFER_INTENTS_BYTES,
+        )
+        .await?;
+
+        let fresh_time = base_time + TRANSFER_INTENT_TTL_MS + 1;
+        let mut ids = Vec::new();
+        for i in 0..6 {
+            let mut next = terms();
+            next.name = format!("file-{i}.bin");
+            let id = remember_transfer_intent_bounded(
+                path.clone(),
+                "network".into(),
+                "client".into(),
+                target.clone(),
+                next,
+                None,
+                fresh_time + i,
+                4,
+                MAX_TRANSFER_INTENTS_BYTES,
+            )
+            .await?;
+            ids.push(id);
+        }
+        let entries = read_intents(path.clone()).await?;
+        assert_eq!(entries.len(), 4, "count cap must evict oldest intents");
+        assert!(
+            !entries.values().any(|entry| entry.intent_id == expired_id),
+            "expired intent must be pruned"
+        );
+        assert!(
+            !entries
+                .values()
+                .any(|entry| entry.intent_id == ids[0] || entry.intent_id == ids[1]),
+            "oldest intents must be evicted first"
+        );
+        for kept in &ids[2..] {
+            assert!(entries.values().any(|entry| &entry.intent_id == kept));
+        }
+
+        // Byte cap keeps encoded file under the limit while preserving the newest intent.
+        let mut big = terms();
+        big.name = "large-file-name.bin".into();
+        let newest = remember_transfer_intent_bounded(
+            path.clone(),
+            "network".into(),
+            "client".into(),
+            target.clone(),
+            big,
+            None,
+            fresh_time + 100,
+            64,
+            1_024,
+        )
+        .await?;
+        let raw_bytes = std::fs::read(&path)?;
+        assert!(raw_bytes.len() <= 1_024);
+        let entries = read_intents(path.clone()).await?;
+        assert!(entries.values().any(|entry| entry.intent_id == newest));
+
+        // Completed non-restartable (strict) sender orders prune their intents,
+        // while recoverable terminal orders preserve theirs for restart.
+        let mut entries = entries;
+        let strict_id = "00000000-0000-4000-8000-0000000000aa";
+        let recoverable_id = "00000000-0000-4000-8000-0000000000bb";
+        entries.insert(
+            "strict-fp".into(),
+            TransferIntent {
+                intent_id: strict_id.into(),
+                network_id: "network".into(),
+                client_id: "client".into(),
+                target_node: target.clone(),
+                terms: terms(),
+                recorded_at_ms: Some(fresh_time + 200),
+            },
+        );
+        entries.insert(
+            "recoverable-fp".into(),
+            TransferIntent {
+                intent_id: recoverable_id.into(),
+                network_id: "network".into(),
+                client_id: "client".into(),
+                target_node: target.clone(),
+                terms: terms(),
+                recorded_at_ms: Some(fresh_time + 200),
+            },
+        );
+        let mut strict_order = terminal(strict_id);
+        strict_order.acceptance = "strict".into();
+        let recoverable_order = terminal(recoverable_id);
+        assert!(prune_intents_for_orders(
+            &mut entries,
+            "network",
+            "client",
+            &target,
+            &[strict_order.clone(), recoverable_order.clone()],
+            fresh_time + 201,
+        ));
+        assert!(!entries.contains_key("strict-fp"));
+        assert!(entries.contains_key("recoverable-fp"));
+
+        // An active/recoverable >30d sender order's intent must survive the full
+        // apply_delivery_refresh prune + bound pipeline (both TTL and count eviction).
+        let old_recoverable_id = "00000000-0000-4000-8000-0000000000cc";
+        let old_expired_unused_id = "00000000-0000-4000-8000-0000000000dd";
+        let mut refresh_entries = BTreeMap::from([
+            (
+                "old-recoverable-fp".to_owned(),
+                TransferIntent {
+                    intent_id: old_recoverable_id.into(),
+                    network_id: "network".into(),
+                    client_id: "client".into(),
+                    target_node: target.clone(),
+                    terms: terms(),
+                    recorded_at_ms: Some(base_time),
+                },
+            ),
+            (
+                "old-unused-fp".to_owned(),
+                TransferIntent {
+                    intent_id: old_expired_unused_id.into(),
+                    network_id: "network".into(),
+                    client_id: "client".into(),
+                    target_node: target.clone(),
+                    terms: terms(),
+                    recorded_at_ms: Some(base_time),
+                },
+            ),
+            (
+                "fresh-unprotected-1".to_owned(),
+                TransferIntent {
+                    intent_id: "00000000-0000-4000-8000-0000000000ee".into(),
+                    network_id: "network".into(),
+                    client_id: "client".into(),
+                    target_node: target.clone(),
+                    terms: terms(),
+                    recorded_at_ms: Some(fresh_time + 1),
+                },
+            ),
+            (
+                "fresh-unprotected-2".to_owned(),
+                TransferIntent {
+                    intent_id: "00000000-0000-4000-8000-0000000000ff".into(),
+                    network_id: "network".into(),
+                    client_id: "client".into(),
+                    target_node: target.clone(),
+                    terms: terms(),
+                    recorded_at_ms: Some(fresh_time + 2),
+                },
+            ),
+        ]);
+        let old_recoverable_order = terminal(old_recoverable_id);
+        let encoded = prune_and_encode_delivery_intents(
+            &mut refresh_entries,
+            "network",
+            "client",
+            &target,
+            &[old_recoverable_order],
+            fresh_time + 300,
+            2,
+            MAX_TRANSFER_INTENTS_BYTES,
+        )?
+        .expect("expired unused intent and over-cap entries must trigger rewrite");
+        let decoded: BTreeMap<String, TransferIntent> = serde_json::from_slice(&encoded)?;
+        assert_eq!(decoded.len(), 2);
+        assert!(
+            decoded.contains_key("old-recoverable-fp"),
+            "active/recoverable >30d sender order intent must survive TTL and count eviction"
+        );
+        assert!(!decoded.contains_key("old-unused-fp"));
+        assert!(!decoded.contains_key("fresh-unprotected-1"));
+        assert!(decoded.contains_key("fresh-unprotected-2"));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }
