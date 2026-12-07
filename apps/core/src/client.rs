@@ -843,7 +843,9 @@ const RECOVERY_DUE: &str = "this recovery is about to take effect and can no lon
 const RECOVERY_READ_DOMAIN: &str = "identity-recovery-read";
 
 async fn dispatch(node: &Arc<Runtime>, session: &mut Session, input: ClientInput) -> Result<Value> {
-    let action = UserAction::of(&input);
+    // Join requests also come through here from devices not yet in the network; they are not
+    // the owner's actions and must not let a stranger fill the log.
+    let action = session.operator.then(|| UserAction::of(&input)).flatten();
     let result = if command::client_policy(&input).consistency == ReadConsistency::CommittedDisplay
     {
         let authority = Authority::initialize(node, session, node.local_access.subscribe()).await?;
@@ -859,6 +861,25 @@ async fn dispatch(node: &Arc<Runtime>, session: &mut Session, input: ClientInput
     }
     result
 }
+
+/// Reads and plumbing outside the Read lane, which `user.action` would otherwise log on every poll.
+const NOT_ACTIONS: &[&str] = &[
+    "log",
+    "logs",
+    "subscribe",
+    "authenticate",
+    "info",
+    "conversation",
+    "confirm_writable",
+    "diagnostics",
+    "provider_models",
+    "provider_probe",
+    "join_check",
+    "join_status",
+    "recovery_state",
+    "node_join_status",
+    "node_join_check",
+];
 
 /// A write from any client, logged by name only: never its params or message text.
 struct UserAction {
@@ -879,21 +900,17 @@ impl UserAction {
                 started,
             });
         };
-        if command.policy().lane == Lane::Read
-            || matches!(
-                command,
-                ClientCommand::Log(_)
-                    | ClientCommand::Logs(_)
-                    | ClientCommand::Subscribe(_)
-                    | ClientCommand::Authenticate(_)
-                    | ClientCommand::Info(_)
-            )
-        {
+        let business = match command {
+            ClientCommand::Rpc(Ok(business)) => Some(business),
+            _ => None,
+        };
+        let method = business.map_or_else(|| command.name().wire_name(), |b| b.wire_name());
+        if command.policy().lane == Lane::Read || NOT_ACTIONS.contains(&method) {
             return None;
         }
-        let ClientCommand::Rpc(Ok(business)) = command else {
+        let Some(business) = business else {
             return Some(Self {
-                method: command.name().wire_name(),
+                method,
                 command: None,
                 conversation_id: None,
                 started,
@@ -902,7 +919,7 @@ impl UserAction {
         let params = business.params().value();
         let field = |value: &Value| value.as_str().map(str::to_owned);
         Some(Self {
-            method: business.wire_name(),
+            method,
             command: matches!(business, BusinessCommand::WorkspaceCommand(_))
                 .then(|| field(&params["command"]["kind"]))
                 .flatten(),

@@ -89,7 +89,7 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 | `event` | 事件名，例如 `work.dispatched` |
 | `message` | 说明 |
 | `conversation_id`、`work_id`、`thread_id` | 知道时才有 |
-| `trigger` | 一轮回复的触发编号，例如 `message:<消息 ID>`。这一轮里记的所有日志都带它，包括 Provider 各阶段的耗时 |
+| `trigger` | 一轮回复的触发编号，例如 `message:<消息 ID>`。调度领取这一轮之后记的日志都带它，包括 Provider 各阶段的耗时；领取之前的准备日志不带 |
 | `fields` | 其余字段 |
 
 默认级别是 Vibeface 的 info 和依赖库的 warn；启动 Node 和 `update` 之外的命令不显示依赖库日志。iroh 的连接处理（`iroh::protocol`）和 gossip 网络层（`iroh_gossip::net`，含拨号、发送队列满和解码失败，`iroh_gossip::net::util` 除外）只记 error：陌生设备握手失败、对端不在线都属常态，对端和邻居的上下线看 `peer.*` 与 `mesh.*`，Vibeface 自己处理连入连接时出的错记为 `net.accept_failed`。可用 `RUST_LOG` 环境变量调整，例如 `RUST_LOG=warn,vibeface=debug`；要看回这两类握手告警，用 `RUST_LOG=warn,vibeface=info,vibeface_bridge=info`。前台在终端运行时日志同时以文本打印到终端。`node.log` 写到 8 MiB 时改名为 `node.log.1`，旧文件依次后移，共保留 5 个。
@@ -132,8 +132,8 @@ Node 没在运行时只输出前四行并以非零码退出，`Detail` 给出原
 | `node.stopping`、`node.stopped` | Node 开始停止和停止完成。`reason` 是 `stop_requested`（收到停止信号）、`parent_closed`（桌面 App 退出）、`rejoin`、`api` 或 `maintenance`，出错停止时为 error 级并带 `error`。有 `node.started` 却没有 `node.stopped`，说明进程被强制结束或崩溃 |
 | `input.accepted`、`input.rejected` | 收下或拒收一条发来的消息，带 `conversation_id`、`message_id`；收下时 `state` 是排队结果，拒收时 `code` 和 `error` 是原因 |
 | `input.admitted` | 当时没排上队的消息重试后排上了 |
-| `user.action` | 网页、手机、桌面 App 或命令行发来的一次写操作（只读请求不记）：`method` 是请求名，`command` 是工作区命令的类型（如 `create_task`、`control_task`、`post_channel_message`），`device` 是发起设备，`operator` 表示经本机维护 socket，`outcome` 是 `ok` 或 `error`（带 `error`），`duration_ms` 是 Node 处理耗时。不记参数和消息正文 |
-| `agent.turn.started` | 调度领取一个作业后协调 Agent 一轮开始执行，带 `attempt`、`provider`，`queued_ms` 是从消息收下到开始的排队时间 |
+| `user.action` | 网页、手机、桌面 App 或命令行发来的一次写操作（只读请求、轮询和尚未加入网络的设备发来的加入请求不记）：`method` 是请求名，`command` 是工作区命令的类型（如 `create_task`、`control_task`、`post_channel_message`），`device` 是发起设备，`operator` 表示经本机维护 socket，`outcome` 是 `ok` 或 `error`（带 `error`），`duration_ms` 是 Node 处理耗时。不记参数和消息正文 |
+| `agent.turn.started` | 调度领取一个作业后协调 Agent 一轮开始执行，带 `attempt`、`provider`，`queued_ms` 是从消息收下到这次开始的时间，重试或额度用完后重新领取时包含之前的尝试和等待 |
 | `agent.turn.first_output` | 这一轮第一次有文字输出，`elapsed_ms` 从开始执行算起 |
 | `agent.turn.finished`、`agent.turn.held` | 一轮结束（带 `state`，没回复时带 `failure`）或因当天额度用完留在队列，`duration_ms` 是执行耗时，`total_ms` 是从消息收下算起的总耗时 |
 | `provider.stage.finished` | Provider 的一个阶段（`stage`，如启动、开会话、执行）结束，`elapsed_ms` 是这一阶段的耗时 |

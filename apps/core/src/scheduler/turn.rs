@@ -1105,7 +1105,9 @@ impl TurnAttempt {
                 let has_text = {
                     let mut partial = progress_text.lock().expect("partial text");
                     partial.apply(&progress);
-                    !partial.text().is_empty()
+                    // text() joins the whole reply, so stop asking once the first output is logged.
+                    !first_output.load(std::sync::atomic::Ordering::Relaxed)
+                        && !partial.text().is_empty()
                 };
                 if has_text && !first_output.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     tracing::info!(
