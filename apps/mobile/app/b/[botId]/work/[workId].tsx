@@ -7,7 +7,7 @@ import { ScrollView, View } from 'react-native'
 import { KeyboardAwareScrollView, type KeyboardAwareScrollViewRef } from 'react-native-keyboard-controller'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { outcomeUnknown, rawError, workFailure } from '@vibeface/client/lib/errors.ts'
-import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpCopy, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
+import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpCopy, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
 import { projectName, questionFocusGoneInWork, questionFocusSyncPending, workApproval } from '@vibeface/client/workspace/questions.ts'
 import { workChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
@@ -125,12 +125,13 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
   // A work whose result is unknown may still write; new input waits until the result is checked.
   const inputPaused = !canContinue && (!work.outcome || unknown || work.outcome === "unverified")
   const inputIntent = canContinue || inputPaused ? promptIntent(text) : "new_task"
+  const recordsNotice = recentRecordsNotice(shared.connectionOnline, shared.synced)
   return <KeyboardAwareScrollView ref={scroll} keyboardShouldPersistTaps="handled" bottomOffset={16} contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
     <Stack.Screen options={{ title: work.title || '任务' }} />
     <Button variant="ghost" className="self-start" accessibilityLabel={`打开所属 Bot ${bot.name}`} onPress={() => router.push(`/b/${bot.bot_id}`)}><Icon as={Bot} /><Text>{bot.name}</Text></Button>
     <Text className="text-sm text-muted">来源：共享历史中的工作记录。完整执行历史未提供。</Text>
     <Button variant="ghost" className="self-start" disabled={!shared.connectionOnline} onPress={() => setRetry((value) => value + 1)}><Text>重新读取工作</Text></Button>
-    {!shared.synced || !shared.connectionOnline ? <Text className="text-sm text-warning">{!shared.connectionOnline ? '连接已断开，显示最近记录；当前状态未知。' : '当前连接尚未完成首读，显示已知记录。'}</Text> : null}
+    {recordsNotice ? <Text className="text-sm text-warning">{recordsNotice}</Text> : null}
     {readError ? <View className="gap-2"><Text className="text-danger">{readError}</Text><Button variant="secondary" className="self-start" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button></View> : null}
     <View className="gap-1">
       {taskStale(state, shared.connectionOnline && shared.synced) ? <Text className="font-medium text-muted">{staleTaskLabel}</Text> : <Text className={cn('font-medium', toneText[tone(state)])}>{taskLabel(state)}</Text>}

@@ -157,6 +157,12 @@ const taskStates: Record<string, string> = {
 export const taskLabel = (state: string) => taskStates[state] ?? stateNames[state] ?? state
 /** A task still running when this device went offline may have moved on since; it reads unknown, not running. */
 export const taskStale = (state: string, connected: boolean) => !connected && taskActive(state)
+/** Cached records banner when the live snapshot is disconnected or still catching up. */
+export function recentRecordsNotice(connectionOnline: boolean, synced: boolean): string | null {
+  if (!connectionOnline) return "连接已断开，显示最近记录；当前状态未知。"
+  if (!synced) return "当前连接尚未完成首读，显示已知记录。"
+  return null
+}
 export const staleTaskLabel = "状态未知"
 /** A task that stopped without a cause of its own: stopped by hand, or its device or app went away mid-turn. Nothing redoes it. */
 export const interruptedCopy = { reason: "中途停下了，不会自动重做" }

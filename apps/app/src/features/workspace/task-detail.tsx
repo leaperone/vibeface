@@ -14,7 +14,7 @@ import { outcomeUnknown,rawError,workFailure } from "@vibeface/client/lib/errors
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { folderLabels } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
-import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
+import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
 import { workChecks,type WorkCheck } from "@vibeface/client/workspace/model.ts"
 import { projectName,questionFocusGoneInWork,questionFocusSyncPending,workApproval } from "@vibeface/client/workspace/questions.ts"
 import type { WorkDetail } from '@vibeface/client/workspace/types.ts'
@@ -152,6 +152,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
   const inputPaused = !canContinue && (!work?.outcome || unknown || work?.outcome === "unverified")
   const inputIntent = canContinue || inputPaused ? promptIntent(input) : "new_task"
 
+  const recordsNotice = recentRecordsNotice(workspace.connectionOnline, true)
   const elapsed = work ? <Elapsed start={work.dispatched_at_ms} end={work.finished_at_ms} active={taskActive(shown) && !taskStale(shown, workspace.connectionOnline)} /> : null
   const content = <>
     {modal && state ? <div className="flex items-center gap-2 pb-4 text-sm text-secondary"><StatusPill tone={tone(state)}>{taskStale(state, workspace.connectionOnline) ? staleTaskLabel : taskLabel(state)}</StatusPill>{elapsed}</div> : null}
@@ -167,7 +168,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
     {!work ? <div className="grid gap-3 p-4"><EmptyState icon={ListChecks} title={!bot ? '找不到这个 Bot' : !workspace.connectionOnline ? '工作状态未知，连接后再读取' : readFailure ? '未能读取这个工作' : '正在读取工作'} /><InlineError error={readFailure} />{bot ? <Button type="button" variant="secondary" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取</Button> : null}</div> : <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-4">
       {bot ? <Link to="/b/$botId" params={{ botId }} className="flex min-h-11 w-fit items-center gap-1.5 rounded-control text-sm font-medium underline-offset-4 hover:underline"><Bot aria-hidden="true" className="size-4" /><span className="sr-only">所属 Bot </span>{bot.name}</Link> : null}
       <div className="grid gap-1"><p className="text-sm text-secondary">来源：共享历史中的工作记录。完整执行历史未提供。</p><Button type="button" variant="ghost" size="sm" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取工作</Button></div>
-      {!workspace.connectionOnline ? <p role="status" className="text-sm text-warning">连接已断开，显示最近记录；当前状态未知。</p> : null}
+      {recordsNotice ? <p role="status" className="text-sm text-warning">{recordsNotice}</p> : null}
       <InlineError error={readFailure} action={{ label: '重新读取', onClick: () => setRetry((value) => value + 1) }} />
       {device || work.cwd || agent ? <p className="flex min-w-0 items-center gap-x-3 text-sm text-secondary">
         {agent && AgentIcon ? <span className="flex shrink-0 items-center gap-1.5"><AgentIcon aria-hidden="true" className="size-4 shrink-0" />{providerNames[agent]}</span> : null}

@@ -1,3 +1,4 @@
+import { utf8ByteLength } from '../lib/byte-size.ts'
 import type { KeyValue } from '../lib/platform.ts'
 import { parseConversation, record } from './model.ts'
 import type { ConversationPayload } from './types.ts'
@@ -57,20 +58,6 @@ function parseIndex(raw: string | null): IndexMeta[] {
 
 const sameScope = (item: ConversationCacheScope, scope: ConversationCacheScope) => item.networkId === scope.networkId && item.deviceId === scope.deviceId
 const sameKey = (item: ConversationCacheKey, key: ConversationCacheKey) => sameScope(item, key) && item.conversationId === key.conversationId
-function bytes(value: string): number {
-  let total = 0
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code < 0x80) total += 1
-    else if (code < 0x800) total += 2
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
-      const next = value.charCodeAt(i + 1)
-      if (next >= 0xdc00 && next <= 0xdfff) { total += 4; i += 1 }
-      else total += 3
-    } else total += 3
-  }
-  return total
-}
 // A slot never changes content under one revision, so cache instances over the same storage share what they parsed.
 const parsedSlots = new WeakMap<KeyValue, Map<number, Stored>>()
 
@@ -121,7 +108,7 @@ export function createConversationCache(options: { storage: KeyValue; maxBytes?:
       const stored = value ? record(JSON.parse(value)) : null
       const entry = stored?.revision === meta.revision ? parseEntry(stored) : null
       if (!entry || !sameKey(entry, meta) || entry.savedAt !== meta.savedAt) return null
-      const size = bytes(value)
+      const size = utf8ByteLength(value)
       if (size > maxBytes) return null
       const item: Stored = { record: entry, slot: meta.slot, revision: meta.revision, bytes: size }
       parsed.set(meta.slot, item)
@@ -172,7 +159,7 @@ export function createConversationCache(options: { storage: KeyValue; maxBytes?:
     save(input: ConversationCacheKey & { payload: ConversationPayload }): void {
       const entry = parseEntry({ ...input, savedAt: (options.now ?? Date.now)() })
       if (!entry) throw new Error('不能缓存这段会话，记录格式不完整。')
-      const previous = loadIndex(), revision = Math.random(), raw = JSON.stringify({ ...entry, revision }), size = bytes(raw)
+      const previous = loadIndex(), revision = Math.random(), raw = JSON.stringify({ ...entry, revision }), size = utf8ByteLength(raw)
       // An oversized conversation must not evict every other useful snapshot.
       if (size > maxBytes) return
       // A new slot keeps the indexed copy readable until the index names this one.

@@ -1,3 +1,4 @@
+import { utf8ByteLength } from '@vibeface/client/lib/byte-size.ts'
 import type { Platform } from '@vibeface/client/lib/platform.ts'
 import { parseWorkspaceHistory } from '@vibeface/client/workspace/model.ts'
 import type { MessageSearchItem, WorkspaceHistory, WorkspaceHistoryItem } from '@vibeface/client/workspace/types.ts'
@@ -9,31 +10,6 @@ type CachedWorkspaceHistory = WorkspaceHistoryCacheScope & {
 type CachedWorkspaceSearchItem = Pick<MessageSearchItem, 'event_hash' | 'message_id' | 'conversation_id' | 'text' | 'created_at_ms' | 'speaker'>
 type StoredHistory = WorkspaceHistoryCacheScope & { savedAt: number; title: string; botIds: string[]; pages: WorkspaceHistory[]; retainedAll: boolean }
 const storageKey = 'workspace-history-cache'
-function utf8Bytes(value: string): number {
-  let count = 0
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code < 0x80) {
-      count += 1
-    } else if (code < 0x800) {
-      count += 2
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      if (i + 1 < value.length) {
-        const next = value.charCodeAt(i + 1)
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          count += 4
-          i += 1
-          continue
-        }
-      }
-      // Unpaired high surrogate encodes as U+FFFD (3 UTF-8 bytes) in TextEncoder.
-      count += 3
-    } else {
-      count += 3
-    }
-  }
-  return count
-}
 const scopeKey = (scope: WorkspaceHistoryCacheScope) => `${scope.networkId.length}:${scope.networkId}\0${scope.deviceId.length}:${scope.deviceId}\0${scope.target.kind}\0${scope.target.id}`
 const validScope = (scope: WorkspaceHistoryCacheScope) => Boolean(scope.networkId && scope.deviceId && scope.target.id)
 
@@ -82,13 +58,13 @@ export function createWorkspaceHistoryCache({ storage, now = Date.now, maxBytes 
   }
   function makeEntry(record: StoredHistory, preEncoded?: string, preBytes?: number): CachedEntry {
     const encoded = preEncoded ?? JSON.stringify(record)
-    return { key: scopeKey(record), record, encoded, byteLen: preBytes ?? utf8Bytes(encoded) }
+    return { key: scopeKey(record), record, encoded, byteLen: preBytes ?? utf8ByteLength(encoded) }
   }
   function allEntries(): CachedEntry[] {
     try {
       const raw = storage.getItem(storageKey)
       if (raw === previousRaw) return previousEntries
-      if (!raw || utf8Bytes(raw) > maxBytes) { setCache(raw, []); return previousEntries }
+      if (!raw || utf8ByteLength(raw) > maxBytes) { setCache(raw, []); return previousEntries }
       const values: unknown = JSON.parse(raw)
       if (!Array.isArray(values) || values.length > maxScopes) { setCache(raw, []); return previousEntries }
       const entries: CachedEntry[] = []
@@ -144,13 +120,13 @@ export function createWorkspaceHistoryCache({ storage, now = Date.now, maxBytes 
     try {
       let record = makeRecord()
       let recordEncoded = JSON.stringify(record)
-      let recordBytes = utf8Bytes(recordEncoded)
+      let recordBytes = utf8ByteLength(recordEncoded)
       while (recordBytes + 2 > maxBytes && events.length > 1) {
         events = events.slice(Math.max(1, Math.floor(events.length / 4)))
         retainedAll = false
         record = makeRecord()
         recordEncoded = JSON.stringify(record)
-        recordBytes = utf8Bytes(recordEncoded)
+        recordBytes = utf8ByteLength(recordEncoded)
       }
       if (recordBytes + 2 > maxBytes) return false
       const targetKey = scopeKey(scope)
