@@ -1413,24 +1413,125 @@ pub(crate) fn message_from(
         .transpose()
 }
 
-pub(crate) fn membership_from(
+struct CachedMembershipBundle {
+    network_id: String,
+    encoded: String,
+    valid_from_ms: u64,
+    valid_until_ms: Option<u64>,
+    view: Arc<AuthorizationView>,
+}
+
+const MEMBERSHIP_CACHE_CAP: usize = 16;
+
+thread_local! {
+    static MEMBERSHIP_BUNDLE_CACHE: std::cell::RefCell<Vec<CachedMembershipBundle>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct CachedArcMembership {
+    state: Arc<NetworkState>,
+    valid_from_ms: u64,
+    valid_until_ms: Option<u64>,
+    view: Arc<AuthorizationView>,
+}
+
+static ARC_MEMBERSHIP_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedArcMembership>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn project_arc_cached(state: &Arc<NetworkState>) -> Result<Arc<AuthorizationView>> {
+    let now = vibeface_secure::membership::now_ms();
+    let cache = ARC_MEMBERSHIP_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.iter().find(|entry| {
+            Arc::ptr_eq(&entry.state, state)
+                && now >= entry.valid_from_ms
+                && entry.valid_until_ms.is_none_or(|until| now < until)
+        })
+    {
+        return Ok(Arc::clone(&entry.view));
+    }
+    let (view, valid_from_ms, valid_until_ms) = state.project_at_with_validity(now)?;
+    let view = Arc::new(view);
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|entry| Arc::ptr_eq(&entry.state, state)) {
+            guard.remove(pos);
+        } else if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push(CachedArcMembership {
+            state: Arc::clone(state),
+            valid_from_ms,
+            valid_until_ms,
+            view: Arc::clone(&view),
+        });
+    }
+    Ok(view)
+}
+
+pub(crate) fn membership_view_from(
     connection: &Connection,
     network_id: &str,
-) -> Result<AuthorizationView> {
-    let encoded: String = connection
-        .query_row(
-            "SELECT bundle FROM networks WHERE network_id=?",
-            [network_id],
-            |r| r.get(0),
-        )
+) -> Result<Arc<AuthorizationView>> {
+    let mut statement =
+        connection.prepare_cached("SELECT bundle FROM networks WHERE network_id=?")?;
+    let encoded: String = statement
+        .query_row([network_id], |r| r.get(0))
         .optional()?
         .context("unknown network")?;
-    let view = serde_json::from_str::<NetworkState>(&encoded)?.project()?;
+    let now = vibeface_secure::membership::now_ms();
+    let hit = MEMBERSHIP_BUNDLE_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries.iter().position(|entry| {
+            entry.network_id == network_id
+                && entry.encoded == encoded
+                && now >= entry.valid_from_ms
+                && entry.valid_until_ms.is_none_or(|until| now < until)
+        }) {
+            let view = Arc::clone(&entries[pos].view);
+            if pos + 1 != entries.len() {
+                let entry = entries.remove(pos);
+                entries.push(entry);
+            }
+            return Some(view);
+        }
+        None
+    });
+    if let Some(view) = hit {
+        return Ok(view);
+    }
+    let (view, valid_from_ms, valid_until_ms) =
+        serde_json::from_str::<NetworkState>(&encoded)?.project_at_with_validity(now)?;
     ensure!(
         view.network_id == network_id,
         "stored membership network mismatch"
     );
+    let view = Arc::new(view);
+    MEMBERSHIP_BUNDLE_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries
+            .iter()
+            .position(|entry| entry.network_id == network_id)
+        {
+            entries.remove(pos);
+        } else if entries.len() >= MEMBERSHIP_CACHE_CAP {
+            entries.remove(0);
+        }
+        entries.push(CachedMembershipBundle {
+            network_id: network_id.to_owned(),
+            encoded,
+            valid_from_ms,
+            valid_until_ms,
+            view: Arc::clone(&view),
+        });
+    });
     Ok(view)
+}
+
+pub(crate) fn membership_from(
+    connection: &Connection,
+    network_id: &str,
+) -> Result<AuthorizationView> {
+    Ok((*membership_view_from(connection, network_id)?).clone())
 }
 
 pub(crate) fn authorize_node_from(
@@ -1438,7 +1539,7 @@ pub(crate) fn authorize_node_from(
     network_id: &str,
     device_id: &str,
 ) -> Result<Member> {
-    membership_from(connection, network_id)?.node(device_id)
+    membership_view_from(connection, network_id)?.node(device_id)
 }
 
 /// A unit enum's serde name, for a text column.

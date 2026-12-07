@@ -168,6 +168,12 @@ impl NetworkState {
         self.project_at(now_ms())
     }
 
+    /// The directory in effect now together with the `[valid_from_ms, valid_until_ms)` wall-clock
+    /// window during which the projection cannot change for this signed history.
+    pub fn project_with_validity(&self) -> Result<(AuthorizationView, u64, Option<u64>)> {
+        self.project_at_with_validity(now_ms())
+    }
+
     /// Signed evidence of this Node's current removal, excluding later member grants and
     /// renames it has not proved it already holds. Recovery and effect barriers stay verifiable.
     pub fn removal_state(&self, device: &str, known: Option<&Self>) -> Result<Self> {
