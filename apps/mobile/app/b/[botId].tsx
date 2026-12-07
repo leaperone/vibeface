@@ -54,6 +54,10 @@ import { mobilePlatform } from '@/platform'
 /** One row of the chat: a message, or a question or status line between them. */
 type Entry = { key: string; message: ChatMessage; time?: string; took?: string; grouped: boolean; quote?: QuotePreview } | (Row & { attached?: boolean })
 
+const VIEWABILITY_CONFIG = { viewAreaCoveragePercentThreshold: 20, minimumViewTime: 600 }
+const extractRowKey = (row: Entry) => row.key
+type QuoteCache = WeakMap<ChatMessage, { target: ChatMessage | undefined; quote: QuotePreview | undefined }>
+
 
 function awayFromLatest(event: NativeScrollEvent, inset: Pick<NativeScrollEvent['contentInset'], 'top' | 'bottom'>, ios: boolean) {
   const { contentOffset, contentInset, contentSize, layoutMeasurement } = event
@@ -67,7 +71,7 @@ function awayFromLatest(event: NativeScrollEvent, inset: Pick<NativeScrollEvent[
  * Only messages and questions: questions sit right before the first message written after them, 新消息 above what the badge counted and a
  * reply that never came as one line after its message; the newest entry is first for the inverted list. The rest is on the activity page.
  */
-function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, handoffs: HandoffSummary, bot: FaceBot & { bot_id: string }, offline: boolean, jobs: readonly ManagerJob[]): Entry[] {
+function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, handoffs: HandoffSummary, bot: FaceBot & { bot_id: string }, offline: boolean, jobs: readonly ManagerJob[], quoteCache: QuoteCache): Entry[] {
   const rows: Entry[] = []
   // As on the web: a message sent while the bot replies waits behind it, or is taken into the running turn; a merged one keeps the outcome.
   const held = heldMessages(jobs), merged = mergedOutcomes(jobs)
@@ -89,13 +93,28 @@ function entries(chat: Conversation, failures: ReadonlyMap<string, Row[]>, hando
   // Only the newest reply says how long it took: the trace of the wait that just ended.
   const answered = messages.at(-1)?.role === 'assistant' && !messages.at(-1)?.state ? messages.at(-1) : undefined
   // A quote shows the original while it is drawn here, else the excerpt the Node sent along.
-  const drawn = new Map(messages.filter((message) => !chat.hidden.has(message.message_id) && message.state !== 'streaming' && message.state !== 'interrupted').map((message) => [message.message_id, message]))
-  const took = answered?.in_reply_to ? replyDuration(messages.find((message) => message.message_id === answered.in_reply_to)?.created_at_ms, answered.created_at_ms) ?? undefined : undefined
+  const drawn = new Map<string, ChatMessage>()
+  for (const message of messages) {
+    if (!chat.hidden.has(message.message_id) && message.state !== 'streaming' && message.state !== 'interrupted') drawn.set(message.message_id, message)
+  }
+  const took = answered?.in_reply_to ? replyDuration(drawn.get(answered.in_reply_to)?.created_at_ms ?? messages.find((message) => message.message_id === answered.in_reply_to)?.created_at_ms, answered.created_at_ms) ?? undefined : undefined
   for (const message of messages) {
     rows.push(...(chat.before.get(message.message_id) ?? []).map(question))
     const previous = rows.at(-1)
     const grouped = previous !== undefined && 'message' in previous && !previous.time && previous.message.role === message.role
-    if (!chat.hidden.has(message.message_id)) rows.push({ key: keyOf(message), message: delivered(message), time: times.get(message.message_id), took: message === answered ? took : undefined, grouped, quote: quotePreview(message, (id) => drawn.get(id)) })
+    if (!chat.hidden.has(message.message_id)) {
+      let quote: QuotePreview | undefined
+      if (message.quotes) {
+        const target = drawn.get(message.quotes)
+        const cached = quoteCache.get(message)
+        if (cached && cached.target === target) quote = cached.quote
+        else {
+          quote = quotePreview(message, (id) => drawn.get(id))
+          quoteCache.set(message, { target, quote })
+        }
+      }
+      rows.push({ key: keyOf(message), message: delivered(message), time: times.get(message.message_id), took: message === answered ? took : undefined, grouped, quote })
+    }
     rows.push(...(failures.get(message.message_id) ?? []).map((row) => ({ ...row, attached: true })))
   }
   rows.push(...chat.rest.map(question))
@@ -233,9 +252,10 @@ export default function ChatScreen() {
   const day = new Date().toDateString()
   const jobs = live && live.conversationId === id ? live.data?.scheduler?.jobs : undefined
   const handoffs = extras.handoffs ?? emptyHandoffs
-  const listed = useMemo(() => chat && bot ? entries(chat, extras.failures, handoffs, bot, offline, jobs ?? []) : [], [chat, extras.failures, handoffs, bot, offline, day, jobs])
+  const quoteCache = useRef<QuoteCache>(new WeakMap()).current
+  const listed = useMemo(() => chat && bot ? entries(chat, extras.failures, handoffs, bot, offline, jobs ?? [], quoteCache) : [], [chat, extras.failures, handoffs, bot, offline, day, jobs, quoteCache])
   const history = live && live.conversationId === id ? live.data?.history : undefined
-  const rows: Entry[] = history && live && (!history.messages.complete || !history.questions.complete) ? [...listed, { key: 'history-controls', node: <HistoryControls key={`${live.generation}:${id}`} workspace={live} sections={['messages', 'questions']} /> }] : listed
+  const rows = useMemo<Entry[]>(() => history && live && (!history.messages.complete || !history.questions.complete) ? [...listed, { key: 'history-controls', node: <HistoryControls key={`${live.generation}:${id}`} workspace={live} sections={['messages', 'questions']} /> }] : listed, [listed, history, live, id])
   const latestRows = useRef<Entry[]>(rows)
   latestRows.current = rows
   const [visible, setVisible] = useState<{ id: string; messages: VisibleChatMessage[] }>({ id: '', messages: [] })
@@ -256,11 +276,11 @@ export default function ChatScreen() {
   useEffect(() => {
     if (routeActive.current && visible.id === id && live?.view === 'chat' && live.conversationId === id && live.dataOrigin === 'network') void live.markMessagesRead(visibleChatMessageIds(visible.messages, live.data?.messages ?? [])).catch((cause) => { if (routeActive.current && reading.current.id === id) setSendError(messageOf(cause)) })
   }, [id, visible, live?.view, live?.conversationId, live?.data, live?.notifications, live?.generation])
-  const loadOlder = () => {
+  const loadOlder = useCallback(() => {
     const current = reading.current
     if (!routeActive.current || !current.id || current.live?.conversationId !== current.id || current.live.dataOrigin !== 'network' || !current.live.connectionOnline || current.live.historyLoading.has('messages') || current.live.data?.history.messages.complete) return
     void current.live.loadHistory('messages').catch((cause) => { if (reading.current.id === current.id) setSendError(messageOf(cause)) })
-  }
+  }, [])
   const focused = restoration.current.messageId
   const questionIds = [...chat?.before.values() ?? [], chat?.rest ?? []].flat().map((question) => question.question_id)
   const recordLocation = focused ? chatMessageLocation({ messageId: focused, messages: chat?.messages ?? [], questionIds }) : null
@@ -318,13 +338,30 @@ export default function ChatScreen() {
   const unknown = live?.data?.scheduler?.jobs.some((job) => job.message_id === asked && replyUnsettled(job))
   const retryAsked = useCallback(() => latestLive.current && asked ? latestLive.current.retryReply(asked) : Promise.resolve(), [asked])
   const retry = asked && live && !blocked && !unknown ? retryAsked : undefined
+  const retryMessageId = retry && newest ? newest.message_id : null
   const read = live ? readAttachment : undefined
   // Under a streaming reply only what its text does not show: a running tool, a stall, a stop. Kept stable so rows do not re-render per delta.
   const busy = chat?.presence && besideStream(chat.presence.phase) ? chat.presence : undefined
   const activity = useMemo(() => busy, [busy?.phase, busy?.label, busy?.hint, busy?.since, busy?.active])
   const renderItem = useCallback(({ item }: { item: Entry }) => !('message' in item) ? <>{item.node}</> : bot
-    ? <Message message={item.message} bot={bot} time={item.time} took={item.took} activity={item.message.state === 'streaming' ? activity : undefined} offline={offline} retry={item.message === newest ? retry : undefined} attachmentScope={attachmentScope} readAttachment={read} onQuote={quote} quote={item.quote} onJump={jump} remember={!routine && canRememberMessage(item.message, device.ready?.principal.device_id, bot.bot_id)} conversationId={id} />
-    : null, [bot, offline, newest, retry, attachmentScope, read, quote, jump, routine, id, device.ready?.principal.device_id, activity])
+    ? <Message message={item.message} bot={bot} time={item.time} took={item.took} activity={item.message.state === 'streaming' ? activity : undefined} offline={offline} retry={retryMessageId !== null && item.message.message_id === retryMessageId ? retry : undefined} attachmentScope={attachmentScope} readAttachment={read} onQuote={quote} quote={item.quote} onJump={jump} remember={!routine && canRememberMessage(item.message, device.ready?.principal.device_id, bot.bot_id)} conversationId={id} />
+    : null, [bot, offline, retryMessageId, retry, attachmentScope, read, quote, jump, routine, id, device.ready?.principal.device_id, activity])
+  const onScrollBeginDrag = useCallback(() => { restoration.current.done = true }, [])
+  const onScroll = useCallback(({ nativeEvent }: { nativeEvent: NativeScrollEvent }) => {
+    if (scrollInset.current.id !== id) return
+    const visible = awayFromLatest(nativeEvent, scrollInset.current, ios)
+    away.current = visible
+    setScrollButton((current) => current.id === id && current.visible === visible ? current : { id, visible })
+  }, [id, ios])
+  const onScrollToIndexFailed = useCallback(({ index, averageItemLength }: { index: number; averageItemLength: number }) => {
+    if (scrollInset.current.id !== id) return
+    list.current?.scrollToOffset({ offset: averageItemLength * index, animated: false })
+    setTimeout(() => { if (scrollInset.current.id === id) list.current?.scrollToIndex({ index, viewPosition: 1, animated: false }) }, 100)
+  }, [id])
+  const renderScrollComponent = useCallback((props: ComponentProps<typeof ScrollView>) => <KeyboardChatScrollView {...props} inverted offset={insets.bottom} keyboardLiftBehavior="whenAtEnd"
+    extraContentPadding={ios ? dockHeight : undefined}
+    onContentInsetChange={(inset) => { if (scrollInset.current.id === id) scrollInset.current = { id, top: inset.top, bottom: inset.bottom } }} />, [insets.bottom, ios, dockHeight, id])
+  const listFooter = useMemo(() => <View style={{ height: header }} />, [header])
   const welcome = useFirstCooperation(mobilePlatform.storage, { networkId: workspace.networkId ?? '', deviceId: workspace.deviceId ?? '', botId: bot?.bot_id ?? '' }, Boolean(routeFocused && !routine && chat?.origin.kind === 'network' && live?.data?.history.messages.complete && !rows.length))
 
   if (!bot || !id) return <EmptyState icon={Bot} title={botCopy.notFound} className="flex-1 justify-center" />
@@ -422,35 +459,24 @@ export default function ChatScreen() {
       data={rows}
       inverted
       onViewableItemsChanged={viewability.current}
-      viewabilityConfig={{ viewAreaCoveragePercentThreshold: 20, minimumViewTime: 600 }}
+      viewabilityConfig={VIEWABILITY_CONFIG}
       onEndReached={loadOlder}
       onEndReachedThreshold={0.25}
-      onScrollBeginDrag={() => { restoration.current.done = true }}
+      onScrollBeginDrag={onScrollBeginDrag}
       maintainVisibleContentPosition={scrollButton.id === id && scrollButton.visible ? { minIndexForVisible: 0 } : undefined}
       windowSize={7}
       maxToRenderPerBatch={8}
       updateCellsBatchingPeriod={32}
-      keyExtractor={(row) => row.key}
-      onScrollToIndexFailed={({ index, averageItemLength }) => {
-        if (scrollInset.current.id !== id) return
-        list.current?.scrollToOffset({ offset: averageItemLength * index, animated: false })
-        setTimeout(() => toUnread(index), 100)
-      }}
-      onScroll={({ nativeEvent }) => {
-        if (scrollInset.current.id !== id) return
-        const visible = awayFromLatest(nativeEvent, scrollInset.current, ios)
-        away.current = visible
-        setScrollButton((current) => current.id === id && current.visible === visible ? current : { id, visible })
-      }}
+      keyExtractor={extractRowKey}
+      onScrollToIndexFailed={onScrollToIndexFailed}
+      onScroll={onScroll}
       scrollEventThrottle={16}
       keyboardDismissMode="interactive"
       keyboardShouldPersistTaps="handled"
-      renderScrollComponent={(props) => <KeyboardChatScrollView {...props} inverted offset={insets.bottom} keyboardLiftBehavior="whenAtEnd"
-        extraContentPadding={ios ? dockHeight : undefined}
-        onContentInsetChange={(inset) => { if (scrollInset.current.id === id) scrollInset.current = { id, top: inset.top, bottom: inset.bottom } }} />}
+      renderScrollComponent={renderScrollComponent}
       contentContainerClassName={ios ? 'w-full max-w-3xl self-center px-4 pt-2 pb-4' : 'w-full max-w-3xl self-center px-4 py-6'}
       // The inverted list's footer is its top: the oldest message starts below the transparent bar.
-      ListFooterComponent={<View style={{ height: header }} />}
+      ListFooterComponent={listFooter}
       ItemSeparatorComponent={Separator}
       renderItem={renderItem}
     />}

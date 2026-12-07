@@ -2,7 +2,7 @@ import { Card } from '@/components/arc/surface'
 import { RadioMark, SelectionItem } from '@/components/arc/selection'
 import { Link, Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router'
 import { BrainCircuit, ChevronRight, CircleQuestionMark, ListChecks, MessagesSquare, Plus, Reply, Search, Settings, X } from 'lucide-react-native'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from 'react'
 import { AppState, Pressable, ScrollView, View } from 'react-native'
 import { KeyboardAwareScrollView, KeyboardStickyView, type KeyboardAwareScrollViewRef } from 'react-native-keyboard-controller'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -29,7 +29,7 @@ import { MessageActions } from '@/features/chat/message-actions'
 import { QuoteBar, QuotedLine } from '@/features/chat/quote'
 import { ResultFeedback } from '@/features/chat/result-feedback'
 import { SendPreparation, type SendPreparationState } from '@/features/chat/send-preparation'
-import { useChatDraft } from '@/features/chat/use-chat-draft'
+import { useChatDraftOwner, useDraftView, type ChatDraftOwner } from '@/features/chat/use-chat-draft'
 import { chatDrafts } from '@/platform/native-chat-drafts'
 import { privateFiles } from '@/platform/files'
 import { createWorkspaceSendActivity, prependWorkspaceHistory, refreshWorkspaceHistory, workspaceHistoryMatchesMessage } from '@/platform/workspace-history'
@@ -41,7 +41,29 @@ import { useRun } from '@/lib/use-run'
 import { cn } from '@/lib/utils'
 
 const workspaceSendActivity = createWorkspaceSendActivity()
+const workspaceStorage = storageOf(mobilePlatform.storage)
 const MAX_LOCATE_PAGES = 8
+
+type ScopedComposerProps = {
+  draft: ChatDraftOwner
+  draftKey: string
+  currentDraft: { current: string }
+  setError: (message: string) => void
+  preparationState: SendPreparationState | null
+  error: string
+} & Omit<ComponentProps<typeof Composer<import('@/data/types').Attachment>>, 'value' | 'onChange' | 'files' | 'onFiles' | 'onPickFiles' | 'children'>
+
+const ScopedDraftComposer = memo(function ScopedDraftComposer({
+  draft, draftKey, currentDraft, setError, preparationState, error, ...props
+}: ScopedComposerProps) {
+  const { text, files, error: draftError, snapshot } = useDraftView(draft)
+  return <Composer {...props} value={text} onChange={draft.changeText} files={files} onFiles={draft.changeFiles} onPickFiles={draft.addFiles}>
+    <SendPreparation state={preparationState} />
+    {draftError ? <ErrorText error={draftError} /> : null}
+    {snapshot.missingFiles.length ? <View className="gap-1"><Text className="text-sm text-warning">草稿附件已被清除：{snapshot.missingFiles.join('、')}。请重新选择附件。</Text><Button variant="ghost" onPress={() => void draft.changeFiles(files).catch(cause => { if (currentDraft.current === draftKey) setError(messageOf(cause)) })}><Text>移除缺失附件记录</Text></Button></View> : null}
+    {error ? <ErrorText error={error} /> : null}
+  </Composer>
+})
 
 export function ScopeSources({ context }: { context: ContextProjection }) {
   return <Card className="gap-3">
@@ -284,13 +306,15 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   const [cacheError, setCacheError] = useState('')
   const [reading, setReading] = useState<'refresh' | 'older' | 'reload' | null>(null)
   const request = useRef<object | null>(null)
-  const storage = storageOf(mobilePlatform.storage)
   const selectionKey = networkKey(`channel-target:${channelId}`, ready?.principal.network_id ?? '')
-  const cached = channelId ? storage.readStorage(selectionKey, null) : null
-  const cachedBot = cached && typeof cached === 'object' && 'bot_id' in cached && typeof cached.bot_id === 'string' ? cached.bot_id : ''
-  const cachedTask = cached && typeof cached === 'object' && 'task_id' in cached && typeof cached.task_id === 'string' ? cached.task_id : ''
-  const [selected, setSelected] = useState(cachedTask ? `task:${cachedTask}` : '')
-  const [recipient, setRecipient] = useState(cachedTask ? cachedBot : '')
+  const [initialSelection] = useState(() => {
+    const cached = channelId ? workspaceStorage.readStorage(selectionKey, null) : null
+    const cachedBot = cached && typeof cached === 'object' && 'bot_id' in cached && typeof cached.bot_id === 'string' ? cached.bot_id : ''
+    const cachedTask = cached && typeof cached === 'object' && 'task_id' in cached && typeof cached.task_id === 'string' ? cached.task_id : ''
+    return { selected: cachedTask ? `task:${cachedTask}` : '', recipient: cachedTask ? cachedBot : '' }
+  })
+  const [selected, setSelected] = useState(initialSelection.selected)
+  const [recipient, setRecipient] = useState(initialSelection.recipient)
   const [savedInput, setSavedInput] = useState<PendingMessage | null>(null)
   const selectionRevision = useRef(0)
   const savedSelection = selectionRevision.current
@@ -299,12 +323,19 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   const routeActive = useRef(false)
   const latest = useRef(shared)
   latest.current = shared
+  const botById = useMemo(() => new Map((shared?.bots ?? []).map((item) => [item.bot_id, item])), [shared?.bots])
+  const nodeById = useMemo(() => new Map((shared?.nodes ?? []).map((item) => [item.device_id, item])), [shared?.nodes])
+  const assignmentById = useMemo(() => new Map((shared?.workspaceState?.assignments ?? []).map((item) => [item.assignment_id, item])), [shared?.workspaceState?.assignments])
   const channel = shared?.workspaceState?.channels.find((item) => item.channel_id === channelId)
-  const tasks = (shared?.workspaceState?.tasks ?? []).filter((item) => channelId ? item.channel_id === channelId : item.task_id === taskId)
+  const tasks = useMemo(
+    () => (shared?.workspaceState?.tasks ?? []).filter((item) => channelId ? item.channel_id === channelId : item.task_id === taskId),
+    [shared?.workspaceState?.tasks, channelId, taskId],
+  )
+  const taskById = useMemo(() => new Map(tasks.map((item) => [item.task_id, item])), [tasks])
   const selectedTaskId = taskId ?? (selected.startsWith('task:') ? selected.slice(5) : undefined)
-  const task = selectedTaskId ? tasks.find((item) => item.task_id === selectedTaskId) : undefined
+  const task = selectedTaskId ? taskById.get(selectedTaskId) : undefined
   const pendingTask = savedInput ?? shared?.pendingMessages.find((input) => (input.target.kind === 'task' || input.target.kind === 'channel_task') && input.target.task_id === selectedTaskId)
-  const bot = shared?.bots.find((item) => task ? item.bot_id === task.owner_bot : pendingTask ? item.conversation_id === pendingTask.conversation_id : item.bot_id === (recipient || channel?.coordinator_bot))
+  const bot = task ? botById.get(task.owner_bot) : pendingTask ? shared?.bots.find((item) => item.conversation_id === pendingTask.conversation_id) : botById.get(recipient || channel?.coordinator_bot || '')
   viewportReady.current = Boolean(shared && bot && (!taskId || task || pendingTask) && (!channelId || channel))
   const viewportScope = JSON.stringify([ready?.principal.network_id, ready?.principal.device_id, shared?.generation, taskId, channelId])
   const currentViewportScope = useRef(viewportScope)
@@ -312,7 +343,12 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   const viewportFilter = JSON.stringify([historyQuery, locatedMessage])
   const currentViewportFilter = useRef(viewportFilter)
   currentViewportFilter.current = viewportFilter
-  const renderedHistoryEvents = history?.events.filter(item => workspaceHistoryMatchesMessage(item, locatedMessage) || !historyQuery.trim() || JSON.stringify(item.body).toLocaleLowerCase().includes(historyQuery.trim().toLocaleLowerCase())) ?? []
+  const renderedHistoryEvents = useMemo(() => {
+    if (!history) return []
+    const needle = historyQuery.trim().toLocaleLowerCase()
+    if (!needle) return history.events
+    return history.events.filter(item => workspaceHistoryMatchesMessage(item, locatedMessage) || JSON.stringify(item.body).toLocaleLowerCase().includes(needle))
+  }, [history, historyQuery, locatedMessage])
   reportViewport.current = () => {
     const live = latest.current
     const current = () => Boolean(live && ready && viewportReady.current && live.writable && latest.current?.writable && historyConfirmed.current && historyRef.current === history && routeActive.current && AppState.currentState === 'active' && currentViewportScope.current === viewportScope && currentViewportFilter.current === viewportFilter && latest.current?.generation === live.generation && ready.isCurrent() && live.isCurrent())
@@ -333,8 +369,8 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
   const draftScope = { networkId: ready?.principal.network_id ?? '', deviceId: ready?.principal.device_id ?? '', conversationId, inputTarget: targetKey }
   const draftKey = JSON.stringify([draftScope.networkId, draftScope.deviceId, conversationId, targetKey])
   const error = scopeError?.scope === draftKey ? scopeError.message : ''
-  const setError = (message: string) => setScopeError({ scope: draftKey, message })
-  const draft = useChatDraft(draftScope)
+  const setError = useCallback((message: string) => setScopeError({ scope: draftKey, message }), [draftKey])
+  const draft = useChatDraftOwner(draftScope)
   const currentDraft = useRef(draftKey)
   currentDraft.current = draftKey
   const phase = useSyncExternalStore(workspaceSendActivity.subscribe, () => workspaceSendActivity.phase(draftKey))
@@ -352,7 +388,8 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
     const filter = channelId ? { channel_id: channelId } : { task_id: taskId }
     if (mode === 'reload') { historyConfirmed.current = false; tailTrimmed.current = false; setLocatePages(0); viewportRows.current.clear(); viewportRead.invalidate() }
     if (mode === 'older' && options?.locating) setLocatePages(count => count + 1)
-    setReading(mode)
+    const silentRefresh = mode === 'refresh' && historyRef.current !== null
+    if (!silentRefresh) setReading(mode)
     try {
       let result: WorkspaceHistory | null
       let metadata = latest.current?.workspaceState
@@ -370,12 +407,17 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
         if (result) tailTrimmed.current = false
       }
       if (!result || !current()) return false
-      if (historyRef.current && historyRef.current.history_authority !== result.history_authority) viewportRows.current.clear()
-      const retained = new Set(result.events.map(event => event.event_hash))
-      for (const key of viewportRows.current.keys()) if (!retained.has(key)) viewportRows.current.delete(key)
-      historyRef.current = result
+      const unchanged = result === historyRef.current
+      if (!unchanged) {
+        if (historyRef.current && historyRef.current.history_authority !== result.history_authority) viewportRows.current.clear()
+        const retained = new Set(result.events.map(event => event.event_hash))
+        for (const key of viewportRows.current.keys()) if (!retained.has(key)) viewportRows.current.delete(key)
+        historyRef.current = result
+      }
       historyConfirmed.current = true
-      setHistory(result); setHistoryError(''); setPageError('')
+      if (!unchanged) setHistory(result)
+      setHistoryError((prev) => prev ? '' : prev)
+      setPageError((prev) => prev ? '' : prev)
       const cachedChannel = metadata?.channels.find(item => item.channel_id === channelId)
       const cachedTask = metadata?.tasks.find(item => item.task_id === taskId)
       const title = cachedChannel?.title ?? cachedTask?.title ?? channel?.title ?? task?.title ?? (channelId ? '频道记录' : '任务记录')
@@ -396,7 +438,7 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
       }
       return false
     } finally {
-      if (request.current === token) { request.current = null; setReading(null) }
+      if (request.current === token) { request.current = null; if (!silentRefresh) setReading(null) }
     }
   }
   const readRef = useRef(read)
@@ -422,16 +464,26 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
       void readRef.current('older', { locating: true })
     }
   }, [locatedMessage, focusQuestion, history, foundLocation, locatePages, reading, pageError, historyError])
+  const { posted, loadedMessages } = useMemo(() => {
+    const postedSet = new Set<string>()
+    const loaded = new Map<string, { role: string; text: string }>()
+    for (const event of history?.events ?? []) {
+      if (event.body.type === 'input_posted') {
+        postedSet.add(event.body.message_id)
+        loaded.set(event.body.message_id, { role: 'user', text: event.body.text })
+      } else if (event.body.type === 'message_posted') {
+        loaded.set(event.body.message_id, { role: event.body.role, text: event.body.text })
+      }
+    }
+    return { posted: postedSet, loadedMessages: loaded }
+  }, [history])
   if (!shared || !bot || taskId && !task && !pendingTask || channelId && !channel) return <View className="flex-1"><EmptyState icon={ListChecks} title={historyError || (shared?.workspaceState ? '尚未读到这个任务、频道或 Bot' : '正在读取')} className="flex-1 justify-center" action={<Button variant="secondary" disabled={Boolean(reading)} onPress={() => void read()}><Text>重新读取</Text></Button>} /></View>
   const expectedRevision = task?.revision ?? pendingTask?.expected_revision
   const label = `${bot.name} · ${task?.title ?? (selectedTaskId ? '已保存的任务' : '新频道任务')}`
   const pending = shared.pendingMessages.filter((item) => channelId ? (item.target.kind === 'channel_task' || item.target.kind === 'channel_member') && item.target.channel_id === channelId : item.target.kind === 'task' && item.target.task_id === taskId || item.target.kind === 'channel_task' && item.target.task_id === taskId)
-  const posted = new Set(history?.events.flatMap((event) => event.body.type === 'input_posted' ? [event.body.message_id] : []) ?? [])
   const active = task && ['running', 'update_pending'].includes(task.state)
   const control = (action: 'continue' | 'defer' | 'cancel') => run(action, async () => { if (task) await shared.workspaceCommand({ kind: 'control_task', task_id: task.task_id, expected_revision: task.revision, action }); await read() })
   const quote = (message: ChatMessage) => setQuoteState({ scope: draftKey, message })
-  // Only a message of the conversation this page sends to can be quoted; a quote previews it while it is loaded here.
-  const loadedMessages = new Map((history?.events ?? []).flatMap((event) => event.body.type === 'input_posted' || event.body.type === 'message_posted' ? [[event.body.message_id, { role: event.body.type === 'input_posted' ? 'user' : event.body.role, text: event.body.text }] as const] : []))
   const attachments = (files: NonNullable<ChatMessage['attachments']>, id: string) => <MessageAttachments files={files} scope={JSON.stringify([draftScope.networkId, draftScope.deviceId, id])} read={(file, offset) => shared.readArtifactBytes(file.hash, offset, id)} conversationId={id} />
   const send = async () => {
     const activity = workspaceSendActivity.acquire(draftKey)
@@ -469,7 +521,7 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
             if (!cleared || savedSelection !== selectionRevision.current || !current()) return cleared
             if (channelId && input.target.kind === 'channel_task' && input.target.channel_id === channelId) {
               setSavedInput(input); setSelected(`task:${input.target.task_id}`); setRecipient(input.target.bot_id)
-              storage.writeStorage(selectionKey, { bot_id: input.target.bot_id, task_id: input.target.task_id })
+              workspaceStorage.writeStorage(selectionKey, { bot_id: input.target.bot_id, task_id: input.target.task_id })
             } else if (!channelId && (input.target.kind === 'task' || input.target.kind === 'channel_task') && input.target.task_id !== taskId) router.push(`/task/${input.target.task_id}`)
             return cleared
           }).catch(cause => { if (current()) setError(messageOf(cause)); return false })
@@ -492,28 +544,28 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
       {renderedHistoryEvents.map(event => {
         const body = event.body
         const actor = event.speaker
-        const speaker = actor.kind === 'bot' ? shared.bots.find(bot => bot.bot_id === actor.bot_id)?.name ?? 'Bot 未加载' : actor.kind === 'human' ? '你' : shared.nodes.find(node => node.device_id === actor.device_id)?.name ?? '执行设备'
+        const speaker = actor.kind === 'bot' ? botById.get(actor.bot_id)?.name ?? 'Bot 未加载' : actor.kind === 'human' ? '你' : nodeById.get(actor.device_id)?.name ?? '执行设备'
         const highlighted = Boolean(locatedMessage && matchesLocation(event))
         let content = null
         if (body.type === 'input_posted' || body.type === 'message_posted') {
           const message: ChatMessage = { message_id: body.message_id, event_hash: event.event_hash, created_at_ms: event.created_at_ms, role: body.type === 'input_posted' ? 'user' : body.role, text: body.text, attachments: body.attachments }
           const quoted = body.type === 'input_posted' ? quotePreview(body, id => loadedMessages.get(id)) : undefined
-          content = <View className={cn('gap-2', body.type === 'input_posted' ? 'max-w-[90%] self-end rounded-panel bg-surface-muted px-4 py-3' : 'w-full')}><Text className="text-sm text-muted">{speaker}</Text>{quoted ? <QuotedLine quote={quoted} botName={bot.name} /> : null}{body.text ? body.type === 'input_posted' ? <Text selectable>{body.text}</Text> : <Markdown text={body.text} /> : null}{body.attachments?.length ? attachments(body.attachments, event.scope_id) : null}<MessageActions message={message} onQuote={event.scope_id === bot.conversation_id ? quote : undefined} />{body.type === 'input_posted' && body.target.kind === 'channel_task' ? <Button variant="ghost" className="self-start" onPress={() => { if (body.target.kind === 'channel_task') { selectionRevision.current++; setSelected(`task:${body.target.task_id}`); setRecipient(body.target.bot_id); setSavedInput(null); storage.writeStorage(selectionKey, { bot_id: body.target.bot_id, task_id: body.target.task_id }); const revision = selectionRevision.current; void shared.readWorkspaceState({ task_id: body.target.task_id }).catch(cause => { if (shared.isCurrent() && routeActive.current && revision === selectionRevision.current) setError(messageOf(cause)) }) } }}><Icon as={Reply} /><Text>回复这个任务</Text></Button> : null}</View>
+          content = <View className={cn('gap-2', body.type === 'input_posted' ? 'max-w-[90%] self-end rounded-panel bg-surface-muted px-4 py-3' : 'w-full')}><Text className="text-sm text-muted">{speaker}</Text>{quoted ? <QuotedLine quote={quoted} botName={bot.name} /> : null}{body.text ? body.type === 'input_posted' ? <Text selectable>{body.text}</Text> : <Markdown text={body.text} /> : null}{body.attachments?.length ? attachments(body.attachments, event.scope_id) : null}<MessageActions message={message} onQuote={event.scope_id === bot.conversation_id ? quote : undefined} />{body.type === 'input_posted' && body.target.kind === 'channel_task' ? <Button variant="ghost" className="self-start" onPress={() => { if (body.target.kind === 'channel_task') { selectionRevision.current++; setSelected(`task:${body.target.task_id}`); setRecipient(body.target.bot_id); setSavedInput(null); workspaceStorage.writeStorage(selectionKey, { bot_id: body.target.bot_id, task_id: body.target.task_id }); const revision = selectionRevision.current; void shared.readWorkspaceState({ task_id: body.target.task_id }).catch(cause => { if (shared.isCurrent() && routeActive.current && revision === selectionRevision.current) setError(messageOf(cause)) }) } }}><Icon as={Reply} /><Text>回复这个任务</Text></Button> : null}</View>
         } else if (body.type === 'work_finished') content = <Card className="gap-2"><Text className="text-sm font-medium">工作结果 · {body.outcome === 'completed' ? '已完成' : body.outcome === 'interrupted' ? '已停止' : '需要留意'}</Text><Markdown text={body.result_text || body.failure_reason || '没有结果文本'} />{body.result_text ? <ResultFeedback source={{ kind: 'work_result', scope_id: event.scope_id, work_id: body.work_id, event_hash: event.event_hash }} conversationId={event.scope_id} /> : null}</Card>
         else if (body.type === 'workspace_commanded') {
           const command = body.command
           if (command.kind === 'assignment_progress' && command.result) {
-            const assignment = shared.workspaceState?.assignments.find(item => item.assignment_id === command.assignment_id)
+            const assignment = assignmentById.get(command.assignment_id)
             const submitted = assignment?.submitted_result?.event_hash === event.event_hash ? assignment.submitted_result : null
             const resultTaskId = assignment?.task_id ?? taskId
-            const resultBot = shared.bots.find(item => item.bot_id === (assignment?.bot_id ?? task?.owner_bot))
+            const resultBot = botById.get(assignment?.bot_id ?? task?.owner_bot ?? '')
             content = <Card className="gap-2"><Text className="text-sm text-muted">第 {submitted?.revision ?? command.revision} 版提交的结果，执行状态以任务记录为准</Text><Markdown text={submitted?.text ?? command.result} />{resultTaskId && resultBot ? <ResultFeedback source={{ kind: 'task_result', scope_id: event.scope_id, task_id: resultTaskId, revision: submitted?.revision ?? command.revision, event_hash: submitted?.event_hash ?? event.event_hash }} conversationId={resultBot.conversation_id} /> : null}</Card>
           }
           if (command.kind === 'post_channel_message') {
             const message: ChatMessage = { message_id: command.message_id, event_hash: event.event_hash, created_at_ms: event.created_at_ms, role: actor.kind === 'human' ? 'user' : 'bot', text: command.text, attachments: command.attachments }
             content = <Card className="gap-2"><Text className="text-sm text-muted">{speaker} · 频道记录</Text>{command.text ? <Markdown text={command.text} /> : null}{command.attachments.length ? attachments(command.attachments, event.scope_id) : null}<MessageActions message={message} /></Card>
           }
-          if (command.kind === 'create_task') { const item = tasks.find(task => task.task_id === command.task_id); if (item) content = <WorkspaceTaskRow task={item} /> }
+          if (command.kind === 'create_task') { const item = taskById.get(command.task_id); if (item) content = <WorkspaceTaskRow task={item} /> }
           if (command.kind === 'revise_task') content = <Text className="text-sm text-muted">任务交代已更新为第 {command.expected_revision + 1} 版。</Text>
           if (command.kind === 'set_task_gate') content = <Text className="text-sm text-muted">{command.question_id ? '任务已暂停，等待你的确认。' : '确认已完成，任务继续推进。'}</Text>
         }
@@ -525,9 +577,7 @@ function ScopedWorkspaceContent({ taskId, channelId }: { taskId?: string; channe
       {cacheError ? <Text accessibilityLiveRegion="polite" className="text-sm text-warning">{cacheError}</Text> : null}
       {actionError ? <ErrorText error={actionError} /> : null}
     </KeyboardAwareScrollView>
-    <KeyboardStickyView offset={{ closed: 0, opened: insets.bottom }}><View className="bg-background" style={{ paddingBottom: insets.bottom }}><Composer above={quoting ? <QuoteBar message={quoting} botName={bot.name} onCancel={() => setQuoteState(null)} /> : undefined} focusOn={quoting?.message_id ?? null} value={draft.text} onChange={draft.changeText} files={draft.files} onFiles={draft.changeFiles} onPickFiles={draft.addFiles} attachmentScope={draftKey} blocked={shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读'} sending={Boolean(phase)} label={`发给 ${label}`} sendLabel={active ? '补充当前工作' : '发送'} target={channelId && selectedTaskId ? <Button variant="ghost" iconOnly className="rounded-pill" accessibilityLabel="结束回复这个任务" onPress={() => { selectionRevision.current++; setSelected(''); setRecipient(''); setSavedInput(null); storage.writeStorage(selectionKey, null) }}><Icon as={X} className="text-muted" /></Button> : undefined} onStop={shared.writable && task && !['completed', 'cancelled', 'deferred'].includes(task.state) ? () => { const scope = draftKey; void shared.stopInputTarget({ target, expected_revision: task.revision }).catch(cause => { if (shared.isCurrent() && routeActive.current && currentDraft.current === scope) setError(messageOf(cause)) }) } : undefined} onSend={() => void send()}>
-      <SendPreparation state={preparationState} />{draft.error ? <ErrorText error={draft.error} /> : null}{draft.missingFiles.length ? <View className="gap-1"><Text className="text-sm text-warning">草稿附件已被清除：{draft.missingFiles.join('、')}。请重新选择附件。</Text><Button variant="ghost" onPress={() => void draft.changeFiles(draft.files).catch(cause => { if (currentDraft.current === draftKey) setError(messageOf(cause)) })}><Text>移除缺失附件记录</Text></Button></View> : null}{error ? <ErrorText error={error} /> : null}
-    </Composer></View></KeyboardStickyView>
+    <KeyboardStickyView offset={{ closed: 0, opened: insets.bottom }}><View className="bg-background" style={{ paddingBottom: insets.bottom }}><ScopedDraftComposer draft={draft} draftKey={draftKey} currentDraft={currentDraft} setError={setError} preparationState={preparationState} error={error} above={quoting ? <QuoteBar message={quoting} botName={bot.name} onCancel={() => setQuoteState(null)} /> : undefined} focusOn={quoting?.message_id ?? null} attachmentScope={draftKey} blocked={shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读'} sending={Boolean(phase)} label={`发给 ${label}`} sendLabel={active ? '补充当前工作' : '发送'} target={channelId && selectedTaskId ? <Button variant="ghost" iconOnly className="rounded-pill" accessibilityLabel="结束回复这个任务" onPress={() => { selectionRevision.current++; setSelected(''); setRecipient(''); setSavedInput(null); workspaceStorage.writeStorage(selectionKey, null) }}><Icon as={X} className="text-muted" /></Button> : undefined} onStop={shared.writable && task && !['completed', 'cancelled', 'deferred'].includes(task.state) ? () => { const scope = draftKey; void shared.stopInputTarget({ target, expected_revision: task.revision }).catch(cause => { if (shared.isCurrent() && routeActive.current && currentDraft.current === scope) setError(messageOf(cause)) }) } : undefined} onSend={() => void send()} /></View></KeyboardStickyView>
   </View>
 }
 

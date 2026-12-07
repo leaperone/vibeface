@@ -77,8 +77,26 @@ export const chatDrafts = {
 
 /** Only discard unreferenced private draft copies on a fresh process, before leases can exist. */
 if (privateFiles.drafts.exists) {
-  const records = privateFiles.draftStorage.all().join('\n')
-  for (const file of privateFiles.drafts.list()) if (file instanceof File && !records.includes(JSON.stringify(file.uri))) {
-    try { file.delete() } catch { /* Erase retries private-directory cleanup. */ }
+  const referenced = new Set<string>()
+  const unparsed: string[] = []
+  for (const raw of privateFiles.draftStorage.all()) {
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && 'files' in parsed && Array.isArray((parsed as { files?: unknown }).files)) {
+        for (const item of (parsed as { files: unknown[] }).files) {
+          if (item && typeof item === 'object' && 'uri' in item && typeof (item as { uri?: unknown }).uri === 'string') {
+            referenced.add((item as { uri: string }).uri)
+          }
+        }
+        continue
+      }
+    } catch { /* Fall back to substring check for malformed records so we never delete a referenced file. */ }
+    unparsed.push(raw)
+  }
+  const fallback = unparsed.length ? unparsed.join('\n') : ''
+  for (const file of privateFiles.drafts.list()) {
+    if (file instanceof File && !referenced.has(file.uri) && (!fallback || !fallback.includes(JSON.stringify(file.uri)))) {
+      try { file.delete() } catch { /* Erase retries private-directory cleanup. */ }
+    }
   }
 }
