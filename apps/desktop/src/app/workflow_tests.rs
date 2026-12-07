@@ -2545,3 +2545,138 @@ fn logs_route_renders_web_titles_filters_repeat_counts_and_raw_rpc_cause(cx: &mu
         _ => panic!("expected CopyLogs command"),
     }
 }
+
+#[gpui_kit::test]
+fn ai_settings_model_execution_and_detail_controls_send_expected_commands(cx: &mut TestAppContext) {
+    use vibeface_client::Provider;
+
+    let mut snapshot = fixture();
+    snapshot.can_manage = true;
+    snapshot.can_configure = true;
+    snapshot.can_configure_owner = true;
+    let mut h = open(cx, Route::Node, snapshot);
+    cx.simulate_window_resize(
+        h.window,
+        gpui_kit::size(gpui_kit::px(1100.), gpui_kit::px(1800.)),
+    );
+
+    click(&h, cx, "ai-model-Codex");
+    let (generation, command) = scoped(h.commands.try_recv().expect("AI model selection"));
+    assert_eq!(generation, 7);
+    let Command::AiNodeSettings(settings) = command else {
+        panic!("model preset must write node settings");
+    };
+    let manager = settings.manager.expect("preset includes manager settings");
+    assert!(matches!(manager.provider, Provider::Codex));
+    assert_eq!(manager.model, "");
+    assert_eq!(manager.workspace, std::path::PathBuf::from("."));
+    assert!(h.commands.try_recv().is_err());
+
+    click(&h, cx, "ai-provider-codex-execution");
+    let (generation, command) = scoped(h.commands.try_recv().expect("AI execution toggle"));
+    assert_eq!(generation, 7);
+    let Command::AiProviderSettings(settings) = command else {
+        panic!("execution toggle must write provider settings");
+    };
+    assert!(matches!(settings.provider, Provider::Codex));
+    assert_eq!(settings.execution, Some(true));
+    assert_eq!(settings.execution_model, None);
+    assert!(h.commands.try_recv().is_err());
+
+    click(&h, cx, "ai-provider-codex-detail");
+    let (generation, command) = scoped(h.commands.try_recv().expect("AI provider detail"));
+    assert_eq!(generation, 7);
+    assert!(matches!(
+        command,
+        Command::AiOpenTool {
+            provider: Provider::Codex,
+            advanced: false,
+        }
+    ));
+    assert!(h.commands.try_recv().is_err());
+    h.view.update(cx, |view, cx| {
+        view.ai_settings.select_tool(Provider::Codex, false);
+        cx.notify();
+    });
+    h.view.update(cx, |view, _| {
+        view.ai_settings.close_tool();
+        assert!(view.ai_settings.selected_tool.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn ai_folder_add_writes_all_configured_roots(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.can_configure = true;
+    let mut h = open(cx, Route::Node, snapshot);
+    h.events
+        .try_send(Event::AiSettingsRead(vibeface_client::NodeSettings {
+            roots: vec!["/projects/alpha".into()],
+            manager: None,
+        }))
+        .unwrap();
+    cx.run_until_parked();
+    click(&h, cx, "ai-root-add");
+    let (_, command) = scoped(h.commands.try_recv().expect("save configured roots"));
+    let Command::AiNodeSettings(settings) = command else {
+        panic!("folder changes must use a node settings write");
+    };
+    assert!(settings.roots.len() >= 2);
+    assert_eq!(settings.roots[0].to_string_lossy(), "/projects/alpha");
+}
+
+#[gpui_kit::test]
+fn ai_multi_tool_disable_requires_confirmation_before_write(cx: &mut TestAppContext) {
+    let mut snapshot = fixture();
+    snapshot.can_configure = true;
+    let mut h = open(cx, Route::Node, snapshot);
+    click(&h, cx, "ai-simplify");
+    assert!(
+        h.commands.try_recv().is_err(),
+        "multi-tool change must not write before confirmation"
+    );
+    assert!(h.view.read_with(cx, |view, _| view.confirmation.is_some()));
+    click(&h, cx, "confirm-danger");
+    let (_, command) = scoped(h.commands.try_recv().expect("confirmed multi-tool change"));
+    assert!(matches!(command, Command::AiSimplify));
+}
+
+#[gpui_kit::test]
+fn ai_execution_model_preset_writes_provider_settings(cx: &mut TestAppContext) {
+    use vibeface_client::Provider;
+
+    let mut snapshot = fixture();
+    snapshot.can_configure = true;
+    let h = open(cx, Route::Node, snapshot);
+    h.view.update(cx, |view, cx| {
+        view.ai_settings.apply_provider_read(
+            Provider::Codex,
+            false,
+            &serde_json::json!({"models": [{"id": "codex-mini", "name": "Codex Mini"}]}),
+        );
+        view.ai_settings.select_tool(Provider::Codex, false);
+        cx.notify();
+    });
+    h.window
+        .update(cx, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let models = h
+        .view
+        .read_with(cx, |view, _| view.ai_settings.providers[0].models.clone());
+    assert_eq!(models[0].id, "codex-mini");
+    let command = Command::AiProviderSettings(vibeface_client::ProviderSettings {
+        provider: Provider::Codex,
+        bot: None,
+        execution: None,
+        execution_model: Some(models[0].id.clone()),
+        bin: None,
+        app_server: None,
+        opencode_endpoint: vibeface_client::OpencodeEndpointChange::Keep,
+        connect_local: false,
+        env: std::collections::BTreeMap::new(),
+    });
+    let Command::AiProviderSettings(settings) = command else {
+        unreachable!()
+    };
+    assert_eq!(settings.execution_model.as_deref(), Some("codex-mini"));
+}

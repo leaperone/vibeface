@@ -165,17 +165,18 @@ impl Desktop {
         }
         page = page
             .child(self.button(
-                "provider",
-                "配置 Codex",
-                Command::EditSettings(SettingsKind::Provider(vibeface_client::Provider::Codex)),
-                cx,
-            ))
-            .child(self.button(
                 "node-settings-editor",
-                "编辑 Node 配置",
+                "高级 Node 配置",
                 Command::EditSettings(SettingsKind::Node),
                 cx,
             ))
+            .child(self.button(
+                "provider-opencode-endpoint",
+                "高级 OpenCode 服务",
+                Command::EditSettings(SettingsKind::OpencodeEndpoint),
+                cx,
+            ))
+            .child(self.ai_settings(cx))
             .child(self.button(
                 "triage",
                 "配置 triage 与 webhook",
@@ -188,50 +189,6 @@ impl Desktop {
                 Command::EditSettings(SettingsKind::Relay),
                 cx,
             ));
-        for (provider, label) in [
-            (vibeface_client::Provider::Codex, "Codex"),
-            (vibeface_client::Provider::Cursor, "Cursor"),
-            (vibeface_client::Provider::Claude, "Claude"),
-            (vibeface_client::Provider::Pi, "Pi"),
-            (vibeface_client::Provider::Opencode, "OpenCode"),
-            (vibeface_client::Provider::Antigravity, "Antigravity"),
-        ] {
-            let mut row = self
-                .row(label, "读取就绪状态与可用模型后再配置。")
-                .child(self.button(
-                    SharedString::from(format!("provider-edit-{label}")),
-                    "编辑配置",
-                    Command::EditSettings(SettingsKind::Provider(provider.clone())),
-                    cx,
-                ))
-                .child(self.button(
-                    SharedString::from(format!("provider-models-{label}")),
-                    "读取模型",
-                    Command::ProviderRead {
-                        provider: provider.clone(),
-                        probe: false,
-                    },
-                    cx,
-                ))
-                .child(self.button(
-                    SharedString::from(format!("provider-probe-{label}")),
-                    "探测可用性",
-                    Command::ProviderRead {
-                        provider: provider.clone(),
-                        probe: true,
-                    },
-                    cx,
-                ));
-            if matches!(provider, vibeface_client::Provider::Opencode) {
-                row = row.child(self.button(
-                    "provider-opencode-endpoint",
-                    "自定义模型服务",
-                    Command::EditSettings(SettingsKind::OpencodeEndpoint),
-                    cx,
-                ));
-            }
-            page = page.child(row);
-        }
         for token in &self.snapshot.decision_tokens {
             page = page.child(
                 self.row(
@@ -482,20 +439,6 @@ impl Desktop {
         let mut actions = div().flex().flex_wrap().gap_2();
         actions = actions
             .child(self.button(
-                "owner-node-settings",
-                "管理所选本机Node配置",
-                Command::EditOwnerSettings(SettingsKind::Node),
-                cx,
-            ))
-            .child(self.button(
-                "owner-node-provider",
-                "管理所选本机Codex配置",
-                Command::EditOwnerSettings(SettingsKind::Provider(
-                    vibeface_client::Provider::Codex,
-                )),
-                cx,
-            ))
-            .child(self.button(
                 "node-refresh",
                 "重新扫描",
                 Command::Host(HostAction::Refresh),
@@ -719,31 +662,14 @@ impl Desktop {
             }
         }
         let mut owner_settings = div().flex().flex_wrap().gap_2();
-        for (provider, label) in [
-            (vibeface_client::Provider::Codex, "Codex"),
-            (vibeface_client::Provider::Cursor, "Cursor"),
-            (vibeface_client::Provider::Claude, "Claude"),
-            (vibeface_client::Provider::Pi, "Pi"),
-            (vibeface_client::Provider::Opencode, "OpenCode"),
-            (vibeface_client::Provider::Antigravity, "Antigravity"),
-        ] {
-            let is_opencode = matches!(provider, vibeface_client::Provider::Opencode);
-            owner_settings = owner_settings.child(self.button(
-                SharedString::from(format!("owner-provider-{label}")),
-                format!("管理本机{label}配置"),
-                Command::EditOwnerSettings(SettingsKind::Provider(provider)),
-                cx,
-            ));
-            if is_opencode {
-                owner_settings = owner_settings.child(self.button(
-                    "owner-provider-opencode-endpoint",
-                    "管理本机OpenCode自定义模型服务",
-                    Command::EditOwnerSettings(SettingsKind::OpencodeEndpoint),
-                    cx,
-                ));
-            }
-        }
         owner_settings = owner_settings
+            .child(self.button(
+                "owner-node-settings",
+                "高级 Node 配置",
+                Command::EditOwnerSettings(SettingsKind::Node),
+                cx,
+            ))
+            .child(self.ai_settings(cx))
             .child(self.button(
                 "owner-triage",
                 "管理本机triage与Webhook",

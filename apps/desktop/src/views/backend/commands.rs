@@ -1342,6 +1342,156 @@ impl Backend {
                 };
                 Ok(())
             }),
+            Command::AiReadSettings => Box::pin(async move {
+                let value = self.read_node(ReadRequest::NodeSettings).await?;
+                if let Some(settings) = value.get("settings") {
+                    let parsed: vibeface_client::NodeSettings =
+                        serde_json::from_value(settings.clone()).context("设备响应格式无效")?;
+                    let _ = self.emit(Event::AiSettingsRead(parsed)).await;
+                }
+                for provider in [
+                    Provider::Codex,
+                    Provider::Cursor,
+                    Provider::Claude,
+                    Provider::Pi,
+                    Provider::Opencode,
+                    Provider::Antigravity,
+                ] {
+                    if let Ok(value) = self
+                        .read_node(ReadRequest::ProviderProbe {
+                            provider: provider.clone(),
+                        })
+                        .await
+                    {
+                        let _ = self
+                            .emit(Event::AiProviderRead {
+                                provider: provider.clone(),
+                                probe: true,
+                                value,
+                            })
+                            .await;
+                    }
+                    if let Ok(value) = self
+                        .read_node(ReadRequest::ProviderModels {
+                            provider: provider.clone(),
+                        })
+                        .await
+                    {
+                        let _ = self
+                            .emit(Event::AiProviderRead {
+                                provider,
+                                probe: false,
+                                value,
+                            })
+                            .await;
+                    }
+                }
+                Ok(())
+            }),
+            Command::AiNodeSettings(settings) => Box::pin(async move {
+                let current = self.read_node(ReadRequest::NodeSettings).await?;
+                let mut settings = settings;
+                if settings.roots.is_empty() {
+                    settings.roots = serde_json::from_value(
+                        current
+                            .get("settings")
+                            .and_then(|value| value.get("roots"))
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!([])),
+                    )?;
+                }
+                if let (Some(next), Some(existing)) = (
+                    settings.manager.as_mut(),
+                    current
+                        .get("settings")
+                        .and_then(|value| value.get("manager")),
+                ) && next.workspace.as_os_str() == "."
+                    && let Some(workspace) = existing
+                        .get("workspace")
+                        .and_then(serde_json::Value::as_str)
+                {
+                    next.workspace = workspace.into();
+                }
+                self.submit(Action::NodeSettings(settings)).await?;
+                Ok(())
+            }),
+            Command::AiProviderSettings(settings) => Box::pin(async move {
+                self.submit(Action::ProviderSettings(settings)).await?;
+                Ok(())
+            }),
+            Command::AiRootsRemove(index) => Box::pin(async move {
+                let current = self.read_node(ReadRequest::NodeSettings).await?;
+                let mut roots: Vec<PathBuf> = serde_json::from_value(
+                    current
+                        .get("settings")
+                        .and_then(|v| v.get("roots"))
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                )?;
+                if index < roots.len() {
+                    roots.remove(index);
+                }
+                let manager = current
+                    .get("settings")
+                    .and_then(|v| v.get("manager"))
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                self.submit(Action::NodeSettings(vibeface_client::NodeSettings {
+                    roots,
+                    manager,
+                }))
+                .await?;
+                Ok(())
+            }),
+            Command::AiOpenTool { provider, advanced } => Box::pin(async move {
+                let _ = self.emit(Event::AiToolOpened { provider, advanced }).await;
+                Ok(())
+            }),
+            Command::AiCloseTool => Box::pin(async move {
+                let _ = self.emit(Event::AiToolClosed).await;
+                Ok(())
+            }),
+            Command::AiSimplify => Box::pin(async move {
+                let current = self.read_node(ReadRequest::NodeSettings).await?;
+                if let Some(mut manager) = current
+                    .get("settings")
+                    .and_then(|value| value.get("manager"))
+                    .cloned()
+                    .map(serde_json::from_value::<vibeface_client::ManagerSettings>)
+                    .transpose()?
+                {
+                    manager.backup = Default::default();
+                    self.submit(Action::NodeSettings(vibeface_client::NodeSettings {
+                        roots: serde_json::from_value(
+                            current
+                                .get("settings")
+                                .and_then(|value| value.get("roots"))
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([])),
+                        )?,
+                        manager: Some(manager),
+                    }))
+                    .await?;
+                }
+                Ok(())
+            }),
+            Command::AiDisable => Box::pin(async move {
+                let current = self.read_node(ReadRequest::NodeSettings).await?;
+                let roots = serde_json::from_value(
+                    current
+                        .get("settings")
+                        .and_then(|value| value.get("roots"))
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                )?;
+                self.submit(Action::NodeSettings(vibeface_client::NodeSettings {
+                    roots,
+                    manager: None,
+                }))
+                .await?;
+                Ok(())
+            }),
             Command::ReadLogs { query } => Box::pin(async move {
                 {
                     let value = self

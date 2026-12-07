@@ -249,6 +249,17 @@ pub enum Command {
         outcome: vibeface_client::ResolveOutcome,
     },
     NodeSettings(String),
+    AiNodeSettings(vibeface_client::NodeSettings),
+    AiReadSettings,
+    AiProviderSettings(vibeface_client::ProviderSettings),
+    AiRootsRemove(usize),
+    AiOpenTool {
+        provider: Provider,
+        advanced: bool,
+    },
+    AiCloseTool,
+    AiSimplify,
+    AiDisable,
     ReadLogs {
         query: crate::views::log_entries::LogQuery,
     },
@@ -296,6 +307,17 @@ pub enum Event {
     },
     Error(String),
     Detail(Vec<(String, String)>),
+    AiSettingsRead(vibeface_client::NodeSettings),
+    AiToolOpened {
+        provider: Provider,
+        advanced: bool,
+    },
+    AiToolClosed,
+    AiProviderRead {
+        provider: Provider,
+        probe: bool,
+        value: serde_json::Value,
+    },
     Logs {
         records: Vec<crate::views::log_entries::LogRecord>,
         query: crate::views::log_entries::LogQuery,
@@ -1130,6 +1152,12 @@ impl Command {
                 | Self::DecisionTokenRevoke(_)
                 | Self::ReadTriage
                 | Self::NodeSettings(_)
+                | Self::AiNodeSettings(_)
+                | Self::AiReadSettings
+                | Self::AiProviderSettings(_)
+                | Self::AiRootsRemove(_)
+                | Self::AiSimplify
+                | Self::AiDisable
                 | Self::ReadLogs { .. }
                 | Self::CopyLogs { .. }
                 | Self::DiagnosticsSave(_)

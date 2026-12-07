@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod ai_settings;
 pub mod backend;
 pub mod channels;
 pub mod chat;

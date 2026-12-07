@@ -104,6 +104,7 @@ pub struct Desktop {
     pub notice_is_error: bool,
     pub host: Option<crate::host::HostSnapshot>,
     pub detail: Vec<(String, String)>,
+    pub ai_settings: crate::views::ai_settings::AiSettingsState,
     pub confirmation: Option<Command>,
     pub quoting: Option<Message>,
     bulk_ignore_armed_at: Option<Instant>,
@@ -276,6 +277,7 @@ impl Desktop {
             notice_is_error: false,
             host: None,
             detail: vec![],
+            ai_settings: crate::views::ai_settings::AiSettingsState::default(),
             confirmation: None,
             quoting: None,
             bulk_ignore_armed_at: None,
@@ -742,6 +744,27 @@ impl Desktop {
                 cx.notify();
             }
             Event::Detail(rows) => self.detail = rows,
+            Event::AiSettingsRead(settings) => {
+                self.ai_settings.reconcile(settings);
+                self.pending_action = false;
+                self.notice_is_error = false;
+            }
+            Event::AiToolOpened { provider, advanced } => {
+                self.ai_settings.select_tool(provider, advanced);
+                self.pending_action = false;
+            }
+            Event::AiToolClosed => {
+                self.ai_settings.close_tool();
+                self.pending_action = false;
+            }
+            Event::AiProviderRead {
+                provider,
+                probe,
+                value,
+            } => {
+                self.ai_settings
+                    .apply_provider_read(provider, probe, &value);
+            }
             Event::Logs { records, query } => {
                 self.log_view.apply_loaded(records, query);
             }
@@ -1367,6 +1390,7 @@ impl Desktop {
                 }
                 if self.snapshot.can_configure {
                     self.send(Command::ReadTriage, cx);
+                    self.send(Command::AiReadSettings, cx);
                 }
             }
             Route::Node
@@ -1375,6 +1399,9 @@ impl Desktop {
                 }) =>
             {
                 self.send(Command::Host(HostAction::Refresh), cx);
+                if self.snapshot.can_configure || self.snapshot.can_configure_owner {
+                    self.send(Command::AiReadSettings, cx);
+                }
             }
             Route::Logs => self.load_logs(cx),
             Route::Transfers => self.send(Command::Transfers, cx),
