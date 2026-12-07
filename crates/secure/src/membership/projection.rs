@@ -798,7 +798,15 @@ impl NetworkState {
         &self,
         now_ms: u64,
     ) -> Result<(AuthorizationView, u64, Option<u64>)> {
-        let mut epochs = self.epochs(now_ms)?;
+        let epochs = self.epochs(now_ms)?;
+        Ok(self.project_epochs_with_validity(&epochs, now_ms))
+    }
+
+    pub(super) fn project_epochs_with_validity(
+        &self,
+        epochs: &[Epoch],
+        now_ms: u64,
+    ) -> (AuthorizationView, u64, Option<u64>) {
         let mut valid_from_ms = 0u64;
         let mut valid_until_ms: Option<u64> = None;
         for epoch in epochs.iter().skip(1) {
@@ -814,8 +822,8 @@ impl NetworkState {
                 valid_until_ms = Some(valid_until_ms.map_or(threshold, |cur| cur.min(threshold)));
             }
         }
-        let live = live(&epochs);
-        let pending = pending(&epochs, live).map(|index| PendingRecovery {
+        let live = live(epochs);
+        let pending = pending(epochs, live).map(|index| PendingRecovery {
             checkpoint: epochs[index].checkpoint.clone().unwrap_or_default(),
             effective_at_ms: epochs[index]
                 .approved_at_ms
@@ -847,15 +855,15 @@ impl NetworkState {
             .flat_map(|index| epochs[*index].view.signed_removals.iter().cloned())
             .filter(|device| epochs[live].view.revoked.contains_key(device))
             .collect();
-        let current = epochs.swap_remove(live);
-        Ok((
+        let current = &epochs[live];
+        (
             AuthorizationView {
                 network_id: self.genesis.network_id.clone(),
                 epoch: live as u64 + 1,
-                recovery_key: current.key,
-                heads: current.view.heads,
-                members: current.view.members.into_values().collect(),
-                revoked: current.view.revoked.into_values().collect(),
+                recovery_key: current.key.clone(),
+                heads: current.view.heads.clone(),
+                members: current.view.members.values().cloned().collect(),
+                revoked: current.view.revoked.values().cloned().collect(),
                 attesters: attesters.into_iter().collect(),
                 pending,
                 stopped,
@@ -864,7 +872,49 @@ impl NetworkState {
             },
             valid_from_ms,
             valid_until_ms,
-        ))
+        )
+    }
+
+    pub(super) fn validate_rotation_on_epochs(
+        &self,
+        epochs: &[Epoch],
+        signer: &str,
+        checkpoint: &RootCheckpoint,
+    ) -> Result<()> {
+        ensure!(
+            self.checkpoints.len() < super::MAX_CHECKPOINT_RECORDS,
+            "recovery checkpoint record limit reached; existing history is unchanged"
+        );
+        ensure!(
+            epochs
+                .iter()
+                .all(|epoch| epoch.key != checkpoint.recovery_key),
+            "a recovery key cannot be used twice"
+        );
+        let parent = epochs
+            .iter()
+            .position(|epoch| epoch.key == signer)
+            .context("recovery checkpoint is not signed by a recovery key of this network")?;
+        ensure_not_root(
+            &checkpoint.recovery_key,
+            epochs[parent].view.members.values(),
+        )?;
+        let mut retired = 0usize;
+        for sibling in epochs {
+            if sibling.parent == Some(parent) && !sibling.stopped {
+                ensure!(
+                    retires(true, checkpoint.issued_at_ms, sibling),
+                    "a recovery key signs again only after its earlier recoveries were vetoed"
+                );
+                retired += 1;
+            }
+        }
+        let active = epochs.iter().filter(|epoch| !epoch.stopped).count();
+        ensure!(
+            active + 1 - retired <= MAX_CHECKPOINTS + 1,
+            "active recovery checkpoint limit reached; existing history is unchanged"
+        );
+        Ok(())
     }
 
     /// Only standing depends on wall time; signed history and frozen vote cuts do not.

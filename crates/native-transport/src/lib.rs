@@ -322,14 +322,13 @@ fn relay_change(
 }
 
 fn hex_id(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn frame(header: [u8; HEADER_BYTES], data: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(HEADER_BYTES + data.len());
-    frame.extend_from_slice(&header);
-    frame.extend_from_slice(data);
-    frame
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 struct QueuedFrame {
@@ -388,7 +387,7 @@ struct FrameReader {
     header_read: usize,
     payload: Vec<u8>,
     payload_read: usize,
-    payload_len: Option<usize>,
+    decoded_kind: Option<std::result::Result<FrameKind, ()>>,
 }
 impl FrameReader {
     fn new(recv: RecvStream) -> Self {
@@ -398,7 +397,7 @@ impl FrameReader {
             header_read: 0,
             payload: Vec::new(),
             payload_read: 0,
-            payload_len: None,
+            decoded_kind: None,
         }
     }
     async fn read_frame(&mut self) -> Result<Option<ParsedFrame>, LanError> {
@@ -418,10 +417,10 @@ impl FrameReader {
                 Err(error) => return Err(LanError::Transport(error.to_string())),
             }
         }
-        if self.payload_len.is_none() {
+        if self.decoded_kind.is_none() {
             let header = decode_header(self.header).map_err(|_| LanError::FrameTooLarge)?;
             self.payload = vec![0; header.payload_len()];
-            self.payload_len = Some(header.payload_len());
+            self.decoded_kind = Some(header.kind().map_err(|_| ()));
         }
         while self.payload_read < self.payload.len() {
             match self.recv.read(&mut self.payload[self.payload_read..]).await {
@@ -437,13 +436,10 @@ impl FrameReader {
         }
         // Resolve the tag only after consuming its payload. This keeps a complete unknown frame
         // recoverable so the next frame can still be read.
-        let kind = decode_header(self.header)
-            .map_err(|_| LanError::FrameTooLarge)?
-            .kind();
+        let kind = self.decoded_kind.take().expect("decoded header");
         let data = std::mem::take(&mut self.payload);
         self.header_read = 0;
         self.payload_read = 0;
-        self.payload_len = None;
         Ok(Some(ParsedFrame {
             kind: kind.map_err(|_| LanError::UnknownFrame)?,
             data,
@@ -473,11 +469,9 @@ impl LanStream {
                     _ = writer.closed() => return,
                 };
                 let Some(next) = next else { break };
-                if send
-                    .write_all(&frame(next.header, &next.data))
-                    .await
-                    .is_err()
-                {
+                let failed = send.write_all(&next.header).await.is_err()
+                    || (!next.data.is_empty() && send.write_all(&next.data).await.is_err());
+                if failed {
                     writer.close(1u32.into(), b"write failed");
                     return;
                 }
@@ -717,7 +711,10 @@ mod tests {
 
     async fn write_binary(send: &mut SendStream, data: &[u8]) {
         let header = encode_header(FrameKind::Binary, data.len()).unwrap();
-        send.write_all(&frame(header, data)).await.unwrap();
+        send.write_all(&header).await.unwrap();
+        if !data.is_empty() {
+            send.write_all(data).await.unwrap();
+        }
     }
 
     async fn read_wire_frame(recv: &mut RecvStream) -> (FrameKind, Vec<u8>) {

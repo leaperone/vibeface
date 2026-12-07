@@ -1,10 +1,10 @@
 //! The native history API: admission, merge, recovery, and bounded removal evidence.
 
-use super::projection::{Standing, live};
+use super::projection::{Epoch, Standing, live};
 use super::{
     AuthorizationView, Genesis, GovernanceAction, GovernanceEvent, MAX_CHECKPOINTS,
-    MAX_GOVERNANCE_EVENTS, RECOVERY_INCOMPLETE, RECOVERY_STOPPED, RECOVERY_WAITING, RootCheckpoint,
-    SUPERSEDED, now_ms,
+    MAX_GOVERNANCE_EVENTS, RECOVERY_DOMAIN, RECOVERY_INCOMPLETE, RECOVERY_STOPPED,
+    RECOVERY_WAITING, RootCheckpoint, SUPERSEDED, now_ms,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -59,16 +59,13 @@ impl NetworkState {
     }
 
     /// Every key that held or holds recovery here, oldest first.
-    pub fn recovery_keys(&self) -> impl Iterator<Item = &str> {
+    pub fn recovery_keys(&self) -> impl DoubleEndedIterator<Item = &str> {
         std::iter::once(self.genesis.network_id.as_str())
             .chain(self.checkpoints.iter().map(|c| c.recovery_key.as_str()))
     }
 
-    /// Why `key` cannot sign the next checkpoint at `now_ms`, if it cannot. A `rotation` is not
-    /// held up by a waiting recovery: it retires it, so a leaked file can always be replaced.
-    pub fn check_root(&self, key: &str, now_ms: u64, rotation: bool) -> Result<()> {
-        let epochs = self.epochs(now_ms)?;
-        let live = live(&epochs);
+    pub(super) fn check_root_epochs(epochs: &[Epoch], key: &str, rotation: bool) -> Result<()> {
+        let live = live(epochs);
         let index = epochs
             .iter()
             .position(|epoch| epoch.key == key)
@@ -88,6 +85,13 @@ impl NetworkState {
         Ok(())
     }
 
+    /// Why `key` cannot sign the next checkpoint at `now_ms`, if it cannot. A `rotation` is not
+    /// held up by a waiting recovery: it retires it, so a leaked file can always be replaced.
+    pub fn check_root(&self, key: &str, now_ms: u64, rotation: bool) -> Result<()> {
+        let epochs = self.epochs(now_ms)?;
+        Self::check_root_epochs(&epochs, key, rotation)
+    }
+
     pub fn recover(&mut self, checkpoint: RootCheckpoint) -> Result<bool> {
         self.recover_at(checkpoint, now_ms())
     }
@@ -101,17 +105,42 @@ impl NetworkState {
             checkpoint.epoch == self.epoch() + 1,
             "recovery epoch rollback or conflict"
         );
-        match self
-            .recovery_keys()
-            .find(|key| checkpoint.verify(&self.genesis, key).is_ok())
+        let signer = if checkpoint.network_id == self.genesis.network_id
+            && checkpoint.validate_shape().is_ok()
         {
-            Some(signer) => self.check_root(signer, now_ms, checkpoint.directory.is_none())?,
+            let signing = checkpoint.signing_bytes()?;
+            let message = crate::signing_message(RECOVERY_DOMAIN, &signing)?;
+            self.recovery_keys()
+                .rev()
+                .find(|key| {
+                    checkpoint
+                        .verify_with_message(&self.genesis, key, &message)
+                        .is_ok()
+                })
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let epochs = self.epochs(now_ms)?;
+        match signer.as_deref() {
+            Some(signer) => {
+                Self::check_root_epochs(&epochs, signer, checkpoint.directory.is_none())?
+            }
             // Not ours, or malformed: the reason against the current key.
-            None => checkpoint.verify(&self.genesis, &self.project_at(now_ms)?.recovery_key)?,
+            None => {
+                let current_key = &epochs[live(&epochs)].key;
+                checkpoint.verify(&self.genesis, current_key)?;
+            }
+        }
+        if checkpoint.directory.is_none()
+            && let Some(signer) = signer.as_deref()
+        {
+            self.validate_rotation_on_epochs(&epochs, signer, &checkpoint)?;
+            self.checkpoints.push(checkpoint);
+            return Ok(true);
         }
         let mut next = self.clone();
         next.checkpoints.push(checkpoint);
-        next.project_at(now_ms)?;
         ensure!(
             !next
                 .epochs(now_ms)?

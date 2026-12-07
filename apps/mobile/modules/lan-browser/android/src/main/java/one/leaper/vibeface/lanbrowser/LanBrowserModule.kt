@@ -184,7 +184,9 @@ class LanBrowserModule : Module() {
     synchronized(lock) {
       val addrs = hosts.filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }.map { "$it:$port" }
       if (!lifetime.current(ticket) || tag == null || addrs.isEmpty()) return
-      found[ticket.name] = mapOf("tag" to String(tag, Charsets.UTF_8), "addrs" to addrs)
+      val next = mapOf("tag" to String(tag, Charsets.UTF_8), "addrs" to addrs)
+      if (found[ticket.name] == next) return
+      found[ticket.name] = next
       emit()
     }
   }
