@@ -33,6 +33,7 @@ function offlineFixture() {
   const outboxItems = new Map<string, OutboxItem>()
   let failOutboxRead = false
   let signGate: Promise<void> | null = null
+  let putHook: (() => void) | null = null
   const sign = (payload: string) => createHash('sha256').update(payload).digest('hex').repeat(2)
   const scope = { network_id: networkId, device_id: deviceId, entry_device_id: entryId }
   const seenSnapshot = projectLastSeen(
@@ -57,7 +58,10 @@ function offlineFixture() {
         if (failOutboxRead) throw new OutboxCorruptError()
         return [...outboxItems.values()]
       },
-      put: async (item: OutboxItem) => { outboxItems.set(item.key, item) },
+      put: async (item: OutboxItem) => {
+        outboxItems.set(item.key, item)
+        putHook?.()
+      },
       delete: async (key: string) => { outboxItems.delete(key) },
     },
     secure: {
@@ -135,7 +139,7 @@ function offlineFixture() {
     if (specifier === './context') return { WorkspaceProvider: 'WorkspaceProvider' }
     if (specifier === 'expo-router') return { useRouter: () => ({ push() {} }) }
     return ui
-  }, filename => readFileSync(filename, 'utf8') + (filename.endsWith('/data/live.tsx') ? '\nexport { Offline }' : ''))
+  }, filename => readFileSync(filename, 'utf8') + (filename.endsWith('/data/live.tsx') ? '\nexport { Offline, localTabs }' : ''))
 
   const live = load(fileURLToPath(new URL('../data/live.tsx', import.meta.url)))
   const render = (): Workspace => {
@@ -149,8 +153,10 @@ function offlineFixture() {
     device,
     storageMap,
     outboxItems,
+    localTabs: live.localTabs as { leader(): boolean; post(message: unknown): void; listen(listener: (message: unknown) => void): () => void },
     setFailOutboxRead(next: boolean) { failOutboxRead = next },
     setSignGate(gate: Promise<void> | null) { signGate = gate },
+    setPutHook(hook: (() => void) | null) { putHook = hook },
   }
 }
 
@@ -254,4 +260,30 @@ test('Offline sorts queued messages by created_at_ms and sequence regardless of 
   await assert.rejects(inFlight, /状态已变化/)
   assert.equal(savedCount, 0)
   assert.equal(app.outboxItems.size, 3)
+
+  // localTabs.post must never self-deliver to SharedWorkspace listeners, while Offline commits notify Live listeners one-way.
+  app.device.ready = null
+  app.render()
+  const received: unknown[] = []
+  const stop = app.localTabs.listen((message) => { received.push(message) })
+  try {
+    app.localTabs.post({ type: 'outbox', networkId })
+    assert.deepEqual(received, [], 'SharedWorkspace tabs.post must not self-deliver on mobile')
+
+    let postPutSaved = 0
+    app.setPutHook(() => {
+      app.device.ready = { principal: { network_id: networkId, device_id: deviceId, source: 'membership' }, entry: app.device.entry, info: { name: 'Mac' } }
+    })
+    await app.render().actions.send(conversationId, '落盘瞬间重连', [], {
+      target: { kind: 'bot_main', bot_id: botId },
+      intent: 'continue',
+      onSaved: () => { postPutSaved += 1 },
+    })
+    assert.equal(postPutSaved, 1, 'onSaved must still fire after a durable outbox commit')
+    assert.equal(received.length, 1, 'Live listener receives the one-way outbox notification')
+    assert.deepEqual({ ...(received[0] as Record<string, unknown>) }, { type: 'outbox', networkId })
+  } finally {
+    app.setPutHook(null)
+    stop()
+  }
 })

@@ -32,10 +32,14 @@ import { useRouter } from 'expo-router'
 
 const empty = { networkId: null, deviceId: null, bots: [], primary: null, unread: {}, questions: [], members: [], conversations: {} }
 const tabListeners = new Set<Parameters<Tabs['listen']>[0]>()
+// SharedWorkspace.tabs.post stays a no-op on single-tab mobile (matching BroadcastChannel's non-self-delivery contract).
 const localTabs: Tabs = {
   leader: () => true,
-  post(message) { for (const listener of [...tabListeners]) listener(message) },
+  post() {},
   listen(listener) { tabListeners.add(listener); return () => { tabListeners.delete(listener) } },
+}
+function notifyLiveOutbox(networkId: string) {
+  for (const listener of [...tabListeners]) listener({ type: 'outbox', networkId })
 }
 const corruptNotice = () => {
   const notice: string = outboxCorruptNotice
@@ -257,7 +261,7 @@ function Offline({ children }: { children: ReactNode }) {
         }
         throw cause
       }
-      localTabs.post({ type: 'outbox', networkId: activeScope.network_id })
+      notifyLiveOutbox(activeScope.network_id)
       const prefix = `${activeScope.network_id}.${activeScope.device_id}:`
       try {
         const items = await mobilePlatform.outbox.all()

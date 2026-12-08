@@ -128,3 +128,25 @@ test('queueLocalMainMessage rejects a bot_id mapped to a conflicting conversatio
   )
   assert.equal(harness.outboxItems.size, before)
 })
+
+test('queueLocalMainMessage does not fail after durable put when UI guard transitions mid-commit', async () => {
+  const harness = makeHarness()
+  let transitioned = false
+  const originalPut = harness.platform.outbox.put
+  harness.platform.outbox.put = async (item) => {
+    await originalPut(item)
+    transitioned = true
+  }
+  const saved = await queueLocalMainMessage({
+    platform: harness.platform,
+    networkId,
+    clientId,
+    conversationId,
+    botId,
+    text: '落盘后切换连接',
+    guard: () => { if (transitioned) throw new Error('设备状态已变化，输入仍留在编辑器。') },
+  })
+  assert.equal(saved.delivery, 'saved')
+  assert.equal(saved.text, '落盘后切换连接')
+  assert.equal(harness.outboxItems.size, 1)
+})

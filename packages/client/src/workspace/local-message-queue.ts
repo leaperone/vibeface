@@ -55,10 +55,13 @@ export async function queueLocalMainMessage(input: QueueLocalMainMessageInput): 
   const inputLock: NonNullable<Platform['inputLock']> = platform.inputLock ?? ((_name, save) => save())
   const { readStorage, writeStorage } = storageOf(platform.storage)
   const lease = platform.outbox.lease?.()
-  const check = () => {
-    guard?.()
+  const checkLedger = () => {
     lease?.()
     platform.outbox.guard?.()
+  }
+  const checkReady = () => {
+    guard?.()
+    checkLedger()
   }
   const failCorrupt = (): never => {
     if (onCorrupt) return onCorrupt()
@@ -66,14 +69,14 @@ export async function queueLocalMainMessage(input: QueueLocalMainMessageInput): 
     throw new OutboxCorruptError()
   }
   const scopedOutbox: OutboxStore = {
-    guard: check,
-    lease: () => check,
+    guard: checkLedger,
+    lease: () => checkLedger,
     all: async () => {
-      check()
+      checkLedger()
       try {
         const items = (await platform.outbox.all()).map(item => decodeOutbox(item, item.key))
         await verifyOutbox(items, platform.secure)
-        check()
+        checkLedger()
         const scopedItems = items.filter(item => item.key.startsWith(prefix))
         for (const item of scopedItems) {
           if (item.method !== 'message') continue
@@ -89,24 +92,27 @@ export async function queueLocalMainMessage(input: QueueLocalMainMessageInput): 
       }
     },
     put: async item => {
-      check()
+      checkReady()
       if (!item.key.startsWith(prefix)) failCorrupt()
       await platform.outbox.put(item)
-      check()
+      // Once durably committed, check only ledger integrity so a UI transition never misreports a saved message as unsaved.
+      checkLedger()
     },
     delete: async key => {
-      check()
+      checkLedger()
       if (!key.startsWith(prefix)) failCorrupt()
       await platform.outbox.delete(key)
-      check()
+      checkLedger()
     },
   }
 
   return inputLock(`${prefix}input-save:${lane}`, async () => {
+    checkReady()
     await scopedOutbox.all()
+    checkReady()
     const sequenceKey = networkKey(`input-sequences.${clientId}`, networkId)
     const prepared = await inputLock(sequenceKey, async () => {
-      check()
+      checkReady()
       let sequences: Record<string, number>
       try { sequences = inputSequences(readStorage(sequenceKey, {}, true)) } catch { return failCorrupt() }
       const prior = sequences[lane]
@@ -120,7 +126,7 @@ export async function queueLocalMainMessage(input: QueueLocalMainMessageInput): 
     })
     const payload = platform.secure.attestationPayload(networkId, conversationId, JSON.stringify(writeBody({ method: 'message', params: prepared.body }, clientId)))
     const signature = await platform.transport.signClient('attestation', payload)
-    check()
+    checkReady()
     const attestation = { device_id: clientId, signature }
     onPrepared?.({ message_id: prepared.body.message_id, conversation_id: conversationId, target })
     const queued = await enqueue(scopedOutbox, {
