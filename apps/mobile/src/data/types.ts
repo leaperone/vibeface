@@ -53,11 +53,23 @@ type OutgoingAttachment = Pick<PickedAttachment, 'name' | 'arrayBuffer'>
 /** `bot`: how the device's bot stands right now, `null` with none; removing it stops that bot. `online`: known for computers only. */
 export type Member = { device_id: string; name: string; kind: 'node' | 'client'; admin: boolean; online: boolean | undefined; current: boolean; entry: boolean; bot: BotReadiness | null }
 
+/**
+ * How the main chat composer can send right now:
+ * - `full`: online and writable; text, attachments, new tasks and all targets are accepted.
+ * - `queue_main_text`: offline, reconnecting or aligning; plain `bot_main` text inputs (`intent: 'continue'`, no attachments) are signed and queued locally.
+ * - `blocked`: sending is disabled for the given reason.
+ */
+export type MainSendMode =
+  | { kind: 'full' }
+  | { kind: 'queue_main_text'; reason: 'offline' | 'syncing' }
+  | { kind: 'blocked'; reason: string }
+
 type WorkspaceSnapshot = {
   networkId: string | null
   deviceId: string | null
   session: Session
   connection: Connection
+  mainSendMode: MainSendMode
   bots: BotRecord[]
   /** The primary bot's conversation. */
   primary: string | null

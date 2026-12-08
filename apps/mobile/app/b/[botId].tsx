@@ -32,7 +32,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useWorkspace } from '@/data/context'
 import { useLive } from '@/data/live'
-import type { Attachment, ChatMessage, Conversation } from '@/data/types'
+import type { Attachment, ChatMessage, Conversation, MainSendMode } from '@/data/types'
 import { inJobGroup, type InputTarget, type ManagerJob, type Question } from '@vibeface/client/workspace/types.ts'
 import type { ReadAttachment } from '@/features/chat/attachments'
 import { Composer } from '@/features/chat/composer'
@@ -143,9 +143,18 @@ function Separator({ leadingItem }: { leadingItem: Entry }) {
 }
 
 /** The composer reads the draft itself, so typing re-renders it and not the chat above it. */
-function DraftComposer({ draft, targetBusy, children, ...props }: { draft: ChatDraftOwner; targetBusy: boolean } & Omit<ComponentProps<typeof Composer<Attachment>>, 'value' | 'onChange' | 'files' | 'onFiles' | 'onPickFiles' | 'sendLabel'>) {
+function DraftComposer({ draft, targetBusy, sendMode, targetKind, blocked, placeholder, children, ...props }: { draft: ChatDraftOwner; targetBusy: boolean; sendMode: MainSendMode; targetKind: InputTarget['kind'] } & Omit<ComponentProps<typeof Composer<Attachment>>, 'value' | 'onChange' | 'files' | 'onFiles' | 'onPickFiles' | 'sendLabel' | 'attachDisabled'>) {
   const { text, files, error, snapshot } = useDraftView(draft)
-  return <Composer {...props} sendLabel={inputIntentLabel(promptIntent(text), targetBusy)} value={text} onChange={draft.changeText} files={files} onFiles={draft.changeFiles} onPickFiles={draft.addFiles}>
+  const intent = promptIntent(text)
+  const queueOnly = sendMode.kind === 'queue_main_text'
+  const effectiveBlocked = blocked
+    ?? (sendMode.kind === 'blocked' ? sendMode.reason
+      : queueOnly && targetKind !== 'bot_main' ? '连上并同步后才能发给这个目标。'
+      : queueOnly && files.length > 0 ? '连上并同步后才能发送附件。'
+      : queueOnly && intent === 'new_task' ? '连上并同步后才能创建新任务。'
+      : null)
+  const queuePlaceholder = queueOnly ? (sendMode.reason === 'offline' ? '离线可发消息，连上后送达' : '正在同步，可先发消息') : undefined
+  return <Composer {...props} blocked={effectiveBlocked} attachDisabled={queueOnly} placeholder={placeholder ?? queuePlaceholder} sendLabel={inputIntentLabel(intent, targetBusy)} value={text} onChange={draft.changeText} files={files} onFiles={draft.changeFiles} onPickFiles={draft.addFiles}>
     {error || snapshot.missingFiles.length ? <Text accessibilityRole="alert" className="text-sm text-danger">{error || `附件 ${snapshot.missingFiles.join('、')} 已不可用，请重新选择。`}</Text> : null}
     {children}
   </Composer>
@@ -331,13 +340,13 @@ export default function ChatScreen() {
     return current.readArtifactBytes(attachment.hash, offset, id)
   }, [id, liveGeneration, workspace.networkId, workspace.deviceId])
   const attachmentScope = useMemo(() => JSON.stringify([workspace.networkId, workspace.deviceId, id]), [workspace.networkId, workspace.deviceId, id])
-  const blocked = chat?.blocked ?? (chat ? null : '尚未完成首读')
+  const blocked = chat?.blocked ?? null
   // 重试 on the newest reply once it failed or was stopped, as on the web.
   const newest = chat?.messages.at(-1)
   const asked = newest && ['failed', 'stopped'].includes(newest.status ?? '') ? newest.in_reply_to : undefined
   const unknown = live?.data?.scheduler?.jobs.some((job) => job.message_id === asked && replyUnsettled(job))
   const retryAsked = useCallback(() => latestLive.current && asked ? latestLive.current.retryReply(asked) : Promise.resolve(), [asked])
-  const retry = asked && live && !blocked && !unknown ? retryAsked : undefined
+  const retry = asked && live?.canSaveMessages && !unknown ? retryAsked : undefined
   const retryMessageId = retry && newest ? newest.message_id : null
   const read = live ? readAttachment : undefined
   // Under a streaming reply only what its text does not show: a running tool, a stall, a stop. Kept stable so rows do not re-render per delta.
@@ -507,6 +516,7 @@ export default function ChatScreen() {
         </View> : null}
         {location.kind !== 'found' ? <View className="bg-background"><View role="status" className="w-full max-w-3xl gap-2 self-center px-4 py-2"><Text className="text-sm text-muted">{location.text}</Text>{location.kind === 'failed' ? <Button variant="secondary" onPress={location.retry}><Text>重新定位原记录</Text></Button> : null}</View></View> : null}
         <DraftComposer draft={draft} attachmentScope={JSON.stringify([workspace.networkId, id, inputTargetKey(inputTarget)])}
+          sendMode={workspace.mainSendMode} targetKind={inputTarget.kind}
           blocked={blocked} sending={sendingScope === draftScopeKey} onSend={send} onStop={live?.writable && (inputTarget.kind === 'bot_main' ? chat?.stoppable : targetBusy) ? () => void live.stopInputTarget({ target: targetOption.target }).catch((cause) => setSendError(messageOf(cause))) : undefined}
           targetBusy={targetBusy} placeholder={setupHint || undefined}
           above={quoting ? <QuoteBar message={quoting} botName={bot.name} onCancel={() => setQuoting(null)} /> : undefined} focusOn={quoting?.message_id ?? null}

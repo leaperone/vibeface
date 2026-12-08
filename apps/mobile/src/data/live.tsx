@@ -9,6 +9,7 @@ import { entryAddress, messageOf } from '@vibeface/client/lib/node.ts'
 import { connectionPath } from '@vibeface/client/lib/entrances.ts'
 import { warmReconnect } from '@vibeface/client/lib/link.ts'
 import { WorkspaceProvider as SharedWorkspace, useWorkspace as useShared } from '@vibeface/client/workspace/context.tsx'
+import { queueLocalMainMessage } from '@vibeface/client/workspace/local-message-queue.ts'
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
 import { mainConversationAttention } from '@vibeface/client/workspace/home.ts'
 import { openJoins } from '@vibeface/client/workspace/inbox.ts'
@@ -22,9 +23,9 @@ import { storageOf } from '@vibeface/client/workspace/storage.ts'
 import { awaitsAnswer, foldAnswers } from '@vibeface/client/workspace/questions.ts'
 import { mobilePlatform } from '@/platform'
 import { remoteNotifications } from '@/platform/remote-notifications'
-import { cachedConversation, localConversations } from './cached'
+import { cachedConversation, localConversations, pendingOnlyConversation } from './cached'
 import { WorkspaceProvider } from './context'
-import type { ChatMessage, Connection, Conversation, Member, Session, Workspace, WorkspaceActions } from './types'
+import type { ChatMessage, Connection, Conversation, MainSendMode, Member, Session, Workspace, WorkspaceActions } from './types'
 import { inJobGroup, type InputTarget } from '@vibeface/client/workspace/types.ts'
 import { useRouter } from 'expo-router'
 
@@ -107,16 +108,15 @@ function lazyConversations(
   scope: { networkId: string; deviceId: string } | null,
   overrides: Record<string, Conversation>,
   pending: readonly PendingMessage[],
-  blockedError?: string,
+  blocked: string | null = '本地记录可查看，连上并同步后继续发送。',
 ): Record<string, Conversation> {
   const materialized = new Map<string, Conversation>(Object.entries(overrides))
   const read = (id: string): Conversation | undefined => {
     if (materialized.has(id)) return materialized.get(id)
     if (!scope || !scope.networkId || !scope.deviceId) return undefined
     const record = localConversations.read({ networkId: scope.networkId, deviceId: scope.deviceId, conversationId: id })
-    if (!record) return undefined
-    const projected = cachedConversation(record, pending)
-    const value = blockedError ? { ...projected, blocked: blockedError } : projected
+    const value = record ? cachedConversation(record, pending, blocked) : pendingOnlyConversation(id, pending, blocked)
+    if (!value) return undefined
     materialized.set(id, value)
     return value
   }
@@ -124,6 +124,7 @@ function lazyConversations(
     const keys = new Set(materialized.keys())
     if (scope && scope.networkId && scope.deviceId) {
       for (const id of localConversations.keys({ networkId: scope.networkId, deviceId: scope.deviceId })) keys.add(id)
+      for (const item of pending) if (item.target.kind === 'bot_main') keys.add(item.conversation_id)
     }
     return [...keys]
   }
@@ -134,7 +135,9 @@ function lazyConversations(
     has(_target, prop) {
       if (typeof prop !== 'string') return false
       if (materialized.has(prop)) return true
-      return Boolean(scope && scope.networkId && scope.deviceId && localConversations.keys({ networkId: scope.networkId, deviceId: scope.deviceId }).includes(prop))
+      if (!scope || !scope.networkId || !scope.deviceId) return false
+      return localConversations.keys({ networkId: scope.networkId, deviceId: scope.deviceId }).includes(prop)
+        || pending.some((item) => item.conversation_id === prop && item.target.kind === 'bot_main')
     },
     ownKeys() {
       return allKeys()
@@ -157,6 +160,11 @@ function Offline({ children }: { children: ReactNode }) {
   const [pendingState, setPendingState] = useState<{ key: string; items: PendingMessage[]; error: string }>({ key: '', items: [], error: '' })
   const pending = pendingState.key === scopeKey ? pendingState.items : []
   const pendingError = pendingState.key === scopeKey ? pendingState.error : ''
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   useEffect(() => {
     let active = true
     if (!seen || !scope) { setPendingState({ key: scopeKey, items: [], error: '' }); return }
@@ -167,24 +175,70 @@ function Offline({ children }: { children: ReactNode }) {
     }).catch((cause) => { if (active) setPendingState({ key: scopeKey, items: [], error: messageOf(cause, '读取本地待发消息') }) })
     return () => { active = false }
   }, [seen, scopeKey])
+  const unavailable = device.phase === 'removed' || device.phase === 'key_lost' || device.phase === 'erasing' || device.phase === 'erase_failed' || device.phase === 'blocked'
+  const pendingReady = pendingState.key === scopeKey && !pendingState.error
+  const canQueueOffline = session.phase === 'ready' && !unavailable && Boolean(scope && seen && device.identity?.deviceId === scope.device_id) && pendingReady
+  const mainSendMode = useMemo<MainSendMode>(() => (
+    canQueueOffline
+      ? { kind: 'queue_main_text', reason: 'offline' }
+      : { kind: 'blocked', reason: pendingError || '还没连上' }
+  ), [canQueueOffline, pendingError])
+  const blocked = mainSendMode.kind === 'blocked' ? mainSendMode.reason : null
   const conversations = useMemo(
-    () => lazyConversations(seen && scope ? { networkId: scope.network_id, deviceId: scope.device_id } : null, {}, pending, pendingError || undefined),
-    [seen, scopeKey, pending, pendingError],
+    () => lazyConversations(seen && scope ? { networkId: scope.network_id, deviceId: scope.device_id } : null, {}, pending, blocked),
+    [seen, scopeKey, pending, blocked],
   )
   const gone = device.phase === 'removed' || session.phase === 'joining'
   const generation = device.connectionGeneration()
   useEffect(() => { if (gone && device.connectionGeneration() === generation) writeStorage('last-seen', null) }, [gone, generation])
+  const latestOffline = useRef({ canQueueOffline, scope, seen, scopeKey, pendingError, device })
+  latestOffline.current = { canQueueOffline, scope, seen, scopeKey, pendingError, device }
   const actions = useMemo<WorkspaceActions>(() => ({
     join: device.join,
     cancelJoin: device.cancelJoin,
     open: () => () => {},
-    send: async () => { throw new Error('还没连上') },
+    async send(id, text, attachments, options) {
+      const state = latestOffline.current
+      if (!state.canQueueOffline || !state.scope || !state.seen) throw new Error(state.pendingError || '还没连上')
+      if (attachments.length > 0) throw new Error('连上并同步后才能发送附件。')
+      if (options?.intent && options.intent !== 'continue') throw new Error('连上并同步后才能创建新任务。')
+      const bot = state.seen.bots.find((item) => item.conversation_id === id)
+      if (!bot) throw new Error('原对话尚未读取，请重新连接后发送。')
+      if (options?.target && (options.target.kind !== 'bot_main' || options.target.bot_id !== bot.bot_id)) throw new Error('连上并同步后才能发给这个目标。')
+      const activeScope = state.scope
+      const activeScopeKey = state.scopeKey
+      const queued = await queueLocalMainMessage({
+        platform: mobilePlatform,
+        networkId: activeScope.network_id,
+        clientId: activeScope.device_id,
+        conversationId: id,
+        botId: bot.bot_id,
+        text,
+        quotes: options?.quotes,
+        guard: () => {
+          const phase = latestOffline.current.device.phase
+          if (phase === 'removed' || phase === 'key_lost' || phase === 'erasing' || phase === 'erase_failed' || phase === 'blocked') {
+            throw new Error('设备状态已变化，输入仍留在编辑器。')
+          }
+        },
+        onPrepared: options?.onPrepared,
+      })
+      const prefix = `${activeScope.network_id}.${activeScope.device_id}:`
+      try {
+        const items = await mobilePlatform.outbox.all()
+        const messages = items.filter((item) => item.key.startsWith(prefix) && item.method === 'message').map(parsePendingMessage)
+        if (mounted.current && latestOffline.current.scopeKey === activeScopeKey) setPendingState({ key: activeScopeKey, items: messages, error: '' })
+      } catch (cause) {
+        if (mounted.current && latestOffline.current.scopeKey === activeScopeKey) setPendingState({ key: activeScopeKey, items: [], error: messageOf(cause, '读取本地待发消息') })
+      }
+      options?.onSaved?.(queued)
+    },
     answer: async () => { throw new Error('还没连上') },
     leave: device.leave,
-  }), [device])
+  }), [device.join, device.cancelJoin, device.leave])
   // The entry it last reached is the one that does not answer now, so it alone shows as offline.
   const kept = seen ? { bots: seen.bots, primary: seen.primary, members: seen.members.map((member) => member.entry ? { ...member, online: false } : member) } : {}
-  return <WorkspaceProvider value={{ ...empty, ...kept, networkId: scope?.network_id ?? null, deviceId: scope?.device_id ?? null, conversations, session, connection: { ...connection, entry: connection.entry || seen?.entry || '' }, actions }}>{children}</WorkspaceProvider>
+  return <WorkspaceProvider value={{ ...empty, ...kept, networkId: scope?.network_id ?? null, deviceId: scope?.device_id ?? null, mainSendMode, conversations, session, connection: { ...connection, entry: connection.entry || seen?.entry || '' }, actions }}>{children}</WorkspaceProvider>
 }
 
 function Live({ children }: { children: ReactNode }) {
@@ -199,6 +253,16 @@ function Live({ children }: { children: ReactNode }) {
   // Until the first read lands the list keeps what the phone last saw instead of going blank.
   const scope = device.displayScope
   const seen = useMemo(() => lastSeen(scope), [scope?.network_id, scope?.device_id, scope?.entry_device_id, device.phase])
+  const seenRef = useRef(seen)
+  seenRef.current = seen
+  const mainSendMode = useMemo<MainSendMode>(() => (
+    shared.canSaveMessages
+      ? { kind: 'full' }
+      : shared.canQueueLocalMainMessages
+        ? { kind: 'queue_main_text', reason: 'syncing' }
+        : { kind: 'blocked', reason: shared.readOnlyNotice || shared.writeNotice || '尚未完成首读' }
+  ), [shared.canSaveMessages, shared.canQueueLocalMainMessages, shared.readOnlyNotice, shared.writeNotice])
+  const mainBlocked = mainSendMode.kind === 'blocked' ? mainSendMode.reason : null
 
   const dataMessageById = useMemo(() => {
     const map = new Map<string, NonNullable<typeof data>['messages'][number]>()
@@ -247,7 +311,7 @@ function Live({ children }: { children: ReactNode }) {
     if (!data || !conversationId) return {}
     if (shared.dataOrigin === 'cache') {
       const savedAt = localConversations.read({ networkId, deviceId: me ?? '', conversationId })?.savedAt ?? Date.now()
-      return { [conversationId]: cachedConversation({ networkId, deviceId: me ?? '', conversationId, savedAt, payload: data }, shared.pendingMessages) }
+      return { [conversationId]: cachedConversation({ networkId, deviceId: me ?? '', conversationId, savedAt, payload: data }, shared.pendingMessages, mainBlocked) }
     }
     if (!shown) return {}
     const { timeline, folded, baseMessages } = shown
@@ -293,14 +357,14 @@ function Live({ children }: { children: ReactNode }) {
           connection: replyConnection(shared.connectionOnline, data.scheduler?.remote?.reachable),
         }),
         stoppable: Boolean(stopJob && shared.writable),
-        blocked: shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读',
+        blocked: mainBlocked,
       },
     }
-  }, [data, dataMessageById, conversationId, shared.dataOrigin, shared.pendingMessages, shared.liveProgress, shared.fresh, shared.interrupted, shared.connectionOnline, shared.writable, shared.canSaveMessages, shared.readOnlyNotice, shared.writeNotice, shown, mainPending, onTheWay, latestAssistantAt, answered, networkId, me, presenceTick])
+  }, [data, dataMessageById, conversationId, shared.dataOrigin, shared.pendingMessages, shared.liveProgress, shared.fresh, shared.interrupted, shared.connectionOnline, shared.writable, mainBlocked, shown, mainPending, onTheWay, latestAssistantAt, answered, networkId, me, presenceTick])
 
   const conversations = useMemo(
-    () => lazyConversations(networkId && me ? { networkId, deviceId: me } : null, activeOverrides, shared.pendingMessages),
-    [networkId, me, activeOverrides, shared.pendingMessages],
+    () => lazyConversations(networkId && me ? { networkId, deviceId: me } : null, activeOverrides, shared.pendingMessages, mainBlocked),
+    [networkId, me, activeOverrides, shared.pendingMessages, mainBlocked],
   )
   const unread = useMemo(() => mainConversationAttention({
     bots: shared.bots, notifications, questions, ignoredNotifications: shared.ignoredNotifications, answered,
@@ -359,9 +423,22 @@ function Live({ children }: { children: ReactNode }) {
       },
       async send(id, text, attachments, options) {
         const workspace = latest.current
-        const bot = workspace.bots.find((item) => item.conversation_id === id)
-        if (!bot || !workspace.isCurrent()) throw new Error('原对话尚未读取，请重新连接后发送。')
-        await workspace.sendMessage(text, attachments.map((file) => ({ name: file.name, arrayBuffer: file.arrayBuffer })), undefined, { ...options, conversation_id: id, target: options?.target ?? { kind: 'bot_main', bot_id: bot.bot_id } })
+        if (workspace.canSaveMessages) {
+          const bot = workspace.bots.find((item) => item.conversation_id === id)
+          if (!bot || !workspace.isCurrent()) throw new Error('原对话尚未读取，请重新连接后发送。')
+          await workspace.sendMessage(text, attachments.map((file) => ({ name: file.name, arrayBuffer: file.arrayBuffer })), undefined, { ...options, conversation_id: id, target: options?.target ?? { kind: 'bot_main', bot_id: bot.bot_id } })
+          return
+        }
+        if (workspace.canQueueLocalMainMessages) {
+          const bot = workspace.bots.find((item) => item.conversation_id === id) ?? seenRef.current?.bots.find((item) => item.conversation_id === id)
+          if (!bot || !workspace.isCurrent()) throw new Error('原对话尚未读取，请重新连接后发送。')
+          if (attachments.length > 0) throw new Error('连上并同步后才能发送附件。')
+          if (options?.intent && options.intent !== 'continue') throw new Error('连上并同步后才能创建新任务。')
+          if (options?.target && (options.target.kind !== 'bot_main' || options.target.bot_id !== bot.bot_id)) throw new Error('连上并同步后才能发给这个目标。')
+          await workspace.queueLocalMainMessage({ conversation_id: id, bot_id: bot.bot_id, text, quotes: options?.quotes, onPrepared: options?.onPrepared, onSaved: options?.onSaved })
+          return
+        }
+        throw new Error(workspace.readOnlyNotice || workspace.writeNotice || '原对话尚未读取，请重新连接后发送。')
       },
       answer: (question, text) => latest.current.answer(question, text),
       leave: device.leave,
@@ -410,7 +487,7 @@ function Live({ children }: { children: ReactNode }) {
     entry: connection.entry || seen?.entry || '',
   }), [connection, shared.readPending, shared.writeState.state, seen?.entry])
   const value = useMemo<Workspace>(() => ({
-    networkId, deviceId: me ?? null, session, connection: liveConnection, bots, primary, unread, questions, members, conversations, actions,
-  }), [networkId, me, session, liveConnection, bots, primary, unread, questions, members, conversations, actions])
+    networkId, deviceId: me ?? null, session, connection: liveConnection, mainSendMode, bots, primary, unread, questions, members, conversations, actions,
+  }), [networkId, me, session, liveConnection, mainSendMode, bots, primary, unread, questions, members, conversations, actions])
   return <SharedContext.Provider value={shared}><WorkspaceProvider value={value}>{children}</WorkspaceProvider></SharedContext.Provider>
 }
