@@ -1,4 +1,5 @@
 import { decodeOutbox, verifyOutbox } from './outbox-codec.ts'
+import { inputSequences, messageLane, queueLocalMainMessage as enqueueLocalMainMessage } from './local-message-queue.ts'
 import { writeBody, writeKeySuffix, ownerBody, type SignedOperation } from './write-request.ts'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import type { ReadyConnection } from "../lib/node.ts"
@@ -93,6 +94,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   }
   const corruptLedger = (): never => {
     ledgerFailure.current = true
+    bootedRef.current = false
     if (current()) { setLedgerFailed(true); setBooted(false); setError({ text: outboxCorruptNotice }) }
     if (platform.outbox.corrupt) return platform.outbox.corrupt()
     throw new OutboxCorruptError()
@@ -138,6 +140,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     return { device_id: clientId, signature }
   }
   const [booted, setBooted] = useState(false)
+  const bootedRef = useRef(false)
+  const updateBooted = (next: boolean) => { bootedRef.current = next; setBooted(next) }
   const [error, setError] = useState<{ text: string; retry?: () => void } | null>(null)
   const [noticeText, setNoticeText] = useState("")
   const [view, setView] = useState<WorkspaceView>("other")
@@ -150,6 +154,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   const nodesRef = useRef(nodes)
   nodesRef.current = nodes
   const [writeState, setWriteState] = useState<WriteStatus>({ state: "writable", conflicts: [] })
+  const writeStateRef = useRef<WriteStatus>(writeState)
+  const updateWriteState = (next: WriteStatus) => { writeStateRef.current = next; setWriteState(next) }
   const [conversationId, setConversationId] = useState("")
   const [data, setData] = useState<ConversationPayload | null>(null)
   const [dataOrigin, setDataOrigin] = useState<'none' | 'cache' | 'network'>('none')
@@ -648,7 +654,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       openWorksRef.current = parseOpenWorks(rawWorks)
       botsRef.current = nextBots
       dismissedQuestionsRef.current = nextDismissedQuestions
-      setNotifications(nextNotifications); setBots(nextBots); setPrimary(parsePrimary(rawBots)); setWriteState(parseWriteStatus(rawWrite)); setQuestions(nextQuestions); setDismissedQuestions(nextDismissedQuestions); setOpenWorks(openWorksRef.current)
+      setNotifications(nextNotifications); setBots(nextBots); setPrimary(parsePrimary(rawBots)); updateWriteState(parseWriteStatus(rawWrite)); setQuestions(nextQuestions); setDismissedQuestions(nextDismissedQuestions); setOpenWorks(openWorksRef.current)
       if (record(rawBots).session_digests !== undefined) setSessionDigests(parseSessionDigests(rawBots))
       if (botCreationRef.current && nextBots.some((item) => item.bot_id === botCreationRef.current?.bot_id)) clearPendingBot()
       notificationsRef.current = nextNotifications
@@ -853,8 +859,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   useEffect(() => {
     alive.current = true
     initialReads.current = { local: false, workspace: false }
-    setBooted(false)
-    const stopLedger = platform.outbox.watch?.(() => { try { ledgerGuard() } catch { if (current()) { setLedgerFailed(true); setBooted(false); setError({ text: outboxCorruptNotice }) } } })
+    updateBooted(false)
+    const stopLedger = platform.outbox.watch?.(() => { try { ledgerGuard() } catch { bootedRef.current = false; if (current()) { setLedgerFailed(true); setBooted(false); setError({ text: outboxCorruptNotice }) } } })
     // The Node replays what the previous session missed, so its full read stands for this one too.
     const keep = keepsRead(connection.replay, completedRead.current, snapshotScope(activeId.current)) && !connection.catchingUp?.()
     completedRead.current = null
@@ -903,7 +909,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       else selectConversation(typeof storedConversation === 'string' ? storedConversation : '')
       void loadPending().then(() => {
         if (!current() || ledgerFailure.current) return
-        setBooted(true)
+        updateBooted(true)
         finishInitialRead("local")
       }, (caught) => showError(caught, "读取待发消息"))
       if (keep) finishInitialRead("workspace")
@@ -1222,11 +1228,6 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     rememberBounded(knownWorks.current, JSON.stringify([input.conversation_id, input.work_id]), detail.work, knownWorksLimit)
     return detail
   }
-  const messageLane = (message: Pick<PendingMessage, 'target' | 'conversation_id'>) => {
-    const target = message.target
-    const scope = target.kind === 'task' || target.kind === 'channel_task' ? JSON.stringify(['workspace_task', target.task_id]) : inputTargetKey(target)
-    return `${message.conversation_id}:${scope}`
-  }
   const requireInputEntry = (entry: string) => {
     requireCurrent()
     if (connection.info.device_id !== entry || connection.entry.device_id !== entry) throw new Error('请连接这条输入的原设备后再操作。')
@@ -1311,6 +1312,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         if (!current()) return
         const item = (await outbox.all()).filter((item): item is OutboxRecord<'message'> => item.method === 'message' && item.delivery !== 'accepted' && messageLane(parsePendingMessage(item)) === lane).sort((a, b) => Number(a.params.sequence) - Number(b.params.sequence) || a.created_at_ms - b.created_at_ms)[0]
         if (!item || item.rejected !== undefined || item.delivery === 'saved' && item.rejection_code === 'input_not_saved') return
+        if (loadedMessageConnection.current !== connection) return
         requireMessageTarget(item)
         const pending = parsePendingMessage(item)
         if (item.delivery === 'unknown' || item.delivery === 'submitting') {
@@ -1319,6 +1321,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
           if (checked?.delivery !== 'accepted') return
           continue
         }
+        if (!joined || !bootedRef.current || writeStateRef.current.state !== 'writable') return
         let sending = item
         try {
           if (item.entry_device_id !== undefined) requireInputEntry(item.entry_device_id)
@@ -1386,6 +1389,48 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   }
   flushMessagesRef.current = flushMessages
   const canSaveMessages = !ledgerFailed && joined && booted && loadedMessageConnection.current === connection && renderedConnection.current === connection && writeState.state === 'writable' && bots.length > 0
+  const canQueueLocalMainMessages = !ledgerFailed && joined && renderedConnection.current === connection && (writeState.state === 'writable' || writeState.state === 'aligning')
+  const queueLocalMainMessage = async (input: { conversation_id: string; bot_id: string; text: string; quotes?: string; onPrepared?: InputOptions['onPrepared']; onSaved?: InputOptions['onSaved'] }) => {
+    ledgerGuard()
+    if (!canQueueLocalMainMessages || !alive.current) {
+      await outbox.all(); ledgerGuard()
+      throw new Error(writeState.state === 'read_only' || writeState.state === 'forked' ? writeNotices[writeState.state] : '当前连接不能保存本地待发消息。')
+    }
+    const target: InputTarget = { kind: 'bot_main', bot_id: input.bot_id }
+    const lane = messageLane({ target, conversation_id: input.conversation_id })
+    const saves = messageSaves.current
+    const previous = saves.get(lane) ?? Promise.resolve()
+    localMessageSaves.current += 1; setMessageBusy(true)
+    const save = previous.catch(() => {}).then(async () => {
+      const pending = await enqueueLocalMainMessage({
+        platform,
+        networkId,
+        clientId,
+        conversationId: input.conversation_id,
+        botId: input.bot_id,
+        text: input.text,
+        quotes: input.quotes,
+        guard: () => {
+          ledgerGuard()
+          if (renderedConnection.current !== connection || !alive.current) throw new Error('工作区已切换，输入仍留在编辑器。')
+          if (writeStateRef.current.state === 'read_only' || writeStateRef.current.state === 'forked') throw new Error(writeNotices[writeStateRef.current.state])
+        },
+        onCorrupt: corruptLedger,
+        onPrepared: input.onPrepared,
+      })
+      await outboxChanged().catch((caught) => showError(caught, '读取已保存的输入'))
+      try { input.onSaved?.(pending) }
+      catch (caught) { showError(caught, '更新已保存输入的目标') }
+      if (loadedMessageConnection.current === connection && bootedRef.current && writeStateRef.current.state === 'writable') flushMessages()
+    })
+    saves.set(lane, save)
+    try { await save; return true }
+    finally {
+      if (saves.get(lane) === save) saves.delete(lane)
+      localMessageSaves.current = Math.max(0, localMessageSaves.current - 1)
+      if (renderedConnection.current === connection && alive.current) setMessageBusy(localMessageSaves.current > 0)
+    }
+  }
   const sendMessage = async (text: string, files: AttachmentFile[] = [], sent: Attachment[] = [], options?: InputOptions) => {
     ledgerGuard()
     if (!canSaveMessages || !alive.current) {
@@ -1687,7 +1732,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       if (next === "chat") scheduleRefresh()
       else { onScreen.current = null; setFresh(new Set<string>()) }
     }, nodes, nodesRead: nodeReport !== null, nodeReport, refreshNodes, conversationId, data: visibleData, dataOrigin: visibleOrigin, conversationLoading, conversationError, refreshConversation, markMessagesRead, fresh, notifications, ignoredNotifications, questions, dismissedQuestions, openWorks, answered, pendingAnswers, bots, sessionDigests, readSessionDigests, primary, selectedBot, pendingBot,
-    historyLoading, loadHistory, cancelHistory, refreshing, incomplete, chatSlot, pendingMessages, messageBusy, canSaveMessages, liveProgress, interrupted,
+    historyLoading, loadHistory, cancelHistory, refreshing, incomplete, chatSlot, pendingMessages, messageBusy, canSaveMessages, canQueueLocalMainMessages, queueLocalMainMessage, liveProgress, interrupted,
     readNotificationRecord: async (expected: { notification_id: string; conversation_id: string; target: InputTarget }) => {
       requireCurrent()
       const response = await rpc('notifications', { notification_id: expected.notification_id, conversation_id: expected.conversation_id })
@@ -1703,7 +1748,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     writeState, readOnlyNotice: writeState.state === "writable" ? "" : writeNotices[writeState.state],
     diagnostics: (sinceMs: number) => { requireCurrent(); return connection.request("diagnostics", { since_ms: sinceMs }) },
     logs: async (filter: LogFilter) => { requireCurrent(); return parseLogs(await connection.request("logs", filter)) },
-    confirmWritable: async () => { await outbox.all(); ledgerGuard(); setWriteState(parseWriteStatus(await connection.request("confirm_writable"))); scheduleRefresh() },
+    confirmWritable: async () => { await outbox.all(); ledgerGuard(); updateWriteState(parseWriteStatus(await connection.request("confirm_writable"))); scheduleRefresh() },
     syncText: visibleOrigin === 'cache' ? '已显示本机保存的聊天记录，等待补读。' : !visibleData ? "发一条消息开始对话。" : "已加载这个节点上的记录。",
     refresh, run, announce: (notice: string) => { if (current()) setNoticeText(notice) }, notificationButton, ignoreNotifications, markNotificationsRead,
     ackNotification,
@@ -1948,12 +1993,4 @@ function stringList(value: unknown): string[] | null {
 function interruptedReplies(value: unknown): InterruptedReply[] {
   if (!Array.isArray(value)) return []
   try { return value.map(value => { const data = record(value); if (typeof data.trigger !== 'string' || typeof data.conversation_id !== 'string' || typeof data.text !== 'string' || data.after !== undefined && typeof data.after !== 'string') throw new Error(); return { trigger: data.trigger, conversation_id: data.conversation_id, text: data.text, ...(data.after === undefined ? {} : { after: data.after }) } }) } catch { return [] }
-}
-function inputSequences(value: unknown): Record<string, number> {
-  const data = record(value), result: Record<string, number> = Object.create(null)
-  for (const [key, value] of Object.entries(data)) {
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new OutboxCorruptError()
-    result[key] = value
-  }
-  return result
 }

@@ -184,7 +184,11 @@ async function mountWorkspace(platformExtra: Record<string, unknown> = {}) {
   let dismissedFromServer: { conversation_id: string; question_id: string }[] = []
   let conversationQuestions: Record<string, unknown>[] = []
   let notificationsFromServer: Record<string, unknown>[] = []
+  let writeStateFromServer: { state: 'writable' | 'aligning' | 'read_only' | 'forked'; conflicts: unknown[] } = { state: 'writable', conflicts: [] }
+  let botsGate: Promise<void> | null = null
+  let signGate: Promise<void> | null = null
   const createdTaskIds: string[] = []
+  const submittedMessages: Record<string, unknown>[] = []
 
   const sign = (payload: string) => createHash('sha256').update(payload).digest('hex').repeat(2)
   const makeConnection = (gen: number) => ({
@@ -196,13 +200,16 @@ async function mountWorkspace(platformExtra: Record<string, unknown> = {}) {
     entry: { device_id: entry },
     subscribe: () => () => {},
     request: async (method: string) => {
-      if (method === 'write_state') return { state: 'writable', conflicts: [] }
+      if (method === 'write_state') return writeStateFromServer
       throw new Error(`unexpected request ${method}`)
     },
     rpc: async (method: string, params: Record<string, unknown> = {}) => {
       if (method === 'nodes') return { nodes: [{ device_id: entry, name: 'Node', online: true, local: true, revoked: false, capabilities: { manager: 'codex', manager_state: 'ready', relay: false, roots: ['/repo'] } }] }
       if (method === 'notifications') return { notifications: notificationsFromServer }
-      if (method === 'bots') return { bots: [bot], primary: conversationId }
+      if (method === 'bots') {
+        if (botsGate) await botsGate
+        return { bots: [bot], primary: conversationId }
+      }
       if (method === 'questions') return { questions: openQuestions, dismissed_questions: dismissedFromServer }
       if (method === 'open_works') return { works: [] }
       if (method === 'conversation') return {
@@ -251,6 +258,7 @@ async function mountWorkspace(platformExtra: Record<string, unknown> = {}) {
         return { ...domain, command_id: params.command_id, event_hash: 'e'.repeat(64), duplicate: false }
       }
       if (method === 'message') {
+        submittedMessages.push(params)
         return { accepted: true, message_id: params.message_id, target: params.target, queued: true }
       }
       throw new Error(`unexpected rpc ${method}`)
@@ -275,7 +283,10 @@ async function mountWorkspace(platformExtra: Record<string, unknown> = {}) {
       },
     },
     transport: {
-      signClient: async (_purpose: string, payload: string) => sign(payload),
+      signClient: async (_purpose: string, payload: string) => {
+        if (signGate) await signGate
+        return sign(payload)
+      },
     },
     notifier: {
       name: '通知',
@@ -307,6 +318,10 @@ async function mountWorkspace(platformExtra: Record<string, unknown> = {}) {
       conversationQuestions = inConversation
     },
     setNotifications(items: Record<string, unknown>[]) { notificationsFromServer = items },
+    setWriteState(state: 'writable' | 'aligning' | 'read_only' | 'forked') { writeStateFromServer = { state, conflicts: [] } },
+    setBotsGate(gate: Promise<void> | null) { botsGate = gate },
+    setSignGate(gate: Promise<void> | null) { signGate = gate },
+    submittedMessages,
     reconnect() {
       generation += 1
       connection = makeConnection(generation)
@@ -474,5 +489,100 @@ test('WorkspaceProvider prunes acknowledged notification IDs from fresh while re
     assert.equal(ws.render().fresh.has('n-2'), true)
     assert.equal(ws.render().fresh.has('n-3'), true)
     assert.equal(ws.render().fresh.has('question:q-1'), true, 'question marker is retained')
+  } finally { ws.unmount() }
+})
+
+test('WorkspaceProvider queues local bot_main text during aligning without flushing until writable, and blocks read_only/forked', async () => {
+  const ws = await mountWorkspace()
+  try {
+    ws.setWriteState('aligning')
+    await ws.render().refresh()
+    ws.render()
+    assert.equal(ws.render().canSaveMessages, false)
+    assert.equal(ws.render().canQueueLocalMainMessages, true)
+
+    let saved: PendingMessage | undefined
+    assert.equal(await ws.render().queueLocalMainMessage({
+      conversation_id: conversationId,
+      bot_id: bot.bot_id,
+      text: '同步期间先排队',
+      onSaved: (item: PendingMessage) => { saved = item },
+    }), true)
+    for (let i = 0; i < 6; i += 1) { await settle(); ws.render() }
+    assert.ok(saved)
+    assert.equal(saved.delivery, 'saved')
+    assert.equal(ws.submittedMessages.length, 0, 'queued messages must not be transmitted while aligning')
+    assert.equal(ws.render().pendingMessages.some((item: PendingMessage) => item.message_id === saved!.message_id && item.delivery === 'saved'), true)
+
+    // Transition to read_only -> local queuing is blocked and nothing flushes
+    ws.setWriteState('read_only')
+    await ws.render().refresh()
+    ws.render()
+    assert.equal(ws.render().canQueueLocalMainMessages, false)
+    await assert.rejects(
+      ws.render().queueLocalMainMessage({ conversation_id: conversationId, bot_id: bot.bot_id, text: '只读不能排队' }),
+      /只读/,
+    )
+    for (let i = 0; i < 6; i += 1) { await settle(); ws.render() }
+    assert.equal(ws.submittedMessages.length, 0, 'queued messages must not flush while read_only')
+
+    // Transition to writable -> previously queued message flushes cleanly
+    ws.setWriteState('writable')
+    await ws.render().refresh()
+    for (let i = 0; i < 12 && ws.submittedMessages.length === 0; i += 1) { await settle(); ws.render() }
+    assert.equal(ws.submittedMessages.length, 1)
+    assert.equal(ws.submittedMessages[0].message_id, saved.message_id)
+    assert.equal(ws.submittedMessages[0].text, '同步期间先排队')
+  } finally { ws.unmount() }
+})
+
+test('WorkspaceProvider queues local bot_main text before initial refresh finishes without UnconfirmedInputTargetError and rejects mid-flight read_only', async () => {
+  const ws = await mountWorkspace()
+  try {
+    let releaseBots!: () => void
+    ws.setBotsGate(new Promise<void>((resolve) => { releaseBots = resolve }))
+    ws.reconnect()
+    await settle()
+    ws.render()
+    assert.equal(ws.render().canSaveMessages, false)
+    assert.equal(ws.render().canQueueLocalMainMessages, true)
+
+    let saved: PendingMessage | undefined
+    assert.equal(await ws.render().queueLocalMainMessage({
+      conversation_id: conversationId,
+      bot_id: bot.bot_id,
+      text: '首读未完成先排队',
+      onSaved: (item: PendingMessage) => { saved = item },
+    }), true)
+    for (let i = 0; i < 6; i += 1) { await settle(); ws.render() }
+    assert.ok(saved)
+    assert.equal(ws.render().error, null, 'queuing before initial refresh must not surface UnconfirmedInputTargetError')
+    assert.equal(ws.submittedMessages.length, 0)
+
+    ws.setBotsGate(null)
+    releaseBots()
+    for (let i = 0; i < 16 && ws.submittedMessages.length === 0; i += 1) { await settle(); ws.render() }
+    assert.equal(ws.submittedMessages.length, 1)
+    assert.equal(ws.submittedMessages[0].message_id, saved.message_id)
+
+    // Mid-flight writeState transition to read_only during signClient rejects cleanly without enqueuing
+    ws.setWriteState('aligning')
+    await ws.render().refresh()
+    ws.render()
+    let releaseSign!: () => void
+    ws.setSignGate(new Promise<void>((resolve) => { releaseSign = resolve }))
+    const pendingSave = ws.render().queueLocalMainMessage({
+      conversation_id: conversationId,
+      bot_id: bot.bot_id,
+      text: '签名前变只读',
+    })
+    await settle()
+    ws.setWriteState('read_only')
+    await ws.render().refresh()
+    ws.render()
+    ws.setSignGate(null)
+    releaseSign()
+    await assert.rejects(pendingSave, /只读/)
+    assert.equal(ws.render().pendingMessages.some((item: PendingMessage) => item.text === '签名前变只读'), false)
   } finally { ws.unmount() }
 })

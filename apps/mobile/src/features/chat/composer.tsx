@@ -22,6 +22,8 @@ type Props<Selected extends Attachment> = {
   attachmentScope: string
   /** Why sending is off, shown under the box once it is focused or holds a draft; null when it is allowed. */
   blocked: string | null
+  /** Disables picking new attachments while plain text sending stays available (for example, offline queuing). */
+  attachDisabled?: boolean
   sending: boolean
   onSend: () => void
   onStop?: () => void
@@ -39,14 +41,15 @@ type Props<Selected extends Attachment> = {
   placeholder?: string
 }
 
-export function Composer<Selected extends Attachment>({ value, onChange, files, onFiles, onPickFiles, attachmentScope, blocked, sending, onSend, onStop, children, above, focusOn, target, sendLabel = '发送', label = '给 Bot 发消息', placeholder = '发消息' }: Props<Selected>) {
+export function Composer<Selected extends Attachment>({ value, onChange, files, onFiles, onPickFiles, attachmentScope, blocked, attachDisabled = false, sending, onSend, onStop, children, above, focusOn, target, sendLabel = '发送', label = '给 Bot 发消息', placeholder = '发消息' }: Props<Selected>) {
   const device = useDevice()
   const connectionGeneration = device.connectionGeneration()
   const ios = Platform.OS === 'ios'
   const enabled = !blocked && !sending
-  const latest = useRef({ onPickFiles, attachmentScope, enabled, device, connectionGeneration, generation: 0, mounted: true })
-  if (latest.current.attachmentScope !== attachmentScope || latest.current.enabled !== enabled || latest.current.connectionGeneration !== connectionGeneration) latest.current.generation++
-  latest.current = { ...latest.current, onPickFiles, attachmentScope, enabled, device, connectionGeneration }
+  const canAttach = enabled && !attachDisabled
+  const latest = useRef({ onPickFiles, attachmentScope, enabled: canAttach, device, connectionGeneration, generation: 0, mounted: true })
+  if (latest.current.attachmentScope !== attachmentScope || latest.current.enabled !== canAttach || latest.current.connectionGeneration !== connectionGeneration) latest.current.generation++
+  latest.current = { ...latest.current, onPickFiles, attachmentScope, enabled: canAttach, device, connectionGeneration }
   useEffect(() => {
     latest.current.mounted = true
     return () => { latest.current.mounted = false; latest.current.generation++ }
@@ -135,7 +138,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
       { text: '取消', style: 'cancel' },
     ])
   }
-  const attach = <Button variant="ghost" iconOnly accessibilityLabel={files.length ? `添加附件，已选 ${files.length} 个` : '添加附件'} disabled={!enabled} onPress={choose}>
+  const attach = <Button variant="ghost" iconOnly accessibilityLabel={files.length ? `添加附件，已选 ${files.length} 个` : '添加附件'} accessibilityHint={attachDisabled ? '连上并同步后才能添加附件' : undefined} disabled={!canAttach} onPress={choose}>
     <Icon as={Paperclip} className="text-secondary" />
   </Button>
   const controls = <View className="flex-row items-center gap-1">
@@ -150,7 +153,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
   const attachments = files.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerClassName="gap-2 px-2 pt-2">
     {files.map((file, index) => <View key={`${file.uri}:${index}`} className="max-w-60 flex-row items-center gap-2 rounded-control bg-surface-muted ps-3">
       <Icon as={Paperclip} className="text-secondary" /><Text numberOfLines={1} className="shrink text-sm">{file.name}</Text>
-      <Button variant="ghost" iconOnly accessibilityLabel={`移除 ${file.name}`} disabled={!enabled} onPress={() => { void (async () => { try { await onFiles(files.filter((_, at) => at !== index)) } catch (cause) { Alert.alert('未能移除附件', cause instanceof Error ? cause.message : '请重试。') } })() }}><Icon as={X} /></Button>
+      <Button variant="ghost" iconOnly accessibilityLabel={`移除 ${file.name}`} disabled={sending} onPress={() => { void (async () => { try { await onFiles(files.filter((_, at) => at !== index)) } catch (cause) { Alert.alert('未能移除附件', cause instanceof Error ? cause.message : '请重试。') } })() }}><Icon as={X} /></Button>
     </View>)}
   </ScrollView> : undefined
   return <View className="gap-2 px-4 pb-3">
