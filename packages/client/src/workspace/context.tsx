@@ -1312,6 +1312,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         if (!current()) return
         const item = (await outbox.all()).filter((item): item is OutboxRecord<'message'> => item.method === 'message' && item.delivery !== 'accepted' && messageLane(parsePendingMessage(item)) === lane).sort((a, b) => Number(a.params.sequence) - Number(b.params.sequence) || a.created_at_ms - b.created_at_ms)[0]
         if (!item || item.rejected !== undefined || item.delivery === 'saved' && item.rejection_code === 'input_not_saved') return
+        if (loadedMessageConnection.current !== connection) return
         requireMessageTarget(item)
         const pending = parsePendingMessage(item)
         if (item.delivery === 'unknown' || item.delivery === 'submitting') {
@@ -1412,6 +1413,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         guard: () => {
           ledgerGuard()
           if (renderedConnection.current !== connection || !alive.current) throw new Error('工作区已切换，输入仍留在编辑器。')
+          if (writeStateRef.current.state === 'read_only' || writeStateRef.current.state === 'forked') throw new Error(writeNotices[writeStateRef.current.state])
         },
         onCorrupt: corruptLedger,
         onPrepared: input.onPrepared,
@@ -1419,7 +1421,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       await outboxChanged().catch((caught) => showError(caught, '读取已保存的输入'))
       try { input.onSaved?.(pending) }
       catch (caught) { showError(caught, '更新已保存输入的目标') }
-      flushMessages()
+      if (loadedMessageConnection.current === connection && bootedRef.current && writeStateRef.current.state === 'writable') flushMessages()
     })
     saves.set(lane, save)
     try { await save; return true }

@@ -24,14 +24,15 @@ export function withFallbackRelays(
     accessGateway: string
   },
 ): ConnectionEntry[] {
-  const result = [...list]
-  const seen = new Set(result.map(entryKey))
+  const result: ConnectionEntry[] = []
+  const seen = new Set<string>()
   const add = (entry: ConnectionEntry) => {
     const key = entryKey(entry)
     if (seen.has(key)) return
     seen.add(key)
     result.push(entry)
   }
+  for (const item of list) add(item)
   add({ kind: 'gateway', address: options.accessGateway, device_id: options.targetDeviceId })
   const relayOrigins = [...new Set([...options.gateways.map(item => item.url), options.accessGateway])]
   const otherMembers = [...options.entrances]
@@ -132,19 +133,27 @@ export function firstOpen<Way, Channel extends { close(): void }>(
     const timers = new Map<number, ReturnType<typeof setTimeout>>()
     const started = new Set<number>()
     let settled = false, failed = 0
-    signal?.addEventListener('abort', () => { for (const controller of controllers) controller.abort() }, { once: true })
+    signal?.addEventListener('abort', () => {
+      for (const controller of controllers) controller.abort()
+      if (settled) return
+      settled = true
+      for (const timer of timers.values()) clearTimeout(timer)
+      timers.clear()
+      reject(new Error('设备连接已取消。'))
+    }, { once: true })
     const start = (index: number) => {
       clearTimeout(timers.get(index)); timers.delete(index)
-      if (settled || started.has(index)) return
+      if (settled || signal?.aborted || started.has(index)) return
       started.add(index)
       dial(ways[index].way, controllers[index].signal).then(channel => {
-        if (settled) { channel.close(); return }
+        if (settled || signal?.aborted) { channel.close(); return }
         settled = true
         for (const timer of timers.values()) clearTimeout(timer)
+        timers.clear()
         controllers.forEach((controller, other) => { if (other !== index) controller.abort() })
         resolve({ way: ways[index].way, channel })
       }, error => {
-        if (settled) return
+        if (settled || signal?.aborted) return
         if (++failed === ways.length) { settled = true; reject(error); return }
         // Nothing left in flight: start every unstarted way at the earliest remaining delay tier.
         if (failed === started.size) {

@@ -113,6 +113,14 @@ const lan: Lan = {
 }
 
 const transport = createTransport(secure, phoneKeys, nativeLan.dial)
+const inputLocks = new Map<string, Promise<unknown>>()
+async function inputLock<T>(name: string, save: () => Promise<T>): Promise<T> {
+  const prior = inputLocks.get(name) ?? Promise.resolve()
+  const run = prior.catch(() => {}).then(save)
+  inputLocks.set(name, run)
+  try { return await run }
+  finally { if (inputLocks.get(name) === run) inputLocks.delete(name) }
+}
 
 export const mobilePlatform: Platform = {
   conversationCache: true,
@@ -122,6 +130,7 @@ export const mobilePlatform: Platform = {
   storage,
   reserveDeliveryIntent: nativeDeliveryReservations,
   outbox,
+  inputLock,
   notifier,
   sessionNotifications: false,
   onForeground(listener) {

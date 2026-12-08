@@ -62,6 +62,25 @@ test('aborting the caller aborts every dial, the winner included', async () => {
   assert.equal(dials[0].signal.aborted, true)
 })
 
+test('aborting the caller mid-race settles immediately without dialing later tiers', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { dials, dial } = dialer()
+  const caller = new AbortController()
+  const tiered = [
+    { way: 'head', delayMs: 0 },
+    { way: 'tier1', delayMs: RACE_HEAD_START_MS },
+    { way: 'tier2', delayMs: RACE_FALLBACK_DELAY_MS },
+  ]
+  const race = firstOpen(tiered, dial, caller.signal)
+  assert.deepEqual(dials.map(item => item.way), ['head'])
+  caller.abort()
+  await assert.rejects(race, /已取消/)
+  assert.equal(dials[0].signal.aborted, true)
+  dials[0].reject(new Error('aborted')); await tick()
+  t.mock.timers.tick(RACE_FALLBACK_DELAY_MS * 2)
+  assert.deepEqual(dials.map(item => item.way), ['head'], 'later tiers must never start after abort')
+})
+
 test('early head failure starts the entire next delay tier together without waiting', async () => {
   const { dials, dial } = dialer()
   const tiered = [

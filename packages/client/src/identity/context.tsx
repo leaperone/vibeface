@@ -605,9 +605,15 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       const head = batch[0].entry
       const race = batch.slice(1).map(item => ({ entry: item.entry, timeoutMs: timeoutFor(item.entry), delayMs: item.delayMs }))
       let active: Session | null = null
+      let openedWay: ConnectionEntry | undefined
       const started = Date.now()
       try {
-        active = await open(head, { resuming: true, timeoutMs: timeoutFor(head), race: race.length ? race : undefined })
+        active = await open(head, {
+          resuming: true,
+          timeoutMs: timeoutFor(head),
+          race: race.length ? race : undefined,
+          onOpened: (way) => { openedWay = way },
+        })
         const way = active.entry
         // The Node it was on answers for this device whichever way it is reached; another may not have synced yet.
         const own = way.device_id === target.entry.device_id
@@ -621,7 +627,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         if (way !== target.entry) tabs.post({ type: 'entrance', networkId: target.networkId, entry: way })
         return true
       } catch (cause) {
-        const failedWay = active?.entry ?? (cause instanceof AuthenticationError ? cause.entry : undefined)
+        const failedWay = active?.entry ?? openedWay ?? (cause instanceof AuthenticationError ? cause.entry : undefined)
         const reportedWay = failedWay ?? head
         const ownFailure = failedWay
           ? failedWay.device_id === target.entry.device_id
@@ -679,8 +685,8 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     }
   }
   /** `race`: additional ways dialed alongside `parsed` after their staggered delays; the first to open wins and the rest are closed unused. */
-  async function open(parsed: ConnectionEntry, { resuming = false, timeoutMs = 10000, pendingJoin, onGenerationChanged, race }: {
-    resuming?: boolean; timeoutMs?: number; pendingJoin?: Joining; onGenerationChanged?: GenerationChanged; race?: readonly { entry: ConnectionEntry; timeoutMs: number; delayMs: number }[]
+  async function open(parsed: ConnectionEntry, { resuming = false, timeoutMs = 10000, pendingJoin, onGenerationChanged, race, onOpened }: {
+    resuming?: boolean; timeoutMs?: number; pendingJoin?: Joining; onGenerationChanged?: GenerationChanged; race?: readonly { entry: ConnectionEntry; timeoutMs: number; delayMs: number }[]; onOpened?: (entry: ConnectionEntry) => void
   } = {}) {
     if (!resuming) { resetForAction(onGenerationChanged, pendingJoin); setPhase('connecting'); setEntry(parsed) }
     const version = generation.current
@@ -730,6 +736,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         : connectDevice(parsed, options(parsed, controller.signal, timeoutMs)).then(channel => ({ way: parsed, channel }))
       ).finally(() => { if (version === generation.current) setQueued(null) })
       opened = channel
+      onOpened?.(entry)
       if (version !== generation.current) { channel.close(); throw changed() }
       const infoValue = await channel.request('info')
       if (version !== generation.current) { channel.close(); throw changed() }

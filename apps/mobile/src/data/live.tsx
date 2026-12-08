@@ -1,4 +1,4 @@
-import type { DisplayScope } from '@vibeface/client/identity/context.tsx'
+import type { DisplayScope, Tabs } from '@vibeface/client/identity/context.tsx'
 import { decodeLastSeen, displayLastSeen, projectLastSeen } from './last-seen'
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as Notifications from 'expo-notifications'
@@ -8,8 +8,9 @@ import { DeviceProvider, useDevice } from '@vibeface/client/identity/context.tsx
 import { entryAddress, messageOf } from '@vibeface/client/lib/node.ts'
 import { connectionPath } from '@vibeface/client/lib/entrances.ts'
 import { warmReconnect } from '@vibeface/client/lib/link.ts'
+import { outboxCorruptNotice } from '@vibeface/client/lib/outbox.ts'
 import { WorkspaceProvider as SharedWorkspace, useWorkspace as useShared } from '@vibeface/client/workspace/context.tsx'
-import { queueLocalMainMessage } from '@vibeface/client/workspace/local-message-queue.ts'
+import { inputSequences, queueLocalMainMessage } from '@vibeface/client/workspace/local-message-queue.ts'
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
 import { mainConversationAttention } from '@vibeface/client/workspace/home.ts'
 import { openJoins } from '@vibeface/client/workspace/inbox.ts'
@@ -19,7 +20,7 @@ import { latestAssistantTime, pendingOnTheWay, presenceTicks, replyConnection, r
 import type { PendingMessage } from '@vibeface/client/chat/types.ts'
 import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 import { notificationBadgeCount, notificationPreferences, notificationUnreadCounts, watchNotificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
-import { storageOf } from '@vibeface/client/workspace/storage.ts'
+import { networkKey, storageOf } from '@vibeface/client/workspace/storage.ts'
 import { awaitsAnswer, foldAnswers } from '@vibeface/client/workspace/questions.ts'
 import { mobilePlatform } from '@/platform'
 import { remoteNotifications } from '@/platform/remote-notifications'
@@ -30,7 +31,25 @@ import { inJobGroup, type InputTarget } from '@vibeface/client/workspace/types.t
 import { useRouter } from 'expo-router'
 
 const empty = { networkId: null, deviceId: null, bots: [], primary: null, unread: {}, questions: [], members: [], conversations: {} }
-const noTabs = { leader: () => true, post() {}, listen: () => () => {} }
+const tabListeners = new Set<Parameters<Tabs['listen']>[0]>()
+const localTabs: Tabs = {
+  leader: () => true,
+  post(message) { for (const listener of [...tabListeners]) listener(message) },
+  listen(listener) { tabListeners.add(listener); return () => { tabListeners.delete(listener) } },
+}
+const corruptNotice = () => {
+  const notice: string = outboxCorruptNotice
+  return notice && notice !== 'outboxCorruptNotice'
+    ? notice
+    : '本地待确认记录损坏，已暂停发送。请保留应用数据以恢复原记录。'
+}
+const isOutboxCorrupt = (cause: unknown): cause is Error => cause instanceof Error && cause.name === 'OutboxCorruptError'
+function orderedPendingMessages(items: Awaited<ReturnType<typeof mobilePlatform.outbox.all>>, prefix: string): PendingMessage[] {
+  return items
+    .filter((item) => item.key.startsWith(prefix) && item.method === 'message')
+    .map(parsePendingMessage)
+    .sort((a, b) => a.created_at_ms - b.created_at_ms || a.sequence - b.sequence)
+}
 
 const { readStorage, writeStorage } = storageOf(mobilePlatform.storage)
 function lastSeen(scope: DisplayScope | null) {
@@ -99,7 +118,7 @@ function Device({ children }: { children: ReactNode }) {
   const device = useDevice()
   const { ready } = device
   if (!ready) return <Offline>{children}</Offline>
-  return <SharedWorkspace key={`${ready.principal.network_id}:${ready.principal.device_id}`} platform={mobilePlatform} connection={ready} tabs={noTabs} openConversation={openConversation}>
+  return <SharedWorkspace key={`${ready.principal.network_id}:${ready.principal.device_id}`} platform={mobilePlatform} connection={ready} tabs={localTabs} openConversation={openConversation}>
     <Live>{children}</Live>
   </SharedWorkspace>
 }
@@ -169,11 +188,18 @@ function Offline({ children }: { children: ReactNode }) {
     let active = true
     if (!seen || !scope) { setPendingState({ key: scopeKey, items: [], error: '' }); return }
     const prefix = `${scope.network_id}.${scope.device_id}:`
+    const stopWatch = mobilePlatform.outbox.watch?.(() => {
+      if (!active) return
+      try { mobilePlatform.outbox.guard?.() } catch { setPendingState({ key: scopeKey, items: [], error: corruptNotice() }) }
+    })
     void mobilePlatform.outbox.all().then((items) => {
-      const messages = items.filter((item) => item.key.startsWith(prefix) && item.method === 'message').map(parsePendingMessage)
+      if (typeof inputSequences === 'function') {
+        inputSequences(readStorage(networkKey(`input-sequences.${scope.device_id}`, scope.network_id), {}, true))
+      }
+      const messages = orderedPendingMessages(items, prefix)
       if (active) setPendingState({ key: scopeKey, items: messages, error: '' })
-    }).catch((cause) => { if (active) setPendingState({ key: scopeKey, items: [], error: messageOf(cause, '读取本地待发消息') }) })
-    return () => { active = false }
+    }).catch((cause) => { if (active) setPendingState({ key: scopeKey, items: [], error: isOutboxCorrupt(cause) ? corruptNotice() : messageOf(cause, '读取本地待发消息') }) })
+    return () => { active = false; stopWatch?.() }
   }, [seen, scopeKey])
   const unavailable = device.phase === 'removed' || device.phase === 'key_lost' || device.phase === 'erasing' || device.phase === 'erase_failed' || device.phase === 'blocked'
   const pendingReady = pendingState.key === scopeKey && !pendingState.error
@@ -207,29 +233,38 @@ function Offline({ children }: { children: ReactNode }) {
       if (options?.target && (options.target.kind !== 'bot_main' || options.target.bot_id !== bot.bot_id)) throw new Error('连上并同步后才能发给这个目标。')
       const activeScope = state.scope
       const activeScopeKey = state.scopeKey
-      const queued = await queueLocalMainMessage({
-        platform: mobilePlatform,
-        networkId: activeScope.network_id,
-        clientId: activeScope.device_id,
-        conversationId: id,
-        botId: bot.bot_id,
-        text,
-        quotes: options?.quotes,
-        guard: () => {
-          const phase = latestOffline.current.device.phase
-          if (phase === 'removed' || phase === 'key_lost' || phase === 'erasing' || phase === 'erase_failed' || phase === 'blocked') {
-            throw new Error('设备状态已变化，输入仍留在编辑器。')
-          }
-        },
-        onPrepared: options?.onPrepared,
-      })
+      let queued: PendingMessage
+      try {
+        queued = await queueLocalMainMessage({
+          platform: mobilePlatform,
+          networkId: activeScope.network_id,
+          clientId: activeScope.device_id,
+          conversationId: id,
+          botId: bot.bot_id,
+          text,
+          quotes: options?.quotes,
+          guard: () => {
+            const current = latestOffline.current
+            if (!mounted.current || current.device.ready || current.scopeKey !== activeScopeKey || !current.canQueueOffline) {
+              throw new Error('设备状态已变化，输入仍留在编辑器。')
+            }
+          },
+          onPrepared: options?.onPrepared,
+        })
+      } catch (cause) {
+        if (isOutboxCorrupt(cause) && mounted.current && latestOffline.current.scopeKey === activeScopeKey) {
+          setPendingState({ key: activeScopeKey, items: [], error: corruptNotice() })
+        }
+        throw cause
+      }
+      localTabs.post({ type: 'outbox', networkId: activeScope.network_id })
       const prefix = `${activeScope.network_id}.${activeScope.device_id}:`
       try {
         const items = await mobilePlatform.outbox.all()
-        const messages = items.filter((item) => item.key.startsWith(prefix) && item.method === 'message').map(parsePendingMessage)
+        const messages = orderedPendingMessages(items, prefix)
         if (mounted.current && latestOffline.current.scopeKey === activeScopeKey) setPendingState({ key: activeScopeKey, items: messages, error: '' })
       } catch (cause) {
-        if (mounted.current && latestOffline.current.scopeKey === activeScopeKey) setPendingState({ key: activeScopeKey, items: [], error: messageOf(cause, '读取本地待发消息') })
+        if (mounted.current && latestOffline.current.scopeKey === activeScopeKey) setPendingState({ key: activeScopeKey, items: [], error: isOutboxCorrupt(cause) ? corruptNotice() : messageOf(cause, '读取本地待发消息') })
       }
       options?.onSaved?.(queued)
     },

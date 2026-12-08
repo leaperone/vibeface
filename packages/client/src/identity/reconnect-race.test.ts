@@ -345,3 +345,46 @@ test('a non-own raced winner with mismatched device_id does not falsely unpair t
     assert.equal(device.ready?.entry.device_id, nodeA)
   } finally { harness.unmount() }
 })
+
+test('when a raced winner fails info with a transport error, aborted candidates in that batch still get retried', async () => {
+  const lastEntry: ConnectionEntry = { kind: 'gateway', address: 'https://mac.example.com', device_id: nodeA }
+  const entrances = [
+    { device_id: nodeA, seq: 1, gateway_url: 'https://mac.example.com', public: true, direct: [], last_ok_ms: 10 },
+    { device_id: nodeB, seq: 1, gateway_url: 'https://cloud.example.com', public: true, direct: [], last_ok_ms: 20 },
+  ]
+  const harness = mountReconnectHarness({
+    lastEntry,
+    entrances,
+    requestHandler: async (entry, method) => {
+      if (method === 'info') {
+        if (entry.device_id === nodeB) throw new Error('connection dropped during info')
+        return { device_id: entry.device_id, name: 'Mac', version: 'test', initialized: true, network_id: networkId }
+      }
+      if (method === 'authenticate') return { principal: { network_id: networkId, device_id: clientId, source: 'membership', can_manage: true, epoch: 1 }, state: {}, now_ms: Date.now() }
+      if (method === 'subscribe') return { vector: {}, replay: 'exact' }
+      if (method === 'entrances') return { entrances: [], gateways: [] }
+      if (method === 'joins') return { joins: [] }
+      return {}
+    },
+  })
+  try {
+    harness.render()
+    await settle()
+    await harness.fireTimers(0)
+    await harness.fireTimers(250)
+    assert.deepEqual(harness.dials.map(item => item.entry.device_id), [nodeA, nodeB])
+
+    // nodeB wins transport, then drops during info RPC -> nodeA must be retried in the next batch.
+    harness.dials[1].resolve(harness.makeChannel(harness.dials[1].entry))
+    for (let i = 0; i < 8; i += 1) await settle()
+
+    assert.equal(harness.dials.length, 3)
+    assert.equal(harness.dials[2].entry.device_id, nodeA)
+    harness.dials[2].resolve(harness.makeChannel(harness.dials[2].entry))
+    for (let i = 0; i < 8; i += 1) await settle()
+
+    const device = harness.render()
+    assert.equal(device.phase, 'ready')
+    assert.equal(device.ready?.entry.device_id, nodeA)
+  } finally { harness.unmount() }
+})

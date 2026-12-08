@@ -516,7 +516,7 @@ export default function ChatScreen() {
         </View> : null}
         {location.kind !== 'found' ? <View className="bg-background"><View role="status" className="w-full max-w-3xl gap-2 self-center px-4 py-2"><Text className="text-sm text-muted">{location.text}</Text>{location.kind === 'failed' ? <Button variant="secondary" onPress={location.retry}><Text>重新定位原记录</Text></Button> : null}</View></View> : null}
         <DraftComposer draft={draft} attachmentScope={JSON.stringify([workspace.networkId, id, inputTargetKey(inputTarget)])}
-          sendMode={workspace.mainSendMode} targetKind={inputTarget.kind}
+          sendMode={workspace.mainSendMode ?? (chat ? { kind: 'full' } : { kind: 'blocked', reason: '尚未完成首读' })} targetKind={inputTarget.kind}
           blocked={blocked} sending={sendingScope === draftScopeKey} onSend={send} onStop={live?.writable && (inputTarget.kind === 'bot_main' ? chat?.stoppable : targetBusy) ? () => void live.stopInputTarget({ target: targetOption.target }).catch((cause) => setSendError(messageOf(cause))) : undefined}
           targetBusy={targetBusy} placeholder={setupHint || undefined}
           above={quoting ? <QuoteBar message={quoting} botName={bot.name} onCancel={() => setQuoting(null)} /> : undefined} focusOn={quoting?.message_id ?? null}

@@ -8,10 +8,10 @@ import { accessOf } from '@vibeface/client/identity/access.ts'
 import { connectionPath } from '@vibeface/client/lib/entrances.ts'
 import { warmReconnect, type Link } from '@vibeface/client/lib/link.ts'
 import { messageOf } from '@vibeface/client/lib/node.ts'
-import { OutboxCorruptError, type OutboxItem } from '@vibeface/client/lib/outbox.ts'
+import { OutboxCorruptError, outboxCorruptNotice, type OutboxItem } from '@vibeface/client/lib/outbox.ts'
 import { parsePendingMessage } from '@vibeface/client/workspace/model.ts'
-import { queueLocalMainMessage } from '@vibeface/client/workspace/local-message-queue.ts'
-import { storageOf } from '@vibeface/client/workspace/storage.ts'
+import { inputSequences, queueLocalMainMessage } from '@vibeface/client/workspace/local-message-queue.ts'
+import { networkKey, storageOf } from '@vibeface/client/workspace/storage.ts'
 import { hookHarness, moduleLoader } from '../../../app/src/lib/test-harness.ts'
 import { decodeLastSeen, displayLastSeen, projectLastSeen } from '../data/last-seen.ts'
 import type { Workspace } from '../data/types.ts'
@@ -32,6 +32,7 @@ function offlineFixture() {
   const storageMap = new Map<string, string>()
   const outboxItems = new Map<string, OutboxItem>()
   let failOutboxRead = false
+  let signGate: Promise<void> | null = null
   const sign = (payload: string) => createHash('sha256').update(payload).digest('hex').repeat(2)
   const scope = { network_id: networkId, device_id: deviceId, entry_device_id: entryId }
   const seenSnapshot = projectLastSeen(
@@ -66,7 +67,10 @@ function offlineFixture() {
       },
     },
     transport: {
-      signClient: async (_purpose: string, payload: string) => sign(payload),
+      signClient: async (_purpose: string, payload: string) => {
+        if (signGate) await signGate
+        return sign(payload)
+      },
     },
     onForeground: () => () => {},
   }
@@ -121,9 +125,10 @@ function offlineFixture() {
     if (specifier === '@vibeface/client/lib/entrances.ts') return { connectionPath }
     if (specifier === '@vibeface/client/lib/link.ts') return { warmReconnect }
     if (specifier === '@vibeface/client/lib/node.ts') return { entryAddress: () => 'https://mac.example.com', messageOf }
+    if (specifier === '@vibeface/client/lib/outbox.ts') return { OutboxCorruptError, outboxCorruptNotice }
     if (specifier === '@vibeface/client/workspace/model.ts') return { parsePendingMessage, botReadiness: () => 'ready' }
-    if (specifier === '@vibeface/client/workspace/local-message-queue.ts') return { queueLocalMainMessage }
-    if (specifier === '@vibeface/client/workspace/storage.ts') return { storageOf }
+    if (specifier === '@vibeface/client/workspace/local-message-queue.ts') return { inputSequences, queueLocalMainMessage }
+    if (specifier === '@vibeface/client/workspace/storage.ts') return { networkKey, storageOf }
     if (specifier === '@/platform') return { mobilePlatform }
     if (specifier === './last-seen') return { decodeLastSeen, displayLastSeen, projectLastSeen }
     if (specifier === './cached') return cached
@@ -142,8 +147,10 @@ function offlineFixture() {
   return {
     render,
     device,
+    storageMap,
     outboxItems,
     setFailOutboxRead(next: boolean) { failOutboxRead = next },
+    setSignGate(gate: Promise<void> | null) { signGate = gate },
   }
 }
 
@@ -205,4 +212,46 @@ test('Offline blocks sending when device is removed or outbox read fails', async
   workspace = removedApp.render()
   assert.equal(workspace.mainSendMode.kind, 'blocked')
   await assert.rejects(workspace.actions.send(conversationId, '已移除不能发', []), /还没连上/)
+
+  const corruptSeqApp = offlineFixture()
+  corruptSeqApp.storageMap.set(`vibeface.${networkKey(`input-sequences.${deviceId}`, networkId)}`, JSON.stringify({ bad: -1 }))
+  corruptSeqApp.render()
+  await settle()
+  workspace = corruptSeqApp.render()
+  assert.equal(workspace.mainSendMode.kind, 'blocked')
+  await assert.rejects(workspace.actions.send(conversationId, '序列损坏不能发', []), /损坏/)
+})
+
+test('Offline sorts queued messages by created_at_ms and sequence regardless of store key order and aborts if device reconnects mid-sign', async () => {
+  const app = offlineFixture()
+  app.render()
+  await settle()
+  let workspace = app.render()
+
+  await workspace.actions.send(conversationId, '第一条', [], { target: { kind: 'bot_main', bot_id: botId }, intent: 'continue' })
+  await workspace.actions.send(conversationId, '第二条', [], { target: { kind: 'bot_main', bot_id: botId }, intent: 'continue' })
+  // Reverse Map insertion order to simulate arbitrary MMKV key order on reload.
+  const reversed = [...app.outboxItems.entries()].reverse()
+  app.outboxItems.clear()
+  for (const [k, v] of reversed) app.outboxItems.set(k, v)
+  await workspace.actions.send(conversationId, '第三条', [], { target: { kind: 'bot_main', bot_id: botId }, intent: 'continue' })
+  workspace = app.render()
+  assert.deepEqual(workspace.conversations[conversationId]?.messages.map(m => m.text), ['第一条', '第二条', '第三条'])
+
+  // If device reconnects (ready becomes non-null) while signClient is in flight, guard rejects without enqueue or onSaved.
+  let releaseSign!: () => void
+  app.setSignGate(new Promise<void>(resolve => { releaseSign = resolve }))
+  let savedCount = 0
+  const inFlight = workspace.actions.send(conversationId, '切换中不应落盘', [], {
+    target: { kind: 'bot_main', bot_id: botId },
+    intent: 'continue',
+    onSaved: () => { savedCount += 1 },
+  })
+  await settle()
+  app.device.ready = { principal: { network_id: networkId, device_id: deviceId, source: 'membership' }, entry: app.device.entry, info: { name: 'Mac' } }
+  app.setSignGate(null)
+  releaseSign()
+  await assert.rejects(inFlight, /状态已变化/)
+  assert.equal(savedCount, 0)
+  assert.equal(app.outboxItems.size, 3)
 })
