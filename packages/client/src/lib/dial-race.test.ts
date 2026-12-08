@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { firstOpen, RACE_HEAD_START_MS } from './dial-race.ts'
+import { firstOpen, MAX_CONCURRENT_RACE, RACE_FALLBACK_DELAY_MS, RACE_HEAD_START_MS, takeDialBatch, withFallbackRelays } from './dial-race.ts'
+import type { Entrance } from './entrances.ts'
+import type { ConnectionEntry } from './node.ts'
 
 type Dial = { way: string; signal: AbortSignal; resolve(): void; reject(error: Error): void; channel: { closed: boolean; close(): void } }
 function dialer() {
@@ -58,4 +60,103 @@ test('aborting the caller aborts every dial, the winner included', async () => {
   dials[0].resolve(); await race
   caller.abort()
   assert.equal(dials[0].signal.aborted, true)
+})
+
+test('early head failure starts the entire next delay tier together without waiting', async () => {
+  const { dials, dial } = dialer()
+  const tiered = [
+    { way: 'head', delayMs: 0 },
+    { way: 'gw-head', delayMs: RACE_HEAD_START_MS },
+    { way: 'public-peer', delayMs: RACE_HEAD_START_MS },
+    { way: 'fallback-relay', delayMs: RACE_FALLBACK_DELAY_MS },
+  ]
+  const race = firstOpen(tiered, dial)
+  assert.deepEqual(dials.map(item => item.way), ['head'])
+  dials[0].reject(new Error('head refused')); await tick()
+  assert.deepEqual(dials.map(item => item.way), ['head', 'gw-head', 'public-peer'])
+  dials[1].reject(new Error('gw down')); await tick()
+  assert.deepEqual(dials.map(item => item.way), ['head', 'gw-head', 'public-peer'], 'still waits while peer in same tier is in flight')
+  dials[2].reject(new Error('peer down')); await tick()
+  assert.deepEqual(dials.map(item => item.way), ['head', 'gw-head', 'public-peer', 'fallback-relay'])
+  dials[3].resolve()
+  assert.equal((await race).way, 'fallback-relay')
+})
+
+test('takeDialBatch races head at 0ms, same-node gateway and fast cross-node ways at 250ms, and fallbacks at 750ms', () => {
+  const nodeA = 'a'.repeat(64), nodeB = 'b'.repeat(64), nodeC = 'c'.repeat(64), nodeD = 'd'.repeat(64)
+  const entrances: Entrance[] = [
+    { device_id: nodeA, seq: 1, gateway_url: 'https://a.example.com', public: true, direct: [], last_ok_ms: 10 },
+    { device_id: nodeB, seq: 1, gateway_url: 'https://b.example.com', public: true, direct: [], last_ok_ms: 20 },
+    { device_id: nodeC, seq: 1, gateway_url: 'http://192.168.1.9:4790', public: false, direct: [], last_ok_ms: 15 },
+    { device_id: nodeD, seq: 1, gateway_url: null, public: false, direct: [], last_ok_ms: 5 },
+  ]
+  const remaining: ConnectionEntry[] = [
+    { kind: 'lan', addrs: ['192.168.1.2:7001'], device_id: nodeA },
+    { kind: 'gateway', address: 'https://a.example.com', device_id: nodeA },
+    { kind: 'gateway', address: 'https://b.example.com', device_id: nodeB },
+    { kind: 'gateway', address: 'http://192.168.1.9:4790', device_id: nodeC },
+    { kind: 'gateway', address: 'https://relay.example.com', device_id: nodeA },
+    { kind: 'gateway', address: 'https://relay.example.com', device_id: nodeD },
+  ]
+  const { batch, rest } = takeDialBatch(remaining, entrances)
+  assert.deepEqual(rest, [])
+  assert.deepEqual(
+    batch.map(item => [item.entry.kind === 'lan' ? `lan:${item.entry.device_id[0]}` : `${item.entry.address}:${item.entry.device_id[0]}`, item.delayMs]),
+    [
+      ['lan:a', 0],
+      ['https://a.example.com:a', RACE_HEAD_START_MS],
+      ['https://b.example.com:b', RACE_HEAD_START_MS],
+      ['http://192.168.1.9:4790:c', RACE_FALLBACK_DELAY_MS],
+      ['https://relay.example.com:d', RACE_FALLBACK_DELAY_MS],
+      ['https://relay.example.com:a', RACE_FALLBACK_DELAY_MS],
+    ],
+  )
+})
+
+test('takeDialBatch caps concurrency and leaves overflow in rest while preferring distinct nodes', () => {
+  const ids = Array.from({ length: 8 }, (_, index) => index.toString(16).repeat(64))
+  const entrances: Entrance[] = ids.map((device_id, index) => ({
+    device_id, seq: 1, gateway_url: `https://n${index}.example.com`, public: true, direct: [], last_ok_ms: 100 - index,
+  }))
+  const remaining: ConnectionEntry[] = ids.map((device_id, index) => ({
+    kind: 'gateway', address: `https://n${index}.example.com`, device_id,
+  }))
+  const { batch, rest } = takeDialBatch(remaining, entrances)
+  assert.equal(batch.length, MAX_CONCURRENT_RACE)
+  assert.equal(rest.length, 2)
+  assert.deepEqual(batch.map(item => item.delayMs), [0, RACE_HEAD_START_MS, RACE_HEAD_START_MS, RACE_FALLBACK_DELAY_MS, RACE_FALLBACK_DELAY_MS, RACE_FALLBACK_DELAY_MS])
+  assert.deepEqual(rest.map(item => item.device_id[0]), ['6', '7'])
+})
+
+test('withFallbackRelays appends target and other member relays by recency without duplicates', () => {
+  const nodeA = 'a'.repeat(64), nodeB = 'b'.repeat(64), nodeC = 'c'.repeat(64), gw = 'f'.repeat(64)
+  const entrances: Entrance[] = [
+    { device_id: nodeA, seq: 1, gateway_url: null, public: false, direct: [], last_ok_ms: 10 },
+    { device_id: nodeB, seq: 1, gateway_url: null, public: false, direct: [], last_ok_ms: 5 },
+    { device_id: nodeC, seq: 1, gateway_url: 'https://c.example.com', public: true, direct: [], last_ok_ms: 30 },
+  ]
+  const base: ConnectionEntry[] = [
+    { kind: 'lan', addrs: ['192.168.1.2:7001'], device_id: nodeA },
+    { kind: 'gateway', address: 'https://c.example.com', device_id: nodeC },
+    { kind: 'gateway', address: 'https://gw.example.com', device_id: nodeA },
+  ]
+  const expanded = withFallbackRelays(base, {
+    entrances,
+    targetDeviceId: nodeA,
+    gateways: [{ device_id: gw, url: 'https://gw.example.com' }],
+    accessGateway: 'https://node.vibeface.dev',
+  })
+  assert.deepEqual(
+    expanded.map(item => item.kind === 'lan' ? `lan:${item.device_id[0]}` : `${item.address}:${item.device_id[0]}`),
+    [
+      'lan:a',
+      'https://c.example.com:c',
+      'https://gw.example.com:a',
+      'https://node.vibeface.dev:a',
+      'https://gw.example.com:c',
+      'https://node.vibeface.dev:c',
+      'https://gw.example.com:b',
+      'https://node.vibeface.dev:b',
+    ],
+  )
 })

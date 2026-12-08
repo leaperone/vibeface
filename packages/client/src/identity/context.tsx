@@ -6,7 +6,7 @@ import { joinLink, joinTicket, unreachableText, validEndpoint, validTarget } fro
 import type { DeviceChannel, JoinLink } from '../lib/transport.ts'
 import { array, boolean, deviceName, entryJson, entryKey, isRecord, messageOf, nodeNow, parseEntry, parseInfo, parseJoinRequest, parseReplay, parseView, record, same, text } from '../lib/node.ts'
 import type { ConnectionEntry, EntryInfo, JoinRequest, LocalSetup, Member, MembershipView, PendingRecovery, PublicIdentity, ReadyConnection, RelayGrant } from '../lib/node.ts'
-import { firstOpen, RACE_HEAD_START_MS } from '../lib/dial-race.ts'
+import { firstOpen, takeDialBatch, withFallbackRelays } from '../lib/dial-race.ts'
 import { HEARTBEAT_TICK_MS, heartbeat } from '../lib/heartbeat.ts'
 import { absorbPush, behind, catchUpParams, hold, noteNotices, settle } from '../lib/replay.ts'
 import type { Notices, Vector } from '../lib/replay.ts'
@@ -132,7 +132,13 @@ function loadKept(platform: Platform): KeptRecovery | null {
     return typeof name === 'string' && !/[\\/]/.test(name) && typeof code === 'string' && /^[A-F0-9]{8}$/.test(code) && name.startsWith(`vibeface-recovery-${code}`) && typeof data === 'string' ? { name, code, attempted: attempted === true, bytes: base64ToBytes(data) } : null
   } catch { return null }
 }
-class AuthenticationError extends Error {}
+class AuthenticationError extends Error {
+  readonly entry?: ConnectionEntry
+  constructor(message: string, entry?: ConnectionEntry) {
+    super(message)
+    this.entry = entry
+  }
+}
 const sinceOf = (response: Record<string, unknown>) => typeof response.recovery_since_ms === 'number' ? response.recovery_since_ms : null
 const INVITE_TTL_MS = 10 * 60 * 1000
 /** A Node on the LAN answers at once; one away must not hold up the way through a Gateway. */
@@ -583,50 +589,55 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       }
     }
     const entrances = loadEntrances(target.networkId)
-    const list = target.entry.kind === 'local'
+    const gateways = loadGateways(target.networkId)
+    const baseList = target.entry.kind === 'local'
       ? [target.entry]
-      : candidates(entrances, target.entry, lanSeen(target.networkId, [target.entry.device_id, ...entrances.map(item => item.device_id)]), loadGateways(target.networkId), platform.native ? grantFor(target.networkId) : undefined)
-    // The access address is the way left when the Node's own are gone; added as a last resort, it does not shorten a
-    // lone way's longer wait.
-    const access: ConnectionEntry = { kind: 'gateway', address: currentGateway(), device_id: target.entry.device_id }
-    const ways = list.length
-    if (target.entry.kind !== 'local' && !list.some(way => entryKey(way) === entryKey(access))) list.push(access)
-    // A LAN or native way that is gone would cost its whole timeout: the Node's first Gateway way, most recently reached
-    // first, dials right behind it and whichever opens first is kept.
-    const head = list[0]
-    const partner = head?.kind === 'lan' ? list.find(way => way.kind === 'gateway' && way.device_id === head.device_id) : undefined
-    if (partner) list.splice(list.indexOf(partner), 1)
+      : candidates(entrances, target.entry, lanSeen(target.networkId, [target.entry.device_id, ...entrances.map(item => item.device_id)]), gateways, platform.native ? grantFor(target.networkId) : undefined)
+    // Added fallback relays must not shorten a lone entrance's longer timeout.
+    const ways = baseList.length
+    let queue = target.entry.kind === 'local'
+      ? baseList
+      : withFallbackRelays(baseList, { entrances, targetDeviceId: target.entry.device_id, gateways, accessGateway: currentGateway() })
     const timeoutFor = (way: ConnectionEntry) => ways <= 1 ? 10000 : way.kind === 'lan' && !way.relay ? LAN_MS : 5000
-    for (const candidate of list) {
+    while (queue.length) {
+      const { batch, rest } = takeDialBatch(queue, entrances)
+      queue = rest
+      const head = batch[0].entry
+      const race = batch.slice(1).map(item => ({ entry: item.entry, timeoutMs: timeoutFor(item.entry), delayMs: item.delayMs }))
       let active: Session | null = null
-      // The Node it was on answers for this device whichever way it is reached; another may not have synced yet.
-      const own = candidate.device_id === target.entry.device_id
       const started = Date.now()
       try {
-        const race = candidate === head && partner ? { entry: partner, timeoutMs: timeoutFor(partner) } : undefined
-        active = await open(candidate, { resuming: true, timeoutMs: timeoutFor(candidate), race })
+        active = await open(head, { resuming: true, timeoutMs: timeoutFor(head), race: race.length ? race : undefined })
         const way = active.entry
-        if (own && active.info.network_id && active.info.network_id !== target.networkId) throw new AuthenticationError('这个节点已属于另一组设备。')
+        // The Node it was on answers for this device whichever way it is reached; another may not have synced yet.
+        const own = way.device_id === target.entry.device_id
+        if (own && active.info.network_id && active.info.network_id !== target.networkId) throw new AuthenticationError('这个节点已属于另一组设备。', way)
         const auth = record(await callSession(active, 'authenticate', { network_id: target.networkId }))
         if (own && removed(auth, active, target.networkId)) return true
-        if (auth.principal === null && (auth.revoked === true || own)) throw new AuthenticationError(auth.revoked === true ? removedText(self) : `${self}已不在我的设备里。`)
+        if (auth.principal === null && (auth.revoked === true || own)) throw new AuthenticationError(auth.revoked === true ? removedText(self) : `${self}已不在我的设备里。`, way)
         if (auth.principal === null) throw new Error(`这个访问地址还没同步到${self}。`)
         const verified = await authenticate(auth, active, { kind: 'network', networkId: target.networkId })
         resumeRecoveryCompletion(active, verified)
         if (way !== target.entry) tabs.post({ type: 'entrance', networkId: target.networkId, entry: way })
         return true
       } catch (cause) {
+        const failedWay = active?.entry ?? (cause instanceof AuthenticationError ? cause.entry : undefined)
+        const reportedWay = failedWay ?? head
+        const ownFailure = failedWay
+          ? failedWay.device_id === target.entry.device_id
+          : batch.length === 1 && head.device_id === target.entry.device_id
         // ponytail: the first three rounds after a drop only, so a long time offline does not push crash records out;
         // a switch the person made is no failure.
         const round = 'attempt' in linkRef.current ? linkRef.current.attempt : 0
         if (round <= 3 && reconnect.current === target) reportLog({ level: 'info', event: 'connection.attempt_failed', message: messageOf(cause).slice(0, 300), fields: {
-          path: candidate.kind, node: candidate.device_id, ...(candidate.kind === 'lan' ? { addrs: candidate.addrs } : { address: candidate.address }),
+          path: reportedWay.kind, node: reportedWay.device_id, ...(reportedWay.kind === 'lan' ? { addrs: reportedWay.addrs } : { address: reportedWay.address }),
+          ...(batch.length > 1 ? { raced: batch.length } : {}),
           elapsed_ms: Date.now() - started, attempt: round, opened: active !== null, ...failureFields(cause, messageOf(cause)),
         } })
         if (active && session.current === active && !active.networkId) { generation.current += 1; session.current = null; active.channel.close() }
         if (reconnect.current !== target) return true
         // Only a definite answer about this browser's identity ends the resume; a Node error, timeout or drop is retried.
-        if (own && cause instanceof AuthenticationError) {
+        if (ownFailure && cause instanceof AuthenticationError) {
           const next = resumeQueue.current.shift()
           if (next) {
             // A saved target this browser can no longer use, such as an old device at the same address, is dropped.
@@ -641,8 +652,12 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
           setError(detail)
           return true
         }
-        // An entrance that cannot serve this browser yet is skipped; the next one gets its turn.
+        // An entrance that cannot serve this browser yet is skipped; any other raced ways aborted by it still get a turn.
         if (active && session.current === active) { generation.current += 1; session.current = null; active.channel.close() }
+        if (failedWay && batch.length > 1) {
+          const failedKey = entryKey(failedWay)
+          queue = [...batch.filter(item => entryKey(item.entry) !== failedKey).map(item => item.entry), ...queue]
+        }
       }
     }
     return false
@@ -663,9 +678,9 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       },
     }
   }
-  /** `race`: a second way dialed alongside `parsed`; the first to open is the session's, the other is closed unused. */
+  /** `race`: additional ways dialed alongside `parsed` after their staggered delays; the first to open wins and the rest are closed unused. */
   async function open(parsed: ConnectionEntry, { resuming = false, timeoutMs = 10000, pendingJoin, onGenerationChanged, race }: {
-    resuming?: boolean; timeoutMs?: number; pendingJoin?: Joining; onGenerationChanged?: GenerationChanged; race?: { entry: ConnectionEntry; timeoutMs: number }
+    resuming?: boolean; timeoutMs?: number; pendingJoin?: Joining; onGenerationChanged?: GenerationChanged; race?: readonly { entry: ConnectionEntry; timeoutMs: number; delayMs: number }[]
   } = {}) {
     if (!resuming) { resetForAction(onGenerationChanged, pendingJoin); setPhase('connecting'); setEntry(parsed) }
     const version = generation.current
@@ -674,7 +689,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
     let opened: DeviceChannel | null = null
     setQueued(null)
     // Only the way that won speaks for the session: a loser failing or being closed is no drop.
-    let winner: ConnectionEntry | null = race ? null : parsed
+    let winner: ConnectionEntry | null = race?.length ? null : parsed
     const options = (way: ConnectionEntry, signal: AbortSignal, ms: number) => ({
         signal, timeoutMs: ms,
         onQueued(position: number) { if (version === generation.current) setQueued(position || null) },
@@ -706,9 +721,12 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         },
     })
     try {
-      const { way: entry, channel } = await (race
-        ? firstOpen([{ way: parsed, delayMs: 0 }, { way: race.entry, delayMs: RACE_HEAD_START_MS }], (way, signal) => connectDevice(way, options(way, signal, way === parsed ? timeoutMs : race.timeoutMs)), controller.signal)
-          .then(won => { winner = won.way; return won })
+      const { way: entry, channel } = await (race?.length
+        ? firstOpen<{ entry: ConnectionEntry; timeoutMs: number }, DeviceChannel>(
+            [{ way: { entry: parsed, timeoutMs }, delayMs: 0 }, ...race.map(item => ({ way: { entry: item.entry, timeoutMs: item.timeoutMs }, delayMs: item.delayMs }))],
+            (item, signal) => connectDevice(item.entry, options(item.entry, signal, item.timeoutMs)),
+            controller.signal,
+          ).then(won => { winner = won.way.entry; return { way: won.way.entry, channel: won.channel } })
         : connectDevice(parsed, options(parsed, controller.signal, timeoutMs)).then(channel => ({ way: parsed, channel }))
       ).finally(() => { if (version === generation.current) setQueued(null) })
       opened = channel
@@ -719,7 +737,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
       try {
         details = parseInfo(infoValue)
         if (details.device_id !== entry.device_id || details.device_id !== channel.deviceId) throw new Error('连接的设备和预期的不一致，已断开。')
-      } catch (cause) { channel.close(); throw new AuthenticationError(messageOf(cause)) }
+      } catch (cause) { channel.close(); throw new AuthenticationError(messageOf(cause), entry) }
       const active: Session = { channel, entry, info: details, generation: version }
       session.current = active; setInfo(details); if (!resuming) setPhase('unpaired'); return active
     } catch (cause) {
