@@ -163,6 +163,27 @@ export function recentRecordsNotice(connectionOnline: boolean, synced: boolean):
   if (!synced) return "当前连接尚未完成首读，显示已知记录。"
   return null
 }
+
+/** Why a queued `bot_main` text send cannot take attachments, a new task, or another target. */
+export const queueMainTextCopy = {
+  attachments: '连上并同步后才能发送附件。',
+  newTask: '连上并同步后才能创建新任务。',
+  otherTarget: '连上并同步后才能发给这个目标。',
+  offlinePlaceholder: '离线可发消息，连上后送达',
+  syncingPlaceholder: '正在同步，可先发消息',
+} as const
+
+/** First matching refusal for a queue-only send; null when plain `bot_main` text is allowed. */
+export function queueMainTextRefusal(input: { hasFiles?: boolean; intent?: string; otherTarget?: boolean }): string | null {
+  if (input.hasFiles) return queueMainTextCopy.attachments
+  if (input.intent && input.intent !== 'continue') return queueMainTextCopy.newTask
+  if (input.otherTarget) return queueMainTextCopy.otherTarget
+  return null
+}
+
+export function queueMainTextPlaceholder(reason: 'offline' | 'syncing'): string {
+  return reason === 'offline' ? queueMainTextCopy.offlinePlaceholder : queueMainTextCopy.syncingPlaceholder
+}
 export const staleTaskLabel = "状态未知"
 /** A task that stopped without a cause of its own: stopped by hand, or its device or app went away mid-turn. Nothing redoes it. */
 export const interruptedCopy = { reason: "中途停下了，不会自动重做" }

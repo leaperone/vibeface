@@ -17,6 +17,16 @@ export function inputSequences(value: unknown): Record<string, number> {
   return result
 }
 
+/** Next monotonic sequence for `lane`, or `null` when the stored value would overflow. */
+export function nextInputSequence(sequences: Record<string, number>, lane: string): number | null {
+  const prior = sequences[lane]
+  if (prior !== undefined && (typeof prior !== 'number' || !Number.isSafeInteger(prior) || prior < 0)) {
+    throw new Error('本地输入顺序损坏，已暂停发送。')
+  }
+  if ((prior ?? 0) === Number.MAX_SAFE_INTEGER) return null
+  return (prior ?? 0) + 1
+}
+
 export function messageLane(message: Pick<PendingMessage, 'target' | 'conversation_id'>): string {
   const { target } = message
   const scope = target.kind === 'task' || target.kind === 'channel_task'
@@ -115,10 +125,8 @@ export async function queueLocalMainMessage(input: QueueLocalMainMessageInput): 
       checkReady()
       let sequences: Record<string, number>
       try { sequences = inputSequences(readStorage(sequenceKey, {}, true)) } catch { return failCorrupt() }
-      const prior = sequences[lane]
-      if (prior !== undefined && (typeof prior !== 'number' || !Number.isSafeInteger(prior) || prior < 0)) throw new Error('本地输入顺序损坏，已暂停发送。')
-      if (prior === Number.MAX_SAFE_INTEGER) return failCorrupt()
-      const sequence = (prior ?? 0) + 1
+      const sequence = nextInputSequence(sequences, lane)
+      if (sequence === null) return failCorrupt()
       const next = prepareSend({ conversationId, text, target, sequence, intent: 'continue', reportResults: true, files: false, quotes })
       if (!next.ok) throw new Error(next.error)
       writeStorage(sequenceKey, { ...sequences, [lane]: sequence }, true)

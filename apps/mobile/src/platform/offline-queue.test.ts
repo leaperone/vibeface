@@ -11,6 +11,7 @@ import { messageOf } from '@vibeface/client/lib/node.ts'
 import { OutboxCorruptError, outboxCorruptNotice, type OutboxItem } from '@vibeface/client/lib/outbox.ts'
 import { parsePendingMessage } from '@vibeface/client/workspace/model.ts'
 import { inputSequences, queueLocalMainMessage } from '@vibeface/client/workspace/local-message-queue.ts'
+import * as workspaceLabels from '@vibeface/client/workspace/labels.ts'
 import { networkKey, storageOf } from '@vibeface/client/workspace/storage.ts'
 import { hookHarness, moduleLoader } from '../../../app/src/lib/test-harness.ts'
 import { decodeLastSeen, displayLastSeen, projectLastSeen } from '../data/last-seen.ts'
@@ -132,6 +133,7 @@ function offlineFixture() {
     if (specifier === '@vibeface/client/lib/outbox.ts') return { OutboxCorruptError, outboxCorruptNotice }
     if (specifier === '@vibeface/client/workspace/model.ts') return { parsePendingMessage, botReadiness: () => 'ready' }
     if (specifier === '@vibeface/client/workspace/local-message-queue.ts') return { inputSequences, queueLocalMainMessage }
+    if (specifier === '@vibeface/client/workspace/labels.ts') return workspaceLabels
     if (specifier === '@vibeface/client/workspace/storage.ts') return { networkKey, storageOf }
     if (specifier === '@/platform') return { mobilePlatform }
     if (specifier === './last-seen') return { decodeLastSeen, displayLastSeen, projectLastSeen }
