@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { OutboxCorruptError, type OutboxItem } from '../lib/outbox.ts'
 import { decodeOutbox, verifyOutbox } from './outbox-codec.ts'
-import { inputSequences, messageLane, queueLocalMainMessage } from './local-message-queue.ts'
+import { inputSequences, messageLane, nextInputSequence, queueLocalMainMessage } from './local-message-queue.ts'
 import { networkKey } from './storage.ts'
 
 const networkId = 'a'.repeat(64)
@@ -44,6 +44,13 @@ function makeHarness() {
   }
   return { platform, storage, outboxItems, signedPayloads, corruptCalls: () => corruptCalls }
 }
+
+test('nextInputSequence increments, rejects a corrupt lane, and reports overflow', () => {
+  assert.equal(nextInputSequence({}, 'lane'), 1)
+  assert.equal(nextInputSequence({ lane: 3 }, 'lane'), 4)
+  assert.equal(nextInputSequence({ lane: Number.MAX_SAFE_INTEGER }, 'lane'), null)
+  assert.throws(() => nextInputSequence({ lane: -1 }, 'lane'), /本地输入顺序损坏/)
+})
 
 test('queueLocalMainMessage signs, increments sequence, and writes verifiable saved outbox entries', async () => {
   const harness = makeHarness()

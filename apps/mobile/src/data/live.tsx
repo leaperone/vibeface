@@ -14,7 +14,7 @@ import { inputSequences, queueLocalMainMessage } from '@vibeface/client/workspac
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
 import { mainConversationAttention } from '@vibeface/client/workspace/home.ts'
 import { openJoins } from '@vibeface/client/workspace/inbox.ts'
-import { addressName, deviceOnline, entryLabel } from '@vibeface/client/workspace/labels.ts'
+import { addressName, deviceOnline, entryLabel, queueMainTextRefusal } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness, parsePendingMessage } from '@vibeface/client/workspace/model.ts'
 import { latestAssistantTime, pendingOnTheWay, presenceTicks, replyConnection, replyPresence } from '@vibeface/client/chat/presence.ts'
 import type { PendingMessage } from '@vibeface/client/chat/types.ts'
@@ -230,11 +230,14 @@ function Offline({ children }: { children: ReactNode }) {
     async send(id, text, attachments, options) {
       const state = latestOffline.current
       if (!state.canQueueOffline || !state.scope || !state.seen) throw new Error(state.pendingError || '还没连上')
-      if (attachments.length > 0) throw new Error('连上并同步后才能发送附件。')
-      if (options?.intent && options.intent !== 'continue') throw new Error('连上并同步后才能创建新任务。')
       const bot = state.seen.bots.find((item) => item.conversation_id === id)
       if (!bot) throw new Error('原对话尚未读取，请重新连接后发送。')
-      if (options?.target && (options.target.kind !== 'bot_main' || options.target.bot_id !== bot.bot_id)) throw new Error('连上并同步后才能发给这个目标。')
+      const refusal = queueMainTextRefusal({
+        hasFiles: attachments.length > 0,
+        intent: options?.intent,
+        otherTarget: Boolean(options?.target && (options.target.kind !== 'bot_main' || options.target.bot_id !== bot.bot_id)),
+      })
+      if (refusal) throw new Error(refusal)
       const activeScope = state.scope
       const activeScopeKey = state.scopeKey
       let queued: PendingMessage
@@ -471,9 +474,12 @@ function Live({ children }: { children: ReactNode }) {
         if (workspace.canQueueLocalMainMessages) {
           const bot = workspace.bots.find((item) => item.conversation_id === id) ?? seenRef.current?.bots.find((item) => item.conversation_id === id)
           if (!bot || !workspace.isCurrent()) throw new Error('原对话尚未读取，请重新连接后发送。')
-          if (attachments.length > 0) throw new Error('连上并同步后才能发送附件。')
-          if (options?.intent && options.intent !== 'continue') throw new Error('连上并同步后才能创建新任务。')
-          if (options?.target && (options.target.kind !== 'bot_main' || options.target.bot_id !== bot.bot_id)) throw new Error('连上并同步后才能发给这个目标。')
+          const refusal = queueMainTextRefusal({
+            hasFiles: attachments.length > 0,
+            intent: options?.intent,
+            otherTarget: Boolean(options?.target && (options.target.kind !== 'bot_main' || options.target.bot_id !== bot.bot_id)),
+          })
+          if (refusal) throw new Error(refusal)
           await workspace.queueLocalMainMessage({ conversation_id: id, bot_id: bot.bot_id, text, quotes: options?.quotes, onPrepared: options?.onPrepared, onSaved: options?.onSaved })
           return
         }

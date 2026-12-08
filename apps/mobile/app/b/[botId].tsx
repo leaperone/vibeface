@@ -22,6 +22,7 @@ import { setUpOnManager } from '@vibeface/client/identity/copy.ts'
 import { messageOf } from '@vibeface/client/lib/node.ts'
 import { ErrorText } from '@/components/action'
 import { botCopy, scheduleName } from '@vibeface/client/workspace/bot-settings.ts'
+import { queueMainTextPlaceholder, queueMainTextRefusal } from '@vibeface/client/workspace/labels.ts'
 import { unreachable } from '@vibeface/client/workspace/home.ts'
 import { botMood, BotFace, ScreenFaces, type FaceBot } from '@/components/bot-face'
 import { OfflineBar } from '@/components/connection-pill'
@@ -149,11 +150,9 @@ function DraftComposer({ draft, targetBusy, sendMode, targetKind, blocked, place
   const queueOnly = sendMode.kind === 'queue_main_text'
   const effectiveBlocked = blocked
     ?? (sendMode.kind === 'blocked' ? sendMode.reason
-      : queueOnly && targetKind !== 'bot_main' ? '连上并同步后才能发给这个目标。'
-      : queueOnly && files.length > 0 ? '连上并同步后才能发送附件。'
-      : queueOnly && intent === 'new_task' ? '连上并同步后才能创建新任务。'
+      : queueOnly ? queueMainTextRefusal({ hasFiles: files.length > 0, intent, otherTarget: targetKind !== 'bot_main' })
       : null)
-  const queuePlaceholder = queueOnly ? (sendMode.reason === 'offline' ? '离线可发消息，连上后送达' : '正在同步，可先发消息') : undefined
+  const queuePlaceholder = queueOnly ? queueMainTextPlaceholder(sendMode.reason) : undefined
   return <Composer {...props} blocked={effectiveBlocked} attachDisabled={queueOnly} placeholder={placeholder ?? queuePlaceholder} sendLabel={inputIntentLabel(intent, targetBusy)} value={text} onChange={draft.changeText} files={files} onFiles={draft.changeFiles} onPickFiles={draft.addFiles}>
     {error || snapshot.missingFiles.length ? <Text accessibilityRole="alert" className="text-sm text-danger">{error || `附件 ${snapshot.missingFiles.join('、')} 已不可用，请重新选择。`}</Text> : null}
     {children}

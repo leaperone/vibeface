@@ -1,5 +1,5 @@
 import { decodeOutbox, verifyOutbox } from './outbox-codec.ts'
-import { inputSequences, messageLane, queueLocalMainMessage as enqueueLocalMainMessage } from './local-message-queue.ts'
+import { inputSequences, messageLane, nextInputSequence, queueLocalMainMessage as enqueueLocalMainMessage } from './local-message-queue.ts'
 import { writeBody, writeKeySuffix, ownerBody, type SignedOperation } from './write-request.ts'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import type { ReadyConnection } from "../lib/node.ts"
@@ -1491,10 +1491,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         ledgerGuard()
         let sequences: Record<string, number>
         try { sequences = inputSequences(readStorage(sequenceKey, {}, true)) } catch { return corruptLedger() }
-        const prior = sequences[lane]
-        if (prior !== undefined && (typeof prior !== 'number' || !Number.isSafeInteger(prior) || prior < 0)) throw new Error('本地输入顺序损坏，已暂停发送。')
-        if (prior === Number.MAX_SAFE_INTEGER) return corruptLedger()
-        const sequence = (prior ?? 0) + 1
+        const sequence = nextInputSequence(sequences, lane)
+        if (sequence === null) return corruptLedger()
         const prepared = prepareSend({ conversationId: id, text, target, sequence, intent, expected_revision: revision, reportResults: true, files: files.length + sent.length > 0, quotes: options?.quotes })
         if (!prepared.ok) throw new Error(prepared.error)
         writeStorage(sequenceKey, { ...sequences, [lane]: sequence }, true)

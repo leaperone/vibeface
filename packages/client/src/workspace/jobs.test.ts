@@ -119,6 +119,8 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'App Server socket copy comes from deviceCopy.ai', pattern: /填写节点电脑上的绝对路径|本地连接文件的绝对路径/ },
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'probe catalog copy comes from deviceCopy.ai', pattern: /模型列表可能不完整，可手填|模型列表暂不可用，可手填模型名/ },
     { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/context.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'recent-records copy comes from recentRecordsNotice', pattern: /连接已断开，显示最近记录；当前状态未知|当前连接尚未完成首读，显示已知记录/ },
+    { files: ['apps/mobile/src/data/live.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'queue-main-text copy comes from queueMainTextRefusal', pattern: /连上并同步后才能发送附件|连上并同步后才能创建新任务|连上并同步后才能发给这个目标/ },
+    { files: ['apps/mobile/app/b/[botId].tsx'], rule: 'queue-main-text placeholders come from queueMainTextCopy', pattern: /离线可发消息，连上后送达|正在同步，可先发消息/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))
