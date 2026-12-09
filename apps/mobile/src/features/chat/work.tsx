@@ -15,7 +15,7 @@ import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/
 import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
 import { chatTaskState, confirmText, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
-import { taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
+import { assertDeferredInputControllable, inputReceiptLocksDeferredControl, taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer, foldAnswers, questionOpen, questionParts, workApproval } from '@vibeface/client/workspace/questions.ts'
 import { avatarChangeWords } from '@vibeface/client/avatar/pick.ts'
 import type { AvatarEdit, BotChange, BotChangeRecord, InputControlAction, ManagerJob, Overwritten, PendingCheck, QueuedInput, ScheduleView, SkillSet, WorkRecord } from '@vibeface/client/workspace/types.ts'
@@ -192,7 +192,7 @@ function DeferredQueue({ inputs }: { inputs: QueuedInput[] }) {
     setError('')
     try {
       const receipt = await shared.queryInput({ message_id: item.input.message_id, target: item.input.target, conversation_id: item.conversation_id })
-      if (!('stage' in receipt) || !['entry_accepted', 'owner_accepted', 'refused'].includes(receipt.stage)) throw new Error('这条输入可能已提交，只能查询当前结果。')
+      assertDeferredInputControllable(receipt)
       await shared.controlInput({ message_id: item.input.message_id, expected_event: item.control_event, action })
       await shared.readWorkspaceState()
       if (action.kind === 'edit') setEditing(null)
@@ -200,7 +200,7 @@ function DeferredQueue({ inputs }: { inputs: QueuedInput[] }) {
   }
   const lockedFor = (item: QueuedInput) => {
     const pending = shared?.pendingMessages.find((value) => value.message_id === item.input.message_id)
-    return busy !== null || !shared?.writable || Boolean(pending?.receipt && ['submitting', 'provider_accepted', 'associated', 'unknown'].includes(pending.receipt.stage))
+    return busy !== null || !shared?.writable || inputReceiptLocksDeferredControl(pending?.receipt?.stage)
   }
   const button = (item: QueuedInput, action: InputControlAction, label: string, options: { icon?: LucideIcon; variant?: 'secondary' | 'ghost'; disabled?: boolean } = {}) => {
     const mine = busy === `${item.input.message_id}:${label}`

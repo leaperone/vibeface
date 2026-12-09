@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { buildTaskDag, channelBotCountLine, channelCoordinatorRoster, contextSourceSummary, inputDeliveryDescriptor, inputReceiptDescriptor, pendingInputLabel, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor } from "./presentation.ts"
+import { assertDeferredInputControllable, buildTaskDag, channelBotCountLine, channelCoordinatorRoster, contextSourceSummary, deferredInputAlreadySubmitted, deferredInputControllable, inputDeliveryDescriptor, inputReceiptDescriptor, inputReceiptLocksDeferredControl, pendingInputLabel, steeringSupplementReceiptLine, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor } from "./presentation.ts"
 import type { PendingMessage } from "../chat/types.ts"
 import type { InputReceipt, WorkspaceAssignment, WorkspaceTask } from "./types.ts"
 
@@ -22,6 +22,25 @@ test("input delivery and receipt descriptors are exhaustive, including unknown o
   assert.equal(receipts.length, Object.keys(inputReceiptDescriptor).length)
 })
 
+
+test("deferred input control only allows accepted or refused receipts", () => {
+  assert.equal(deferredInputControllable("entry_accepted"), true)
+  assert.equal(deferredInputControllable("owner_accepted"), true)
+  assert.equal(deferredInputControllable("refused"), true)
+  assert.equal(deferredInputControllable("submitting"), false)
+  assert.equal(deferredInputControllable("unknown"), false)
+  assert.doesNotThrow(() => assertDeferredInputControllable({ stage: "entry_accepted" }))
+  assert.throws(() => assertDeferredInputControllable({ code: "input_not_saved" }), { message: deferredInputAlreadySubmitted })
+  assert.throws(() => assertDeferredInputControllable({ stage: "submitting" }), { message: deferredInputAlreadySubmitted })
+  assert.equal(inputReceiptLocksDeferredControl("submitting"), true)
+  assert.equal(inputReceiptLocksDeferredControl("provider_accepted"), true)
+  assert.equal(inputReceiptLocksDeferredControl("associated"), true)
+  assert.equal(inputReceiptLocksDeferredControl("unknown"), true)
+  assert.equal(inputReceiptLocksDeferredControl("entry_accepted"), false)
+  assert.equal(inputReceiptLocksDeferredControl(undefined), false)
+  assert.equal(steeringSupplementReceiptLine({ id: "msg" }), "补充 msg · 执行服务已接受输入 · 回合归属尚未确认")
+  assert.equal(steeringSupplementReceiptLine({ id: "msg", actualTurnId: "turn-1" }), "补充 msg · 执行服务已接受输入 · 实际回合 turn-1")
+})
 
 test("the input label keeps an unknown delivery distinct from a final refusal", () => {
   const receipt: InputReceipt = {

@@ -8,7 +8,8 @@ import { View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
 import { formatWhen, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
-import { contextCoverageLabels, contextIndexLabels, contextInvalidation, contextStages, memoryConflictLabel, externalSessionLabels, externalSessionStatus, nativeSessionObservation, nodeName, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, taskLabel, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { contextCoverageLabels, contextIndexLabels, contextInvalidation, contextStages, memoryConflictLabel, memoryConflictRecordLine, externalSessionLabels, externalSessionStatus, nativeSessionObservation, nodeName, queueHoldLabels, recentRecordsNotice, schedulerStatus, sessionConfigCarryoverCopy, shownState, staleTaskLabel, taskLabel, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer } from '@vibeface/client/workspace/questions.ts'
 import type { BotRecord, ConversationPayload, ManagerJob } from '@vibeface/client/workspace/types.ts'
 import { Details, EmptyState, providerIcons, SettingsGroup, SettingsRow } from '@/components/kit'
@@ -54,7 +55,7 @@ export default function BotContext() {
     {recordsNotice ? <Text className="text-sm text-warning">{recordsNotice}</Text> : null}
     {readError ? <View className="gap-2"><Text className="text-danger">{readError}</Text><Button variant="secondary" className="self-start" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button></View> : null}
     <HistoryControls key={`${shared.generation}:${shared.conversationId}`} workspace={shared} />
-    {data.scheduler?.remote?.memory_conflicts?.length ? <Fold label={`负责设备的记忆冲突 · ${data.scheduler.remote.memory_conflicts.length}`}>{data.scheduler.remote.memory_conflicts.map((conflict) => <View key={conflict.history_id} className="gap-1"><Text>{memoryConflictLabel(conflict.reason)}</Text><Text selectable className="text-sm">记忆 {conflict.memory_id} · 预期 {conflict.expected_revision || '尚无版本'} · 当前 {conflict.actual_revision || '已移除'}</Text></View>)}</Fold> : null}
+    {data.scheduler?.remote?.memory_conflicts?.length ? <Fold label={`负责设备的记忆冲突 · ${data.scheduler.remote.memory_conflicts.length}`}>{data.scheduler.remote.memory_conflicts.map((conflict) => <View key={conflict.history_id} className="gap-1"><Text>{memoryConflictLabel(conflict.reason)}</Text><Text selectable className="text-sm">{memoryConflictRecordLine(conflict)}</Text></View>)}</Fold> : null}
     <ContextRecords bot={bot} data={data} shared={shared} />
   </KeyboardAwareScrollView>
 }
@@ -79,7 +80,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
   const botNames = new Map(shared.bots.map((item) => [item.conversation_id, item]))
   const incoming = data.messages.filter((message) => message.role === 'bot' && message.sender)
   return <>
-    <Card className="gap-3"><Text role="heading" className="font-medium">本轮来源和补充归属</Text><Text className="text-sm text-muted">当前范围为 {bot.name} 的主聊天。任务、频道与例行任务使用各自的执行上下文。</Text><Text className="text-sm text-muted">已同步的消息和持久记忆，只有进入本轮来源记录才显示为引用。</Text>{!connected || remote?.reachable === false ? <Text role="status" className="text-sm text-warning">目标状态未知，显示最近的上下文记录。</Text> : null}{context ? <ScopeSources context={context} /> : <Text className="text-sm text-muted">本轮编译与省略记录尚未提供。</Text>}{shared.pendingMessages.filter((item) => item.target.kind === 'bot_main' && item.target.bot_id === bot.bot_id).map((item) => <View key={item.message_id} className="gap-2"><Text numberOfLines={2} className="text-sm">{item.text}</Text><InputStatus pending={item} /></View>)}{jobs.filter((job) => job.receipt).map((job) => <Text key={job.trigger} className="text-sm text-muted">补充 {job.message_id ?? job.trigger} · 执行服务已接受输入{job.receipt?.actual_turn_id ? ` · 实际回合 ${job.receipt.actual_turn_id}` : ' · 回合归属尚未确认'}</Text>)}</Card>
+    <Card className="gap-3"><Text role="heading" className="font-medium">本轮来源和补充归属</Text><Text className="text-sm text-muted">当前范围为 {bot.name} 的主聊天。任务、频道与例行任务使用各自的执行上下文。</Text><Text className="text-sm text-muted">已同步的消息和持久记忆，只有进入本轮来源记录才显示为引用。</Text>{!connected || remote?.reachable === false ? <Text role="status" className="text-sm text-warning">目标状态未知，显示最近的上下文记录。</Text> : null}{context ? <ScopeSources context={context} /> : <Text className="text-sm text-muted">本轮编译与省略记录尚未提供。</Text>}{shared.pendingMessages.filter((item) => item.target.kind === 'bot_main' && item.target.bot_id === bot.bot_id).map((item) => <View key={item.message_id} className="gap-2"><Text numberOfLines={2} className="text-sm">{item.text}</Text><InputStatus pending={item} /></View>)}{jobs.filter((job) => job.receipt).map((job) => <Text key={job.trigger} className="text-sm text-muted">{steeringSupplementReceiptLine({ id: job.message_id ?? job.trigger, actualTurnId: job.receipt?.actual_turn_id })}</Text>)}</Card>
     <SettingsGroup title="Bot 身份">
       <SettingsRow icon={Bot} label={bot.name} description="共享聊天身份" href={`/b/${bot.bot_id}`} />
       <SettingsRow icon={Laptop} label="负责设备" description={reach}><Text className="max-w-[50%] text-muted">{owner ? nodeName(owner, { nodes }) : '归属未知'}</Text></SettingsRow>
@@ -91,7 +92,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
       {context ? <Fold label="本轮上下文详情">
         <Text>会话代次 {context.session_generation} · {providerNames[context.provider]} · {contextStages[context.stage].label}</Text>
         {context.invalidation_reason ? <Text>{contextInvalidation(context.invalidation_reason)}，本代次使用新的上下文。</Text> : null}
-        <Text>{context.session_status?.pending_generation ? '配置已更新，当前回合继续使用原配置，下一轮生效。' : '配置变更从下一轮生效，当前回合按启动时的配置继续。'}</Text>
+        <Text>{sessionConfigCarryoverCopy(Boolean(context.session_status?.pending_generation))}</Text>
         <Text className="text-sm text-muted">本轮编译时因预算省略的数量。内容仍在共享记录，可按需读取。</Text>
         {Object.entries(context.coverage).map(([key, count]) => typeof count === 'number' ? <Text key={key} className="text-sm">{contextCoverageLabels[key] ?? '其他内容'} · {count}</Text> : null)}
         {Object.entries(context.coverage.bot_indexes_omitted).map(([key, count]) => <Text key={`index:${key}`} className="text-sm">{contextIndexLabels[key] ?? '其他索引'} · {count}</Text>)}

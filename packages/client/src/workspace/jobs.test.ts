@@ -96,12 +96,19 @@ test('jobStates and WorkspaceTaskRow stay file-local', () => {
   const root = fileURLToPath(new URL('../../../../', import.meta.url))
   const types = readFileSync(join(root, 'packages/client/src/workspace/types.ts'), 'utf8')
   const workspace = readFileSync(join(root, 'apps/mobile/src/features/workspace/workspace.tsx'), 'utf8')
+  const presentation = readFileSync(join(root, 'packages/client/src/workspace/presentation.ts'), 'utf8')
   assert.equal(/^export const jobStates\b/m.test(types), false)
   assert.match(types, /^const jobStates = \{/m)
   assert.equal(/^export type ChoiceRisk\b/m.test(types), false)
   assert.match(types, /^type ChoiceRisk = /m)
   assert.equal(/^export function WorkspaceTaskRow\b/m.test(workspace), false)
   assert.match(workspace, /^function WorkspaceTaskRow\(/m)
+  assert.equal(/^export function channelCoordinatorLine\b/m.test(presentation), false)
+  assert.match(presentation, /^function channelCoordinatorLine\(/m)
+  assert.equal(/^export function channelMemberRoster\b/m.test(presentation), false)
+  assert.match(presentation, /^function channelMemberRoster\(/m)
+  assert.equal(/^export function providerDisplayName\b/m.test(presentation), false)
+  assert.match(presentation, /^function providerDisplayName\(/m)
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -121,6 +128,13 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/context.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'recent-records copy comes from recentRecordsNotice', pattern: /连接已断开，显示最近记录；当前状态未知|当前连接尚未完成首读，显示已知记录/ },
     { files: ['apps/mobile/src/data/live.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'queue-main-text copy comes from queueMainTextRefusal', pattern: /连上并同步后才能发送附件|连上并同步后才能创建新任务|连上并同步后才能发给这个目标/ },
     { files: ['apps/mobile/app/b/[botId].tsx'], rule: 'queue-main-text placeholders come from queueMainTextCopy', pattern: /离线可发消息，连上后送达|正在同步，可先发消息/ },
+    { files: ['apps/app/src/features/workspace/workspace-chat.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'deferred-input control comes from assertDeferredInputControllable', pattern: /这条输入可能已提交，只能查询当前结果/ },
+    { files: ['apps/app/src/features/workspace/workspace-chat.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'deferred-input lock stages come from inputReceiptLocksDeferredControl', pattern: /'submitting', 'provider_accepted', 'associated', 'unknown'/ },
+    { files: ['apps/app/src/features/workspace/workspace-shell.tsx', 'apps/mobile/src/components/connection-pill.tsx'], rule: 'warm-reconnect banner comes from warmReconnectBanner', pattern: /恢复连接中，排队第 \$\{/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'session carryover copy comes from sessionConfigCarryoverCopy', pattern: /配置已更新，当前回合继续使用原配置/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory conflict revision copy comes from memoryConflictRevisionLine', pattern: /预期 \$\{.*expected_revision/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'steering supplement copy comes from steeringSupplementReceiptLine', pattern: /补充 \$\{.*message_id.*\} · 执行服务已接受输入/ },
+    { files: ['apps/app/src/features/chat/elements/result-feedback.tsx', 'apps/mobile/src/features/chat/result-feedback.tsx'], rule: 'feedback composer copy comes from feedbackComposerCopy', pattern: /正在保存反馈…|发送反馈到主聊天|取消反馈/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

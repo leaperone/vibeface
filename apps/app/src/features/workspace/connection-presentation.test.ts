@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createContext } from 'node:vm'
-import { warmReconnect, type Link } from '@vibeface/client/lib/link.ts'
+import { warmReconnect, warmReconnectBanner, type Link } from '@vibeface/client/lib/link.ts'
 import { accessOf } from '@vibeface/client/identity/access.ts'
 import { hookHarness, moduleLoader } from '../../lib/test-harness.ts'
 
@@ -32,7 +32,7 @@ function fixture() {
     '@vibeface/client/identity/context.tsx': { useDevice: () => device },
     '@vibeface/client/identity/access.ts': { accessOf },
     '@vibeface/client/workspace/context.tsx': { useWorkspace: () => workspace, WorkspaceProvider: 'WorkspaceProvider' },
-    '@vibeface/client/lib/link.ts': { warmReconnect },
+    '@vibeface/client/lib/link.ts': { warmReconnect, warmReconnectBanner },
     '@vibeface/client/workspace/labels.ts': { nodeName: () => '工作电脑' },
     '@/features/identity/onboarding-flag': { useOnboarding: () => null },
     '@/lib/glossary': { terms: new Proxy({}, { get: (_target, name) => ({ label: String(name), icon: 'Icon' }) }) },
