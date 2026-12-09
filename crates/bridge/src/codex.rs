@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use crate::platform::ipc::Stream as LocalStream;
 use crate::transport;
 use crate::{

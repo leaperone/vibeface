@@ -10,6 +10,8 @@
 //! 2. Full user wake (`pmset -g systemstate` reporting `Graphics` capability) rather than Dark
 //!    Wake / Power Nap, failing closed if the power state cannot be verified.
 
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::{

@@ -1,5 +1,8 @@
 //! The coordination Agent's own path to the App Server. It talks to the socket directly; the
 //! Node only registers dispatched work before the send and settles it afterwards.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

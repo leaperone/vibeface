@@ -1,4 +1,7 @@
 //! Private loopback launch grants. The client still proves its own identity over Noise.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use crate::Entry;
 use anyhow::{Result, anyhow, ensure};
 use reqwest::{Url, header};

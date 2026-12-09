@@ -1,4 +1,7 @@
 //! Owns a claimed scheduler attempt, including every provider round and its explicit cleanup.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::*;
 use crate::{
     scheduling::{ClaimedJob, ManagerAttempt},

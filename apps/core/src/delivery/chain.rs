@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::store::{SpendIntent, StoredTransaction};
 use crate::net::mesh::record::Settlement;
 use alloy_consensus::TxEip1559;

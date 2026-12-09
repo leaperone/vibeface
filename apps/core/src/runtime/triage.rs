@@ -31,6 +31,7 @@ use std::{
     time::Duration,
 };
 use vibeface_bridge::codex::ServerRequest;
+use vibeface_protocol::lock;
 
 mod commands;
 
@@ -195,16 +196,10 @@ impl TriageState {
         }
     }
     pub(super) fn config(&self) -> TriageConfig {
-        self.config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.config).clone()
     }
     pub(super) fn set_config(&self, config: TriageConfig) {
-        *self
-            .config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+        *lock(&self.config) = config;
         self.outbox.notify_one();
     }
 }
@@ -433,12 +428,6 @@ fn validate_answer_result(
         AnswerResponse::Unsupported => bail!("the original request has no supported answer schema"),
     }
     Ok(())
-}
-
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What a request asks, for the event the Agent and the outlets see. Commands, patches and
@@ -1733,11 +1722,7 @@ impl Runtime {
         if thread.is_empty() {
             return;
         }
-        let mut threads = self
-            .triage
-            .threads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut threads = lock(&self.triage.threads);
         let entry = threads.entry(thread.clone()).or_default();
         entry.touched_ms = now_ms();
         match event["method"].as_str().unwrap_or_default() {

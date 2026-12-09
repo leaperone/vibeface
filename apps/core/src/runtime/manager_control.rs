@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::{Access, AgentAccess, Changed, Runtime};
 use crate::clock::now_ms;
 use crate::model::{WorkKind, WorkOutcome, WorkProjection};

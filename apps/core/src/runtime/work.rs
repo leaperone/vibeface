@@ -1,5 +1,8 @@
 //! Drives the work state machine from what the providers report and read back. Provider signals
 //! go through `Store::apply_work_signal`, so the journal, the DAG and the UI agree.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::agent_tools::ExecutionProviderRequest;
 use super::execution_directory::{CanonicalExecutionPath, DirectoryAuthorizationError};
 use super::*;

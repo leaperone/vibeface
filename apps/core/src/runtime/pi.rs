@@ -24,6 +24,7 @@ use vibeface_bridge::failure::ProviderStage;
 use vibeface_bridge::failure::{ExecFailure, FailureKind};
 use vibeface_bridge::transport;
 use vibeface_bridge::turn::TurnStatus;
+use vibeface_protocol::lock;
 
 /// Process groups of the running pi processes, with the program each one runs.
 const PIDFILE: &str = "pi.pid";
@@ -247,12 +248,6 @@ struct Seen {
     messages: u32,
     /// The last assistant message that ended.
     last: Option<Value>,
-}
-
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// pi's own wording first, then what the model provider said.
@@ -2311,7 +2306,7 @@ mod tests {
                 client_id: "client".into(),
                 started: None,
                 record: Arc::new(move |session, turn| {
-                    turns.lock().unwrap().push((session, turn));
+                    lock(&turns).push((session, turn));
                     Box::pin(async { anyhow::Ok(()) })
                 }),
                 fresh_prompt: None,
@@ -2483,7 +2478,7 @@ mod tests {
     async fn started(turns: &Turns) -> (String, String) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some((session, Some(turn))) = turns.lock().unwrap().last().cloned() {
+                if let Some((session, Some(turn))) = lock(turns).last().cloned() {
                     return (session, turn);
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2519,7 +2514,7 @@ mod tests {
         let node = open_node(&data, &configuration).await?;
         let (admin, network) = join_network(&node).await?;
         super::super::claude::tests::conversation(&node, &admin, &network, "c", "m1").await?;
-        let mut local = node.providers.lock().unwrap();
+        let mut local = lock(&node.providers);
         local.bins.insert(Provider::Pi, fake());
         let variables = env(dir, mode).into_iter().map(|(k, v)| (k, Some(v)));
         local.env.apply(Provider::Pi, variables.collect())?;
@@ -2547,7 +2542,7 @@ mod tests {
     }
 
     fn gate_state(node: &Runtime, dir: &Path) -> Result<()> {
-        node.providers.lock().unwrap().env.apply(
+        lock(&node.providers).env.apply(
             Provider::Pi,
             BTreeMap::from([(
                 "FAKE_PI_STATE_GATE".into(),
@@ -2714,7 +2709,7 @@ mod tests {
                 .count())
         })
         .await?;
-        assert!(turns.lock().unwrap().is_empty());
+        assert!(lock(&turns).is_empty());
         assert!(prompts(&dir).is_empty());
         assert!(lock(&pi.live).is_empty());
         std::fs::remove_dir_all(dir)?;
@@ -2773,7 +2768,7 @@ mod tests {
         config.reasoning_effort = Some("high".into());
         let shown = std::sync::Mutex::new(Vec::new());
         let progress = |update| {
-            shown.lock().unwrap().push(update);
+            lock(&shown).push(update);
             async { anyhow::Ok(()) }
         };
         let (_stop, cancel) = watch::channel(false);
@@ -2781,7 +2776,7 @@ mod tests {
         let first = run_manager(&config, "hi", None, persist, cancel.clone(), progress).await?;
         assert_eq!(first.output, "Hello");
         assert_eq!(
-            shown.lock().unwrap().clone(),
+            lock(&shown).clone(),
             [
                 json!({"type":"text_delta","item_id":"pi-1.0","text":"Looking"}),
                 json!({"type":"text_snapshot","item_id":"pi-1.0","text":"Looking"}),
@@ -2852,7 +2847,7 @@ mod tests {
         let start_ready = Arc::new(tokio::sync::Notify::new());
         let marked = start_ready.clone();
         config.turn_binding.as_mut().unwrap().started = Some(Arc::new(move |turn| {
-            recorded_starts.lock().unwrap().push(turn);
+            lock(&recorded_starts).push(turn);
             marked.notify_one();
             Box::pin(async { Ok(()) })
         }));
@@ -2887,7 +2882,7 @@ mod tests {
                 .await
                 .expect("the held turn reports its actual native start");
             let (thread_id, turn_id) = started(&turns).await;
-            assert_eq!(*native_starts.lock().unwrap(), vec![turn_id.clone()]);
+            assert_eq!(*lock(&native_starts), vec![turn_id.clone()]);
             let into = SteerTarget {
                 provider: Provider::Pi,
                 attempt_id: "a".into(),
@@ -2971,7 +2966,7 @@ mod tests {
                 .context("manager error")?
                 .cancelled()
         );
-        let session = turns.lock().unwrap()[0].0.clone();
+        let session = lock(&turns)[0].0.clone();
         let file = pi.pointer(&session)?.context("pointer")?.file;
         let last = entries(&file)?.pop().context("entry")?;
         assert_eq!(last["message"]["stopReason"], "aborted");
@@ -3082,10 +3077,10 @@ mod tests {
             assert!(prompts(&dir).is_empty());
             match revoked {
                 "execution" => {
-                    node.providers.lock().unwrap().switches.execution.clear();
+                    lock(&node.providers).switches.execution.clear();
                 }
                 "roots" => {
-                    node.settings.lock().unwrap().roots.clear();
+                    lock(&node.settings).roots.clear();
                 }
                 _ => {}
             }

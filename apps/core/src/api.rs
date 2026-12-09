@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use crate::{identity::local::BootstrapCapability, runtime::Runtime};
 mod static_assets;
 use anyhow::{Context, Result, ensure};

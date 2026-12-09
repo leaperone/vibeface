@@ -1,5 +1,7 @@
 //! JSON adapters and the single WASM export implementation of the membership API.
 
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::projection::Epoch;
 use super::{
     AuthorizationView, Directory, Genesis, GovernanceAction, GovernanceEvent, Member, NetworkState,

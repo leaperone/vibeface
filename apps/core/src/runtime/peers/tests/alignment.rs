@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::super::test_support::node;
 use super::super::*;
 use crate::crypto::LocalIdentity;

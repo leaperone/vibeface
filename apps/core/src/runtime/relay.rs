@@ -1,6 +1,9 @@
 //! The relay this Node runs and the ones it adopts. `configure_relay` opens or closes the relay
 //! while the Node runs; an open relay is announced on the mesh only after a neighbor reached it
 //! from outside. Other Nodes' open relays join the relay map while they rank among the best.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::*;
 use crate::clock::now_ms;
 use crate::net::{

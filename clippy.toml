@@ -1,0 +1,4 @@
+# Bare std Mutex::lock panics or recovers poison ad hoc. Use vibeface_protocol::lock.
+disallowed-methods = [
+    { path = "std::sync::Mutex::lock", reason = "use vibeface_protocol::lock; do not handle Mutex poison ad hoc" },
+]

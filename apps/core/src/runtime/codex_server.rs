@@ -2,6 +2,9 @@
 //! A managed App Server runs in its own process tree recorded in a pidfile, so a crash of this
 //! Node never leaves an unmanaged one behind: the next start ends the recorded tree, once the
 //! record proves the tree is still that very App Server.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::executor::{Executor, SteerAck, SteerInput, SteerTrace};
 use super::provider_adapter::safe_model_text;
 use super::*;

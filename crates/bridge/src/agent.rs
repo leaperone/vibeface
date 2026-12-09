@@ -1,6 +1,9 @@
 //! Cursor's official local Agent over ACP. Authentication remains with the official CLI;
 //! this Node owns private ACP stores and a durable prompt journal. ACP has no native run query,
 //! so a submitted prompt without a recorded terminal stays unknown and is never sent again.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use crate::{
     failure::{ExecFailure, FailureKind, ProviderStage},
     platform,

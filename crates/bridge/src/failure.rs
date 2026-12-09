@@ -1,6 +1,9 @@
 //! Why an execution failed, as the person can act on it. This repository's own failures name
 //! their kind where they happen; the wording of upstream errors (Cursor ACP, Codex App Server)
 //! is recognized here and nowhere else.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

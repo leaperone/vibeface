@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 pub use crate::outbox::{OperationSnapshot, OperationState};
 use crate::replay::{Replay, ReplayState};
 use crate::{

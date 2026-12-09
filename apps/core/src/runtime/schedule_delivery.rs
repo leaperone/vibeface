@@ -1,4 +1,7 @@
 //! A message for another owner waits in the outbox until `peers` delivers it.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::*;
 use crate::clock::now_ms;
 use crate::scheduling::{

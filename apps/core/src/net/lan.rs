@@ -1,6 +1,9 @@
 //! Finds member Nodes on the LAN over mDNS, so a new DHCP address does not cost the direct path.
 //! Adverts carry only the rotating tag from `vibeface_secure::lan`, and what they say is a
 //! dialing hint: QUIC TLS still proves the device.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use mdns_sd::{IfKind, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::{
     collections::HashMap,

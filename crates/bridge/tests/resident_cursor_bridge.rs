@@ -1,4 +1,7 @@
 //! Real controlled ACP children, with private config/data and the production prompt journal.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{

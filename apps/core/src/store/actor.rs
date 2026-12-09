@@ -1,4 +1,7 @@
 //! SQLite is owned by dedicated threads. Accepted calls run once even if their caller leaves.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::Store;
 use crate::identity::NetworkState;
 use anyhow::{Context, Result, anyhow};

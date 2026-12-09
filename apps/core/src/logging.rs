@@ -1,6 +1,9 @@
 //! One structured log per Node: JSON lines in `node.log`, rotated by size while the Node runs.
 //! Every record, whether from `tracing`, a browser, the CLI or a subprocess's stderr, is written
 //! by [`Sink::write`], the one place that redacts and that counts repeats instead of writing them.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

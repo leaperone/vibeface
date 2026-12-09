@@ -1,6 +1,9 @@
 //! A dispatched work's own scoped access. It reuses the bot turns' token table and tool entry:
 //! the token names one work of one conversation, authorizes `work_note` and `ask_dispatcher`
 //! only, and stops with the work.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::*;
 use crate::clock::now_ms;
 use crate::model::{MAX_WORK_QUESTION_BYTES, WorkQuestion};

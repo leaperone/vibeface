@@ -1,6 +1,9 @@
 //! One coordination turn: read the conversation up to the job's basis, let the SDK answer and
 //! dispatch work, then write the reply. The turn ends after dispatch; a finished work comes back
 //! as its own `work:` trigger, so nothing waits on background work here.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 mod turn;
 
 use crate::{

@@ -3,6 +3,9 @@
 //! a row open a problem; it is logged when it begins and when it ends, never in between, and
 //! a new one goes to the primary bot once when this Node schedules that bot. Nothing here
 //! restarts a process or sends a write again.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::*;
 use crate::logging::{Filter, Level, Source};
 use crate::scheduling::health_turn;

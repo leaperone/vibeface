@@ -1,4 +1,7 @@
 //! Management SDKs receive visible context and explicit Node capabilities.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 mod turn_context;
 
 use anyhow::{Context, Result, ensure};

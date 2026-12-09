@@ -1,6 +1,9 @@
 //! A work dispatched with `isolation: "worktree"` runs in a git worktree the Node makes for it,
 //! on a branch of its own, so it shares no directory with another writer. The Node only makes
 //! the worktree: merging the branch and removing the checkout stay with the dispatching bot.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::execution_directory::{worktree_source_file, worktrees_dir};
 use super::*;
 use crate::store::admission::AdmissionRejected;

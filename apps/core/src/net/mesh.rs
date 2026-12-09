@@ -1,6 +1,9 @@
 //! The public mesh. Every Node holds the signed records of the Nodes it has heard of, spread by
 //! gossip and pulled from neighbors, and finds devices, gateways and delivery providers there.
 //! A Node first joins through its bootstrap nodes, which are ordinary Nodes too.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use crate::clock::now_ms_u64 as now_ms;
 pub mod record;
 pub mod table;

@@ -3,6 +3,8 @@
 //! Both ends prove their device key inside the Noise handshake. Membership is read again for
 //! every request, so a device that joins mid-session gains access and a revoked one loses it.
 
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use crate::command::{
     self, BusinessCommand, BusinessInput, ClientCommand, ClientInput, ClientName, DeliveryCheck,
     Lane, MaintenancePolicy, OperatorPolicy, Params, ReadConsistency, SessionEffect,

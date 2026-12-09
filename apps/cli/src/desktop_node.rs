@@ -1,5 +1,8 @@
 //! App-private durable Node provisioning. This command is intentionally hidden from the public
 //! CLI surface; the native desktop host is its only caller.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use crate::service::NativeService;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};

@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::super::test_support::{
     cleanup, connected, delete_bot, main_input_fact, running_work, state, with_agent, with_node,
 };

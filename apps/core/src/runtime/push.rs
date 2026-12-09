@@ -1,4 +1,7 @@
 //! Entry-Node-local push subscriptions. Nothing here is part of the shared event log.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::*;
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};

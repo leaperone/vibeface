@@ -1,5 +1,7 @@
 //! Temporary progress is read from its source; it never becomes a command or shared history.
 
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::provider_adapter::bounded as bounded_text;
 use super::{Access, Runtime, Update, field};
 use anyhow::{Context, Result, ensure};

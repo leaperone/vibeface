@@ -1,4 +1,7 @@
 //! Real Noise client and actor. Delayed reads stay held until explicit test barriers release.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 mod support {
     pub mod node;
 }

@@ -1,6 +1,9 @@
 //! One SQLite store per Node. Business events form one signed log per device; projections are
 //! updated incrementally as each effective event is stored, and rebuilt from the effective
 //! events when governance or fork evidence changes which events count.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use crate::{
     crypto::{LocalIdentity, digest},
     identity::{AuthorizationView, Member, NetworkState},

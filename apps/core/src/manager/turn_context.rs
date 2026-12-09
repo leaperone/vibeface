@@ -1,4 +1,7 @@
 //! Input and bookkeeping shared by management turns. Adapters own the native send and read-back.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::{
     MAX_PROMPT, ManagerConfig, ManagerError, ManagerFailure, StartEvidence, bot_instructions,
 };

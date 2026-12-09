@@ -1,6 +1,9 @@
 //! The desktop app's own errors and panics, written to the local Node's `node.log` through
 //! `/api/log` as source `desktop`, like `vibeface log`. Without a connected local Node they only
 //! reach stderr.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,

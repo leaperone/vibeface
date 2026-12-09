@@ -1,6 +1,9 @@
 //! Volunteer relays: checking a relay from outside, adopting the best open relays the mesh
 //! announces, metering what each endpoint moves through this Node's relay, and the grants a
 //! relay operator signs for paid access.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::{Net, RelayUrl, mesh};
 use crate::clock::now_ms_u64 as now_ms;
 use anyhow::{Context as _, Result, ensure};

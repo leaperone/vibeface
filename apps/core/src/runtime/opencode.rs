@@ -3,6 +3,9 @@
 //! Sessions live in opencode's own store, so a work is read back from there after a restart and
 //! never sent again. v2 keeps a shell environment per session; each turn replaces it before
 //! prompting with platform basics, private provider roots and that turn's Node tool credentials.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::executor::{Executor, SteerAck, SteerInput, SteerTrace};
 use super::provider_adapter::bounded;
 use super::*;

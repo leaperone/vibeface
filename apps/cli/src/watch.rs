@@ -2,6 +2,8 @@
 //! (Program Status Protocol) sequences from the child's output stream and reports them
 //! non-blockingly to the local Vibeface Node without modifying any harness configuration.
 
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;

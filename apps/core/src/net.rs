@@ -2,6 +2,9 @@
 //!
 //! Every request is one QUIC bidirectional stream carrying length-prefixed JSON frames. The
 //! remote `EndpointId` is the peer's `DeviceId`, proven by the QUIC TLS handshake.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use iroh::{

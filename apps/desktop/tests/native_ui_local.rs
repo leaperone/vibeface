@@ -1,4 +1,7 @@
 //! Actual local grants, Noise clients, profile storage, and exclusive SQLite leases.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use vibeface_desktop::{host, ui, views};
 mod support {
     pub mod node;

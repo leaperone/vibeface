@@ -3,6 +3,9 @@
 //!
 //! Sync only stores events. It never creates scheduler jobs or work, so pulling history again
 //! after a restart or from another Node replays no side effect.
+
+#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+
 use super::*;
 use crate::clock::now_ms;
 use crate::net::{self, AddressRecord, Net, SignedAddress, relay::RelayGrant};
