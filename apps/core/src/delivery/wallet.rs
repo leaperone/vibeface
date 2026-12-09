@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
-
 use super::chain::{self, ChainConfig, SignedBytes};
 use super::store::SpendIntent;
 use alloy_consensus::{SignableTransaction, TxEnvelope};
@@ -349,6 +347,7 @@ impl super::Delivery {
                 "enable the experimental delivery service before creating or unlocking its wallet"
             );
         }
+        #[allow(clippy::disallowed_methods)]
         let mut wallet = self
             .wallet
             .lock()

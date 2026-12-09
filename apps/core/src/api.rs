@@ -1,4 +1,5 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+#[cfg(test)]
+use vibeface_protocol::lock;
 
 use crate::{identity::local::BootstrapCapability, runtime::Runtime};
 mod static_assets;
@@ -95,6 +96,7 @@ impl DecisionLimit {
             .clone()
             .try_acquire_owned()
             .map_err(|_| denied())?;
+        #[allow(clippy::disallowed_methods)]
         let mut sources = self.sources.lock().map_err(|_| denied())?;
         sources.retain(|_, (start, _)| now_ms.saturating_sub(*start) < 60_000);
         if !sources.contains_key(&source) && sources.len() >= MAX_DECISION_SOURCES {
@@ -1686,7 +1688,7 @@ mod tests {
                     .unwrap(),
             );
         }
-        assert!(limit.sources.lock().unwrap().len() <= MAX_DECISION_SOURCES);
+        assert!(lock(&limit.sources).len() <= MAX_DECISION_SOURCES);
         assert_eq!(
             limit.enter("203.0.113.2".parse()?, 60_000).unwrap_err().0,
             StatusCode::TOO_MANY_REQUESTS

@@ -2,7 +2,7 @@
 //! `/api/log` as source `desktop`, like `vibeface log`. Without a connected local Node they only
 //! reach stderr.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use serde_json::{Value, json};
 use std::{
@@ -14,9 +14,7 @@ use std::{
 static NODE: OnceLock<Mutex<Option<(PathBuf, tokio::runtime::Handle)>>> = OnceLock::new();
 
 fn node() -> std::sync::MutexGuard<'static, Option<(PathBuf, tokio::runtime::Handle)>> {
-    NODE.get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock(&NODE.get_or_init(Default::default))
 }
 
 /// The local Node this app reads, by its data directory; later records go to it.

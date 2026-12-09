@@ -1,7 +1,7 @@
 //! App-private durable Node provisioning. This command is intentionally hidden from the public
 //! CLI surface; the native desktop host is its only caller.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use crate::service::NativeService;
 use anyhow::{Context, Result, ensure};
@@ -1209,8 +1209,7 @@ async fn dispatch(options: DesktopNode, bundled: &Path) -> Result<()> {
                                     was_running,
                                 )
                                 .await?;
-                                *slot.lock().unwrap_or_else(|poison| poison.into_inner()) =
-                                    Some(snapshot);
+                                *lock(&slot) = Some(snapshot);
                                 Ok(())
                             }
                         },
@@ -1228,11 +1227,7 @@ async fn dispatch(options: DesktopNode, bundled: &Path) -> Result<()> {
                         }
                         return Err(error);
                     }
-                    let snapshot = verified
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .take()
-                        .context(OperationFailure::Health)?;
+                    let snapshot = lock(&verified).take().context(OperationFailure::Health)?;
                     emit(
                         if snapshot.service_running {
                             ServiceState::Installed

@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::*;
 use chain::TxStatus;
@@ -236,7 +236,7 @@ impl Delivery {
                 .context("another delivery operation is in progress; retry this same key intent")?;
         ensure!(
             matches!(
-                self.wallet.lock().expect("delivery wallet").status(),
+                lock(&self.wallet).status(),
                 wallet::WalletStatus::Unlocked { .. }
             ),
             "unlock the independent delivery wallet locally first"

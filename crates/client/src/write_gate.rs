@@ -1,7 +1,5 @@
 //! Write authorization observations for one outbox's authenticated Node targets.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
-
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -203,6 +201,7 @@ impl AtomicWriteGate {
 pub(crate) struct WriteGates(Mutex<BTreeMap<String, Arc<AtomicWriteGate>>>);
 impl WriteGates {
     pub(crate) fn for_target(&self, target: &str) -> Result<Arc<AtomicWriteGate>> {
+        #[allow(clippy::disallowed_methods)]
         let mut gates = self
             .0
             .lock()

@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::*;
 use chain::{ChainWindowPhase, TxStatus};
@@ -41,13 +41,7 @@ impl Delivery {
                 let chain = config.chain.as_ref().context("paid deployment missing")?;
                 let provider_wallet = format!(
                     "0x{}",
-                    hex::encode(
-                        self.wallet
-                            .lock()
-                            .expect("delivery wallet")
-                            .address()?
-                            .as_slice()
-                    )
+                    hex::encode(lock(&self.wallet).address()?.as_slice())
                 );
                 Ok(
                     json!({"peer_id":self.identity.device_id()?,"paid_enabled":true,
@@ -179,13 +173,7 @@ impl Delivery {
                     let chain = config.chain.as_ref().context("paid deployment missing")?;
                     ensure!(
                         terms.asset == address_bytes(&chain.asset)?
-                            && terms.provider_wallet
-                                == self
-                                    .wallet
-                                    .lock()
-                                    .expect("delivery wallet")
-                                    .address()?
-                                    .as_slice(),
+                            && terms.provider_wallet == lock(&self.wallet).address()?.as_slice(),
                         "quote asset or provider wallet differs from local configuration"
                     );
                     let current = self
@@ -199,7 +187,7 @@ impl Delivery {
                             && current.binding_hash == terms.binding.digest()?,
                         "quote receiving key was rotated or revoked"
                     );
-                    self.wallet.lock().expect("delivery wallet").sign_quote(
+                    lock(&self.wallet).sign_quote(
                         chain,
                         order.quote_digest()?,
                         terms.provider_peer,

@@ -2,8 +2,6 @@
 //! updated incrementally as each effective event is stored, and rebuilt from the effective
 //! events when governance or fork evidence changes which events count.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
-
 use crate::{
     crypto::{LocalIdentity, digest},
     identity::{AuthorizationView, Member, NetworkState},
@@ -1528,6 +1526,7 @@ static ARC_MEMBERSHIP_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedArcM
 pub(crate) fn project_arc_cached(state: &Arc<NetworkState>) -> Result<Arc<AuthorizationView>> {
     let now = vibeface_secure::membership::now_ms();
     let cache = ARC_MEMBERSHIP_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    #[allow(clippy::disallowed_methods)]
     if let Ok(guard) = cache.lock()
         && let Some(entry) = guard.iter().find(|entry| {
             Arc::ptr_eq(&entry.state, state)
@@ -1539,6 +1538,7 @@ pub(crate) fn project_arc_cached(state: &Arc<NetworkState>) -> Result<Arc<Author
     }
     let (view, valid_from_ms, valid_until_ms) = state.project_at_with_validity(now)?;
     let view = Arc::new(view);
+    #[allow(clippy::disallowed_methods)]
     if let Ok(mut guard) = cache.lock() {
         if let Some(pos) = guard
             .iter()

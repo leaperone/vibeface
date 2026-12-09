@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::*;
 use crate::clock::now_ms;
@@ -119,10 +119,7 @@ pub(super) static HASH_PAUSES: std::sync::LazyLock<std::sync::Mutex<HashMap<Path
     std::sync::LazyLock::new(Default::default);
 
 pub(in crate::runtime) fn pause_attachment_hash(path: &Path) {
-    let pause = HASH_PAUSES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(path);
+    let pause = lock(&HASH_PAUSES).remove(path);
     if let Some((entered, resume)) = pause {
         let _ = entered.send(());
         let _ = resume.recv();

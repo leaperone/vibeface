@@ -4,7 +4,7 @@
 //! never sent again. v2 keeps a shell environment per session; each turn replaces it before
 //! prompting with platform basics, private provider roots and that turn's Node tool credentials.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::executor::{Executor, SteerAck, SteerInput, SteerTrace};
 use super::provider_adapter::bounded;
@@ -69,9 +69,7 @@ struct Claim<'a>(&'a std::sync::Mutex<BTreeSet<String>>, String);
 
 impl<'a> Claim<'a> {
     fn take(set: &'a std::sync::Mutex<BTreeSet<String>>, key: &str) -> Option<Self> {
-        let mut held = set
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = lock(set);
         held.insert(key.to_owned())
             .then(|| Self(set, key.to_owned()))
     }
@@ -79,9 +77,7 @@ impl<'a> Claim<'a> {
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        (self.0.lock())
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.1);
+        lock(self.0).remove(&self.1);
     }
 }
 
@@ -110,7 +106,7 @@ pub struct OpencodeLease(Arc<std::sync::Mutex<LaunchState>>);
 
 impl Drop for OpencodeLease {
     fn drop(&mut self) {
-        let mut launch = self.0.lock().expect("launch");
+        let mut launch = lock(&self.0);
         launch.leases -= 1;
         if launch.leases == 0
             && let Some(pending) = launch.pending.take()
@@ -215,16 +211,12 @@ struct TurnGuard<'a> {
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
         self.events.abort();
-        self.owner.live.lock().expect("live").remove(&self.session);
+        lock(&self.owner.live).remove(&self.session);
         if !self.terminal
-            && *self.start.lock().unwrap() != manager::StartEvidence::NotStarted
+            && *lock(self.start) != manager::StartEvidence::NotStarted
             && let Some(serving) = self.serving.take()
         {
-            self.owner
-                .unresolved_uses
-                .lock()
-                .expect("unresolved uses")
-                .insert(format!("session:{}", self.session), serving);
+            lock(&self.owner.unresolved_uses).insert(format!("session:{}", self.session), serving);
         }
     }
 }
@@ -290,7 +282,7 @@ impl Opencode {
     /// next used while nothing else uses it.
     pub(crate) fn set_launch(&self, bin: PathBuf, env: BTreeMap<String, String>) {
         let next = Launch { bin, env };
-        let mut launch = self.launch.lock().expect("launch");
+        let mut launch = lock(&self.launch);
         if launch.current == next {
             launch.pending = None;
         } else if launch.leases > 0 {
@@ -310,7 +302,7 @@ impl Opencode {
             !self.configuration_pending(bin, env),
             "opencode launch change waits for active turns"
         );
-        let mut launch = self.launch.lock().expect("launch");
+        let mut launch = lock(&self.launch);
         ensure!(
             launch.current.bin == bin && launch.current.env == *env && launch.pending.is_none(),
             "opencode launch changed; capture its configuration again"
@@ -321,7 +313,7 @@ impl Opencode {
 
     /// Whether saved settings differ from the launch `opencode serve` runs or is about to.
     pub(crate) fn launch_differs(&self, bin: &Path, env: &BTreeMap<String, String>) -> bool {
-        let launch = self.launch.lock().expect("launch");
+        let launch = lock(&self.launch);
         launch.current.bin != bin || launch.current.env != *env || launch.pending.is_some()
     }
 
@@ -343,21 +335,12 @@ impl Opencode {
     }
 
     pub(crate) fn release_work(&self, work_id: &str) {
-        self.cancelled_inputs
-            .lock()
-            .expect("cancelled inputs")
-            .remove(&work_message(work_id));
-        self.unresolved_uses
-            .lock()
-            .expect("unresolved uses")
-            .remove(&format!("work:{work_id}"));
+        lock(&self.cancelled_inputs).remove(&work_message(work_id));
+        lock(&self.unresolved_uses).remove(&format!("work:{work_id}"));
     }
 
     pub(crate) fn release_manager(&self, session: &str) {
-        self.unresolved_uses
-            .lock()
-            .expect("unresolved uses")
-            .remove(&format!("session:{session}"));
+        lock(&self.unresolved_uses).remove(&format!("session:{session}"));
     }
 
     /// Stops the serve; the Node calls this when it shuts down.
@@ -376,7 +359,7 @@ impl Opencode {
     async fn conn_for(&self, expected: Option<Launch>) -> Result<(Conn, Use)> {
         use std::sync::atomic::Ordering::SeqCst;
         let mut serve = self.serve.lock().await;
-        let launch = self.launch.lock().expect("launch").current.clone();
+        let launch = lock(&self.launch).current.clone();
         if let Some(expected) = &expected {
             ensure!(
                 &launch == expected,
@@ -863,14 +846,14 @@ impl Opencode {
 
     /// What the turn in `session` sent, in order, and when it last sent.
     fn posted(&self, session: &str) -> (Vec<String>, i64) {
-        let live = self.live.lock().expect("live");
+        let live = lock(&self.live);
         live.get(session)
             .map(|turn| (turn.sent.clone(), turn.last_post_ms))
             .unwrap_or_default()
     }
 
     fn touch(&self, session: &str) {
-        if let Some(turn) = self.live.lock().expect("live").get_mut(session) {
+        if let Some(turn) = lock(&self.live).get_mut(session) {
             turn.last_post_ms = now_ms();
         }
     }
@@ -879,14 +862,14 @@ impl Opencode {
         if sleep_ms <= 0 {
             return;
         }
-        for turn in self.live.lock().expect("live").values_mut() {
+        for turn in lock(&self.live).values_mut() {
             turn.last_post_ms = turn.last_post_ms.saturating_add(sleep_ms);
         }
     }
 
     /// Closes the turn in `session` to steers; the last message it sent.
     fn close(&self, session: &str) -> String {
-        let mut live = self.live.lock().expect("live");
+        let mut live = lock(&self.live);
         live.get_mut(session)
             .map(|turn| {
                 turn.open = false;
@@ -922,7 +905,7 @@ impl Opencode {
         if !over {
             return Ok(None);
         }
-        let mut live = self.live.lock().expect("live");
+        let mut live = lock(&self.live);
         if let Some(turn) = live.get_mut(session) {
             if turn.sent.len() != sent.len() {
                 return Ok(None);
@@ -1215,10 +1198,7 @@ impl Opencode {
             last_post_ms: now_ms(),
             open: true,
         };
-        self.live
-            .lock()
-            .expect("live")
-            .insert(session.clone(), live);
+        lock(&self.live).insert(session.clone(), live);
         if *cancel.borrow() {
             return Err(stopped(native));
         }
@@ -1842,7 +1822,7 @@ impl Executor for Opencode {
                 Ok(model) => model,
                 Err(failure) => return reject(failure),
             };
-            let expected = self.launch.lock().expect("launch").current.clone();
+            let expected = lock(&self.launch).current.clone();
             let (conn, serving) = match self.conn_for(Some(expected)).await {
                 Ok(conn) => conn,
                 Err(error) => return reject(launch_failure(&error)),
@@ -2002,11 +1982,7 @@ impl Executor for Opencode {
                         .is_some_and(|record| record.state.finished())
                 };
                 if !finished {
-                    owner
-                        .unresolved_uses
-                        .lock()
-                        .expect("unresolved uses")
-                        .insert(format!("work:{held_work}"), serving);
+                    lock(&owner.unresolved_uses).insert(format!("work:{held_work}"), serving);
                 }
             });
             Ok(false)
@@ -2016,12 +1992,7 @@ impl Executor for Opencode {
     fn probe<'a>(&'a self, work: &'a WorkRecord) -> BoxFuture<'a, Result<Probe>> {
         Box::pin(async move {
             let id = work_message(&work.work_id);
-            if self
-                .cancelled_inputs
-                .lock()
-                .expect("cancelled inputs")
-                .contains(&id)
-            {
+            if lock(&self.cancelled_inputs).contains(&id) {
                 return Ok(Probe::Terminal {
                     turn_id: id,
                     status: TurnStatus::Interrupted,
@@ -2041,10 +2012,7 @@ impl Executor for Opencode {
             (self.session(&conn, session).await?).context("opencode no longer has the session")?;
             let id = work_message(&work.work_id);
             if self.cancel_inbox_message(&conn, session, &id).await? {
-                self.cancelled_inputs
-                    .lock()
-                    .expect("cancelled inputs")
-                    .insert(id);
+                lock(&self.cancelled_inputs).insert(id);
                 return Ok(());
             }
             let (status, body) = self.abort(&conn, session).await?;
@@ -2065,7 +2033,7 @@ impl Executor for Opencode {
         Box::pin(async move {
             let id = steer_message(message_id);
             let joined = {
-                let mut live = self.live.lock().expect("live");
+                let mut live = lock(&self.live);
                 (live.get_mut(&into.thread_id))
                     .filter(|turn| turn.open && turn.turn == into.turn_id)
                     .map(|turn| {
@@ -2082,8 +2050,7 @@ impl Executor for Opencode {
                 let mut files = Vec::new();
                 for file in &input.files {
                     let Ok(uri) = reqwest::Url::from_file_path(&file.local_path) else {
-                        if let Some(turn) = self.live.lock().expect("live").get_mut(&into.thread_id)
-                        {
+                        if let Some(turn) = lock(&self.live).get_mut(&into.thread_id) {
                             turn.sent.retain(|sent| *sent != id);
                         }
                         return SteerAck::Refused(
@@ -2101,7 +2068,7 @@ impl Executor for Opencode {
                     SteerAck::Accepted { turn_id: Some(id) }
                 }
                 Sent::Refused(failure) => {
-                    if let Some(turn) = self.live.lock().expect("live").get_mut(&into.thread_id) {
+                    if let Some(turn) = lock(&self.live).get_mut(&into.thread_id) {
                         turn.sent.retain(|sent| *sent != id);
                     }
                     SteerAck::Refused(failure.detail)
@@ -2322,7 +2289,7 @@ mod tests {
         request: Request,
         next: axum::middleware::Next,
     ) -> Response {
-        let unavailable = api.fake.lock().unwrap().unavailable;
+        let unavailable = lock(&api.fake).unavailable;
         if unavailable {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -2335,7 +2302,7 @@ mod tests {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         {
-            let mut fake = api.fake.lock().unwrap();
+            let mut fake = lock(&api.fake);
             if fake.password != password {
                 fake.password = password;
                 fake.held.clear();
@@ -2358,7 +2325,7 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let mut fake = api.fake.lock().unwrap();
+        let mut fake = lock(&api.fake);
         let id = format!("ses_fake{}", fake.sessions.len() + 1);
         let session = FakeSession {
             directory,
@@ -2376,7 +2343,7 @@ mod tests {
     }
 
     async fn active(State(api): State<Api>) -> Json<Value> {
-        let fake = api.fake.lock().unwrap();
+        let fake = lock(&api.fake);
         let busy = (fake.sessions.iter())
             .filter(|(_, session)| session.busy)
             .map(|(id, _)| (id.clone(), json!({"type":"running"})));
@@ -2384,7 +2351,7 @@ mod tests {
     }
 
     async fn session(State(api): State<Api>, UrlPath(id): UrlPath<String>) -> Response {
-        let fake = api.fake.lock().unwrap();
+        let fake = lock(&api.fake);
         match fake.sessions.get(&id) {
             Some(found) => Json(json!({"data":{"id":id,"projectID":"project_fake","cost":0,
                     "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
@@ -2400,7 +2367,7 @@ mod tests {
         UrlPath(id): UrlPath<String>,
         Query(query): Query<HashMap<String, String>>,
     ) -> Response {
-        let fake = api.fake.lock().unwrap();
+        let fake = lock(&api.fake);
         let Some(found) = fake.sessions.get(&id) else {
             return missing();
         };
@@ -2419,14 +2386,14 @@ mod tests {
         State(api): State<Api>,
         UrlPath((id, message)): UrlPath<(String, String)>,
     ) -> Response {
-        let fake = api.fake.lock().unwrap();
+        let fake = lock(&api.fake);
         let found = (fake.sessions.get(&id))
             .and_then(|session| (session.messages.iter()).find(|m| m["id"] == message.as_str()));
         found.map_or_else(missing, |found| Json(json!({"data":found})).into_response())
     }
 
     async fn inbox(State(api): State<Api>, UrlPath(id): UrlPath<String>) -> Response {
-        let fake = api.fake.lock().unwrap();
+        let fake = lock(&api.fake);
         let Some(session) = fake.sessions.get(&id) else {
             return missing();
         };
@@ -2437,7 +2404,7 @@ mod tests {
         State(api): State<Api>,
         UrlPath((session, id)): UrlPath<(String, String)>,
     ) -> StatusCode {
-        let mut fake = api.fake.lock().unwrap();
+        let mut fake = lock(&api.fake);
         let Some(session) = fake.sessions.get_mut(&session) else {
             return StatusCode::NOT_FOUND;
         };
@@ -2450,7 +2417,7 @@ mod tests {
         UrlPath(id): UrlPath<String>,
         Json(body): Json<Value>,
     ) -> StatusCode {
-        let mut fake = api.fake.lock().unwrap();
+        let mut fake = lock(&api.fake);
         let Some(session) = fake.sessions.get_mut(&id) else {
             return StatusCode::NOT_FOUND;
         };
@@ -2463,7 +2430,7 @@ mod tests {
         UrlPath(id): UrlPath<String>,
         Json(body): Json<Value>,
     ) -> StatusCode {
-        let mut fake = api.fake.lock().unwrap();
+        let mut fake = lock(&api.fake);
         if fake.environment_failure {
             return StatusCode::SERVICE_UNAVAILABLE;
         }
@@ -2479,7 +2446,7 @@ mod tests {
         UrlPath(id): UrlPath<String>,
         Json(body): Json<Value>,
     ) -> StatusCode {
-        let mut fake = api.fake.lock().unwrap();
+        let mut fake = lock(&api.fake);
         let Some(session) = fake.sessions.get_mut(&id) else {
             return StatusCode::NOT_FOUND;
         };
@@ -2495,7 +2462,7 @@ mod tests {
     ) -> (StatusCode, Json<Value>) {
         let id = body["id"].as_str().unwrap_or_default().to_owned();
         let text = body["text"].as_str().unwrap_or_default().to_owned();
-        let mut fake = api.fake.lock().unwrap();
+        let mut fake = lock(&api.fake);
         let (env, instructions, puts) = fake
             .sessions
             .get(&session)
@@ -2557,7 +2524,7 @@ mod tests {
         drop(fake);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let mut fake = api.fake.lock().unwrap();
+            let mut fake = lock(&api.fake);
             let queued = &mut fake.sessions.get_mut(&session).unwrap().inbox;
             if !queued.iter().any(|input| input["id"] == id) {
                 api.idle(&mut fake, &session);
@@ -2591,7 +2558,7 @@ mod tests {
     }
 
     async fn abort(State(api): State<Api>, UrlPath(session): UrlPath<String>) -> Json<Value> {
-        let mut fake = api.fake.lock().unwrap();
+        let mut fake = lock(&api.fake);
         fake.aborts += 1;
         fake.interrupted.push(session.clone());
         if let Some(held) = fake.held.remove(&session) {
@@ -2708,7 +2675,7 @@ mod tests {
         }
 
         fn prompts(&self) -> Vec<Value> {
-            self.fake.lock().unwrap().prompts.clone()
+            lock(&self.fake).prompts.clone()
         }
 
         /// What the fixture recorded of the serves it stood in for.
@@ -2726,7 +2693,7 @@ mod tests {
 
     fn bot(place: &Place, server: &Arc<Opencode>, client: &str, turns: &Turns) -> ManagerConfig {
         let turns = turns.clone();
-        let launch = server.launch.lock().expect("launch").current.clone();
+        let launch = lock(&server.launch).current.clone();
         let lease = Arc::new(
             server
                 .lease(&launch.bin, &launch.env)
@@ -2754,7 +2721,7 @@ mod tests {
                 client_id: client.into(),
                 started: None,
                 record: Arc::new(move |session, turn| {
-                    turns.lock().unwrap().push((session, turn));
+                    lock(&turns).push((session, turn));
                     Box::pin(async { anyhow::Ok(()) })
                 }),
                 fresh_prompt: None,
@@ -2778,12 +2745,12 @@ mod tests {
             prompt,
             previous,
             |session| {
-                *saved.lock().unwrap() = Some((session, place.prompts().len()));
+                *lock(&saved) = Some((session, place.prompts().len()));
                 async { anyhow::Ok(()) }
             },
             cancel,
             |update| {
-                shown.lock().unwrap().push(update);
+                lock(&shown).push(update);
                 async { anyhow::Ok(()) }
             },
         )
@@ -2796,7 +2763,7 @@ mod tests {
     async fn started(turns: &Turns) -> (String, String) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some((session, Some(turn))) = turns.lock().unwrap().last().cloned() {
+                if let Some((session, Some(turn))) = lock(turns).last().cloned() {
                     return (session, turn);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2948,7 +2915,7 @@ mod tests {
             assert_eq!(last["OPENCODE_TEST_HOME"], Value::Null);
             assert_eq!(last["fake_auth_present"], true);
             assert!(Path::new(&expected["OPENCODE_DB"]).is_file());
-            let fake = place.fake.lock().unwrap();
+            let fake = lock(&place.fake);
             let environment = &fake.sessions[&session].environment;
             for (key, value) in &expected {
                 assert_eq!(environment[key], json!(value), "{key}");
@@ -3007,7 +2974,7 @@ mod tests {
             Ok(place.recorded("argv").lines().count())
         })
         .await?;
-        assert!(turns.lock().unwrap().is_empty());
+        assert!(lock(&turns).is_empty());
         assert!(place.prompts().is_empty());
         server.stop().await;
         Ok(())
@@ -3139,14 +3106,14 @@ mod tests {
         );
         let message = hashed("msg_", "vibeface-turn:attempt-1", 24);
         assert_eq!(
-            *turns.lock().unwrap(),
+            *lock(&turns),
             [
                 (session.clone(), None),
                 (session.clone(), Some(message.clone()))
             ]
         );
         assert_eq!(
-            place.fake.lock().unwrap().sessions[&session].permission,
+            lock(&place.fake).sessions[&session].permission,
             json!([{"action":"*","resource":"*","effect":"allow"},
                 {"action":"question","resource":"*","effect":"deny"}]),
             "the session's own rules win over the user's opencode permission"
@@ -3190,7 +3157,7 @@ mod tests {
         let (next, saved, _) = turn(&place, &config, "more", Some(&session), never).await;
         assert_eq!(next?.output, "re:more");
         assert_eq!(
-            place.fake.lock().unwrap().sessions[&session].model,
+            lock(&place.fake).sessions[&session].model,
             json!({"providerID":"fake","id":"next"})
         );
         assert_eq!(saved.map(|(saved, _)| saved), Some(session.clone()));
@@ -3214,7 +3181,7 @@ mod tests {
         let start_ready = Arc::new(tokio::sync::Notify::new());
         let marked = start_ready.clone();
         config.turn_binding.as_mut().unwrap().started = Some(Arc::new(move |turn| {
-            recorded_starts.lock().unwrap().push(turn);
+            lock(&recorded_starts).push(turn);
             marked.notify_one();
             Box::pin(async { Ok(()) })
         }));
@@ -3241,7 +3208,7 @@ mod tests {
                 .await
                 .expect("the held turn reports its actual native start");
             let (thread_id, turn_id) = started(&turns).await;
-            assert_eq!(*native_starts.lock().unwrap(), vec![turn_id.clone()]);
+            assert_eq!(*lock(&native_starts), vec![turn_id.clone()]);
             let into = SteerTarget {
                 provider: Provider::Opencode,
                 attempt_id: "attempt-1".into(),
@@ -3314,7 +3281,7 @@ mod tests {
         };
         for finish in ["tool-calls", "unknown"] {
             {
-                let mut fake = place.fake.lock().unwrap();
+                let mut fake = lock(&place.fake);
                 let found = fake.sessions.get_mut(&session).context("session")?;
                 found.busy = true;
                 found.messages = vec![
@@ -3330,10 +3297,7 @@ mod tests {
                 })
             );
         }
-        place
-            .fake
-            .lock()
-            .unwrap()
+        lock(&place.fake)
             .sessions
             .get_mut(&session)
             .unwrap()
@@ -3346,7 +3310,7 @@ mod tests {
             })
         );
         {
-            let mut fake = place.fake.lock().unwrap();
+            let mut fake = lock(&place.fake);
             let reply = &mut fake.sessions.get_mut(&session).unwrap().messages[1];
             reply["finish"] = json!("tool-calls");
             reply["error"] = json!({"type":"aborted","message":"cancelled during tools"});
@@ -3369,7 +3333,7 @@ mod tests {
         let config = bot(&place, &server, "attempt-1", &turns);
         let interrupted = async {
             let (session, _) = started(&turns).await;
-            let mut fake = place.fake.lock().unwrap();
+            let mut fake = lock(&place.fake);
             let held = fake.held.remove(&session).context("held reply")?;
             let reply = fake
                 .messages(&session)
@@ -3392,7 +3356,7 @@ mod tests {
             .context("manager error")?;
         assert_eq!(error.outcome, ManagerFailure::Failed, "{error}");
         assert!(error.to_string().contains("without being asked"), "{error}");
-        assert_eq!(place.fake.lock().unwrap().aborts, 0);
+        assert_eq!(lock(&place.fake).aborts, 0);
         Ok(())
     }
 
@@ -3409,7 +3373,7 @@ mod tests {
             tokio::time::sleep(TICK + Duration::from_millis(50)).await;
             stop.send(true).unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
-                while place.fake.lock().unwrap().aborts == 0 {
+                while lock(&place.fake).aborts == 0 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -3426,7 +3390,7 @@ mod tests {
             .downcast_ref::<ManagerError>()
             .context("a manager error")?;
         assert!(error.cancelled(), "{error}");
-        assert!(place.fake.lock().unwrap().aborts >= 1);
+        assert!(lock(&place.fake).aborts >= 1);
         Ok(())
     }
 
@@ -3452,7 +3416,7 @@ mod tests {
             .downcast_ref::<ManagerError>()
             .context("a manager error")?;
         assert_eq!(error.outcome, ManagerFailure::Unknown, "{error}");
-        assert!(place.fake.lock().unwrap().aborts >= 1);
+        assert!(lock(&place.fake).aborts >= 1);
         Ok(())
     }
 
@@ -3537,7 +3501,7 @@ mod tests {
             }
             assert_eq!(saved.unwrap().0, started[index].0);
         }
-        let fake = place.fake.lock().unwrap();
+        let fake = lock(&place.fake);
         assert_eq!(fake.sessions.len(), 16);
         assert_eq!(fake.peak_active, 16);
         assert!(
@@ -3610,7 +3574,7 @@ mod tests {
     async fn a_refused_tool_environment_never_starts_the_prompt() -> Result<()> {
         let place = Place::new().await?;
         let server = place.opencode()?;
-        place.fake.lock().unwrap().environment_failure = true;
+        lock(&place.fake).environment_failure = true;
         let config = bot(&place, &server, "attempt-1", &Turns::default());
         let (_, never) = watch::channel(false);
         let (result, _, _) = turn(&place, &config, "hello", None, never).await;
@@ -3619,7 +3583,7 @@ mod tests {
             format!("{error:#}").contains("set the tool environment"),
             "{error:#}"
         );
-        assert_eq!(place.fake.lock().unwrap().sessions.len(), 1);
+        assert_eq!(lock(&place.fake).sessions.len(), 1);
         assert!(place.prompts().is_empty());
         Ok(())
     }
@@ -3658,11 +3622,7 @@ mod tests {
         let (stop, cancel) = watch::channel(false);
         let cancel_queued = async {
             let (session, _) = started(&turns).await;
-            assert!(
-                place.fake.lock().unwrap().sessions[&session]
-                    .messages
-                    .is_empty()
-            );
+            assert!(lock(&place.fake).sessions[&session].messages.is_empty());
             assert!(
                 !native_started.load(std::sync::atomic::Ordering::SeqCst),
                 "a queued prompt is not a native start"
@@ -3696,14 +3656,7 @@ mod tests {
         server
             .send(&conn, &session, &json!({"id":id,"text":"INBOX"}))
             .await;
-        place
-            .fake
-            .lock()
-            .unwrap()
-            .sessions
-            .get_mut(&session)
-            .unwrap()
-            .busy = false;
+        lock(&place.fake).sessions.get_mut(&session).unwrap().busy = false;
         assert!(matches!(
             server.probe_reply(&session, &id).await?,
             Probe::Running { .. }
@@ -3753,14 +3706,7 @@ mod tests {
         dispatch(&node, &network, &work).await?;
         let running = until(&node, |state| matches!(state, WorkState::Running { .. })).await?;
         let session = running.state.thread().unwrap().to_owned();
-        place
-            .fake
-            .lock()
-            .unwrap()
-            .sessions
-            .get_mut(&session)
-            .unwrap()
-            .busy = false;
+        lock(&place.fake).sessions.get_mut(&session).unwrap().busy = false;
         node.store.call("opencode.connection.execute_batch", move |store| Ok(store.connection.execute_batch("CREATE TEMP TRIGGER refuse_terminal_work BEFORE INSERT ON work_runs WHEN NEW.state='finished' BEGIN SELECT RAISE(FAIL,'fixture terminal write failure'); END;")?)).await?;
         node.interrupt_work(&network, &work.work_id).await?;
         let interrupted = Probe::Terminal {
@@ -3793,20 +3739,9 @@ mod tests {
                 outcome: WorkOutcome::Interrupted
             }
         );
-        assert!(
-            place.fake.lock().unwrap().sessions[&session]
-                .inbox
-                .is_empty()
-        );
+        assert!(lock(&place.fake).sessions[&session].inbox.is_empty());
         assert_eq!(place.prompts().len(), 1);
-        assert!(
-            !node
-                .opencode
-                .cancelled_inputs
-                .lock()
-                .unwrap()
-                .contains(&work_message(&work.work_id))
-        );
+        assert!(!lock(&node.opencode.cancelled_inputs).contains(&work_message(&work.work_id)));
         Ok(())
     }
 
@@ -3829,13 +3764,13 @@ mod tests {
             server.probe_reply(&session, "msg_active").await?,
             Probe::Running { .. }
         ));
-        assert!(place.fake.lock().unwrap().sessions[&session].busy);
+        assert!(lock(&place.fake).sessions[&session].busy);
         assert!(
             server
                 .inbox_contains(&conn, &session, "msg_pending")
                 .await?
         );
-        assert_eq!(place.fake.lock().unwrap().aborts, 0);
+        assert_eq!(lock(&place.fake).aborts, 0);
         Ok(())
     }
 
@@ -3870,16 +3805,14 @@ mod tests {
         }
         assert!(prompts[0]["env"]["PATH"].is_string());
         let session = prompts[0]["session"].as_str().context("session")?;
-        let rules = place.fake.lock().unwrap().sessions[session]
-            .permission
-            .clone();
+        let rules = lock(&place.fake).sessions[session].permission.clone();
         assert_eq!(
             rules[0],
             json!({"action":"*","resource":"*","effect":"allow"})
         );
         assert_eq!(prompts[0]["body"]["id"], work_message("w-1").as_str());
         assert_eq!(
-            place.fake.lock().unwrap().sessions[session].model,
+            lock(&place.fake).sessions[session].model,
             json!({"providerID":"fake","id":"m"})
         );
         Ok(())
@@ -3991,7 +3924,7 @@ mod tests {
             Some(FailureKind::WriterBusy)
         );
         assert_eq!(
-            place.fake.lock().unwrap().sessions[&session].model,
+            lock(&place.fake).sessions[&session].model,
             json!({"providerID":"fake","id":"m"}),
             "a refused work must not change the running session's model"
         );
@@ -4228,7 +4161,7 @@ mod tests {
         let id = work_message("w-1");
         let sent = now_ms() - 2 * QUIET_MS;
         {
-            let mut fake = place.fake.lock().unwrap();
+            let mut fake = lock(&place.fake);
             let found = fake.sessions.get_mut(&session).context("session")?;
             found.busy = true;
             found.messages = vec![
@@ -4276,7 +4209,7 @@ mod tests {
                 start: &start,
                 terminal: false,
             });
-            let mut expected = server.launch.lock().expect("launch").current.clone();
+            let mut expected = lock(&server.launch).current.clone();
             expected
                 .env
                 .insert("VIBEFACE_FAKE_LAUNCH".into(), "manual-confirmation".into());
@@ -4286,14 +4219,7 @@ mod tests {
             server
                 .send(&conn, &session, &json!({"id":"queued","text":"INBOX"}))
                 .await;
-            place
-                .fake
-                .lock()
-                .unwrap()
-                .sessions
-                .get_mut(&session)
-                .unwrap()
-                .busy = false;
+            lock(&place.fake).sessions.get_mut(&session).unwrap().busy = false;
             assert!(node.resolve_check(&access, &input).await.is_err());
             assert_eq!(
                 node.store
@@ -4306,7 +4232,7 @@ mod tests {
             assert_eq!(server.users.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(server.configuration_pending(&expected.bin, &expected.env));
             {
-                let mut fake = place.fake.lock().unwrap();
+                let mut fake = lock(&place.fake);
                 fake.sessions.get_mut(&session).unwrap().inbox.clear();
                 fake.unavailable = !observable;
             }
@@ -4333,7 +4259,7 @@ mod tests {
         let place = Place::new().await?;
         let server = place.opencode()?;
         let gate = place.dir.join("startup-release");
-        let mut launch = server.launch.lock().expect("launch").current.clone();
+        let mut launch = lock(&server.launch).current.clone();
         launch.env.insert(
             "FAKE_OPENCODE_STARTUP_GATE".into(),
             gate.display().to_string(),
@@ -4397,7 +4323,7 @@ mod tests {
     async fn a_changed_launch_waits_until_nothing_runs_on_the_serve() -> Result<()> {
         let place = Place::new().await?;
         let server = place.opencode()?;
-        let old = server.launch.lock().expect("launch").current.clone();
+        let old = lock(&server.launch).current.clone();
         let captured = server.lease(&old.bin, &old.env)?;
         assert!(
             server.serve.lock().await.is_none(),
@@ -4417,7 +4343,7 @@ mod tests {
         server.set_launch(bin, env);
         assert!(server.configuration_pending(&expected.bin, &expected.env));
         assert!(server.lease(&expected.bin, &expected.env).is_err());
-        assert!(server.launch.lock().expect("launch").pending.is_some());
+        assert!(lock(&server.launch).pending.is_some());
         drop(captured);
         assert!(
             server.conn_for(Some(expected.clone())).await.is_err(),

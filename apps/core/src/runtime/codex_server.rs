@@ -3,7 +3,7 @@
 //! Node never leaves an unmanaged one behind: the next start ends the recorded tree, once the
 //! record proves the tree is still that very App Server.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::executor::{Executor, SteerAck, SteerInput, SteerTrace};
 use super::provider_adapter::safe_model_text;
@@ -182,7 +182,7 @@ impl CodexServer {
     /// The user's own Codex App Server while the Node runs its own: `codex_app_server.socket`
     /// in spawn mode. Only later lookups use it; a thread already found stays on its socket.
     pub(crate) fn set_user_socket(&self, socket: Option<PathBuf>) {
-        let mut user = self.user.lock().expect("user codex");
+        let mut user = lock(&self.user);
         if user.socket != socket {
             user.socket = socket;
             user.trim_stale(MAX_STALE_USER_THREADS);
@@ -191,7 +191,7 @@ impl CodexServer {
 
     /// The user's own Codex App Server socket `thread` was found on.
     pub(crate) fn user_thread(&self, thread: &str) -> Option<PathBuf> {
-        let mut user = self.user.lock().expect("user codex");
+        let mut user = lock(&self.user);
         let seq = user.touch_seq();
         let entry = user.threads.get_mut(thread)?;
         entry.touched = seq;
@@ -218,17 +218,14 @@ impl CodexServer {
         thread: &str,
         params: Value,
     ) -> Result<(Value, Option<PathBuf>), CodexError> {
-        let user = self.user.lock().expect("user codex").socket.clone();
+        let user = lock(&self.user).socket.clone();
         match (
             self.client.request("thread/read", params.clone()).await,
             user,
         ) {
             (Err(error), Some(socket)) if error.missing_thread() => {
                 let reply = user_request(&socket, "thread/read", params).await?;
-                self.user
-                    .lock()
-                    .expect("user codex")
-                    .remember(thread.to_owned(), socket.clone());
+                lock(&self.user).remember(thread.to_owned(), socket.clone());
                 Ok((reply, Some(socket)))
             }
             (read, _) => read.map(|reply| (reply, None)),
@@ -241,7 +238,7 @@ impl CodexServer {
     pub(crate) async fn locate(&self, thread: &str) -> ThreadAt {
         let params = json!({"threadId":thread});
         let current = {
-            let user = self.user.lock().expect("user codex");
+            let user = lock(&self.user);
             user.threads
                 .get(thread)
                 .is_none_or(|entry| user.socket.as_ref() == Some(&entry.socket))
@@ -255,11 +252,8 @@ impl CodexServer {
             Ok((_, Some(socket))) => ThreadAt::User { socket },
             Err(error) if error.missing_thread() => ThreadAt::Missing {
                 // The system App Server the Node shares is the user's own Codex.
-                user: self.user.lock().expect("user codex").socket.is_some()
-                    || matches!(
-                        self.inner.target.lock().expect("target lock").current,
-                        CodexTarget::System(_)
-                    ),
+                user: lock(&self.user).socket.is_some()
+                    || matches!(lock(&self.inner.target).current, CodexTarget::System(_)),
             },
             Err(error) => ThreadAt::Unknown {
                 error: error.message,
@@ -626,7 +620,7 @@ impl CodexLease {
         );
         let id = format!("manager:{client_id}");
         if id != self.id {
-            let mut target = self.inner.target.lock().expect("target lock");
+            let mut target = lock(&self.inner.target);
             ensure!(
                 !target.leases.contains(&id),
                 "Codex turn already holds its launch"
@@ -787,7 +781,7 @@ fn socket_dir(identity: &LocalIdentity, data_dir: &Path) -> Result<PathBuf> {
 
 impl Inner {
     fn hold(&self, id: String, expected: &CodexTarget) -> Result<()> {
-        let mut target = self.target.lock().expect("target lock");
+        let mut target = lock(&self.target);
         ensure!(
             *expected != CodexTarget::Off,
             "Codex App Server is not configured"
@@ -810,7 +804,7 @@ impl Inner {
     }
 
     fn release(&self, id: &str) {
-        let mut target = self.target.lock().expect("target lock");
+        let mut target = lock(&self.target);
         if target.leases.remove(id)
             && target.leases.is_empty()
             && let Some(pending) = target.pending.take()
@@ -829,7 +823,7 @@ impl Inner {
     }
 
     fn set_link(&self, link: Link) {
-        *self.link.lock().expect("link lock") = link;
+        *lock(&self.link) = link;
     }
 
     /// Points the client and the Agent's link at `socket`. Pointing again at the same socket
@@ -957,12 +951,7 @@ impl Inner {
     /// Runs the Node's own App Server once. `true` when a new target ended it; its turns are
     /// settled by probes on the next App Server, as after a crash.
     async fn run_spawned(&self, launch: &CodexLaunch) -> bool {
-        if self
-            .target
-            .lock()
-            .expect("target lock")
-            .configuration_reload_pending
-        {
+        if lock(&self.target).configuration_reload_pending {
             self.point(None);
             let disconnected = tokio::time::timeout(READY_WAIT, async {
                 while self.client.connection_state().await["state"] == "connected" {
@@ -1024,7 +1013,7 @@ impl Inner {
             self.point(Some(self.spawn_endpoint.path().to_owned()));
         }
         {
-            let mut target = self.target.lock().expect("target lock");
+            let mut target = lock(&self.target);
             target.applied = Some(CodexTarget::Spawn(launch.clone()));
             target.configuration_reload_pending = false;
         }
@@ -1067,7 +1056,7 @@ impl Inner {
                 true
             }
         };
-        self.target.lock().expect("target lock").applied = None;
+        lock(&self.target).applied = None;
         replaced
     }
 
@@ -1079,8 +1068,7 @@ impl Inner {
             });
         }
         self.point(Some(socket.clone()));
-        self.target.lock().expect("target lock").applied =
-            Some(CodexTarget::System(socket.clone()));
+        lock(&self.target).applied = Some(CodexTarget::System(socket.clone()));
         let mut away = 0;
         loop {
             if self.wait(1).await {
@@ -1112,7 +1100,7 @@ impl Inner {
     async fn supervise(self: Arc<Self>) {
         let mut backoff = 1;
         while !self.stopping() {
-            let target = self.target.lock().expect("target lock").current.clone();
+            let target = lock(&self.target).current.clone();
             let started = Instant::now();
             let replaced = match &target {
                 CodexTarget::Off => {
@@ -1200,7 +1188,7 @@ impl CodexServer {
     /// Whether the client is connected, waiting up to `READY_WAIT` while the supervisor and the
     /// client's backoff bring it up. With Codex turned off it does not wait.
     pub(crate) async fn ready(&self) -> bool {
-        if self.inner.target.lock().expect("target lock").current == CodexTarget::Off {
+        if lock(&self.inner.target).current == CodexTarget::Off {
             return false;
         }
         let up = async {
@@ -1217,12 +1205,7 @@ impl CodexServer {
 
     /// The App Server the current target uses, as `CodexTarget::server` names it.
     pub(crate) fn server(&self) -> String {
-        self.inner
-            .target
-            .lock()
-            .expect("target lock")
-            .current
-            .server()
+        lock(&self.inner.target).current.server()
     }
 
     /// The socket the coordination Agent connects to; it follows the App Server in use.
@@ -1232,7 +1215,7 @@ impl CodexServer {
 
     /// Switches after active turns end. The system App Server is always left running.
     pub(crate) fn retarget(&self, target: CodexTarget) {
-        let mut state = self.inner.target.lock().expect("target lock");
+        let mut state = lock(&self.inner.target);
         if state.current == target && !state.configuration_reload_pending {
             state.pending = None;
             return;
@@ -1251,11 +1234,7 @@ impl CodexServer {
     }
 
     pub(crate) fn configuration_changed(&self) {
-        self.inner
-            .target
-            .lock()
-            .expect("target lock")
-            .configuration_reload_pending = true;
+        lock(&self.inner.target).configuration_reload_pending = true;
     }
 
     pub(crate) fn lease(&self, id: String, expected: &CodexTarget) -> Result<CodexLease> {
@@ -1277,7 +1256,7 @@ impl CodexServer {
     }
 
     pub(crate) fn configuration_pending(&self, expected: &CodexTarget) -> bool {
-        let target = self.inner.target.lock().expect("target lock");
+        let target = lock(&self.inner.target);
         target.current != *expected
             || target.pending.is_some()
             || target.configuration_reload_pending
@@ -1300,19 +1279,13 @@ impl CodexServer {
                     .into(),
             };
         }
-        self.inner.link.lock().expect("link lock").clone()
+        lock(&self.inner.link).clone()
     }
 
     /// A fresh handshake with the App Server the current target uses, beside the client's own
     /// connection. A live one the client is backing off from is retried now.
     pub(crate) async fn test(&self) -> Link {
-        let target = self
-            .inner
-            .target
-            .lock()
-            .expect("target lock")
-            .current
-            .clone();
+        let target = lock(&self.inner.target).current.clone();
         let candidates = match &target {
             CodexTarget::Off => return Link::Off,
             CodexTarget::Spawn(_) => vec![self.inner.spawn_endpoint.path().to_owned()],
@@ -1740,7 +1713,7 @@ mod tests {
                             json!({"id":request["id"],"result":{"userAgent":user_agent}});
                         let _ = server.send(reply.to_string().into()).await;
                     } else if request["method"] == "thread/read" && let Some(turn) = &turn {
-                        let turn = turn.lock().unwrap().clone();
+                        let turn = lock(turn).clone();
                         let reply = if turn.is_null() {
                             json!({"id":request["id"],"error":{"code":-32000,"message":"fixture unavailable"}})
                         } else if let Some(refusal) = turn.as_str() {
@@ -1805,15 +1778,11 @@ mod tests {
                 1
             );
             assert!(
-                node.codex
-                    .inner
-                    .target
-                    .lock()
-                    .unwrap()
+                lock(&node.codex.inner.target)
                     .leases
                     .contains(&format!("manager:{}", check.attempt_id))
             );
-            *turn.lock().unwrap() = if completed {
+            *lock(&turn) = if completed {
                 json!({"id":"turn","status":"completed","items":[]})
             } else {
                 Value::Null
@@ -1826,7 +1795,7 @@ mod tests {
                     .await?
                     .is_empty()
             );
-            assert!(node.codex.inner.target.lock().unwrap().leases.is_empty());
+            assert!(lock(&node.codex.inner.target).leases.is_empty());
             node.codex.release_manager(&check.attempt_id);
             node.shutdown().await;
             fixture.abort();
@@ -2052,7 +2021,7 @@ raise SystemExit(7)
                             json!({"userAgent":"controlled-external-auth"})
                         } else if input["method"] == "account/login/start" {
                             let first = {
-                                let mut calls = calls.lock().unwrap();
+                                let mut calls = lock(&calls);
                                 calls.push(input["params"].clone());
                                 calls.len() == 1
                             };
@@ -2084,7 +2053,7 @@ raise SystemExit(7)
         release.notify_one();
         link_becomes(&server, |link| matches!(link, Link::Connected { .. })).await;
         assert_eq!(
-            captured.lock().unwrap()[0],
+            lock(&captured)[0],
             json!({"type":"chatgptAuthTokens","accessToken":"synthetic-first-access","chatgptAccountId":"fixture-account","chatgptPlanType":null})
         );
         lines(&ran, 1).await;
@@ -2099,19 +2068,16 @@ raise SystemExit(7)
             }),
         });
         server.retarget(second.clone());
-        assert!(server.inner.target.lock().unwrap().current == first);
-        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert!(lock(&server.inner.target).current == first);
+        assert_eq!(lock(&captured).len(), 1);
         drop(lease);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while captured.lock().unwrap().len() != 2 {
+            while lock(&captured).len() != 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
-        assert_eq!(
-            captured.lock().unwrap()[1]["accessToken"],
-            "synthetic-next-access"
-        );
+        assert_eq!(lock(&captured)[1]["accessToken"], "synthetic-next-access");
         assert!(
             lines(&ran, 2)
                 .await
@@ -2151,7 +2117,7 @@ raise SystemExit(7)
             server.retarget(next.clone());
             lease.retain_until_read_back();
             drop(lease);
-            assert!(server.inner.target.lock().unwrap().current == target);
+            assert!(lock(&server.inner.target).current == target);
             assert!(server.configuration_pending(&next));
             assert!(server.lease("manager:new-fixture".into(), &next).is_err());
             server.release_manager("config-fixture");
@@ -2294,7 +2260,7 @@ raise SystemExit(7)
         assert!(bot.target() == &expected);
         assert_eq!(bot.client_id(), "fixture-bot");
         assert!(tree::root_is_running(pid.parse()?));
-        assert!(server.inner.target.lock().unwrap().pending.is_some());
+        assert!(lock(&server.inner.target).pending.is_some());
         assert!(
             server
                 .lease("manager:new-generation".into(), &local.codex_target(false))
@@ -2308,7 +2274,7 @@ raise SystemExit(7)
             tree::root_is_running(pid.parse()?),
             "the dispatched work still uses the old launch"
         );
-        assert!(server.inner.target.lock().unwrap().pending.is_some());
+        assert!(lock(&server.inner.target).pending.is_some());
         server.release_work("fixture-work");
         let second = lines(&out, 2).await;
         assert!(second[1].ends_with(" fixture-replaced-key none"));
@@ -2513,7 +2479,7 @@ raise SystemExit(7)
             server.probe("gone", Some("turn"), "work").await?,
             Probe::Missing
         );
-        *refusal.lock().unwrap() = json!("authentication required");
+        *lock(&refusal) = json!("authentication required");
         assert!(
             server.probe("gone", Some("turn"), "work").await.is_err(),
             "another refusal leaves the turn unknown"

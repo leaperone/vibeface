@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::*;
 use crate::crypto::LocalIdentity;
@@ -7,7 +7,7 @@ use crate::runtime::test_support::{manager_settings, named_socket, node, provide
 use std::collections::BTreeMap;
 
 pub(super) fn with_agent(node: &Runtime) {
-    node.settings.lock().unwrap().manager = Some(manager_settings(
+    lock(&node.settings).manager = Some(manager_settings(
         crate::providers::Provider::Codex,
         std::env::temp_dir(),
         "fixture".into(),
@@ -541,7 +541,7 @@ async fn coordination_server_inner(
                 accepted = listener.accept() => match accepted { Ok(stream) => stream, Err(_) => break },
             };
             let sent = sent.clone();
-            let mut my_push_rx = push_rx.lock().unwrap().take();
+            let mut my_push_rx = lock(&push_rx).take();
             tokio::spawn(async move {
                 let Ok(mut server) = tokio_tungstenite::accept_async(stream).await else {
                     return;
@@ -622,7 +622,7 @@ pub(super) fn controlled_pi(node: &Runtime, dir: &Path, mode: &str) -> Result<()
         .join("tests/fixtures")
         .join(name);
     vibeface_bridge::platform::program::ensure_runnable(&bin, "controlled pi fixture")?;
-    let mut providers = node.providers.lock().unwrap();
+    let mut providers = lock(&node.providers);
     providers.switches.execution = [Provider::Pi].into();
     providers.bins.insert(Provider::Pi, bin);
     providers.env.apply(

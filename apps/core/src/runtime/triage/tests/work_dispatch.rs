@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::super::test_support::{
     cleanup, complete_tracked_work, connected, controlled_pi, main_input_fact, with_agent,
@@ -72,9 +72,9 @@ async fn work_status_lists_dispatches_the_dag_does_not_name_yet() -> Result<()> 
 async fn a_work_asking_what_its_agent_cannot_do_is_refused_before_it_is_registered() -> Result<()> {
     with_node(async |node, admin, dir| {
         with_agent(&node);
-        node.settings.lock().unwrap().roots = vec![dir.clone()];
+        lock(&node.settings).roots = vec![dir.clone()];
         {
-            let mut providers = node.providers.lock().unwrap();
+            let mut providers = lock(&node.providers);
             for provider in [Provider::Claude, Provider::Opencode] {
                 providers.switches.execution.insert(provider);
                 let bin = format!("/nonexistent/{}", provider.name());
@@ -161,15 +161,15 @@ async fn a_work_without_agent_goes_on_where_its_thread_or_original_ran() -> Resu
     use crate::model::WorkKind;
     with_node(async |node, admin, dir| {
         with_agent(&node);
-        if let Some(manager) = node.settings.lock().unwrap().manager.as_mut() {
+        if let Some(manager) = lock(&node.settings).manager.as_mut() {
             manager.provider = Provider::Claude;
         }
         {
-            let mut providers = node.providers.lock().unwrap();
+            let mut providers = lock(&node.providers);
             providers.switches.execution.insert(Provider::Claude);
             (providers.bins).insert(Provider::Claude, "/nonexistent/claude".into());
         }
-        node.settings.lock().unwrap().roots = vec![dir.canonicalize()?];
+        lock(&node.settings).roots = vec![dir.canonicalize()?];
         let native_cwd = dir.canonicalize()?.display().to_string();
         let mut native_queries = scripted_app_server(&node, move |request| match request["method"].as_str() {
             Some("thread/read") => json!({"result":{"thread":{"id":request["params"]["threadId"],"cwd":native_cwd}}}),
@@ -220,11 +220,11 @@ async fn a_work_without_agent_goes_on_where_its_thread_or_original_ran() -> Resu
         let foreign = call(json!({"thread":"t-codex","call_ref":"a2","title":"t","prompt":"yes","agent":"claude"})).await;
         let ready = node.tool(access.clone(), "wait_work", json!({"thread":"t-codex"})).await;
         {
-            let mut providers = node.providers.lock().unwrap();
+            let mut providers = lock(&node.providers);
             providers.switches.execution = [Provider::Codex].into();
         }
         let fresh = call(json!({"cwd":cwd,"call_ref":"n1","title":"t","prompt":"new"})).await;
-        node.providers.lock().unwrap().switches.execution.insert(Provider::Claude);
+        lock(&node.providers).switches.execution.insert(Provider::Claude);
         let retried = call(json!({"cwd":cwd,"call_ref":"n1","title":"t","prompt":"new"})).await;
         let changed = call(json!({"cwd":cwd,"call_ref":"n1","title":"t","prompt":"other"})).await;
         node.finish_manager_attempt(&attempt).await;
@@ -332,11 +332,11 @@ async fn codex_fixture(
                 let Ok(mut server) = tokio_tungstenite::accept_async(stream).await else { return; };
                 while let Some(Ok(message)) = server.next().await {
                     let Ok(request) = serde_json::from_slice::<Value>(&message.into_data()) else { continue; };
-                    seen.lock().unwrap().push(request.clone());
+                    lock(&seen).push(request.clone());
                     let thread = request["params"]["threadId"].as_str().unwrap_or_default().to_owned();
                     let reply = {
-                        let mut turns = turns.lock().unwrap();
-                        let mut dirs = dirs.lock().unwrap();
+                        let mut turns = lock(&turns);
+                        let mut dirs = lock(&dirs);
                         let known = dirs.get(&thread).cloned();
                         match (request["method"].as_str(), known) {
                             (Some("initialize"), _) => json!({"result":{"userAgent":"codex/fixture"}}),
@@ -394,7 +394,7 @@ async fn sends_reach_the_users_own_codex_only_for_threads_found_there() -> Resul
     let (user, user_seen, user_turns) = codex_fixture(&user_socket, &[("t-user", &cwd)]).await?;
     let result = async {
         with_agent(&node);
-        node.settings.lock().unwrap().roots = vec![dir.canonicalize()?];
+        lock(&node.settings).roots = vec![dir.canonicalize()?];
         bot(&node, &admin, "c", "Bot", &[]).await?;
         let network = node.network_id().await?;
         let (trigger, attempt) = start_reply(&node, &admin, "m1").await?;
@@ -428,7 +428,7 @@ async fn sends_reach_the_users_own_codex_only_for_threads_found_there() -> Resul
                 .await
         };
         let wrote = |seen: &std::sync::Mutex<Vec<Value>>, thread: &str| {
-            seen.lock().unwrap().iter().any(|request| {
+            lock(seen).iter().any(|request| {
                 request["params"]["threadId"] == thread
                     && request["method"].as_str().is_some_and(|method| {
                         method.starts_with("turn/") || method == "thread/resume"
@@ -454,9 +454,7 @@ async fn sends_reach_the_users_own_codex_only_for_threads_found_there() -> Resul
             !wrote(&own_seen, "t-user"),
             "nothing went to the Node's own App Server"
         );
-        let start = user_seen
-            .lock()
-            .unwrap()
+        let start = lock(&user_seen)
             .iter()
             .find(|request| request["method"] == "turn/start")
             .cloned()
@@ -512,9 +510,7 @@ async fn sends_reach_the_users_own_codex_only_for_threads_found_there() -> Resul
             SteerAck::Accepted { turn_id: None }
         );
         assert!(
-            user_seen
-                .lock()
-                .unwrap()
+            lock(&user_seen)
                 .iter()
                 .any(|request| request["method"] == "turn/steer"
                     && request["params"]["threadId"] == "t-user"),
@@ -525,11 +521,7 @@ async fn sends_reach_the_users_own_codex_only_for_threads_found_there() -> Resul
             node.codex.read_back(&into, "steer-1").await,
             Some(SteerTrace::Pending)
         );
-        user_turns
-            .lock()
-            .unwrap()
-            .get_mut("t-user")
-            .context("user turn")?["status"] = json!("completed");
+        lock(&user_turns).get_mut("t-user").context("user turn")?["status"] = json!("completed");
         node.probe_work(&network, &work_id, true).await?;
         assert!(
             matches!(
@@ -542,9 +534,7 @@ async fn sends_reach_the_users_own_codex_only_for_threads_found_there() -> Resul
 
         let own_work = dispatch(Some("t-own"), "own").await?;
         assert!(own_work["state"]["state"] == "running", "{own_work}");
-        let own_start = own_seen
-            .lock()
-            .unwrap()
+        let own_start = lock(&own_seen)
             .iter()
             .find(|request| request["method"] == "turn/start")
             .cloned()
@@ -552,9 +542,7 @@ async fn sends_reach_the_users_own_codex_only_for_threads_found_there() -> Resul
         assert_eq!(own_start["params"]["threadId"], "t-own");
         assert_eq!(own_start["params"]["approvalPolicy"], "never");
         assert!(
-            !user_seen
-                .lock()
-                .unwrap()
+            !lock(&user_seen)
                 .iter()
                 .any(|request| request["params"]["threadId"] == "t-own"),
             "the user's App Server is not asked about the Node's thread"
@@ -576,17 +564,13 @@ async fn sends_reach_the_users_own_codex_only_for_threads_found_there() -> Resul
         let fresh = dispatch(None, "new").await?;
         assert!(fresh["state"]["state"] == "running", "{fresh}");
         assert!(
-            own_seen
-                .lock()
-                .unwrap()
+            lock(&own_seen)
                 .iter()
                 .any(|request| request["method"] == "thread/start"),
             "a new thread starts on the Node's App Server"
         );
         assert!(
-            !user_seen
-                .lock()
-                .unwrap()
+            !lock(&user_seen)
                 .iter()
                 .any(|request| request["method"] == "thread/start"),
             "never on the user's"
@@ -710,7 +694,7 @@ async fn invalid_dispatch_paths_are_definite_refusals_but_root_io_stays_unknown(
         std::fs::create_dir(&allowed)?;
         let allowed = allowed.canonicalize()?;
         let missing_root = dir.join("missing-configured-root");
-        node.settings.lock().unwrap().roots = vec![allowed.clone()];
+        lock(&node.settings).roots = vec![allowed.clone()];
         bot(&node, &admin, "c", "Bot", &[]).await?;
         let network = node.network_id().await?;
         let (trigger, attempt) = start_reply(&node, &admin, "root-refusal-source").await?;
@@ -727,7 +711,7 @@ async fn invalid_dispatch_paths_are_definite_refusals_but_root_io_stays_unknown(
             ("missing-root", dir.clone(), vec![missing_root.clone()], false),
             ("unmatched-and-missing-root", dir.clone(), vec![allowed.clone(), missing_root.clone()], false),
         ] {
-            node.settings.lock().unwrap().roots = roots;
+            lock(&node.settings).roots = roots;
             let request = WorkRequest {
                 work_id: WorkSpec::id("c", &trigger, call_ref),
                 conversation: "c".into(), trigger: trigger.clone(), target: local.clone(),
@@ -778,11 +762,11 @@ async fn invalid_dispatch_paths_are_definite_refusals_but_root_io_stays_unknown(
             parent: None,
             thread: None,
         };
-        node.settings.lock().unwrap().roots = vec![missing_root.clone(), allowed];
+        lock(&node.settings).roots = vec![missing_root.clone(), allowed];
         let admitted = node.accept_dispatch(&network, request.clone(), &Value::Null).await?;
         assert!(admitted.created, "a valid matching root permits admission despite another root's I/O error");
         assert_eq!(admitted.record.state, crate::work::WorkState::Accepted);
-        node.settings.lock().unwrap().roots = vec![missing_root];
+        lock(&node.settings).roots = vec![missing_root];
         let duplicate = node.accept_dispatch(&network, request.clone(), &Value::Null).await?;
         assert!(!duplicate.created, "durable admission is read before changed root settings");
         assert_eq!(duplicate.spec, admitted.spec);
@@ -811,8 +795,8 @@ async fn admitted_local_retries_keep_the_frozen_selection_after_models_and_permi
     let result = async {
         with_agent(&node);
         controlled_pi(&node, &dir, "reply").context("configure frozen-selection Pi fixture")?;
-        node.providers.lock().unwrap().switches.execution_models.insert(Provider::Pi, "fake/frozen".into());
-        node.settings.lock().unwrap().roots = vec![dir.clone()];
+        lock(&node.providers).switches.execution_models.insert(Provider::Pi, "fake/frozen".into());
+        lock(&node.settings).roots = vec![dir.clone()];
         bot(&node, &admin, "c", "Bot", &[]).await.context("create frozen-selection Bot")?;
         let network = node.network_id().await.context("read frozen-selection network")?;
         let (trigger, attempt) = start_reply(&node, &admin, "m1").await.context("start frozen-selection manager attempt")?;
@@ -826,7 +810,7 @@ async fn admitted_local_retries_keep_the_frozen_selection_after_models_and_permi
         };
         let mut original = Vec::new();
         for (call, explicit) in [("explicit", true), ("implicit", false), ("provider-default", false)] {
-            if call == "provider-default" { node.providers.lock().unwrap().switches.execution_models.remove(&Provider::Pi); }
+            if call == "provider-default" { lock(&node.providers).switches.execution_models.remove(&Provider::Pi); }
             let args = args(call, explicit)?;
             let first = node.tool(access.clone(), "track_work", args.clone()).await
                 .with_context(|| format!("admit {call} Pi work with its original frozen selection"))?;
@@ -846,10 +830,10 @@ async fn admitted_local_retries_keep_the_frozen_selection_after_models_and_permi
         }).await.context("wait for all frozen-selection Pi works to finish")??;
         {
             let _controls = node.manager_controls.lock().await;
-            let mut providers = node.providers.lock().unwrap();
+            let mut providers = lock(&node.providers);
             providers.switches.execution.clear();
             providers.switches.execution_models.insert(Provider::Pi, "fake/new-default".into());
-            node.settings.lock().unwrap().manager = None;
+            lock(&node.settings).manager = None;
         }
         for (args, first) in &original {
             let retried = node.tool(access.clone(), "track_work", args.clone()).await
@@ -920,10 +904,10 @@ async fn thread_dispatch_retries_read_the_durable_work_before_execution_and_nati
                 while let Some(Ok(message)) = server.next().await {
                     let Ok(request) = serde_json::from_slice::<Value>(&message.into_data()) else { continue; };
                     if request["method"] == "initialize" { direct = request["params"]["clientInfo"]["title"] == "Vibeface Agent CLI"; }
-                    if direct || request["method"].as_str().is_some_and(|method| method.starts_with("turn/")) { seen.lock().unwrap().push(request.clone()); }
+                    if direct || request["method"].as_str().is_some_and(|method| method.starts_with("turn/")) { lock(&seen).push(request.clone()); }
                     let thread = request["params"]["threadId"].as_str().unwrap_or_default();
                     let result = {
-                    let mut turns = turns.lock().unwrap();
+                    let mut turns = lock(&turns);
                     match request["method"].as_str() {
                         Some("initialize") => json!({"userAgent":"codex/fixture"}),
                         Some("thread/read") if thread == "missing" => json!({"thread":null}),
@@ -952,7 +936,7 @@ async fn thread_dispatch_retries_read_the_durable_work_before_execution_and_nati
     });
     let result = async {
         with_agent(&node);
-        node.settings.lock().unwrap().roots = vec![dir.canonicalize()?];
+        lock(&node.settings).roots = vec![dir.canonicalize()?];
         bot(&node, &admin, "c", "Bot", &[]).await?;
         let network = node.network_id().await?;
         let (trigger, attempt) = start_reply(&node, &admin, "m1").await?;
@@ -960,7 +944,7 @@ async fn thread_dispatch_retries_read_the_durable_work_before_execution_and_nati
         let mut original = Vec::new();
         for (call, explicit, model) in [("explicit", true, Some("frozen")), ("implicit", false, Some("frozen")), ("explicit-default", true, None), ("implicit-default", false, None)] {
             {
-                let mut providers = node.providers.lock().unwrap();
+                let mut providers = lock(&node.providers);
                 match model { Some(model) => { providers.switches.execution_models.insert(Provider::Codex, model.into()); }, None => { providers.switches.execution_models.remove(&Provider::Codex); } }
             }
             let mut args = json!({"thread":format!("t-{call}"),"prompt":"\n follow up \nmore","call_ref":call});
@@ -1053,11 +1037,11 @@ async fn thread_dispatch_retries_read_the_durable_work_before_execution_and_nati
         assert_eq!(stopped["call_record"]["execution"], "not_started");
         {
             let _controls = node.manager_controls.lock().await;
-            node.providers.lock().unwrap().switches.execution.clear();
-            node.providers.lock().unwrap().switches.execution_models.insert(Provider::Codex, "changed-default".into());
-            node.settings.lock().unwrap().manager = None;
+            lock(&node.providers).switches.execution.clear();
+            lock(&node.providers).switches.execution_models.insert(Provider::Codex, "changed-default".into());
+            lock(&node.settings).manager = None;
         }
-        let before = requests.lock().unwrap().clone();
+        let before = lock(&requests).clone();
         assert_eq!(before.iter().filter(|request| request["method"] == "turn/start").count(), 4);
         assert_eq!(before.iter().filter(|request| request["method"] == "turn/steer").count(), 1);
         for (args, work_id, expected) in &original {
@@ -1075,13 +1059,13 @@ async fn thread_dispatch_retries_read_the_durable_work_before_execution_and_nati
             let mut changed_cwd = args.clone(); changed_cwd["cwd"] = json!("/still-ignored");
             assert_eq!(node.tool(access.clone(), "dispatch_work", changed_cwd).await?["work_id"], *work_id);
         }
-        assert_eq!(*requests.lock().unwrap(), before);
+        assert_eq!(*lock(&requests), before);
         let failure = node.tool(access.clone(), "dispatch_work", json!({"thread":"fresh","prompt":"p","call_ref":"no-ready"})).await.expect_err("ready None must not create work");
         assert!(failure.to_string().contains("no execution agent"), "{failure:#}");
-        assert_eq!(*requests.lock().unwrap(), before);
+        assert_eq!(*lock(&requests), before);
         server.abort();
         let _ = std::fs::remove_file(named_socket(&node));
-        node.providers.lock().unwrap().switches.execution.insert(Provider::Codex);
+        lock(&node.providers).switches.execution.insert(Provider::Codex);
         for (args, work_id, expected) in &original {
             let retried = tokio::time::timeout(Duration::from_secs(2), node.tool(access.clone(), "dispatch_work", args.clone())).await??;
             assert_eq!(&retried["work_id"], work_id);
@@ -1106,7 +1090,7 @@ async fn thread_dispatch_retries_read_the_durable_work_before_execution_and_nati
         assert_eq!(record["execution"], "unknown");
         assert_eq!(record["call_ref"], args["call_ref"]);
         assert_eq!(record["retry"], "lookup_same_ref");
-        assert_eq!(*requests.lock().unwrap(), before);
+        assert_eq!(*lock(&requests), before);
         assert_eq!(node.store.call("triage.test.no_second_admission", |store| Ok(store.work_records()?.len())).await?, 4);
         node.finish_manager_attempt(&attempt).await;
         Ok::<_, anyhow::Error>(())
@@ -1128,7 +1112,7 @@ async fn a_work_runs_on_the_provider_it_names() -> Result<()> {
             &node.cursor_executor
         ));
         with_agent(&node);
-        node.settings.lock().unwrap().roots = vec![dir.canonicalize()?];
+        lock(&node.settings).roots = vec![dir.canonicalize()?];
         let native_cwd = dir.canonicalize()?.display().to_string();
         let mut native_queries = scripted_app_server(&node, move |request| match request["method"].as_str() {
             Some("thread/read") => json!({"result":{"thread":{"id":request["params"]["threadId"],"cwd":native_cwd}}}),
@@ -1160,7 +1144,7 @@ async fn a_work_runs_on_the_provider_it_names() -> Result<()> {
             .await?;
         complete_tracked_work(&node, &network, only["work_id"].as_str().context("only work")?).await?;
         {
-            let mut providers = node.providers.lock().unwrap();
+            let mut providers = lock(&node.providers);
             providers.switches.execution.insert(Provider::Claude);
             (providers.bins).insert(Provider::Claude, "/nonexistent/claude".into());
         }
@@ -1260,7 +1244,7 @@ async fn dispatching_into(
     message: &str,
 ) -> Result<(crate::runtime::AgentAccess, String)> {
     with_agent(node);
-    node.settings.lock().unwrap().roots = vec![dir.canonicalize()?];
+    lock(&node.settings).roots = vec![dir.canonicalize()?];
     let network = node.network_id().await?;
     let (trigger, attempt) = start_reply(node, admin, message).await?;
     let access = crate::runtime::AgentAccess::ReadOnly {
@@ -1292,7 +1276,7 @@ async fn until_state(
 }
 
 fn sent(seen: &std::sync::Mutex<Vec<Value>>, method: &str) -> Vec<Value> {
-    (seen.lock().unwrap().iter())
+    (lock(seen).iter())
         .filter(|request| request["method"] == method)
         .cloned()
         .collect()
@@ -1465,7 +1449,7 @@ async fn a_waiting_work_survives_a_restart_and_starts_afterwards() -> Result<()>
     let result = async {
         let (first, second) = before?;
         with_agent(&reopened);
-        reopened.settings.lock().unwrap().roots = vec![dir.canonicalize()?];
+        lock(&reopened.settings).roots = vec![dir.canonicalize()?];
         connected(&reopened).await;
         reopened.reconcile_works(&network).await?;
         reopened.start_waiting_works(&network).await?;

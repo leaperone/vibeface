@@ -1,6 +1,6 @@
 //! Owns a claimed scheduler attempt, including every provider round and its explicit cleanup.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::*;
 use crate::{
@@ -350,12 +350,7 @@ impl TurnAttempt {
         self.record_initial_runtime().await?;
         #[cfg(test)]
         if self.job.kind == TriggerKind::AgentTask {
-            let barrier = self
-                .node
-                .claim_to_start_barrier
-                .lock()
-                .expect("claim barrier")
-                .take();
+            let barrier = lock(&self.node.claim_to_start_barrier).take();
             if let Some((claimed, resume)) = barrier {
                 claimed.notify_one();
                 resume.notified().await;
@@ -386,7 +381,7 @@ impl TurnAttempt {
                                 &round.settings,
                                 &known,
                                 error,
-                                !self.partial.lock().expect("partial text").text().is_empty(),
+                                !lock(&self.partial).text().is_empty(),
                             )
                         })
                         .filter(|backup| {
@@ -910,7 +905,7 @@ impl TurnAttempt {
                         .await;
                     fresh_history.pending_blobs = pending;
                     let (prompt, shown) = render(&fresh_history, Some(&unseen))?;
-                    *fresh_shown.lock().expect("fresh_shown") = Some(shown);
+                    *lock(&fresh_shown) = Some(shown);
                     Ok(prompt)
                 })
             }))
@@ -1081,9 +1076,9 @@ impl TurnAttempt {
             self.claimed.previous_native_id.as_deref(),
             move |id| async move {
                 if resumed_thread.is_some_and(|resumed| resumed != id)
-                    && let Some(fresh) = fresh_shown.lock().expect("fresh_shown").take()
+                    && let Some(fresh) = lock(&fresh_shown).take()
                 {
-                    *shown.lock().expect("shown") = fresh;
+                    *lock(&shown) = fresh;
                 }
                 {
                     let conversation = (persist_conversation).to_owned();
@@ -1111,7 +1106,7 @@ impl TurnAttempt {
             cancel,
             move |progress| {
                 let has_text = {
-                    let mut partial = progress_text.lock().expect("partial text");
+                    let mut partial = lock(&progress_text);
                     partial.apply(&progress);
                     // text() joins the whole reply, so stop asking once the first output is logged.
                     !first_output.load(std::sync::atomic::Ordering::Relaxed)
@@ -1366,7 +1361,7 @@ impl TurnAttempt {
             .await?;
         self.seal_tools().await?;
         if self.phase.round()?.session_config.provider == crate::providers::Provider::Cursor {
-            let shown = confirmed_shown.lock().expect("shown").clone();
+            let shown = lock(confirmed_shown).clone();
             confirm_cursor_seen(&self.node, &self.job, &shown, self.phase.result()?).await?;
         }
         let result = self.phase.result()?;
@@ -1494,7 +1489,7 @@ impl TurnAttempt {
         if tools_fenced && no_execution {
             self.refund_budget().await?;
         }
-        let text = self.partial.lock().expect("partial text").text();
+        let text = lock(&self.partial).text();
         self.commit_reply(terminal, prefix(&text, REPLY_LIMIT).to_owned())
             .await
     }

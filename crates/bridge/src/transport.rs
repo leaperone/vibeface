@@ -1,7 +1,7 @@
 //! Memory budgets at provider transport boundaries. Limits reject whole frames; they never
 //! truncate JSON or turn a partial provider reply into a successful terminal event.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use serde_json::Value;
 use std::io;
@@ -289,10 +289,7 @@ impl<T> Clone for Sender<T> {
 
 impl<T> Sender<T> {
     pub fn fail(&self, error: impl ToString) {
-        *self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
+        *lock(&self.failure) = Some(error.to_string());
     }
 
     /// For multiplexed stdout: never wait for progress while an RPC response may be behind it.
@@ -349,10 +346,7 @@ impl<T> Receiver<T> {
     }
 
     pub fn failure(&self) -> Option<String> {
-        self.failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.failure).clone()
     }
 }
 

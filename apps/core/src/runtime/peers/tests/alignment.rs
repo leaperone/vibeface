@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::super::test_support::node;
 use super::super::*;
@@ -85,7 +85,7 @@ async fn alignment_waits_for_every_member_node_to_confirm() -> Result<()> {
         a.install_membership(state.clone()).await?;
         assert!(!a.align_on_start().await?);
         let mark = |peer: &str, confirmed: bool| {
-            let mut states = a.sync_peers.lock().expect("sync peers");
+            let mut states = lock(&a.sync_peers);
             let entry = states.entry(peer.into()).or_default();
             entry.confirmed = confirmed;
             entry.failures = u32::from(!confirmed);

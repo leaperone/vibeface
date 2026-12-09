@@ -1,4 +1,5 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+#[cfg(test)]
+use vibeface_protocol::lock;
 
 use crate::platform::ipc::Stream as LocalStream;
 use crate::transport;
@@ -1978,11 +1979,11 @@ mod tests {
 
     impl FlushGate {
         fn hold(&self) {
-            self.state.lock().unwrap().held = true;
+            lock(&self.state).held = true;
         }
 
         fn ready(&self, context: &TaskContext<'_>) -> bool {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock(&self.state);
             if !state.held {
                 return true;
             }
@@ -1993,7 +1994,7 @@ mod tests {
 
         fn open(&self) {
             let writer = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = lock(&self.state);
                 state.held = false;
                 state.writer.take()
             };

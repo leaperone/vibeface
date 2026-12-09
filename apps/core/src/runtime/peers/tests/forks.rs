@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::super::test_support::{
     create_input_bot, node, pagination_reply, posted, remove_directory,
@@ -93,7 +93,7 @@ async fn diverged_logs_walk_back_to_the_fork_and_converge() -> Result<()> {
                 }
             },
             |seq, limit| {
-                *pulls.lock().unwrap() += 1;
+                *lock(&pulls) += 1;
                 let network = network.clone();
                 let author = author.clone();
                 async move {
@@ -117,10 +117,7 @@ async fn diverged_logs_walk_back_to_the_fork_and_converge() -> Result<()> {
         .await
     };
     assert!(fetch(&q, &p).await?);
-    assert!(
-        *pulls.lock().unwrap() <= 4,
-        "walk-back probes in doubling steps"
-    );
+    assert!(*lock(&pulls) <= 4, "walk-back probes in doubling steps");
     assert!(fetch(&p, &q).await?);
     assert!(!fetch(&q, &p).await? && !fetch(&p, &q).await?);
     let evidence = async |store: &crate::store::actor::StoreActor| -> Result<(Vec<String>, Vec<String>, String)> {

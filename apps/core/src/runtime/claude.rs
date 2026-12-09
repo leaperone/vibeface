@@ -4,7 +4,7 @@
 //! sight of is read back from Claude Code's own transcript and never sent again. Hooks of the
 //! owner's own sessions hold permission requests and questions for the bot.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::child_pipes::PipedChild;
 use super::executor::{Executor, SteerAck, SteerInput, SteerTrace};
@@ -21,7 +21,7 @@ use futures_util::future::BoxFuture;
 use std::collections::HashSet;
 use std::io::BufRead as _;
 use std::sync::{
-    PoisonError, Weak,
+    Weak,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::io::{AsyncWriteExt as _, BufReader};
@@ -185,21 +185,18 @@ impl Guide {
     }
 
     pub(super) fn started(&self, token: &str) {
-        *self.tree.lock().unwrap_or_else(PoisonError::into_inner) = Some(token.into());
+        *lock(&self.tree) = Some(token.into());
     }
 
     #[cfg(all(test, unix))]
     pub(super) fn started_token(&self) -> Option<String> {
-        self.tree
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.tree).clone()
     }
 }
 
 impl Drop for Guide {
     fn drop(&mut self) {
-        let token = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+        let token = lock(&self.tree);
         if token
             .as_ref()
             .is_none_or(|token| matches!(tree::Leftover::find(token), Ok(None)))
@@ -221,7 +218,7 @@ struct InputChannel {
 
 impl InputChannel {
     fn close(&self) {
-        let _pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let _pending = lock(&self.pending);
         self.open.store(false, Ordering::SeqCst);
     }
 }
@@ -236,11 +233,7 @@ struct InputRegistration {
 impl Drop for InputRegistration {
     fn drop(&mut self) {
         self.channel.close();
-        let mut inputs = self
-            .registry
-            .inputs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut inputs = lock(&self.registry.inputs);
         if inputs
             .get(&self.session)
             .is_some_and(|input| Arc::ptr_eq(&input.open, &self.channel.open))
@@ -283,7 +276,7 @@ impl Processes {
         let mut matched = None;
         let mut stale = Vec::new();
         {
-            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut warm = lock(&self.warm);
             let mut kept = Vec::with_capacity(warm.len());
             for entry in warm.drain(..) {
                 if entry.key.session == key.session {
@@ -315,7 +308,7 @@ impl Processes {
     async fn evict_warm_session(&self, session: &str) {
         let mut stale = Vec::new();
         {
-            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut warm = lock(&self.warm);
             let mut kept = Vec::with_capacity(warm.len());
             for entry in warm.drain(..) {
                 if entry.key.session == session || entry.parked_at.elapsed() > WARM_IDLE_TTL {
@@ -339,7 +332,7 @@ impl Processes {
         }
         let mut evicted = Vec::new();
         {
-            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut warm = lock(&self.warm);
             let mut kept = Vec::with_capacity(warm.len() + 1);
             for entry in warm.drain(..) {
                 if entry.key.session == key.session || entry.parked_at.elapsed() > WARM_IDLE_TTL {
@@ -408,18 +401,13 @@ impl Processes {
     /// Ends every recorded process; the Node calls this before it exits.
     pub(super) async fn stop(&self) {
         let parked: Vec<WarmProcess> = {
-            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut warm = lock(&self.warm);
             std::mem::take(&mut *warm)
         };
         for entry in parked {
             entry.end(self).await;
         }
-        for input in self
-            .inputs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-        {
+        for input in lock(&self.inputs).values() {
             input.open.store(false, Ordering::SeqCst);
         }
         let pidfile = self.pidfile.clone();
@@ -430,7 +418,7 @@ impl Processes {
     }
 
     pub(super) fn track(&self, token: &str, bin: &Path) -> Result<()> {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut running = lock(&self.running);
         let previous = running.insert(token.to_owned(), bin.to_owned());
         if let Err(error) = self.save(&running, None) {
             if let Some(previous) = previous {
@@ -448,7 +436,7 @@ impl Processes {
     /// Drops `token` from the journal once its tree is confirmed gone; a tree that may still
     /// run stays recorded for the next check.
     pub(super) fn forget(&self, token: &str) {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut running = lock(&self.running);
         if !matches!(tree::Leftover::find(token), Ok(None)) {
             return;
         }
@@ -457,11 +445,7 @@ impl Processes {
     }
 
     pub(super) fn tracked(&self, token: &str) -> bool {
-        let current = self
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(token);
+        let current = lock(&self.running).contains_key(token);
         let recorded = match self.journal() {
             Ok(lines) => match recorded_program(&lines, token) {
                 None if !current => return false,
@@ -494,12 +478,7 @@ impl Processes {
     /// started. A tree that is gone, or whose identifier now belongs to something else, is
     /// left alone.
     pub(super) fn stop_tracked(&self, token: &str) {
-        let bin = self
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(token)
-            .cloned();
+        let bin = lock(&self.running).get(token).cloned();
         let Some(bin) = bin else {
             return;
         };
@@ -519,7 +498,7 @@ impl Processes {
         process: &Process,
         projects: Option<PathBuf>,
     ) -> Result<InputRegistration> {
-        let mut inputs = self.inputs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inputs = lock(&self.inputs);
         ensure!(
             !inputs.contains_key(session),
             "Claude Code already runs this session"
@@ -541,21 +520,14 @@ impl Processes {
     }
 
     fn drained(&self, tree: &str, results: usize) -> bool {
-        let channel = self
-            .inputs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let channel = lock(&self.inputs)
             .iter()
             .find(|(_, input)| input.tree == tree)
             .map(|(session, input)| (session.clone(), input.clone()));
         let Some((session, input)) = channel else {
             return true;
         };
-        let pending = input
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let pending = lock(&input.pending).clone();
         if pending.is_empty() {
             return true;
         }
@@ -1555,14 +1527,9 @@ impl Process {
     }
 
     fn had_pending_input(&self) -> bool {
-        self.input.as_ref().is_some_and(|input| {
-            !input
-                .channel
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        })
+        self.input
+            .as_ref()
+            .is_some_and(|input| !lock(&input.channel.pending).is_empty())
     }
 
     /// Interrupts the turn and waits for its end; true once it ended or its tree is gone.
@@ -2002,11 +1969,11 @@ impl Claude {
     }
 
     fn live(&self) -> std::sync::MutexGuard<'_, HashMap<String, Live>> {
-        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.live)
     }
 
     fn starting(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.starting.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.starting)
     }
 
     pub(crate) async fn probe_reply(
@@ -2045,10 +2012,7 @@ impl Claude {
     }
 
     fn projects(&self) -> Option<PathBuf> {
-        self.projects
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.projects).clone()
     }
 }
 
@@ -2251,7 +2215,7 @@ impl Executor for Claude {
                 )
                 .await?;
             let projects = projects_dir(&env);
-            *self.projects.lock().unwrap_or_else(PoisonError::into_inner) = projects.clone();
+            *lock(&self.projects) = projects.clone();
             let session = thread.map_or_else(|| derived(SESSION_SEED, work_id), str::to_owned);
             let message = derived(MESSAGE_SEED, work_id);
             self.processes.evict_warm_session(&session).await;
@@ -2461,11 +2425,7 @@ impl Executor for Claude {
                     _ => SteerAck::Unknown,
                 };
             }
-            let channel = self
-                .processes
-                .inputs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            let channel = lock(&self.processes.inputs)
                 .get(&into.thread_id)
                 .filter(|input| input.turn == into.turn_id)
                 .cloned();
@@ -2491,10 +2451,7 @@ impl Executor for Claude {
                 input_hash,
             };
             {
-                let mut pending = channel
-                    .pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut pending = lock(&channel.pending);
                 if !channel.open.load(Ordering::SeqCst) {
                     return SteerAck::Refused("the Claude Code turn ended".into());
                 }
@@ -2508,11 +2465,7 @@ impl Executor for Claude {
                 config::private_write(&path, &serde_json::to_vec(&locator)?)
             })();
             if let Err(error) = persisted {
-                channel
-                    .pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&locator.message);
+                lock(&channel.pending).remove(&locator.message);
                 return SteerAck::Refused(format!(
                     "record the Claude input before sending: {error}"
                 ));
@@ -2817,10 +2770,7 @@ pub(super) mod tests {
                     }
                 })
                 .await?;
-                let (session, channel) = processes
-                    .inputs
-                    .lock()
-                    .unwrap()
+                let (session, channel) = lock(&processes.inputs)
                     .iter()
                     .next()
                     .map(|(s, c)| (s.clone(), c.clone()))
@@ -2993,7 +2943,7 @@ pub(super) mod tests {
         let calls = Calls::default();
         let kept = calls.clone();
         let record: manager::TurnRecorder = Arc::new(move |session, turn| {
-            kept.lock().unwrap().push((session, turn));
+            lock(&kept).push((session, turn));
             Box::pin(async { Ok(()) })
         });
         (record, calls)
@@ -3152,12 +3102,12 @@ pub(super) mod tests {
             previous,
             |session| {
                 // How many frames the fixture had read when the session was saved.
-                *saved.lock().unwrap() = Some((session, place.user_frames()));
+                *lock(&saved) = Some((session, place.user_frames()));
                 async { Ok(()) }
             },
             cancel,
             |update| {
-                shown.lock().unwrap().push(update);
+                lock(&shown).push(update);
                 async { Ok(()) }
             },
         )
@@ -3513,7 +3463,7 @@ pub(super) mod tests {
         let (record, calls) = recorder();
         let config = bot_config(&place, record);
         manager::tests::assert_manager_presubmit_fences(&config, || Ok(place.log().len())).await?;
-        assert!(calls.lock().unwrap().is_empty());
+        assert!(lock(&calls).is_empty());
         assert!(place.log().is_empty());
         Ok(())
     }
@@ -3538,7 +3488,7 @@ pub(super) mod tests {
             .context("structured error")?;
         assert_eq!(error.start, manager::StartEvidence::NotStarted);
         assert_eq!(error.stage, ProviderStage::Record);
-        assert!(calls.lock().unwrap().is_empty());
+        assert!(lock(&calls).is_empty());
         assert!(place.log().is_empty());
         Ok(())
     }
@@ -3637,7 +3587,7 @@ pub(super) mod tests {
         );
         let message = derived(MESSAGE_SEED, "attempt-1");
         assert_eq!(
-            *calls.lock().unwrap(),
+            *lock(&calls),
             [
                 (session.clone(), None),
                 (session.clone(), Some(message.clone()))
@@ -3867,7 +3817,7 @@ time.sleep(0.05)
             .log()
             .iter()
             .any(|entry| entry["stdin"] == "control_request" && entry["subtype"] == "interrupt"));
-        let journal = calls.lock().unwrap();
+        let journal = lock(&calls);
         assert_eq!(journal.len(), 1);
         assert!(
             journal[0].1.is_none(),
@@ -3929,7 +3879,7 @@ time.sleep(0.05)
             _ = &mut turn => bail!("the Claude fixture finished before cancellation"),
         }
         let (session, channel) = {
-            let inputs = processes.inputs.lock().unwrap();
+            let inputs = lock(&processes.inputs);
             let (session, channel) = inputs
                 .iter()
                 .find(|(_, input)| input.turn == derived(MESSAGE_SEED, "dropped"))
@@ -3939,7 +3889,7 @@ time.sleep(0.05)
         drop(turn);
 
         {
-            let inputs = processes.inputs.lock().unwrap();
+            let inputs = lock(&processes.inputs);
             assert!(!inputs.contains_key(&session));
             assert!(!channel.open.load(Ordering::SeqCst));
             let unrelated = inputs.get(&unrelated_session).context("the other input")?;
@@ -4772,7 +4722,7 @@ time.sleep(0.05)
             let started = started.clone();
             let count = count.clone();
             Arc::new(move |turn| {
-                assert!(persisted.lock().unwrap().is_some());
+                assert!(lock(&persisted).is_some());
                 assert_eq!(turn, derived(MESSAGE_SEED, "start-state"));
                 count.fetch_add(1, Ordering::SeqCst);
                 started.notify_one();
@@ -4786,7 +4736,7 @@ time.sleep(0.05)
                 "hello",
                 None,
                 move |session| {
-                    *saved.lock().unwrap() = Some(session);
+                    *lock(&saved) = Some(session);
                     async { Ok(()) }
                 },
                 tokio::sync::watch::channel(false).1,
@@ -4796,12 +4746,12 @@ time.sleep(0.05)
         });
         let observed = tokio::time::timeout(Duration::from_secs(5), started.notified()).await;
         let pending = !task.is_finished();
-        let recorded_before_completion = calls.lock().unwrap().clone();
+        let recorded_before_completion = lock(&calls).clone();
         let seen_before_completion = recorded_before_completion
             .iter()
             .filter(|(_, turn)| turn.is_some())
             .count();
-        let native_before_completion = persisted.lock().unwrap().clone();
+        let native_before_completion = lock(&persisted).clone();
         let received = place.user_frames();
         release(&place);
         let result = task.await??;
@@ -4813,7 +4763,7 @@ time.sleep(0.05)
         assert_eq!(recorded_before_completion, vec![(native.clone(), None)]);
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert_eq!(
-            *calls.lock().unwrap(),
+            *lock(&calls),
             vec![
                 (native.clone(), None),
                 (native.clone(), Some(derived(MESSAGE_SEED, "start-state"))),

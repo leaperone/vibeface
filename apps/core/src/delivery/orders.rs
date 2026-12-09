@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::*;
 use chain::{ChainWindowPhase, TxStatus};
@@ -573,17 +573,17 @@ impl Delivery {
         parse_word(budget_id)?;
         let snapshot = self.budget_snapshot(budget_id).await?;
         let mut budget_record = self.budget_record(budget_id)?;
+        #[allow(clippy::disallowed_methods)]
+        let payer = self
+            .wallet
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?
+            .address()?;
         ensure!(
             snapshot.terms == budget_record.terms
                 && snapshot.state == "open"
                 && snapshot.terms.provider_peer == request.provider_peer
-                && snapshot.terms.payer
-                    == chain::address_hex(
-                        self.wallet
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?
-                            .address()?
-                    )
+                && snapshot.terms.payer == chain::address_hex(payer)
                 && budget_record.payer_gas_cap == request.max_gas_amount,
             "protected budget roles, open state or cumulative payer gas authorization do not match"
         );
@@ -730,10 +730,7 @@ impl Delivery {
                 "service quotation exceeds your authorized amount"
             );
             Amount::from_decimal_str(&request.max_gas_amount)?;
-            let payer = self
-                .wallet
-                .lock()
-                .expect("delivery wallet")
+            let payer = lock(&self.wallet)
                 .address()?
                 .as_slice()
                 .try_into()
@@ -1610,7 +1607,7 @@ mod tests {
                 .phase,
             Phase::Reconciling
         );
-        assert!(rpc.requests.lock().unwrap().iter().all(|request| matches!(
+        assert!(lock(&rpc.requests).iter().all(|request| matches!(
             request["method"].as_str(),
             Some("eth_blockNumber" | "eth_getBlockByNumber" | "eth_call")
         )));

@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::Runtime;
 use super::codex_server::Link;
@@ -352,10 +352,7 @@ impl Runtime {
     }
 
     pub(crate) fn providers(&self) -> providers::Local {
-        self.providers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.providers).clone()
     }
 
     /// The Manager that runs bots on this Node and its provider, if it is on.
@@ -685,10 +682,7 @@ impl Runtime {
     }
 
     pub(crate) fn settings_snapshot(&self) -> NodeSettings {
-        self.settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.settings).clone()
     }
 
     pub(crate) async fn manager_state(&self) -> Option<Value> {
@@ -910,12 +904,10 @@ impl Runtime {
             if !filled.is_empty() {
                 tracing::info!(event = "providers.discovered", filled = ?filled.names(), "filled missing provider paths from this computer");
             }
-            self.settings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            lock(&self.settings)
                 .manager = manager;
             self.codex.set_user_socket(next.user_codex_socket());
-            *self.providers.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+            *lock(&self.providers) = next;
             if triage != previous_triage {
                 self.triage.set_config(triage);
             }
@@ -923,9 +915,7 @@ impl Runtime {
                 self.codex.configuration_changed();
             }
             if launches_changed {
-                self.provider_probes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                lock(&self.provider_probes)
                     .clear();
                 self.invalidate_claude_auth_cache();
                 if let Some(cursor) = self.cursor.get() {
@@ -1019,10 +1009,7 @@ impl Runtime {
         let mut configuration = Config::load(&self.data_dir)?;
         configuration.roots = next.clone();
         configuration.save_and_publish(&self.data_dir, || {
-            self.settings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .roots = next;
+            lock(&self.settings).roots = next;
             self.schedule_wakeup.notify_one();
         })
     }
@@ -1105,15 +1092,9 @@ impl Runtime {
         configuration.roots = settings.roots.clone();
         let manager_changed = previous.manager != settings.manager;
         configuration.save_and_publish(directory, || {
-            *self
-                .settings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
+            *lock(&self.settings) = settings;
             if manager_changed {
-                self.provider_probes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
+                lock(&self.provider_probes).clear();
                 self.invalidate_claude_auth_cache();
                 if let Some(cursor) = self.cursor.get() {
                     cursor.invalidate_auth_cache();

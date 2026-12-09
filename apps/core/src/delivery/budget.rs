@@ -1,4 +1,5 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+#[cfg(test)]
+use vibeface_protocol::lock;
 
 use super::{
     Delivery,
@@ -543,6 +544,7 @@ impl Delivery {
                 && chain::address(&record.terms.asset)? == chain::address(&chain.asset)?,
             "budget belongs to another delivery deployment; preserve its original transaction"
         );
+        #[allow(clippy::disallowed_methods)]
         let wallet = self
             .wallet
             .lock()
@@ -688,6 +690,7 @@ impl Delivery {
             } => {
                 uuid(&intent_id)?;
                 let chain = self.chain().await?;
+                #[allow(clippy::disallowed_methods)]
                 let payer = self
                     .wallet
                     .lock()
@@ -844,6 +847,7 @@ impl Delivery {
         if !self.data_dir.join("delivery/service.sqlite3").exists() {
             return Ok(json!({"budgets":[]}));
         }
+        #[allow(clippy::disallowed_methods)]
         let wallet = self
             .wallet
             .lock()
@@ -911,6 +915,7 @@ impl Delivery {
         action: BudgetAction,
     ) -> Result<Value> {
         let record = self.budget_record(id)?;
+        #[allow(clippy::disallowed_methods)]
         let wallet = self
             .wallet
             .lock()
@@ -1343,12 +1348,20 @@ impl Delivery {
             );
         }
         let config = self.config();
+        #[allow(clippy::disallowed_methods)]
+        let wallet_payee_ok = matches!(
+            self.wallet
+                .lock()
+                .map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?
+                .status(),
+            WalletStatus::Unlocked { address } if address == claim.terms.payee
+        );
         if config.publication_policy.as_ref() != Some(&claim.terms.policy)
             || self
                 .authorize_transaction(&original.intent, chain.config())
                 .await
                 .is_err()
-            || !matches!(self.wallet.lock().map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?.status(), WalletStatus::Unlocked { address } if address == claim.terms.payee)
+            || !wallet_payee_ok
         {
             return paused(
                 "nonce cleanup paused: original authorization and unlocked wallet are required",
@@ -1423,6 +1436,7 @@ impl Delivery {
                 self.config().publication_policy.as_ref() == Some(&claim.terms.policy),
                 "publication policy changed before nonce cleanup signing"
             );
+            #[allow(clippy::disallowed_methods)]
             let wallet = self
                 .wallet
                 .lock()
@@ -1455,9 +1469,17 @@ impl Delivery {
         }
         self.authorize_transaction(&original.intent, chain.config())
             .await?;
+        #[allow(clippy::disallowed_methods)]
+        let wallet_payee_ok = matches!(
+            self.wallet
+                .lock()
+                .map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?
+                .status(),
+            WalletStatus::Unlocked { address } if address == claim.terms.payee
+        );
         ensure!(
             self.config().publication_policy.as_ref() == Some(&claim.terms.policy)
-                && matches!(self.wallet.lock().map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?.status(), WalletStatus::Unlocked { address } if address == claim.terms.payee),
+                && wallet_payee_ok,
             "nonce cleanup authorization or unlocked wallet changed before broadcast"
         );
         let signed = recovery
@@ -1669,6 +1691,7 @@ impl Delivery {
             && config.publication_policy.as_ref() == Some(&claim.terms.policy)
             && config.provider_gas_cap == record.provider_gas_cap
             && config.chain.as_ref() == Some(chain.config());
+        #[allow(clippy::disallowed_methods)]
         let unlocked = matches!(self.wallet.lock().map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?.status(), WalletStatus::Unlocked { address } if address == claim.terms.payee);
         if !enabled || !unlocked {
             claim.risk = Some("publication recovery paused: lab, paid policy or unlocked wallet authorization is unavailable".into());
@@ -1754,6 +1777,7 @@ impl Delivery {
             self.authorize_transaction(&intent, chain.config()).await?;
             let mut attempted = claim.clone();
             attempted.attempts.push(id.clone());
+            #[allow(clippy::disallowed_methods)]
             let wallet = self
                 .wallet
                 .lock()
@@ -1822,8 +1846,16 @@ impl Delivery {
                 && current.provider_gas_cap == record.provider_gas_cap,
             "publication settings changed at the disclosure boundary"
         );
+        #[allow(clippy::disallowed_methods)]
+        let wallet_payee_ok = matches!(
+            self.wallet
+                .lock()
+                .map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?
+                .status(),
+            WalletStatus::Unlocked { address } if address == claim.terms.payee
+        );
         ensure!(
-            matches!(self.wallet.lock().map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?.status(), WalletStatus::Unlocked { address } if address == claim.terms.payee),
+            wallet_payee_ok,
             "publication wallet was locked before disclosure"
         );
         if disclosed.is_none() {
@@ -2004,7 +2036,7 @@ mod tests {
                 ..Default::default()
             })?;
             let wallet = {
-                let mut wallet = delivery.wallet.lock().unwrap();
+                let mut wallet = lock(&delivery.wallet);
                 let password = vibeface_control::maintenance::SecretString::new(
                     "nonce cleanup test password".into(),
                 );
@@ -2025,7 +2057,7 @@ mod tests {
             }));
             let observed = observation.clone();
             let rpc = chain::tests::rpc_fixture(config, move |request| {
-                let state = observed.lock().unwrap();
+                let state = lock(&observed);
                 let block = |number: u64| json!({"number":format!("0x{number:x}"),
                     "hash":format!("0x{}","55".repeat(32)),
                     "timestamp":format!("0x{:x}",super::super::now()),
@@ -2157,11 +2189,7 @@ mod tests {
                     cap,
                     (&claim.key(), &serde_json::to_vec(&claim)?),
                     |intent, nonce| {
-                        delivery.wallet.lock().unwrap().sign_transaction(
-                            rpc.chain.config(),
-                            intent,
-                            nonce,
-                        )
+                        lock(&delivery.wallet).sign_transaction(rpc.chain.config(), intent, nonce)
                     },
                 )
             })?;
@@ -2199,10 +2227,7 @@ mod tests {
                 .with_store(|store| store.publication_recoveries(&self.original.intent.id))
         }
         fn sent(&self) -> Vec<String> {
-            self.rpc
-                .requests
-                .lock()
-                .unwrap()
+            lock(&self.rpc.requests)
                 .iter()
                 .filter(|request| request["method"] == "eth_sendRawTransaction")
                 .map(|request| request["params"][0].as_str().unwrap().to_owned())
@@ -2227,7 +2252,7 @@ mod tests {
     -> Result<()> {
         let fixture = NonceFixture::new(true, true).await?;
         {
-            let mut state = fixture.observation.lock().unwrap();
+            let mut state = lock(&fixture.observation);
             state.wrong_block_number = true;
             state
                 .receipts
@@ -2247,13 +2272,13 @@ mod tests {
             .delivery
             .with_store(|store| store.transaction(&fixture.original.intent.id))?;
         assert_eq!(original, fixture.original);
-        fixture.observation.lock().unwrap().wrong_block_number = false;
+        lock(&fixture.observation).wrong_block_number = false;
         let (terminal, _) = fixture.step(true).await?;
         assert_eq!(
             terminal.unwrap().status(),
             Some(&nonce_receipt_status(true))
         );
-        fixture.observation.lock().unwrap().receipts.clear();
+        lock(&fixture.observation).receipts.clear();
         let (terminal, risk) = fixture.step(true).await?;
         assert!(terminal.is_none());
         assert!(risk.unwrap().contains("canonical nonce outcome"));
@@ -2296,7 +2321,7 @@ mod tests {
                 fixture.original.intent
             );
             {
-                let mut state = fixture.observation.lock().unwrap();
+                let mut state = lock(&fixture.observation);
                 state
                     .receipts
                     .insert(recoveries[0].tx_hash().unwrap().to_owned(), (disclosed, 10));
@@ -2325,9 +2350,9 @@ mod tests {
     #[tokio::test]
     async fn nonce_cleanup_pauses_for_locked_revoked_unknown_and_over_budget_fees() -> Result<()> {
         let fixture = NonceFixture::new(true, false).await?;
-        fixture.delivery.wallet.lock().unwrap().lock();
+        lock(&fixture.delivery.wallet).lock();
         assert!(fixture.step(true).await?.1.unwrap().contains("unlocked"));
-        fixture.delivery.wallet.lock().unwrap().unlock(
+        lock(&fixture.delivery.wallet).unlock(
             &vibeface_control::maintenance::SecretString::new("nonce cleanup test password".into()),
         )?;
         let settings = fixture.delivery.config();
@@ -2344,24 +2369,24 @@ mod tests {
         );
         fixture.delivery.configure_local(settings)?;
         assert!(matches!(
-            fixture.delivery.wallet.lock().unwrap().status(),
+            lock(&fixture.delivery.wallet).status(),
             WalletStatus::Locked { .. }
         ));
         assert!(matches!(
-            fixture.delivery.wallet.lock().unwrap().unlock(
+            lock(&fixture.delivery.wallet).unlock(
                 &vibeface_control::maintenance::SecretString::new("nonce cleanup test password".into()),
             )?,
             WalletStatus::Unlocked { address } if address == fixture.claim.terms.payee
         ));
         {
-            let mut state = fixture.observation.lock().unwrap();
+            let mut state = lock(&fixture.observation);
             state.latest = 8;
             state.pending = 8;
         }
         let nonce_risk = fixture.step(true).await?.1.unwrap();
         assert!(nonce_risk.contains("canonical nonce"), "{nonce_risk}");
         {
-            let mut state = fixture.observation.lock().unwrap();
+            let mut state = lock(&fixture.observation);
             state.latest = 7;
             state.pending = 7;
             state.base_fee = 200_000_000_000;
@@ -2374,10 +2399,10 @@ mod tests {
                 .unwrap()
                 .contains("reserved gas cost")
         );
-        fixture.observation.lock().unwrap().base_fee = 1;
-        fixture.observation.lock().unwrap().balance = 0;
+        lock(&fixture.observation).base_fee = 1;
+        lock(&fixture.observation).balance = 0;
         assert!(fixture.step(true).await?.1.unwrap().contains("gas balance"));
-        fixture.observation.lock().unwrap().broken = true;
+        lock(&fixture.observation).broken = true;
         assert!(fixture.step(true).await.is_err());
         assert!(fixture.recoveries()?.is_empty());
         assert!(fixture.sent().is_empty());
@@ -2394,7 +2419,7 @@ mod tests {
         fixture.delivery = Delivery::open(&fixture.dir, identity)?;
         assert!(fixture.step(true).await?.1.unwrap().contains("unlocked"));
         assert_eq!(fixture.sent().len(), 1);
-        fixture.delivery.wallet.lock().unwrap().unlock(
+        lock(&fixture.delivery.wallet).unlock(
             &vibeface_control::maintenance::SecretString::new("nonce cleanup test password".into()),
         )?;
         fixture.step(true).await?;
@@ -2404,7 +2429,7 @@ mod tests {
             vec![first.signed().unwrap().raw_tx.clone(); 2]
         );
         {
-            let mut state = fixture.observation.lock().unwrap();
+            let mut state = lock(&fixture.observation);
             state
                 .receipts
                 .insert(first.tx_hash().unwrap().to_owned(), (false, 10));
@@ -2442,7 +2467,7 @@ mod tests {
                 &group(&fixture.claim.terms.budget_id),
                 &fixture.claim.terms.gas_cap,
                 |intent, nonce| {
-                    fixture.delivery.wallet.lock().unwrap().sign_transaction(
+                    lock(&fixture.delivery.wallet).sign_transaction(
                         fixture.rpc.chain.config(),
                         intent,
                         nonce,
@@ -2455,7 +2480,7 @@ mod tests {
             let fixture = NonceFixture::new(true, true).await?;
             fixture.step(true).await?;
             {
-                let mut state = fixture.observation.lock().unwrap();
+                let mut state = lock(&fixture.observation);
                 state.receipts.insert(
                     fixture.original.tx_hash().unwrap().to_owned(),
                     (success, 10),
@@ -2478,7 +2503,7 @@ mod tests {
     -> Result<()> {
         let fixture = NonceFixture::new(true, true).await?;
         {
-            let mut state = fixture.observation.lock().unwrap();
+            let mut state = lock(&fixture.observation);
             state.known.push(fixture.original.clone());
             state.pending = 8;
             state.base_fee = 10_000_000_000;
@@ -2486,7 +2511,7 @@ mod tests {
         fixture.step(true).await?;
         let first = fixture.recoveries()?.remove(0);
         {
-            let mut state = fixture.observation.lock().unwrap();
+            let mut state = lock(&fixture.observation);
             state.known.push(first.clone());
             state.base_fee = 25_000_000_000;
         }
@@ -2600,7 +2625,7 @@ mod tests {
                 quote: None,
             }));
             {
-                let mut probe = observation.lock().unwrap().clone();
+                let mut probe = lock(&observation).clone();
                 let original_tip = probe.tip(0);
                 let original = probe.block(original_tip, now);
                 let tip = probe.tip(3);
@@ -2631,7 +2656,7 @@ mod tests {
             )))?;
             let rpc = chain::tests::rpc_fixture(config, move |request| {
                 let (state, tip) = {
-                    let mut state = observed.lock().unwrap();
+                    let mut state = lock(&observed);
                     let tip = state.tip(clock.elapsed().as_secs());
                     (state.clone(), tip)
                 };
@@ -2657,7 +2682,7 @@ mod tests {
                         state.block(number, now)
                     }
                     "eth_getTransactionReceipt" => {
-                        if state.current_reorg { observed.lock().unwrap().current_hash_changed = !state.current_hash_changed; }
+                        if state.current_reorg { lock(&observed).current_hash_changed = !state.current_hash_changed; }
                         if state.broken { return json!(false); }
                         if state.missing { return Value::Null; }
                         let block = state.block(if state.shallow {tip} else if state.moved_receipt {19} else {9}, now);
@@ -2963,7 +2988,7 @@ mod tests {
                 assert_eq!(old.nonce, new.nonce);
                 assert_eq!(old.signed(), new.signed());
             }
-            let requests = self.rpc.requests.lock().unwrap();
+            let requests = lock(&self.rpc.requests);
             assert!(requests.iter().all(|request| !matches!(
                 request["method"].as_str(),
                 Some("eth_sendRawTransaction" | "eth_estimateGas" | "debug_traceCall")
@@ -2983,10 +3008,7 @@ mod tests {
                 )
             );
             assert!(
-                self.rpc
-                    .requests
-                    .lock()
-                    .unwrap()
+                lock(&self.rpc.requests)
                     .iter()
                     .any(|request| request["method"] == "eth_call"
                         && request["params"][0]["data"] == getter),
@@ -3029,7 +3051,7 @@ mod tests {
         let mut seal = vec![0; 260];
         seal[..4].copy_from_slice(&[0x73, 0xc4, 0x57, 0xba]);
         for valid in [Some(false), None] {
-            fixture.observation.lock().unwrap().hold_valid = valid;
+            lock(&fixture.observation).hold_valid = valid;
             assert!(
                 fixture
                     .delivery
@@ -3044,7 +3066,7 @@ mod tests {
                     .is_none()
             );
         }
-        fixture.observation.lock().unwrap().hold_valid = Some(true);
+        lock(&fixture.observation).hold_valid = Some(true);
         for index in [1, 0, 0] {
             fixture
                 .delivery
@@ -3172,7 +3194,7 @@ mod tests {
                     .to_string()
                     .contains("unlock the local delivery wallet")
             });
-        fixture.observation.lock().unwrap().phases = [1, 1];
+        lock(&fixture.observation).phases = [1, 1];
         fixture.delivery.flush_budget_holds(&id).await?;
         let claims = fixture.delivery.claims()?;
         let published = claims.iter().any(|claim| {
@@ -3222,7 +3244,7 @@ mod tests {
         node.delivery = fixture.delivery;
         let passphrase = SecretString::new("synthetic quote regression wallet".into());
         let wallet = {
-            let mut wallet = node.delivery.wallet.lock().unwrap();
+            let mut wallet = lock(&node.delivery.wallet);
             wallet.create(&passphrase)?;
             wallet.unlock(&passphrase)?;
             wallet.address()?
@@ -3290,8 +3312,7 @@ mod tests {
         };
         let own = "91".repeat(32);
         let (order, binding) = quoted(terms.clone())?;
-        fixture.observation.lock().unwrap().quote =
-            Some((budget_terms(&own, &terms), binding.clone()));
+        lock(&fixture.observation).quote = Some((budget_terms(&own, &terms), binding.clone()));
         let remote = hex::encode(terms.source_peer);
         let result = node
             .delivery
@@ -3339,8 +3360,7 @@ mod tests {
             .verifying_key()
             .to_bytes();
         let (order, binding) = quoted(terms.clone())?;
-        fixture.observation.lock().unwrap().quote =
-            Some((budget_terms(&foreign, &terms), binding.clone()));
+        lock(&fixture.observation).quote = Some((budget_terms(&foreign, &terms), binding.clone()));
         let error = node
             .delivery
             .handle_service(
@@ -3440,7 +3460,7 @@ mod tests {
             let mut fixture = PublicationFixture::new([3, 3]).await?;
             let local_clock = fixture.local_clock();
             {
-                let mut observed = fixture.observation.lock().unwrap();
+                let mut observed = lock(&fixture.observation);
                 observed.receipt_status = u64::from(outcome == "confirmed");
                 observed.missing = outcome == "unknown";
             }
@@ -3467,11 +3487,7 @@ mod tests {
                 outcome
             );
             assert!(
-                fixture
-                    .rpc
-                    .requests
-                    .lock()
-                    .unwrap()
+                lock(&fixture.rpc.requests)
                     .iter()
                     .any(|request| request["method"] == "eth_getTransactionReceipt")
             );
@@ -3489,7 +3505,7 @@ mod tests {
             let mut fixture = PublicationFixture::new(phases).await?;
             let local_clock = fixture.local_clock();
             {
-                let mut observed = fixture.observation.lock().unwrap();
+                let mut observed = lock(&fixture.observation);
                 observed.refunded_bonus = refunded_bonus;
                 observed.receipt_status = receipt_status;
             }
@@ -3562,7 +3578,7 @@ mod tests {
             for history in ["unknown", "reorg", "held"] {
                 fixture.claims[0].state = final_state.clone();
                 {
-                    let mut observed = fixture.observation.lock().unwrap();
+                    let mut observed = lock(&fixture.observation);
                     observed.missing = history == "unknown";
                     observed.reorged = history == "reorg";
                     observed.phases = if history == "held" { [1, 4] } else { phases };
@@ -3625,7 +3641,7 @@ mod tests {
                 }
             };
             {
-                let mut observed = fixture.observation.lock().unwrap();
+                let mut observed = lock(&fixture.observation);
                 observed.refunded_bonus = true;
                 observed.receipt_status = 1;
             }
@@ -3715,7 +3731,7 @@ mod tests {
             let local_clock = fixture.local_clock();
             fixture.age_candidates()?;
             {
-                let mut observed = fixture.observation.lock().unwrap();
+                let mut observed = lock(&fixture.observation);
                 match case {
                     "unknown" => observed.missing = true,
                     "shallow" => observed.shallow = true,

@@ -1,7 +1,5 @@
 //! JSON adapters and the single WASM export implementation of the membership API.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
-
 use super::projection::Epoch;
 use super::{
     AuthorizationView, Directory, Genesis, GovernanceAction, GovernanceEvent, Member, NetworkState,
@@ -89,6 +87,7 @@ pub fn verify_membership(
             "identity payload too large"
         );
         let now = now.map_or_else(now_ms, |now| now as u64);
+        #[allow(clippy::disallowed_methods)]
         if let Ok(mut cache) = VERIFY_CACHE.lock()
             && let Some(position) = cache.iter().position(|entry| {
                 entry.expected_network == expected_network
@@ -121,6 +120,7 @@ pub fn verify_membership(
         let view = Arc::new(view);
         let epochs = Arc::new(epochs);
         let entry_bytes = expected_network.len() + state_json.len() + view_json.len();
+        #[allow(clippy::disallowed_methods)]
         if entry_bytes <= VERIFY_CACHE_MAX_BYTES
             && let Ok(mut cache) = VERIFY_CACHE.lock()
         {

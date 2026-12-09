@@ -1,7 +1,7 @@
 //! Drives the work state machine from what the providers report and read back. Provider signals
 //! go through `Store::apply_work_signal`, so the journal, the DAG and the UI agree.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::agent_tools::ExecutionProviderRequest;
 use super::execution_directory::{CanonicalExecutionPath, DirectoryAuthorizationError};
@@ -1173,7 +1173,7 @@ impl Runtime {
     /// up to a minute. Taking the turn first keeps two attempts from running at once.
     fn stop_attempt_due(&self, work_id: &str) -> bool {
         let at = now_ms();
-        let mut retries = self.stop_retries.lock().expect("stop retries");
+        let mut retries = lock(&self.stop_retries);
         let (attempts, next) = retries.entry(work_id.to_owned()).or_insert((0, at));
         if at < *next {
             return false;
@@ -1205,10 +1205,7 @@ impl Runtime {
                 store.forget_stop_request(&call_work)
             })
             .await?;
-        self.stop_retries
-            .lock()
-            .expect("stop retries")
-            .remove(work_id);
+        lock(&self.stop_retries).remove(work_id);
         Ok(())
     }
 
@@ -1222,10 +1219,7 @@ impl Runtime {
     ) -> Result<WorkRecord> {
         let work_id = record.work_id.as_str();
         self.work_executor(record)?.interrupt(record).await?;
-        self.stop_retries
-            .lock()
-            .expect("stop retries")
-            .remove(work_id);
+        lock(&self.stop_retries).remove(work_id);
         let call_work = work_id.to_owned();
         self.store
             .call("work.interrupt_deadline", move |store| {

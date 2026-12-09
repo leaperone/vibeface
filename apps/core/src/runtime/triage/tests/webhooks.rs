@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::super::test_support::{
     answer, cleanup, external_work_thread_fact, turn, unanswered, with_agent, with_node,
@@ -247,7 +247,7 @@ async fn events_dedupe_and_questions_go_once_to_the_owner_and_signed_webhooks() 
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 node.deliver_webhooks().await?;
-                let count = received.lock().unwrap().len();
+                let count = lock(received).len();
                 if count >= expected {
                     return Ok::<_, anyhow::Error>(());
                 }
@@ -272,7 +272,7 @@ async fn events_dedupe_and_questions_go_once_to_the_owner_and_signed_webhooks() 
             axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
                 let sink = sink.clone();
                 async move {
-                    sink.lock().unwrap().push((headers, body));
+                    lock(&sink).push((headers, body));
                     axum::http::StatusCode::ACCEPTED
                 }
             }),
@@ -334,14 +334,14 @@ async fn events_dedupe_and_questions_go_once_to_the_owner_and_signed_webhooks() 
 
         deliver_until(&node, &received, 1).await?;
         node.deliver_webhooks().await?;
-        assert_eq!(received.lock().unwrap().len(), 1, "the question is delivered once before its answer");
+        assert_eq!(lock(&received).len(), 1, "the question is delivered once before its answer");
         let question = raised["question_id"].as_str().unwrap();
         assert_eq!(answer(&node, question, "修").await?, "answered");
         node.send_answered().await?;
         node.send_answered().await?;
         deliver_until(&node, &received, 2).await?;
         node.deliver_webhooks().await?;
-        let received = received.lock().unwrap().clone();
+        let received = lock(&received).clone();
         assert_eq!(received.len(), 2, "the question and its answer, once each");
         let (headers, body) = &received[0];
         let timestamp: i64 = headers["x-vibeface-timestamp"].to_str()?.parse()?;
@@ -379,7 +379,7 @@ async fn events_dedupe_and_questions_go_once_to_the_owner_and_signed_webhooks() 
         node.send_answered().await?;
         deliver_until(&node, &log, 3).await?;
         node.deliver_webhooks().await?;
-        let received = log.lock().unwrap().clone();
+        let received = lock(&log).clone();
         assert_eq!(received.len(), 3, "the winning answer follows once");
         let corrected: Value = serde_json::from_str(&received[2].1)?;
         assert_eq!((corrected["event_id"].clone(), corrected["text"].clone()),

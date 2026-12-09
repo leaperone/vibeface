@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::super::test_support::{
     create_input_bot, finish_nodes, first_sync, node, posted, ready_member_rpc, stop_nodes,
@@ -121,9 +121,7 @@ async fn missing_dependencies_do_not_block_another_scope_on_the_same_peer() -> R
             .is_empty()
         );
         for (node, peer) in [(&a, &owner_id), (&r, &sender_id)] {
-            node.sync_peers
-                .lock()
-                .expect("sync peers")
+            lock(&node.sync_peers)
                 .entry(peer.clone())
                 .or_default()
                 .running = true;

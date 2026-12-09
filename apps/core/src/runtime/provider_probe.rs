@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::{
     Runtime,
@@ -89,10 +89,7 @@ impl Runtime {
     pub(crate) fn invalidate_claude_auth_cache(&self) {
         self.claude_auth_cache_gen
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        *self
-            .claude_auth_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *lock(&self.claude_auth_cache) = None;
     }
 
     fn cached_claude_login_hit(
@@ -100,12 +97,7 @@ impl Runtime {
         bin: &std::path::Path,
         env: &BTreeMap<String, String>,
     ) -> bool {
-        let Some(entry) = self
-            .claude_auth_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        else {
+        let Some(entry) = lock(&self.claude_auth_cache).clone() else {
             return false;
         };
         entry.bin == bin && entry.input_env == *env && std::time::Instant::now() < entry.expires_at
@@ -133,10 +125,7 @@ impl Runtime {
             .load(std::sync::atomic::Ordering::Acquire);
         match self.prepare_claude_login(bin, env.clone()).await {
             Ok(prepared_env) => {
-                let mut cache = self
-                    .claude_auth_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut cache = lock(&self.claude_auth_cache);
                 if self
                     .claude_auth_cache_gen
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -201,10 +190,7 @@ impl Runtime {
 
     fn cached_probe(&self, provider: Provider, local: &providers::Local) -> ProviderProbe {
         let input = self.probe_input(provider, local);
-        let mut cache = self
-            .provider_probes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = lock(&self.provider_probes);
         let entry = cache
             .entry(provider)
             .or_insert_with(|| CachedProviderProbe {
@@ -389,10 +375,7 @@ impl Runtime {
         }
         probe.checked_at_ms = Some(now_ms());
         if self.probe_input(provider, &self.providers()) == input {
-            let mut cache = self
-                .provider_probes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cache = lock(&self.provider_probes);
             if let Some(entry) = cache.get_mut(&provider)
                 && entry.input == input
                 && entry.probe.config_id == probe.config_id
@@ -1080,7 +1063,7 @@ mod tests {
                 ),
             ]),
         )?;
-        *node.providers.lock().unwrap() = original.clone();
+        *lock(&node.providers) = original.clone();
         let first = node.provider_probe_snapshot(provider).await;
         let result = async {
             let pending = node.probe_provider(provider);
@@ -1183,13 +1166,11 @@ mod tests {
         )?;
         let generation = node.provider_generation(provider, &local)?;
         let first = node.cached_probe(provider, &local);
-        node.provider_probes.lock().unwrap().clear();
+        lock(&node.provider_probes).clear();
         let restarted = node.cached_probe(provider, &local);
         assert_ne!(first.config_id, restarted.config_id);
         assert_eq!(node.provider_generation(provider, &local)?, generation);
-        node.provider_probes
-            .lock()
-            .unwrap()
+        lock(&node.provider_probes)
             .get_mut(&provider)
             .unwrap()
             .input
@@ -1303,7 +1284,7 @@ exit 1
                 ("ANTHROPIC_API_KEY".into(), Some("fixture-secret-a".into())),
             ]),
         )?;
-        *node.providers.lock().unwrap() = original.clone();
+        *lock(&node.providers) = original.clone();
         let generation = node.provider_generation(provider, &original)?;
         let first = node.provider_probe_snapshot(provider).await;
         let running = node.clone();
@@ -1319,10 +1300,10 @@ exit 1
             provider,
             BTreeMap::from([("ANTHROPIC_API_KEY".into(), Some("fixture-secret-b".into()))]),
         )?;
-        *node.providers.lock().unwrap() = changed.clone();
+        *lock(&node.providers) = changed.clone();
         let between = node.provider_probe_snapshot(provider).await;
         assert_ne!(node.provider_generation(provider, &changed)?, generation);
-        *node.providers.lock().unwrap() = original.clone();
+        *lock(&node.providers) = original.clone();
         let current = node.provider_probe_snapshot(provider).await;
         assert_ne!(first.config_id, between.config_id);
         assert_ne!(first.config_id, current.config_id);
@@ -1443,7 +1424,7 @@ fi
                 Some(signed_in.display().to_string()),
             )]),
         )?;
-        *node.providers.lock().unwrap() = local.clone();
+        *lock(&node.providers) = local.clone();
         let env = local.launch_env(Provider::Claude);
         assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
         assert!(
@@ -1629,7 +1610,7 @@ printf '%s\n' '{"loggedIn":true}'
                 Some(calls.display().to_string()),
             )]),
         )?;
-        *node.providers.lock().unwrap() = local.clone();
+        *lock(&node.providers) = local.clone();
         let env = local.launch_env(Provider::Claude);
 
         let _ = node

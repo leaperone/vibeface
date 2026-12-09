@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::{
     Delivery,
@@ -97,7 +97,7 @@ impl Delivery {
             .context("service connection budget exhausted")?;
         let remote = net::device_id(&connection.remote_id());
         let peer_slots = {
-            let mut slots = self.peer_slots.lock().expect("service peer slots");
+            let mut slots = lock(&self.peer_slots);
             slots.retain(|_, slot| slot.strong_count() > 0);
             match slots.get(&remote).and_then(std::sync::Weak::upgrade) {
                 Some(slot) => slot,

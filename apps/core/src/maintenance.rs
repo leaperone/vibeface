@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use crate::runtime::Runtime;
 use anyhow::{Context, Result, ensure};
@@ -79,7 +79,7 @@ impl Gate {
         }
     }
     pub fn enter(self: &Arc<Self>) -> Result<WorkGuard> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(&self.state);
         if state.mode != Mode::Open {
             return Err(Busy("maintenance is in progress; retry after the update".into()).into());
         }
@@ -99,7 +99,7 @@ impl Gate {
         }
     }
     fn acquire(self: &Arc<Self>, pending: Option<PathBuf>) -> Result<MaintenanceGuard> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(&self.state);
         if state.mode != Mode::Open || state.active != 0 {
             return Err(Busy("active work or another maintenance request".into()).into());
         }
@@ -117,7 +117,7 @@ impl Gate {
         pending: &Path,
         sync: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(&self.state);
         ensure!(
             state.mode != Mode::Maintenance,
             "another maintenance lease is active"
@@ -148,11 +148,7 @@ impl Gate {
 }
 impl Drop for WorkGuard {
     fn drop(&mut self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active -= 1;
+        lock(&self.0.state).active -= 1;
     }
 }
 impl Drop for MaintenanceGuard {
@@ -161,11 +157,7 @@ impl Drop for MaintenanceGuard {
             .pending
             .as_ref()
             .is_some_and(|path| path.try_exists().unwrap_or(true));
-        self.gate
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mode = if pending {
+        lock(&self.gate.state).mode = if pending {
             Mode::PendingActivation
         } else {
             Mode::Open
@@ -1079,7 +1071,7 @@ mod tests {
             drop(lease);
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
-                    if node.maintenance.state.lock().unwrap().mode == Mode::PendingActivation {
+                    if lock(&node.maintenance.state).mode == Mode::PendingActivation {
                         break;
                     }
                     tokio::task::yield_now().await;

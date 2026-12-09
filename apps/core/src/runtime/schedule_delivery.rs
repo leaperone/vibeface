@@ -1,6 +1,7 @@
 //! A message for another owner waits in the outbox until `peers` delivers it.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+#[cfg(test)]
+use vibeface_protocol::lock;
 
 use super::*;
 use crate::clock::now_ms;
@@ -2200,7 +2201,7 @@ mod tests {
             let (healthy, _) = claim_reply(&node, &admin, "healthy", "healthy-reply", crate::scheduler::boot_id()).await?;
             let root = directory.join("workspace");
             std::fs::create_dir(&root)?;
-            node.settings.lock().unwrap().roots = vec![directory.clone(), root.clone()];
+            lock(&node.settings).roots = vec![directory.clone(), root.clone()];
             let signed = signed_main_input(&admin, &network, "c", "z-main-input", "main input", vec![], 1)?;
             let input = json!({"conversation_id":"c","message_id":"z-main-input",
                 "target":{"kind":"bot_main","bot_id":"c"},"intent":"continue","sequence":1,
@@ -2342,10 +2343,10 @@ mod tests {
             let (node, admin, directory) = node().await?;
             let result = async {
                 {
-                    let mut settings = node.settings.lock().unwrap();
+                    let mut settings = lock(&node.settings);
                     settings.roots = vec![directory.clone()];
                     settings.manager = Some(manager_settings(Provider::Pi, directory.clone(), "fixture".into()));
-                    let mut providers = node.providers.lock().unwrap();
+                    let mut providers = lock(&node.providers);
                     providers.switches.execution = [Provider::Pi].into();
                     let binary = if case == "needs_setup" { directory.join("missing-pi") } else {
                         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -2377,7 +2378,7 @@ mod tests {
                 let claimed = Arc::new(tokio::sync::Notify::new());
                 let resume = Arc::new(tokio::sync::Notify::new());
                 if case == "registration" {
-                    *node.claim_to_start_barrier.lock().unwrap() = Some((claimed.clone(), resume.clone()));
+                    *lock(&node.claim_to_start_barrier) = Some((claimed.clone(), resume.clone()));
                 }
                 let (running_node, running_network, running_id) = (node.clone(), network.clone(), work_id.clone());
                 let running = tokio::spawn(async move {
@@ -2430,7 +2431,7 @@ mod tests {
         for case in ["runtime", "runtime_and_finish", "failure_record"] {
             let (node, admin, directory) = node().await?;
             let result = async {
-                node.settings.lock().unwrap().manager = Some(manager_settings(Provider::Codex, directory.clone(), "fixture".into()));
+                lock(&node.settings).manager = Some(manager_settings(Provider::Codex, directory.clone(), "fixture".into()));
                 node.tool_url.set("http://127.0.0.1:1".into()).unwrap();
                 bot(&node, &admin, "c", "Preparation", &[]).await?;
                 let network = node.network_id().await?;
@@ -2489,7 +2490,7 @@ mod tests {
                     Ok(())
                     }).await?;
                 }
-                node.settings.lock().unwrap().manager = None;
+                lock(&node.settings).manager = None;
                 node.schedule_tick().await?;
                 if case != "runtime" {
                     let identity = node.identity.clone();
@@ -2928,10 +2929,10 @@ mod tests {
         let (node, admin, directory) = node().await?;
         let result = async {
             {
-                let mut settings = node.settings.lock().unwrap();
+                let mut settings = lock(&node.settings);
                 settings.manager =
                     Some(manager_settings(Provider::Pi, directory.clone(), "fixture".into()));
-                let mut providers = node.providers.lock().unwrap();
+                let mut providers = lock(&node.providers);
                 providers.switches.execution = [Provider::Pi].into();
                 providers.bins.insert(
                     Provider::Pi,

@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 pub mod budget;
 pub mod budget_codec;
@@ -238,7 +238,7 @@ impl Delivery {
         })
     }
     pub fn config(&self) -> DeliveryConfig {
-        let settings = self.settings.lock().expect("delivery settings");
+        let settings = lock(&self.settings);
         let mut config = settings.config.clone().unwrap_or_default();
         // An unavailable capability never authorizes work. The original settings stay on disk.
         if matches!(
@@ -250,11 +250,7 @@ impl Delivery {
         config
     }
     pub fn availability(&self) -> DeliveryAvailability {
-        self.settings
-            .lock()
-            .expect("delivery settings")
-            .availability
-            .clone()
+        lock(&self.settings).availability.clone()
     }
     fn ensure_available(&self) -> Result<()> {
         if let DeliveryAvailability::Unavailable { reason } = self.availability() {
@@ -277,7 +273,7 @@ impl Delivery {
         let Some(runtime) = self.runtime.get().cloned() else {
             return;
         };
-        let mut executor_slot = self.executor.lock().expect("delivery executor");
+        let mut executor_slot = lock(&self.executor);
         if executor_slot.is_some() {
             return;
         }
@@ -321,10 +317,7 @@ impl Delivery {
                 }
             }
         });
-        *self
-            .publication_executor
-            .lock()
-            .expect("publication executor") = Some(publisher);
+        *lock(&self.publication_executor) = Some(publisher);
         let executor = tokio::spawn(async move {
             loop {
                 let Some(node) = runtime.upgrade() else {
@@ -457,16 +450,12 @@ impl Delivery {
         Ok(())
     }
     pub(crate) async fn shutdown(&self) {
-        let publisher = self
-            .publication_executor
-            .lock()
-            .expect("publication executor")
-            .take();
+        let publisher = lock(&self.publication_executor).take();
         if let Some(publisher) = publisher {
             publisher.abort();
             let _ = publisher.await;
         }
-        let executor = self.executor.lock().expect("delivery executor").take();
+        let executor = lock(&self.executor).take();
         if let Some(executor) = executor {
             executor.abort();
             let _ = executor.await;
@@ -577,7 +566,7 @@ impl Delivery {
     pub fn with_store<T>(&self, run: impl FnOnce(&mut ServiceStore) -> Result<T>) -> Result<T> {
         self.ensure_available()?;
         let config = self.config();
-        let mut store = self.store.lock().expect("delivery store");
+        let mut store = lock(&self.store);
         if store.is_none() {
             ensure!(
                 config.enabled || self.data_dir.join("delivery/service.sqlite3").exists(),
@@ -597,7 +586,7 @@ impl Delivery {
             config.validate()?;
         }
         // Enabling paid delivery loads its independent wallet, never a replacement wallet.
-        let mut wallet = self.wallet.lock().expect("delivery wallet");
+        let mut wallet = lock(&self.wallet);
         if config.enabled && config.paid_enabled && wallet.is_deferred() {
             *wallet = wallet::Wallet::open(self.data_dir.join("delivery-wallet.json"))?;
         }
@@ -605,7 +594,7 @@ impl Delivery {
             wallet.lock();
         }
         drop(wallet);
-        let mut store = self.store.lock().expect("delivery store");
+        let mut store = lock(&self.store);
         if config.enabled
             && let Some(store) = store.as_ref()
         {
@@ -625,7 +614,7 @@ impl Delivery {
         } else {
             DeliveryAvailability::Disabled
         };
-        *self.settings.lock().expect("delivery settings") = DeliverySettings {
+        *lock(&self.settings) = DeliverySettings {
             config: Some(config),
             availability,
         };
@@ -650,8 +639,7 @@ impl Delivery {
         } else {
             Value::Null
         };
-        let mut wallet =
-            serde_json::to_value(self.wallet.lock().expect("delivery wallet").status())?;
+        let mut wallet = serde_json::to_value(lock(&self.wallet).status())?;
         if wallet.get("address").is_none() {
             wallet["address"] = Value::Null;
         }
@@ -979,7 +967,7 @@ impl Delivery {
                 );
                 ensure!(
                     matches!(
-                        self.wallet.lock().expect("delivery wallet").status(),
+                        lock(&self.wallet).status(),
                         wallet::WalletStatus::Unlocked { .. }
                     ),
                     "unlock the local wallet before confirming the batch"
@@ -1044,7 +1032,7 @@ impl Delivery {
                 order.authorized_by = Some(device.into());
                 ensure!(
                     matches!(
-                        self.wallet.lock().expect("delivery wallet").status(),
+                        lock(&self.wallet).status(),
                         wallet::WalletStatus::Unlocked { .. }
                     ),
                     "unlock the independent delivery wallet locally before confirming payment"
@@ -1335,7 +1323,7 @@ mod isolation_tests {
         std::fs::create_dir(dir.join("delivery-wallet.json"))?;
         let delivery = Delivery::open(&dir, LocalIdentity::generate())?;
         assert_eq!(delivery.availability(), DeliveryAvailability::Disabled);
-        assert!(delivery.wallet.lock().unwrap().is_deferred());
+        assert!(lock(&delivery.wallet).is_deferred());
         // Running without a Tokio runtime also proves attach did not try to spawn a task.
         delivery.attach(Weak::new())?;
         let status = delivery.status()?;
@@ -1529,7 +1517,7 @@ mod isolation_tests {
             enabled: true,
             ..Default::default()
         })?;
-        assert!(delivery.wallet.lock().unwrap().is_deferred());
+        assert!(lock(&delivery.wallet).is_deferred());
         delivery.configure_local(DeliveryConfig {
             enabled: true,
             paid_enabled: true,
@@ -1569,7 +1557,7 @@ mod tests {
         let delivery = Delivery::open(&dir, LocalIdentity::generate())?;
         assert_eq!(delivery.mesh_role(), None);
         let chain = chain::tests::config();
-        *delivery.settings.lock().unwrap() = DeliverySettings {
+        *lock(&delivery.settings) = DeliverySettings {
             config: Some(DeliveryConfig {
                 enabled: true,
                 paid_enabled: true,
@@ -1587,10 +1575,7 @@ mod tests {
                 offer: None,
             })
         );
-        delivery
-            .settings
-            .lock()
-            .unwrap()
+        lock(&delivery.settings)
             .config
             .as_mut()
             .unwrap()
@@ -1608,19 +1593,13 @@ mod tests {
             watchdog_seconds: 0,
             ..policy.clone()
         };
-        delivery
-            .settings
-            .lock()
-            .unwrap()
+        lock(&delivery.settings)
             .config
             .as_mut()
             .unwrap()
             .publication_policy = Some(invalid_policy);
         assert_eq!(delivery.mesh_role(), None);
-        delivery
-            .settings
-            .lock()
-            .unwrap()
+        lock(&delivery.settings)
             .config
             .as_mut()
             .unwrap()

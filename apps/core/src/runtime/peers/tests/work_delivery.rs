@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::super::test_support::{
     create_input_bot, finish_nodes, node, posted, ready_member_rpc, stop_nodes,
@@ -538,8 +538,8 @@ async fn synced_assignments_run_only_after_explicit_delivery_and_are_admitted_on
                 })
                 .await
         }?;
-        a.settings.lock().unwrap().roots = vec![dir_a.clone()];
-        a.settings.lock().unwrap().manager = Some(manager_settings(
+        lock(&a.settings).roots = vec![dir_a.clone()];
+        lock(&a.settings).manager = Some(manager_settings(
             crate::providers::Provider::Claude,
             dir_a.clone(),
             "test-model".into(),
@@ -812,8 +812,8 @@ async fn a_saved_cancel_prevents_a_delayed_dispatch_and_survives_reload() -> Res
     let (node, dir) = node(&target).await?;
     let result = async {
         node.install_membership(state).await?;
-        node.settings.lock().unwrap().roots = vec![dir.clone()];
-        node.settings.lock().unwrap().manager = Some(manager_settings(
+        lock(&node.settings).roots = vec![dir.clone()];
+        lock(&node.settings).manager = Some(manager_settings(
             crate::providers::Provider::Claude,
             dir.clone(),
             "test-model".into(),
@@ -1067,7 +1067,7 @@ async fn a_saved_cancel_prevents_a_delayed_dispatch_and_survives_reload() -> Res
                 })
                 .await
         }?;
-        node.settings.lock().unwrap().manager = None;
+        lock(&node.settings).manager = None;
         for command_id in [&allowed_command.command_id, &held_stop.command_id] {
             let pending = node
                 .store
@@ -1156,9 +1156,9 @@ async fn accepted_tasks_survive_disabled_or_changed_bot_settings_and_concurrent_
     let network = sender.fixture_network_id()?;
     let (node, dir) = node(&target).await?;
     node.install_membership(state).await?;
-    node.settings.lock().unwrap().roots = vec![dir.clone()];
+    lock(&node.settings).roots = vec![dir.clone()];
     let initial = manager_settings(Provider::Claude, dir.clone(), "first-model".into());
-    node.settings.lock().unwrap().manager = Some(initial.clone());
+    lock(&node.settings).manager = Some(initial.clone());
     {
         let sender = sender.clone();
         let network = network.clone();
@@ -1206,14 +1206,14 @@ async fn accepted_tasks_survive_disabled_or_changed_bot_settings_and_concurrent_
         node.accept_dispatch(&network, spec.clone(), &Value::Null),
     );
     assert_eq!(u8::from(first?.created) + u8::from(second?.created), 1);
-    node.settings.lock().unwrap().manager = None;
+    lock(&node.settings).manager = None;
     assert!(
         !node
             .accept_dispatch(&network, spec.clone(), &Value::Null)
             .await?
             .created
     );
-    node.settings.lock().unwrap().manager = Some(config::ManagerSettings {
+    lock(&node.settings).manager = Some(config::ManagerSettings {
         provider: Provider::Pi,
         model: "changed-model".into(),
         ..initial

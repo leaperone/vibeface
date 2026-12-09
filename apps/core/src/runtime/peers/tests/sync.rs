@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::super::test_support::{
     create_input_bot, finish_nodes, first_sync, node, posted, ready_member_rpc,
@@ -528,7 +528,7 @@ async fn a_network_change_redials_and_syncs_within_ten_seconds() -> Result<()> {
         let stale = b.net()?.connect(&peer, net::SYNC).await?;
         let session = b.net()?.connect(&peer, net::CLIENT).await?;
         let before = {
-            let mut peers = b.sync_peers.lock().expect("sync peers");
+            let mut peers = lock(&b.sync_peers);
             let entry = peers.get_mut(&peer).context("peer state")?;
             entry.failures = 5;
             entry.due = Some(Instant::now() + Duration::from_secs(600));
@@ -542,10 +542,7 @@ async fn a_network_change_redials_and_syncs_within_ten_seconds() -> Result<()> {
         );
         assert!(session.close_reason().is_none(), "the client session stays");
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !b
-                .sync_peers
-                .lock()
-                .expect("sync peers")
+            while !lock(&b.sync_peers)
                 .get(&peer)
                 .is_some_and(|state| state.failures == 0 && state.synced_ms > before)
             {

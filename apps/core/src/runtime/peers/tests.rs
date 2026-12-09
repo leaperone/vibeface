@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::test_support::{create_input_bot, node, pagination_reply, posted, stop_nodes};
 use super::*;
@@ -77,18 +77,8 @@ async fn a_round_left_behind_pulls_again_without_waiting_for_hello() -> Result<(
         let peer = device(&il);
         // Anything that wakes C during its round would also start the next one at once: L's
         // own Hello, or an address record C has not seen. Only C's schedule decides here.
-        l.sync_peers
-            .lock()
-            .expect("sync peers")
-            .entry(device(&ic))
-            .or_default()
-            .running = true;
-        c.sync_peers
-            .lock()
-            .expect("sync peers")
-            .entry(peer.clone())
-            .or_default()
-            .running = true;
+        lock(&l.sync_peers).entry(device(&ic)).or_default().running = true;
+        lock(&c.sync_peers).entry(peer.clone()).or_default().running = true;
         for node in [&l, &c] {
             node.start_network().await?;
         }
@@ -121,20 +111,9 @@ async fn a_round_left_behind_pulls_again_without_waiting_for_hello() -> Result<(
             .call("peers.address_book", move |store| store.address_book())
             .await?;
         c.merge_addresses(&network, records).await?;
-        c.sync_peers
-            .lock()
-            .expect("sync peers")
-            .entry(peer.clone())
-            .or_default()
-            .running = false;
+        lock(&c.sync_peers).entry(peer.clone()).or_default().running = false;
         c.wake_sync(&peer);
-        let synced = || {
-            c.sync_peers
-                .lock()
-                .expect("sync peers")
-                .get(&peer)
-                .and_then(|s| s.synced_ms)
-        };
+        let synced = || lock(&c.sync_peers).get(&peer).and_then(|s| s.synced_ms);
         tokio::time::timeout(Duration::from_secs(300), async {
             while synced().is_none() {
                 tokio::time::sleep(Duration::from_millis(20)).await;

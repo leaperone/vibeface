@@ -2,7 +2,7 @@
 //! while the Node runs; an open relay is announced on the mesh only after a neighbor reached it
 //! from outside. Other Nodes' open relays join the relay map while they rank among the best.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use super::*;
 use crate::clock::now_ms;
@@ -101,7 +101,7 @@ impl Volunteer {
     }
 
     fn set(&self, status: RelayStatus, error: Option<String>, announced: Option<String>) {
-        *self.state.lock().expect("relay state") = State {
+        *lock(&self.state) = State {
             status,
             error,
             announced,
@@ -150,16 +150,12 @@ fn close(network: &mut NetworkConfig) {
 impl Runtime {
     /// The relay settings in effect.
     pub(crate) fn relay_config(&self) -> NetworkConfig {
-        self.volunteer
-            .network
-            .lock()
-            .expect("relay settings")
-            .clone()
+        lock(&self.volunteer.network).clone()
     }
 
     pub(crate) fn relay_settings(&self) -> Result<Value> {
         let network = self.relay_config();
-        let state = self.volunteer.state.lock().expect("relay state");
+        let state = lock(&self.volunteer.state);
         let volunteer = volunteering(&network);
         Ok(json!({
             "volunteer": volunteer,
@@ -283,7 +279,7 @@ impl Runtime {
             .clone_from(&network.relay_blocked);
         config.validate()?;
         config.save(&self.data_dir)?;
-        *self.volunteer.network.lock().expect("relay settings") = network.clone();
+        *lock(&self.volunteer.network) = network.clone();
         Ok(())
     }
 
@@ -378,7 +374,7 @@ impl Runtime {
                 .sign_payload(net::relay::GRANT_DOMAIN, payload)
         })?;
         let now = now_ms() as u64;
-        let mut grants = self.volunteer.grants.lock().expect("relay grants");
+        let mut grants = lock(&self.volunteer.grants);
         let held = grants.entry(issuer.to_owned()).or_default();
         held.retain(|(other, expires)| other != endpoint && *expires > now);
         held.push_back((endpoint.to_owned(), expires_at_ms));
@@ -391,7 +387,7 @@ impl Runtime {
     /// The relay role this Node announces once a neighbor reached its open relay.
     pub(super) fn relay_role(&self) -> Option<Role> {
         let network = self.relay_config();
-        let state = self.volunteer.state.lock().expect("relay state");
+        let state = lock(&self.volunteer.state);
         if !volunteering(&network) || state.status != RelayStatus::Announced {
             return None;
         }
@@ -412,11 +408,7 @@ impl Runtime {
     fn held_grant(&self, token: &str, device: &str) -> Option<(RelayGrant, u64)> {
         let own = self.identity.device_id().ok()?;
         let grant = RelayGrant::open(token, &own, device, now_ms() as u64).ok()?;
-        let listed = self
-            .volunteer
-            .grants
-            .lock()
-            .expect("relay grants")
+        let listed = lock(&self.volunteer.grants)
             .get(&grant.issuer)
             // An older grant for a listed endpoint stays good: the app keeps the one its relay
             // connection opened with until it nears expiry.
@@ -466,7 +458,7 @@ impl Runtime {
             }
         };
         let now = now_ms() as u64;
-        let grants = self.volunteer.grants.lock().expect("relay grants").clone();
+        let grants = lock(&self.volunteer.grants).clone();
         let closed = self.volunteer.usage.close_unheld(|issuer, endpoint| {
             view.as_ref().is_none_or(|view| view.client(issuer).is_ok())
                 && grants.get(issuer).is_some_and(|held| {
@@ -788,11 +780,7 @@ mod tests {
             // connections of grants it still lists unexpired and closes the others.
             let expired = LocalIdentity::generate().device_id()?;
             plain.issue_grant(&stranger, &other_endpoint, GRANT_MAX_BYTES)?;
-            plain
-                .volunteer
-                .grants
-                .lock()
-                .unwrap()
+            lock(&plain.volunteer.grants)
                 .entry(stranger.clone())
                 .or_default()
                 .push_front((expired.clone(), now_ms() as u64 - 1));

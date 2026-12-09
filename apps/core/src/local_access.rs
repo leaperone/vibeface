@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
-
 use crate::clock::now_ms;
 use crate::{config, crypto};
 use anyhow::{Context, Result, ensure};
@@ -108,6 +106,7 @@ impl LocalAccess {
             node_id,
             capability: crate::crypto::random_hex(32),
         };
+        #[allow(clippy::disallowed_methods)]
         let mut state = self
             .state
             .lock()
@@ -122,16 +121,21 @@ impl LocalAccess {
     }
 
     pub fn origin(&self) -> Result<String> {
-        self.state
+        #[allow(clippy::disallowed_methods)]
+        let state = self
+            .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("local access state unavailable"))?
+            .map_err(|_| anyhow::anyhow!("local access state unavailable"))?;
+        state
             .origin
             .clone()
             .context("local access listener is not running")
     }
 
     pub fn enabled(&self) -> bool {
-        self.state.lock().is_ok_and(|state| state.enabled)
+        #[allow(clippy::disallowed_methods)]
+        let state = self.state.lock();
+        state.is_ok_and(|state| state.enabled)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -139,6 +143,7 @@ impl LocalAccess {
     }
 
     pub fn issue(&self, capability: &str, node_id: &str, network_id: &str) -> Result<String> {
+        #[allow(clippy::disallowed_methods)]
         let mut state = self
             .state
             .lock()
@@ -153,13 +158,16 @@ impl LocalAccess {
     }
 
     pub fn is_owner(&self, capability: &str) -> bool {
-        self.state.lock().is_ok_and(|state| {
+        #[allow(clippy::disallowed_methods)]
+        let state = self.state.lock();
+        state.is_ok_and(|state| {
             capability.len() == 64 && crypto::digest(capability.as_bytes()) == state.launcher_hash
         })
     }
 
     #[cfg(test)]
     pub(crate) fn issue_from_local_setup(&self, node_id: &str, network_id: &str) -> Result<String> {
+        #[allow(clippy::disallowed_methods)]
         let mut state = self
             .state
             .lock()
@@ -198,6 +206,7 @@ impl LocalAccess {
         network_id: &str,
         device_id: &str,
     ) -> Result<String> {
+        #[allow(clippy::disallowed_methods)]
         let mut state = self
             .state
             .lock()
@@ -238,6 +247,7 @@ impl LocalAccess {
     }
 
     pub fn session(&self, cookie: &str, node_id: &str, network_id: &str) -> Result<LocalSession> {
+        #[allow(clippy::disallowed_methods)]
         let state = self
             .state
             .lock()
@@ -260,6 +270,7 @@ impl LocalAccess {
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<()> {
+        #[allow(clippy::disallowed_methods)]
         let mut state = self
             .state
             .lock()

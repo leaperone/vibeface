@@ -3,7 +3,7 @@
 //! Both ends prove their device key inside the Noise handshake. Membership is read again for
 //! every request, so a device that joins mid-session gains access and a revoked one loses it.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 use crate::command::{
     self, BusinessCommand, BusinessInput, ClientCommand, ClientInput, ClientName, DeliveryCheck,
@@ -393,7 +393,7 @@ impl Forwards {
     }
 
     fn position(&self, ticket: u64) -> usize {
-        let waiting = self.waiting.lock().expect("forwarding queue");
+        let waiting = lock(&self.waiting);
         waiting
             .iter()
             .position(|held| *held == ticket)
@@ -405,7 +405,7 @@ impl Forwards {
 struct InLine<'a>(&'a Forwards, u64);
 impl Drop for InLine<'_> {
     fn drop(&mut self) {
-        let mut waiting = self.0.waiting.lock().expect("forwarding queue");
+        let mut waiting = lock(&self.0.waiting);
         waiting.retain(|held| *held != self.1);
     }
 }
@@ -475,7 +475,7 @@ async fn forward_slot(
     }
     let ticket = forwards.tickets.fetch_add(1, Ordering::Relaxed);
     let joined = {
-        let mut waiting = forwards.waiting.lock().expect("forwarding queue");
+        let mut waiting = lock(&forwards.waiting);
         let room = waiting.len() < node.config.forwarding.queue;
         if room {
             waiting.push_back(ticket);
@@ -680,7 +680,7 @@ impl Default for JoinLimits {
 
 impl JoinLimits {
     fn for_peer(&self, remote: &str) -> net::StreamLimit {
-        let mut peers = self.peers.lock().expect("join stream limits");
+        let mut peers = lock(&self.peers);
         peers.retain(|_, limit| limit.strong_count() > 0);
         let peer = peers
             .get(remote)
@@ -2554,6 +2554,7 @@ pub(crate) async fn start_node_join(
         Ok(None)
     };
     {
+        #[allow(clippy::disallowed_methods)]
         let mut slot = node
             .node_join
             .lock()
@@ -2576,6 +2577,7 @@ pub(crate) async fn start_node_join(
                 .await
         }?;
     }
+    #[allow(clippy::disallowed_methods)]
     let mut slot = node
         .node_join
         .lock()
@@ -2596,6 +2598,7 @@ pub(crate) async fn start_node_join(
     let (task, registration) = futures_util::future::AbortHandle::new_pair();
     let joining_task = async move {
         let report = |status: NodeJoin| {
+            #[allow(clippy::disallowed_methods)]
             if let Ok(mut slot) = runner.node_join.lock()
                 && let Some(current) = slot.as_mut()
                 && current.link == joining
@@ -2647,6 +2650,7 @@ fn forget_join_for_another_link(dir: &std::path::Path, link: &str) -> Result<()>
 
 /// Reads a terminal-owned join without starting, resuming or clearing it.
 fn terminal_node_join_status(node: &Runtime) -> Result<NodeJoin> {
+    #[allow(clippy::disallowed_methods)]
     let slot = node
         .node_join
         .lock()
@@ -2666,6 +2670,7 @@ fn cancel_node_join(node: &Runtime, session: &Session, params: &Value) -> Result
     } else {
         JoinOwner::Page(text(params, "capability")?.to_owned())
     };
+    #[allow(clippy::disallowed_methods)]
     let slot = node
         .node_join
         .lock()
@@ -3550,10 +3555,7 @@ mod tests {
         impl AccessControl for PrivateRelay {
             async fn on_connect(&self, request: &ClientRequest) -> Access {
                 let token = request.auth_token();
-                self.attempts
-                    .lock()
-                    .expect("relay attempts")
-                    .push((request.endpoint_id(), token.clone()));
+                lock(&self.attempts).push((request.endpoint_id(), token.clone()));
                 let invite_token = net::relay_token(&vibeface_secure::join::invite_hash(&[7; 32]));
                 let allowed = token.is_some_and(|token| {
                     net::same_token(&token, OPERATOR_TOKEN)
@@ -3624,7 +3626,7 @@ mod tests {
                 );
                 assert!(!node.has_membership().await?);
                 let own = net::endpoint_id(&node.identity.device_id()?)?;
-                let attempts = access.attempts.lock().expect("relay attempts");
+                let attempts = lock(&access.attempts);
                 let mut own_attempts = attempts.iter().filter(|(id, _)| *id == own).peekable();
                 assert!(own_attempts.peek().is_some(), "the relay saw the joiner");
                 assert!(
@@ -3878,10 +3880,7 @@ mod tests {
             ));
             let denied_id = net::endpoint_id(&denied.identity.device_id()?)?;
             assert!(
-                access
-                    .attempts
-                    .lock()
-                    .expect("relay attempts")
+                lock(&access.attempts)
                     .iter()
                     .any(|(id, token)| *id == denied_id && token.as_deref() == Some(WRONG_TOKEN)),
                 "the relay received and refused the invalid operator token"
@@ -4958,7 +4957,7 @@ mod tests {
             for method in ["node_join_status", "node_join_cancel"] {
                 assert!(operator_wire_call(&node, method, json!({})).await.is_err());
             }
-            assert!(node.node_join.lock().unwrap().is_none());
+            assert!(lock(&node.node_join).is_none());
             let invalid_link = json!({"link":"invalid fixture ticket"});
             let operator_error = operator_wire_call(&node, "node_join_check", invalid_link.clone())
                 .await
@@ -4976,7 +4975,7 @@ mod tests {
 
             let cancel = Arc::new(tokio::sync::Notify::new());
             let (task, _registration) = futures_util::future::AbortHandle::new_pair();
-            *node.node_join.lock().unwrap() = Some(NodeJoinTask {
+            *lock(&node.node_join) = Some(NodeJoinTask {
                 link: "fixture".into(),
                 owner: JoinOwner::Terminal,
                 status: NodeJoin::Waiting,
@@ -5008,12 +5007,12 @@ mod tests {
                 "cancellation reports the current state until the join task confirms it"
             );
             tokio::time::timeout(Duration::from_secs(1), cancel.notified()).await?;
-            node.node_join.lock().unwrap().as_mut().unwrap().status = NodeJoin::Joined;
+            lock(&node.node_join).as_mut().unwrap().status = NodeJoin::Joined;
             assert_eq!(
                 operator_wire_call(&node, "node_join_cancel", json!({})).await?,
                 json!({"status":"joined"})
             );
-            node.node_join.lock().unwrap().as_mut().unwrap().status = NodeJoin::Failed {
+            lock(&node.node_join).as_mut().unwrap().status = NodeJoin::Failed {
                 reason: "fixture failure".into(),
             };
             for _ in 0..2 {
@@ -5022,7 +5021,7 @@ mod tests {
                     json!({"status":"failed","reason":"fixture failure"})
                 );
             }
-            node.node_join.lock().unwrap().as_mut().unwrap().owner = JoinOwner::Page("page".into());
+            lock(&node.node_join).as_mut().unwrap().owner = JoinOwner::Page("page".into());
             for method in ["node_join_status", "node_join_cancel"] {
                 assert!(operator_wire_call(&node, method, json!({})).await.is_err());
             }
@@ -5132,12 +5131,11 @@ mod tests {
             );
 
             dispatch_wire_fixture(&node, &mut page, "node_join", params.clone()).await?;
-            node.node_join
-                .lock()
-                .map_err(|_| anyhow!("poisoned"))?
-                .as_mut()
-                .context("slot")?
-                .status = NodeJoin::Joined;
+            {
+                #[allow(clippy::disallowed_methods)]
+                let mut slot = node.node_join.lock().map_err(|_| anyhow!("poisoned"))?;
+                slot.as_mut().context("slot")?.status = NodeJoin::Joined;
+            }
             assert_eq!(
                 status(
                     dispatch_wire_fixture(
@@ -5247,14 +5245,7 @@ mod tests {
                 assert_eq!(first.await?, NodeJoin::Waiting);
                 tokio::time::timeout(Duration::from_secs(5), join_observed.notified()).await?;
                 let pending = std::fs::read(dir.join("join.json"))?;
-                let task = node
-                    .node_join
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .context("join")?
-                    .task
-                    .clone();
+                let task = lock(&node.node_join).as_ref().context("join")?.task.clone();
                 let reply = second.await;
                 if owner == JoinOwner::Terminal {
                     assert_eq!(reply?, NodeJoin::Waiting);
@@ -5269,7 +5260,7 @@ mod tests {
                     std::fs::read(dir.join("join.json"))? == pending,
                     "a concurrent request must preserve the original commitment"
                 );
-                let current = node.node_join.lock().unwrap().take().context("join")?;
+                let current = lock(&node.node_join).take().context("join")?;
                 assert!(current.owner == JoinOwner::Terminal);
                 current.task.abort();
                 holder.await??;
@@ -6406,13 +6397,7 @@ mod tests {
                 "target_unreachable",
                 "the waiting session went on to its target"
             );
-            assert!(
-                node.forwards
-                    .waiting
-                    .lock()
-                    .expect("forwarding queue")
-                    .is_empty()
-            );
+            assert!(lock(&node.forwards.waiting).is_empty());
             drop(first);
             open("203.0.113.1")
                 .await

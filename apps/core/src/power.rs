@@ -10,7 +10,7 @@
 //! 2. Full user wake (`pmset -g systemstate` reporting `Graphics` capability) rather than Dark
 //!    Wake / Power Nap, failing closed if the power state cannot be verified.
 
-#![allow(clippy::disallowed_methods)] // TODO: migrate remaining Mutex::lock call sites to vibeface_protocol::lock
+use vibeface_protocol::lock;
 
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
@@ -122,9 +122,7 @@ impl PowerMonitor {
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, PowerState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.state)
     }
 
     /// Awake duration in milliseconds since this Node started, excluding detected sleep/standby.
