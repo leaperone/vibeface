@@ -27,6 +27,11 @@ export function warmReconnect(device: { ready: unknown; phase: string; link: Lin
   return Boolean(ready) && phase === 'reconnecting' && (link.kind === 'connecting' || link.kind === 'offline') && link.attempt <= 1
 }
 
+/** Banner while a live screen's first reconnect still has cached records. */
+export function warmReconnectBanner(queued?: number | null): string {
+  return queued ? `恢复连接中，排队第 ${queued} 位` : '正在恢复连接，显示最近记录'
+}
+
 /** Events that make no sense in the current state leave it unchanged. */
 export function nextLink(link: Link, event: LinkEvent): Link {
   if (event.type === 'revoked') return { kind: 'revoked' }

@@ -9,9 +9,10 @@ import { runtimeLabel } from "@vibeface/client/chat/protocol.ts"
 import { messageOf,providerNames } from "@vibeface/client/lib/node.ts"
 import { changeTitle,formatWhen,scheduleFrequency } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { contextCoverageLabels,contextIndexLabels,contextInvalidation,contextStages,memoryConflictLabel,memoryOrigins,nativeSessionObservation,nodeName,schedulerStatus,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
+import { contextCoverageLabels,contextIndexLabels,contextInvalidation,contextStages,memoryConflictEpochLine,memoryConflictLabel,memoryConflictRecordLine,memoryConflictRevisionLine,memoryOrigins,nativeSessionObservation,nodeName,schedulerStatus,sessionConfigCarryoverCopy,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
 import { memoryBase,memoryResultLabel,memorySaved,memorySyncConflictLabel,type MemoryControls } from "@vibeface/client/workspace/memory.ts"
 import { answerText,heldApproval } from "@vibeface/client/workspace/questions.ts"
+import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
 import { newId } from "@vibeface/client/workspace/storage.ts"
 import type { BotChange,BotRecord,BotSettings,ContextProjection,ConversationPayload,CoordinationCheck,MemoryBase,MemoryControlResult,NodeInfo,Question,WorkRecord } from "@vibeface/client/workspace/types.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
@@ -57,7 +58,7 @@ export function ContextPanel({ bot, data, nodes, connected, onBack, memory }: Co
     </header>
     <HistoryControls key={`${workspace.generation}:${workspace.conversationId}`} workspace={workspace} />
     {data.scheduler?.remote?.memory_conflicts?.length ? <Details label={`负责设备的记忆冲突 · ${data.scheduler.remote.memory_conflicts.length}`}>
-      <ul className="grid gap-2">{data.scheduler.remote.memory_conflicts.map((conflict) => <li key={conflict.history_id} className="grid gap-1"><p>{memoryConflictLabel(conflict.reason)}</p><p className="break-all text-sm">记忆 {conflict.memory_id} · 预期 {conflict.expected_revision || '尚无版本'} · 当前 {conflict.actual_revision || '已移除'}</p></li>)}</ul>
+      <ul className="grid gap-2">{data.scheduler.remote.memory_conflicts.map((conflict) => <li key={conflict.history_id} className="grid gap-1"><p>{memoryConflictLabel(conflict.reason)}</p><p className="break-all text-sm">{memoryConflictRecordLine(conflict)}</p></li>)}</ul>
     </Details> : null}
     <section className="relative overflow-hidden rounded-panel border border-accent/15     p-4 " aria-label="上下文概览">
       <div aria-hidden="true" className="pointer-events-none absolute -end-10 -top-12 size-32 rounded-pill bg-accent/10 blur-2xl" />
@@ -78,7 +79,7 @@ export function ContextPanel({ bot, data, nodes, connected, onBack, memory }: Co
       {!connected || data.scheduler?.remote?.reachable === false ? <p role="status" className="text-sm text-warning">目标状态未知，显示最近的上下文记录。</p> : null}
       {data.scheduler?.context ? <ScopeContextDetails context={data.scheduler.context} /> : <p className="text-sm text-secondary">本轮编译与省略记录尚未提供。</p>}
       {workspace.pendingMessages.filter((item) => item.target.kind === 'bot_main' && item.target.bot_id === bot.bot_id).map((item) => <div key={item.message_id} className="grid gap-2"><p className="line-clamp-2 text-sm">{item.text}</p><WorkspaceInputStatus pending={item} /></div>)}
-      {(data.scheduler?.jobs ?? []).filter((job) => job.receipt).map((job) => <p key={job.trigger} className="break-all text-sm text-secondary">补充 {job.message_id ?? job.trigger} · 执行服务已接受输入{job.receipt?.actual_turn_id ? ` · 实际回合 ${job.receipt.actual_turn_id}` : ' · 回合归属尚未确认'}</p>)}
+      {(data.scheduler?.jobs ?? []).filter((job) => job.receipt).map((job) => <p key={job.trigger} className="break-all text-sm text-secondary">{steeringSupplementReceiptLine({ id: job.message_id ?? job.trigger, actualTurnId: job.receipt?.actual_turn_id })}</p>)}
     </section>
     <Details label="数据来源和边界">
       <ul className="grid gap-2">
@@ -226,7 +227,7 @@ function ContextDetails({ context }: { context: ContextProjection }) {
   return <Details label="本轮上下文详情">
     <p>会话代次 {context.session_generation} · {contextStages[context.stage].label} · {providerLabel(context.provider)}</p>
     {context.invalidation_reason ? <p>{contextInvalidation(context.invalidation_reason)}，本代次使用新的上下文。</p> : null}
-    <p>{context.session_status?.pending_generation ? '配置已更新，当前回合继续使用原配置，下一轮生效。' : '配置变更从下一轮生效，当前回合按启动时的配置继续。'}</p>
+    <p>{sessionConfigCarryoverCopy(Boolean(context.session_status?.pending_generation))}</p>
     <p>以下为本轮编译时因预算省略的数量。省略内容仍保存在共享记录，可按需读取。</p>
     <ul className="grid grid-cols-2 gap-x-3 gap-y-1">{Object.entries(context.coverage).map(([key, count]) => typeof count === 'number' ? <li key={key}>{contextCoverageLabels[key] ?? '其他内容'} · {count}</li> : null)}{Object.entries(context.coverage.bot_indexes_omitted).map(([key, count]) => <li key={`index:${key}`}>{contextIndexLabels[key] ?? '其他索引'} · {count}</li>)}</ul>
     <p className="text-sm">稳定内容 {context.stable_bytes} 字节 · 本轮内容 {context.dynamic_bytes} 字节</p>
@@ -284,7 +285,7 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
       </li>)}</ul>
     </Details> : <p className="text-sm text-secondary">暂无已保存记忆</p>}
     {settings.memory_conflicts?.length ? <Details label={`查看记忆冲突 · ${settings.memory_conflicts.length}`}>
-      <ul className="grid gap-2">{settings.memory_conflicts.map((conflict) => <li key={conflict.history_id} className="grid gap-1"><p>{memoryConflictLabel(conflict.reason)}</p><p className="break-all font-mono text-sm">记忆 {conflict.memory_id} · 数据版本 {conflict.expected_epoch} / {conflict.actual_epoch}</p><p className="break-all font-mono text-sm">预期 {conflict.expected_revision || '尚无版本'} · 当前 {conflict.actual_revision || '已移除'}</p></li>)}</ul>
+      <ul className="grid gap-2">{settings.memory_conflicts.map((conflict) => <li key={conflict.history_id} className="grid gap-1"><p>{memoryConflictLabel(conflict.reason)}</p><p className="break-all font-mono text-sm">{memoryConflictEpochLine(conflict)}</p><p className="break-all font-mono text-sm">{memoryConflictRevisionLine(conflict)}</p></li>)}</ul>
     </Details> : null}
     <Details label={`查看同步冲突 · ${settings.memory_sync_conflicts.items.length}${settings.memory_sync_conflicts.has_more ? '+' : ''}`}>
       <p className="text-sm text-secondary">同步冲突记录共享历史中的其他分支，不代表未保存草稿或本轮待办。</p>

@@ -2,7 +2,7 @@ import type { PendingMessage } from "../chat/types.ts"
 import { providerNames, type ProviderId } from "../lib/node.ts"
 import type { ContextProjection, InputReceipt, WorkspaceAssignment, WorkspaceTask, WorkspaceTaskAction } from "./types.ts"
 
-export function providerDisplayName(provider?: string): string | undefined {
+function providerDisplayName(provider?: string): string | undefined {
   if (!provider) return undefined
   return provider in providerNames ? providerNames[provider as ProviderId] : provider
 }
@@ -165,11 +165,11 @@ export function taskDagNodeSubtitle(input: { botName?: string; deviceName?: stri
 
 type NamedBot = { bot_id: string; name: string }
 
-export function channelCoordinatorLine(coordinatorBotId: string, bots: readonly NamedBot[]): string {
+function channelCoordinatorLine(coordinatorBotId: string, bots: readonly NamedBot[]): string {
   return `默认协调 ${bots.find((bot) => bot.bot_id === coordinatorBotId)?.name ?? "Bot 未加载"}`
 }
 
-export function channelMemberRoster(members: readonly string[], bots: readonly NamedBot[]): string {
+function channelMemberRoster(members: readonly string[], bots: readonly NamedBot[]): string {
   return members.map((id) => bots.find((bot) => bot.bot_id === id)?.name ?? id).join("、")
 }
 
@@ -204,6 +204,29 @@ export const inputReceiptDescriptor = {
   refused: { label: "已拒绝", attention: true, active: false },
   unknown: { label: "补充是否进入当前工作尚未确认", attention: true, active: false },
 } satisfies Record<InputReceipt["stage"], InputStatusDescriptor>
+
+export const deferredInputAlreadySubmitted = "这条输入可能已提交，只能查询当前结果。"
+
+/** A deferred input can still be edited, released, moved or cancelled. */
+export function deferredInputControllable(stage: string | undefined): boolean {
+  return stage === "entry_accepted" || stage === "owner_accepted" || stage === "refused"
+}
+
+export function assertDeferredInputControllable(receipt: unknown): void {
+  if (typeof receipt !== "object" || receipt === null || !("stage" in receipt) || !deferredInputControllable((receipt as { stage?: string }).stage)) {
+    throw new Error(deferredInputAlreadySubmitted)
+  }
+}
+
+/** Delivery is in flight or unknown, so the deferred-input controls stay locked. */
+export function inputReceiptLocksDeferredControl(stage: string | undefined): boolean {
+  return stage === "submitting" || stage === "provider_accepted" || stage === "associated" || stage === "unknown"
+}
+
+export function steeringSupplementReceiptLine(input: { id: string; actualTurnId?: string | null }): string {
+  const turn = input.actualTurnId ? ` · 实际回合 ${input.actualTurnId}` : " · 回合归属尚未确认"
+  return `补充 ${input.id} · ${inputReceiptDescriptor.provider_accepted.label}${turn}`
+}
 
 export function pendingInputLabel(pending: Pick<PendingMessage, "delivery" | "rejection_code" | "rejected" | "receipt">): string {
   const { delivery, receipt, rejected } = pending

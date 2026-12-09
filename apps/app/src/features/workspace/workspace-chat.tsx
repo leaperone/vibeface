@@ -11,7 +11,7 @@ import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
 import { questionFocusGoneInScope, questionFocusSyncPending } from '@vibeface/client/workspace/questions.ts'
 import { networkKey,storageOf } from '@vibeface/client/workspace/storage.ts'
-import { channelCoordinatorRoster, contextSourceLabels, contextSourceSummary, inputReceiptDescriptor, pendingInputLabel } from '@vibeface/client/workspace/presentation.ts'
+import { assertDeferredInputControllable, channelCoordinatorRoster, contextSourceLabels, contextSourceSummary, inputReceiptDescriptor, inputReceiptLocksDeferredControl, pendingInputLabel } from '@vibeface/client/workspace/presentation.ts'
 import type { ContextProjection,InputControlAction,InputTarget,PendingMessage,QueuedInput,ScopeContext,WorkspaceHistory,WorkspaceTask } from '@vibeface/client/workspace/types.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Drawer,DrawerContent,DrawerTrigger } from '@vibeface/uiarc/drawer/drawer.tsx'
@@ -53,7 +53,7 @@ export function InputQueue({ target, channelId }: { target: InputTarget; channel
   const queued = (workspace.workspaceState?.inputs ?? []).filter((item) => item.deferred && !item.cancelled && (channelId ? (item.input.target.kind === 'channel_task' || item.input.target.kind === 'channel_member') && item.input.target.channel_id === channelId : sameTarget(item.input.target, target))).sort((left, right) => left.effective_order - right.effective_order)
   const control = (item: QueuedInput, command: InputControlAction) => action.run(item.input.message_id, async () => {
     const receipt = await workspace.queryInput({ message_id: item.input.message_id, target: item.input.target, conversation_id: item.conversation_id })
-    if (!('stage' in receipt) || !['entry_accepted', 'owner_accepted', 'refused'].includes(receipt.stage)) throw new Error('这条输入可能已提交，只能查询当前结果。')
+    assertDeferredInputControllable(receipt)
     await workspace.controlInput({ message_id: item.input.message_id, expected_event: item.control_event, action: command })
     await workspace.readWorkspaceState()
     if (command.kind === 'edit') setEditing(null)
@@ -64,7 +64,7 @@ export function InputQueue({ target, channelId }: { target: InputTarget; channel
       const lane = queued.filter((other) => sameTarget(other.input.target, item.input.target))
       const index = lane.findIndex((other) => other.input.message_id === item.input.message_id)
       const pending = workspace.pendingMessages.find((value) => value.message_id === item.input.message_id)
-      const locked = Boolean(action.busy) || !workspace.writable || pending?.receipt && ['submitting', 'provider_accepted', 'associated', 'unknown'].includes(pending.receipt.stage)
+      const locked = Boolean(action.busy) || !workspace.writable || inputReceiptLocksDeferredControl(pending?.receipt?.stage)
       return <li key={item.input.message_id} className="grid gap-2 rounded-panel border bg-surface p-3">
         {editing === item.input.message_id ? <div className="grid gap-2"><div className="grid gap-2"><Textarea label="编辑稍后输入" value={text} maxLength={100000} onChange={(event) => setText(event.currentTarget.value)} /></div>{(item.input.attachments ?? []).map((attachment) => <label key={attachment.hash} className="flex min-h-11 items-center gap-2"><Checkbox aria-label={`保留附件 ${attachment.name}`} checked={attachments.some((value) => value.hash === attachment.hash)} onCheckedChange={next => { const checked = next === true;  setAttachments((current) => checked ? [...current, attachment] : current.filter((value) => value.hash !== attachment.hash))  }} />保留附件 {attachment.name}</label>)}<div className="flex flex-wrap gap-2"><Button type="button" size="sm" disabled={Boolean(locked)} onClick={() => void control(item, { kind: 'edit', text, attachments })}>保存输入修改</Button><Button type="button" size="sm" variant="ghost" onClick={() => setEditing(null)}>放弃编辑</Button></div></div> : <><p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{item.input.text || `${item.input.attachments?.length ?? 0} 个附件`}</p><div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="secondary" disabled={Boolean(locked)} onClick={() => void control(item, { kind: 'release' })}>现在处理</Button><Button type="button" size="sm" variant="ghost" disabled={Boolean(locked)} onClick={() => { setEditing(item.input.message_id); setText(item.input.text); setAttachments(item.input.attachments ?? []) }}>编辑输入</Button><Button type="button" size="sm" variant="ghost" disabled={Boolean(locked)} onClick={() => void control(item, { kind: 'cancel' })}>取消稍后输入</Button><Button type="button" size="sm" variant="ghost" disabled={Boolean(locked) || index === 0} onClick={() => void control(item, { kind: 'move', before_message_id: lane[index - 1]?.input.message_id })}>上移</Button><Button type="button" size="sm" variant="ghost" disabled={Boolean(locked) || index === lane.length - 1} onClick={() => void control(item, { kind: 'move', ...(lane[index + 2] ? { before_message_id: lane[index + 2].input.message_id } : {}) })}>下移</Button></div></>}
       </li>
