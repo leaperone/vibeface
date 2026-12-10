@@ -49,10 +49,7 @@ impl ClientReader {
         read_connection(&self.connection, request).await
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ClientEvent> {
-        let receiver = self
-            .initial_events
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        let receiver = lock(&self.initial_events)
             .take()
             .unwrap_or_else(|| self.events.subscribe());
         if self.replay.take_resync() {

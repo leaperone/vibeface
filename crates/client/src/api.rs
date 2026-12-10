@@ -1,4 +1,3 @@
-#[cfg(test)]
 use vibeface_protocol::lock;
 
 pub use crate::outbox::{OperationSnapshot, OperationState};
@@ -43,6 +42,7 @@ impl Drop for ClaimGuard {
         if !self.armed {
             return;
         }
+        #[allow(clippy::disallowed_methods)]
         let result = self
             .outbox
             .lock()
@@ -1341,10 +1341,7 @@ impl Client {
         self.key.device_id()
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ClientEvent> {
-        let receiver = self
-            .initial_events
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        let receiver = lock(&self.initial_events)
             .take()
             .unwrap_or_else(|| self.events.subscribe());
         if self.replay.take_resync() {
@@ -2025,6 +2022,7 @@ impl Client {
             }
         };
         let claimed = {
+            #[allow(clippy::disallowed_methods)]
             let mut db = self
                 .outbox
                 .lock()
@@ -3484,7 +3482,7 @@ mod tests {
             drop(guard);
         }
         assert_eq!(
-            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            lock(&outbox).get(&id)?.snapshot.state,
             OperationState::Prepared
         );
         std::fs::remove_dir_all(dir)?;
@@ -3500,13 +3498,13 @@ mod tests {
                 id: id.clone(),
                 armed: true,
             };
-            let mut db = outbox.lock().unwrap();
+            let mut db = lock(&outbox);
             assert!(db.begin("missing-operation").is_err());
             drop(db);
             drop(guard);
         }
         assert_eq!(
-            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            lock(&outbox).get(&id)?.snapshot.state,
             OperationState::Prepared
         );
         std::fs::remove_dir_all(dir)?;
@@ -3531,7 +3529,7 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_eq!(
-            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            lock(&outbox).get(&id)?.snapshot.state,
             OperationState::Prepared
         );
         std::fs::remove_dir_all(dir)?;
@@ -3549,7 +3547,7 @@ mod tests {
             };
             drop(guard);
         }
-        let mut db = outbox.lock().unwrap();
+        let mut db = lock(&outbox);
         assert_eq!(db.claim(&id)?.snapshot.state, OperationState::Sending);
         assert!(db.claim(&id).is_err());
         std::fs::remove_dir_all(dir)?;
