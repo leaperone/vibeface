@@ -293,7 +293,26 @@ impl Timeline {
             );
         }
         if let Some(status) = &row.status {
-            body = body.child(div().text_xs().child(status.clone()));
+            if row.role == "user" {
+                if let Some(mark) = crate::views::presence::delivery_mark(
+                    Some(status.as_str()),
+                    row.merged.as_deref().and_then(|outcome| match outcome {
+                        "answered" => Some(crate::views::presence::SteerOutcome::Answered),
+                        "unfinished" => Some(crate::views::presence::SteerOutcome::Unfinished),
+                        "unknown" => Some(crate::views::presence::SteerOutcome::Unknown),
+                        _ => None,
+                    }),
+                ) {
+                    let glyph = match mark.kind {
+                        crate::views::presence::DeliveryMarkKind::Wait => "◷",
+                        crate::views::presence::DeliveryMarkKind::Merge => "⇢",
+                        crate::views::presence::DeliveryMarkKind::Unknown => "?",
+                    };
+                    body = body.child(div().text_xs().child(format!("{glyph} {}", mark.label)));
+                }
+            } else {
+                body = body.child(div().text_xs().child(status.clone()));
+            }
         }
         body.into_any_element()
     }

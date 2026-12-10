@@ -4,11 +4,16 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
+        questions::{
+            approval_note, attention_line, browser_takeover_hint, question_focus_id,
+            question_focus_notice_in_scope,
+        },
         records::{HistoryBody, RecordScope, WorkOutcome},
         work_detail::outcome_label,
     },
 };
 use gpui_kit::{
+    base::TestTextExt as _,
     component::{
         Disableable,
         button::{Button, ButtonVariants},
@@ -146,6 +151,29 @@ impl Desktop {
             .iter()
             .filter(|task| task.channel_id.as_ref() == Some(channel_id))
             .collect::<Vec<_>>();
+        let active_task_id = match self.selected_target.as_ref() {
+            Some(InputTarget::ChannelTask {
+                channel_id: id,
+                task_id,
+                ..
+            }) if id == channel_id => Some(task_id.as_str()),
+            _ => None,
+        };
+        if tasks.is_empty() {
+            page = page.child(
+                div()
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child("发送第一条交代，创建频道任务。"),
+            );
+        } else {
+            let channel_tasks: Vec<_> = tasks.iter().copied().cloned().collect();
+            if let Some(dag_panel) =
+                self.task_dag_panel(&channel_tasks, None, active_task_id, "频道任务进度", cx)
+            {
+                page = page.child(dag_panel);
+            }
+        }
         for task in &tasks {
             let task_route = Route::Task(task.task_id.clone());
             let generation = self.snapshot.generation;
@@ -600,6 +628,39 @@ impl Desktop {
         } else {
             page = page.child("尚未读取当前频道的历史；不会使用其他频道的缓存。");
         }
+        let focus_present = question_focus_id(self.question_focus.as_deref()).is_some_and(|id| {
+            self.snapshot.questions.iter().any(|q| {
+                q.question_id == id
+                    && matches!(
+                        &q.target,
+                        Some(
+                            InputTarget::ChannelMember {
+                                channel_id: target_id,
+                                ..
+                            } | InputTarget::ChannelTask {
+                                channel_id: target_id,
+                                ..
+                            }
+                        ) if target_id == channel_id
+                    )
+            })
+        });
+        if let Some(notice) = question_focus_notice_in_scope(
+            self.question_focus.as_deref(),
+            true,
+            self.snapshot.synced,
+            self.snapshot.online,
+            focus_present,
+        ) {
+            page = page.child(
+                div()
+                    .id("channel-question-focus")
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(notice)
+                    .test_text(notice),
+            );
+        }
         for question in self.snapshot.questions.iter().filter(|q| {
             q.answer.is_none()
                 && q.closed.is_none()
@@ -611,7 +672,29 @@ impl Desktop {
                     _ => false,
                 }
         }) {
-            let mut row = self.row("频道任务需要你回复", question.text.clone());
+            let attention = attention_line(question, &self.snapshot.nodes, &self.snapshot.members);
+            let mut row = self.row("频道任务需要你回复", attention.clone());
+            if let Some(note) = approval_note(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(note)
+                        .test_text(note),
+                );
+            }
+            if let Some(hint) = browser_takeover_hint(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(hint)
+                        .test_text(hint),
+                );
+            }
+            if !question.text.is_empty() {
+                row = row.child(question.text.clone());
+            }
             for choice in &question.choices {
                 row = row.child(
                     self.button(
@@ -630,16 +713,23 @@ impl Desktop {
                     .disabled(!self.snapshot.writable),
                 );
             }
-            page = page.child(row.child(self.open_editor(
-                SharedString::from(format!("channel-answer-text-{}", question.question_id)),
-                "输入回复",
-                Editor::Answer(
-                    question.question_id.clone(),
-                    question.conversation_id.clone(),
-                ),
-                BTreeMap::new(),
-                cx,
-            )));
+            page = page.child(
+                row.child(self.open_editor(
+                    SharedString::from(format!("channel-answer-text-{}", question.question_id)),
+                    "输入回复",
+                    Editor::Answer(
+                        question.question_id.clone(),
+                        question.conversation_id.clone(),
+                    ),
+                    BTreeMap::new(),
+                    cx,
+                ))
+                .id(SharedString::from(format!(
+                    "channel-question-{}",
+                    question.question_id
+                )))
+                .test_text(attention),
+            );
         }
         for queued in self.snapshot.inputs.iter().filter(|queued| {
             !queued.cancelled
@@ -929,6 +1019,15 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let attachment_scope = record_attachment_scope(&conversation_id, &target);
+        let unknown_target = self.snapshot.conversation.messages.iter().any(|message| {
+            message.role == "user"
+                && message.status.as_deref() == Some("unknown")
+                && match (&message.target, &target) {
+                    (Some(message_target), target) => message_target == target,
+                    (None, InputTarget::BotMain { .. }) => true,
+                    _ => false,
+                }
+        });
         let mut body = div().flex().flex_col().gap_2().child(self.row(
             "补充与新交代",
             "消息先保存到本机耐久队列；未知结果需核对原操作。",
@@ -1039,6 +1138,7 @@ impl Desktop {
                     .disabled(
                         self.sending
                             || !self.snapshot.can_stage_input()
+                            || unknown_target
                             || (!allow_continue && self.intent != InputIntent::NewTask),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1059,6 +1159,7 @@ impl Desktop {
                                 vec![]
                             },
                             expected_revision: revision,
+                            quotes: None,
                         };
                         if let Err(error) = draft.validate() {
                             this.notice = Some(error);
@@ -1068,6 +1169,9 @@ impl Desktop {
                         this.send_composer_input(conversation_id.clone(), draft, cx);
                     })),
             );
+        if unknown_target {
+            body = body.child("这条输入的结果待确认。先查询原操作，再继续发送。");
+        }
         if !allow_continue && self.intent != InputIntent::NewTask {
             body = body.child("此工作当前不能接收补充。选择「新任务」继续。");
         }

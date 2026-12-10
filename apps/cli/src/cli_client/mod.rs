@@ -12,9 +12,9 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 use session::{Profile, print_value, require_accepted};
 use sha2::{Digest, Sha256};
-use std::{io::Write, path::PathBuf, time::Duration};
+use std::{io::Write, path::PathBuf};
 use vibeface_bridge::platform::privatefs;
-use vibeface_client::{Action, ClientReader, ReadRequest};
+use vibeface_client::{Action, ClientReader, ReadRequest, reconnect_delay};
 
 #[derive(Subcommand)]
 pub enum ClientCommand {
@@ -339,13 +339,14 @@ async fn watch(profile: &Profile, conversation: Option<&str>) -> Result<()> {
             &json!({"type":"resync_required","generation":reader.generation()}),
             true,
         )?;
-        reader.close();
+        let mut attempt = 0u32;
         loop {
+            attempt = attempt.saturating_add(1);
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                _ = tokio::time::sleep(reconnect_delay(attempt, false, 1.0)) => {},
                 result = tokio::signal::ctrl_c() => { result?; return Ok(()); }
             }
-            match profile.reader().await {
+            match reader.reconnect(profile.endpoint.clone()).await {
                 Ok(next) => {
                     reader = next;
                     break;

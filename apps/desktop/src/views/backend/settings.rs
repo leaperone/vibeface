@@ -3,7 +3,9 @@ use super::*;
 impl Backend {
     pub(super) async fn edit_settings(&mut self, kind: SettingsKind, owner: bool) -> Result<()> {
         let query = match &kind {
-            SettingsKind::Node | SettingsKind::Provider(_) => ReadRequest::NodeSettings,
+            SettingsKind::Node | SettingsKind::Provider(_) | SettingsKind::OpencodeEndpoint => {
+                ReadRequest::NodeSettings
+            }
             SettingsKind::Triage => ReadRequest::TriageSettings,
             SettingsKind::Relay => ReadRequest::RelaySettings,
         };
@@ -100,6 +102,61 @@ impl Backend {
                 values.insert("app_server_mode", field(&row["app_server"], "mode"));
                 values.insert("socket", field(&row["app_server"], "socket"));
                 Editor::Provider
+            }
+            SettingsKind::OpencodeEndpoint => {
+                let row = value["providers"]
+                    .as_array()
+                    .context("缺少Provider状态")?
+                    .iter()
+                    .find(|p| p["provider"] == "opencode")
+                    .context("当前设备没有该Provider配置")?;
+                values.insert(
+                    "device_id",
+                    if owner || self.client.is_none() {
+                        self.host
+                            .snapshot()
+                            .selected
+                            .map(|node| node.device_id)
+                            .unwrap_or_default()
+                    } else {
+                        self.active_entry
+                            .as_ref()
+                            .map(|e| e.node_id.clone())
+                            .unwrap_or_default()
+                    },
+                );
+                let endpoint = &row["endpoint"];
+                if endpoint.is_object() {
+                    values.insert("_endpoint_configured", "true".into());
+                    values.insert(
+                        "_endpoint_has_api_key",
+                        endpoint["has_api_key"]
+                            .as_bool()
+                            .unwrap_or(false)
+                            .to_string(),
+                    );
+                    values.insert("protocol", field(endpoint, "protocol"));
+                    values.insert("base_url", field(endpoint, "base_url"));
+                    values.insert(
+                        "models",
+                        endpoint["models"]
+                            .as_array()
+                            .map(|models| {
+                                models
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default(),
+                    );
+                } else {
+                    values.insert("_endpoint_configured", "false".into());
+                    values.insert("_endpoint_has_api_key", "false".into());
+                    values.insert("protocol", "openai_compatible".into());
+                }
+                // Never populate `api_key`: the token is write-only and never returned by Node.
+                Editor::OpencodeEndpoint
             }
             SettingsKind::Triage => {
                 self.state.decision_tokens = decode_list(&value, "decision_tokens")?;

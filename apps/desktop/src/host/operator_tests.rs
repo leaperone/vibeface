@@ -72,12 +72,61 @@ fn operator_wire_has_no_governance_and_preserves_omitted_settings() -> Result<()
     let (method, params) = provider_change().wire()?;
     assert_eq!(method, "configure_provider");
     assert_eq!(params["execution"], false);
-    for field in ["bot", "execution_model", "bin", "app_server"] {
+    for field in [
+        "bot",
+        "execution_model",
+        "bin",
+        "app_server",
+        "opencode_endpoint",
+    ] {
         assert!(
             params.get(field).is_none(),
             "an omitted provider field must remain untouched"
         );
     }
+    let endpoint_keep_key = NodeOperatorChange::ProviderSettings(ProviderSettings {
+        provider: Provider::Opencode,
+        bot: None,
+        execution: None,
+        execution_model: None,
+        bin: None,
+        app_server: None,
+        opencode_endpoint: vibeface_client::OpencodeEndpointChange::Set(
+            vibeface_client::OpencodeEndpoint {
+                protocol: vibeface_client::OpencodeProtocol::OpenaiCompatible,
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                models: vec!["qwen3".into()],
+                api_key: SecretChange::Keep,
+            },
+        ),
+        connect_local: false,
+        env: BTreeMap::new(),
+    })
+    .wire()?
+    .1;
+    assert_eq!(
+        endpoint_keep_key["opencode_endpoint"]["protocol"],
+        "openai_compatible"
+    );
+    assert!(
+        endpoint_keep_key["opencode_endpoint"]
+            .get("api_key")
+            .is_none()
+    );
+    let endpoint_clear = NodeOperatorChange::ProviderSettings(ProviderSettings {
+        provider: Provider::Opencode,
+        bot: None,
+        execution: None,
+        execution_model: None,
+        bin: None,
+        app_server: None,
+        opencode_endpoint: vibeface_client::OpencodeEndpointChange::Clear,
+        connect_local: false,
+        env: BTreeMap::new(),
+    })
+    .wire()?
+    .1;
+    assert!(endpoint_clear["opencode_endpoint"].is_null());
     assert!(
         triage_change(SecretChange::Keep)
             .wire()?

@@ -12,6 +12,7 @@ use vibeface_bridge::platform::privatefs;
 #[serde(rename_all = "snake_case")]
 pub enum OperationState {
     Prepared,
+    Sending,
     Unknown,
     Accepted,
     Rejected,
@@ -37,7 +38,27 @@ pub(crate) struct Operation {
     pub attachments: Vec<Attachment>,
     pub upload_scope: Option<String>,
     pub prerequisites: Vec<String>,
+    #[serde(default)]
+    pub input: Option<InputExtras>,
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct InputExtras {
+    #[serde(default)]
+    pub entry_device_id: Option<String>,
+    #[serde(default)]
+    pub receipt: Option<Value>,
+    #[serde(default)]
+    pub rejected: Option<String>,
+    #[serde(default)]
+    pub rejection_code: Option<String>,
+    #[serde(default)]
+    pub release_expected_event: Option<String>,
+    #[serde(default)]
+    pub release_command_id: Option<String>,
+    #[serde(default)]
+    pub submitting: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Reconciliation {
     Input {
@@ -184,7 +205,25 @@ impl Outbox {
             network: network.into(),
             client: client.into(),
         };
+        outbox.release_interrupted_claims()?;
         Ok(outbox)
+    }
+    /// A claim only covers local preparation: `begin` durably records `unknown` before any
+    /// network I/O, and the file lock keeps other processes out. A `sending` row found at
+    /// open therefore never left this device, so it returns to `prepared` instead of
+    /// blocking its lane forever.
+    fn release_interrupted_claims(&self) -> Result<()> {
+        let ids = self
+            .db
+            .prepare("SELECT id FROM operations WHERE state='sending'")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            let mut op = self.get(&id)?;
+            op.snapshot.state = OperationState::Prepared;
+            self.save(&op, "prepared")?;
+        }
+        Ok(())
     }
     pub(crate) fn cache_profile(
         &self,
@@ -297,7 +336,7 @@ impl Outbox {
     pub fn snapshots(&self) -> Result<Vec<OperationSnapshot>> {
         Ok(self.operations()?.into_iter().map(|o| o.snapshot).collect())
     }
-    fn operations(&self) -> Result<Vec<Operation>> {
+    pub(crate) fn operations(&self) -> Result<Vec<Operation>> {
         let mut query = self
             .db
             .prepare("SELECT payload FROM operations ORDER BY rowid")?;
@@ -320,7 +359,7 @@ impl Outbox {
         if operation.snapshot.state != OperationState::Prepared {
             return Ok(false);
         }
-        let blocked:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE lane=?1 AND state IN ('prepared','unknown') AND rowid<(SELECT rowid FROM operations WHERE id=?2))",params![operation.lane,id],|row|row.get(0))?;
+        let blocked:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE lane=?1 AND state IN ('prepared','sending','unknown') AND rowid<(SELECT rowid FROM operations WHERE id=?2))",params![operation.lane,id],|row|row.get(0))?;
         if blocked {
             return Ok(false);
         }
@@ -431,7 +470,10 @@ impl Outbox {
     ) -> Result<Operation> {
         let mut operation = self.get(id)?;
         ensure!(
-            operation.snapshot.state == OperationState::Prepared,
+            matches!(
+                operation.snapshot.state,
+                OperationState::Prepared | OperationState::Sending
+            ),
             "delivery binding is immutable after admission"
         );
         match (&operation.reconciliation, &reconciliation) {
@@ -478,7 +520,7 @@ impl Outbox {
         operation.reconciliation = reconciliation;
         ensure!(
             self.db.execute(
-                "UPDATE operations SET payload=?2 WHERE id=?1 AND state='prepared'",
+                "UPDATE operations SET payload=?2 WHERE id=?1 AND state IN ('prepared','sending')",
                 params![id, serde_json::to_vec(&operation)?]
             )? == 1,
             "delivery changed before binding was committed"
@@ -499,6 +541,25 @@ impl Outbox {
     }
     /// Persists uncertainty BEFORE crossing the network boundary. Process death cannot create a retryable write.
     pub(crate) fn begin(&mut self, id: &str) -> Result<Operation> {
+        let mut op = self.get(id)?;
+        if op.snapshot.state == OperationState::Prepared {
+            ensure!(
+                self.can_begin(id)?,
+                "an earlier operation or prerequisite still needs confirmation"
+            );
+        }
+        ensure!(
+            matches!(
+                op.snapshot.state,
+                OperationState::Prepared | OperationState::Sending
+            ),
+            "operation must be reconciled before retry"
+        );
+        op.snapshot.state = OperationState::Unknown;
+        self.save(&op, "unknown")?;
+        Ok(op)
+    }
+    pub(crate) fn claim(&mut self, id: &str) -> Result<Operation> {
         ensure!(
             self.can_begin(id)?,
             "an earlier operation or prerequisite still needs confirmation"
@@ -506,11 +567,56 @@ impl Outbox {
         let mut op = self.get(id)?;
         ensure!(
             op.snapshot.state == OperationState::Prepared,
-            "operation must be reconciled before retry"
+            "operation is already claimed or needs reconciliation"
         );
-        op.snapshot.state = OperationState::Unknown;
-        self.save(&op, "unknown")?;
+        op.snapshot.state = OperationState::Sending;
+        self.save(&op, "sending")?;
         Ok(op)
+    }
+    pub(crate) fn release_claim(&mut self, id: &str) -> Result<bool> {
+        let mut op = self.get(id)?;
+        if op.snapshot.state != OperationState::Sending {
+            return Ok(false);
+        }
+        op.snapshot.state = OperationState::Prepared;
+        self.save(&op, "prepared")?;
+        Ok(true)
+    }
+    pub(crate) fn retry_saved_input(&mut self, id: &str) -> Result<Operation> {
+        let mut op = self.get(id)?;
+        let extras = op.input.as_ref().context("input has no durable state")?;
+        ensure!(
+            matches!(
+                op.snapshot.state,
+                OperationState::Prepared | OperationState::Rejected
+            ) && extras.rejection_code.as_deref() == Some("input_not_saved")
+                && extras.receipt.is_none(),
+            "输入已被占用或结果已改变，不能重试"
+        );
+        let extras = op.input.as_mut().expect("checked above");
+        extras.rejected = None;
+        extras.rejection_code = None;
+        extras.receipt = None;
+        extras.submitting = false;
+        op.snapshot.state = OperationState::Prepared;
+        op.snapshot.result = None;
+        self.save(&op, "prepared")?;
+        Ok(op)
+    }
+    pub(crate) fn delete_unsubmitted_input(&mut self, id: &str) -> Result<bool> {
+        let op = self.get(id)?;
+        let unsubmitted = op.snapshot.state == OperationState::Prepared
+            && op
+                .input
+                .as_ref()
+                .is_none_or(|extras| extras.receipt.is_none());
+        if !unsubmitted {
+            return Ok(false);
+        }
+        Ok(self.db.execute(
+            "DELETE FROM operations WHERE id=?1 AND state='prepared'",
+            [id],
+        )? == 1)
     }
     fn affected_prepared(&self, id: &str) -> Result<Vec<Operation>> {
         let all = self.operations()?;
@@ -638,6 +744,26 @@ impl Outbox {
             "UPDATE operations SET state=?2,payload=?3 WHERE id=?1",
             params![op.snapshot.id, state, serde_json::to_vec(op)?],
         )?;
+        Ok(())
+    }
+    pub(crate) fn persist(&self, op: &Operation) -> Result<()> {
+        let state = match op.snapshot.state {
+            OperationState::Prepared => "prepared",
+            OperationState::Sending => "sending",
+            OperationState::Unknown => "unknown",
+            OperationState::Accepted => "accepted",
+            OperationState::Rejected => "rejected",
+            OperationState::ClosedByUser => "closed_by_user",
+        };
+        self.save(op, state)
+    }
+    pub(crate) fn delete_operation(&mut self, id: &str) -> Result<()> {
+        ensure!(
+            self.db
+                .execute("DELETE FROM operations WHERE id=?1", [id])?
+                == 1,
+            "operation missing"
+        );
         Ok(())
     }
     pub(crate) fn retain_attachments(
@@ -920,7 +1046,7 @@ mod tests {
         Operation {
             snapshot:OperationSnapshot {id:id.into(),network_id:"network-a".into(),client_id:"client-a".into(),target_node:"node-a".into(),state:OperationState::Prepared,sequence:Some(1),result:None},
             lane:"chat-a".into(),expected_revision:Some(7),bytes:br#"{"id":"business-1","method":"rpc","params":{"attestation":{"signature":"exact-original"}}}"#.to_vec(),
-            reconciliation:Reconciliation::Manual,attachments:vec![],upload_scope:None,prerequisites:vec![],
+            reconciliation:Reconciliation::Manual,attachments:vec![],upload_scope:None,prerequisites:vec![],input:None,
         }
     }
     #[test]
@@ -957,6 +1083,132 @@ mod tests {
         );
         drop(recovered);
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn revise_task_operation_remains_a_durable_gate_after_reopen() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "native-revise-task-reopen-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut db = Outbox::open(&dir, "network-a", "client-a")?;
+        let command = crate::wire::WorkspaceCommand::ReviseTask {
+            task_id: "task-a".into(),
+            expected_revision: 4,
+            request: "修订".into(),
+            expected_result: "结果".into(),
+            dependencies: vec![],
+        };
+        let mut original = operation("revise-task-a");
+        original.bytes = serde_json::to_vec(&serde_json::json!({
+            "method": "rpc",
+            "params": {"method": "workspace_command", "command": command}
+        }))?;
+        db.prepare(&original)?;
+        drop(db);
+        let reopened = Outbox::open(&dir, "network-a", "client-a")?;
+        let stored = reopened.get("revise-task-a")?;
+        let request: Value = serde_json::from_slice(&stored.bytes)?;
+        let parsed: crate::wire::WorkspaceCommand =
+            serde_json::from_value(request["params"]["command"].clone())?;
+        assert!(
+            matches!(parsed, crate::wire::WorkspaceCommand::ReviseTask { task_id, .. } if task_id == "task-a")
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn memory_operation_gate_survives_outbox_reopen() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "native-memory-gate-reopen-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut db = Outbox::open(&dir, "network-a", "client-a")?;
+        let mut original = operation("memory-op-a");
+        original.reconciliation = Reconciliation::Memory {
+            conversation_id: "chat-a".into(),
+            memory_id: "memory-a".into(),
+        };
+        original.snapshot.state = OperationState::Unknown;
+        db.prepare(&original)?;
+        drop(db);
+        let reopened = Outbox::open(&dir, "network-a", "client-a")?;
+        let pending = reopened
+            .operations()?
+            .into_iter()
+            .find(|operation| matches!(operation.reconciliation, Reconciliation::Memory { ref conversation_id, .. } if conversation_id == "chat-a"))
+            .expect("memory gate survives restart");
+        assert_ne!(pending.snapshot.state, OperationState::Accepted);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_retry_claim_has_one_sender() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("native-claim-retry-{}", uuid::Uuid::new_v4()));
+        let mut db = Outbox::open(&dir, "network-a", "client-a")?;
+        let mut op = operation("retry");
+        op.snapshot.state = OperationState::Rejected;
+        op.input = Some(crate::outbox::InputExtras {
+            rejection_code: Some("input_not_saved".into()),
+            ..Default::default()
+        });
+        db.prepare(&op)?;
+        db.retry_saved_input("retry")?;
+        let claimed = db.claim("retry")?;
+        assert_eq!(claimed.snapshot.state, OperationState::Sending);
+        assert!(db.claim("retry").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_interrupted_before_begin_is_released_on_reopen() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("native-claim-reopen-{}", uuid::Uuid::new_v4()));
+        let mut db = Outbox::open(&dir, "network-a", "client-a")?;
+        db.prepare(&operation("interrupted"))?;
+        db.claim("interrupted")?;
+        drop(db);
+        let mut reopened = Outbox::open(&dir, "network-a", "client-a")?;
+        assert_eq!(
+            reopened.get("interrupted")?.snapshot.state,
+            OperationState::Prepared
+        );
+        assert_eq!(
+            reopened.claim("interrupted")?.snapshot.state,
+            OperationState::Sending
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn release_racing_with_flush_keeps_a_claimed_record() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("native-claim-release-{}", uuid::Uuid::new_v4()));
+        let mut db = Outbox::open(&dir, "network-a", "client-a")?;
+        db.prepare(&operation("release-race"))?;
+        db.claim("release-race")?;
+        assert!(!db.delete_unsubmitted_input("release-race")?);
+        assert_eq!(
+            db.get("release-race")?.snapshot.state,
+            OperationState::Sending
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn flush_never_resends_claimed_or_unknown_operations() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("native-claim-flush-{}", uuid::Uuid::new_v4()));
+        let mut db = Outbox::open(&dir, "network-a", "client-a")?;
+        db.prepare(&operation("flush-race"))?;
+        db.claim("flush-race")?;
+        assert!(!db.can_begin("flush-race")?);
+        db.begin("flush-race")?;
+        assert!(!db.can_begin("flush-race")?);
         Ok(())
     }
     #[test]

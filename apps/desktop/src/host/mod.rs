@@ -83,6 +83,7 @@ fn executable(path: &Path) -> bool {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct HostSnapshot {
+    pub client_storage_dir: PathBuf,
     pub selected: Option<NodeIdentity>,
     pub owned: Option<OwnedNode>,
     pub discovery: Discovery,
@@ -139,6 +140,7 @@ impl DesktopHost {
         let core_missing = !executable(&self.core());
         let cli_missing = !executable(&self.cli());
         HostSnapshot {
+            client_storage_dir: self.client_storage_dir(),
             selected: self.selected.clone(),
             owned: self.owned.as_ref().map(OwnedChild::snapshot),
             discovery: self.discovery.clone(),

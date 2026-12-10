@@ -4,11 +4,17 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
+        questions::{approval_note, attention_line, browser_takeover_hint},
         task_actions::{task_controls, task_editor},
     },
 };
-use gpui_kit::{component::button::Button, *};
+use gpui_kit::{
+    base::TestTextExt as _,
+    component::{Disableable, button::Button, input::Textarea},
+    *,
+};
 use std::collections::BTreeMap;
+use vibeface_protocol::workspace::InputTarget;
 
 impl Desktop {
     pub(crate) fn bot_context_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -440,7 +446,17 @@ impl Desktop {
             .snapshot
             .questions
             .iter()
-            .filter(|q| q.answer.is_none() && q.closed.is_none())
+            .filter(|q| {
+                q.answer.is_none()
+                    && q.closed.is_none()
+                    && !self.snapshot.dismissed_questions.iter().any(|key| {
+                        key == &serde_json::to_string(&[
+                            q.conversation_id.as_str(),
+                            q.question_id.as_str(),
+                        ])
+                        .unwrap_or_default()
+                    })
+            })
             .collect();
         if self.snapshot.conversation.checks.is_empty()
             && self.snapshot.notifications.is_empty()
@@ -457,6 +473,88 @@ impl Desktop {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("待处理"),
         );
+        let dismissible: Vec<_> = questions
+            .iter()
+            .filter(|question| crate::views::questions::question_inbox_dismissible(question))
+            .map(|question| {
+                (
+                    question.conversation_id.clone(),
+                    question.question_id.clone(),
+                )
+            })
+            .collect();
+        if !questions.is_empty() {
+            let labels = crate::views::questions::bulk_ignore_labels(
+                &questions.iter().cloned().cloned().collect::<Vec<_>>(),
+            );
+            let mut actions = div().flex().flex_wrap().gap_2().child(
+                self.ask(
+                    "pending-ignore-questions",
+                    labels.ask,
+                    Command::IgnoreQuestions(
+                        questions
+                            .iter()
+                            .map(|question| {
+                                (
+                                    question.conversation_id.clone(),
+                                    question.question_id.clone(),
+                                )
+                            })
+                            .collect(),
+                    ),
+                    cx,
+                ),
+            );
+            if !dismissible.is_empty() {
+                actions = actions.child(self.button(
+                    "pending-dismiss-questions",
+                    format!("移出待处理（{}）", dismissible.len()),
+                    Command::DismissQuestions(dismissible.clone()),
+                    cx,
+                ));
+            }
+            page = page.child(actions);
+        }
+        let unread_notifications: Vec<_> = self
+            .snapshot
+            .notifications
+            .iter()
+            .map(|notification| {
+                (
+                    notification.conversation_id.clone(),
+                    notification.notification_id.clone(),
+                )
+            })
+            .chain(
+                crate::views::questions::question_notice_ids(
+                    &self.snapshot.notifications,
+                    &questions.iter().cloned().cloned().collect::<Vec<_>>(),
+                )
+                .into_iter()
+                .filter_map(|id| {
+                    self.snapshot
+                        .notifications
+                        .iter()
+                        .find(|notification| notification.notification_id == id)
+                        .map(|notification| {
+                            (
+                                notification.conversation_id.clone(),
+                                notification.notification_id.clone(),
+                            )
+                        })
+                }),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if !unread_notifications.is_empty() {
+            page = page.child(self.button(
+                "pending-mark-read",
+                "全部已读",
+                Command::AckNotifications(unread_notifications),
+                cx,
+            ));
+        }
         for check in &self.snapshot.conversation.checks {
             page = page.child(
                 self.row("进程状态待确认", check.detail.clone())
@@ -485,18 +583,40 @@ impl Desktop {
                         .label("打开目标对话")
                         .on_click({
                             let id = note.conversation_id.clone();
+                            let focus = note
+                                .focus
+                                .clone()
+                                .filter(|focus| focus.starts_with("question:"));
                             cx.listener(move |this, _, _, cx| {
-                                this.navigate(Route::Chat(id.clone()), cx)
+                                this.navigate(Route::Chat(id.clone()), cx);
+                                this.question_focus = focus.clone();
+                                cx.notify();
                             })
                         }),
                     ),
             );
         }
         for question in questions {
-            let mut row = self.row(
-                question.text.clone(),
-                "等待你的回复。重复确认使用同一问题标识。",
-            );
+            let attention = attention_line(question, &self.snapshot.nodes, &self.snapshot.members);
+            let mut row = self.row(question.text.clone(), attention.clone());
+            if let Some(note) = approval_note(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(note)
+                        .test_text(note),
+                );
+            }
+            if let Some(hint) = browser_takeover_hint(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(hint)
+                        .test_text(hint),
+                );
+            }
             for choice in &question.choices {
                 row = row.child(self.button(
                     SharedString::from(format!("q-{}-{}", question.question_id, choice.label)),
@@ -509,16 +629,23 @@ impl Desktop {
                     cx,
                 ));
             }
-            page = page.child(row.child(self.open_editor(
-                SharedString::from(format!("answer-{}", question.question_id)),
-                "输入回复",
-                Editor::Answer(
-                    question.question_id.clone(),
-                    question.conversation_id.clone(),
-                ),
-                BTreeMap::new(),
-                cx,
-            )));
+            page = page.child(
+                row.child(self.open_editor(
+                    SharedString::from(format!("answer-{}", question.question_id)),
+                    "输入回复",
+                    Editor::Answer(
+                        question.question_id.clone(),
+                        question.conversation_id.clone(),
+                    ),
+                    BTreeMap::new(),
+                    cx,
+                ))
+                .id(SharedString::from(format!(
+                    "pending-question-{}",
+                    question.question_id
+                )))
+                .test_text(attention),
+            );
         }
         for draft in &self.snapshot.drafts {
             page = page.child(
@@ -575,6 +702,9 @@ impl Desktop {
                 .child("先打开一个 Bot 的对话。 ")
                 .into_any_element();
         };
+        let bot_conversation_id = bot.conversation_id.clone();
+        let bot_id = bot.bot_id.clone();
+        let bot_instructions = bot.instructions.clone();
         let mut page = self
             .page()
             .child(self.nav(
@@ -585,6 +715,104 @@ impl Desktop {
             ))
             .child(self.history_coverage(vibeface_protocol::history::HistorySection::Skills, cx))
             .child(self.row(bot.name.clone(), bot.instructions.clone()))
+            .child(
+                Button::new("bot-request")
+                    .label("调整合作约定")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.bot_request_open = true;
+                        this.bot_request_error = None;
+                        this.bot_request_editor.update(cx, |state, cx| {
+                            state.set_value(
+                                format!(
+                                    "请把这个 Bot 的职责与合作约定改为：\n\n{}",
+                                    bot_instructions
+                                ),
+                                window,
+                                cx,
+                            )
+                        });
+                        cx.notify();
+                    })),
+            )
+            .children(self.bot_request_open.then(|| {
+                if self.bot_request_operation.is_some() {
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(self.bot_request_editor.read(cx).value().to_string())
+                        .into_any_element()
+                } else {
+                    Textarea::new(&self.bot_request_editor)
+                        .h(px(100.))
+                        .aria_label("修改请求草稿")
+                        .into_any_element()
+                }
+            }))
+            .children(self.bot_request_open.then(|| {
+                let draft = ComposerDraft {
+                    target: InputTarget::BotMain {
+                        bot_id: bot_id.clone(),
+                    },
+                    intent: vibeface_protocol::workspace::InputIntent::Continue,
+                    text: self.bot_request_editor.read(cx).value().to_string(),
+                    attachments: vec![],
+                    expected_revision: None,
+                    quotes: None,
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child("这只是可编辑的修改请求。由你发送后，再以 Bot 回复和保存的约定为准。")
+                    .children(
+                        self.bot_request_error.as_ref().map(|error| {
+                            div().text_color(self.palette().danger).child(error.clone())
+                        }),
+                    )
+                    .children(self.bot_request_operation.as_ref().map(|operation_id| {
+                        self.button(
+                            "bot-request-query",
+                            "查询原回执",
+                            Command::QueryInput(operation_id.clone()),
+                            cx,
+                        )
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("bot-request-cancel")
+                                    .label("取消")
+                                    .disabled(
+                                        self.bot_request_busy
+                                            || self.bot_request_operation.is_some(),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.bot_request_open = false;
+                                        this.bot_request_error = None;
+                                        this.bot_request_editor.update(cx, |state, cx| {
+                                            state.set_value("", window, cx)
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.button(
+                                    "bot-request-send",
+                                    "发送给 Bot",
+                                    Command::BotRequest {
+                                        conversation_id: bot_conversation_id.clone(),
+                                        draft,
+                                    },
+                                    cx,
+                                )
+                                .disabled(
+                                    self.bot_request_busy || self.bot_request_operation.is_some(),
+                                ),
+                            ),
+                    )
+            }))
             .child(
                 self.open_editor(
                     "edit-bot",

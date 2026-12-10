@@ -34,6 +34,7 @@ impl Backend {
             | Editor::Avatar) => self.save_bot(editor, values, conversation_id).await,
             editor @ (Editor::CreateTask
             | Editor::EditTask(..)
+            | Editor::CorrectTask(..)
             | Editor::ChannelPost(_)
             | Editor::CreateChannel
             | Editor::EditChannel(..)
@@ -46,6 +47,7 @@ impl Backend {
             | Editor::NodeSettings
             | Editor::Triage
             | Editor::Provider
+            | Editor::OpencodeEndpoint
             | Editor::Relay) => self.save_settings(editor, values).await,
             Editor::Transfer => self.save_delivery(values).await,
         }

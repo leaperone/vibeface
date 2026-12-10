@@ -4,10 +4,15 @@ use crate::{
     views::{
         backend::Command,
         forms::Editor,
+        questions::{
+            approval_note, attention_line, browser_takeover_hint, question_focus_id,
+            question_focus_notice_in_work,
+        },
         records::{HistoryBody, WorkOutcome, WorkState},
     },
 };
 use gpui_kit::{
+    base::TestTextExt as _,
     component::{Disableable, button::Button},
     *,
 };
@@ -73,21 +78,24 @@ impl Desktop {
                             && about.request_id.as_deref().is_some_and(|id| !id.is_empty())
                     })
             });
+        let work_status: SharedString = if uncertain {
+            "执行结果待核实".into()
+        } else if approval_pending {
+            "需要你同意".into()
+        } else {
+            format!(
+                "{} · {}",
+                work_state_label(work.state),
+                work.outcome.map(outcome_label).unwrap_or("尚无终态")
+            )
+            .into()
+        };
         page = page
-            .child(self.row(
-                work.title.clone(),
-                if uncertain {
-                    "执行结果待核实".into()
-                } else if approval_pending {
-                    "需要你同意或回复".into()
-                } else {
-                    format!(
-                        "{} · {}",
-                        work_state_label(work.state),
-                        work.outcome.map(outcome_label).unwrap_or("尚无终态")
-                    )
-                },
-            ))
+            .child(
+                self.row(work.title.clone(), work_status.clone())
+                    .id("work-detail-header")
+                    .test_text(work_status),
+            )
             .child(format!(
                 "来源：{}。完整执行历史{}。",
                 detail.coverage.source,
@@ -97,6 +105,47 @@ impl Desktop {
                     "未提供"
                 }
             ));
+        if let Some(InputTarget::Task { task_id } | InputTarget::ChannelTask { task_id, .. }) =
+            &work.target
+            && let Some(task) = self
+                .snapshot
+                .tasks
+                .iter()
+                .find(|task| task.task_id == *task_id)
+        {
+            let (editor, values) = crate::views::task_actions::task_editor(task);
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        self.open_editor("work-correct-task", "纠正任务", editor, values, cx)
+                            .disabled(uncertain),
+                    )
+                    .children(
+                        task_actions_for_work(task)
+                            .into_iter()
+                            .map(|(label, action)| {
+                                self.button(
+                                    SharedString::from(format!("work-task-{task_id}-{label}")),
+                                    label,
+                                    action,
+                                    cx,
+                                )
+                                .disabled(uncertain)
+                            }),
+                    )
+                    .children(task.channel_id.as_ref().map(|channel_id| {
+                        self.nav(
+                            "work-channel-action",
+                            "打开频道",
+                            Route::Channel(channel_id.clone()),
+                            cx,
+                        )
+                    })),
+            );
+        }
         if !self.snapshot.online {
             page = page.child("当前显示缓存记录。连接中断期间的进度和停止结果尚未确认。");
         }
@@ -239,12 +288,46 @@ impl Desktop {
                 .child(
                     self.record_text(&format!("work:{}:result", work.work_id), &work.result_text),
                 );
+            if let Some(event_hash) = work.source_events.last()
+                && let Some(bot) = self
+                    .snapshot
+                    .bots
+                    .iter()
+                    .find(|bot| bot.conversation_id == work.conversation_id)
+            {
+                page = page.child(self.feedback_panel(
+                    crate::views::feedback::FeedbackSource::WorkResult {
+                        scope_id: work.conversation_id.clone(),
+                        work_id: work.work_id.clone(),
+                        event_hash: event_hash.clone(),
+                    },
+                    work.conversation_id.clone(),
+                    bot.bot_id.clone(),
+                    bot.name.clone(),
+                    cx,
+                ));
+            }
         } else if work.outcome.is_some() {
             page = page.child("此终态没有结果文本。");
         }
         if uncertain {
             page = page
-                .child("设备尚未证明实际结果。先查询原记录；重新执行可能重复产生副作用。")
+                .child("还不知道做完没有")
+                .child("设备还没有确认这项任务的结果。")
+                .child("可能已经做过改动，直接重试可能重复执行。")
+                .child("先查结果，再决定要不要继续。")
+                .child(
+                    self.button(
+                        "work-query-result",
+                        "先查结果",
+                        Command::WorkDetail {
+                            conversation_id: conversation_id.clone(),
+                            work_id: work_id.clone(),
+                        },
+                        cx,
+                    )
+                    .disabled(!self.snapshot.online),
+                )
                 .child(
                     self.ask(
                         "work-settle-completed",
@@ -390,6 +473,7 @@ impl Desktop {
             },
             cx,
         ));
+        page = page.child(self.pending_input_status(conversation_id, work.target.as_ref(), cx));
         if let Some(InputTarget::ChannelTask {
             channel_id,
             task_id,
@@ -409,9 +493,9 @@ impl Desktop {
         for queued in self.snapshot.inputs.iter().filter(|input| !input.cancelled && input.conversation_id == *conversation_id && matches!(&input.input.route.target,InputTarget::Work{work_id:id} if id == work_id)) {
             let mut row = self.row(if queued.deferred {"已延后补充"} else {"等待执行的补充"}, queued.input.text.clone());
             for (label,action) in [("释放",InputControl::Release),("取消",InputControl::Cancel),("移到末尾",InputControl::Move{before_message_id:None})] {
-                row=row.child(self.button(SharedString::from(format!("work-queue-{}-{label}",queued.input.message_id)),label,Command::Workspace(WorkspaceCommand::ControlInput{message_id:queued.input.message_id.clone(),expected_event:queued.control_event.clone(),action}),cx).disabled(!self.snapshot.writable));
+                row=row.child(self.button(SharedString::from(format!("work-queue-{}-{label}",queued.input.message_id)),label,Command::Workspace(WorkspaceCommand::ControlInput{message_id:queued.input.message_id.clone(),expected_event:queued.control_event.clone(),action}),cx).disabled(uncertain || !self.snapshot.writable));
             }
-            page=page.child(row.child(self.open_editor(SharedString::from(format!("work-edit-input-{}",queued.input.message_id)),"编辑补充",Editor::QueuedEdit(queued.clone()),BTreeMap::from([("text",queued.input.text.clone())]),cx)));
+            page=page.child(row.child(self.open_editor(SharedString::from(format!("work-edit-input-{}",queued.input.message_id)),"编辑补充",Editor::QueuedEdit(queued.clone()),BTreeMap::from([("text",queued.input.text.clone())]),cx).disabled(uncertain)));
             for file in &queued.input.attachments {
                 page=page.child(self.record_attachment(&queued.input.message_id, conversation_id, file, cx));
             }
@@ -454,6 +538,34 @@ impl Desktop {
                 }
             }
         }
+        let focus_present = question_focus_id(self.question_focus.as_deref()).is_some_and(|id| {
+            self.snapshot.questions.iter().any(|q| {
+                q.question_id == id
+                    && q.conversation_id == *conversation_id
+                    && (matches!(&q.target, Some(InputTarget::Work { work_id: target_id }) if target_id == work_id)
+                        || (active
+                            && q.about.as_ref().is_some_and(|about| {
+                                about.node == work.target_node
+                                    && Some(about.session_id.as_str()) == work.thread_id.as_deref()
+                                    && about.request_id.as_deref().is_some_and(|req| !req.is_empty())
+                            })))
+            })
+        });
+        if let Some(notice) = question_focus_notice_in_work(
+            self.question_focus.as_deref(),
+            self.snapshot.synced,
+            self.snapshot.online,
+            focus_present,
+        ) {
+            page = page.child(
+                div()
+                    .id("work-question-focus")
+                    .text_sm()
+                    .text_color(self.palette().muted)
+                    .child(notice)
+                    .test_text(notice),
+            );
+        }
         for question in self.snapshot.questions.iter().filter(|q| {
             q.conversation_id == *conversation_id
                 && q.answer.is_none()
@@ -466,7 +578,29 @@ impl Desktop {
                                 && about.request_id.as_deref().is_some_and(|id| !id.is_empty())
                         })))
         }) {
-            let mut row = self.row("工作需要你回复", question.text.clone());
+            let attention = attention_line(question, &self.snapshot.nodes, &self.snapshot.members);
+            let mut row = self.row("工作需要你回复", attention.clone());
+            if let Some(note) = approval_note(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(note)
+                        .test_text(note),
+                );
+            }
+            if let Some(hint) = browser_takeover_hint(question) {
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette().muted)
+                        .child(hint)
+                        .test_text(hint),
+                );
+            }
+            if !question.text.is_empty() {
+                row = row.child(question.text.clone());
+            }
             for choice in &question.choices {
                 row = row.child(
                     self.button(
@@ -482,28 +616,42 @@ impl Desktop {
                         },
                         cx,
                     )
-                    .disabled(!self.snapshot.writable),
+                    .disabled(uncertain || !self.snapshot.writable),
                 );
             }
-            page = page.child(row.child(self.open_editor(
-                SharedString::from(format!("work-answer-text-{}", question.question_id)),
-                "输入回复",
-                Editor::Answer(question.question_id.clone(), conversation_id.clone()),
-                BTreeMap::new(),
-                cx,
-            )));
+            page = page.child(
+                row.child(
+                    self.open_editor(
+                        SharedString::from(format!("work-answer-text-{}", question.question_id)),
+                        "输入回复",
+                        Editor::Answer(question.question_id.clone(), conversation_id.clone()),
+                        BTreeMap::new(),
+                        cx,
+                    )
+                    .disabled(uncertain),
+                )
+                .id(SharedString::from(format!(
+                    "work-question-{}",
+                    question.question_id
+                )))
+                .test_text(attention),
+            );
         }
-        page.child(self.record_artifact_preview(cx))
-            .child(self.record_composer(
+        let mut tail = page.child(self.record_artifact_preview(cx));
+        if uncertain {
+            tail = tail.child("先让 Bot 查结果，再继续。");
+        } else {
+            tail = tail.child(self.record_composer(
                 conversation_id.clone(),
                 InputTarget::Work {
                     work_id: work_id.clone(),
                 },
                 None,
-                active && !uncertain && work.state != WorkState::Interrupting,
+                active && work.state != WorkState::Interrupting,
                 cx,
-            ))
-            .into_any_element()
+            ));
+        }
+        tail.into_any_element()
     }
 
     fn nav_work_link(
@@ -537,6 +685,29 @@ fn work_state_label(state: WorkState) -> &'static str {
         WorkState::Finished => "已结束",
         WorkState::Unverified => "结果待核实",
     }
+}
+
+fn task_actions_for_work(task: &crate::ui::Task) -> Vec<(&'static str, Command)> {
+    [
+        ("稍后处理", vibeface_protocol::workspace::TaskAction::Defer),
+        (
+            "继续任务",
+            vibeface_protocol::workspace::TaskAction::Continue,
+        ),
+        ("取消任务", vibeface_protocol::workspace::TaskAction::Cancel),
+    ]
+    .into_iter()
+    .map(|(label, action)| {
+        (
+            label,
+            Command::Workspace(WorkspaceCommand::ControlTask {
+                task_id: task.task_id.clone(),
+                expected_revision: task.revision,
+                action,
+            }),
+        )
+    })
+    .collect()
 }
 fn subagent_status(status: vibeface_protocol::workspace::SubagentStatus) -> &'static str {
     use vibeface_protocol::workspace::SubagentStatus;

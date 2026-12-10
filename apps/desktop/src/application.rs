@@ -8,6 +8,7 @@ use host::{
 };
 use sha2::Digest;
 use std::{
+    borrow::Cow,
     path::PathBuf,
     sync::{
         Arc,
@@ -15,6 +16,44 @@ use std::{
     },
     time::Duration,
 };
+
+#[derive(Clone, Copy, Default)]
+struct DesktopAssets;
+
+impl gpui_kit::AssetSource for DesktopAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        let data = match path {
+            "icons/mark-glyph.svg" => include_bytes!("../assets/mark-glyph.svg").as_slice(),
+            "icons/lucide/bot.svg" => include_bytes!("../assets/icons/lucide/bot.svg").as_slice(),
+            "icons/lucide/list-checks.svg" => {
+                include_bytes!("../assets/icons/lucide/list-checks.svg").as_slice()
+            }
+            "icons/lucide/hash.svg" => include_bytes!("../assets/icons/lucide/hash.svg").as_slice(),
+            "icons/lucide/brain.svg" => {
+                include_bytes!("../assets/icons/lucide/brain.svg").as_slice()
+            }
+            "icons/lucide/calendar-clock.svg" => {
+                include_bytes!("../assets/icons/lucide/calendar-clock.svg").as_slice()
+            }
+            "icons/lucide/monitor-smartphone.svg" => {
+                include_bytes!("../assets/icons/lucide/monitor-smartphone.svg").as_slice()
+            }
+            "icons/lucide/plug.svg" => include_bytes!("../assets/icons/lucide/plug.svg").as_slice(),
+            "icons/lucide/server.svg" => {
+                include_bytes!("../assets/icons/lucide/server.svg").as_slice()
+            }
+            "icons/lucide/settings.svg" => {
+                include_bytes!("../assets/icons/lucide/settings.svg").as_slice()
+            }
+            _ => return gpui_kit::assets::Assets.load(path),
+        };
+        Ok(Some(Cow::Borrowed(data)))
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
 
 struct Options {
     profile: PathBuf,
@@ -140,7 +179,7 @@ pub fn run() -> Result<()> {
     let finish_runtime = runtime.clone();
     let (activation_tx, activation_rx) = std::sync::mpsc::sync_channel(32);
     let activation_overflow = Arc::new(AtomicBool::new(false));
-    let application = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let application = gpui_kit::application().with_assets(DesktopAssets);
     let urls_tx = activation_tx.clone();
     let urls_overflow = activation_overflow.clone();
     application.on_open_urls(move |urls| {
@@ -161,6 +200,17 @@ pub fn run() -> Result<()> {
     });
     application.run(move |cx| {
         gpui_kit::init(cx);
+        cx.text_system()
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!("../assets/fonts/Inter_400Regular.ttf").as_slice()),
+                Cow::Borrowed(include_bytes!("../assets/fonts/Inter_500Medium.ttf").as_slice()),
+                Cow::Borrowed(include_bytes!("../assets/fonts/Geist_400Regular.ttf").as_slice()),
+                Cow::Borrowed(include_bytes!("../assets/fonts/Geist_500Medium.ttf").as_slice()),
+                Cow::Borrowed(
+                    include_bytes!("../assets/fonts/GeistMono_400Regular.ttf").as_slice(),
+                ),
+            ])
+            .expect("无法注册 Arc 字体");
         cx.set_quit_mode(QuitMode::Explicit);
         cx.set_app_identity("one.leaper.vibeface", "Vibeface");
         let mut menu = host::platform::install_menus(cx);
@@ -190,6 +240,9 @@ pub fn run() -> Result<()> {
         cx.on_system_notification_response(move |response, cx| {
             if let Some(NativeAction::Notification{route})=notification_state.borrow_mut().respond(response.tag.as_ref()) {
                 let _ = notification_view.update(cx, |app, cx| app.open_notification_route(&route,cx));
+                // `cx.activate` is a no-op on Linux; restoring the window itself is what brings a
+                // minimized or background desktop forward after a notification click.
+                let _ = visible.update(cx, |_, window, _| window.activate_window());
                 cx.activate(true);
             }
         });

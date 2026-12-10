@@ -17,6 +17,7 @@ use tokio::{
 use vibeface_client::{
     Action, ClientEvent, ClientReader, OperationSnapshot, OperationState, ReadRequest,
     history::{HistoryRequest, HistorySection},
+    reconnect_delay,
     wire::{InputIntent, InputRequest, InputRoute, InputTarget},
 };
 
@@ -922,10 +923,11 @@ async fn reconnect(
     reader: &mut ClientReader,
     events: &mut broadcast::Receiver<ClientEvent>,
 ) -> Result<()> {
-    reader.close();
+    let mut attempt = 0u32;
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        match profile.reader().await {
+        attempt = attempt.saturating_add(1);
+        tokio::time::sleep(reconnect_delay(attempt, false, 1.0)).await;
+        match reader.reconnect(profile.endpoint.clone()).await {
             Ok(next) => {
                 *events = next.subscribe();
                 *reader = next;

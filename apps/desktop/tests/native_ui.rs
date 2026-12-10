@@ -13,6 +13,7 @@ fn native_input_rejects_empty_and_keeps_attachment_only_messages() {
         text: " \n ".into(),
         attachments: vec![],
         expected_revision: None,
+        quotes: None,
     };
     assert_eq!(draft.validate(), Err("请输入消息或添加附件".into()));
     draft.attachments.push(Attachment {

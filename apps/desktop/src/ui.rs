@@ -91,6 +91,8 @@ pub struct Message {
     #[serde(default)]
     pub sender: Option<MessageSender>,
     #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
     pub target: Option<InputTarget>,
     #[serde(default)]
     pub rank: Option<String>,
@@ -108,6 +110,12 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub answers: Option<String>,
+    #[serde(default)]
+    pub merged: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Work {
@@ -115,6 +123,8 @@ pub struct Work {
     pub source_events: Vec<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    #[serde(default)]
+    pub thread: Option<String>,
     #[serde(default)]
     pub turn_id: Option<String>,
     #[serde(default)]
@@ -130,11 +140,31 @@ pub struct Work {
     pub result_text: String,
     #[serde(default)]
     pub target_node: String,
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub phase: Option<crate::views::records::WorkPhase>,
+    #[serde(default)]
+    pub stop: Option<String>,
+    #[serde(default)]
+    pub dispatched_at_ms: Option<i64>,
+    #[serde(default)]
+    pub finished_at_ms: Option<i64>,
+    #[serde(default)]
+    pub target: Option<InputTarget>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Question {
     #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
     pub about: Option<QuestionAbout>,
+    #[serde(default)]
+    pub attention: Option<QuestionAttention>,
     #[serde(default)]
     pub target: Option<InputTarget>,
     #[serde(default)]
@@ -150,6 +180,13 @@ pub struct Question {
     pub choices: Vec<Choice>,
     #[serde(default)]
     pub answer: Option<serde_json::Value>,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct QuestionAttention {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Choice {
@@ -207,6 +244,10 @@ pub struct Task {
     pub revision: u64,
     #[serde(default)]
     pub state: String,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 impl From<WorkspaceTask> for Task {
     fn from(task: WorkspaceTask) -> Self {
@@ -241,6 +282,8 @@ impl From<WorkspaceTask> for Task {
             dependencies: task.dependencies,
             revision: task.revision,
             state: state.into(),
+            created_at_ms: task.created_at_ms,
+            provider: task.provider,
         }
     }
 }
@@ -372,6 +415,40 @@ pub struct Job {
     pub message_id: Option<String>,
     #[serde(default)]
     pub failure: Option<vibeface_bridge::failure::ExecFailure>,
+    #[serde(default)]
+    pub hold_reason: Option<String>,
+    #[serde(default)]
+    pub reply_message_id: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<JobRuntime>,
+    #[serde(default)]
+    pub uncertain: bool,
+    #[serde(default)]
+    pub receipt: Option<serde_json::Value>,
+    #[serde(default)]
+    pub context: Option<serde_json::Value>,
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct JobRuntime {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub attempted_at_ms: i64,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub switched_from: Option<String>,
+    #[serde(default)]
+    pub switch_reason: Option<String>,
 }
 impl Job {
     pub fn is_active(&self) -> bool {
@@ -467,7 +544,31 @@ pub struct Conversation {
     #[serde(default)]
     pub questions: Vec<Question>,
     #[serde(default)]
+    pub sent: Vec<SentBotMessage>,
+    #[serde(default)]
+    pub sent_coverage: SentCoverage,
+    #[serde(default)]
     pub bot_settings: BotSettings,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SentBotMessage {
+    pub message_id: String,
+    pub to: String,
+    pub text: String,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub replied_by: Option<String>,
+    #[serde(default)]
+    pub trigger: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SentCoverage {
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub omitted: usize,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct BotSettings {
@@ -528,10 +629,16 @@ pub struct Snapshot {
     pub artifact_preview: Option<std::sync::Arc<crate::views::records::ArtifactPage>>,
     pub settings_review: Option<SettingsReviewView>,
     pub pending: Vec<Pending>,
+    pub pending_inputs: Vec<vibeface_client::PendingInput>,
     pub identity_plan: Option<IdentityPlanView>,
     pub drafts: Vec<NativeDraftSummary>,
     pub questions: Vec<Question>,
+    pub dismissed_questions: Vec<String>,
     pub notifications: Vec<Notification>,
+    pub notification_record_key: Option<String>,
+    pub notification_record: Option<serde_json::Value>,
+    pub notification_record_error: Option<String>,
+    pub notification_record_loading: bool,
     pub history_loading: Option<vibeface_protocol::history::HistorySection>,
     pub history_error: Option<String>,
     pub live: Vec<LiveProgress>,
@@ -544,6 +651,8 @@ pub struct Pending {
     pub id: String,
     pub state: String,
     pub target_node: String,
+    #[allow(dead_code)]
+    pub result: Option<serde_json::Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ComposerDraft {
@@ -552,6 +661,32 @@ pub struct ComposerDraft {
     pub text: String,
     pub attachments: Vec<Attachment>,
     pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub quotes: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct MemoryPreferenceDraft {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub memory_id: String,
+    pub base: Option<vibeface_client::MemoryBase>,
+    pub loaded: bool,
+    pub text: String,
+    pub pending_operation: Option<String>,
+    pub unknown: bool,
+    pub result: Option<MemoryReadState>,
+}
+#[derive(Clone, Debug)]
+pub struct MemoryReadState {
+    pub memory_id: String,
+    pub text: Option<String>,
+    pub metadata: MemoryMetadata,
+}
+#[derive(Clone, Debug)]
+pub struct SavedMemoryPreference {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub memory: MemoryReadState,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposerOwner {
@@ -877,6 +1012,9 @@ pub struct LiveProgress {
     pub items: Vec<(String, String)>,
     pub tools: Vec<ToolProgress>,
     pub tools_omitted: usize,
+    pub at_ms: i64,
+    pub target_node: Option<String>,
+    pub kind: Option<String>,
     #[doc(hidden)]
     pub unmatched_prunes: u8,
 }
@@ -973,6 +1111,11 @@ pub fn apply_progress(
     }
     current.trigger = event["trigger"].as_str().map(str::to_owned);
     current.work_id = event["work_id"].as_str().map(str::to_owned);
+    current.target_node = event["target_node"].as_str().map(str::to_owned);
+    current.kind = Some(kind.into());
+    current.at_ms = event["at_ms"]
+        .as_i64()
+        .unwrap_or_else(|| vibeface_protocol::now_ms() as i64);
     if sequence <= current.sequence {
         return Ok(false);
     }
@@ -1137,6 +1280,8 @@ pub struct Notification {
     pub conversation_id: String,
     #[serde(default)]
     pub target: Option<InputTarget>,
+    #[serde(default)]
+    pub focus: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

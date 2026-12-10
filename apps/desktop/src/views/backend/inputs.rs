@@ -19,7 +19,7 @@ impl Backend {
         saved: Option<DurableInputDraft>,
         owner: Option<ComposerOwner>,
         clear_attachment_scope: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let ack = InputAck {
             owner,
             conversation_id: conversation_id.clone(),
@@ -160,7 +160,7 @@ impl Backend {
                     text: draft.text.clone(),
                     attachments: draft.attachments.clone(),
                     report_results: true,
-                    quotes: None,
+                    quotes: draft.quotes.clone(),
                 },
                 prerequisite,
                 prerequisite_id: None,
@@ -187,6 +187,44 @@ impl Backend {
             saved.prerequisite_id = Some(prerequisite.id);
             write_draft(path.clone(), saved.clone()).await?;
         }
+        if draft.intent != InputIntent::NewTask
+            && matches!(
+                &draft.target,
+                InputTarget::BotMain { .. } | InputTarget::Task { .. } | InputTarget::Work { .. }
+            )
+        {
+            let target = draft.target.clone();
+            let questions = self
+                .state
+                .questions
+                .iter()
+                .filter(|question| {
+                    question.conversation_id == conversation_id
+                        && question.answer.is_none()
+                        && question.closed.is_none()
+                        && match (&question.target, &target) {
+                            (Some(question_target), target) => question_target == target,
+                            (None, InputTarget::BotMain { .. }) => true,
+                            _ => false,
+                        }
+                })
+                .map(|question| {
+                    (
+                        question.conversation_id.clone(),
+                        question.question_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            for (question_conversation, question_id) in questions {
+                let _ = self
+                    .submit(Action::Answer {
+                        conversation_id: question_conversation,
+                        question_id,
+                        text: "忽略".into(),
+                    })
+                    .await;
+            }
+        }
         let prerequisites = saved.prerequisite_id.iter().cloned().collect();
         let staged = client
             .stage_after(
@@ -197,6 +235,7 @@ impl Backend {
                 prerequisites,
             )
             .await?;
+        let operation_id = staged.id.clone();
         saved.input.route.sequence = staged.sequence.context("本机输入序号未持久化")?;
         write_draft(path.clone(), saved.clone()).await?;
         if let Some(scope) = clear_attachment_scope.as_deref() {
@@ -211,8 +250,10 @@ impl Backend {
                 id: item.id,
                 state: operation_label(item.state).into(),
                 target_node: item.target_node,
+                result: item.result,
             })
             .collect();
+        self.state.pending_inputs = client.pending_inputs().await?;
         self.publish();
         let _ = self.emit(Event::InputStored(ack)).await;
         if let Some(id) = &self.form_id {
@@ -229,7 +270,7 @@ impl Backend {
             ))
             .await;
         if !self.state.writable {
-            return Ok(());
+            return Ok(operation_id);
         }
         let completion = self.completion.clone();
         let generation = client.generation().to_owned();
@@ -263,7 +304,7 @@ impl Backend {
                 })
                 .await;
         });
-        Ok(())
+        Ok(operation_id)
     }
     pub(super) async fn flush_prepared(&self) -> Result<()> {
         if !self.state.writable || !self.state.online {
@@ -372,12 +413,14 @@ impl Backend {
                 text,
                 attachments: vec![],
                 expected_revision: None,
+                quotes: None,
             },
             None,
             None,
             None,
         )
         .await
+        .map(|_| ())
     }
 }
 
