@@ -21,7 +21,23 @@ export const botCopy = {
   deleteHint: (successor: string | null) => successor ? `「${successor}」接任主 Bot` : "停止回复，聊天不再显示",
   empty: "还没有说明、定时任务和笔记",
   skills: (skills: SkillSet, count: number) => skills === null ? "Skill · 全部可用" : `Skill · ${count}`,
+  noInstructions: "还没有约定，可在聊天中告诉它。",
+  requestSaved: "修改请求已保存在主聊天，等待 Bot 确认。",
+  noPrimary: "还没有主 Bot。先在 Bot 信息里设一个。",
+  rewriteInstructions: (instructions: string) => `请把这个 Bot 的职责与合作约定改为：\n\n${instructions}`,
 }
+
+/** An unconfirmed create keeps its fields; retrying sends them unchanged under the same ids. */
+export const pendingBotCopy = {
+  retry: "再试一次",
+  unconfirmed: "上次没确认是否建好，内容保持不变。",
+  rejected: "上次没建成，确认后可以修改。",
+  instructionsPlaceholder: "例如：帮我维护项目，回答问题并检查修改。",
+  instructionsNote: "这些是可编辑的职责与合作约定，不改变设备或目录权限。",
+  noFolders: "还没有可用的文件夹",
+  foldersAfterDevice: "设备能运行 Bot 后就能选",
+  createWhenOnline: "连上后就能创建。",
+} as const
 
 /** The heading of the card that lists what one turn changed in the bot. */
 export function changeTitle(changes: readonly BotChange[]): string {

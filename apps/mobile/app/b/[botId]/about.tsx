@@ -88,7 +88,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
     <Details label="换长相">
       <AvatarPicker botId={bot.bot_id} avatar={look.avatar} face={look.face} disabled={!shared.writable} busy={look.pending} pick={look.pick} />
     </Details>
-    <Section icon={ScrollText} title="职责与合作约定"><Text selectable>{bot.instructions.trim() || '还没有约定，可在聊天中告诉它。'}</Text><Button variant="secondary" className="self-start" onPress={() => setRequest({ key: 'profile', text: `请把这个 Bot 的职责与合作约定改为：\n\n${bot.instructions}` })}><Text>调整合作约定</Text></Button></Section>
+    <Section icon={ScrollText} title="职责与合作约定"><Text selectable>{bot.instructions.trim() || botCopy.noInstructions}</Text><Button variant="secondary" className="self-start" onPress={() => setRequest({ key: 'profile', text: botCopy.rewriteInstructions(bot.instructions) })}><Text>调整合作约定</Text></Button></Section>
     <SettingsGroup title="主动联系"><NotificationSettings botId={bot.bot_id} /></SettingsGroup>
     {request ? <Section icon={ScrollText} title="修改请求草稿"><BotRequestDraft key={`${shared.generation}:${bot.conversation_id}:${request.key}`} bot={bot} initialText={request.text} onClose={() => setRequest(null)} /></Section> : null}
     {schedules.length ? <Section icon={CalendarClock} title="定时任务" count={schedules.length}>

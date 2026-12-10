@@ -7,7 +7,7 @@ import { ScrollView, View } from 'react-native'
 import { KeyboardAwareScrollView, type KeyboardAwareScrollViewRef } from 'react-native-keyboard-controller'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { outcomeUnknown, rawError, workFailure } from '@vibeface/client/lib/errors.ts'
-import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpCopy, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
+import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpCopy, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, workComposerCopy, workCopy, workStopLabel, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
 import { projectName, questionFocusGoneInWork, questionFocusSyncPending, workApproval } from '@vibeface/client/workspace/questions.ts'
 import { workChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
@@ -155,7 +155,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
     </View>)}</View></Details> : null}
     {work.kind === 'task' ? <Details label="协调回合">
       {coordination ? <>
-        <Text>{!shared.connectionOnline || !shared.synced || shared.nodes.find((node) => node.device_id === device)?.online === false ? '当前状态未知，显示最近记录' : schedulerStatus(coordination.state).label}{coordination.lane ? ` · ${agentLaneLabels[coordination.lane]}` : ''}</Text>
+        <Text>{!shared.connectionOnline || !shared.synced || shared.nodes.find((node) => node.device_id === device)?.online === false ? workCopy.unknownRecent : schedulerStatus(coordination.state).label}{coordination.lane ? ` · ${agentLaneLabels[coordination.lane]}` : ''}</Text>
         {coordination.hold_reason ? <Text>{queueHoldLabels[coordination.hold_reason]}</Text> : null}
       </> : <Text>执行设备尚未提供这个任务的协调回合观察。</Text>}
       <Text className="text-sm text-muted">这里显示 Bot 的准备和排队情况，任务结果仍以上面的共享记录为准。</Text>
@@ -170,7 +170,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
       </View>)}
     </Section> : null}
     {canStop ? <ActionButton variant="secondary" className="self-start" icon={Square} iconClassName="fill-foreground" disabled={!shared.writable} action={() => shared.interruptWork(work.work_id)}>
-      {sharing.length ? `一起停止 ${sharing.length + 1} 个任务` : '停止任务'}
+      {workStopLabel(sharing.length)}
     </ActionButton> : null}
     {failed && device && fixOnDevice(work) ? <Button variant="secondary" className="self-start" onPress={() => router.push(device === ready?.entry.device_id ? '/ai' : `/device/${device}`)}>
       <Icon as={Settings} /><Text>{fixOnDeviceLabel(nodeName(device, lookup))}</Text>
@@ -182,7 +182,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
         if (taskTarget) {
           const state = await shared.readWorkspaceState({ task_id: taskTarget.task_id })
           const task = state.tasks.find((item) => item.task_id === taskTarget.task_id)
-          if (!task) throw new Error('尚未读到所属任务，请先查询任务。')
+          if (!task) throw new Error(workCopy.queryTaskFirst)
           if (task.action !== 'continue') { router.push(`/task/${task.task_id}`); return }
           revision = task.revision
         }
@@ -200,7 +200,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
       </View>
     </Details>
     {shared.pendingMessages.filter((item) => item.target.kind === 'work' && item.target.work_id === workId).map((item) => <InputStatus key={item.message_id} pending={item} />)}
-    <Composer value={text} onChange={changeText} files={files} onFiles={changeFiles} onPickFiles={(added) => { if (!selection.current) throw new Error('附件选择已结束，请重新选择。'); changeFiles([...filesRef.current, ...added]) }} attachmentScope={JSON.stringify([ready?.principal.network_id ?? '', conversationId, ['work', workId]])} blocked={inputPaused ? (unknown || work.outcome === 'unverified' ? '先让 Bot 查结果，再继续。' : '这个工作当前不能接收补充。') : shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读'} sending={false} label={inputIntent === 'continue' ? `补充给 ${work.title || '这个工作'}` : '发送为新任务'} sendLabel={inputIntent === 'continue' ? '补充这个工作' : '发送为新任务'} onSend={() => {
+    <Composer value={text} onChange={changeText} files={files} onFiles={changeFiles} onPickFiles={(added) => { if (!selection.current) throw new Error('附件选择已结束，请重新选择。'); changeFiles([...filesRef.current, ...added]) }} attachmentScope={JSON.stringify([ready?.principal.network_id ?? '', conversationId, ['work', workId]])} blocked={inputPaused ? (unknown || work.outcome === 'unverified' ? workCopy.checkBeforeContinue : workCopy.cannotSupplement) : shared.canSaveMessages ? null : shared.readOnlyNotice || shared.writeNotice || '尚未完成首读'} sending={false} label={workComposerCopy(inputIntent, work.title).label} sendLabel={workComposerCopy(inputIntent, work.title).send} onSend={() => {
       const submittedDraft = draftRef.current
       if (savingDrafts.current.has(submittedDraft)) return
       savingDrafts.current.add(submittedDraft)

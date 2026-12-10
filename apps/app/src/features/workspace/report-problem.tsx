@@ -3,14 +3,13 @@ import { BusyIcon,InlineError,SettingsRow,useAction } from "@/components/arc/pro
 import { useNavigate } from "@tanstack/react-router"
 import { lastFailure,problemReport,subscribeFailures } from "@vibeface/client/lib/error-ref.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
+import { botCopy } from "@vibeface/client/workspace/bot-settings.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { Checkbox } from "@vibeface/uiarc/checkbox/checkbox.tsx"
 import { Drawer,DrawerContent } from "@vibeface/uiarc/drawer/drawer.tsx"
 import { Textarea } from "@vibeface/uiarc/textarea/textarea.tsx"
 import { MessageSquareWarning,Send } from "lucide-react"
 import { useRef,useState,useSyncExternalStore } from "react"
-
-const noPrimary = "还没有主 Bot。先在 Bot 信息里设一个。"
 
 /**
  * 报告问题: the description, with the conversation last open and the latest error number when the person keeps
@@ -31,7 +30,7 @@ export function ReportProblem() {
   const conversationName = workspace.bots.find((bot) => bot.conversation_id === conversation)?.name
   const busy = action.busy !== null
   const submit = () => void action.run("send", async () => {
-    if (!primary) throw new Error(noPrimary)
+    if (!primary) throw new Error(botCopy.noPrimary)
     const message = problemReport({ description: text, conversation_id: withConversation ? conversation : undefined, ref: withRef ? failure?.ref : undefined })
     await workspace.sendMessage(message, [], [], { target: { kind: "bot_main", bot_id: primary.bot_id } })
     setOpen(false); setText("")
@@ -50,7 +49,7 @@ export function ReportProblem() {
             {failure ? <Checkbox label={`附带错误编号 #${failure.ref}`} checked={withRef} disabled={busy} onCheckedChange={(next) => setWithRef(next === true)} /> : null}
           </div> : null}
           <InlineError error={action.error} />
-          {!primary ? <p role="status" className="text-sm text-secondary">{noPrimary}</p> : !workspace.writable ? <p role="status" className="text-sm text-secondary">{workspace.writeNotice || "连上后就能发送。"}</p> : null}
+          {!primary ? <p role="status" className="text-sm text-secondary">{botCopy.noPrimary}</p> : !workspace.writable ? <p role="status" className="text-sm text-secondary">{workspace.writeNotice || "连上后就能发送。"}</p> : null}
           <div className="flex justify-end gap-2">
             <Button type="button" variant="ghost" onClick={() => setOpen(false)}>取消</Button>
             <Button type="submit" disabled={busy || !workspace.writable || !primary || !text.trim()} aria-busy={busy || undefined}><BusyIcon busy={busy} icon={Send} />发送</Button>

@@ -151,8 +151,8 @@ export function BotPanelButton() {
           {empty ? <EmptyState icon={NotebookPen} className="py-4" title={botCopy.empty}
             action={<Button type="button" size="sm" variant="secondary" onClick={() => { toComposer.current = true; setOpen(false) }}><MessageCircle aria-hidden="true" />去聊天里说</Button>} /> : null}
           <SettingsGroup title="职责与合作约定">
-            <p className="px-4 py-3 whitespace-pre-wrap [overflow-wrap:anywhere]">{bot.instructions.trim() || '还没有约定，可在聊天中告诉它。'}</p>
-            <div className="px-4 pb-3"><Button type="button" variant="secondary" size="sm" onClick={() => setRequest({ key: 'profile', text: `请把这个 Bot 的职责与合作约定改为：\n\n${bot.instructions}` })}>调整合作约定</Button></div>
+            <p className="px-4 py-3 whitespace-pre-wrap [overflow-wrap:anywhere]">{bot.instructions.trim() || botCopy.noInstructions}</p>
+            <div className="px-4 pb-3"><Button type="button" variant="secondary" size="sm" onClick={() => setRequest({ key: 'profile', text: botCopy.rewriteInstructions(bot.instructions) })}>调整合作约定</Button></div>
           </SettingsGroup>
           <SettingsGroup title="主动联系">
             <SettingsRow icon={Bell} label="接收这个 Bot 的提醒" description={contactCopy.scope}><Switch aria-label={`接收 ${bot.name} 的提醒`} checked={!settings.mutedConversations.includes(bot.conversation_id)} disabled={!networkId} onCheckedChange={enabled => { try { const current = preferences.read(); preferences.write({ ...current, mutedConversations: enabled ? current.mutedConversations.filter(id => id !== bot.conversation_id) : [...current.mutedConversations, bot.conversation_id] }) } catch (cause) { toast(messageOf(cause), { tone: 'danger' }) } }} /></SettingsRow>
