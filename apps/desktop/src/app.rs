@@ -277,7 +277,6 @@ impl Desktop {
         let ai_endpoint_models_input = ai_input("可用模型（每行或逗号分隔）");
         let ai_env_input = ai_input("HTTPS_PROXY");
         let ai_backup_model_inputs = (0..5).map(|_| ai_input("模型名称")).collect();
-        drop(ai_input);
         let ai_secret_inputs = (0..12)
             .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("密钥").masked(true)))
             .collect();
