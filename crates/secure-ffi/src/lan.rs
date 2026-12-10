@@ -100,6 +100,9 @@ impl LanStream {
 
 #[uniffi::export]
 pub async fn lan_prepare() -> Result<()> {
+    if ENDPOINT.initialized() {
+        return Ok(());
+    }
     on_runtime(async { endpoint().await.map(|_| ()) }).await
 }
 
@@ -136,6 +139,9 @@ pub async fn native_connect(
 /// The device ID of this app's transport key, the `endpoint` a `relay_grant` names.
 #[uniffi::export]
 pub async fn native_endpoint_id() -> Result<String> {
+    if let Some(ep) = ENDPOINT.get() {
+        return Ok(ep.device_id());
+    }
     on_runtime(async { endpoint().await.map(LanEndpoint::device_id) }).await
 }
 

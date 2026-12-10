@@ -245,12 +245,16 @@ impl Graph {
                 task.waiting_reason = Some("assignment_not_adopted".into());
             }
         }
-        fn complete(
-            id: &str,
-            tasks: &BTreeMap<String, WorkspaceTask>,
-            visited: &mut BTreeSet<String>,
+        fn complete<'a>(
+            id: &'a str,
+            tasks: &'a BTreeMap<String, WorkspaceTask>,
+            visiting: &mut std::collections::HashSet<&'a str>,
+            memo: &mut std::collections::HashMap<&'a str, bool>,
         ) -> bool {
-            if !visited.insert(id.into()) {
+            if let Some(&cached) = memo.get(id) {
+                return cached;
+            }
+            if !visiting.insert(id) {
                 return false;
             }
             let result = tasks.get(id).is_some_and(|task| {
@@ -258,22 +262,29 @@ impl Graph {
                     && task
                         .dependencies
                         .iter()
-                        .all(|id| complete(id, tasks, visited))
+                        .all(|dep| complete(dep, tasks, visiting, memo))
             });
-            visited.remove(id);
+            visiting.remove(id);
+            memo.insert(id, result);
             result
         }
-        let completed: BTreeSet<_> = self
+        let mut visiting = std::collections::HashSet::new();
+        let mut memo = std::collections::HashMap::with_capacity(self.tasks.len());
+        let completed: std::collections::HashSet<String> = self
             .tasks
             .keys()
-            .filter(|id| complete(id, &self.tasks, &mut BTreeSet::new()))
+            .filter(|id| complete(id, &self.tasks, &mut visiting, &mut memo))
             .cloned()
             .collect();
-        let task_roots: BTreeMap<_, _> = self
-            .tasks
-            .values()
-            .map(|task| (task.task_id.clone(), task.root_task_id.clone()))
-            .collect();
+        let mut auto_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for assignment in self.assignments.values() {
+            if assignment.automatic
+                && let Some(task) = self.tasks.get(&assignment.task_id)
+            {
+                *auto_counts.entry(task.root_task_id.clone()).or_insert(0) += 1;
+            }
+        }
         for task in self.tasks.values_mut() {
             if matches!(
                 task.state,
@@ -284,14 +295,7 @@ impl Graph {
                 task.waiting_reason = Some("dependencies_incomplete".into());
             }
             if matches!(task.state, TaskState::NotStarted)
-                && self
-                    .assignments
-                    .values()
-                    .filter(|assignment| {
-                        assignment.automatic
-                            && task_roots.get(&assignment.task_id) == Some(&task.root_task_id)
-                    })
-                    .count()
+                && auto_counts.get(&task.root_task_id).copied().unwrap_or(0)
                     >= MAX_AUTOMATIC_ASSIGNMENTS
             {
                 task.state = TaskState::WaitingUser;
@@ -878,6 +882,45 @@ impl Graph {
         self.refresh();
         Ok(())
     }
+    pub(super) fn validate_command_dry_run(
+        &self,
+        hash: &str,
+        event: &Event,
+        command: &WorkspaceCommand,
+        cause: Option<&Cause>,
+        basis: VersionVector,
+    ) -> Result<()> {
+        let mut scratch = Graph {
+            channels: self.channels.clone(),
+            tasks: self.tasks.clone(),
+            assignments: self.assignments.clone(),
+            commands: BTreeMap::new(),
+            inputs: match command {
+                WorkspaceCommand::ControlInput { .. } => self.inputs.clone(),
+                WorkspaceCommand::AssignTask { .. } => cause
+                    .and_then(|c| {
+                        self.inputs
+                            .get(&c.message_id)
+                            .map(|v| (c.message_id.clone(), v.clone()))
+                    })
+                    .into_iter()
+                    .collect(),
+                _ => BTreeMap::new(),
+            },
+            queue_order: if matches!(command, WorkspaceCommand::ControlInput { .. }) {
+                self.queue_order.clone()
+            } else {
+                Vec::new()
+            },
+            last_rank: String::new(),
+            stopped: self.stopped.clone(),
+            retry_blocked: self.retry_blocked.clone(),
+            dirty_tasks: BTreeSet::new(),
+            dirty_assignments: BTreeSet::new(),
+            replace_lookups: false,
+        };
+        scratch.apply_command(hash, event, command, cause, basis)
+    }
     pub(super) fn record(
         &mut self,
         hash: &str,
@@ -893,9 +936,10 @@ impl Graph {
             ..
         } = &event.body
         {
-            self.inputs
-                .entry(message_id.clone())
-                .or_insert_with(|| InputControlState {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                self.inputs.entry(message_id.clone())
+            {
+                slot.insert(InputControlState {
                     source_event: hash.into(),
                     control_event: hash.into(),
                     target: target.clone(),
@@ -905,7 +949,6 @@ impl Graph {
                     text: None,
                     attachments: None,
                 });
-            if !self.queue_order.contains(message_id) {
                 self.queue_order.push(message_id.clone());
             }
             self.last_rank = rank.into();
@@ -929,31 +972,44 @@ impl Graph {
         if self.commands.contains_key(command_id) {
             return Ok(());
         }
-        let mut next = self.clone();
-        let error = next
+        let snapshot_channels = matches!(
+            command,
+            WorkspaceCommand::CreateChannel { .. } | WorkspaceCommand::ConfigureChannel { .. }
+        )
+        .then(|| self.channels.clone());
+        let snapshot_inputs = matches!(command, WorkspaceCommand::ControlInput { .. })
+            .then(|| (self.inputs.clone(), self.queue_order.clone()));
+        let snapshot_tasks = self.tasks.clone();
+        let snapshot_assignments = self.assignments.clone();
+        let snapshot_stopped = self.stopped.clone();
+        let snapshot_retry_blocked = self.retry_blocked.clone();
+        let error = self
             .apply_command(hash, event, command, cause.as_ref(), basis)
             .err()
             .map(|error| error.to_string());
-        if error.is_none() {
-            if !next.replace_lookups {
-                let changed_tasks: BTreeSet<_> = self
-                    .tasks
-                    .keys()
-                    .chain(next.tasks.keys())
-                    .filter(|id| self.tasks.get(*id) != next.tasks.get(*id))
-                    .cloned()
-                    .collect();
-                let changed_assignments: BTreeSet<_> = self
-                    .assignments
-                    .keys()
-                    .chain(next.assignments.keys())
-                    .filter(|id| self.assignments.get(*id) != next.assignments.get(*id))
-                    .cloned()
-                    .collect();
-                next.dirty_tasks.extend(changed_tasks);
-                next.dirty_assignments.extend(changed_assignments);
+        if error.is_some() {
+            if let Some(channels) = snapshot_channels {
+                self.channels = channels;
             }
-            *self = next;
+            if let Some((inputs, queue_order)) = snapshot_inputs {
+                self.inputs = inputs;
+                self.queue_order = queue_order;
+            }
+            self.tasks = snapshot_tasks;
+            self.assignments = snapshot_assignments;
+            self.stopped = snapshot_stopped;
+            self.retry_blocked = snapshot_retry_blocked;
+        } else if !self.replace_lookups {
+            for id in snapshot_tasks.keys().chain(self.tasks.keys()) {
+                if snapshot_tasks.get(id) != self.tasks.get(id) {
+                    self.dirty_tasks.insert(id.clone());
+                }
+            }
+            for id in snapshot_assignments.keys().chain(self.assignments.keys()) {
+                if snapshot_assignments.get(id) != self.assignments.get(id) {
+                    self.dirty_assignments.insert(id.clone());
+                }
+            }
         }
         self.commands.insert(
             command_id.clone(),

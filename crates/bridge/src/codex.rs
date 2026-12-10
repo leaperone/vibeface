@@ -317,6 +317,10 @@ impl CodexClient {
         self.cache.read().await.snapshot()
     }
 
+    pub async fn connection_state(&self) -> Value {
+        self.cache.read().await.connection.clone()
+    }
+
     /// What the web shows: connection, each thread's status, plan, reasoning summary and token
     /// usage, and rate limits. Commands, output, diffs and changed files stay out.
     pub async fn status(&self) -> Value {
@@ -784,7 +788,7 @@ impl Cache {
             "thread/settings/updated" => state.settings = bounded(&params["threadSettings"]),
             "thread/goal/updated" => state.goal = bounded(&params["goal"]),
             "thread/goal/cleared" => state.goal = Value::Null,
-            "thread/tokenUsage/updated" => state.token_usage = params["tokenUsage"].clone(),
+            "thread/tokenUsage/updated" => state.token_usage = bounded(&params["tokenUsage"]),
             "turn/started" => {
                 state.status = json!({"type":"active","activeFlags":[]});
                 state.begin_turn(&params["turn"]);
@@ -1461,7 +1465,8 @@ pub struct DirectSession {
     /// are not resumed.
     started: HashSet<String>,
     /// Notifications that arrived while a request waited for its answer, oldest first.
-    arrived: VecDeque<Value>,
+    arrived: VecDeque<(Value, usize)>,
+    arrived_bytes: usize,
     poisoned: bool,
     /// The `userAgent` the App Server answered `initialize` with.
     pub user_agent: String,
@@ -1475,6 +1480,7 @@ impl DirectSession {
             next_id: 0,
             started: HashSet::new(),
             arrived: VecDeque::new(),
+            arrived_bytes: 0,
             poisoned: false,
             user_agent: String::new(),
         };
@@ -1562,12 +1568,9 @@ impl DirectSession {
                 continue;
             }
             if message["method"].is_string() {
-                let retained = self.arrived.iter().fold(0usize, |bytes, value| {
-                    bytes.saturating_add(transport::value_bytes(value))
-                });
+                let message_bytes = transport::value_bytes(&message);
                 if self.arrived.len() >= transport::QUEUE_ITEMS
-                    || transport::value_bytes(&message)
-                        > transport::QUEUE_BYTES.saturating_sub(retained)
+                    || message_bytes > transport::QUEUE_BYTES.saturating_sub(self.arrived_bytes)
                 {
                     self.poisoned = true;
                     let _ = timeout(Duration::from_secs(1), self.stream.close(None)).await;
@@ -1576,7 +1579,8 @@ impl DirectSession {
                             .into(),
                     ));
                 }
-                self.arrived.push_back(message);
+                self.arrived_bytes = self.arrived_bytes.saturating_add(message_bytes);
+                self.arrived.push_back((message, message_bytes));
                 continue;
             }
             if message
@@ -1601,7 +1605,8 @@ impl DirectSession {
         if self.poisoned {
             return Err(rejected("Codex connection needs a fresh readback session"));
         }
-        if let Some(message) = self.arrived.pop_front() {
+        if let Some((message, message_bytes)) = self.arrived.pop_front() {
+            self.arrived_bytes = self.arrived_bytes.saturating_sub(message_bytes);
             return Ok(message);
         }
         loop {
@@ -2596,6 +2601,22 @@ mod tests {
             "params":{"threadId":"active-thread","status":{"type":"active"}}
         }));
         assert!(cache.threads.contains_key("active-thread"));
+    }
+
+    #[test]
+    #[ignore = "manual cache memory comparison workload"]
+    fn cache_thread_workload_measurement() {
+        let mut cache = Cache::default();
+        for id in 0..5000 {
+            cache.observe_event(&json!({"method":"thread/started","params":{"thread":{"id":format!("measure-{id}"),"status":{"type":"idle"}}}}));
+        }
+        let status: Vec<Value> = cache.threads.iter().map(|(id, thread)| json!({"thread_id":id,"name":thread.name,"status":thread.status,"cwd":thread.cwd,"plan":thread.plan,"reasoning":thread.reasoning,"token_usage":thread.token_usage})).collect();
+        println!(
+            "cache_measurement threads={} status_bytes={}",
+            cache.threads.len(),
+            serde_json::to_vec(&status).unwrap().len()
+        );
+        assert!(cache.threads.len() <= THREAD_CACHE_LIMIT);
     }
 
     #[test]

@@ -228,10 +228,41 @@ pub(crate) fn sync_workspace_terminal_entries(
     assignments: &std::collections::BTreeMap<String, vibeface_protocol::workspace::Assignment>,
     last_rank: &str,
 ) -> Result<()> {
-    connection.execute(
-        "DELETE FROM work_journal WHERE network_id=? AND kind IN ('task', 'assignment')",
-        [network],
-    )?;
+    sync_workspace_terminal_entries_dirty(
+        connection,
+        network,
+        tasks,
+        assignments,
+        None,
+        None,
+        last_rank,
+    )
+}
+
+pub(crate) fn sync_workspace_terminal_entries_dirty(
+    connection: &Connection,
+    network: &str,
+    tasks: &std::collections::BTreeMap<String, vibeface_protocol::workspace::WorkspaceTask>,
+    assignments: &std::collections::BTreeMap<String, vibeface_protocol::workspace::Assignment>,
+    dirty_tasks: Option<&std::collections::BTreeSet<String>>,
+    dirty_assignments: Option<&std::collections::BTreeSet<String>>,
+    last_rank: &str,
+) -> Result<()> {
+    let replace_all = dirty_tasks.is_none() || dirty_assignments.is_none();
+    if !replace_all
+        && dirty_tasks.is_none_or(std::collections::BTreeSet::is_empty)
+        && dirty_assignments.is_none_or(std::collections::BTreeSet::is_empty)
+    {
+        return Ok(());
+    }
+    if replace_all {
+        connection.execute(
+            "DELETE FROM work_journal WHERE network_id=? AND kind IN ('task', 'assignment')",
+            [network],
+        )?;
+    }
+    let mut bot_conversations: std::collections::HashMap<&str, Option<String>> =
+        std::collections::HashMap::new();
     let mut insert = connection.prepare_cached(
         "INSERT INTO work_journal(network_id,conversation_id,entry_id,kind,ref_id,outcome,summary,references_json,rank,recorded_at_ms)
          VALUES(?,?,?,?,?,?,?,?,?,?)
@@ -242,14 +273,38 @@ pub(crate) fn sync_workspace_terminal_entries(
            rank=excluded.rank,
            recorded_at_ms=excluded.recorded_at_ms",
     )?;
-    for task in tasks.values() {
+    let mut delete_one = connection
+        .prepare_cached("DELETE FROM work_journal WHERE network_id=? AND kind=? AND entry_id=?")?;
+    let task_ids: Vec<&str> = match dirty_tasks {
+        Some(ids) if !replace_all => ids.iter().map(String::as_str).collect(),
+        _ => tasks.keys().map(String::as_str).collect(),
+    };
+    for task_id in task_ids {
+        let entry_id = format!("task:{task_id}");
+        let Some(task) = tasks.get(task_id) else {
+            if !replace_all {
+                delete_one.execute(params![network, "task", entry_id])?;
+            }
+            continue;
+        };
         let outcome = match task.state {
             TaskState::Completed => "completed",
             TaskState::Cancelled => "cancelled",
-            _ => continue,
+            _ => {
+                if !replace_all {
+                    delete_one.execute(params![network, "task", entry_id])?;
+                }
+                continue;
+            }
         };
-        let Some(conversation_id) = bot_conversation_id(connection, network, &task.owner_bot)?
-        else {
+        let conversation_id = if let Some(cached) = bot_conversations.get(task.owner_bot.as_str()) {
+            cached.clone()
+        } else {
+            let found = bot_conversation_id(connection, network, &task.owner_bot)?;
+            bot_conversations.insert(task.owner_bot.as_str(), found.clone());
+            found
+        };
+        let Some(conversation_id) = conversation_id else {
             continue;
         };
         let summary_src = if !task.title.trim().is_empty() {
@@ -262,7 +317,7 @@ pub(crate) fn sync_workspace_terminal_entries(
         insert.execute(params![
             network,
             conversation_id,
-            format!("task:{}", task.task_id),
+            entry_id,
             "task",
             task.task_id,
             outcome,
@@ -272,17 +327,38 @@ pub(crate) fn sync_workspace_terminal_entries(
             task.updated_at_ms,
         ])?;
     }
-    for assignment in assignments.values() {
+    let assignment_ids: Vec<&str> = match dirty_assignments {
+        Some(ids) if !replace_all => ids.iter().map(String::as_str).collect(),
+        _ => assignments.keys().map(String::as_str).collect(),
+    };
+    for assignment_id in assignment_ids {
+        let entry_id = format!("assignment:{assignment_id}");
+        let Some(assignment) = assignments.get(assignment_id) else {
+            if !replace_all {
+                delete_one.execute(params![network, "assignment", entry_id])?;
+            }
+            continue;
+        };
         let outcome = match assignment.state {
             AssignmentState::Completed => "completed",
             AssignmentState::Stopped => "stopped",
             AssignmentState::Unknown => "unknown",
             AssignmentState::Proposed | AssignmentState::Accepted | AssignmentState::Adopted => {
+                if !replace_all {
+                    delete_one.execute(params![network, "assignment", entry_id])?;
+                }
                 continue;
             }
         };
-        let Some(conversation_id) = bot_conversation_id(connection, network, &assignment.bot_id)?
-        else {
+        let conversation_id =
+            if let Some(cached) = bot_conversations.get(assignment.bot_id.as_str()) {
+                cached.clone()
+            } else {
+                let found = bot_conversation_id(connection, network, &assignment.bot_id)?;
+                bot_conversations.insert(assignment.bot_id.as_str(), found.clone());
+                found
+            };
+        let Some(conversation_id) = conversation_id else {
             continue;
         };
         let summary_src = assignment.result.as_deref().unwrap_or("");
@@ -295,7 +371,7 @@ pub(crate) fn sync_workspace_terminal_entries(
         insert.execute(params![
             network,
             conversation_id,
-            format!("assignment:{}", assignment.assignment_id),
+            entry_id,
             "assignment",
             assignment.assignment_id,
             outcome,

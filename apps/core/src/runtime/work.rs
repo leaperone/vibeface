@@ -1429,14 +1429,18 @@ impl Runtime {
             .store
             .call("work.children", move |store| {
                 let network = call_network.as_str();
-                let work_id = call_work.as_str();
                 let mut children = Vec::new();
-                for work in store.works(network, &conversation)? {
-                    if work.parent.as_deref() == Some(work_id)
-                        && store
-                            .work_record(&work.work_id)?
-                            .is_some_and(|child| live(&child))
+                for work_id in store.work_ids(network, &conversation)? {
+                    if !store
+                        .work_record(&work_id)?
+                        .is_some_and(|child| live(&child))
                     {
+                        continue;
+                    }
+                    let Some(work) = store.work(network, &work_id)? else {
+                        continue;
+                    };
+                    if work.parent.as_deref() == Some(call_work.as_str()) {
                         children.push(work.work_id);
                     }
                 }
@@ -1764,6 +1768,9 @@ impl Runtime {
         let Some(thread) = turn.thread else {
             return Ok(());
         };
+        if !turn.boundary && turn.turn.is_none() {
+            return Ok(());
+        }
         let call_thread = thread.to_owned();
         let records = self
             .store
@@ -1827,6 +1834,7 @@ impl Runtime {
             // before the client reports its threads observed.
             node.observe_live_threads().await;
             node.codex.start();
+            let mut cached_network: Option<String> = None;
             while let Some(event) = events.recv().await {
                 let applied = match event {
                     ExecEvent::Request(request) => {
@@ -1838,7 +1846,15 @@ impl Runtime {
                     ExecEvent::Disconnected => node.on_connection(false).await,
                     ExecEvent::Message(message) => {
                         node.triage_app_server(&message);
-                        let network = node.store.call("work.network", |store| store.network()).await;
+                        let network = if let Some(ref net) = cached_network {
+                            Ok(Some(net.clone()))
+                        } else {
+                            let loaded = node.store.call("work.network", |store| store.network()).await;
+                            if let Ok(Some(ref net)) = loaded {
+                                cached_network = Some(net.clone());
+                            }
+                            loaded
+                        };
                         match network {
                             Ok(Some(network)) => node.route_turn_event(&network, message).await,
                             other => other.map(|_| ()),

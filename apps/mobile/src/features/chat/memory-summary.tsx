@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { View } from 'react-native'
 import { memoryBase, memoryResultLabel, memorySaved, memorySyncConflictLabel, type MemoryControls } from '@vibeface/client/workspace/memory.ts'
-import { memoryConflictLabel, memoryOrigins } from '@vibeface/client/workspace/labels.ts'
+import { memoryConflictEpochLine, memoryConflictLabel, memoryConflictRevisionLine, memoryOrigins } from '@vibeface/client/workspace/labels.ts'
 import { newId } from '@vibeface/client/workspace/storage.ts'
 import type { BotSettings, ContextProjection, MemoryBase, MemoryControlResult } from '@vibeface/client/workspace/types.ts'
 import { ErrorText, useAction } from '@/components/action'
@@ -54,7 +54,7 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
         <Button variant="secondary" className="self-start" disabled={!memory.writable || busy !== null || draft !== null} onPress={() => start(entry)}><Text>{entry.metadata.user_controlled ? '编辑记忆' : '编辑并接管'}</Text></Button>
       </View>) : <Text className="text-muted">当前记录没有已保存记忆</Text>}
     </Details>
-    {settings.memory_conflicts?.length ? <Details label={`查看记忆冲突 · ${settings.memory_conflicts.length}`}>{settings.memory_conflicts.map((conflict) => <View key={conflict.history_id} className="gap-1"><Text>{memoryConflictLabel(conflict.reason)}</Text><Text selectable className="font-mono text-sm">记忆 {conflict.memory_id} · 数据版本 {conflict.expected_epoch} / {conflict.actual_epoch}</Text><Text selectable className="font-mono text-sm">预期 {conflict.expected_revision || '尚无版本'} · 当前 {conflict.actual_revision || '已移除'}</Text></View>)}</Details> : null}
+    {settings.memory_conflicts?.length ? <Details label={`查看记忆冲突 · ${settings.memory_conflicts.length}`}>{settings.memory_conflicts.map((conflict) => <View key={conflict.history_id} className="gap-1"><Text>{memoryConflictLabel(conflict.reason)}</Text><Text selectable className="font-mono text-sm">{memoryConflictEpochLine(conflict)}</Text><Text selectable className="font-mono text-sm">{memoryConflictRevisionLine(conflict)}</Text></View>)}</Details> : null}
     <Details label={`查看同步冲突 · ${settings.memory_sync_conflicts.items.length}${settings.memory_sync_conflicts.has_more ? '+' : ''}`}>
       <Text className="text-sm text-muted">同步冲突记录共享历史中的其他分支，不代表未保存草稿或本轮待办。</Text>
       {settings.memory_sync_conflicts.items.length ? settings.memory_sync_conflicts.items.map((conflict) => <View key={`${conflict.memory_id}:${conflict.losing_revision}`} className="gap-1"><Text>{memorySyncConflictLabel(conflict.reason)}</Text><Text selectable className="font-mono text-sm">记忆 {conflict.memory_id}</Text><Text selectable className="font-mono text-sm">当前 {conflict.winning_revision} · 其他分支 {conflict.losing_revision}</Text></View>) : <Text className="text-sm text-muted">当前入口未发现同步冲突</Text>}

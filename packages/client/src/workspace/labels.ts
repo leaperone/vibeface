@@ -49,6 +49,18 @@ export const triageUnknownEventsNote = "结果待确认的事件不会自动重�
 export const contextIndexLabels: Record<string, string> = { skills: 'Skill', schedules: '定时任务', memory: '记忆索引', sessions: '外部会话', sent: '发出的消息', bots: 'Bot' }
 export const memoryOrigins: Record<NonNullable<MemoryEntry['metadata']>['origin'], string> = { agent: 'Bot 记录', user: '你记录' }
 export const memoryConflictLabel = (reason: string) => reason === 'user_controlled' ? '受用户保护，未自动覆盖' : reason === 'epoch_changed' ? '数据版本已变化，未覆盖现有记忆' : reason === 'revision_changed' ? '记忆已被更新，未覆盖新值' : reason === 'capacity_exceeded' ? '记忆数量已达上限，未提交这条新增记忆' : '提交冲突，未覆盖现有记忆'
+export function memoryConflictRevisionLine(conflict: { expected_revision?: string | null; actual_revision?: string | null }): string {
+  return `预期 ${conflict.expected_revision || '尚无版本'} · 当前 ${conflict.actual_revision || '已移除'}`
+}
+export function memoryConflictRecordLine(conflict: { memory_id: string; expected_revision?: string | null; actual_revision?: string | null }): string {
+  return `记忆 ${conflict.memory_id} · ${memoryConflictRevisionLine(conflict)}`
+}
+export function memoryConflictEpochLine(conflict: { memory_id: string; expected_epoch: unknown; actual_epoch: unknown }): string {
+  return `记忆 ${conflict.memory_id} · 数据版本 ${conflict.expected_epoch} / ${conflict.actual_epoch}`
+}
+export function sessionConfigCarryoverCopy(pendingGeneration: boolean): string {
+  return pendingGeneration ? '配置已更新，当前回合继续使用原配置，下一轮生效。' : '配置变更从下一轮生效，当前回合按启动时的配置继续。'
+}
 export const queueHoldLabels: Record<QueueHoldReason, string> = {
   active_turn: '等待当前回合结束', steering_settlement: '等待补充消息结清', provider_serial: '等待 AI 空闲',
   task_limit: '等待 Bot 任务名额', machine_slot: '等待设备运行名额', pending_check: '等待确认上一轮结果',
@@ -157,6 +169,33 @@ const taskStates: Record<string, string> = {
 export const taskLabel = (state: string) => taskStates[state] ?? stateNames[state] ?? state
 /** A task still running when this device went offline may have moved on since; it reads unknown, not running. */
 export const taskStale = (state: string, connected: boolean) => !connected && taskActive(state)
+/** Cached records banner when the live snapshot is disconnected or still catching up. */
+export function recentRecordsNotice(connectionOnline: boolean, synced: boolean): string | null {
+  if (!connectionOnline) return "连接已断开，显示最近记录；当前状态未知。"
+  if (!synced) return "当前连接尚未完成首读，显示已知记录。"
+  return null
+}
+
+/** Why a queued `bot_main` text send cannot take attachments, a new task, or another target. */
+export const queueMainTextCopy = {
+  attachments: '连上并同步后才能发送附件。',
+  newTask: '连上并同步后才能创建新任务。',
+  otherTarget: '连上并同步后才能发给这个目标。',
+  offlinePlaceholder: '离线可发消息，连上后送达',
+  syncingPlaceholder: '正在同步，可先发消息',
+} as const
+
+/** First matching refusal for a queue-only send; null when plain `bot_main` text is allowed. */
+export function queueMainTextRefusal(input: { hasFiles?: boolean; intent?: string; otherTarget?: boolean }): string | null {
+  if (input.hasFiles) return queueMainTextCopy.attachments
+  if (input.intent && input.intent !== 'continue') return queueMainTextCopy.newTask
+  if (input.otherTarget) return queueMainTextCopy.otherTarget
+  return null
+}
+
+export function queueMainTextPlaceholder(reason: 'offline' | 'syncing'): string {
+  return reason === 'offline' ? queueMainTextCopy.offlinePlaceholder : queueMainTextCopy.syncingPlaceholder
+}
 export const staleTaskLabel = "状态未知"
 /** A task that stopped without a cause of its own: stopped by hand, or its device or app went away mid-turn. Nothing redoes it. */
 export const interruptedCopy = { reason: "中途停下了，不会自动重做" }

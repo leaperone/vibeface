@@ -33,7 +33,7 @@ use std::{
     num::NonZeroU32,
     path::Path,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -67,6 +67,29 @@ const FORWARD_DIAL_TIMEOUT: Duration = Duration::from_secs(7);
 const QUEUE_NOTICE: Duration = Duration::from_secs(2);
 /// What a waiting browser may send before its turn: its first handshake message.
 const QUEUED_FRAMES: usize = 4;
+/// All browser, CLI, and forwarded client sessions share one process-wide budget.
+pub(crate) static CLIENT_SOCKETS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(crate::api::MAX_CLIENT_SOCKETS)));
+
+/// Slots only this device's own browsers and CLI may take: members' forwarded streams stop at
+/// `MAX_CLIENT_SOCKETS - LOCAL_CLIENT_RESERVE`, so they cannot lock the owner out.
+const LOCAL_CLIENT_RESERVE: usize = 32;
+
+pub(crate) fn try_client_slot(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    semaphore.clone().try_acquire_owned().ok()
+}
+
+fn try_forwarded_slot(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    reserve: usize,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if semaphore.available_permits() <= reserve {
+        return None;
+    }
+    try_client_slot(semaphore)
+}
 /// Sessions from devices that are not members yet (joining, recovering) share a few slots and
 /// close after `GUEST_LIFETIME`, longer than an invite lives.
 static GUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
@@ -526,13 +549,19 @@ async fn relay_frames(
     let mut pace = rate.map(|rate| Pace::new(rate, Instant::now()));
     loop {
         let (frame, to_target) = tokio::select! {
-            frame = client.next() => match frame {
+            frame = tokio::time::timeout(IDLE_TIMEOUT, client.next()) => match frame {
+                Err(_) => return Err(anyhow!("forwarded client read timed out")),
+                Ok(frame) => match frame {
                 Some(Ok(Message::Close(_))) | None => return Ok(()),
                 Some(frame) => (frame?, true),
+                },
             },
-            frame = target.next() => match frame {
+            frame = tokio::time::timeout(IDLE_TIMEOUT, target.next()) => match frame {
+                Err(_) => return Err(anyhow!("forwarded target read timed out")),
+                Ok(frame) => match frame {
                 None => return Ok(()),
                 Some(frame) => (frame?, false),
+                },
             },
         };
         if let Some(pace) = &mut pace {
@@ -547,9 +576,13 @@ async fn relay_frames(
             }
         }
         if to_target {
-            target.send(frame).await?;
+            tokio::time::timeout(CALL_TIMEOUT, target.send(frame))
+                .await
+                .context("forwarded client write timed out")??;
         } else {
-            client.send(frame).await?;
+            tokio::time::timeout(CALL_TIMEOUT, client.send(frame))
+                .await
+                .context("forwarded client write timed out")??;
         }
     }
 }
@@ -583,7 +616,11 @@ impl Pace {
 
 /// The target side of `vibeface/client/1`: each stream is one forwarded client session.
 pub async fn serve_forwarded(node: Arc<Runtime>, connection: Connection) -> Result<()> {
-    while let Ok((send, recv)) = connection.accept_bi().await {
+    while let Ok((mut send, recv)) = connection.accept_bi().await {
+        let Some(permit) = try_forwarded_slot(&CLIENT_SOCKETS, LOCAL_CLIENT_RESERVE) else {
+            let _ = send.reset(0u32.into());
+            continue;
+        };
         let node = node.clone();
         let transport = SessionTransport::Quic(connection.clone());
         tokio::spawn(async move {
@@ -592,6 +629,7 @@ pub async fn serve_forwarded(node: Arc<Runtime>, connection: Connection) -> Resu
             {
                 tracing::debug!(%error, "forwarded client session closed");
             }
+            drop(permit);
         });
     }
     Ok(())
@@ -892,7 +930,11 @@ const RECOVERY_DUE: &str = "this recovery is about to take effect and can no lon
 const RECOVERY_READ_DOMAIN: &str = "identity-recovery-read";
 
 async fn dispatch(node: &Arc<Runtime>, session: &mut Session, input: ClientInput) -> Result<Value> {
-    if command::client_policy(&input).consistency == ReadConsistency::CommittedDisplay {
+    // Join requests also come through here from devices not yet in the network; they are not
+    // the owner's actions and must not let a stranger fill the log.
+    let action = session.operator.then(|| UserAction::of(&input)).flatten();
+    let result = if command::client_policy(&input).consistency == ReadConsistency::CommittedDisplay
+    {
         let authority = Authority::initialize(node, session, node.local_access.subscribe()).await?;
         let principal = authority.display_principal(node, session).await?;
         let result = dispatch_inner(node, session, input, Some(principal.clone())).await;
@@ -900,6 +942,116 @@ async fn dispatch(node: &Arc<Runtime>, session: &mut Session, input: ClientInput
         result
     } else {
         dispatch_inner(node, session, input, None).await
+    };
+    if let Some(action) = action {
+        action.log(session, &result);
+    }
+    result
+}
+
+/// Reads and plumbing outside the Read lane, which `user.action` would otherwise log on every poll.
+const NOT_ACTIONS: &[&str] = &[
+    "log",
+    "logs",
+    "subscribe",
+    "authenticate",
+    "info",
+    "conversation",
+    "confirm_writable",
+    "diagnostics",
+    "provider_models",
+    "provider_probe",
+    "join_check",
+    "join_status",
+    "recovery_state",
+    "node_join_status",
+    "node_join_check",
+];
+
+/// A write from any client, logged by name only: never its params or message text.
+struct UserAction {
+    method: &'static str,
+    command: Option<String>,
+    conversation_id: Option<String>,
+    started: std::time::Instant,
+}
+
+impl UserAction {
+    fn of(input: &ClientInput) -> Option<Self> {
+        let started = std::time::Instant::now();
+        let Ok(command) = input else {
+            return Some(Self {
+                method: "unknown",
+                command: None,
+                conversation_id: None,
+                started,
+            });
+        };
+        let business = match command {
+            ClientCommand::Rpc(Ok(business)) => Some(business),
+            _ => None,
+        };
+        let method = business.map_or_else(|| command.name().wire_name(), |b| b.wire_name());
+        if command.policy().lane == Lane::Read || NOT_ACTIONS.contains(&method) {
+            return None;
+        }
+        let Some(business) = business else {
+            return Some(Self {
+                method,
+                command: None,
+                conversation_id: None,
+                started,
+            });
+        };
+        let params = business.params().value();
+        let field = |value: &Value| value.as_str().map(str::to_owned);
+        Some(Self {
+            method,
+            command: matches!(business, BusinessCommand::WorkspaceCommand(_))
+                .then(|| field(&params["command"]["kind"]))
+                .flatten(),
+            conversation_id: field(&params["conversation_id"]),
+            started,
+        })
+    }
+
+    fn log(self, session: &Session, result: &Result<Value>) {
+        let Self {
+            method,
+            command,
+            conversation_id,
+            started,
+        } = self;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (device, operator) = (session.device_id.as_str(), session.operator);
+        match result {
+            Ok(_) => tracing::info!(
+                event = "user.action",
+                method,
+                command = command.as_deref(),
+                conversation_id = conversation_id.as_deref(),
+                device,
+                operator,
+                outcome = "ok",
+                duration_ms,
+                "user action"
+            ),
+            Err(error) => {
+                let error = format!("{error:#}");
+                tracing::warn!(
+                    event = "user.action",
+                    method,
+                    command = command.as_deref(),
+                    conversation_id = conversation_id.as_deref(),
+                    device,
+                    operator,
+                    outcome = "error",
+                    duration_ms,
+                    error,
+                    "user action"
+                )
+            }
+        }
     }
 }
 
@@ -2776,6 +2928,32 @@ async fn receive_value(socket: &mut ClientSocket, channel: &mut Channel) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forwarded_and_http_slots_share_the_same_budget() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = super::try_client_slot(&semaphore).expect("first slot");
+        assert!(super::try_client_slot(&semaphore).is_none());
+        drop(permit);
+        assert!(super::try_client_slot(&semaphore).is_some());
+    }
+
+    #[test]
+    fn forwarded_streams_leave_a_reserve_for_local_sessions() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let held: Vec<_> = (0..2)
+            .map(|_| super::try_forwarded_slot(&semaphore, 2).expect("below the forwarded limit"))
+            .collect();
+        assert!(
+            super::try_forwarded_slot(&semaphore, 2).is_none(),
+            "the last two slots are not for forwarded streams"
+        );
+        let local: Vec<_> = (0..2)
+            .map(|_| super::try_client_slot(&semaphore).expect("the reserve is for local sessions"))
+            .collect();
+        assert!(super::try_client_slot(&semaphore).is_none());
+        drop((held, local));
+    }
+
     async fn dispatch_wire_fixture(
         node: &Arc<Runtime>,
         session: &mut Session,
@@ -4472,6 +4650,7 @@ mod tests {
             message: format!("Missing environment variable after {codex_key} and {cursor_key}"),
             conversation_id: None,
             work_id: None,
+            trigger: None,
             thread_id: None,
             fields: Default::default(),
         });

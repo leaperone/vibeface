@@ -137,7 +137,7 @@ impl Genesis {
         canonical_json(&unsigned)
     }
 
-    fn validate_shape(&self) -> Result<()> {
+    pub(super) fn validate_shape(&self) -> Result<()> {
         ensure!(
             self.version == IDENTITY_VERSION,
             "unsupported identity version"
@@ -302,7 +302,7 @@ impl RootCheckpoint {
         canonical_json(&unsigned)
     }
 
-    fn validate_shape(&self) -> Result<()> {
+    pub(super) fn validate_shape(&self) -> Result<()> {
         ensure!(
             self.version == IDENTITY_VERSION && (2..=MAX_SAFE_INTEGER).contains(&self.epoch),
             "invalid recovery checkpoint"
@@ -349,6 +349,22 @@ impl RootCheckpoint {
             "recovery checkpoint belongs to another personal network"
         );
         self.validate_shape()?;
+        let signing = self.signing_bytes()?;
+        let message = crate::signing_message(RECOVERY_DOMAIN, &signing)?;
+        self.verify_with_message(genesis, signer, &message)
+    }
+
+    /// Same as `verify`, reusing pre-validated shape and pre-hashed `signing_message`.
+    pub(super) fn verify_with_message(
+        &self,
+        genesis: &Genesis,
+        signer: &str,
+        message: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            self.network_id == genesis.network_id,
+            "recovery checkpoint belongs to another personal network"
+        );
         ensure!(
             self.recovery_key != signer,
             "a recovery must hand over to a new recovery key"
@@ -356,13 +372,9 @@ impl RootCheckpoint {
         if let Some(directory) = &self.directory {
             ensure_not_root(signer, directory.members.iter())?;
         }
-        verify_payload(
-            signer,
-            RECOVERY_DOMAIN,
-            &self.signing_bytes()?,
-            &self.signature,
-        )
-        .context("recovery checkpoint is not signed by the current recovery key")
+        crate::verify_message(signer, message, &self.signature)
+            .map_err(anyhow::Error::from)
+            .context("recovery checkpoint is not signed by the current recovery key")
     }
 
     /// What a veto names.

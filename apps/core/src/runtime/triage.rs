@@ -47,6 +47,7 @@ const HELD_INSTRUCTIONS_BYTES: usize = 2 * crate::model::MAX_INSTRUCTIONS_BYTES;
 const WORK_PROMPT_BYTES: usize = 2000;
 const SCAN_EVERY: Duration = Duration::from_secs(300);
 const SCAN_WINDOW_MS: i64 = 24 * 3600 * 1000;
+const MAX_ROLLOUT_FILES: usize = 256;
 const SEEN_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 /// The session of an App Server request that belongs to no thread.
 const NO_THREAD: &str = "app-server";
@@ -2543,7 +2544,7 @@ impl Runtime {
             .codex_sessions
             .as_ref()
             .context("codex_sessions is required")?;
-        for path in rollouts(root, now_ms() - SCAN_WINDOW_MS) {
+        for path in newest_rollouts(root, now_ms() - SCAN_WINDOW_MS) {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
@@ -3052,6 +3053,20 @@ fn modified_ms(path: &Path) -> i64 {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// At most `MAX_ROLLOUT_FILES` rollouts, the most recently modified first, so files that have
+/// stopped changing never crowd out the ones that are still growing.
+fn newest_rollouts(root: &Path, since_ms: i64) -> Vec<PathBuf> {
+    let mut found: Vec<_> = rollouts(root, since_ms)
+        .into_iter()
+        .map(|path| (modified_ms(&path), path))
+        .collect();
+    found.sort_by(|(a_time, a_path), (b_time, b_path)| {
+        b_time.cmp(a_time).then_with(|| a_path.cmp(b_path))
+    });
+    found.truncate(MAX_ROLLOUT_FILES);
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 /// `rollout-*.jsonl` under `root` modified after `since_ms`.

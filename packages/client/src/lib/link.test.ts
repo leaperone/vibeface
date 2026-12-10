@@ -3,7 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { nextLink, warmReconnect, type Link } from './link.ts'
+import { nextLink, warmReconnect, warmReconnectBanner, type Link } from './link.ts'
 
 const connecting = { kind: 'connecting', attempt: 1 } satisfies Link
 const offline = { kind: 'offline', attempt: 1, retryInMs: 500, reason: 'closed' } satisfies Link
@@ -32,4 +32,10 @@ test('web and mobile use warmReconnect instead of copying the predicate', () => 
     'apps/mobile/src/data/live.tsx',
   ].filter((path) => pattern.test(readFileSync(join(root, path), 'utf8')))
   assert.deepEqual(offenders, [], 'connection screens import warmReconnect instead of copying it')
+})
+
+test('warm reconnect banner names the queued and cached-record cases', () => {
+  assert.equal(warmReconnectBanner(), '正在恢复连接，显示最近记录')
+  assert.equal(warmReconnectBanner(null), '正在恢复连接，显示最近记录')
+  assert.equal(warmReconnectBanner(2), '恢复连接中，排队第 2 位')
 })

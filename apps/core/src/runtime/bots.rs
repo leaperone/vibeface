@@ -295,13 +295,17 @@ impl Runtime {
             self.store
                 .call("bots.live_works", move |store| {
                     let mut works = Vec::new();
-                    for work in store.works(&network, &scope)? {
-                        if store
-                            .work_record(&work.work_id)?
+                    for work_id in store.work_ids(&network, &scope)? {
+                        if !store
+                            .work_record(&work_id)?
                             .is_some_and(|record| super::work::live(&record))
                         {
-                            works.push(work.work_id);
+                            continue;
                         }
+                        let Some(work) = store.work(&network, &work_id)? else {
+                            continue;
+                        };
+                        works.push(work.work_id);
                     }
                     Ok(works)
                 })

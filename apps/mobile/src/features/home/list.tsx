@@ -1,7 +1,7 @@
 import { NavigationRail } from '@/components/arc/navigation'
 import { Link, usePathname, type Href } from 'expo-router'
 import { BellRing, Bot, ChevronRight, MessageSquare, MessagesSquare, Plus, RotateCw, Settings, ShieldAlert, Star, WifiOff, X } from 'lucide-react-native'
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Alert, FlatList, Pressable, View, type FlatListProps, type ListViewToken } from 'react-native'
 import Animated, { LayoutAnimationConfig } from 'react-native-reanimated'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -35,6 +35,9 @@ import { activeSessionDigestForBot, sessionDigestPreview } from '@vibeface/clien
 const Item = withUniwind(Animated.View)
 const Cell: FlatListProps<BotRecord>['CellRendererComponent'] = ({ cellKey, index, item, ...props }) => <Animated.View layout={move} {...props} />
 const Separator = () => <View className="ms-[76px] h-px bg-border-subtle" />
+const extractBotKey = (bot: BotRecord) => bot.bot_id
+const renderHomeScroll: FlatListProps<BotRecord>['renderScrollComponent'] = (props) => <KeyboardAwareScrollView {...props} bottomOffset={24} />
+const notifyStorage = storageOf(mobilePlatform.storage)
 
 /**
  * The home list: 待处理 while something waits, then every bot by its newest message. As a sidebar it draws its own title,
@@ -51,9 +54,12 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
   useEffect(() => { void latest.current?.readWorkspaceState().catch(() => {}) }, [shared?.generation])
   // Until the first read lands an empty list is not yet known, so rows hold their place instead of 还没有 Bot.
   const empty = emptyHome({ synced: Boolean(shared?.synced), link: device.link })
-  const unreadTotal = Object.values(workspace.unread).reduce((sum, count) => sum + count, 0)
+  const unreadTotal = useMemo(() => Object.values(workspace.unread).reduce((sum, count) => sum + count, 0), [workspace.unread])
   const settingsAttention = useSettingsAttention()
-  const bots = [...workspace.bots].sort((a, b) => Number(workspace.primary === b.conversation_id) - Number(workspace.primary === a.conversation_id) || (b.last_message?.created_at_ms ?? -1) - (a.last_message?.created_at_ms ?? -1))
+  const bots = useMemo(
+    () => [...workspace.bots].sort((a, b) => Number(workspace.primary === b.conversation_id) - Number(workspace.primary === a.conversation_id) || (b.last_message?.created_at_ms ?? -1) - (a.last_message?.created_at_ms ?? -1)),
+    [workspace.bots, workspace.primary],
+  )
   const now = Date.now()
   const canCreate = Boolean(shared && (shared.writable || shared.pendingBot))
   const active = (href: string) => sidebar === true && (pathname === href || pathname.startsWith(`${href}/`))
@@ -61,14 +67,26 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
   const replace = sidebar === true && pathname !== '/'
   // Faces move only while their row shows; the rest hold the still pose.
   const [shown, setShown] = useState<ReadonlySet<string>>(() => new Set())
-  const onViewable = useCallback(({ viewableItems }: { viewableItems: ListViewToken[] }) => setShown(new Set(viewableItems.map((item) => item.key))), [])
+  const onViewable = useCallback(({ viewableItems }: { viewableItems: ListViewToken[] }) => {
+    setShown((prev) => {
+      if (prev.size === viewableItems.length && viewableItems.every((item) => prev.has(item.key))) return prev
+      return new Set(viewableItems.map((item) => item.key))
+    })
+  }, [])
+  const digests = shared?.sessionDigests
+  const digestByConv = useMemo(() => {
+    const map = new Map<string, SessionDigest | null>()
+    if (!digests?.length) return map
+    for (const bot of bots) map.set(bot.conversation_id, activeSessionDigestForBot(digests, bot.conversation_id))
+    return map
+  }, [bots, digests])
   // Entering animations skip the first render, so only a 待处理 card that appears later fades in.
-  return <LayoutAnimationConfig skipEntering><FlatList data={bots} keyExtractor={(bot) => bot.bot_id} contentInsetAdjustmentBehavior="automatic" keyboardShouldPersistTaps="handled"
-    renderScrollComponent={sidebar ? undefined : (props) => <KeyboardAwareScrollView {...props} bottomOffset={24} />} contentContainerClassName={cn('px-3', sidebar ? 'grow' : 'w-full max-w-3xl self-center pb-8')}
+  return <LayoutAnimationConfig skipEntering><FlatList data={bots} keyExtractor={extractBotKey} contentInsetAdjustmentBehavior="automatic" keyboardShouldPersistTaps="handled"
+    renderScrollComponent={sidebar ? undefined : renderHomeScroll} contentContainerClassName={cn('px-3', sidebar ? 'grow' : 'w-full max-w-3xl self-center pb-8')}
     contentContainerStyle={sidebar ? { paddingTop: insets.top, paddingBottom: insets.bottom + 32 } : { minHeight }}
     CellRendererComponent={Cell} ItemSeparatorComponent={Separator} onViewableItemsChanged={onViewable}
     renderItem={({ item: bot }) => <BotRow bot={bot} mood={botMood(bot, workspace, shared)} primary={workspace.primary === bot.conversation_id} unread={workspace.unread[bot.conversation_id] ?? 0}
-      digest={activeSessionDigestForBot(shared?.sessionDigests ?? [], bot.conversation_id)}
+      digest={digestByConv.get(bot.conversation_id) ?? null}
       time={bot.last_message ? listTime(bot.last_message.created_at_ms, now) : undefined} active={active(`/b/${bot.bot_id}`)} replace={replace} still={!shown.has(bot.bot_id)} />}
     ListHeaderComponent={<>
     {sidebar ? <>
@@ -122,8 +140,7 @@ const tipClosed = 'notify-tip-closed'
 /** Until system notifications are on for this network, one closable card offers them; the system asks only after its button. Closing it hides it on every network. */
 function NotifyTip() {
   const shared = useLive()
-  const { readStorage, writeStorage } = storageOf(mobilePlatform.storage)
-  const [closed, setClosed] = useState(() => readStorage(tipClosed, false) === true)
+  const [closed, setClosed] = useState(() => notifyStorage.readStorage(tipClosed, false) === true)
   const { busy, error, run } = useRun()
   if (closed || !shared?.synced || shared.notificationButton.state !== 'off' || shared.notificationButton.disabled) return null
   return <Item key="notify" layout={move} entering={fadeIn} exiting={fadeOut} className="mb-2 mt-1 gap-1">
@@ -134,7 +151,7 @@ function NotifyTip() {
       </View>
       <View className="basis-full flex-row items-center justify-end">
         <Button size="sm" disabled={busy !== null} onPress={() => void run('notify', shared.enableNotifications)}><Text>{waitingCopy.notifyOn}</Text></Button>
-        <Button variant="ghost" iconOnly accessibilityLabel="关闭" onPress={() => { writeStorage(tipClosed, true); setClosed(true) }}><Icon as={X} className="text-muted" /></Button>
+        <Button variant="ghost" iconOnly accessibilityLabel="关闭" onPress={() => { notifyStorage.writeStorage(tipClosed, true); setClosed(true) }}><Icon as={X} className="text-muted" /></Button>
       </View>
     </View>
     {error ? <View className="px-3"><ErrorText error={error} /></View> : null}

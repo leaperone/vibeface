@@ -10,7 +10,6 @@ import { lan as nativeLan, secure, type NativeIdentity } from '@vibeface/secure-
 import { mobileOutbox } from './outbox'
 import type { Lan, Notifier, Permission, Platform } from '@vibeface/client/lib/platform.ts'
 import { createTransport, type DeviceKeys } from '@vibeface/client/lib/transport.ts'
-import { sha256Hex } from '@vibeface/client/lib/byte-codec.ts'
 import { clearLogs } from '@vibeface/client/lib/web-log.ts'
 import { lostKeyText } from '@vibeface/client/identity/copy.ts'
 import { notificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
@@ -114,6 +113,14 @@ const lan: Lan = {
 }
 
 const transport = createTransport(secure, phoneKeys, nativeLan.dial)
+const inputLocks = new Map<string, Promise<unknown>>()
+async function inputLock<T>(name: string, save: () => Promise<T>): Promise<T> {
+  const prior = inputLocks.get(name) ?? Promise.resolve()
+  const run = prior.catch(() => {}).then(save)
+  inputLocks.set(name, run)
+  try { return await run }
+  finally { if (inputLocks.get(name) === run) inputLocks.delete(name) }
+}
 
 export const mobilePlatform: Platform = {
   conversationCache: true,
@@ -123,6 +130,7 @@ export const mobilePlatform: Platform = {
   storage,
   reserveDeliveryIntent: nativeDeliveryReservations,
   outbox,
+  inputLock,
   notifier,
   sessionNotifications: false,
   onForeground(listener) {
@@ -187,7 +195,10 @@ export const mobilePlatform: Platform = {
         file.create()
         await file.write(bytes)
         const saved = await file.bytes()
-        if (saved.length !== bytes.length || await sha256Hex(saved) !== await sha256Hex(bytes)) throw new Error('保存后的文件对不上，重新取回再试。')
+        if (saved.length !== bytes.length) throw new Error('保存后的文件对不上，重新取回再试。')
+        for (let i = 0; i < saved.length; i += 1) {
+          if (saved[i] !== bytes[i]) throw new Error('保存后的文件对不上，重新取回再试。')
+        }
         if (current() && await Sharing.isAvailableAsync() && current()) await Sharing.shareAsync(file.uri, { mimeType: 'application/octet-stream', dialogTitle: '导出文件副本' })
         return 'saved'
       })

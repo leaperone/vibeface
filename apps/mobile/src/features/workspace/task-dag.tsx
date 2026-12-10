@@ -1,4 +1,5 @@
 import { Link } from 'expo-router'
+import { memo, useMemo } from 'react'
 import { Pressable, View } from 'react-native'
 import { buildTaskDag, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
 import type { WorkspaceTask } from '@vibeface/client/workspace/types.ts'
@@ -7,12 +8,7 @@ import { Card } from '@/components/arc/surface'
 import { Text } from '@/components/arc/text'
 import { useLive } from '@/data/live'
 
-function DagItemRow({ node, activeTaskId }: { node: WorkspaceTaskDagNode; activeTaskId?: string }) {
-  const shared = useLive()
-  const bot = shared?.bots.find((item) => item.bot_id === node.task.owner_bot)
-  const device = node.assignment
-    ? shared?.nodes.find((item) => item.device_id === node.assignment?.execution_node)
-    : undefined
+const DagItemRow = memo(function DagItemRow({ node, activeTaskId, botName, deviceName }: { node: WorkspaceTaskDagNode; activeTaskId?: string; botName?: string; deviceName?: string }) {
   const active = activeTaskId === node.task.task_id
   const indent = Math.min(node.depth, 3) * 12
   return <Link href={`/task/${node.task.task_id}`} asChild>
@@ -26,7 +22,7 @@ function DagItemRow({ node, activeTaskId }: { node: WorkspaceTaskDagNode; active
         <Text className="text-xs text-secondary">{workspaceTaskStateDescriptor[node.task.state].label}</Text>
       </View>
       <Text className="text-xs text-muted">
-        {taskDagNodeSubtitle({ botName: bot?.name, deviceName: device?.name, provider: node.task.provider })}
+        {taskDagNodeSubtitle({ botName, deviceName, provider: node.task.provider })}
       </Text>
       {node.dependencyTitles.length > 0 ? (
         <Text className="text-xs text-muted">依赖：{node.dependencyTitles.join('、')}</Text>
@@ -36,9 +32,9 @@ function DagItemRow({ node, activeTaskId }: { node: WorkspaceTaskDagNode; active
       ) : null}
     </Pressable>
   </Link>
-}
+})
 
-export function TaskDagSummary({
+export const TaskDagSummary = memo(function TaskDagSummary({
   tasks,
   rootTaskId,
   activeTaskId,
@@ -50,7 +46,10 @@ export function TaskDagSummary({
   title?: string
 }) {
   const shared = useLive()
-  const dag = buildTaskDag(tasks, shared?.workspaceState?.assignments ?? [], rootTaskId)
+  const assignments = shared?.workspaceState?.assignments
+  const dag = useMemo(() => buildTaskDag(tasks, assignments ?? [], rootTaskId), [tasks, assignments, rootTaskId])
+  const botNames = useMemo(() => new Map((shared?.bots ?? []).map((item) => [item.bot_id, item.name])), [shared?.bots])
+  const nodeNames = useMemo(() => new Map((shared?.nodes ?? []).map((item) => [item.device_id, item.name])), [shared?.nodes])
   if (!dag.total) return null
   return <Card className="gap-3">
     <View className="gap-1">
@@ -59,8 +58,14 @@ export function TaskDagSummary({
     </View>
     <View className="gap-2">
       {dag.flat.map((node) => (
-        <DagItemRow key={node.task.task_id} node={node} activeTaskId={activeTaskId} />
+        <DagItemRow
+          key={node.task.task_id}
+          node={node}
+          activeTaskId={activeTaskId}
+          botName={botNames.get(node.task.owner_bot)}
+          deviceName={node.assignment ? nodeNames.get(node.assignment.execution_node) : undefined}
+        />
       ))}
     </View>
   </Card>
-}
+})

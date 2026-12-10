@@ -227,8 +227,30 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
     #[cfg(test)]
     AUTHORIZATION_ANCESTORS.with(|count| count.set(count.get() + 1));
     let known = log::CausalClock::before(connection, network, event)?;
-    let mut graph = graph_at(connection, network, Some(&known))?;
-    let projected = read_graph(connection, network)?;
+    #[cfg(test)]
+    let use_fast_path =
+        !log::test_metrics::legacy() && known.covers_workspace_events(connection, network)?;
+    #[cfg(not(test))]
+    let use_fast_path = known.covers_workspace_events(connection, network)?;
+    if use_fast_path {
+        return super::query::with_projected_graph(connection, network, |projected| {
+            authorize_event_with_graphs(connection, network, event, &known, projected, projected)
+        });
+    }
+    let graph = graph_at(connection, network, Some(&known))?;
+    super::query::with_projected_graph(connection, network, |projected| {
+        authorize_event_with_graphs(connection, network, event, &known, &graph, projected)
+    })
+}
+
+fn authorize_event_with_graphs(
+    connection: &Connection,
+    network: &str,
+    event: &Event,
+    known: &log::CausalClock,
+    graph: &Graph,
+    projected: &Graph,
+) -> Result<()> {
     match &event.body {
         EventBody::InputPosted { message_id, .. } => {
             if let Some(existing) = graph
@@ -266,7 +288,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
     }
     match &event.body {
         EventBody::InputPosted { .. } => {
-            authorize_input_target_at_graph(connection, network, event, &graph)?
+            authorize_input_target_at_graph(connection, network, event, graph)?
         }
         EventBody::WorkspaceCommanded {
             command,
@@ -472,7 +494,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                     resolved_matches,
                     "gate resolution requires the user's signed answer for the gated question"
                 );
-                let (owner, _) = owner_at(connection, network, &known, &scope)?;
+                let (owner, _) = owner_at(connection, network, known, &scope)?;
                 ensure!(
                     owner == event.author,
                     "only the task Bot owner clears a resolved gate"
@@ -542,7 +564,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                             "acting assignment is no longer active"
                         );
                         let scope = bot_scope(connection, network, &assignment.bot_id)?;
-                        let (owner, epoch) = owner_at(connection, network, &known, &scope)?;
+                        let (owner, epoch) = owner_at(connection, network, known, &scope)?;
                         ensure!(
                             epoch == assignment.bot_owner_epoch
                                 && (assignment.work_id.is_some()
@@ -578,7 +600,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                     } if delegated.is_none() => {
                         if let Some(task) = graph.tasks.get(task_id) {
                             let scope = bot_scope(connection, network, bot_id)?;
-                            let (owner, _) = owner_at(connection, network, &known, &scope)?;
+                            let (owner, _) = owner_at(connection, network, known, &scope)?;
                             let channel_allowed = match &task.channel_id {
                                 Some(channel_id) => graph
                                     .channel(channel_id)
@@ -611,7 +633,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                 ensure!(
                     delegated.is_some()
                         || auto_owner_assign
-                        || owner_at(connection, network, &known, &cause.conversation_id)?.0
+                        || owner_at(connection, network, known, &cause.conversation_id)?.0
                             == event.author,
                     "only the request Bot's owner or its delegated assignment issues commands"
                 );
@@ -624,7 +646,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                         "reply-only turns cannot issue workspace commands"
                     );
                     ensure!(
-                        command_in_task(&graph, task_id, command),
+                        command_in_task(graph, task_id, command),
                         "Bot command is outside its task"
                     );
                 }
@@ -655,7 +677,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                                 .context("controlled Work is missing")?
                                 .target_node
                         }
-                        _ => owner_at(connection, network, &known, &source.scope_id)?.0,
+                        _ => owner_at(connection, network, known, &source.scope_id)?.0,
                     };
                     ensure!(
                         owner == event.author,
@@ -754,7 +776,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                 } => {
                     membership_from(connection, network)?.node(execution_node)?;
                     let scope = bot_scope(connection, network, bot_id)?;
-                    let (owner, epoch) = owner_at(connection, network, &known, &scope)?;
+                    let (owner, epoch) = owner_at(connection, network, known, &scope)?;
                     ensure!(epoch == *bot_owner_epoch, "Bot owner epoch changed");
                     if let Some(work_id) = work_id {
                         let work = crate::store::reduce::work_from(connection, network, work_id)?
@@ -777,7 +799,7 @@ pub(crate) fn authorize_event(connection: &Connection, network: &str, event: &Ev
                 | WorkspaceCommand::AssignmentProgress { .. } => {}
             }
             // Use the same reducer that records this command during projection.
-            graph.apply_command(
+            graph.validate_command_dry_run(
                 "pending",
                 event,
                 command,

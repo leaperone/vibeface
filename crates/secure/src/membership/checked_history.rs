@@ -4,7 +4,7 @@ use super::records::{device_id, ensure_not_root, verify_payload};
 use super::{
     GOVERNANCE_DOMAIN, GovernanceAction, GovernanceEvent, IDENTITY_VERSION, IdentityKind,
     MAX_CHECKPOINT_RECORDS, MAX_GOVERNANCE_EVENTS, MAX_MANAGEMENT_DEPTH, MAX_PARENTS,
-    MAX_SCOPE_PARENTS, Member, NetworkState, Revocation, validate_hash,
+    MAX_SCOPE_PARENTS, Member, NetworkState, RECOVERY_DOMAIN, Revocation, validate_hash,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,14 +106,20 @@ impl NetworkState {
                     .all(|epoch| epoch.key != checkpoint.recovery_key),
                 "a recovery key cannot be used twice"
             );
-            let parent = (0..epochs.len())
-                .rev()
-                .find(|parent| {
+            let parent = if checkpoint.network_id == self.genesis.network_id
+                && checkpoint.validate_shape().is_ok()
+            {
+                let signing = checkpoint.signing_bytes()?;
+                let message = crate::signing_message(RECOVERY_DOMAIN, &signing)?;
+                (0..epochs.len()).rev().find(|parent| {
                     checkpoint
-                        .verify(&self.genesis, &epochs[*parent].key)
+                        .verify_with_message(&self.genesis, &epochs[*parent].key, &message)
                         .is_ok()
                 })
-                .context("recovery checkpoint is not signed by a recovery key of this network")?;
+            } else {
+                None
+            }
+            .context("recovery checkpoint is not signed by a recovery key of this network")?;
             let (scope, mut lineage, base, retired) = match &checkpoint.directory {
                 Some(directory) => (
                     index + 1,
@@ -140,8 +146,17 @@ impl NetworkState {
             });
         }
         let mut keys = Vec::with_capacity(self.events.len());
+        let mut by_epoch: Vec<Vec<(String, &GovernanceEvent)>> = vec![Vec::new(); epochs.len()];
         for event in &self.events {
-            keys.push((event.epoch, event.hash()?));
+            let hash = event.hash()?;
+            keys.push((event.epoch, hash.clone()));
+            if let Some(slot) = event
+                .epoch
+                .checked_sub(1)
+                .and_then(|idx| by_epoch.get_mut(idx as usize))
+            {
+                slot.push((hash, event));
+            }
         }
         ensure!(
             keys.windows(2).all(|pair| pair[0] < pair[1]),
@@ -168,13 +183,13 @@ impl NetworkState {
                     kinds.insert(member.device_id.clone(), member.kind);
                 }
             }
-            let events = self.epoch_events(index as u64 + 1);
+            let events = &by_epoch[index];
             ensure!(
                 events.len() <= MAX_GOVERNANCE_EVENTS,
                 "too many management events"
             );
             let mut pending = BTreeMap::new();
-            for event in events {
+            for (hash, event) in events {
                 ensure!(
                     event.version == IDENTITY_VERSION
                         && event.network_id == self.genesis.network_id,
@@ -206,24 +221,35 @@ impl NetworkState {
                         validate_hash(checkpoint)?;
                     }
                 }
-                pending.insert(event.hash()?, event);
+                pending.insert(hash.clone(), *event);
+            }
+            let mut in_degree = BTreeMap::<String, usize>::new();
+            let mut dependents = BTreeMap::<String, Vec<String>>::new();
+            let mut ready = BTreeSet::<String>::new();
+            for (hash, event) in &pending {
+                let mut missing = 0usize;
+                for parent in &event.parents {
+                    if !validated.contains_key(parent) {
+                        missing += 1;
+                        dependents
+                            .entry(parent.clone())
+                            .or_default()
+                            .push(hash.clone());
+                    }
+                }
+                if missing == 0 {
+                    ready.insert(hash.clone());
+                } else {
+                    in_degree.insert(hash.clone(), missing);
+                }
             }
             while !pending.is_empty() {
-                let ready: Vec<_> = pending
-                    .iter()
-                    .filter(|(_, event)| {
-                        event
-                            .parents
-                            .iter()
-                            .all(|parent| validated.contains_key(parent))
-                    })
-                    .map(|(hash, _)| hash.clone())
-                    .collect();
                 ensure!(
                     !ready.is_empty(),
                     "missing or cyclic management dependencies"
                 );
-                for hash in ready {
+                let wave: Vec<String> = std::mem::take(&mut ready).into_iter().collect();
+                for hash in wave {
                     let event = pending.remove(&hash).expect("ready event exists");
                     let mut ancestors = BTreeSet::new();
                     let mut depth = 1;
@@ -272,6 +298,17 @@ impl NetworkState {
                         &event.signing_bytes()?,
                         &event.signature,
                     )?;
+                    if let Some(children) = dependents.remove(&hash) {
+                        for child in children {
+                            if let Some(rem) = in_degree.get_mut(&child) {
+                                *rem -= 1;
+                                if *rem == 0 {
+                                    in_degree.remove(&child);
+                                    ready.insert(child);
+                                }
+                            }
+                        }
+                    }
                     validated.insert(
                         hash,
                         ValidEvent {
@@ -304,12 +341,5 @@ impl NetworkState {
             epochs,
             events: validated,
         })
-    }
-
-    fn epoch_events(&self, epoch: u64) -> Vec<&GovernanceEvent> {
-        self.events
-            .iter()
-            .filter(|event| event.epoch == epoch)
-            .collect()
     }
 }

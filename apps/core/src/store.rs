@@ -66,10 +66,35 @@ pub struct Ingested {
     pub rebuilt: bool,
 }
 
+static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Store {
     pub(crate) connection: Connection,
+    pub(crate) store_id: u64,
     blob_dir: PathBuf,
     process_lock: Option<Arc<std::fs::File>>,
+}
+
+impl Store {
+    pub(crate) fn snapshot_stamp(&self) -> Result<Option<(u64, i64, i64, i64)>> {
+        if !self.connection.is_autocommit() {
+            return Ok(None);
+        }
+        let data_version: i64 =
+            self.connection
+                .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let schema_version: i64 =
+            self.connection
+                .pragma_query_value(None, "schema_version", |row| row.get(0))?;
+        let mut stmt = self.connection.prepare_cached("SELECT total_changes()")?;
+        let total_changes: i64 = stmt.query_row([], |row| row.get(0))?;
+        Ok(Some((
+            self.store_id,
+            data_version,
+            schema_version,
+            total_changes,
+        )))
+    }
 }
 
 pub(crate) struct HistoryFilter<'a> {
@@ -261,7 +286,7 @@ fn blob_dir_for(path: &Path) -> PathBuf {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let connection = if path == Path::new(":memory:") {
+        let mut connection = if path == Path::new(":memory:") {
             Connection::open_in_memory()?
         } else {
             private_file_connection(path)?
@@ -281,7 +306,38 @@ impl Store {
                 ))?;
             }
             SCHEMA_VERSION => {
-                schema_guard::install_derived_objects(&connection)?;
+                // A database from an older build gets the whitelisted additive objects (see
+                // `schema_guard::repair_additive_drift`); everything else is validated as before.
+                let repaired = if path == Path::new(":memory:") {
+                    None
+                } else {
+                    schema_guard::repair_additive_drift(&mut connection, path)?
+                };
+                let installed = schema_guard::install_derived_objects(&connection);
+                if let Some(backup) = &repaired {
+                    // The repair is committed already; say where the way back is.
+                    installed.with_context(|| {
+                        format!(
+                            "the additive schema repair was committed but installing derived objects failed; the pre-repair backup is {}",
+                            backup.display()
+                        )
+                    })?;
+                } else {
+                    installed?;
+                }
+                if let Some(backup) = repaired {
+                    schema_guard::validate_application_schema(&connection).with_context(|| {
+                        format!(
+                            "schema is invalid after the additive repair; restore {} to roll back",
+                            backup.display()
+                        )
+                    })?;
+                    tracing::info!(
+                        event = "store.schema_repair.validated",
+                        backup = %backup.display(),
+                        "schema fully revalidated after the additive repair"
+                    );
+                }
             }
             _ => bail!(
                 "unsupported database schema version {version}; initialize a fresh Node data directory"
@@ -289,14 +345,12 @@ impl Store {
         }
         let store = Self {
             connection,
+            store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             blob_dir: blob_dir_for(path),
             process_lock: None,
         };
         if let Some(network) = store.network()? {
-            store
-                .trust_bundle(&network)?
-                .context("membership is missing")?
-                .project()?;
+            membership_view_from(&store.connection, &network)?;
         }
         store.connection.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
@@ -334,6 +388,7 @@ impl Store {
         network_from(&connection)?;
         Ok(Self {
             connection,
+            store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             blob_dir: blob_dir_for(path),
             process_lock: None,
         })
@@ -385,10 +440,13 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let view = membership_from(&tx, network_id)?;
         let mut placed = log::Placed::default();
+        let mut ws_batch = workspace::WorkspaceBatchGuard::begin(network_id);
         let statuses = envelopes
             .iter()
             .map(|envelope| log::ingest_from(&tx, &view, envelope, seen_at_ms, &mut placed))
             .collect::<Result<Vec<_>>>()?;
+        ws_batch.flush(&tx)?;
+        drop(ws_batch);
         let rebuilt = placed.stale && log::recompute(&tx, &view)?;
         tx.commit()?;
         Ok(Ingested {
@@ -908,7 +966,7 @@ impl Store {
         Ok(self.conversation(network_id, scope_id)?.is_some())
     }
     pub fn messages(&self, network_id: &str, scope_id: &str) -> Result<Vec<Message>> {
-        let mut statement = self.connection.prepare(&format!(
+        let mut statement = self.connection.prepare_cached(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} WHERE m.network_id=? AND m.conversation_id=? ORDER BY m.rank"
         ))?;
         statement
@@ -917,24 +975,90 @@ impl Store {
             .collect()
     }
     pub fn main_messages(&self, network_id: &str, scope_id: &str) -> Result<Vec<Message>> {
-        let mut messages = Vec::new();
-        for message in self.messages(network_id, scope_id)? {
-            if scope_projection::message_is_main_from(
-                &self.connection,
-                network_id,
-                scope_id,
-                &message.message_id,
-            )? {
+        let all = self.messages(network_id, scope_id)?;
+        let mut messages = Vec::with_capacity(all.len());
+        for message in all {
+            let is_main = match &message.target {
+                Some(crate::workspace::InputTarget::BotMain { .. }) => true,
+                Some(_) => false,
+                None => scope_projection::message_is_main_from(
+                    &self.connection,
+                    network_id,
+                    scope_id,
+                    &message.message_id,
+                )?,
+            };
+            if is_main {
                 messages.push(message);
             }
         }
         Ok(messages)
+    }
+    pub(crate) fn message_rank_exists(
+        &self,
+        network_id: &str,
+        scope_id: &str,
+        rank: &str,
+    ) -> Result<bool> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE network_id=?1 AND conversation_id=?2 AND rank=?3)",
+        )?;
+        Ok(statement.query_row(params![network_id, scope_id, rank], |row| row.get(0))?)
+    }
+    pub(crate) fn messages_desc_before(
+        &self,
+        network_id: &str,
+        scope_id: &str,
+        before_rank: Option<&str>,
+        ascii_like_pattern: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        if let Some(pattern) = ascii_like_pattern {
+            let mut statement = self.connection.prepare_cached(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} \
+                 WHERE m.network_id=?1 AND m.conversation_id=?2 AND (?3 IS NULL OR m.rank<?3) \
+                 AND (m.text LIKE ?4 ESCAPE '\\' OR m.text GLOB '*[^ -~]*') \
+                 ORDER BY m.rank DESC LIMIT ?5"
+            ))?;
+            return statement
+                .query_map(
+                    params![network_id, scope_id, before_rank, pattern, limit],
+                    message_row,
+                )?
+                .map(|row| row?)
+                .collect();
+        }
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM {MESSAGES_FROM} WHERE m.network_id=?1 AND m.conversation_id=?2 AND (?3 IS NULL OR m.rank<?3) ORDER BY m.rank DESC LIMIT ?4"
+        ))?;
+        statement
+            .query_map(
+                params![network_id, scope_id, before_rank, limit],
+                message_row,
+            )?
+            .map(|row| row?)
+            .collect()
+    }
+
+    pub(crate) fn message_is_main(
+        &self,
+        network_id: &str,
+        scope_id: &str,
+        message_id: &str,
+    ) -> Result<bool> {
+        scope_projection::message_is_main_from(&self.connection, network_id, scope_id, message_id)
     }
     pub fn message(&self, network: &str, scope: &str, message_id: &str) -> Result<Option<Message>> {
         message_from(&self.connection, network, scope, message_id)
     }
     pub fn works(&self, network: &str, scope: &str) -> Result<Vec<WorkProjection>> {
         reduce::works_from(&self.connection, network, scope)
+    }
+    pub(crate) fn work_ids(&self, network: &str, scope: &str) -> Result<Vec<String>> {
+        reduce::work_ids_from(&self.connection, network, scope)
+    }
+    pub(crate) fn work_outcome(&self, network: &str, work_id: &str) -> Result<Option<WorkOutcome>> {
+        reduce::work_outcome_from(&self.connection, network, work_id)
     }
     pub fn work(&self, network: &str, work_id: &str) -> Result<Option<WorkProjection>> {
         reduce::work_from(&self.connection, network, work_id)
@@ -1259,6 +1383,25 @@ const MESSAGE_COLUMNS: &str = "m.message_id,m.role,m.text,m.event_hash,m.author,
 /// Messages as `m`, each joined to the message it quotes as `q` when this device has it.
 const MESSAGES_FROM: &str = "messages m LEFT JOIN messages q ON q.network_id=m.network_id AND q.conversation_id=m.conversation_id AND q.message_id=m.quotes";
 
+fn parse_role_fast(role: String) -> Result<Role> {
+    match role.as_str() {
+        "user" => Ok(Role::User),
+        "assistant" => Ok(Role::Assistant),
+        "bot" => Ok(Role::Bot),
+        _ => Ok(serde_json::from_value(Value::String(role))?),
+    }
+}
+
+fn parse_reply_status_fast(status: String) -> Result<ReplyStatus> {
+    match status.as_str() {
+        "completed" => Ok(ReplyStatus::Completed),
+        "stopped" => Ok(ReplyStatus::Stopped),
+        "interrupted" => Ok(ReplyStatus::Interrupted),
+        "failed" => Ok(ReplyStatus::Failed),
+        _ => Ok(serde_json::from_value(Value::String(status))?),
+    }
+}
+
 fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Message>> {
     let role: String = r.get(1)?;
     let status: Option<String> = r.get(7)?;
@@ -1282,27 +1425,29 @@ fn message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Message>> {
         Ok(Message {
             message_id,
             target: optional_json(target)?,
-            role: serde_json::from_value(Value::String(role))?,
+            role: parse_role_fast(role)?,
             text,
             event_hash,
             author,
             created_at_ms,
             in_reply_to,
-            status: status
-                .map(|status| serde_json::from_value(Value::String(status)))
-                .transpose()?,
+            status: status.map(parse_reply_status_fast).transpose()?,
             failure: failure
                 .map(|failure| serde_json::from_value(Value::String(failure)))
                 .transpose()?,
             report_results,
             answers,
             sender: optional_json(sender)?,
-            attachments: serde_json::from_str(&attachments)?,
+            attachments: if attachments == "[]" {
+                Vec::new()
+            } else {
+                serde_json::from_str(&attachments)?
+            },
             rank,
             quotes,
             quoted: match (quoted_role, quoted_text) {
                 (Some(role), Some(text)) => Some(QuotedMessage {
-                    role: serde_json::from_value(Value::String(role))?,
+                    role: parse_role_fast(role)?,
                     text,
                 }),
                 _ => None,
@@ -1352,24 +1497,128 @@ pub(crate) fn message_from(
         .transpose()
 }
 
-pub(crate) fn membership_from(
+struct CachedMembershipBundle {
+    network_id: String,
+    encoded: String,
+    valid_from_ms: u64,
+    valid_until_ms: Option<u64>,
+    view: Arc<AuthorizationView>,
+}
+
+const MEMBERSHIP_CACHE_CAP: usize = 16;
+
+thread_local! {
+    static MEMBERSHIP_BUNDLE_CACHE: std::cell::RefCell<Vec<CachedMembershipBundle>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct CachedArcMembership {
+    state: Arc<NetworkState>,
+    valid_from_ms: u64,
+    valid_until_ms: Option<u64>,
+    view: Arc<AuthorizationView>,
+}
+
+static ARC_MEMBERSHIP_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedArcMembership>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn project_arc_cached(state: &Arc<NetworkState>) -> Result<Arc<AuthorizationView>> {
+    let now = vibeface_secure::membership::now_ms();
+    let cache = ARC_MEMBERSHIP_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.iter().find(|entry| {
+            Arc::ptr_eq(&entry.state, state)
+                && now >= entry.valid_from_ms
+                && entry.valid_until_ms.is_none_or(|until| now < until)
+        })
+    {
+        return Ok(Arc::clone(&entry.view));
+    }
+    let (view, valid_from_ms, valid_until_ms) = state.project_at_with_validity(now)?;
+    let view = Arc::new(view);
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.state, state))
+        {
+            guard.remove(pos);
+        } else if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push(CachedArcMembership {
+            state: Arc::clone(state),
+            valid_from_ms,
+            valid_until_ms,
+            view: Arc::clone(&view),
+        });
+    }
+    Ok(view)
+}
+
+pub(crate) fn membership_view_from(
     connection: &Connection,
     network_id: &str,
-) -> Result<AuthorizationView> {
-    let encoded: String = connection
-        .query_row(
-            "SELECT bundle FROM networks WHERE network_id=?",
-            [network_id],
-            |r| r.get(0),
-        )
+) -> Result<Arc<AuthorizationView>> {
+    let mut statement =
+        connection.prepare_cached("SELECT bundle FROM networks WHERE network_id=?")?;
+    let encoded: String = statement
+        .query_row([network_id], |r| r.get(0))
         .optional()?
         .context("unknown network")?;
-    let view = serde_json::from_str::<NetworkState>(&encoded)?.project()?;
+    let now = vibeface_secure::membership::now_ms();
+    let hit = MEMBERSHIP_BUNDLE_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries.iter().position(|entry| {
+            entry.network_id == network_id
+                && entry.encoded == encoded
+                && now >= entry.valid_from_ms
+                && entry.valid_until_ms.is_none_or(|until| now < until)
+        }) {
+            let view = Arc::clone(&entries[pos].view);
+            if pos + 1 != entries.len() {
+                let entry = entries.remove(pos);
+                entries.push(entry);
+            }
+            return Some(view);
+        }
+        None
+    });
+    if let Some(view) = hit {
+        return Ok(view);
+    }
+    let (view, valid_from_ms, valid_until_ms) =
+        serde_json::from_str::<NetworkState>(&encoded)?.project_at_with_validity(now)?;
     ensure!(
         view.network_id == network_id,
         "stored membership network mismatch"
     );
+    let view = Arc::new(view);
+    MEMBERSHIP_BUNDLE_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries
+            .iter()
+            .position(|entry| entry.network_id == network_id)
+        {
+            entries.remove(pos);
+        } else if entries.len() >= MEMBERSHIP_CACHE_CAP {
+            entries.remove(0);
+        }
+        entries.push(CachedMembershipBundle {
+            network_id: network_id.to_owned(),
+            encoded,
+            valid_from_ms,
+            valid_until_ms,
+            view: Arc::clone(&view),
+        });
+    });
     Ok(view)
+}
+
+pub(crate) fn membership_from(
+    connection: &Connection,
+    network_id: &str,
+) -> Result<AuthorizationView> {
+    Ok((*membership_view_from(connection, network_id)?).clone())
 }
 
 pub(crate) fn authorize_node_from(
@@ -1377,7 +1626,7 @@ pub(crate) fn authorize_node_from(
     network_id: &str,
     device_id: &str,
 ) -> Result<Member> {
-    membership_from(connection, network_id)?.node(device_id)
+    membership_view_from(connection, network_id)?.node(device_id)
 }
 
 /// A unit enum's serde name, for a text column.

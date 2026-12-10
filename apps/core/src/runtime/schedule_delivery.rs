@@ -580,20 +580,25 @@ impl Runtime {
                 .call("schedule_delivery.works", {
                     let network = network.to_owned();
                     let job = job.to_owned();
-                    move |store| store.works(&network, &job.conversation_id)
+                    move |store| store.work_ids(&network, &job.conversation_id)
                 })
                 .await?;
-            for work in works {
-                if work.outcome.is_none()
+            for work_id in works {
+                if self
+                    .store
+                    .call("schedule_delivery.work_is_active", {
+                        let network = network.to_owned();
+                        let work_id = work_id.clone();
+                        move |store| Ok(store.work_outcome(&network, &work_id)?.is_none())
+                    })
+                    .await?
                     && self
                         .store
                         .call("schedule_delivery.scheduler_work_in_scope", {
                             let network = network.to_owned();
                             let job = job.to_owned();
-                            let work = work.to_owned();
-                            move |store| {
-                                store.scheduler_work_in_scope(&network, &job, &work.work_id)
-                            }
+                            let work_id = work_id.to_owned();
+                            move |store| store.scheduler_work_in_scope(&network, &job, &work_id)
                         })
                         .await?
                 {
@@ -601,7 +606,7 @@ impl Runtime {
                     let network = network.to_owned();
                     let conversation = job.conversation_id.clone();
                     self.background_tasks.spawn(async move {
-                        if let Err(error) = node.stop_work(&network, &conversation, &work.work_id).await {
+                        if let Err(error) = node.stop_work(&network, &conversation, &work_id).await {
                             tracing::warn!(event="workspace.work_stop_pending",%error,"work cancellation remains pending");
                         }
                     })?;

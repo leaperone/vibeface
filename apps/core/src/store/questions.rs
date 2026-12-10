@@ -27,7 +27,7 @@ pub struct Answered {
     pub receipt: Option<AdmissionReceipt>,
 }
 
-const QUESTION: &str = "SELECT q.body,q.conversation_id,q.author,q.created_at_ms,q.closed,m.message_id,m.text,m.author,m.created_at_ms FROM questions q LEFT JOIN messages m ON m.network_id=q.network_id AND m.conversation_id=q.conversation_id AND m.answers=q.question_id WHERE q.network_id=?1";
+const QUESTION: &str = "SELECT q.body,q.conversation_id,q.author,q.created_at_ms,q.closed,m.message_id,m.text,m.author,m.created_at_ms,q.rank FROM questions q LEFT JOIN messages m ON m.network_id=q.network_id AND m.conversation_id=q.conversation_id AND m.answers=q.question_id WHERE q.network_id=?1";
 
 type Row = (
     String,
@@ -39,6 +39,7 @@ type Row = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    String,
 );
 
 /// Questions as clients read them, with the bot they belong to and their answer.
@@ -61,26 +62,48 @@ fn questions_from(
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let mut bots_cache: std::collections::HashMap<String, Option<Value>> =
+        std::collections::HashMap::new();
     rows.into_iter()
         .map(
-            |(body, scope, author, created_at_ms, closed, answer, text, by, at)| {
+            |(body, scope, author, created_at_ms, closed, answer, text, by, at, rank)| {
                 let mut question: Value = serde_json::from_str(&body)?;
+                let is_question_asked =
+                    question.get("type").and_then(Value::as_str) == Some("question_asked");
                 if let Some(object) = question.as_object_mut() {
                     object.remove("type");
                 }
-                question["target"] = json!(super::scope_projection::question_input_target_from(
-                    connection,
-                    network,
-                    &scope,
-                    question["question_id"]
-                        .as_str()
-                        .context("question has no ID")?,
-                )?);
-                let bot = bot_for_conversation_from(connection, network, &scope)?
-                    .map(|bot| json!({"bot_id":bot.bot_id,"name":bot.name}));
+                let _ = question["question_id"]
+                    .as_str()
+                    .context("question has no ID")?;
+                let has_explicit_target =
+                    is_question_asked && question.get("target").is_some_and(|v| !v.is_null());
+                let has_agent = is_question_asked
+                    && question
+                        .get("about")
+                        .and_then(|v| v.get("agent"))
+                        .is_some_and(|v| !v.is_null());
+                if !has_explicit_target {
+                    question["target"] = if has_agent {
+                        json!(super::scope_projection::question_target_from_body(
+                            connection, network, &scope, &body, &rank,
+                        )?)
+                    } else {
+                        Value::Null
+                    };
+                }
+                let bot = if let Some(cached) = bots_cache.get(&scope) {
+                    cached.clone()
+                } else {
+                    let found = bot_for_conversation_from(connection, network, &scope)?
+                        .map(|bot| json!({"bot_id":bot.bot_id,"name":bot.name}));
+                    bots_cache.insert(scope.clone(), found.clone());
+                    found
+                };
                 question["conversation_id"] = json!(scope);
                 question["bot"] = json!(bot);
                 question["author"] = json!(author);

@@ -787,9 +787,43 @@ fn pending(epochs: &[Epoch], live: usize) -> Option<usize> {
 impl NetworkState {
     /// Checks the complete signed history and returns the directory in effect at `now_ms`.
     pub fn project_at(&self, now_ms: u64) -> Result<AuthorizationView> {
-        let mut epochs = self.epochs(now_ms)?;
-        let live = live(&epochs);
-        let pending = pending(&epochs, live).map(|index| PendingRecovery {
+        self.project_at_with_validity(now_ms)
+            .map(|(view, _, _)| view)
+    }
+
+    /// Checks the complete signed history and returns `(view, valid_from_ms, valid_until_ms)`:
+    /// `view` is exact for every wall-clock timestamp `t` with `t >= valid_from_ms` and
+    /// `valid_until_ms.is_none_or(|until| t < until)`.
+    pub fn project_at_with_validity(
+        &self,
+        now_ms: u64,
+    ) -> Result<(AuthorizationView, u64, Option<u64>)> {
+        let epochs = self.epochs(now_ms)?;
+        Ok(self.project_epochs_with_validity(&epochs, now_ms))
+    }
+
+    pub(super) fn project_epochs_with_validity(
+        &self,
+        epochs: &[Epoch],
+        now_ms: u64,
+    ) -> (AuthorizationView, u64, Option<u64>) {
+        let mut valid_from_ms = 0u64;
+        let mut valid_until_ms: Option<u64> = None;
+        for epoch in epochs.iter().skip(1) {
+            if epoch.stopped || epoch.incomplete || epoch.rotation {
+                continue;
+            }
+            let threshold = epoch
+                .approved_at_ms
+                .map_or(epoch.effective_at_ms, |at| at.min(epoch.effective_at_ms));
+            if threshold <= now_ms {
+                valid_from_ms = valid_from_ms.max(threshold);
+            } else {
+                valid_until_ms = Some(valid_until_ms.map_or(threshold, |cur| cur.min(threshold)));
+            }
+        }
+        let live = live(epochs);
+        let pending = pending(epochs, live).map(|index| PendingRecovery {
             checkpoint: epochs[index].checkpoint.clone().unwrap_or_default(),
             effective_at_ms: epochs[index]
                 .approved_at_ms
@@ -821,20 +855,66 @@ impl NetworkState {
             .flat_map(|index| epochs[*index].view.signed_removals.iter().cloned())
             .filter(|device| epochs[live].view.revoked.contains_key(device))
             .collect();
-        let current = epochs.swap_remove(live);
-        Ok(AuthorizationView {
-            network_id: self.genesis.network_id.clone(),
-            epoch: live as u64 + 1,
-            recovery_key: current.key,
-            heads: current.view.heads,
-            members: current.view.members.into_values().collect(),
-            revoked: current.view.revoked.into_values().collect(),
-            attesters: attesters.into_iter().collect(),
-            pending,
-            stopped,
-            signed_removals: signed_removals.into_iter().collect(),
-            historical_nodes: historical_nodes.into_iter().collect(),
-        })
+        let current = &epochs[live];
+        (
+            AuthorizationView {
+                network_id: self.genesis.network_id.clone(),
+                epoch: live as u64 + 1,
+                recovery_key: current.key.clone(),
+                heads: current.view.heads.clone(),
+                members: current.view.members.values().cloned().collect(),
+                revoked: current.view.revoked.values().cloned().collect(),
+                attesters: attesters.into_iter().collect(),
+                pending,
+                stopped,
+                signed_removals: signed_removals.into_iter().collect(),
+                historical_nodes: historical_nodes.into_iter().collect(),
+            },
+            valid_from_ms,
+            valid_until_ms,
+        )
+    }
+
+    pub(super) fn validate_rotation_on_epochs(
+        &self,
+        epochs: &[Epoch],
+        signer: &str,
+        checkpoint: &RootCheckpoint,
+    ) -> Result<()> {
+        ensure!(
+            self.checkpoints.len() < super::MAX_CHECKPOINT_RECORDS,
+            "recovery checkpoint record limit reached; existing history is unchanged"
+        );
+        ensure!(
+            epochs
+                .iter()
+                .all(|epoch| epoch.key != checkpoint.recovery_key),
+            "a recovery key cannot be used twice"
+        );
+        let parent = epochs
+            .iter()
+            .position(|epoch| epoch.key == signer)
+            .context("recovery checkpoint is not signed by a recovery key of this network")?;
+        ensure_not_root(
+            &checkpoint.recovery_key,
+            epochs[parent].view.members.values(),
+        )?;
+        let mut retired = 0usize;
+        for sibling in epochs {
+            if sibling.parent == Some(parent) && !sibling.stopped {
+                ensure!(
+                    retires(true, checkpoint.issued_at_ms, sibling),
+                    "a recovery key signs again only after its earlier recoveries were vetoed"
+                );
+                retired += 1;
+            }
+        }
+        let active = epochs.iter().filter(|epoch| !epoch.stopped).count();
+        ensure!(
+            active + 1 - retired <= MAX_CHECKPOINTS + 1,
+            "active recovery checkpoint limit reached; existing history is unchanged"
+        );
+        Ok(())
     }
 
     /// Only standing depends on wall time; signed history and frozen vote cuts do not.

@@ -22,6 +22,7 @@ pub(super) struct TurnAttempt {
     budget: Option<SchedulerBudgetReservation>,
     partial: Arc<Mutex<PartialText>>,
     progress_sequence: Arc<std::sync::atomic::AtomicU64>,
+    claimed_at: std::time::Instant,
 }
 
 struct TurnEnvironment {
@@ -285,6 +286,8 @@ impl TurnAttempt {
 
         let job = claimed.job.clone();
         let trigger = &job.trigger;
+        let claimed_at = std::time::Instant::now();
+        tracing::Span::current().record("trigger", trigger.as_str());
         let attempt = job
             .state
             .attempt()
@@ -298,7 +301,7 @@ impl TurnAttempt {
         } {
             tracing::Span::current().record("work_id", work_id);
         }
-        tracing::info!(event = "agent.turn.started", trigger, attempt = attempt.id, kind = ?job.kind, provider = ?provider, "agent turn started");
+        tracing::info!(event = "agent.turn.started", trigger, queued_ms = (crate::clock::now_ms() - job.accepted_at_ms).max(0), attempt = attempt.id, kind = ?job.kind, provider = ?provider, "agent turn started");
         // A resumed thread's Shell keeps its token, effective only during registration.
         let token = if provider.instance_per_bot() {
             uuid::Uuid::new_v4().to_string()
@@ -336,6 +339,7 @@ impl TurnAttempt {
             budget: None,
             partial: Arc::new(Mutex::new(PartialText::default())),
             progress_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            claimed_at,
         }))
     }
 
@@ -512,9 +516,14 @@ impl TurnAttempt {
             let trigger = trigger.clone();
             let local_id = node.identity.device_id()?;
             node.store.call("scheduler.context_snapshot", move |store| {
-        let works = store.works(&network, &conversation)?.into_iter().filter_map(|work| match store.scheduler_work_in_scope(&network,&job,&work.work_id) {
-            Ok(true) => Some(Ok(work)), Ok(false) => None, Err(error) => Some(Err(error)),
-        }).collect::<Result<Vec<_>>>()?;
+        let mut works = Vec::new();
+        for work_id in store.work_ids(&network, &conversation)? {
+            if store.scheduler_work_in_scope(&network, &job, &work_id)?
+                && let Some(work) = store.work(&network, &work_id)?
+            {
+                works.push(work);
+            }
+        }
         let dispatches = store.undelivered_dispatches(&network, &conversation)?.into_iter().filter_map(|dispatch| match store.scheduler_work_in_scope(&network,&job,&dispatch.spec.work_id) {
             Ok(true) => Some(Ok(dispatch)), Ok(false) => None, Err(error) => Some(Err(error)),
         }).collect::<Result<Vec<_>>>()?;
@@ -986,6 +995,10 @@ impl TurnAttempt {
         );
         let progress_text = self.partial.clone();
         let progress_sequence = self.progress_sequence.clone();
+        let first_output = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let claimed_at = self.claimed_at;
+        // Provider progress callbacks may run outside the turn's span.
+        let first_output_trigger = self.job.trigger.clone();
         // Readiness and SDK failures may qualify for backup. Local admission errors leave
         // through the outer Result and go straight to final failure recording.
         let readiness = self
@@ -1094,7 +1107,21 @@ impl TurnAttempt {
             },
             cancel,
             move |progress| {
-                progress_text.lock().expect("partial text").apply(&progress);
+                let has_text = {
+                    let mut partial = progress_text.lock().expect("partial text");
+                    partial.apply(&progress);
+                    // text() joins the whole reply, so stop asking once the first output is logged.
+                    !first_output.load(std::sync::atomic::Ordering::Relaxed)
+                        && !partial.text().is_empty()
+                };
+                if has_text && !first_output.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        event = "agent.turn.first_output",
+                        trigger = first_output_trigger.as_str(),
+                        elapsed_ms = claimed_at.elapsed().as_millis() as u64,
+                        "agent turn produced its first output"
+                    );
+                }
                 let sequence =
                     progress_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let compacted = progress["type"] == "context_compacted";
@@ -1504,6 +1531,8 @@ impl TurnAttempt {
     }
 
     pub(super) async fn finish(mut self, execution: Result<RecordedReply>) -> Result<Value> {
+        let duration_ms = self.claimed_at.elapsed().as_millis() as u64;
+        let total_ms = (crate::clock::now_ms() - self.job.accepted_at_ms).max(0);
         if execution.as_ref().is_err_and(|error| {
             error
                 .downcast_ref::<crate::store::scheduler::BudgetExhausted>()
@@ -1515,6 +1544,8 @@ impl TurnAttempt {
                 event = "agent.turn.held",
                 trigger = job.trigger,
                 reason = "budget_exhausted",
+                duration_ms,
+                total_ms,
                 "the day's automatic turns are used up; the turn stays queued"
             );
             self.node.publish_changed(
@@ -1561,7 +1592,7 @@ impl TurnAttempt {
         node.publish_changed(network, crate::workspace::WORKSPACE_SCOPE, Changed::Reload);
         match (&final_result, &job.state) {
             (Err(error), _) => {
-                tracing::error!(event = "agent.turn.finished", trigger, error = %format!("{error:#}"), "agent turn could not be recorded")
+                tracing::error!(event = "agent.turn.finished", trigger, duration_ms, total_ms, error = %format!("{error:#}"), "agent turn could not be recorded")
             }
             (Ok(_), JobState::Failed { failure, .. } | JobState::Interrupted { failure, .. }) => {
                 tracing::warn!(
@@ -1570,6 +1601,8 @@ impl TurnAttempt {
                     state = job.state.name(),
                     failure = ?failure.kind,
                     detail = failure.detail,
+                    duration_ms,
+                    total_ms,
                     "agent turn ended without a reply"
                 )
             }
@@ -1577,6 +1610,8 @@ impl TurnAttempt {
                 event = "agent.turn.finished",
                 trigger,
                 state = state.name(),
+                duration_ms,
+                total_ms,
                 "agent turn finished"
             ),
         }
