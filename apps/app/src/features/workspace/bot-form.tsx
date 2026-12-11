@@ -6,7 +6,7 @@ import { BusyIcon,InlineError } from "@/components/arc/product-kit"
 import { Link,useNavigate } from "@tanstack/react-router"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { messageOf } from "@vibeface/client/lib/node.ts"
-import { folderLabels,folderSetup,projectChoices,projectKey } from "@vibeface/client/workspace/bot-settings.ts"
+import { folderLabels,folderSetup,pendingBotCopy,projectChoices,projectKey } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { cooperationExamples } from '@vibeface/client/chat/first-cooperation.ts'
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
@@ -16,9 +16,6 @@ import { Input } from "@vibeface/uiarc/input/input.tsx"
 import { Textarea } from "@vibeface/uiarc/textarea/textarea.tsx"
 import { ChevronRight,Plus } from "lucide-react"
 import { useEffect,useRef,useState,type FormEvent } from "react"
-
-/** A creation whose answer was lost keeps its fields; retrying sends them unchanged under the same ids. */
-export const pendingBotCopy = { retry: "再试一次", unconfirmed: "上次没确认是否建好，内容保持不变。", rejected: "上次没建成，确认后可以修改。" }
 
 type BotFormProps = {
   open: boolean
@@ -109,16 +106,16 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
             <Input label="名称" id="bot-name" name="bot-name" ref={nameInput} error={nameError} autoComplete="off" required maxLength={512} value={name} readOnly={Boolean(pending)} disabled={busy} onChange={(event) => { setName(event.target.value); setNameError("") }} placeholder="例如：项目 Bot" />
           </FormField>
           <FormField>
-            <Textarea label="它负责什么" description="可选" id="bot-instructions" name="bot-instructions" maxLength={8192} value={instructions} readOnly={Boolean(pending)} disabled={busy} onChange={(event) => setInstructions(event.target.value)} placeholder="例如：帮我维护项目，回答问题并检查修改。" />
+            <Textarea label="它负责什么" description="可选" id="bot-instructions" name="bot-instructions" maxLength={8192} value={instructions} readOnly={Boolean(pending)} disabled={busy} onChange={(event) => setInstructions(event.target.value)} placeholder={pendingBotCopy.instructionsPlaceholder} />
             <div className="mt-2 flex flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} type="button" variant="secondary" size="sm" disabled={Boolean(pending) || busy} onClick={() => setInstructions(current => `${current.trim()}${current.trim() ? '\n\n' : ''}${example.text}`)}>{example.label}</Button>)}</div>
-            <FieldNote>这些是可编辑的职责与合作约定，不改变设备或目录权限。</FieldNote>
+            <FieldNote>{pendingBotCopy.instructionsNote}</FieldNote>
           </FormField>
           <FormField>
             {pending ? <Input label={folderLabels.project} description="可选" id="bot-project" readOnly value={savedProjectLabel} aria-describedby={pending.project ? undefined : "bot-project-help"} /> : (
               <Select label={folderLabels.project} description="可选" id="bot-project" name="bot-project" className="w-full" disabled={busy} value={"arc:" + selectedProject} onValueChange={selected => { const value = selected.slice(4);  setSelectedProject(value)  }} options={[{ value: "arc:", label: "不选" }, ...(selectedProject && !projects.some((item) => item.key === selectedProject) ? [{ value: "arc:" + selectedProject, label: "原来的文件夹用不了", disabled: true }] : []), ...projects.map((item) => ({ value: "arc:" + item.key, label: item.label }))]} />
             )}
             {projects.length || pending?.project ? null : <FieldNote id="bot-project-help" className="flex flex-wrap items-center gap-x-2">
-              {botDevice ? "还没有可用的文件夹" : "设备能运行 Bot 后就能选"}
+              {botDevice ? pendingBotCopy.noFolders : pendingBotCopy.foldersAfterDevice}
               {setupDevice ? <span><Link to="/devices/$deviceId" params={{ deviceId: setupDevice }} className="hit-area relative inline-flex items-center gap-0.5 font-medium text-foreground underline-offset-4 hover:underline max-md:min-h-11" onClick={() => onOpenChange(false)}>
                 {botDevice ? "去添加" : "去设置"}<ChevronRight aria-hidden="true" className="size-3.5" />
               </Link></span> : pending || !ready ? null : <span>在管理设备上设置</span>}
@@ -131,7 +128,7 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
               <BusyIcon busy={busy} icon={Plus} />{pending ? pendingBotCopy.retry : "创建"}
             </Button>
           </div>
-          {!workspace.writable ? <p role="status" className="text-sm text-secondary">{workspace.writeNotice || "连上后就能创建。"}</p> : null}
+          {!workspace.writable ? <p role="status" className="text-sm text-secondary">{workspace.writeNotice || pendingBotCopy.createWhenOnline}</p> : null}
         </form>
       </DrawerContent>
     </Drawer>

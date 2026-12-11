@@ -176,6 +176,32 @@ export function recentRecordsNotice(connectionOnline: boolean, synced: boolean):
   return null
 }
 
+/** Shared work-detail status, pause, and composer copy on web and mobile. */
+export const workCopy = {
+  queryTaskFirst: "尚未读到所属任务，请先查询任务。",
+  checkBeforeContinue: "先让 Bot 查结果，再继续。",
+  cannotSupplement: "这个工作当前不能接收补充。",
+  unknownRecent: "当前状态未知，显示最近记录",
+} as const
+
+export function workStopLabel(sharingCount: number): string {
+  return sharingCount ? `一起停止 ${sharingCount + 1} 个任务` : "停止任务"
+}
+
+export function workComposerCopy(intent: string, title?: string | null): { label: string; send: string } {
+  return intent === "continue"
+    ? { label: `补充给 ${title || "这个工作"}`, send: "补充这个工作" }
+    : { label: "发送为新任务", send: "发送为新任务" }
+}
+
+export const conversationCopy = {
+  unreadRoundResult: "尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。",
+  draftSavingSwitch: "草稿正在保存，完成后再切换目标。",
+} as const
+
+export const memoryMissingCopy = "当前记忆已删除或这台设备尚无记录。"
+export const contextStageMissing = "当前记录未提供编译或发送状态。"
+
 /** Why a queued `bot_main` text send cannot take attachments, a new task, or another target. */
 export const queueMainTextCopy = {
   attachments: '连上并同步后才能发送附件。',

@@ -26,7 +26,7 @@ import { setUpOnManager } from '@vibeface/client/identity/copy.ts'
 import { failureText,taskError } from '@vibeface/client/lib/errors.ts'
 import { botCopy,placeChanges,scheduleName,scheduleTrigger } from '@vibeface/client/workspace/bot-settings.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { chatTaskState,nodeName,staleTaskLabel,taskActive,taskCopy,taskLabel,taskStale } from '@vibeface/client/workspace/labels.ts'
+import { chatTaskState,conversationCopy,nodeName,staleTaskLabel,taskActive,taskCopy,taskLabel,taskStale } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness,historySections,pendingChecks } from '@vibeface/client/workspace/model.ts'
 import { byTaskUrgency,taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer,foldAnswers,questionParts,workApproval } from '@vibeface/client/workspace/questions.ts'
@@ -306,7 +306,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   }
   const chooseInput = (target: string) => {
     if (!workspace.isCurrent() || latest.current.conversationId !== conversationId || latest.current.generation !== generation) return
-    if (target !== selectedTarget && savingDrafts.current.has(draft)) { setSendError(new Error('草稿正在保存，完成后再切换目标。')); return }
+    if (target !== selectedTarget && savingDrafts.current.has(draft)) { setSendError(new Error(conversationCopy.draftSavingSwitch)); return }
     setSelectedTarget(target)
     if (routeRoutine && target !== selectedTarget && bot) void navigate({ to: '/b/$botId', params: { botId: bot.bot_id }, search: {}, replace: true }).catch(setSendError)
   }
@@ -528,7 +528,7 @@ function RoutineRecord({ workspace, botId, trigger, notificationId }: { workspac
   return <div className="mx-auto grid w-full max-w-3xl gap-3 overflow-y-auto px-4 py-6" aria-label="原例行记录">
     <h2 className="text-sm font-medium">{scheduleName(trigger, workspace.data?.bot_settings, workspace.data?.changes)}</h2>
     {state ? <p role="status" className="text-sm text-secondary">{state} · 原例行执行记录</p> : null}
-    {record.kind === 'record' ? record.content.kind === 'question' ? <QuestionCard question={record.content.question} /> : <Chat entries={[{ key: record.content.message.message_id, message: record.content.message }]} empty={null} /> : <p role="status" className="text-sm text-secondary">{!notificationId && state ? '尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。' : record.text}</p>}
+    {record.kind === 'record' ? record.content.kind === 'question' ? <QuestionCard question={record.content.question} /> : <Chat entries={[{ key: record.content.message.message_id, message: record.content.message }]} empty={null} /> : <p role="status" className="text-sm text-secondary">{!notificationId && state ? conversationCopy.unreadRoundResult : record.text}</p>}
     {record.kind === 'failed' ? <Button type="button" variant="secondary" onClick={record.retry}>重新读取原记录</Button> : null}
   </div>
 }

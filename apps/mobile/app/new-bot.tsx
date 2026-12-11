@@ -5,7 +5,7 @@ import { useState } from 'react'
 import { Pressable, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { folderLabels, folderSetup, projectChoices, projectKey } from '@vibeface/client/workspace/bot-settings.ts'
+import { folderLabels, folderSetup, pendingBotCopy, projectChoices, projectKey } from '@vibeface/client/workspace/bot-settings.ts'
 import { nodeName } from '@vibeface/client/workspace/labels.ts'
 import { projectName } from '@vibeface/client/workspace/questions.ts'
 import type { BotProject } from '@vibeface/client/workspace/types.ts'
@@ -47,18 +47,18 @@ export default function NewBot() {
   return <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
     {/* In the header, so the keyboard never covers it. */}
     <Stack.Screen options={{ headerRight: () => <Button variant="ghost" className="px-3" disabled={disabled} onPress={() => void create()}>
-      {busy ? <Icon as={LoaderCircle} /> : null}<Text className="font-medium">{pending ? '再试一次' : '创建'}</Text>
+      {busy ? <Icon as={LoaderCircle} /> : null}<Text className="font-medium">{pending ? pendingBotCopy.retry : '创建'}</Text>
     </Button> }} />
-    {pending ? <Text role="status" className="rounded-control bg-surface-muted p-3 text-sm">{pending.submission?.state === 'rejected' ? '上次没建成，确认后可以修改。' : '上次没确认是否建好，内容保持不变。'}</Text> : null}
+    {pending ? <Text role="status" className="rounded-control bg-surface-muted p-3 text-sm">{pending.submission?.state === 'rejected' ? pendingBotCopy.rejected : pendingBotCopy.unconfirmed}</Text> : null}
     <View className="gap-2">
       <Text className="text-sm font-medium text-muted">名称</Text>
       <Input accessibilityLabel="名称" placeholder="例如：项目 Bot" maxLength={512} value={name} editable={!locked} onChangeText={setName} />
     </View>
     <View className="gap-2">
       <Text className="text-sm font-medium text-muted">它负责什么 <Text className="text-sm text-muted/70">可选</Text></Text>
-      <Textarea accessibilityLabel="它负责什么" placeholder="例如：帮我维护项目，回答问题并检查修改。" className="min-h-28" maxLength={8192} value={instructions} editable={!locked} onChangeText={setInstructions} />
+      <Textarea accessibilityLabel="它负责什么" placeholder={pendingBotCopy.instructionsPlaceholder} className="min-h-28" maxLength={8192} value={instructions} editable={!locked} onChangeText={setInstructions} />
       <View className="flex-row flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} variant="secondary" size="sm" disabled={locked} onPress={() => setInstructions(current => `${current.trim()}${current.trim() ? '\n\n' : ''}${example.text}`)}><Text>{example.label}</Text></Button>)}</View>
-      <Text className="text-sm text-muted">这些是可编辑的职责与合作约定，不改变设备或目录权限。</Text>
+      <Text className="text-sm text-muted">{pendingBotCopy.instructionsNote}</Text>
     </View>
     <View className="gap-2">
       <Text className="text-sm font-medium text-muted">{folderLabels.project} <Text className="text-sm text-muted/70">可选</Text></Text>
@@ -75,7 +75,7 @@ export default function NewBot() {
         })}
       </View> : <View className="flex-row flex-wrap items-center gap-x-2">
         <Icon as={FolderOpen} className="size-4 text-muted" />
-        <Text className="text-sm text-muted">{setup?.add ? '还没有可用的文件夹' : '设备能运行 Bot 后就能选'}</Text>
+        <Text className="text-sm text-muted">{setup?.add ? pendingBotCopy.noFolders : pendingBotCopy.foldersAfterDevice}</Text>
         {/* This phone edits only the AI settings of the device it connects through. */}
         {pending || !setup ? null : setup.device === here ? <Link href={{ pathname: '/ai', params: { sheet: '1' } }} asChild><Pressable accessibilityRole="link" className="min-h-11 flex-row items-center gap-0.5">
           <Text className="text-sm font-medium">{setup.add ? '去添加' : '去设置'}</Text><Icon as={ChevronRight} className="size-3.5" />
@@ -83,6 +83,6 @@ export default function NewBot() {
       </View>}
     </View>
     <ErrorText error={error} />
-    {!shared.writable ? <Text role="status" className="text-sm text-muted">{shared.writeNotice || '连上后就能创建。'}</Text> : null}
+    {!shared.writable ? <Text role="status" className="text-sm text-muted">{shared.writeNotice || pendingBotCopy.createWhenOnline}</Text> : null}
   </KeyboardAwareScrollView>
 }

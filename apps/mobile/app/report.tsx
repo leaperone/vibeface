@@ -4,6 +4,7 @@ import { useState, useSyncExternalStore } from 'react'
 import { View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { lastFailure, problemReport, subscribeFailures } from '@vibeface/client/lib/error-ref.ts'
+import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
 import { sendLogs } from '@vibeface/client/lib/web-log.ts'
 import { ErrorText, useAction } from '@/components/action'
 import { Button } from '@/components/arc/button'
@@ -12,8 +13,6 @@ import { Switch } from '@/components/arc/switch'
 import { Text } from '@/components/arc/text'
 import { Textarea } from '@/components/arc/textarea'
 import { useLive } from '@/data/live'
-
-const noPrimary = '还没有主 Bot。先在 Bot 信息里设一个。'
 
 /**
  * 报告问题, as on the web: the description, with the conversation it came from and the latest error number when kept,
@@ -33,7 +32,7 @@ export default function Report() {
   const conversation = params.conversation || failure?.conversation_id
   const conversationName = shared.bots.find((bot) => bot.conversation_id === conversation)?.name
   const send = () => run('send', async () => {
-    if (!primary) throw new Error(noPrimary)
+    if (!primary) throw new Error(botCopy.noPrimary)
     // The bot reads the device's log, so the phone's kept records go first, waiting at most a few seconds.
     await Promise.race([sendLogs(), new Promise(resolve => setTimeout(resolve, 3000))])
     const message = problemReport({ description: text, conversation_id: withConversation ? conversation : undefined, ref: withRef ? failure?.ref : undefined })
@@ -61,7 +60,7 @@ export default function Report() {
       </View> : null}
     </View> : null}
     <ErrorText error={error} />
-    {!primary ? <Text role="status" className="text-sm text-muted">{noPrimary}</Text>
+    {!primary ? <Text role="status" className="text-sm text-muted">{botCopy.noPrimary}</Text>
       : !shared.writable ? <Text role="status" className="text-sm text-muted">{shared.writeNotice || '连上后就能发送。'}</Text>
       : <Text className="text-sm text-muted">发给主 Bot「{primary.name}」</Text>}
   </KeyboardAwareScrollView>

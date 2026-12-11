@@ -8,7 +8,7 @@ import { View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
 import { formatWhen, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
-import { contextCoverageLabels, contextIndexLabels, contextInvalidation, contextStages, memoryConflictLabel, memoryConflictRecordLine, externalSessionLabels, externalSessionStatus, nativeSessionObservation, nodeName, queueHoldLabels, recentRecordsNotice, schedulerStatus, sessionConfigCarryoverCopy, shownState, staleTaskLabel, taskLabel, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { contextCoverageLabels, contextIndexLabels, contextInvalidation, contextStageMissing, contextStages, memoryConflictLabel, memoryConflictRecordLine, externalSessionLabels, externalSessionStatus, nativeSessionObservation, nodeName, queueHoldLabels, recentRecordsNotice, schedulerStatus, sessionConfigCarryoverCopy, shownState, staleTaskLabel, taskLabel, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer } from '@vibeface/client/workspace/questions.ts'
 import type { BotRecord, ConversationPayload, ManagerJob } from '@vibeface/client/workspace/types.ts'
@@ -87,7 +87,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
       <SettingsRow icon={MessagesSquare} label="Bot 自身会话" description={`${nativeStatus.label}。${nativeStatus.detail}`} />
     </SettingsGroup>
     <SettingsGroup title="本轮上下文">
-      <SettingsRow icon={MessagesSquare} label={!connected || remote?.reachable === false ? '当前状态未知' : stage?.label ?? '状态未提供'} description={!connected || remote?.reachable === false ? '显示最近读取的编译记录。' : stage?.detail ?? '当前记录未提供编译或发送状态。'} />
+      <SettingsRow icon={MessagesSquare} label={!connected || remote?.reachable === false ? '当前状态未知' : stage?.label ?? '状态未提供'} description={!connected || remote?.reachable === false ? '显示最近读取的编译记录。' : stage?.detail ?? contextStageMissing} />
       <SettingsRow icon={ListChecks} label="共享事实已保存" description="聊天和工作来自共享记录，AI 会话缓存不替代聊天记录。" />
       {context ? <Fold label="本轮上下文详情">
         <Text>会话代次 {context.session_generation} · {providerNames[context.provider]} · {contextStages[context.stage].label}</Text>

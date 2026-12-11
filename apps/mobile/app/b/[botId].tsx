@@ -22,7 +22,7 @@ import { setUpOnManager } from '@vibeface/client/identity/copy.ts'
 import { messageOf } from '@vibeface/client/lib/node.ts'
 import { ErrorText } from '@/components/action'
 import { botCopy, scheduleName } from '@vibeface/client/workspace/bot-settings.ts'
-import { queueMainTextPlaceholder, queueMainTextRefusal } from '@vibeface/client/workspace/labels.ts'
+import { conversationCopy, queueMainTextPlaceholder, queueMainTextRefusal } from '@vibeface/client/workspace/labels.ts'
 import { unreachable } from '@vibeface/client/workspace/home.ts'
 import { botMood, BotFace, ScreenFaces, type FaceBot } from '@/components/bot-face'
 import { OfflineBar } from '@/components/connection-pill'
@@ -381,7 +381,7 @@ export default function ChatScreen() {
   const changeTarget = async (inputTarget: string) => {
     const scope = draftScopeKey
     const current = () => routeActive.current && currentScope.current === scope && latestLive.current?.generation === liveGeneration
-    if (savingDrafts.current.has(scope)) throw new Error('草稿正在保存，完成后再切换目标。')
+    if (savingDrafts.current.has(scope)) throw new Error(conversationCopy.draftSavingSwitch)
     const snapshot = await draft.flush()
     if (!current()) return
     if (snapshot.text || snapshot.files.length) {
@@ -544,7 +544,7 @@ function RoutineRecord({ workspace, botId, conversationId, trigger, notification
   return <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-3 p-4 pb-32" accessibilityLabel="原例行记录">
     <Text role="heading" className="text-sm font-medium">{scheduleName(trigger, workspace?.data?.bot_settings, workspace?.data?.changes)}</Text>
     {state ? <Text role="status" className="text-sm text-muted">{state} · 原例行执行记录</Text> : null}
-    {record.kind === 'record' ? record.content.kind === 'question' ? <QuestionCard question={record.content.question} /> : bot ? <Message message={record.content.message} bot={bot} offline={!workspace?.connectionOnline} attachmentScope={attachmentScope} readAttachment={readAttachment} /> : null : <Text role="status" className="text-sm text-muted">{!notificationId && state ? '尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。' : record.text}</Text>}
+    {record.kind === 'record' ? record.content.kind === 'question' ? <QuestionCard question={record.content.question} /> : bot ? <Message message={record.content.message} bot={bot} offline={!workspace?.connectionOnline} attachmentScope={attachmentScope} readAttachment={readAttachment} /> : null : <Text role="status" className="text-sm text-muted">{!notificationId && state ? conversationCopy.unreadRoundResult : record.text}</Text>}
     {record.kind === 'failed' ? <Button variant="secondary" onPress={record.retry}><Text>重新读取原记录</Text></Button> : null}
   </ScrollView>
 }

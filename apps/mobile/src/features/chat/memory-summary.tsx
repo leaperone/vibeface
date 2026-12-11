@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { View } from 'react-native'
 import { memoryBase, memoryResultLabel, memorySaved, memorySyncConflictLabel, type MemoryControls } from '@vibeface/client/workspace/memory.ts'
-import { memoryConflictEpochLine, memoryConflictLabel, memoryConflictRevisionLine, memoryOrigins } from '@vibeface/client/workspace/labels.ts'
+import { memoryConflictEpochLine, memoryConflictLabel, memoryConflictRevisionLine, memoryMissingCopy, memoryOrigins } from '@vibeface/client/workspace/labels.ts'
 import { newId } from '@vibeface/client/workspace/storage.ts'
 import type { BotSettings, ContextProjection, MemoryBase, MemoryControlResult } from '@vibeface/client/workspace/types.ts'
 import { ErrorText, useAction } from '@/components/action'
@@ -36,7 +36,7 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
       <Text className="text-sm font-medium">记忆内容</Text>
       <Input accessibilityLabel="记忆内容" multiline textAlignVertical="top" className="min-h-24" value={draft.text} editable={busy === null} onChangeText={(text) => setDraft({ ...draft, text })} />
       <Text className="text-sm text-muted">最多 500 个字符。保存后由你维护，Bot 不会自动覆盖或恢复已删除的记忆。</Text>
-      {draft.result && !memorySaved(draft.result) ? <View className="gap-2"><Text accessibilityLiveRegion="polite" className="text-sm">{draft.result.current?.text ?? '当前记忆已删除或这台设备尚无记录。'}</Text><Button variant="secondary" className="self-start" disabled={busy !== null} onPress={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); setConfirmDelete(false); clear(); setNotice('') }}><Text>按当前版本继续编辑</Text></Button></View> : null}
+      {draft.result && !memorySaved(draft.result) ? <View className="gap-2"><Text accessibilityLiveRegion="polite" className="text-sm">{draft.result.current?.text ?? memoryMissingCopy}</Text><Button variant="secondary" className="self-start" disabled={busy !== null} onPress={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); setConfirmDelete(false); clear(); setNotice('') }}><Text>按当前版本继续编辑</Text></Button></View> : null}
       <View className="flex-row flex-wrap gap-2">
         <Button disabled={!memory.writable || busy !== null || !draft.text.trim()} onPress={() => save(draft.text)}><Text>{busy ? '正在查明结果…' : '保存记忆'}</Text></Button>
         {draft.base.version !== null ? <Button variant="secondary" disabled={!memory.writable || busy !== null} onPress={() => setConfirmDelete(true)}><Text>删除记忆</Text></Button> : null}

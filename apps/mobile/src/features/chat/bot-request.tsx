@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { View } from 'react-native'
 import { contactCopy } from '@vibeface/client/chat/contact.ts'
+import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
 import type { BotRecord } from '@vibeface/client/workspace/types.ts'
 import { ErrorText } from '@/components/action'
 import { Button } from '@/components/arc/button'
@@ -20,7 +21,7 @@ export function BotRequestDraft({ bot, initialText, onClose }: { bot: Pick<BotRe
     saving.current = true; setBusy(true); setError('')
     try {
       await shared.sendMessage(text, [], [], { target: { kind: 'bot_main', bot_id: bot.bot_id }, intent: 'continue', conversation_id: bot.conversation_id })
-      if (active.current && shared.isCurrent()) { shared.announce('修改请求已保存在主聊天，等待 Bot 确认。'); onClose() }
+      if (active.current && shared.isCurrent()) { shared.announce(botCopy.requestSaved); onClose() }
     } catch (cause) { if (active.current) setError(messageOf(cause)) }
     finally { saving.current = false; if (active.current) setBusy(false) }
   }

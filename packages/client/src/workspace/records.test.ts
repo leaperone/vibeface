@@ -4,7 +4,7 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
-import { confirmText, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, sessionConfigCarryoverCopy, taskAgent } from "./labels.ts"
+import { confirmText, contextStageMissing, conversationCopy, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryMissingCopy, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workStopLabel } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { answeredLimit, knownWorksLimit, mergeConversation, mergeWorkspaceState, pruneAnswered, pruneDismissedQuestions, pruneSettledAnswered, recordAnswered, rememberBounded, workspaceStateLimits } from "./records.ts"
@@ -481,6 +481,21 @@ test('queue-main-text copy names attachment, new-task and other-target refusals'
   assert.equal(queueMainTextRefusal({ intent: 'continue' }), null)
   assert.equal(queueMainTextPlaceholder('offline'), queueMainTextCopy.offlinePlaceholder)
   assert.equal(queueMainTextPlaceholder('syncing'), queueMainTextCopy.syncingPlaceholder)
+})
+
+test('work, conversation and memory leftover copy stay canonical', () => {
+  assert.equal(workCopy.queryTaskFirst, '尚未读到所属任务，请先查询任务。')
+  assert.equal(workCopy.checkBeforeContinue, '先让 Bot 查结果，再继续。')
+  assert.equal(workCopy.cannotSupplement, '这个工作当前不能接收补充。')
+  assert.equal(workCopy.unknownRecent, '当前状态未知，显示最近记录')
+  assert.equal(workStopLabel(0), '停止任务')
+  assert.equal(workStopLabel(2), '一起停止 3 个任务')
+  assert.deepEqual(workComposerCopy('continue', ''), { label: '补充给 这个工作', send: '补充这个工作' })
+  assert.deepEqual(workComposerCopy('new_task', '修复构建'), { label: '发送为新任务', send: '发送为新任务' })
+  assert.equal(conversationCopy.unreadRoundResult, '尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。')
+  assert.equal(conversationCopy.draftSavingSwitch, '草稿正在保存，完成后再切换目标。')
+  assert.equal(memoryMissingCopy, '当前记忆已删除或这台设备尚无记录。')
+  assert.equal(contextStageMissing, '当前记录未提供编译或发送状态。')
 })
 
 test('session carryover and memory conflict copy stay canonical', () => {

@@ -14,7 +14,7 @@ import { outcomeUnknown,rawError,workFailure } from "@vibeface/client/lib/errors
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { folderLabels } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
-import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
+import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,workComposerCopy,workCopy,workStopLabel,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
 import { workChecks,type WorkCheck } from "@vibeface/client/workspace/model.ts"
 import { projectName,questionFocusGoneInWork,questionFocusSyncPending,workApproval } from "@vibeface/client/workspace/questions.ts"
 import type { WorkDetail } from '@vibeface/client/workspace/types.ts'
@@ -192,7 +192,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
       </section> : null}
       {work.kind === 'task' ? <Details label="协调回合">
         {coordination ? <>
-          <p>{!workspace.connectionOnline || workspace.nodes.find((node) => node.device_id === device)?.online === false ? '当前状态未知，显示最近记录' : schedulerStatus(coordination.state).label}{coordination.lane ? ` · ${agentLaneLabels[coordination.lane]}` : ''}</p>
+          <p>{!workspace.connectionOnline || workspace.nodes.find((node) => node.device_id === device)?.online === false ? workCopy.unknownRecent : schedulerStatus(coordination.state).label}{coordination.lane ? ` · ${agentLaneLabels[coordination.lane]}` : ''}</p>
           {coordination.hold_reason ? <p>{queueHoldLabels[coordination.hold_reason]}</p> : null}
         </> : <p>执行设备尚未提供这个任务的协调回合观察。</p>}
         <p className="text-sm text-secondary">这里显示 Bot 的准备和排队情况，任务结果仍以上面的共享记录为准。</p>
@@ -215,7 +215,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
           <Button type="button" variant="ghost" disabled={action.busy !== null} onClick={() => setConfirming(false)}>取消</Button>
           <Button type="button" variant="danger" disabled={!workspace.writable || action.busy !== null} onClick={() => void action.run("stop", stop).finally(() => setConfirming(false))}><CircleStop aria-hidden="true" />{action.busy === "stop" ? "正在请求停止…" : "确认停止"}</Button>
           <span className="text-sm text-secondary">停下后不会自动接着做</span>
-        </div> : <Button type="button" variant="secondary" className="w-fit" disabled={!workspace.writable || action.busy !== null} onClick={() => setConfirming(true)}><CircleStop aria-hidden="true" />{sharing.length ? `一起停止 ${sharing.length + 1} 个任务` : "停止任务"}</Button>}
+        </div> : <Button type="button" variant="secondary" className="w-fit" disabled={!workspace.writable || action.busy !== null} onClick={() => setConfirming(true)}><CircleStop aria-hidden="true" />{workStopLabel(sharing.length)}</Button>}
         <InlineError error={action.error} />
       </div> : null}
       {(!check && (failed || unknown || state === "interrupted")) ? <div className="grid gap-2"><div className="flex flex-wrap gap-2">
@@ -227,7 +227,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
           if (taskTarget) {
             const state = await workspace.readWorkspaceState({ task_id: taskTarget.task_id })
             const task = state.tasks.find((item) => item.task_id === taskTarget.task_id)
-            if (!task) throw new Error('尚未读到所属任务，请先查询任务。')
+            if (!task) throw new Error(workCopy.queryTaskFirst)
             if (task.action !== 'continue') { await navigate({ to: '/tasks/$taskId', params: { taskId: task.task_id } }); return }
             revision = task.revision
           }
@@ -245,7 +245,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
       </Details>
       {workspace.pendingMessages.filter((item) => item.target.kind === 'work' && item.target.work_id === workId).map((item) => <WorkspaceInputStatus key={item.message_id} pending={item} />)}
     </div>}
-    {work ? <div className="shrink-0 border-t p-3"><PromptInput value={input} onChange={setInput} files={files} onFiles={setFiles} hint="" reason={inputPaused ? (unknown || work.outcome === "unverified" ? "先让 Bot 查结果，再继续。" : "这个工作当前不能接收补充。") : workspace.readOnlyNotice || workspace.writeNotice} disabled={!workspace.canSaveMessages || inputPaused} label={inputIntent === "continue" ? `补充给 ${work.title || '这个工作'}` : '发送为新任务'} sendLabel={inputIntent === "continue" ? "补充这个工作" : "发送为新任务"} target={<><span className="text-sm text-secondary">{inputIntent === "continue" ? '补充给' : '新任务 · 接着'} · {work.title || '这个工作'}</span><InputQueue target={{ kind: "work", work_id: workId }} /></>} onSubmit={() => {
+    {work ? <div className="shrink-0 border-t p-3"><PromptInput value={input} onChange={setInput} files={files} onFiles={setFiles} hint="" reason={inputPaused ? (unknown || work.outcome === "unverified" ? workCopy.checkBeforeContinue : workCopy.cannotSupplement) : workspace.readOnlyNotice || workspace.writeNotice} disabled={!workspace.canSaveMessages || inputPaused} label={workComposerCopy(inputIntent, work.title).label} sendLabel={workComposerCopy(inputIntent, work.title).send} target={<><span className="text-sm text-secondary">{inputIntent === "continue" ? '补充给' : '新任务 · 接着'} · {work.title || '这个工作'}</span><InputQueue target={{ kind: "work", work_id: workId }} /></>} onSubmit={() => {
       const submittedDraft = draft
       if (savingDrafts.current.has(submittedDraft)) return
       savingDrafts.current.add(submittedDraft)

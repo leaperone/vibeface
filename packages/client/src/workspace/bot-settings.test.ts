@@ -1,7 +1,7 @@
 import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
-import { botModelRows, firedAt, formatIn, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
+import { botCopy, botModelRows, firedAt, formatIn, formatWhen, lineDiff, overwriteCopy, pendingBotCopy, placeChanges, restoreRequest, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
 import { parseBots, parseConversation } from "./model.ts"
 import type { BotChangeRecord, MemoryMetadata } from "./types.ts"
 import type { OutboxItem, OutboxStore } from "../lib/outbox.ts"
@@ -446,4 +446,19 @@ test("a one-time reminder leaves the list once due and reads as fired from its r
   assert.equal(firedAt(messages, "s1", 1_000), 1_200)
   assert.equal(firedAt(messages, "s1", 2_000), 2_200)
   assert.equal(firedAt(messages, "s2", 1_000), null)
+})
+
+test('pending bot and profile copy stay canonical', () => {
+  assert.equal(pendingBotCopy.retry, '再试一次')
+  assert.equal(pendingBotCopy.unconfirmed, '上次没确认是否建好，内容保持不变。')
+  assert.equal(pendingBotCopy.rejected, '上次没建成，确认后可以修改。')
+  assert.equal(pendingBotCopy.instructionsPlaceholder, '例如：帮我维护项目，回答问题并检查修改。')
+  assert.equal(pendingBotCopy.instructionsNote, '这些是可编辑的职责与合作约定，不改变设备或目录权限。')
+  assert.equal(pendingBotCopy.noFolders, '还没有可用的文件夹')
+  assert.equal(pendingBotCopy.foldersAfterDevice, '设备能运行 Bot 后就能选')
+  assert.equal(pendingBotCopy.createWhenOnline, '连上后就能创建。')
+  assert.equal(botCopy.noInstructions, '还没有约定，可在聊天中告诉它。')
+  assert.equal(botCopy.requestSaved, '修改请求已保存在主聊天，等待 Bot 确认。')
+  assert.equal(botCopy.noPrimary, '还没有主 Bot。先在 Bot 信息里设一个。')
+  assert.equal(botCopy.rewriteInstructions('值班'), '请把这个 Bot 的职责与合作约定改为：\n\n值班')
 })

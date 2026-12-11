@@ -135,6 +135,14 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory conflict revision copy comes from memoryConflictRevisionLine', pattern: /预期 \$\{.*expected_revision/ },
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'steering supplement copy comes from steeringSupplementReceiptLine', pattern: /补充 \$\{.*message_id.*\} · 执行服务已接受输入/ },
     { files: ['apps/app/src/features/chat/elements/result-feedback.tsx', 'apps/mobile/src/features/chat/result-feedback.tsx'], rule: 'feedback composer copy comes from feedbackComposerCopy', pattern: /正在保存反馈…|发送反馈到主聊天|取消反馈/ },
+    { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'pending bot copy comes from pendingBotCopy', pattern: /上次没确认是否建好，内容保持不变|上次没建成，确认后可以修改|例如：帮我维护项目，回答问题并检查修改|这些是可编辑的职责与合作约定，不改变设备或目录权限|设备能运行 Bot 后就能选|还没有可用的文件夹|连上后就能创建/ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'empty instructions copy comes from botCopy.noInstructions', pattern: /还没有约定，可在聊天中告诉它|请把这个 Bot 的职责与合作约定改为/ },
+    { files: ['apps/app/src/features/workspace/bot-request.tsx', 'apps/mobile/src/features/chat/bot-request.tsx'], rule: 'bot request saved copy comes from botCopy.requestSaved', pattern: /修改请求已保存在主聊天，等待 Bot 确认/ },
+    { files: ['apps/app/src/features/workspace/report-problem.tsx', 'apps/mobile/app/report.tsx'], rule: 'missing primary bot copy comes from botCopy.noPrimary', pattern: /还没有主 Bot。先在 Bot 信息里设一个/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'work copy comes from workCopy helpers', pattern: /尚未读到所属任务，请先查询任务|先让 Bot 查结果，再继续|这个工作当前不能接收补充|当前状态未知，显示最近记录|一起停止 \$\{sharing\.length \+ 1\} 个任务|补充给 \$\{work\.title/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'conversation copy comes from conversationCopy', pattern: /尚未读取到本轮的结果正文或问题|草稿正在保存，完成后再切换目标/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory missing copy comes from memoryMissingCopy', pattern: /当前记忆已删除或这台设备尚无记录/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'context stage fallback comes from contextStageMissing', pattern: /当前记录未提供编译或发送状态/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))
