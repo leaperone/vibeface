@@ -21,6 +21,8 @@ export const joinCopy = {
   paste: '或粘贴加入链接',
   pasteFirst: '粘贴加入链接',
   linkFilled: '已填入加入链接',
+  /** This computer is not the manager currently comparing the safety code. */
+  elsewhere: '正在另一台管理设备上处理',
   /** A manager turned this join down; the link it came with is spent. */
   rejected: '管理设备拒绝了这次加入。确认是自己的设备后，在管理设备上重新生成链接再试。',
   notLink: '这不是有效的加入链接',
@@ -198,6 +200,7 @@ export const recoveryCopy = {
   later: '以后再说',
   rotate: '换恢复密码',
   file: '恢复文件',
+  pickFile: '选一个恢复文件。',
   codeLabel: '识别码',
   day: (at: number) => new Date(at).toLocaleDateString('zh-CN'),
 }

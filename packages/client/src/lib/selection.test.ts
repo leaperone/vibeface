@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { selectionOwner } from './selection.ts'
+import { selectionCleanupFailureLog, selectionOwner } from './selection.ts'
 import { enqueue } from './outbox.ts'
 
 function deferred() {
@@ -13,6 +13,10 @@ function fixture() {
   const file = (name: string) => ({ name, dispose() { attempts.push(name); if (failed.has(name)) throw new Error(name); released.push(name) } })
   return { released, attempts, failed, file }
 }
+
+test('unmounted selection cleanup uses the shared log line', () => {
+  assert.equal(selectionCleanupFailureLog, '选择副本清理失败，副本保留待清除。')
+})
 
 test('identity diffs deduplicate, preserve overlap, and cannot resurrect a released selection', () => {
   const f = fixture(), owner = selectionOwner<ReturnType<typeof f.file>>(error => { throw error })

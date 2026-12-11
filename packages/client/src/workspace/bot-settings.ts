@@ -24,6 +24,7 @@ export const botCopy = {
   noInstructions: "还没有约定，可在聊天中告诉它。",
   requestSaved: "修改请求已保存在主聊天，等待 Bot 确认。",
   noPrimary: "还没有主 Bot。先在 Bot 信息里设一个。",
+  rememberPreference: "记为这个 Bot 的偏好",
   rewriteInstructions: (instructions: string) => `请把这个 Bot 的职责与合作约定改为：\n\n${instructions}`,
 }
 

@@ -26,7 +26,7 @@ import { setUpOnManager } from '@vibeface/client/identity/copy.ts'
 import { failureText,taskError } from '@vibeface/client/lib/errors.ts'
 import { botCopy,placeChanges,scheduleName,scheduleTrigger } from '@vibeface/client/workspace/bot-settings.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { chatTaskState,conversationCopy,nodeName,staleTaskLabel,taskActive,taskCopy,taskLabel,taskStale } from '@vibeface/client/workspace/labels.ts'
+import { activityCopy,chatTaskState,conversationCopy,nodeName,staleTaskLabel,taskActive,taskCopy,taskLabel,taskStale } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness,historySections,pendingChecks } from '@vibeface/client/workspace/model.ts'
 import { byTaskUrgency,taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer,foldAnswers,questionParts,workApproval } from '@vibeface/client/workspace/questions.ts'
@@ -256,7 +256,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
     </>}>{lastUnanswered ? <p className="line-clamp-2 text-secondary">{lastUnanswered.text}</p> : null}</ActionCard> : null,
     ...checks.map((check) => <ConfirmCard key={check.check_id} check={check} />),
     remote && ownerUnknown ? <ActionCard key="owner-unknown" icon={Unplug} title={`${nodeName(remote.owner, lookup)} 连不上，回复情况未知`} /> : null,
-    ...reconciling.map((job) => <ActionCard key={`reconcile:${job.trigger}`} icon={CircleQuestionMark} title="这次回复的结果待确认" actions={<ActionButton action={() => workspace.refresh()}>再查一次</ActionButton>}><p className="text-secondary">可能已经执行过，先查看结果，再决定是否重试。</p></ActionCard>),
+    ...reconciling.map((job) => <ActionCard key={`reconcile:${job.trigger}`} icon={CircleQuestionMark} title={activityCopy.reconcilingTitle} actions={<ActionButton action={() => workspace.refresh()}>{activityCopy.refresh}</ActionButton>}><p className="text-secondary">可能已经执行过，先查看结果，再决定是否重试。</p></ActionCard>),
     ...pendingMessages.filter(undecided).map(inputStatus),
   ].filter(Boolean)
   // Waiting tasks surface as question cards and confirming ones as ConfirmCards; the rest are counted here. The owner-unknown card has no action.

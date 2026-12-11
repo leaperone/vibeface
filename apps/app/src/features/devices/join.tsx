@@ -1,7 +1,7 @@
 import { ActionCard,claimFocus,DetailRow,Details,InlineError,SafetyCode,Skeleton,toast,useAction } from "@/components/arc/product-kit"
 import { terms } from "@/lib/glossary"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
-import { deviceCopy } from "@vibeface/client/identity/copy.ts"
+import { deviceCopy, joinCopy } from "@vibeface/client/identity/copy.ts"
 import type { JoinRequest } from "@vibeface/client/lib/node.ts"
 import { openJoins } from "@vibeface/client/workspace/inbox.ts"
 import { deviceForm,formName } from "@vibeface/client/workspace/labels.ts"
@@ -117,7 +117,7 @@ export function JoinCard({ request, auto = false, manage: asManager = false, onA
       : <Button ref={allow} type="button" disabled={!request.code || busy || elsewhere} onClick={() => void action.run("allow", async () => { await device.approveJoin(request.join_id, request.kind === "client" && manage); started.delete(request.join_id); onAllowed?.({ id: request.device_id, kind: request.kind, name: request.name || "新设备", manage: request.kind === "client" && manage }, request.invite_id) }, onAllowed ? undefined : manage && request.kind === "client" ? deviceCopy.addedManager(request.name || "新设备") : "已允许加入")}>{action.busy === "allow" ? "处理中" : "一致，允许"}</Button>}
     </>}
   >
-    <p role="status" className="text-sm text-secondary">{elsewhere ? "正在另一台管理设备上处理" : asking && action.busy !== "start" ? deviceCopy.startCode : request.code ? deviceCopy.compareCode : deviceCopy.waitForCode}</p>
+    <p role="status" className="text-sm text-secondary">{elsewhere ? joinCopy.elsewhere : asking && action.busy !== "start" ? deviceCopy.startCode : request.code ? deviceCopy.compareCode : deviceCopy.waitForCode}</p>
     {elsewhere ? null : request.code ? <SafetyCode code={request.code} /> : !asking || action.busy === "start" ? <Skeleton className="h-8 w-40" /> : null}
     {request.kind === "client" && !elsewhere ? <div><label className="flex min-h-11 w-fit items-center gap-2 text-sm md:min-h-9"><Checkbox aria-label={`设为${terms.admin.label}`} checked={manage} disabled={busy} onCheckedChange={next => setManageChoice(next === true)} />设为{terms.admin.label}</label>
       <p className="ps-6 text-sm text-secondary">{deviceCopy.manageHint}</p></div> : null}

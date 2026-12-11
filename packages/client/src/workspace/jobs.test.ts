@@ -143,6 +143,15 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'conversation copy comes from conversationCopy', pattern: /尚未读取到本轮的结果正文或问题|草稿正在保存，完成后再切换目标/ },
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory missing copy comes from memoryMissingCopy', pattern: /当前记忆已删除或这台设备尚无记录/ },
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'context stage fallback comes from contextStageMissing', pattern: /当前记录未提供编译或发送状态/ },
+    { files: ['apps/app/src/features/workspace/report-problem.tsx', 'apps/mobile/app/report.tsx'], rule: 'report-problem copy comes from reportProblemCopy', pattern: /遇到了什么问题|附带当前会话|连上后就能发送/ },
+    { files: ['apps/app/src/features/workspace/question-card.tsx', 'apps/mobile/src/features/chat/question-card.tsx'], rule: 'question-card copy comes from questionCardCopy', pattern: /没确认送达|或者自己写回答|打开所属任务/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/app/src/features/chat/elements/memory-preference.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx', 'apps/mobile/src/features/chat/memory-preference.tsx'], rule: 'continue-from-current copy comes from memoryContinueFromCurrent', pattern: /按当前版本继续编辑/ },
+    { files: ['apps/app/src/features/chat/elements/memory-preference.tsx', 'apps/mobile/src/features/chat/message-actions.tsx'], rule: 'remember-preference copy comes from botCopy.rememberPreference', pattern: /记为这个 Bot 的偏好/ },
+    { files: ['apps/app/src/features/identity/recovery-controls.tsx', 'apps/mobile/src/features/recovery/recovery.tsx'], rule: 'recovery pick-file copy comes from recoveryCopy.pickFile', pattern: /选一个恢复文件。/ },
+    { files: ['apps/app/src/features/lab/transfers.tsx', 'apps/mobile/app/transfers.tsx', 'apps/mobile/src/lib/use-selection-owner.ts', 'apps/mobile/src/features/chat/use-chat-draft.ts'], rule: 'selection cleanup log comes from selectionCleanupFailureLog', pattern: /选择副本清理失败，副本保留待清除/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'reconciling activity copy comes from activityCopy', pattern: /这次回复的结果待确认/ },
+    { files: ['apps/app/src/features/workspace/workspace-chat.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'deferred-edit copy comes from activityCopy.editDeferred', pattern: /编辑稍后输入/ },
+    { files: ['apps/app/src/features/devices/join.tsx', 'apps/mobile/src/features/devices/join-requests.tsx'], rule: 'join elsewhere copy comes from joinCopy.elsewhere', pattern: /正在另一台管理设备上处理/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

@@ -7,7 +7,7 @@ import { decodeOutbox } from '@vibeface/client/workspace/outbox-codec.ts'
 import * as deliveryModel from '@vibeface/client/delivery/model.ts'
 import * as byteCodec from '@vibeface/client/lib/byte-codec.ts'
 import { type DeliveryBudget } from '@vibeface/client/delivery/types.ts'
-import { selectionOwner } from '@vibeface/client/lib/selection.ts'
+import { selectionCleanupFailureLog, selectionOwner } from '@vibeface/client/lib/selection.ts'
 import type { GenerationAction } from '@vibeface/client/lib/use-generation-action.ts'
 import { parseChanged } from '@vibeface/client/lib/progress.ts'
 import { connectionPath } from '@vibeface/client/lib/entrances.ts'
@@ -2292,7 +2292,7 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
       assert.ok(typeof read === 'function')
       return { ...provided, useWorkspace: () => ({ notifications: [], ignoredNotifications: new Set<string>(), openWorks: [], fresh: new Set<string>(), workspaceState: null, ...read() }) }
     }
-    if (specifier === '@vibeface/client/lib/selection.ts') return { selectionOwner }
+    if (specifier === '@vibeface/client/lib/selection.ts') return { selectionOwner, selectionCleanupFailureLog }
     if (specifier === '@vibeface/client/workspace/conversation-cache.ts') return conversationCache
     if (specifier === '@/platform/native-chat-drafts') return { chatDrafts }
     if (specifier === '@vibeface/client/workspace/system-notifications.ts') return systemNotifications
@@ -3658,7 +3658,7 @@ test('the required paid transfer budget stays empty until a real budget is selec
   const app = componentHarness('../lab/transfers.tsx', {
     '@vibeface/client/delivery/client.ts': { useDelivery: () => delivery },
     '@vibeface/client/delivery/model.ts': deliveryModel,
-    '@vibeface/client/lib/selection.ts': { selectionOwner },
+    '@vibeface/client/lib/selection.ts': { selectionOwner, selectionCleanupFailureLog },
     '@vibeface/client/identity/context.tsx': { useDevice: () => ({ directory: null }) },
     '@/lib/glossary': { terms: new Proxy({}, { get: (_target, name) => ({ label: String(name), icon: String(name) }) }) },
     '@/components/arc/product-kit': { Segmented: 'Segmented', useAction: () => ({ busy: null }) },
@@ -5496,7 +5496,7 @@ test('recovery restore clears submitted passwords before waiting and keeps the c
   const app = componentHarness('../identity/recovery-controls.tsx', {
     '@vibeface/client/identity/context.tsx': { useDevice: () => device }, '@vibeface/client/lib/node.ts': { parseEntry: (value: unknown) => value, messageOf: (cause: Error) => cause.message },
     '@vibeface/client/lib/secure.ts': { passphrase: (value: string) => value }, '@/lib/device-name': { defaultBrowserName: () => 'browser' },
-  }, { HTMLInputElement: Input, HTMLTextAreaElement: Input })
+  }, { HTMLInputElement: Input, HTMLTextAreaElement: Input }, '', { '@vibeface/client/identity/copy.ts': '../../../../../packages/client/src/identity/copy.ts' })
   const render = () => app.render('RecoveryControls', { only: 'restore' })
   const submit = () => render().find(({ type }) => type === 'form')?.props.onSubmit?.({ preventDefault() {}, currentTarget: form })
   try {
@@ -6540,7 +6540,7 @@ test('only the matching invitation auto-starts and a failed comparison can be st
     const source = web ? '../devices/join.tsx' : '../../../../../apps/mobile/src/features/devices/join-requests.tsx'
     const dependencies = {
       '@vibeface/client/identity/context.tsx': { useDevice: () => device },
-      '@vibeface/client/identity/copy.ts': { deviceCopy },
+      '@vibeface/client/identity/copy.ts': { deviceCopy, joinCopy },
       '@vibeface/client/workspace/inbox.ts': { openJoins }, '@vibeface/client/workspace/labels.ts': taskLabels,
       '@/lib/glossary': { terms: { admin: { label: '管理设备' } } },
       '@/lib/use-run': { useRun: () => ({ busy, error, run }) },

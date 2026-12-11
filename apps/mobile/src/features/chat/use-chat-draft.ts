@@ -3,7 +3,7 @@ import { AppState } from 'react-native'
 import { chatDrafts, type DraftScope, type DraftSnapshot } from '@/platform/native-chat-drafts'
 import type { Attachment, PickedAttachment } from '@/data/types'
 import { privateFiles } from '@/platform/files'
-import { selectionOwner } from '@vibeface/client/lib/selection.ts'
+import { selectionCleanupFailureLog, selectionOwner } from '@vibeface/client/lib/selection.ts'
 
 type DraftView = { snapshot: DraftSnapshot; text: string; files: Attachment[]; error: string }
 /** Typing is written this long after its first unsaved change; sending, leaving the draft and leaving the foreground write it at once. */
@@ -105,7 +105,7 @@ function draftOwner(key: string, scope: DraftScope, current: { current: unknown 
       if (!files.length) return
       const selection = selectionOwner<PickedAttachment>((cause) => {
         if (current.current === draft) setView((previous) => ({ ...previous, error: cause.message }))
-        else console.error('选择副本清理失败，副本保留待清除。', cause)
+        else console.error(selectionCleanupFailureLog, cause)
       })
       selection.replace(files)
       try {

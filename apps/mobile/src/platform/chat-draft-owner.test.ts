@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { createContext } from 'node:vm'
 import { hookHarness, moduleLoader } from '../../../app/src/lib/test-harness.ts'
 import { createChatDrafts } from './chat-drafts.ts'
-import { selectionOwner } from '../../../../packages/client/src/lib/selection.ts'
+import { selectionCleanupFailureLog, selectionOwner } from '../../../../packages/client/src/lib/selection.ts'
 import type { DraftScope } from './chat-drafts.ts'
 import type { chatDrafts } from './native-chat-drafts.ts'
 import type { privateFiles } from './files.ts'
@@ -30,7 +30,7 @@ async function fixture() {
     }
     if (specifier === 'react-native') return { AppState: { addEventListener: () => ({ remove() {} }) } }
     if (specifier === '@/platform/native-chat-drafts') return { chatDrafts: repository }
-    if (specifier === '@vibeface/client/lib/selection.ts') return { selectionOwner }
+    if (specifier === '@vibeface/client/lib/selection.ts') return { selectionOwner, selectionCleanupFailureLog }
     if (specifier === '@/platform/files') return { privateFiles: { run: async (operation: (valid: () => boolean) => Promise<unknown>) => operation(() => true), lease: () => () => true } }
     throw new Error(`Unexpected dependency: ${specifier}`)
   })
@@ -111,7 +111,7 @@ function nativeFixture() {
       remove: (key: string) => { values.delete(key) }, getAllKeys: () => [...values.keys()], clearAll: () => values.clear(),
     }) }
     if (specifier === '@vibeface/client/lib/node.ts') return { record() { throw new Error('No root recovery files exist in this fixture') } }
-    if (specifier === '@vibeface/client/lib/selection.ts') return { selectionOwner }
+    if (specifier === '@vibeface/client/lib/selection.ts') return { selectionOwner, selectionCleanupFailureLog }
     if (specifier === './chat-drafts') return { createChatDrafts }
     if (specifier === './legacy-recovery') return load(fileURLToPath(new URL('./legacy-recovery.ts', import.meta.url)))
     if (specifier === './files' || specifier === '@/platform/files') return load(fileURLToPath(new URL('./files.ts', import.meta.url)))
@@ -284,7 +284,7 @@ test('unsaved draft entries are cleaned up on persist failure, invalidated erase
         files: { owns: () => false, exists: () => false, release() {}, retain: async (file) => file },
       }),
     }
-    if (specifier === '@vibeface/client/lib/selection.ts') return { selectionOwner }
+    if (specifier === '@vibeface/client/lib/selection.ts') return { selectionOwner, selectionCleanupFailureLog }
     if (specifier === '@/platform/files') return { privateFiles: { run: async (op: (valid: () => boolean) => Promise<unknown>) => op(() => true), lease: () => () => true } }
     throw new Error(`Unexpected dependency: ${specifier}`)
   })

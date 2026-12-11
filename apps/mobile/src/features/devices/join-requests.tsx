@@ -2,7 +2,7 @@ import * as Haptics from 'expo-haptics'
 import { useEffect, useState } from 'react'
 import { View } from 'react-native'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { deviceCopy } from '@vibeface/client/identity/copy.ts'
+import { deviceCopy, joinCopy } from '@vibeface/client/identity/copy.ts'
 import type { JoinRequest } from '@vibeface/client/lib/node.ts'
 import { openJoins } from '@vibeface/client/workspace/inbox.ts'
 import { deviceForm, formName } from '@vibeface/client/workspace/labels.ts'
@@ -80,7 +80,7 @@ function JoinCard({ request, auto, onAllowed }: { request: JoinRequest; auto: bo
       <Button disabled={!request.code || busy !== null || elsewhere} onPress={() => void allow()}><Text>{busy === 'allow' ? '处理中' : '一致，允许'}</Text></Button>
     </>}
   </>}>
-    <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-muted">{elsewhere ? '正在另一台管理设备上处理' : asking && busy !== 'start' ? deviceCopy.startCode : request.code ? deviceCopy.compareCode : deviceCopy.waitForCode}</Text>
+    <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-muted">{elsewhere ? joinCopy.elsewhere : asking && busy !== 'start' ? deviceCopy.startCode : request.code ? deviceCopy.compareCode : deviceCopy.waitForCode}</Text>
     {elsewhere ? null : request.code ? <SafetyCode code={request.code} /> : !asking || busy === 'start' ? <Skeleton className="h-8 w-40" /> : null}
     {request.kind === 'client' && !asking && !elsewhere ? <View className="flex-row items-center gap-3">
       <View className="min-w-0 flex-1">

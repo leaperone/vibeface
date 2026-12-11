@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { selectionOwner, type DisposableSelection } from '@vibeface/client/lib/selection.ts'
+import { selectionCleanupFailureLog, selectionOwner, type DisposableSelection } from '@vibeface/client/lib/selection.ts'
 
 /** An effect lifetime owns selections. Replay and network replacement always get a fresh owner. */
 export function useSelectionOwner<File extends DisposableSelection>(scope: string | undefined, reset: () => void, onError: (error: unknown) => void) {
@@ -14,7 +14,7 @@ export function useSelectionOwner<File extends DisposableSelection>(scope: strin
     let active = true
     const owner = selectionOwner<File>((error) => {
       if (active) latest.current.onError(error)
-      else console.error('选择副本清理失败，副本保留待清除。', error)
+      else console.error(selectionCleanupFailureLog, error)
     })
     selection.current = owner
     latest.current.reset()

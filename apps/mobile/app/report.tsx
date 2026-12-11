@@ -5,6 +5,7 @@ import { View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { lastFailure, problemReport, subscribeFailures } from '@vibeface/client/lib/error-ref.ts'
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
+import { reportProblemCopy } from '@vibeface/client/workspace/labels.ts'
 import { sendLogs } from '@vibeface/client/lib/web-log.ts'
 import { ErrorText, useAction } from '@/components/action'
 import { Button } from '@/components/arc/button'
@@ -46,13 +47,13 @@ export default function Report() {
       {busy ? <Icon as={LoaderCircle} /> : null}<Text className="font-medium">发送</Text>
     </Button> }} />
     <View className="gap-2">
-      <Text className="text-sm font-medium text-muted">遇到了什么问题</Text>
-      <Textarea accessibilityLabel="遇到了什么问题" autoFocus className="min-h-28" maxLength={4000} value={text} editable={busy === null} onChangeText={setText} />
+      <Text className="text-sm font-medium text-muted">{reportProblemCopy.what}</Text>
+      <Textarea accessibilityLabel={reportProblemCopy.what} autoFocus className="min-h-28" maxLength={4000} value={text} editable={busy === null} onChangeText={setText} />
     </View>
     {conversation || failure ? <View className="gap-1">
       {conversation ? <View className="min-h-11 flex-row items-center gap-3">
-        <Text className="min-w-0 flex-1">{conversationName ? `附带会话「${conversationName}」` : '附带当前会话'}</Text>
-        <Switch accessibilityLabel={conversationName ? `附带会话「${conversationName}」` : '附带当前会话'} value={withConversation} onValueChange={setWithConversation} />
+        <Text className="min-w-0 flex-1">{conversationName ? reportProblemCopy.attachNamedSession(conversationName) : reportProblemCopy.attachSession}</Text>
+        <Switch accessibilityLabel={conversationName ? reportProblemCopy.attachNamedSession(conversationName) : reportProblemCopy.attachSession} value={withConversation} onValueChange={setWithConversation} />
       </View> : null}
       {failure ? <View className="min-h-11 flex-row items-center gap-3">
         <Text className="min-w-0 flex-1">附带错误编号 <Text className="font-mono">#{failure.ref}</Text></Text>
@@ -61,7 +62,7 @@ export default function Report() {
     </View> : null}
     <ErrorText error={error} />
     {!primary ? <Text role="status" className="text-sm text-muted">{botCopy.noPrimary}</Text>
-      : !shared.writable ? <Text role="status" className="text-sm text-muted">{shared.writeNotice || '连上后就能发送。'}</Text>
+      : !shared.writable ? <Text role="status" className="text-sm text-muted">{shared.writeNotice || reportProblemCopy.sendWhenOnline}</Text>
       : <Text className="text-sm text-muted">发给主 Bot「{primary.name}」</Text>}
   </KeyboardAwareScrollView>
 }

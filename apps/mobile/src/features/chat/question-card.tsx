@@ -4,7 +4,7 @@ import { Link } from 'expo-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { humanError } from '@vibeface/client/lib/errors.ts'
 import { providerNames } from '@vibeface/client/lib/node.ts'
-import { answerText, approvalNote, attentionLabel, approvalTask, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
+import { answerText, approvalNote, attentionLabel, approvalTask, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionCardCopy, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject } from '@vibeface/client/workspace/questions.ts'
 import type { AnswerResult } from '@vibeface/client/workspace/types.ts'
 import { ArrowUp, CircleAlert, CircleCheck, CircleSlash, CircleX, FolderOpen, Hand, Info, ListChecks, LoaderCircle, MessageCircleQuestionMark, Laptop, RotateCw, TriangleAlert, type LucideIcon } from 'lucide-react-native'
 import { useRef, useState } from 'react'
@@ -62,7 +62,7 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
     const { label, mark } = settledLabel(question, settled.text)
     return <Settled icon={warned ? CircleAlert : mark === 'ignored' ? CircleSlash : mark === 'declined' ? CircleX : CircleCheck} className={warned ? 'text-warning' : mark === 'ignored' ? undefined : mark === 'declined' ? 'text-danger' : 'text-success'} ask={ask} detail={detail} about={about}>{elsewhere ? `已由另一端回答：${displayAnswer(settled.text)}` : label}</Settled>
   }
-  if (question.closed || result?.status === 'closed') return <Settled icon={CircleSlash} ask={ask} detail={detail} about={about}>已失效</Settled>
+  if (question.closed || result?.status === 'closed') return <Settled icon={CircleSlash} ask={ask} detail={detail} about={about}>{questionCardCopy.expired}</Settled>
 
   const pending = shared?.pendingAnswers.find((item) => item.question_id === id)
   const disabled = !shared?.writable || busy !== null
@@ -91,7 +91,7 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
     {question.attention?.kind === 'browser_takeover' ? <Text className="text-sm text-muted">{browserTakeoverHint}</Text> : null}
     {detail ? <Text className="text-base">{detail}</Text> : null}
     {inTask ? null : <View className="flex-row flex-wrap items-center gap-x-3 gap-y-1">
-      {taskScope ? <Link href={`/task/${taskScope}`} asChild><Pressable accessibilityRole="link" className={cn(touchRow, 'flex-row items-center gap-1 active:opacity-60')}><Icon as={ListChecks} className="size-4 text-muted" /><Text className="text-sm underline">打开所属任务</Text></Pressable></Link> : null}
+      {taskScope ? <Link href={`/task/${taskScope}`} asChild><Pressable accessibilityRole="link" className={cn(touchRow, 'flex-row items-center gap-1 active:opacity-60')}><Icon as={ListChecks} className="size-4 text-muted" /><Text className="text-sm underline">{questionCardCopy.openTask}</Text></Pressable></Link> : null}
       {task ? <Link href={`/b/${task.bot_id}/work/${task.work_id}`} asChild>
         <Pressable accessibilityRole="link" accessibilityLabel={`任务 ${task.title}`} className={cn(touchRow, 'min-w-0 flex-row items-center gap-1 active:opacity-60')}>
           <Icon as={ListChecks} className="size-4 text-muted" />
@@ -104,9 +104,9 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
     </View>}
     {pending ? <View role="status" className="gap-2">
       <Text className="text-base">{displayAnswer(pending.text)}</Text>
-      <Text className="text-sm text-muted">{busy !== null ? '正在发送' : '没确认送达'}</Text>
+      <Text className="text-sm text-muted">{busy !== null ? questionCardCopy.sending : questionCardCopy.undelivered}</Text>
       <Button variant="secondary" className="self-start" disabled={disabled} accessibilityState={{ disabled, busy: busy === 'retry' }} onPress={() => void send('retry', pending.text)}>
-        <Icon as={busy === 'retry' ? LoaderCircle : RotateCw} /><Text>再试</Text>
+        <Icon as={busy === 'retry' ? LoaderCircle : RotateCw} /><Text>{questionCardCopy.retry}</Text>
       </Button>
     </View> : <View className="gap-2">
       {question.choices.map((choice, index) => {
@@ -127,10 +127,10 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
       </Button>
       })}
       <View className="flex-row items-end gap-2">
-        <Textarea maxFontSizeMultiplier={2} accessibilityLabel="你的回答" placeholder={question.choices.length ? '或者自己写回答' : '写下你的回答'}
+        <Textarea maxFontSizeMultiplier={2} accessibilityLabel={questionCardCopy.yourAnswer} placeholder={question.choices.length ? questionCardCopy.orWrite : questionCardCopy.writeAnswer}
           className="max-h-40 min-h-11 flex-1 text-base" value={text} maxLength={4000} editable={!disabled}
           multiline textAlignVertical="top" submitBehavior="newline" onChangeText={(value) => { setText(value); setError('') }} />
-        <Button iconOnly accessibilityLabel="发送回答" disabled={disabled || !text.trim()} accessibilityState={{ disabled: disabled || !text.trim(), busy: busy === 'answer' }} onPress={() => void send('answer', text)}>
+        <Button iconOnly accessibilityLabel={questionCardCopy.sendAnswer} disabled={disabled || !text.trim()} accessibilityState={{ disabled: disabled || !text.trim(), busy: busy === 'answer' }} onPress={() => void send('answer', text)}>
           <Icon as={busy === 'answer' ? LoaderCircle : ArrowUp} />
         </Button>
       </View>
