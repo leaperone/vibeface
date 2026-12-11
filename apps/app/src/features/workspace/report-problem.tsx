@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router"
 import { lastFailure,problemReport,subscribeFailures } from "@vibeface/client/lib/error-ref.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { botCopy } from "@vibeface/client/workspace/bot-settings.ts"
+import { reportProblemCopy } from "@vibeface/client/workspace/labels.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { Checkbox } from "@vibeface/uiarc/checkbox/checkbox.tsx"
 import { Drawer,DrawerContent } from "@vibeface/uiarc/drawer/drawer.tsx"
@@ -42,14 +43,14 @@ export function ReportProblem() {
       <DrawerContent title="报告问题" description={primary ? `发给主 Bot「${primary.name}」` : undefined} side="bottom" className="gap-0 pb-[env(safe-area-inset-bottom)] sm:mx-auto sm:max-w-md sm:rounded-t-2xl sm:border-x" onCloseAutoFocus={(event) => { event.preventDefault(); trigger.current?.focus({ preventScroll: true }) }}>
         <form className="grid gap-4 p-4" noValidate onSubmit={(event) => { event.preventDefault(); submit() }}>
           <FormField>
-            <Textarea label="遇到了什么问题" id="problem-text" rows={4} maxLength={4000} required value={text} disabled={busy} onChange={(event) => setText(event.target.value)} />
+            <Textarea label={reportProblemCopy.what} id="problem-text" rows={4} maxLength={4000} required value={text} disabled={busy} onChange={(event) => setText(event.target.value)} />
           </FormField>
           {conversation || failure ? <div className="grid gap-2">
-            {conversation ? <Checkbox label={conversationName ? `附带会话「${conversationName}」` : "附带当前会话"} checked={withConversation} disabled={busy} onCheckedChange={(next) => setWithConversation(next === true)} /> : null}
+            {conversation ? <Checkbox label={conversationName ? reportProblemCopy.attachNamedSession(conversationName) : reportProblemCopy.attachSession} checked={withConversation} disabled={busy} onCheckedChange={(next) => setWithConversation(next === true)} /> : null}
             {failure ? <Checkbox label={`附带错误编号 #${failure.ref}`} checked={withRef} disabled={busy} onCheckedChange={(next) => setWithRef(next === true)} /> : null}
           </div> : null}
           <InlineError error={action.error} />
-          {!primary ? <p role="status" className="text-sm text-secondary">{botCopy.noPrimary}</p> : !workspace.writable ? <p role="status" className="text-sm text-secondary">{workspace.writeNotice || "连上后就能发送。"}</p> : null}
+          {!primary ? <p role="status" className="text-sm text-secondary">{botCopy.noPrimary}</p> : !workspace.writable ? <p role="status" className="text-sm text-secondary">{workspace.writeNotice || reportProblemCopy.sendWhenOnline}</p> : null}
           <div className="flex justify-end gap-2">
             <Button type="button" variant="ghost" onClick={() => setOpen(false)}>取消</Button>
             <Button type="submit" disabled={busy || !workspace.writable || !primary || !text.trim()} aria-busy={busy || undefined}><BusyIcon busy={busy} icon={Send} />发送</Button>

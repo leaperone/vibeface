@@ -460,5 +460,6 @@ test('pending bot and profile copy stay canonical', () => {
   assert.equal(botCopy.noInstructions, '还没有约定，可在聊天中告诉它。')
   assert.equal(botCopy.requestSaved, '修改请求已保存在主聊天，等待 Bot 确认。')
   assert.equal(botCopy.noPrimary, '还没有主 Bot。先在 Bot 信息里设一个。')
+  assert.equal(botCopy.rememberPreference, '记为这个 Bot 的偏好')
   assert.equal(botCopy.rewriteInstructions('值班'), '请把这个 Bot 的职责与合作约定改为：\n\n值班')
 })

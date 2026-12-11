@@ -199,7 +199,21 @@ export const conversationCopy = {
   draftSavingSwitch: "草稿正在保存，完成后再切换目标。",
 } as const
 
+export const reportProblemCopy = {
+  what: "遇到了什么问题",
+  attachSession: "附带当前会话",
+  attachNamedSession: (name: string) => `附带会话「${name}」`,
+  sendWhenOnline: "连上后就能发送。",
+} as const
+
+export const activityCopy = {
+  reconcilingTitle: "这次回复的结果待确认",
+  refresh: "再查一次",
+  editDeferred: "编辑稍后输入",
+} as const
+
 export const memoryMissingCopy = "当前记忆已删除或这台设备尚无记录。"
+export const memoryContinueFromCurrent = "按当前版本继续编辑"
 export const contextStageMissing = "当前记录未提供编译或发送状态。"
 
 /** Why a queued `bot_main` text send cannot take attachments, a new task, or another target. */

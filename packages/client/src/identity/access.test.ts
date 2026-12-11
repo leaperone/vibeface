@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { accessOf, returnPath } from './access.ts'
-import { hoursUntil, recoveryCopy, whenText } from './copy.ts'
+import { hoursUntil, joinCopy, recoveryCopy, whenText } from './copy.ts'
 
 const browser = { ready: false, phase: 'disconnected', joining: false, savedEntries: 0, invitation: false, offlineRetryMs: null }
 
@@ -31,6 +31,8 @@ test('a recovery wait reads in whole hours and as a day people say', () => {
   assert.equal(hoursUntil(now + 60_000, now), 1)
   assert.equal(recoveryCopy.left(now + 2 * hour, now), '剩余 2 小时')
   assert.equal(recoveryCopy.left(now - 1, now), '马上生效')
+  assert.equal(recoveryCopy.pickFile, '选一个恢复文件。')
+  assert.equal(joinCopy.elsewhere, '正在另一台管理设备上处理')
   assert.equal(whenText(new Date(2026, 9, 27, 23, 5).getTime(), now), '今天 23:05')
   assert.equal(whenText(new Date(2026, 9, 28, 9, 0).getTime(), now), '明天 09:00')
   assert.equal(whenText(new Date(2026, 9, 29, 22, 30).getTime(), now), '后天 22:30')

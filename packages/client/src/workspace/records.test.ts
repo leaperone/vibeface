@@ -4,7 +4,7 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
-import { confirmText, contextStageMissing, conversationCopy, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryMissingCopy, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workStopLabel } from "./labels.ts"
+import { activityCopy, confirmText, contextStageMissing, conversationCopy, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryMissingCopy, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workStopLabel } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { answeredLimit, knownWorksLimit, mergeConversation, mergeWorkspaceState, pruneAnswered, pruneDismissedQuestions, pruneSettledAnswered, recordAnswered, rememberBounded, workspaceStateLimits } from "./records.ts"
@@ -495,7 +495,15 @@ test('work, conversation and memory leftover copy stay canonical', () => {
   assert.equal(conversationCopy.unreadRoundResult, '尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。')
   assert.equal(conversationCopy.draftSavingSwitch, '草稿正在保存，完成后再切换目标。')
   assert.equal(memoryMissingCopy, '当前记忆已删除或这台设备尚无记录。')
+  assert.equal(memoryContinueFromCurrent, '按当前版本继续编辑')
   assert.equal(contextStageMissing, '当前记录未提供编译或发送状态。')
+  assert.equal(reportProblemCopy.what, '遇到了什么问题')
+  assert.equal(reportProblemCopy.attachSession, '附带当前会话')
+  assert.equal(reportProblemCopy.attachNamedSession('值班'), '附带会话「值班」')
+  assert.equal(reportProblemCopy.sendWhenOnline, '连上后就能发送。')
+  assert.equal(activityCopy.reconcilingTitle, '这次回复的结果待确认')
+  assert.equal(activityCopy.refresh, '再查一次')
+  assert.equal(activityCopy.editDeferred, '编辑稍后输入')
 })
 
 test('session carryover and memory conflict copy stay canonical', () => {

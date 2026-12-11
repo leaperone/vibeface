@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { parseAnswer, parseConversation, parseOpenWorks, parsePrimary, parseQuestions, parseTriageSettings } from "./model.ts"
 import { triageBudgetResetLine, triageBudgetUsageLine, triageEventQueueLine, triageUnknownEventsNote } from "./labels.ts"
-import { answerBody, answerLabel, approvalNote, attentionLabel, awaitsAnswer, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionFocusGoneInScope, questionFocusGoneInWork, questionFocusSyncPending, questionNoticeIds, declined, foldAnswers, heldApproval, openQuestions, placeByTime, projectName, questionInboxDismissible, questionInboxKey, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject, workApproval } from "./questions.ts"
+import { answerBody, answerLabel, approvalNote, attentionLabel, awaitsAnswer, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionCardCopy, questionFocusGoneInScope, questionFocusGoneInWork, questionFocusSyncPending, questionNoticeIds, declined, foldAnswers, heldApproval, openQuestions, placeByTime, projectName, questionInboxDismissible, questionInboxKey, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject, workApproval } from "./questions.ts"
 
 const about = { node: "worker", agent: "codex", session_id: "s", cwd: "/path/to/web/", summary: "改登录" }
 const row = (question_id: string, created_at_ms: number, extra: Record<string, unknown> = {}) => ({
@@ -271,6 +271,15 @@ test("ignoring many at once says first how many approvals it declines, then how 
   assert.equal(bulkIgnoreSummary({ ignored: 3, closed: 0, failed: 0 }), "已忽略 3 个问题。")
   assert.equal(bulkIgnoreSummary({ ignored: 2, closed: 1, failed: 1 }), "已忽略 2 个问题，1 个已失效，已关闭，1 个没成功，可以再试一次。")
   assert.equal(bulkIgnoreSummary({ ignored: 0, closed: 0, failed: 0 }), "没有需要忽略的问题。")
+  assert.equal(questionCardCopy.sending, "正在发送")
+  assert.equal(questionCardCopy.undelivered, "没确认送达")
+  assert.equal(questionCardCopy.retry, "再试")
+  assert.equal(questionCardCopy.expired, "已失效")
+  assert.equal(questionCardCopy.yourAnswer, "你的回答")
+  assert.equal(questionCardCopy.orWrite, "或者自己写回答")
+  assert.equal(questionCardCopy.writeAnswer, "写下你的回答")
+  assert.equal(questionCardCopy.sendAnswer, "发送回答")
+  assert.equal(questionCardCopy.openTask, "打开所属任务")
   assert.equal(browserTakeoverHint, "请在运行设备的浏览器中完成操作，确认结果后再回来回答。")
   assert.equal(bulkIgnoreConfirmAfterMs, 400)
   assert.equal(questionFocusSyncPending, "最近记录尚未同步完，原问题状态待确认。")

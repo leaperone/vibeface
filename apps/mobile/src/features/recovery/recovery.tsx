@@ -104,7 +104,7 @@ export function RecoveryRestore({ link }: { link?: string | null }) {
   const [name, setName] = useState(defaultName)
   const submit = () => void run('restore', async ({ current, rebind }) => {
     const submitted = pickedRef.current, owner = selection.current
-    if (!submitted || !target || !owner) throw new Error('选一个恢复文件。')
+    if (!submitted || !target || !owner) throw new Error(recoveryCopy.pickFile)
     const typed = password
     // A failed try keeps the chosen file and name; only the typed password leaves the screen.
     setPassword('')
@@ -395,7 +395,7 @@ export function ReplaceRecovery() {
   const change = <T,>(set: (value: T) => void) => (value: T) => { set(value); clear() }
   const submit = () => void run('replace', async ({ current }) => {
     const submitted = pickedRef.current, owner = selection.current
-    if (!submitted || !owner) throw new Error('选一个恢复文件。')
+    if (!submitted || !owner) throw new Error(recoveryCopy.pickFile)
     setTried(true)
     await owner.use(async ([file]) => {
       await device.replaceRecoveryFile({ file, oldPassword, password: passphrase(password) })

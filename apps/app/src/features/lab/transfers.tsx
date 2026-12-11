@@ -1,4 +1,4 @@
-import { selectionOwner } from '@vibeface/client/lib/selection.ts'
+import { selectionCleanupFailureLog, selectionOwner } from '@vibeface/client/lib/selection.ts'
 import { useClipboard } from '@/lib/use-clipboard'
 import { FieldNote,FormField } from "@/components/arc/form-field"
 import { BusyIcon,Details,EmptyState,InlineError,Segmented,useAction } from '@/components/arc/product-kit'
@@ -32,7 +32,7 @@ function TransferPage({ connection }: { connection: NonNullable<ReturnType<typeo
   const selection = useRef<ReturnType<typeof selectionOwner<TransferFile>> | null>(null)
   useEffect(() => {
     let active = true
-    const owner = selectionOwner<TransferFile>((error) => { if (active) setCleanupError(error.message); else console.error('选择副本清理失败，副本保留待清除。', error) })
+    const owner = selectionOwner<TransferFile>((error) => { if (active) setCleanupError(error.message); else console.error(selectionCleanupFailureLog, error) })
     selection.current = owner
     return () => { active = false; owner.close() }
   }, [])

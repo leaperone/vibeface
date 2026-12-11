@@ -163,6 +163,19 @@ export function attentionLabel(question: Pick<Question, 'attention'>): string {
 /** Finish the takeover on the running device, then come back to the card. */
 export const browserTakeoverHint = '请在运行设备的浏览器中完成操作，确认结果后再回来回答。'
 
+/** Question-card delivery, free-answer, and task-link copy shared by web and mobile. */
+export const questionCardCopy = {
+  sending: '正在发送',
+  undelivered: '没确认送达',
+  retry: '再试',
+  expired: '已失效',
+  yourAnswer: '你的回答',
+  orWrite: '或者自己写回答',
+  writeAnswer: '写下你的回答',
+  sendAnswer: '发送回答',
+  openTask: '打开所属任务',
+} as const
+
 /** Deep-link to a question that is not on screen yet: still catching up, or already gone from this work. */
 export const questionFocusSyncPending = "最近记录尚未同步完，原问题状态待确认。"
 export const questionFocusGoneInWork = "原问题已不在这个工作的待处理记录中。请查看这里的最新结果，旧提醒不会再次执行。"

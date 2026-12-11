@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { View } from 'react-native'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
+import { memoryContinueFromCurrent } from '@vibeface/client/workspace/labels.ts'
 import { canRememberMessage,memoryBase,memoryResultLabel,memorySaved } from '@vibeface/client/workspace/memory.ts'
 import { newId } from '@vibeface/client/workspace/storage.ts'
 import type { MemoryBase,MemoryControlResult,MemoryState } from '@vibeface/client/workspace/types.ts'
@@ -42,7 +43,7 @@ export function MemoryPreference({ message, botId, onClose }: { message: ChatMes
       <Text className="text-sm font-medium">确认给 {bot.name} 的偏好</Text>
       <Input accessibilityLabel="偏好内容" multiline textAlignVertical="top" className="min-h-24" value={draft.text} editable={action.busy === null} onChangeText={text => setDraft({ ...draft, text })} />
       <Text className="text-sm text-muted">只保存你在这里确认的偏好。引用、转贴和附件不会自动成为记忆。最多 500 个字符，保存后由你维护。</Text>
-      {draft.result ? <View className="gap-2"><Text accessibilityLiveRegion="polite" className="text-sm">当前版本：{draft.result.current?.text ?? '已删除或尚无记录'}</Text><Button variant="secondary" className="self-start" disabled={action.busy !== null} onPress={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); action.clear(); setNotice('') }}><Text>按当前版本继续编辑</Text></Button></View> : null}
+      {draft.result ? <View className="gap-2"><Text accessibilityLiveRegion="polite" className="text-sm">当前版本：{draft.result.current?.text ?? '已删除或尚无记录'}</Text><Button variant="secondary" className="self-start" disabled={action.busy !== null} onPress={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); action.clear(); setNotice('') }}><Text>{memoryContinueFromCurrent}</Text></Button></View> : null}
       {draft.scope !== scope ? <Text accessibilityLiveRegion="polite" className="text-sm text-warning">连接已切换，草稿仍在。取消后从原消息重新预览。</Text> : null}
       <View className="flex-row flex-wrap gap-2"><Button disabled={!workspace.writable || action.busy !== null || draft.scope !== scope || !draft.text.trim() || [...draft.text].length > 500} onPress={save}><Text>{action.busy ? '正在查明结果…' : '确认保存偏好'}</Text></Button><Button variant="ghost" disabled={action.busy !== null} onPress={() => { setDraft(null); action.clear(); setNotice(''); onClose() }}><Text>取消编辑</Text></Button></View>
     </View>}

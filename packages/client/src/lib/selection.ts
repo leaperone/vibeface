@@ -1,6 +1,9 @@
 /** A returned Promise settles physical cleanup, not merely the request to retire. */
 export type DisposableSelection = { dispose?(): void | Promise<void> }
 
+/** Logged when selection cleanup fails after the UI that owned it has unmounted. */
+export const selectionCleanupFailureLog = '选择副本清理失败，副本保留待清除。'
+
 /** UI owns the selected objects; each operation borrows a synchronous snapshot until it settles. */
 export function selectionOwner<File extends DisposableSelection>(onCleanupError: (error: AggregateError) => void) {
   let selected = new Set<File>()

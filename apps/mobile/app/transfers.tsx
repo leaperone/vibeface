@@ -1,4 +1,4 @@
-import { selectionOwner } from '@vibeface/client/lib/selection.ts'
+import { selectionCleanupFailureLog, selectionOwner } from '@vibeface/client/lib/selection.ts'
 import { Card } from '@/components/arc/surface'
 import { SelectionItem } from '@/components/arc/selection'
 import { ArrowDownLeft, ArrowDownToLine, ArrowRightLeft, ArrowUpRight, Check, CircleCheck, Copy, Crown, File, FlaskConical, Laptop, LoaderCircle, RefreshCw, ShieldCheck, type LucideIcon } from 'lucide-react-native'
@@ -41,7 +41,7 @@ function Transfers({ connection }: { connection: NonNullable<ReturnType<typeof u
   const selection = useRef<ReturnType<typeof selectionOwner<TransferFile>> | null>(null)
   useEffect(() => {
     let active = true
-    const owner = selectionOwner<TransferFile>((error) => { if (active) setCleanupError(error.message); else console.error('选择副本清理失败，副本保留待清除。', error) })
+    const owner = selectionOwner<TransferFile>((error) => { if (active) setCleanupError(error.message); else console.error(selectionCleanupFailureLog, error) })
     selection.current = owner
     return () => { active = false; owner.close() }
   }, [])

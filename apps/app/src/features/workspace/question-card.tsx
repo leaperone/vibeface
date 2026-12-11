@@ -10,7 +10,7 @@ import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
-import { answerText,approvalNote,approvalTask,attentionLabel,browserTakeoverHint,bulkIgnoreConfirmAfterMs,bulkIgnoreLabels,bulkIgnoreSummary,heldApproval,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
+import { answerText,approvalNote,approvalTask,attentionLabel,browserTakeoverHint,bulkIgnoreConfirmAfterMs,bulkIgnoreLabels,bulkIgnoreSummary,heldApproval,questionCardCopy,questionMeta,questionParts,settledAnswer,settledLabel,sharedProject } from "@vibeface/client/workspace/questions.ts"
 import type { Question,Severity } from "@vibeface/client/workspace/types.ts"
 import { Badge } from "@vibeface/uiarc/badge/badge.tsx"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
@@ -60,7 +60,7 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
     </Settled>
   }
 
-  if (question.closed) return <Settled ask={ask} detail={detail} about={about} mark={<CircleSlash aria-hidden="true" className="mt-0.5 size-4 shrink-0" />}>已失效</Settled>
+  if (question.closed) return <Settled ask={ask} detail={detail} about={about} mark={<CircleSlash aria-hidden="true" className="mt-0.5 size-4 shrink-0" />}>{questionCardCopy.expired}</Settled>
 
   const pending = workspace.pendingAnswers.find((item) => item.question_id === id)
   const { tone, label, icon: severityIcon } = looks[question.severity]
@@ -99,7 +99,7 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
     {question.attention?.kind === 'browser_takeover' ? <p className="text-sm text-secondary">{browserTakeoverHint}</p> : null}
     <Lines text={detail} />
     {inTask ? null : <p className="flex min-w-0 items-center gap-3 text-sm text-secondary">
-      {taskScope ? <Link to="/tasks/$taskId" params={{ taskId: taskScope }} className="inline-flex min-h-11 items-center gap-1 underline underline-offset-4"><ListChecks aria-hidden="true" className="size-4" />打开所属任务</Link> : null}
+      {taskScope ? <Link to="/tasks/$taskId" params={{ taskId: taskScope }} className="inline-flex min-h-11 items-center gap-1 underline underline-offset-4"><ListChecks aria-hidden="true" className="size-4" />{questionCardCopy.openTask}</Link> : null}
       {task ? <Link to="/b/$botId/work/$workId" params={{ botId: task.bot_id, workId: task.work_id }} search={inbox ? { from: "home" } : {}} className="inline-flex min-w-12 items-center gap-1 rounded-control underline-offset-4 hover:text-foreground hover:underline max-md:min-h-11">
         <ListChecks aria-hidden="true" className="size-4 shrink-0" /><span className="sr-only">任务 </span><span className="truncate">{task.title}</span>
       </Link> : null}
@@ -115,8 +115,8 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
     {pending ? <p role="status" className="flex min-w-0 flex-wrap items-center gap-x-2 text-sm text-secondary">
       <CircleAlert aria-hidden="true" className="size-4 shrink-0 text-warning" />
       <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-foreground">{displayAnswer(pending.text)}</span>
-      <span aria-hidden="true">·</span>{action.busy !== null ? "正在发送" : "没确认送达"}<span aria-hidden="true">·</span>
-      <Button type="button" variant="ghost" disabled={disabled} aria-busy={action.busy === "retry" || undefined} onClick={() => void send("retry", pending.text)}><BusyIcon busy={action.busy === "retry"} icon={RotateCw} />再试</Button>
+      <span aria-hidden="true">·</span>{action.busy !== null ? questionCardCopy.sending : questionCardCopy.undelivered}<span aria-hidden="true">·</span>
+      <Button type="button" variant="ghost" disabled={disabled} aria-busy={action.busy === "retry" || undefined} onClick={() => void send("retry", pending.text)}><BusyIcon busy={action.busy === "retry"} icon={RotateCw} />{questionCardCopy.retry}</Button>
     </p> : <div className="grid gap-2">
       {/* As in agent tools, a choice's number picks it while one of the choices has focus; the group alone listens, so another card never answers. */}
       {question.choices.length ? <div role="group" aria-label="选一个回答" aria-keyshortcuts={question.choices.slice(0, 9).map((_, index) => String(index + 1)).join(' ')} className="grid min-w-0 gap-2" onKeyDown={(event) => {
@@ -140,8 +140,8 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
         </button>)}
       </div> : null}
       <div className="flex min-w-0 items-end gap-2">
-        <div className="min-w-0 flex-1"><Textarea label="你的回答" aria-label="你的回答" rows={1} placeholder={question.choices.length ? "或者自己写回答" : "写下你的回答"} className="max-h-60 min-h-11! resize-none! [field-sizing:content]" value={text} maxLength={4000} disabled={disabled} onChange={(event) => setText(event.target.value)} /></div>
-        <Button type="button" size="md" className="shrink-0" aria-label="发送回答" disabled={disabled || !text.trim()} aria-busy={action.busy === "answer" || undefined} onClick={() => void send("answer", text)}><BusyIcon busy={action.busy === "answer"} icon={SendHorizontal} /></Button>
+        <div className="min-w-0 flex-1"><Textarea label={questionCardCopy.yourAnswer} aria-label={questionCardCopy.yourAnswer} rows={1} placeholder={question.choices.length ? questionCardCopy.orWrite : questionCardCopy.writeAnswer} className="max-h-60 min-h-11! resize-none! [field-sizing:content]" value={text} maxLength={4000} disabled={disabled} onChange={(event) => setText(event.target.value)} /></div>
+        <Button type="button" size="md" className="shrink-0" aria-label={questionCardCopy.sendAnswer} disabled={disabled || !text.trim()} aria-busy={action.busy === "answer" || undefined} onClick={() => void send("answer", text)}><BusyIcon busy={action.busy === "answer"} icon={SendHorizontal} /></Button>
       </div>
     </div>}
     <InlineError error={action.error} />

@@ -13,7 +13,7 @@ import { requestRuns, runOutcome, taskOpen } from '@vibeface/client/chat/runs.ts
 import { unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/node.ts'
 import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
-import { chatTaskState, confirmText, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { activityCopy, chatTaskState, confirmText, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
 import { assertDeferredInputControllable, inputReceiptLocksDeferredControl, taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer, foldAnswers, questionOpen, questionParts, workApproval } from '@vibeface/client/workspace/questions.ts'
@@ -152,7 +152,7 @@ export function useChatActivity(conversationId: string, botId: string) {
     todo: [
       ...ownerAway ? [{ key: 'owner', node: <ActionCard icon={WifiOff} title={`${nodeName(ownerAway.owner, lookup)} 离线，对话在等它`}
         actions={<ActionButton icon={ArrowRightLeft} disabled={!shared.writable} action={() => shared.takeOver()}>换到 {nodeName(ownerAway.here, lookup)}</ActionButton>} /> }] : [],
-      ...need.reconciling.map((job): Row => ({ key: `reconcile:${job.trigger}`, node: <ActionCard icon={CircleQuestionMark} title="这次回复的结果待确认" actions={<ActionButton action={() => shared.refresh()}>再查一次</ActionButton>} /> })),
+      ...need.reconciling.map((job): Row => ({ key: `reconcile:${job.trigger}`, node: <ActionCard icon={CircleQuestionMark} title={activityCopy.reconcilingTitle} actions={<ActionButton action={() => shared.refresh()}>{activityCopy.refresh}</ActionButton>} /> })),
       ...need.checks.map((check): Row => ({ key: check.check_id, node: <ConfirmCard check={check} /> })),
       ...need.deferred.length ? [{ key: 'deferred', node: <DeferredQueue inputs={need.deferred} /> }] : [],
       ...need.lost.map((pending): Row => ({ key: `delivery:${pending.message_id}`, node: <InputStatus pending={pending} /> })),
@@ -213,10 +213,10 @@ function DeferredQueue({ inputs }: { inputs: QueuedInput[] }) {
       const lane = inputs.filter((other) => sameTarget(other.input.target, item.input.target))
       const index = lane.findIndex((other) => other.input.message_id === item.input.message_id)
       const draft = editing?.id === item.input.message_id ? editing : null
-      if (draft) return <ActionCard key={item.input.message_id} title="编辑稍后输入" icon={Hourglass} actions={<>
+      if (draft) return <ActionCard key={item.input.message_id} title={activityCopy.editDeferred} icon={Hourglass} actions={<>
         {button(item, { kind: 'edit', text: draft.text, attachments: item.input.attachments ?? [] }, '保存输入修改', { variant: 'secondary' })}
         <Button variant="ghost" disabled={busy !== null} onPress={() => setEditing(null)}><Text>放弃编辑</Text></Button>
-      </>}><Textarea accessibilityLabel="编辑稍后输入" value={draft.text} maxLength={100000} onChangeText={(text) => setEditing({ id: draft.id, text })} /></ActionCard>
+      </>}><Textarea accessibilityLabel={activityCopy.editDeferred} value={draft.text} maxLength={100000} onChangeText={(text) => setEditing({ id: draft.id, text })} /></ActionCard>
       return <ActionCard key={item.input.message_id} title="已保存，稍后处理" icon={Hourglass} actions={<>
         {button(item, { kind: 'release' }, '现在处理', { variant: 'secondary' })}
         <Button variant="ghost" disabled={lockedFor(item)} onPress={() => setEditing({ id: item.input.message_id, text: item.input.text })}><Text>编辑输入</Text></Button>
