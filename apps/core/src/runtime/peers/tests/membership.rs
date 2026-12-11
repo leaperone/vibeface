@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::super::test_support::{finish_nodes, first_sync, node, stop_nodes};
 use super::super::*;
 use crate::crypto::LocalIdentity;
@@ -18,7 +20,7 @@ async fn remote_handover_distinguishes_unsent_lost_and_versioned_replies() -> Re
                 };
                 assert_eq!(request["type"], "hand_over_session");
                 self.count.fetch_add(1, Ordering::SeqCst);
-                let frame = self.body.lock().unwrap().clone();
+                let frame = lock(&self.body).clone();
                 if let Some(frame) = frame {
                     net::write_frame(&mut send, &frame)
                         .await
@@ -84,13 +86,13 @@ async fn remote_handover_distinguishes_unsent_lost_and_versioned_replies() -> Re
             .into_iter()
             .enumerate()
         {
-            *replies.body.lock().unwrap() = frame;
+            *lock(&replies.body) = frame;
             let failure = hand(&target).await.unwrap_err();
             assert_eq!(record(&failure)["execution"], "unknown");
             assert_eq!(record(&failure)["retry"], "none");
             assert_eq!(replies.count.load(Ordering::SeqCst), i + 1);
         }
-        *replies.body.lock().unwrap() = Some(good.clone());
+        *lock(&replies.body) = Some(good.clone());
         assert_eq!(
             hand(&target).await?.receipt.execution,
             crate::tools::Execution::Applied
@@ -98,7 +100,7 @@ async fn remote_handover_distinguishes_unsent_lost_and_versioned_replies() -> Re
         let mut unchanged = good;
         unchanged["changed"] = json!(false);
         unchanged["version"] = json!(seen);
-        *replies.body.lock().unwrap() = Some(unchanged);
+        *lock(&replies.body) = Some(unchanged);
         assert_eq!(
             hand(&target).await?.receipt.execution,
             crate::tools::Execution::NotStarted
@@ -118,7 +120,7 @@ async fn a_failed_hello_does_not_send_membership_to_a_nonmember() -> Result<()> 
         async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
             let seen = self.0.clone();
             net::serve_streams(connection, move |request: Value| {
-                seen.lock().unwrap().push(request);
+                lock(&seen).push(request);
                 async { Ok(json!({"error":"fixture hello failure"})) }
             })
             .await;
@@ -152,7 +154,7 @@ async fn a_failed_hello_does_not_send_membership_to_a_nonmember() -> Result<()> 
                 .await
                 .is_err()
         );
-        let seen = seen.lock().unwrap();
+        let seen = lock(&seen);
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0]["type"], "hello");
         assert!(seen[0].get("state").is_none());
@@ -228,7 +230,7 @@ async fn a_full_membership_exchange_checks_the_recipient_in_its_snapshot() -> Re
             net::serve_streams(connection, move |request: Value| {
                 let probe = probe.clone();
                 async move {
-                    probe.seen.lock().unwrap().push(request.clone());
+                    lock(&probe.seen).push(request.clone());
                     if request["type"] == "hello" {
                         let node = probe.node.upgrade().context("fixture Node stopped")?;
                         node.net()?.forget_sync_connection(&probe.peer);
@@ -293,16 +295,14 @@ async fn a_full_membership_exchange_checks_the_recipient_in_its_snapshot() -> Re
             )
             .spawn();
         let result = async {
-            a.sync_peers
-                .lock()
-                .unwrap()
+            lock(&a.sync_peers)
                 .entry(ib.device_id()?)
                 .or_default()
                 .running = true;
             a.start_network().await?;
             a.net()?.learn(&probe.addr()).await;
             assert!(a.sync_peer(&network, &ib.device_id()?).await.is_err());
-            let seen = seen.lock().unwrap();
+            let seen = lock(&seen);
             assert!(seen.iter().any(|request| request["type"] == "hello"));
             let full: Vec<_> = seen
                 .iter()
@@ -368,9 +368,7 @@ async fn a_removed_node_learns_its_removal_only_from_signed_history() -> Result<
         )?)?;
         a.install_membership(next).await?;
         // Keep this round from racing B's background sync for the removed-node quota.
-        b.sync_peers
-            .lock()
-            .unwrap()
+        lock(&b.sync_peers)
             .entry(member.clone())
             .or_default()
             .running = true;
@@ -503,9 +501,7 @@ async fn a_missed_join_notice_is_sent_once_more() -> Result<()> {
         // Sync stays out of the way: only the join notice tells B's clients to reread.
         for (node, peer) in [(&a, &ib), (&b, &ia)] {
             node.install_membership(state.clone()).await?;
-            node.sync_peers
-                .lock()
-                .expect("sync peers")
+            lock(&node.sync_peers)
                 .entry(peer.device_id()?)
                 .or_default()
                 .running = true;

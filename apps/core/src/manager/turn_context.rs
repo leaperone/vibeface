@@ -1,14 +1,14 @@
 //! Input and bookkeeping shared by management turns. Adapters own the native send and read-back.
+
+use vibeface_protocol::lock;
+
 use super::{
     MAX_PROMPT, ManagerConfig, ManagerError, ManagerFailure, StartEvidence, bot_instructions,
 };
 use crate::providers::Provider;
 use anyhow::{Result, ensure};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, PoisonError},
-};
+use std::{collections::BTreeMap, sync::Mutex};
 use tokio::sync::watch;
 use vibeface_bridge::{
     agent::{redact_progress, redact_text},
@@ -200,7 +200,7 @@ impl TurnReport {
     }
 
     pub(crate) fn set_start(&self, evidence: StartEvidence) {
-        *self.start.lock().unwrap_or_else(PoisonError::into_inner) = evidence;
+        *lock(&self.start) = evidence;
     }
 
     pub(crate) fn redact_progress(&self, update: Value) -> Value {
@@ -220,7 +220,7 @@ impl TurnReport {
         ManagerError {
             stage: self.stage.current(),
             outcome,
-            start: *self.start.lock().unwrap_or_else(PoisonError::into_inner),
+            start: *lock(&self.start),
             session_id: session.map(str::to_owned),
             failure: ExecFailure {
                 detail: self.redact_text(failure.detail),

@@ -1,4 +1,8 @@
 //! Entry-Node-local push subscriptions. Nothing here is part of the shared event log.
+
+#[cfg(test)]
+use vibeface_protocol::lock;
+
 use super::*;
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
@@ -612,11 +616,8 @@ mod tests {
     }
     impl PushTransport for FixtureTransport {
         fn send(&self, payload: Value) -> SendFuture<'_> {
-            self.payloads.lock().unwrap().push(payload);
-            let result = self
-                .results
-                .lock()
-                .unwrap()
+            lock(&self.payloads).push(payload);
+            let result = lock(&self.results)
                 .pop_front()
                 .unwrap_or(Some(Delivery::Accepted));
             Box::pin(async move { result.context("controlled temporary failure") })
@@ -749,10 +750,10 @@ mod tests {
         notification(&node, &network, "quiet", "muted", "manager_response").await?;
         notification(&node, &network, "session", "bot", "session_attributed").await?;
         let transport = FixtureTransport::default();
-        transport.results.lock().unwrap().push_back(None);
+        lock(&transport.results).push_back(None);
         let now = now_ms();
         node.deliver_pushes(&transport, now).await?;
-        let payload = transport.payloads.lock().unwrap()[0].clone();
+        let payload = lock(&transport.payloads)[0].clone();
         assert_eq!(
             payload["data"]["destination"],
             json!({"network_id":network,"device_id":device,"notification_id":"new","conversation_id":"bot"})
@@ -762,7 +763,7 @@ mod tests {
         assert!(payload.get("sound").is_none() && payload.get("badge").is_none());
         assert!(!payload.to_string().contains("secret conversation body"));
         node.deliver_pushes(&transport, now + 1).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 1);
+        assert_eq!(lock(&transport.payloads).len(), 1);
         let device2 = device.clone();
         node.store
             .call("push.test.failed_state", move |store| {
@@ -781,7 +782,7 @@ mod tests {
         drop(node);
         let node = Arc::new(Runtime::open(&dir).await?);
         node.deliver_pushes(&transport, now + 60_000).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 2);
+        assert_eq!(lock(&transport.payloads).len(), 2);
         // Token and preference changes preserve the historical/accepted/suppressed IDs.
         params["token"] = json!("ExpoPushToken[replacement_fixture]");
         params["sound"] = json!(true);
@@ -789,7 +790,7 @@ mod tests {
         params["muted_conversations"] = json!([]);
         rpc(&node, access(&network), params).await?;
         node.deliver_pushes(&transport, now + 120_000).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 2);
+        assert_eq!(lock(&transport.payloads).len(), 2);
         let query_network = network.clone();
         node.store
             .call("push.test.private_state", move |store| {
@@ -824,7 +825,7 @@ mod tests {
         .await?;
         node.deliver_pushes(&transport, now + 180_000).await?;
         {
-            let payloads = transport.payloads.lock().unwrap();
+            let payloads = lock(&transport.payloads);
             assert_eq!(payloads.last().unwrap()["sound"], "default");
             assert_eq!(payloads.last().unwrap()["badge"], 4);
         }
@@ -847,24 +848,20 @@ mod tests {
         )
         .await?;
         node.deliver_pushes(&transport, now_ms()).await?;
-        assert!(transport.payloads.lock().unwrap().is_empty());
+        assert!(lock(&transport.payloads).is_empty());
         rpc(&node, access(&network), registration(&device)).await?;
         node.deliver_pushes(&transport, now_ms()).await?;
-        assert!(transport.payloads.lock().unwrap().is_empty());
+        assert!(lock(&transport.payloads).is_empty());
         notification(&node, &network, "invalid-device", "bot", "question").await?;
-        transport
-            .results
-            .lock()
-            .unwrap()
-            .push_back(Some(Delivery::DeviceNotRegistered));
+        lock(&transport.results).push_back(Some(Delivery::DeviceNotRegistered));
         node.deliver_pushes(&transport, now_ms()).await?;
         node.deliver_pushes(&transport, now_ms() + 60_000).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 1);
+        assert_eq!(lock(&transport.payloads).len(), 1);
         rpc(&node, access(&network), registration(&device)).await?;
         notification(&node, &network, "expired", "bot", "question").await?;
         node.deliver_pushes(&transport, now_ms() + LEASE_MS + 1)
             .await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 1);
+        assert_eq!(lock(&transport.payloads).len(), 1);
         rpc(&node, access(&network), registration(&device)).await?;
         notification(&node, &network, "revoked", "bot", "question").await?;
         let mut state = node.membership_state().await?;
@@ -882,7 +879,7 @@ mod tests {
         )?)?;
         node.install_membership(state).await?;
         node.deliver_pushes(&transport, now_ms()).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 1);
+        assert_eq!(lock(&transport.payloads).len(), 1);
         let state = node
             .store
             .call("push.test.revoked", |store| store.push_state())
@@ -959,7 +956,7 @@ mod tests {
         );
         let transport = FixtureTransport::default();
         node.deliver_pushes(&transport, now_ms()).await?;
-        assert!(transport.payloads.lock().unwrap().is_empty());
+        assert!(lock(&transport.payloads).is_empty());
         node.append(
             &network,
             "bot",
@@ -967,7 +964,7 @@ mod tests {
         )
         .await?;
         node.deliver_pushes(&transport, now_ms()).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 1);
+        assert_eq!(lock(&transport.payloads).len(), 1);
         let displayed = rpc(
             &node,
             access(&network),
@@ -1028,7 +1025,7 @@ mod tests {
         )?)?;
         node.install_membership(state).await?;
         node.deliver_pushes(&transport, now_ms()).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 1);
+        assert_eq!(lock(&transport.payloads).len(), 1);
         node.append(
             &network,
             "bot",
@@ -1070,7 +1067,7 @@ mod tests {
         )?)?;
         node.install_membership(state).await?;
         node.deliver_pushes(&transport, now_ms()).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 1);
+        assert_eq!(lock(&transport.payloads).len(), 1);
         finish(node, dir).await
     }
 
@@ -1156,7 +1153,7 @@ mod tests {
         notification(&node, &network, "n2", "bot", "manager_response").await?;
         let transport = FixtureTransport::default();
         node.deliver_pushes(&transport, now_ms()).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 2);
+        assert_eq!(lock(&transport.payloads).len(), 2);
 
         // Ack n1; leave n2 unread.
         let ack_network = network.clone();
@@ -1173,7 +1170,7 @@ mod tests {
 
         // Next delivery pass prunes n1 from handled while retaining n2 (still unread, not re-pushed).
         node.deliver_pushes(&transport, now_ms() + 1000).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 2);
+        assert_eq!(lock(&transport.payloads).len(), 2);
         let check_device = device.clone();
         node.store
             .call("push.test.pruned", move |store| {
@@ -1218,7 +1215,7 @@ mod tests {
         let transport = FixtureTransport::default();
         // Baseline notifications must not be pushed, even with > MAX_HANDLED_TOMBSTONES unread.
         node.deliver_pushes(&transport, now_ms()).await?;
-        assert!(transport.payloads.lock().unwrap().is_empty());
+        assert!(lock(&transport.payloads).is_empty());
 
         // Add 3 brand-new notifications pushing the window forward past the cap.
         for i in 0..3 {
@@ -1226,14 +1223,14 @@ mod tests {
             notification(&node, &network, &id, "bot", "manager_response").await?;
         }
         node.deliver_pushes(&transport, now_ms() + 1000).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 3);
+        assert_eq!(lock(&transport.payloads).len(), 3);
 
         // Repeated delivery passes must NOT re-push evicted older notifications.
         for step in 2..=4 {
             node.deliver_pushes(&transport, now_ms() + step * 1000)
                 .await?;
         }
-        assert_eq!(transport.payloads.lock().unwrap().len(), 3);
+        assert_eq!(lock(&transport.payloads).len(), 3);
 
         // Acking the newest notification must NOT cause an older overflowed notification to re-push.
         let ack_network = network.clone();
@@ -1249,7 +1246,7 @@ mod tests {
             })
             .await?;
         node.deliver_pushes(&transport, now_ms() + 5000).await?;
-        assert_eq!(transport.payloads.lock().unwrap().len(), 3);
+        assert_eq!(lock(&transport.payloads).len(), 3);
 
         // Handled tombstone set stays strictly capped at MAX_HANDLED_TOMBSTONES.
         let check_device = device.clone();

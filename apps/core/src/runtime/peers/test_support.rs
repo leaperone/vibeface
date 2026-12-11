@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::*;
 use crate::config;
 use crate::crypto::LocalIdentity;
@@ -99,10 +101,7 @@ pub(super) fn remove_directory(path: &Path) -> Result<()> {
 pub(super) async fn first_sync(node: &Runtime, peer: &str) -> Result<()> {
     node.wake_sync(peer);
     tokio::time::timeout(Duration::from_secs(30), async {
-        while !node
-            .sync_peers
-            .lock()
-            .expect("sync peers")
+        while !lock(&node.sync_peers)
             .get(peer)
             .is_some_and(|state| state.synced_ms.is_some() && state.failures == 0)
         {

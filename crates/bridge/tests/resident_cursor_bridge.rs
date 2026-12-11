@@ -1,4 +1,7 @@
 //! Real controlled ACP children, with private config/data and the production prompt journal.
+
+use vibeface_protocol::lock;
+
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{
@@ -134,7 +137,7 @@ async fn prompt_receipts_are_durable_before_send_and_terminal_before_reply_and_n
             let receipt: Value =
                 serde_json::from_slice(&std::fs::read(journal.join(format!("{id}.json")))?)?;
             assert_eq!(receipt["status"]["state"], "running");
-            recorded.lock().unwrap().push(id);
+            lock(&recorded).push(id);
             Ok(())
         })
     }));
@@ -150,7 +153,7 @@ async fn prompt_receipts_are_durable_before_send_and_terminal_before_reply_and_n
         .await?;
     assert_eq!(result.output, "done: first answer");
     let session = result.session_id.context("session")?;
-    let receipt = starts.lock().unwrap()[0].clone();
+    let receipt = lock(&starts)[0].clone();
     assert_eq!(
         agent.probe(&turn, &session, &receipt).await?.status,
         PromptStatus::Completed
@@ -191,13 +194,13 @@ async fn prompt_receipts_are_durable_before_send_and_terminal_before_reply_and_n
             |_| async { Ok(()) },
             watch::channel(false).1,
             move |update| {
-                seen.lock().unwrap().push(update);
+                lock(&seen).push(update);
                 async { Ok(()) }
             },
         )
         .await?;
     assert_eq!(continued.output, "done: new answer");
-    assert!(!serde_json::to_string(&*updates.lock().unwrap())?.contains("HISTORICAL"));
+    assert!(!serde_json::to_string(&*lock(&updates))?.contains("HISTORICAL"));
     assert!(
         lines(&root.join("replies.jsonl"))
             .iter()
@@ -228,7 +231,7 @@ async fn cancellation_requires_the_original_prompt_terminal_and_disconnect_stays
         let started = started.clone();
         let saved = saved.clone();
         Box::pin(async move {
-            *saved.lock().unwrap() = Some(id);
+            *lock(&saved) = Some(id);
             started.notify_one();
             Ok(())
         })
@@ -244,7 +247,7 @@ async fn cancellation_requires_the_original_prompt_terminal_and_disconnect_stays
                 "hang here",
                 None,
                 move |id| {
-                    *saved_session.lock().unwrap() = Some(id);
+                    *lock(&saved_session) = Some(id);
                     async { Ok(()) }
                 },
                 watch::channel(false).1,
@@ -253,8 +256,8 @@ async fn cancellation_requires_the_original_prompt_terminal_and_disconnect_stays
             .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(10), ready.notified()).await?;
-    let session = session.lock().unwrap().clone().context("session saved")?;
-    let id = locator.lock().unwrap().clone().context("receipt saved")?;
+    let session = lock(&session).clone().context("session saved")?;
+    let id = lock(&locator).clone().context("receipt saved")?;
     agent.cancel(&turn, &session, &id).await?;
     let error = pending.await?.err().context("provider cancellation")?;
     assert_eq!(error.outcome, AgentFailure::Cancelled);
@@ -278,7 +281,7 @@ async fn cancellation_requires_the_original_prompt_terminal_and_disconnect_stays
         .context("unknown completion")?;
     assert_eq!(error.outcome, AgentFailure::Unknown);
     let session = error.session_id.context("unknown session")?;
-    let id = locator.lock().unwrap().clone().context("unknown receipt")?;
+    let id = lock(&locator).clone().context("unknown receipt")?;
     agent.stop().await;
     let restarted = CursorAgent::new(
         BTreeMap::new(),
@@ -400,22 +403,20 @@ async fn cursor_stream_and_journal_redact_fragmented_credentials() -> Result<()>
             |_| async { Ok(()) },
             watch::channel(false).1,
             move |value| {
-                seen.lock().unwrap().push(value);
+                lock(&seen).push(value);
                 async { Ok(()) }
             },
         )
         .await?;
     assert_eq!(result.output, "done: [redacted]");
-    let joined = updates
-        .lock()
-        .unwrap()
+    let joined = lock(&updates)
         .iter()
         .filter_map(|r| r["text"].as_str())
         .collect::<String>();
     assert!(!joined.contains("synthetic-sensitive-token"));
     assert!(!joined.contains("-token"));
     {
-        let updates = updates.lock().unwrap();
+        let updates = lock(&updates);
         let snapshot = updates.last().context("final reply snapshot")?;
         assert_eq!(snapshot["type"], "text_snapshot");
         assert_eq!(snapshot["text"], result.output);
@@ -511,7 +512,7 @@ async fn a_process_exit_after_cancel_does_not_confirm_cancellation() -> Result<(
         let saved = saved.clone();
         let cancel = cancel.clone();
         Box::pin(async move {
-            *saved.lock().unwrap() = Some(id);
+            *lock(&saved) = Some(id);
             cancel.send(true)?;
             Ok(())
         })
@@ -531,7 +532,7 @@ async fn a_process_exit_after_cancel_does_not_confirm_cancellation() -> Result<(
     assert_eq!(error.outcome, AgentFailure::Unknown);
     assert_eq!(error.start, StartEvidence::Started);
     let session = error.session_id.context("session")?;
-    let id = locator.lock().unwrap().clone().context("receipt")?;
+    let id = lock(&locator).clone().context("receipt")?;
     assert_eq!(
         agent.probe(&turn, &session, &id).await?.status,
         PromptStatus::Unknown

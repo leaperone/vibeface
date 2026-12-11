@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::super::test_support::{
     Server, answer, answered_once, app_server, cleanup, handed, hold_codex_approval,
     hold_codex_approval_on_server, main_input_fact, read, running_work, turn, unanswered,
@@ -399,11 +401,7 @@ async fn without_an_agent_requests_are_declined_and_events_dropped() -> Result<(
             node.triage_command(json!({"action":"requests"})).await?["requests"],
             json!([])
         );
-        let recorded = node
-            .triage
-            .answered
-            .lock()
-            .unwrap()
+        let recorded = lock(&node.triage.answered)
             .values()
             .next()
             .cloned()
@@ -792,7 +790,7 @@ async fn a_live_workspace_task_gets_its_one_approval_without_a_slot_or_another_t
     with_node(async |node, admin, dir| {
         with_agent(&node);
         {
-            let mut settings = node.settings.lock().unwrap();
+            let mut settings = lock(&node.settings);
             settings.roots = vec![dir.canonicalize()?];
             settings.manager.as_mut().context("manager")?.workspace = dir.canonicalize()?;
         }
@@ -1189,7 +1187,7 @@ async fn held_work_approvals_recheck_current_assignment_and_hold_the_input_lease
             let directory = root.join("work");
             std::fs::create_dir(&directory)?;
             {
-                let mut settings = node.settings.lock().unwrap();
+                let mut settings = lock(&node.settings);
                 settings.roots = vec![root.clone()];
                 settings.manager.as_mut().context("manager")?.workspace = directory.clone();
             }

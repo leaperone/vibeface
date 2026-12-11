@@ -1,4 +1,8 @@
 //! Private loopback launch grants. The client still proves its own identity over Noise.
+
+#[cfg(test)]
+use vibeface_protocol::lock;
+
 use crate::Entry;
 use anyhow::{Result, anyhow, ensure};
 use reqwest::{Url, header};
@@ -450,7 +454,7 @@ mod tests {
                         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
                         .collect();
                     let body = serde_json::from_slice(&bytes[end..end + length]).unwrap();
-                    captured.lock().unwrap().push(Captured {
+                    lock(&captured).push(Captured {
                         path,
                         headers,
                         body,
@@ -514,7 +518,7 @@ mod tests {
         assert_eq!(grant.entry(), &fixture.entry);
         assert_eq!(grant.network_id(), network());
         assert_eq!(grant.client_id(), client_id());
-        let requests = fixture.requests.lock().unwrap();
+        let requests = lock(&fixture.requests);
         assert_eq!(requests.len(), 2);
         for request in requests.iter() {
             assert_eq!(
@@ -597,7 +601,7 @@ mod tests {
         assert!(fixture.target()?.grant(&node()).await.is_err());
         std::fs::remove_file(fixture.dir.join("local-access.json"))?;
         assert!(fixture.target().is_err());
-        assert!(fixture.requests.lock().unwrap().is_empty());
+        assert!(lock(&fixture.requests).is_empty());
         Ok(())
     }
 
@@ -664,7 +668,7 @@ mod tests {
                 let error = fixture.target()?.grant(&client_id()).await.unwrap_err();
                 assert_redacted(&format!("{error:#?}"));
                 assert_eq!(
-                    fixture.requests.lock().unwrap().len(),
+                    lock(&fixture.requests).len(),
                     if during_exchange { 2 } else { 1 }
                 );
             }
@@ -683,7 +687,7 @@ mod tests {
             "{:#?}",
             target.grant(&client_id()).await.unwrap_err()
         ));
-        assert_eq!(fixture.requests.lock().unwrap().len(), 4);
+        assert_eq!(lock(&fixture.requests).len(), 4);
         let expired = Fixture::new(|entry| vec![launch(entry), refused()]).await?;
         assert!(expired.target()?.grant(&client_id()).await.is_err());
         Ok(())

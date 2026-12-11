@@ -1,4 +1,7 @@
 //! Real Noise client and actor. Delayed reads stay held until explicit test barriers release.
+
+use vibeface_protocol::lock;
+
 mod support {
     pub mod node;
 }
@@ -136,7 +139,7 @@ async fn serve(
                     "workspace_state"=>json!({"tasks":[],"channels":[],"assignments":[],"inputs":[],"coverage":{"limit":256,"truncated":false}}),
                     "questions"=>json!({"questions":[]}),
                     "notifications"=>json!({"notifications":[]}),
-                    "conversation"=>probe.conversation_override.lock().unwrap().clone().unwrap_or_else(||conversation(request["params"]["conversation_id"].as_str().unwrap(),&node.device_id(),&probe.head.lock().unwrap())),
+                    "conversation"=>lock(&probe.conversation_override).clone().unwrap_or_else(||conversation(request["params"]["conversation_id"].as_str().unwrap(),&node.device_id(),&lock(&probe.head))),
                     "work_detail"=>{
                         let count=probe.work_reads.fetch_add(1,Ordering::SeqCst)+1;
                         json!({"work":{
@@ -252,7 +255,7 @@ async fn delayed_reads_leave_stop_and_durable_input_responsive_and_fence_old_pag
     key.remember(&network, entry.clone())?;
     drop(key);
     let probe = Arc::new(Probe::default());
-    *probe.head.lock().unwrap() = "initial head".into();
+    *lock(&probe.head) = "initial head".into();
     let (push_tx, push_rx) = mpsc::channel(8);
     let server = tokio::spawn(serve(
         listener,
@@ -338,7 +341,7 @@ async fn delayed_reads_leave_stop_and_durable_input_responsive_and_fence_old_pag
     })
     .await?;
     signal(&probe.history_seen).await?;
-    *probe.head.lock().unwrap() = "pushed head".into();
+    *lock(&probe.head) = "pushed head".into();
     push_tx.send(json!({"type":"records","conversation_id":"chat","history_authority":"fixture-authority","messages":[{"message_id":"head","rank":"02","role":"assistant","text":"pushed head"}]})).await?;
     observed(&mut snapshots, |snapshot| {
         snapshot
@@ -519,7 +522,7 @@ async fn delayed_reads_leave_stop_and_durable_input_responsive_and_fence_old_pag
     let mut old = conversation("chat", &entry.node_id, "old");
     old["messages"] = json!([{"message_id":"original","rank":"02","role":"user","text":"original controlled request"}]);
     old["scheduler"]["remote"] = json!({"owner":"remote-owner","reachable":true,"jobs":[{"trigger":"message:original","message_id":"original","state":"failed","retryable":true,"scope":{"kind":"main"}}],"scope_jobs":[],"memory_conflicts":[]});
-    *probe.conversation_override.lock().unwrap() = Some(old.clone());
+    *lock(&probe.conversation_override) = Some(old.clone());
     tx.send(Command::Refresh).await?;
     observed(&mut snapshots, |snapshot| {
         snapshot
@@ -533,7 +536,7 @@ async fn delayed_reads_leave_stop_and_durable_input_responsive_and_fence_old_pag
     unavailable["scheduler"]["remote"] = json!({"owner":"remote-owner","reachable":false,"jobs":[],"scope_jobs":[],"memory_conflicts":[]});
     unavailable["history"]["owner_jobs"] =
         json!({"complete":false,"next_cursor":"unavailable-owner"});
-    *probe.conversation_override.lock().unwrap() = Some(unavailable);
+    *lock(&probe.conversation_override) = Some(unavailable);
     probe.hold_conversation.store(true, Ordering::SeqCst);
     tx.send(Command::RetryReply {
         conversation_id: "chat".into(),
@@ -562,7 +565,7 @@ async fn delayed_reads_leave_stop_and_durable_input_responsive_and_fence_old_pag
     );
 
     // A scope handoff waits for the canceled read to drop its exact Client lease.
-    *probe.conversation_override.lock().unwrap() = None;
+    *lock(&probe.conversation_override) = None;
     probe.hold_work.store(true, Ordering::SeqCst);
     tx.send(Command::WorkDetail {
         conversation_id: "chat".into(),

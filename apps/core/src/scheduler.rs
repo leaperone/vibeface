@@ -1,6 +1,9 @@
 //! One coordination turn: read the conversation up to the job's basis, let the SDK answer and
 //! dispatch work, then write the reply. The turn ends after dispatch; a finished work comes back
 //! as its own `work:` trigger, so nothing waits on background work here.
+
+use vibeface_protocol::lock;
+
 mod turn;
 
 use crate::{
@@ -1010,7 +1013,7 @@ pub(crate) fn turn_recorder(
             let node = node.clone();
             let attempt = attempt.clone();
             let server = server.clone();
-            let shown = shown.lock().expect("shown").clone();
+            let shown = lock(&shown).clone();
             Box::pin(async move {
                 node.store
                     .call("scheduler.record_native_turn", move |store| {

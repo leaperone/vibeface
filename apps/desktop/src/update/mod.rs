@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 mod install;
 mod release;
 
@@ -33,11 +35,11 @@ pub(crate) struct UpdateStatus(Arc<Mutex<Status>>);
 
 impl UpdateStatus {
     fn set(&self, state: Status) {
-        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = state;
+        *lock(&self.0) = state;
     }
 
     pub(crate) fn label(&self) -> String {
-        match &*self.0.lock().unwrap_or_else(|error| error.into_inner()) {
+        match &*lock(&self.0) {
             Status::Checking => "正在检查桌面更新".into(),
             Status::Current => "已是当前渠道的最新版本".into(),
             Status::WaitingForExit {
@@ -229,10 +231,7 @@ impl Updater {
         };
         task.abort();
         let _ = task.await;
-        let candidate = pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        let candidate = lock(&pending).take();
         drop(install_lock);
         if let Some(candidate) = candidate {
             #[cfg(not(windows))]
@@ -254,7 +253,7 @@ async fn check_periodically(
     loop {
         let next = check_once(&target, &client).await;
         let delay = {
-            let mut prepared = pending.lock().unwrap_or_else(|error| error.into_inner());
+            let mut prepared = lock(&pending);
             match next {
                 Ok(Some(candidate)) => {
                     status.set(Status::WaitingForExit {

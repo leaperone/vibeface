@@ -1,6 +1,9 @@
 //! A dispatched work's own scoped access. It reuses the bot turns' token table and tool entry:
 //! the token names one work of one conversation, authorizes `work_note` and `ask_dispatcher`
 //! only, and stops with the work.
+
+use vibeface_protocol::lock;
+
 use super::*;
 use crate::clock::now_ms;
 use crate::model::{MAX_WORK_QUESTION_BYTES, WorkQuestion};
@@ -99,9 +102,7 @@ fn denied(reason: impl std::fmt::Display) -> anyhow::Error {
 
 impl Runtime {
     fn work_grants(&self) -> std::sync::MutexGuard<'_, WorkGrants> {
-        self.work_grants
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.work_grants)
     }
 
     /// Registers the access of a work about to start. Cursor gets none: its Shell environment

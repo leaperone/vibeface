@@ -1,6 +1,9 @@
 //! One structured log per Node: JSON lines in `node.log`, rotated by size while the Node runs.
 //! Every record, whether from `tracing`, a browser, the CLI or a subprocess's stderr, is written
 //! by [`Sink::write`], the one place that redacts and that counts repeats instead of writing them.
+
+use vibeface_protocol::lock;
+
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -533,6 +536,7 @@ impl Sink {
 
     #[cfg(test)]
     fn close(&self, dir: &Path) -> Result<()> {
+        #[allow(clippy::disallowed_methods)]
         let mut rotating = self
             .file
             .lock()
@@ -546,7 +550,7 @@ impl Sink {
     /// that copy is counted, and one line with the count follows when the window ends. The Node's
     /// own [`STATE_EVENTS`] records are always written when they come.
     pub fn write(&self, record: &Record) {
-        let mut repeats = self.repeats.lock().expect("log repeats");
+        let mut repeats = lock(&self.repeats);
         self.end_windows(&mut repeats, record.ts_ms, false);
         if record.source == Source::Node && STATE_EVENTS.contains(&record.event.as_str()) {
             if let Some(line) = self.line(record) {
@@ -592,7 +596,7 @@ impl Sink {
     /// Writes the repeat counts of the windows that ended by `now_ms`, or with `all` of every
     /// window, as when the Node stops.
     pub fn settle(&self, now_ms: i64, all: bool) {
-        self.end_windows(&mut self.repeats.lock().expect("log repeats"), now_ms, all);
+        self.end_windows(&mut lock(&self.repeats), now_ms, all);
     }
 
     /// A window that ends with copies writes their count and opens again, so a record that
@@ -642,7 +646,7 @@ impl Sink {
     }
 
     fn append(&self, line: &str) {
-        let _ = self.file.lock().expect("log file").write(line.as_bytes());
+        let _ = lock(&self.file).write(line.as_bytes());
     }
 }
 
@@ -668,14 +672,11 @@ struct Credentials {
 static CREDENTIALS: OnceLock<Mutex<Credentials>> = OnceLock::new();
 
 fn credentials() -> std::sync::MutexGuard<'static, Credentials> {
-    CREDENTIALS
-        .get_or_init(|| {
-            let values = environment_secrets();
-            let pinned = values.len();
-            Mutex::new(Credentials { values, pinned })
-        })
-        .lock()
-        .expect("credentials")
+    lock(CREDENTIALS.get_or_init(|| {
+        let values = environment_secrets();
+        let pinned = values.len();
+        Mutex::new(Credentials { values, pinned })
+    }))
 }
 
 /// Keeps `credential` out of node.log and out of every event this Node writes from now on.
@@ -1350,7 +1351,7 @@ pub struct RateLimit {
 
 impl RateLimit {
     fn take(&self, sender: &str, count: u32, now_ms: i64) -> bool {
-        let mut windows = self.windows.lock().expect("log rate limit");
+        let mut windows = lock(&self.windows);
         windows.retain(|_, (start, _)| now_ms - *start < 60_000);
         let (_, used) = windows.entry(sender.to_owned()).or_insert((now_ms, 0));
         if *used + count > RATE_PER_MINUTE {
@@ -1415,7 +1416,7 @@ pub fn submit(
             .collect::<Result<Vec<_>>>()
     })()
     .map_err(|error| Refused::rejected(format!("{error:#}")))?;
-    let mut seqs = limit.seqs.lock().expect("log sequence");
+    let mut seqs = lock(&limit.seqs);
     seqs.retain(|_, (_, touched)| now_ms.saturating_sub(*touched) < SEQ_TTL_MS);
     let mut last = seqs.get(sender).map(|(seq, _)| *seq);
     let submitted = records.len();
@@ -1734,7 +1735,7 @@ mod tests {
 
         // A window without copies is forgotten, and no more than MAX_REPEATS are open at once.
         sink.settle(200_000, false);
-        assert!(sink.repeats.lock().unwrap().is_empty());
+        assert!(lock(&sink.repeats).is_empty());
         for index in 0..MAX_REPEATS as i64 + 10 {
             let mut distinct = record(
                 300_000 + index,
@@ -1746,7 +1747,7 @@ mod tests {
             sink.write(&distinct);
             sink.write(&distinct);
         }
-        assert_eq!(sink.repeats.lock().unwrap().len(), MAX_REPEATS);
+        assert_eq!(lock(&sink.repeats).len(), MAX_REPEATS);
         let gave_way: Vec<_> = lines()
             .into_iter()
             .filter(|(_, _, rest)| rest[2]["repeated"] == 1)
@@ -2117,7 +2118,7 @@ mod tests {
         let rec = json!([{"level":"info","message":"m","fields":{"client_seq":1}}]);
         submit(&limit, "expired-sender", Source::Mobile, &rec, 0).unwrap();
         submit(&limit, "fresh-sender", Source::Mobile, &rec, SEQ_TTL_MS + 1).unwrap();
-        let seqs = limit.seqs.lock().unwrap();
+        let seqs = lock(&limit.seqs);
         assert!(!seqs.contains_key("expired-sender"));
         assert!(seqs.contains_key("fresh-sender"));
         drop(seqs);
@@ -2131,6 +2132,6 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(limit.seqs.lock().unwrap().len() <= MAX_SEQ_SENDERS);
+        assert!(lock(&limit.seqs).len() <= MAX_SEQ_SENDERS);
     }
 }

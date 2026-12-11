@@ -1,6 +1,9 @@
 //! The public mesh. Every Node holds the signed records of the Nodes it has heard of, spread by
 //! gossip and pulled from neighbors, and finds devices, gateways and delivery providers there.
 //! A Node first joins through its bootstrap nodes, which are ordinary Nodes too.
+
+use vibeface_protocol::lock;
+
 use crate::clock::now_ms_u64 as now_ms;
 pub mod record;
 pub mod table;
@@ -618,7 +621,7 @@ impl Mesh {
             tokio::spawn(mesh.clone().rejoin()),
             tokio::spawn(mesh.clone().writer()),
         ];
-        mesh.tasks.lock().expect("mesh tasks").extend(tasks);
+        lock(&mesh.tasks).extend(tasks);
         Ok(mesh)
     }
 
@@ -631,7 +634,7 @@ impl Mesh {
 
     /// Stops gossip and the mesh's tasks, which hold it until then, and writes what is pending.
     pub async fn close(&self) {
-        for task in self.tasks.lock().expect("mesh tasks").drain(..) {
+        for task in lock(&self.tasks).drain(..) {
             task.abort();
         }
         let _ = self.gossip.shutdown().await;
@@ -641,15 +644,15 @@ impl Mesh {
     /// Queues `writes` before the caller releases the table lock.
     fn queue(&self, writes: Vec<Write>) {
         if !writes.is_empty() {
-            self.pending.lock().expect("mesh writes").extend(writes);
+            lock(&self.pending).extend(writes);
             self.written.notify_one();
         }
     }
 
     /// Writes the pending changes in one transaction, without holding the table.
     fn flush(&self) {
-        let mut store = self.store.lock().expect("mesh store");
-        let writes = std::mem::take(&mut *self.pending.lock().expect("mesh writes"));
+        let mut store = lock(&self.store);
+        let writes = std::mem::take(&mut *lock(&self.pending));
         if let Err(error) = store.apply(writes) {
             tracing::warn!(event = "mesh.table_failed", %error);
         }
@@ -667,34 +670,20 @@ impl Mesh {
     /// Protects the records of the personal network's Nodes and the bootstrap nodes from being
     /// dropped by a full table.
     fn protect(&self) {
-        let mut devices: HashSet<String> = self
-            .members
-            .lock()
-            .expect("mesh members")
-            .iter()
-            .cloned()
-            .collect();
+        let mut devices: HashSet<String> = lock(&self.members).iter().cloned().collect();
         devices.extend(
-            self.bootstrap
-                .lock()
-                .expect("mesh bootstrap")
+            lock(&self.bootstrap)
                 .iter()
                 .filter_map(|value| bootstrap_link(value).ok())
                 .map(|link| link.device_id()),
         );
-        self.table
-            .lock()
-            .expect("mesh table")
-            .set_protected(devices);
+        lock(&self.table).set_protected(devices);
     }
 
     /// The relays of the bootstrap nodes: each link's relay, and the open relays a bootstrap
     /// node's record announces. They stay in the relay map like the members' relays.
     pub fn bootstrap_relays(&self) -> Vec<RelayUrl> {
-        let links: Vec<NodeLink> = self
-            .bootstrap
-            .lock()
-            .expect("mesh bootstrap")
+        let links: Vec<NodeLink> = lock(&self.bootstrap)
             .iter()
             .filter_map(|value| bootstrap_link(value).ok())
             .collect();
@@ -703,7 +692,7 @@ impl Mesh {
             .filter_map(|link| super::relay_url(link.relay.as_deref()?).ok())
             .collect();
         let now = now_ms();
-        let table = self.table.lock().expect("mesh table");
+        let table = lock(&self.table);
         for link in &links {
             let Some(entry) = table
                 .get(&link.device_id())
@@ -737,45 +726,27 @@ impl Mesh {
     /// The records that have not expired, this Node's own included.
     pub fn records(&self) -> Vec<Entry> {
         let now = now_ms();
-        self.table
-            .lock()
-            .expect("mesh table")
-            .online(now)
-            .cloned()
-            .collect()
+        lock(&self.table).online(now).cloned().collect()
     }
 
     /// The records held, expired ones too.
     pub fn table(&self) -> std::sync::MutexGuard<'_, Table> {
-        self.table.lock().expect("mesh table")
+        lock(&self.table)
     }
 
     pub fn neighbors(&self) -> Vec<String> {
-        self.neighbors
-            .lock()
-            .expect("mesh neighbors")
-            .iter()
-            .map(device_id)
-            .collect()
+        lock(&self.neighbors).iter().map(device_id).collect()
     }
 
     /// The records that have not expired and the neighbors.
     pub fn counts(&self) -> (usize, usize) {
-        let records = self
-            .table
-            .lock()
-            .expect("mesh table")
-            .online(now_ms())
-            .count();
-        (
-            records,
-            self.neighbors.lock().expect("mesh neighbors").len(),
-        )
+        let records = lock(&self.table).online(now_ms()).count();
+        (records, lock(&self.neighbors).len())
     }
 
     /// The roles this Node announces; a change goes out within 30 s.
     pub fn set_roles(&self, roles: Vec<Role>) {
-        let mut current = self.roles.lock().expect("mesh roles");
+        let mut current = lock(&self.roles);
         if *current != roles {
             *current = roles;
             self.wake.notify_one();
@@ -783,9 +754,9 @@ impl Mesh {
     }
 
     pub async fn set_bootstrap(&self, bootstrap: Vec<String>) {
-        *self.bootstrap.lock().expect("mesh bootstrap") = bootstrap;
+        *lock(&self.bootstrap) = bootstrap;
         self.protect();
-        if self.neighbors.lock().expect("mesh neighbors").is_empty() {
+        if lock(&self.neighbors).is_empty() {
             let peers = self.candidates().await;
             self.join(peers).await;
         }
@@ -794,7 +765,7 @@ impl Mesh {
     /// Joins through the personal network's other Nodes, `device_ids`, whose records a full
     /// table keeps and whose deliveries are not limited.
     pub async fn join_peers(&self, device_ids: &[String]) {
-        *self.members.lock().expect("mesh members") = device_ids.to_vec();
+        *lock(&self.members) = device_ids.to_vec();
         self.protect();
         let peers = device_ids
             .iter()
@@ -835,10 +806,7 @@ impl Mesh {
     /// `device`'s current record: the one held, else one a neighbor holds, within 8 s.
     pub async fn find(&self, device: &str) -> Option<MeshRecord> {
         let now = now_ms();
-        if let Some(entry) = self
-            .table
-            .lock()
-            .expect("mesh table")
+        if let Some(entry) = lock(&self.table)
             .get(device)
             .filter(|entry| entry.online(now))
         {
@@ -851,10 +819,7 @@ impl Mesh {
     /// first. Each answers `/api/info` as its device; results are kept 30 min, failures 5 min.
     pub async fn gateways(&self, exclude: &[String]) -> Vec<(String, String)> {
         let now = now_ms();
-        let mut candidates: Vec<(u64, String, String)> = self
-            .table
-            .lock()
-            .expect("mesh table")
+        let mut candidates: Vec<(u64, String, String)> = lock(&self.table)
             .online(now)
             .filter(|entry| {
                 entry.record.device_id != self.device_id
@@ -890,10 +855,7 @@ impl Mesh {
 
     /// `device`'s gateway, when its online record names one that answers as it.
     pub async fn gateway_of(&self, device: &str) -> Option<String> {
-        let url = self
-            .table
-            .lock()
-            .expect("mesh table")
+        let url = lock(&self.table)
             .online(now_ms())
             .filter(|entry| entry.record.device_id == device)
             .find_map(|entry| {
@@ -907,11 +869,7 @@ impl Mesh {
 
     async fn gateway_ok(&self, device: &str, url: &str) -> bool {
         let key = (device.to_owned(), url.to_owned());
-        if let Some((ok, at)) = self
-            .gateway_checks
-            .lock()
-            .expect("gateway checks")
-            .get(&key)
+        if let Some((ok, at)) = lock(&self.gateway_checks).get(&key)
             && at.elapsed()
                 < if *ok {
                     GATEWAY_OK_FOR
@@ -928,7 +886,7 @@ impl Mesh {
                 false
             }
         };
-        let mut checks = self.gateway_checks.lock().expect("gateway checks");
+        let mut checks = lock(&self.gateway_checks);
         if checks.len() >= 4 * GATEWAY_CHECKS {
             checks.retain(|_, (_, at)| at.elapsed() < GATEWAY_OK_FOR);
         }
@@ -948,18 +906,18 @@ impl Mesh {
     ) -> (Vec<MeshRecord>, bool) {
         let mut limited = false;
         let accepted = {
-            let mut table = self.table.lock().expect("mesh table");
+            let mut table = lock(&self.table);
             let from = match delivery {
                 Delivery::Asked => None,
                 Delivery::Pulled(peer) if table.is_protected(&device_id(&peer)) => None,
                 Delivery::Pulled(peer) | Delivery::Gossip(peer) => Some(peer),
             };
-            let mut buckets = self.buckets.lock().expect("mesh buckets");
+            let mut buckets = lock(&self.buckets);
             if buckets.len() >= 4096 {
                 buckets.retain(|_, bucket| bucket.at.elapsed() < Duration::from_secs(60));
             }
-            let mut gossip = matches!(delivery, Delivery::Gossip(_))
-                .then(|| self.gossip_bucket.lock().expect("mesh gossip bucket"));
+            let mut gossip =
+                matches!(delivery, Delivery::Gossip(_)).then(|| lock(&self.gossip_bucket));
             let mut bucket = from.map(|peer| buckets.entry(peer).or_insert_with(Bucket::new));
             let admit = |_: &MeshRecord| {
                 let admitted = bucket.as_mut().is_none_or(|bucket| bucket.take())
@@ -993,7 +951,7 @@ impl Mesh {
     /// The remembered Nodes and the bootstrap nodes, whose addresses go to the address book.
     async fn candidates(&self) -> Vec<EndpointId> {
         let mut peers: Vec<EndpointId> = {
-            let table = self.table.lock().expect("mesh table");
+            let table = lock(&self.table);
             recent(&table, &self.device_id, self.allow_private)
                 .into_iter()
                 .filter_map(|entry| endpoint_id(&entry.record.device_id).ok())
@@ -1009,7 +967,7 @@ impl Mesh {
 
     /// The bootstrap nodes other than this one, whose addresses go to the address book.
     async fn bootstrap_peers(&self) -> Vec<EndpointId> {
-        let bootstrap = self.bootstrap.lock().expect("mesh bootstrap").clone();
+        let bootstrap = lock(&self.bootstrap).clone();
         let mut peers = Vec::new();
         for value in bootstrap {
             let Ok(link) = bootstrap_link(&value) else {
@@ -1032,7 +990,7 @@ impl Mesh {
             match event {
                 Ok(Event::NeighborUp(peer)) => {
                     let (new, first) = {
-                        let mut neighbors = self.neighbors.lock().expect("mesh neighbors");
+                        let mut neighbors = lock(&self.neighbors);
                         let new = neighbors.insert(peer);
                         (new, neighbors.len() == 1)
                     };
@@ -1041,10 +999,7 @@ impl Mesh {
                     }
                     // What was announced with no neighbor reached nobody.
                     if first {
-                        let own = self
-                            .table
-                            .lock()
-                            .expect("mesh table")
+                        let own = lock(&self.table)
                             .get(&self.device_id)
                             .map(|entry| entry.signed.clone());
                         if let Some(own) = own {
@@ -1054,7 +1009,7 @@ impl Mesh {
                     self.spawn_pull(peer);
                 }
                 Ok(Event::NeighborDown(peer)) => {
-                    self.neighbors.lock().expect("mesh neighbors").remove(&peer);
+                    lock(&self.neighbors).remove(&peer);
                     tracing::info!(event = "mesh.neighbor_down", peer = %peer.fmt_short(), "a mesh neighbor disconnected");
                 }
                 Ok(Event::Received(message)) => {
@@ -1064,13 +1019,7 @@ impl Mesh {
                 }
                 Ok(Event::Lagged) => {
                     tracing::warn!(event = "mesh.lagged", "mesh events were dropped");
-                    let peer = self
-                        .neighbors
-                        .lock()
-                        .expect("mesh neighbors")
-                        .iter()
-                        .next()
-                        .copied();
+                    let peer = lock(&self.neighbors).iter().next().copied();
                     if let Some(peer) = peer {
                         self.spawn_pull(peer);
                     }
@@ -1085,12 +1034,13 @@ impl Mesh {
     }
 
     fn spawn_pull(self: &Arc<Self>, peer: EndpointId) {
-        if !self.pulling.lock().expect("mesh pulls").insert(peer) {
+        if !lock(&self.pulling).insert(peer) {
             return;
         }
         struct Pulling(Arc<Mesh>, EndpointId);
         impl Drop for Pulling {
             fn drop(&mut self) {
+                #[allow(clippy::disallowed_methods)]
                 if let Ok(mut pulling) = self.0.pulling.lock() {
                     pulling.remove(&self.1);
                 }
@@ -1108,10 +1058,7 @@ impl Mesh {
     /// Takes the records `peer` holds that this Node lacks, a page at a time, until `peer`
     /// delivers more new devices than its limit lets in.
     async fn pull(&self, peer: EndpointId) -> Result<()> {
-        let mut have: Vec<(String, u64)> = self
-            .table
-            .lock()
-            .expect("mesh table")
+        let mut have: Vec<(String, u64)> = lock(&self.table)
             .entries()
             .map(|entry| (entry.record.device_id.clone(), entry.record.seq))
             .collect();
@@ -1188,10 +1135,7 @@ impl Mesh {
         {
             return false;
         }
-        let held = self
-            .table
-            .lock()
-            .expect("mesh table")
+        let held = lock(&self.table)
             .get(&self.device_id)
             .map(|entry| entry.record.seq);
         held.is_none_or(|seq| seq <= now_ms())
@@ -1201,10 +1145,7 @@ impl Mesh {
     async fn announce(&self, due: bool) -> Result<bool> {
         let now = now_ms();
         let mut record = self.own_record(now);
-        let held = self
-            .table
-            .lock()
-            .expect("mesh table")
+        let held = lock(&self.table)
             .get(&self.device_id)
             .map(|entry| entry.record.clone());
         if let Some(held) = held {
@@ -1225,7 +1166,7 @@ impl Mesh {
         {}
         let signed = SignedMeshRecord::sign(&record, |payload| self.sign(payload))?;
         {
-            let mut table = self.table.lock().expect("mesh table");
+            let mut table = lock(&self.table);
             let writes = table.insert_own(signed.clone(), record, now);
             self.queue(writes);
         }
@@ -1275,7 +1216,7 @@ impl Mesh {
             addrs,
             relay_url: addr.relay_urls().next().map(ToString::to_string),
             reachable,
-            roles: self.roles.lock().expect("mesh roles").clone(),
+            roles: lock(&self.roles).clone(),
         }
     }
 
@@ -1290,7 +1231,7 @@ impl Mesh {
                 _ = tokio::time::sleep(wait) => false,
                 _ = self.regain.notified() => true,
             };
-            let neighbors = self.neighbors.lock().expect("mesh neighbors").clone();
+            let neighbors = lock(&self.neighbors).clone();
             if regained {
                 let peers = self.candidates().await;
                 tracing::debug!(event = "mesh.rejoin_network_changed", peers = peers.len());
@@ -1317,10 +1258,7 @@ impl Mesh {
 
     /// Asks up to three neighbors for `device`'s record, within 8 s altogether.
     async fn ask_neighbors(&self, device: &str) -> Option<MeshRecord> {
-        let neighbors: Vec<EndpointId> = self
-            .neighbors
-            .lock()
-            .expect("mesh neighbors")
+        let neighbors: Vec<EndpointId> = lock(&self.neighbors)
             .iter()
             .filter(|peer| device_id(peer) != device)
             .take(LOOKUP_NEIGHBORS)
@@ -1354,10 +1292,7 @@ impl Mesh {
 
     async fn serve(self: Arc<Self>, connection: Connection) {
         let remote = connection.remote_id();
-        let peer = self
-            .answering_peers
-            .lock()
-            .expect("mesh answering")
+        let peer = lock(&self.answering_peers)
             .entry(remote)
             .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(ANSWERING_PER_PEER)))
             .clone();
@@ -1381,7 +1316,7 @@ impl Mesh {
         )
         .await;
         if let Some(mesh) = held.upgrade() {
-            let mut peers = mesh.answering_peers.lock().expect("mesh answering");
+            let mut peers = lock(&mesh.answering_peers);
             if peers
                 .get(&remote)
                 .is_some_and(|peer| Arc::strong_count(peer) == 1)
@@ -1399,10 +1334,10 @@ impl Mesh {
                 let (records, more) = self.page(&have)?;
                 // Only pages that carry records cost this Node bandwidth.
                 ensure!(
-                    records.is_empty() || self.pages.lock().expect("mesh pages").take(),
+                    records.is_empty() || lock(&self.pages).take(),
                     "this Node is answering too many mesh digests; ask again later"
                 );
-                if let Some(limit) = self.limits.lock().expect("mesh limits").get_mut(&remote) {
+                if let Some(limit) = lock(&self.limits).get_mut(&remote) {
                     limit.more = more;
                 }
                 Ok(json!({"records":records,"more":more}))
@@ -1410,10 +1345,7 @@ impl Mesh {
             Request::Lookup { device_id } => {
                 self.admit(remote, false)?;
                 let now = now_ms();
-                let record = self
-                    .table
-                    .lock()
-                    .expect("mesh table")
+                let record = lock(&self.table)
                     .get(&device_id)
                     .filter(|entry| entry.online(now))
                     .map(|entry| entry.signed.clone());
@@ -1421,7 +1353,7 @@ impl Mesh {
             }
             Request::ProbeRelay { url } => {
                 {
-                    let mut limits = self.limits.lock().expect("mesh limits");
+                    let mut limits = lock(&self.limits);
                     forget_idle(&mut limits);
                     let limit = limits.entry(remote).or_default();
                     ensure!(
@@ -1443,7 +1375,7 @@ impl Mesh {
     }
 
     fn admit(&self, remote: EndpointId, digest: bool) -> Result<()> {
-        let mut limits = self.limits.lock().expect("mesh limits");
+        let mut limits = lock(&self.limits);
         forget_idle(&mut limits);
         let limit = limits.entry(remote).or_default();
         if digest {
@@ -1475,7 +1407,7 @@ impl Mesh {
     fn page(&self, have: &Have) -> Result<(Vec<SignedMeshRecord>, bool)> {
         let bits = have.open()?;
         let now = now_ms();
-        let table = self.table.lock().expect("mesh table");
+        let table = lock(&self.table);
         let mut records = Vec::new();
         let mut bytes = 0;
         for entry in table.online(now) {
@@ -1651,7 +1583,7 @@ impl AddressLookup for Lookup {
         if device == mesh.device_id {
             return None;
         }
-        let held = mesh.table.lock().expect("mesh table").get(&device).cloned();
+        let held = lock(&mesh.table).get(&device).cloned();
         let allow_private = mesh.allow_private;
         let item = move |record: &MeshRecord, seen_ms: u64| {
             let addr = record_addr(record, allow_private).ok()?;

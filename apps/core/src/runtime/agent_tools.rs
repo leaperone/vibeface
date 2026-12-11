@@ -1,3 +1,6 @@
+#[cfg(test)]
+use vibeface_protocol::lock;
+
 use super::*;
 use crate::clock::now_ms;
 use crate::{
@@ -3186,12 +3189,11 @@ mod tests {
         let (node, admin, dir) = node().await?;
         bot(&node, &admin, "c", "Ops", &[]).await?;
         bot(&node, &admin, "d", "Docs", &[]).await?;
-        node.settings.lock().unwrap().manager =
-            Some(crate::runtime::test_support::manager_settings(
-                Provider::Codex,
-                dir.clone(),
-                "fixture".into(),
-            ));
+        lock(&node.settings).manager = Some(crate::runtime::test_support::manager_settings(
+            Provider::Codex,
+            dir.clone(),
+            "fixture".into(),
+        ));
         let network = node.network_id().await?;
         let (trigger, attempt) = start_reply(&node, &admin, "source").await?;
         let idle = AgentAccess::ReadOnly {
@@ -3723,10 +3725,8 @@ mod tests {
             .await?
             .context("network")?;
         post(&node, &admin, &network, "c", "m1", "go").await?;
-        node.settings.lock().unwrap().roots = vec![dir.clone()];
-        node.providers
-            .lock()
-            .unwrap()
+        lock(&node.settings).roots = vec![dir.clone()];
+        lock(&node.providers)
             .switches
             .execution_models
             .insert(Provider::Codex, "first".into());
@@ -3751,9 +3751,7 @@ mod tests {
                 .await?
                 .created
         );
-        node.providers
-            .lock()
-            .unwrap()
+        lock(&node.providers)
             .switches
             .execution_models
             .insert(Provider::Codex, "changed".into());

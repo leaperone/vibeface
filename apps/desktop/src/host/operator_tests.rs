@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use crate::host::fixture_rustc;
 
 use super::*;
@@ -232,7 +234,7 @@ impl Fixture {
                     panic!("only owner operator requests are accepted");
                 };
                 let result = {
-                    let mut state = service_state.lock().unwrap();
+                    let mut state = lock(&service_state);
                     state.methods.push(method.clone());
                     match method.as_str() {
                         "configure_provider" => {
@@ -370,7 +372,7 @@ async fn owner_operator_checks_selection_identity_and_preserves_unknown_writes()
             .await
             .is_err()
     );
-    assert!(fixture.state.lock().unwrap().methods.is_empty());
+    assert!(lock(&fixture.state).methods.is_empty());
     host.select_node(&fixture.identity).await?;
     let settings = host
         .operator_read(&fixture.identity, NodeOperatorRead::NodeSettings)
@@ -391,7 +393,7 @@ async fn owner_operator_checks_selection_identity_and_preserves_unknown_writes()
     host.operator_change(&fixture.identity, triage_change(SecretChange::Keep))
         .await?;
     {
-        let state = fixture.state.lock().unwrap();
+        let state = lock(&fixture.state);
         assert_eq!(state.config["untouched"], "kept");
         assert_eq!(state.config["roots"], json!(["/kept"]));
         assert_eq!(
@@ -400,7 +402,7 @@ async fn owner_operator_checks_selection_identity_and_preserves_unknown_writes()
         );
         assert_eq!(state.config["webhook_secret"], "synthetic-private-webhook");
     }
-    let before = fixture.state.lock().unwrap().methods.len();
+    let before = lock(&fixture.state).methods.len();
     fixture.inspect(&"d".repeat(64), &fixture.identity.data_dir, "running")?;
     assert!(
         host.operator_change(&fixture.identity, provider_change())
@@ -437,7 +439,7 @@ async fn owner_operator_checks_selection_identity_and_preserves_unknown_writes()
             .is_err()
     );
     std::fs::rename(saved_config, config)?;
-    assert_eq!(fixture.state.lock().unwrap().methods.len(), before);
+    assert_eq!(lock(&fixture.state).methods.len(), before);
     let error = host
         .operator_read(
             &fixture.identity,
@@ -452,11 +454,8 @@ async fn owner_operator_checks_selection_identity_and_preserves_unknown_writes()
         error.is::<OperatorRefused>(),
         "Core's pre-network diagnostics refusal stays authoritative"
     );
-    fixture.state.lock().unwrap().drop_next_change = true;
-    let before = fixture
-        .state
-        .lock()
-        .unwrap()
+    lock(&fixture.state).drop_next_change = true;
+    let before = lock(&fixture.state)
         .methods
         .iter()
         .filter(|method| method.as_str() == "configure_provider")
@@ -466,10 +465,7 @@ async fn owner_operator_checks_selection_identity_and_preserves_unknown_writes()
         .await
         .unwrap_err();
     assert!(error.is::<OperatorOutcomeUnknown>());
-    let after = fixture
-        .state
-        .lock()
-        .unwrap()
+    let after = lock(&fixture.state)
         .methods
         .iter()
         .filter(|method| method.as_str() == "configure_provider")
@@ -479,7 +475,7 @@ async fn owner_operator_checks_selection_identity_and_preserves_unknown_writes()
         before + 1,
         "a lost config acknowledgement is never retried"
     );
-    fixture.state.lock().unwrap().change_identity_after_write = true;
+    lock(&fixture.state).change_identity_after_write = true;
     let error = host
         .operator_change(&fixture.identity, provider_change())
         .await

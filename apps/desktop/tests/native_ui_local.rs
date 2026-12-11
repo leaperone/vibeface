@@ -1,4 +1,7 @@
 //! Actual local grants, Noise clients, profile storage, and exclusive SQLite leases.
+
+use vibeface_protocol::lock;
+
 use vibeface_desktop::{host, ui, views};
 mod support {
     pub mod node;
@@ -133,7 +136,7 @@ impl LocalNode {
             let client = body["device_id"]
                 .as_str()
                 .context("controlled client missing")?;
-            self.exchanged.lock().unwrap().push(client.to_owned());
+            lock(&self.exchanged).push(client.to_owned());
             cookie = Some(format!(
                 "Set-Cookie: vibeface_local_{}={client}; HttpOnly; SameSite=Strict; Path=/api/local; Max-Age=86400\r\n",
                 self.entry.node_id
@@ -166,11 +169,8 @@ impl LocalNode {
         client: String,
     ) -> Result<()> {
         let disconnect = Arc::new(Notify::new());
-        self.disconnect
-            .lock()
-            .unwrap()
-            .insert(client.clone(), disconnect.clone());
-        self.connections.lock().unwrap().push(disconnect.clone());
+        lock(&self.disconnect).insert(client.clone(), disconnect.clone());
+        lock(&self.connections).push(disconnect.clone());
         let mut channel = accept_noise(&mut socket, &self.node).await?;
         loop {
             let frame = tokio::select! {_=disconnect.notified()=>break,frame=socket.next()=>frame};
@@ -227,9 +227,7 @@ impl LocalNode {
         Ok(())
     }
     fn disconnect(&self, client: &str) -> Result<()> {
-        self.disconnect
-            .lock()
-            .unwrap()
+        lock(&self.disconnect)
             .get(client)
             .context("controlled client not connected")?
             .notify_one();
@@ -253,7 +251,7 @@ impl Drop for Fixture {
         self.server.abort();
         self.node.release.notify_waiters();
         self.node.launch_gate.send_replace(false);
-        for notify in self.node.connections.lock().unwrap().iter() {
+        for notify in lock(&self.node.connections).iter() {
             notify.notify_waiters();
         }
         let _ = std::fs::remove_dir_all(&self.root);
@@ -555,7 +553,7 @@ async fn local_grant_reconnect_allows_profile_switch_before_http_response() -> R
     readonly(&b, &fixture.b);
     assert!(b.generation > switched.generation);
     assert_eq!(
-        *fixture.node.exchanged.lock().unwrap(),
+        *lock(&fixture.node.exchanged),
         vec![fixture.a.clone(), fixture.b.clone()],
         "the cancelled A launch response must never be exchanged for a session"
     );

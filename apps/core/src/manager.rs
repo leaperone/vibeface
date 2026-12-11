@@ -1,4 +1,7 @@
 //! Management SDKs receive visible context and explicit Node capabilities.
+
+use vibeface_protocol::lock;
+
 mod turn_context;
 
 use anyhow::{Context, Result, ensure};
@@ -241,9 +244,7 @@ impl ManagerConfig {
                 ..
             } => json!({"bin":sdk_bin,"owner":owner,"local_store_root":local_store_root}),
             Sdk::Codex { socket, launch } => {
-                let lease = launch
-                    .as_ref()
-                    .map(|lease| lease.lock().expect("Codex lease"));
+                let lease = launch.as_ref().map(|lease| lock(lease));
                 let target = lease.as_ref().map(|lease| lease.target());
                 match target {
                     Some(crate::providers::CodexTarget::System(path)) => {
@@ -372,10 +373,7 @@ where
                 let record = binding.record.clone();
                 let started = binding.started.clone();
                 let callback: agent::RunStarted = Arc::new(move |run| {
-                    let native_agent = native_agent
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
+                    let native_agent = lock(&native_agent).clone();
                     let record = record.clone();
                     let started = started.clone();
                     Box::pin(async move {
@@ -415,9 +413,7 @@ where
                     context.prompt,
                     context.previous,
                     |id| {
-                        *native_agent
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.clone());
+                        *lock(&native_agent) = Some(id.clone());
                         let locator_turn = turn.clone();
                         let context = &context;
                         async move {
@@ -451,9 +447,7 @@ where
         }
         Sdk::Codex { socket, launch } => {
             if let (Some(lease), Some(turn)) = (launch, &config.turn_binding) {
-                lease
-                    .lock()
-                    .expect("Codex lease")
+                lock(lease)
                     .bind_turn(&turn.client_id)
                     .map_err(ManagerError::not_started)?;
             }
@@ -465,7 +459,7 @@ where
                 .is_some_and(ManagerError::uncertain)
                 && let Some(lease) = launch
             {
-                lease.lock().expect("Codex lease").retain_until_read_back();
+                lock(lease).retain_until_read_back();
             }
             result
         }
@@ -829,7 +823,7 @@ where
             Sdk::Codex {
                 launch: Some(lease),
                 ..
-            } => lease.lock().expect("Codex lease").client_id().to_owned(),
+            } => lock(lease).client_id().to_owned(),
             _ => uuid::Uuid::new_v4().to_string(),
         },
     };
@@ -1407,9 +1401,7 @@ pub(crate) mod tests {
 
     impl Fake {
         fn calls(&self, method: &str) -> Vec<Value> {
-            self.requests
-                .lock()
-                .unwrap()
+            lock(&self.requests)
                 .iter()
                 .filter(|request| request["method"] == method)
                 .map(|request| request["params"].clone())
@@ -1434,7 +1426,7 @@ pub(crate) mod tests {
                         else {
                             continue;
                         };
-                        seen.lock().unwrap().push(request.clone());
+                        lock(&seen).push(request.clone());
                         let method = request["method"].as_str().unwrap_or_default();
                         if method == "turn/start" && turn == Turn::Drops {
                             return;
@@ -1624,7 +1616,7 @@ pub(crate) mod tests {
                             else {
                                 continue;
                             };
-                            seen.lock().unwrap().push(request.clone());
+                            lock(&seen).push(request.clone());
                             let method = request["method"].as_str().unwrap_or_default();
                             let reply = |result: Value| json!({"id":request["id"],"result":result});
                             match method {
@@ -1714,10 +1706,7 @@ pub(crate) mod tests {
         async fn wait_for(&self, method: &str, count: usize) {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if self
-                        .requests
-                        .lock()
-                        .unwrap()
+                    if lock(&self.requests)
                         .iter()
                         .filter(|request| request["method"] == method)
                         .count()
@@ -1866,7 +1855,7 @@ pub(crate) mod tests {
             "must not send",
             None,
             |session| {
-                *seen_session.lock().unwrap() = Some(session);
+                *lock(&seen_session) = Some(session);
                 async { anyhow::bail!("fixture refused to persist {FIXTURE_TOKEN}") }
             },
             watch::channel(false).1,
@@ -1898,8 +1887,7 @@ pub(crate) mod tests {
     async fn codex_manager_presubmit_fences_keep_the_prompt_unsent() -> Result<()> {
         let fake = fake_app_server(Turn::Answers).await;
         let config = codex(workspace(&fake.directory), fake.socket.clone());
-        assert_manager_presubmit_fences(&config, || Ok(fake.requests.lock().unwrap().len()))
-            .await?;
+        assert_manager_presubmit_fences(&config, || Ok(lock(&fake.requests).len())).await?;
         assert!(fake.calls("thread/resume").is_empty());
         assert_eq!(fake.calls("thread/start").len(), 1);
         assert!(fake.calls("turn/start").is_empty());
@@ -1951,14 +1939,14 @@ pub(crate) mod tests {
                 client_id: "attempt-1".into(),
                 started: Some(Arc::new(move |turn| {
                     assert_eq!(
-                        recorded_before_start.lock().unwrap().last(),
+                        lock(&recorded_before_start).last(),
                         Some(&("thread-1".into(), Some(turn.clone())))
                     );
-                    start.lock().unwrap().push(turn);
+                    lock(&start).push(turn);
                     Box::pin(async { Ok(()) })
                 })),
                 record: Arc::new(move |thread, turn| {
-                    record.lock().unwrap().push((thread, turn));
+                    lock(&record).push((thread, turn));
                     Box::pin(async { Ok(()) })
                 }),
                 fresh_prompt: None,
@@ -1977,7 +1965,7 @@ pub(crate) mod tests {
             },
             watch::channel(false).1,
             move |event| {
-                progress.lock().unwrap().push(event);
+                lock(&progress).push(event);
                 async { Ok(()) }
             },
         )
@@ -1988,13 +1976,13 @@ pub(crate) mod tests {
             (Some("thread-1"), "hello")
         );
         assert_eq!(
-            *recorded.lock().unwrap(),
+            *lock(&recorded),
             [
                 ("thread-1".to_owned(), None),
                 ("thread-1".to_owned(), Some("turn-1".to_owned()))
             ]
         );
-        assert_eq!(*started.lock().unwrap(), ["turn-1"]);
+        assert_eq!(*lock(&started), ["turn-1"]);
         let started = fake.calls("thread/start");
         assert_eq!(
             started[0]["config"]["shell_environment_policy.set"]["VIBEFACE_TOOL_TOKEN"],
@@ -2014,7 +2002,7 @@ pub(crate) mod tests {
             turn["input"][0]["text"], "fixture",
             "the turn carries only its own prompt"
         );
-        let shown = serde_json::to_string(&*shown.lock().unwrap()).unwrap();
+        let shown = serde_json::to_string(&*lock(&shown)).unwrap();
         assert!(shown.contains("hello") && shown.contains("\"command\""));
         assert!(!shown.contains("secret") && !shown.contains("userMessage"));
     }
@@ -2031,8 +2019,7 @@ pub(crate) mod tests {
             let requests = fake.requests.clone();
             let stopper = tokio::spawn(async move {
                 tokio::time::timeout(Duration::from_secs(10), async {
-                    while !(requests.lock().unwrap().iter())
-                        .any(|request| request["method"] == "turn/start")
+                    while !(lock(&requests).iter()).any(|request| request["method"] == "turn/start")
                     {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
@@ -2252,9 +2239,7 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(
-            fake.requests
-                .lock()
-                .unwrap()
+            lock(&fake.requests)
                 .iter()
                 .filter(|request| request["method"] == "turn/interrupt")
                 .count(),

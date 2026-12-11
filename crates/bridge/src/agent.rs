@@ -1,6 +1,9 @@
 //! Cursor's official local Agent over ACP. Authentication remains with the official CLI;
 //! this Node owns private ACP stores and a durable prompt journal. ACP has no native run query,
 //! so a submitted prompt without a recorded terminal stays unknown and is never sent again.
+
+use vibeface_protocol::lock;
+
 use crate::{
     failure::{ExecFailure, FailureKind, ProviderStage},
     platform,
@@ -19,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, PoisonError,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -265,12 +268,12 @@ impl Processes {
         platform::privatefs::write_atomic(path, &serde_json::to_vec(&records)?)
     }
     fn track(&self, token: String, tracked: Tracked) -> Result<()> {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut running = lock(&self.running);
         running.insert(token, tracked);
         self.save(&running)
     }
     fn forget(&self, token: &str) {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut running = lock(&self.running);
         running.remove(token);
         let _ = self.save(&running);
     }
@@ -401,10 +404,7 @@ impl CursorAgent {
     }
 
     pub fn invalidate_auth_cache(&self) {
-        self.auth_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        lock(&self.auth_cache).clear();
     }
     pub fn kill_orphan(pidfile: &Path) {
         let Ok(bytes) = std::fs::read(pidfile) else {
@@ -455,14 +455,7 @@ impl CursorAgent {
         self.retire_all().await;
     }
     pub async fn retire_all(&self) {
-        let running: Vec<_> = self
-            .processes
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
+        let running: Vec<_> = lock(&self.processes.running).values().cloned().collect();
         for tracked in &running {
             let _ = tracked.kill.send(true);
         }
@@ -745,10 +738,7 @@ impl CursorAgent {
             .await?;
         let auth_key = (executable.to_path_buf(), root.to_path_buf(), env.clone());
         if authentication != CursorAuthentication::Authenticated {
-            self.auth_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&auth_key);
+            lock(&self.auth_cache).remove(&auth_key);
             return Ok(CursorObservation {
                 launchable: false,
                 authentication,
@@ -766,10 +756,7 @@ impl CursorAgent {
             match rpc_response(&mut rpc, 3, None, false, &mut |_| async { Ok(()) }).await {
                 Ok(response) => {
                     let now = Instant::now();
-                    let mut cache = self
-                        .auth_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut cache = lock(&self.auth_cache);
                     cache.retain(|_, expires| now < *expires);
                     cache.insert(auth_key.clone(), now + CURSOR_AUTH_CACHE_TTL);
                     Ok(CursorObservation {
@@ -783,10 +770,7 @@ impl CursorAgent {
                         .downcast_ref::<AcpError>()
                         .is_some_and(|e| e.code == -32000) =>
                 {
-                    self.auth_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&auth_key);
+                    lock(&self.auth_cache).remove(&auth_key);
                     Ok(CursorObservation {
                         launchable: true,
                         authentication: CursorAuthentication::SignInRequired,
@@ -879,10 +863,7 @@ impl CursorAgent {
                 turn.local_store_root.clone(),
                 turn.env.clone(),
             );
-            let cached_auth = self
-                .auth_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            let cached_auth = lock(&self.auth_cache)
                 .get(&auth_key)
                 .is_some_and(|expires| Instant::now() < *expires);
             if !cached_auth {
@@ -899,10 +880,7 @@ impl CursorAgent {
                     "Cursor CLI login is missing or unverified; run agent login explicitly"
                 );
                 let now = Instant::now();
-                let mut cache = self
-                    .auth_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut cache = lock(&self.auth_cache);
                 cache.retain(|_, expires| now < *expires);
                 cache.insert(auth_key.clone(), now + CURSOR_AUTH_CACHE_TTL);
             }
@@ -970,10 +948,7 @@ impl CursorAgent {
             submitted = true;
             stage = ProviderStage::TurnStart;
             let (stop, mut stopped) = watch::channel(false);
-            self.active
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert((turn.local_store_root.clone(), id.clone()), stop);
+            lock(&self.active).insert((turn.local_store_root.clone(), id.clone()), stop);
             rpc.send(json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":session_id,"prompt":[{"type":"text","text":prompt}]}})).await?;
             let mut pending = BTreeMap::new();
             let mut update = |value: Value| {
@@ -1022,10 +997,7 @@ impl CursorAgent {
                     })
                 }
             };
-            self.active
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&(turn.local_store_root.clone(), id.clone()));
+            lock(&self.active).remove(&(turn.local_store_root.clone(), id.clone()));
             rpc.close().await;
             let stop_reason = result?;
             receipt.output = redact_text(receipt.output, &secrets);
@@ -1060,10 +1032,7 @@ impl CursorAgent {
             Err(error) => error,
         };
         let id = receipt_id(&turn.client_id);
-        self.active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(turn.local_store_root.clone(), id.clone()));
+        lock(&self.active).remove(&(turn.local_store_root.clone(), id.clone()));
         let terminal = read_receipt(&turn.local_store_root, &id).ok().flatten();
         let outcome = if terminal
             .as_ref()
@@ -1087,14 +1056,11 @@ impl CursorAgent {
                 .downcast_ref::<AcpError>()
                 .is_some_and(|error| error.code == -32000)
         {
-            self.auth_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(
-                    turn.executable.clone(),
-                    turn.local_store_root.clone(),
-                    turn.env.clone(),
-                ));
+            lock(&self.auth_cache).remove(&(
+                turn.executable.clone(),
+                turn.local_store_root.clone(),
+                turn.env.clone(),
+            ));
             FailureKind::AuthFailed
         } else if problem
             .downcast_ref::<std::io::Error>()
@@ -1130,12 +1096,7 @@ impl CursorAgent {
             receipt.status,
             PromptStatus::Submitted | PromptStatus::Running
         ) {
-            if self
-                .active
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(&(turn.local_store_root.clone(), id.into()))
-            {
+            if lock(&self.active).contains_key(&(turn.local_store_root.clone(), id.into())) {
                 PromptStatus::Running
             } else {
                 PromptStatus::Unknown
@@ -1158,12 +1119,7 @@ impl CursorAgent {
             receipt.session == session,
             "Cursor prompt belongs to another session"
         );
-        if let Some(stop) = self
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(turn.local_store_root.clone(), id.into()))
-        {
+        if let Some(stop) = lock(&self.active).get(&(turn.local_store_root.clone(), id.into())) {
             let _ = stop.send(true);
         }
         Ok(())

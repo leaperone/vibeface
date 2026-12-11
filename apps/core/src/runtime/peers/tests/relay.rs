@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::super::test_support::{finish_nodes, node, node_with};
 use super::super::*;
 use crate::crypto::LocalIdentity;
@@ -27,7 +29,7 @@ async fn member_relay_clients_also_need_a_front_binding() -> Result<()> {
                 iroh_relay::server::Access::Deny { .. }
             ));
         }
-        assert!(access.counted.lock().unwrap().is_empty());
+        assert!(lock(&access.counted).is_empty());
         anyhow::Ok(())
     }
     .await;

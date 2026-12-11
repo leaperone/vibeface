@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::*;
 use crate::test_support::{receive, send, server};
 use vibeface_secure::{
@@ -429,7 +431,7 @@ async fn reader_reads_and_watches_while_writer_holds_the_outbox() -> Result<()> 
     let (locked, lock_observed) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
     let holder = tokio::task::spawn_blocking(move || -> Result<()> {
-        let _guard = outbox.lock().expect("held fixture outbox");
+        let _guard = lock(&outbox);
         locked
             .send(())
             .map_err(|_| anyhow::anyhow!("reader fixture stopped"))?;

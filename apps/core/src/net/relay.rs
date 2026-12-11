@@ -1,6 +1,9 @@
 //! Volunteer relays: checking a relay from outside, adopting the best open relays the mesh
 //! announces, metering what each endpoint moves through this Node's relay, and the grants a
 //! relay operator signs for paid access.
+
+use vibeface_protocol::lock;
+
 use super::{Net, RelayUrl, mesh};
 use crate::clock::now_ms_u64 as now_ms;
 use anyhow::{Context as _, Result, ensure};
@@ -64,7 +67,7 @@ impl RelayDb {
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, rusqlite::Connection> {
-        self.0.lock().expect("relay db")
+        lock(&self.0)
     }
 
     /// Bytes `endpoint` has moved through this Node's relay, both ways.
@@ -316,7 +319,7 @@ impl Usage {
     pub(crate) fn open_front(self: &Arc<Self>) -> (String, Arc<Counter>, FrontGuard) {
         let front = crate::crypto::random_hex(32);
         let counter = Arc::new(Counter::default());
-        self.live.lock().expect("relay usage").insert(
+        lock(&self.live).insert(
             front.clone(),
             Live {
                 endpoint: None,
@@ -349,7 +352,7 @@ impl Usage {
         let endpoint = super::device_id(&request.endpoint_id());
         let mut store = None;
         loop {
-            let mut live = self.live.lock().expect("relay usage");
+            let mut live = lock(&self.live);
             let bound = match live.get(front) {
                 Some(bound) if bound.endpoint.is_none() => match &hold {
                     None => true,
@@ -401,7 +404,7 @@ impl Usage {
         max_bytes: u64,
         store: Option<&Stored<'_>>,
     ) -> Budget {
-        let mut budgets = self.budgets.lock().expect("relay budgets");
+        let mut budgets = lock(&self.budgets);
         if let Some(budget) = budgets.get(endpoint) {
             return if budget.load(Ordering::Relaxed) > 0 {
                 Budget::Left(budget.clone())
@@ -414,13 +417,7 @@ impl Usage {
             (None, Some(_)) => return Budget::Unread,
             (None, None) => 0,
         };
-        let inflight = self
-            .inflight
-            .lock()
-            .expect("relay inflight")
-            .get(endpoint)
-            .copied()
-            .unwrap_or(0);
+        let inflight = lock(&self.inflight).get(endpoint).copied().unwrap_or(0);
         let unwritten: u64 = live
             .values()
             .filter(|live| live.endpoint.as_deref() == Some(endpoint))
@@ -454,7 +451,7 @@ impl Usage {
 
     /// Closes each grant-admitted connection whose `(issuer, endpoint)` `holds` turns down.
     pub fn close_unheld(&self, holds: impl Fn(&str, &str) -> bool) -> usize {
-        let live = self.live.lock().expect("relay usage");
+        let live = lock(&self.live);
         let mut closed = 0;
         for live in live.values() {
             if let (Some(issuer), Some(endpoint)) = (&live.issuer, &live.endpoint)
@@ -474,8 +471,8 @@ impl Usage {
             return;
         }
         let pending = {
-            let mut live = self.live.lock().expect("relay usage");
-            let mut inflight = self.inflight.lock().expect("relay inflight");
+            let mut live = lock(&self.live);
+            let mut inflight = lock(&self.inflight);
             live.values_mut()
                 .filter_map(|live| Self::take(live, &mut inflight))
                 .collect()
@@ -485,7 +482,7 @@ impl Usage {
 
     fn close_front(&self, front: &str) {
         let pending = {
-            let mut live = self.live.lock().expect("relay usage");
+            let mut live = lock(&self.live);
             let Some(mut closed) = live.remove(front) else {
                 return;
             };
@@ -496,15 +493,12 @@ impl Usage {
                         && other.counter.budget.get().is_some()
                 })
             {
-                self.budgets.lock().expect("relay budgets").remove(endpoint);
+                lock(&self.budgets).remove(endpoint);
             }
             if self.db.is_none() {
                 return;
             }
-            Self::take(
-                &mut closed,
-                &mut self.inflight.lock().expect("relay inflight"),
-            )
+            Self::take(&mut closed, &mut lock(&self.inflight))
         };
         self.write(pending.into_iter().collect());
     }
@@ -516,7 +510,7 @@ impl Usage {
         for (endpoint, read, written, connections) in pending {
             let db = db.db();
             RelayDb::add_usage_on(&db, &endpoint, read, written, connections);
-            let mut inflight = self.inflight.lock().expect("relay inflight");
+            let mut inflight = lock(&self.inflight);
             if let Some(bytes) = inflight.get_mut(&endpoint) {
                 *bytes = bytes.saturating_sub(read + written);
                 if *bytes == 0 {
@@ -1085,7 +1079,7 @@ mod tests {
             issuer: "member".into(),
             max_bytes: 100,
         };
-        let inflight = || usage.inflight.lock().unwrap().get(&endpoint).copied();
+        let inflight = || lock(&usage.inflight).get(&endpoint).copied();
         let until = |done: &dyn Fn() -> bool| {
             let started = Instant::now();
             while !done() && started.elapsed() < Duration::from_secs(5) {
@@ -1326,10 +1320,7 @@ mod tests {
             .connect()
             .await?;
             let bound = || {
-                usage
-                    .live
-                    .lock()
-                    .unwrap()
+                lock(&usage.live)
                     .values()
                     .any(|live| live.endpoint.as_deref() == Some(endpoint.as_str()))
             };
@@ -1723,7 +1714,7 @@ mod tests {
         let check = |url: String| {
             let failing = failing.clone();
             async move {
-                anyhow::ensure!(!failing.lock().unwrap().contains(&url), "down");
+                anyhow::ensure!(!lock(&failing).contains(&url), "down");
                 // Lower numbers answer faster; the configured relay is slowest.
                 if url.starts_with("http://127.0.0.1") {
                     return Ok((Duration::from_millis(900), IpAddr::from([127, 0, 0, 1])));
@@ -1743,7 +1734,7 @@ mod tests {
         assert!(map.contains(&pinned));
 
         // Relay 0 goes down and relay 1 stops being announced; the next two step in.
-        failing.lock().unwrap().insert(url(0));
+        lock(&failing).insert(url(0));
         all.retain(|candidate| candidate.url != url(1));
         for _ in 0..3 {
             recheck(&db);
@@ -1759,7 +1750,7 @@ mod tests {
             "three failures in a row drop a relay even with nothing better"
         );
         let failed_once = candidate(url(2));
-        failing.lock().unwrap().insert(url(2));
+        lock(&failing).insert(url(2));
         recheck(&db);
         assert_eq!(
             adopt(&net, &db, vec![failed_once], check).await?,
@@ -1802,7 +1793,7 @@ mod tests {
         let check = |url: String| {
             let checked = checked.clone();
             async move {
-                checked.lock().unwrap().push(url.clone());
+                lock(&checked).push(url.clone());
                 let n = relay_number(&url);
                 Ok(if n >= 1000 {
                     (
@@ -1827,9 +1818,9 @@ mod tests {
         all.extend((0..200).map(|n| candidate(sybil(n))));
         for round in 0..10 {
             recheck(&db);
-            checked.lock().unwrap().clear();
+            lock(&checked).clear();
             let adopted = adopt(&net, &db, all.clone(), check).await?;
-            let checked = std::mem::take(&mut *checked.lock().unwrap());
+            let checked = std::mem::take(&mut *lock(&checked));
             assert!(checked.len() <= CHECKS);
             let sybils_adopted = adopted
                 .iter()

@@ -347,6 +347,7 @@ impl super::Delivery {
                 "enable the experimental delivery service before creating or unlocking its wallet"
             );
         }
+        #[allow(clippy::disallowed_methods)]
         let mut wallet = self
             .wallet
             .lock()

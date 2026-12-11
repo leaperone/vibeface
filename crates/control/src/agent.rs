@@ -1,5 +1,9 @@
 //! The coordination Agent's own path to the App Server. It talks to the socket directly; the
 //! Node only registers dispatched work before the send and settles it afterwards.
+
+#[cfg(test)]
+use vibeface_protocol::lock;
+
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -604,7 +608,7 @@ mod tests {
                     let Ok(request) = serde_json::from_slice::<Value>(&message.into_data()) else {
                         continue;
                     };
-                    seen.lock().unwrap().push(request["method"].clone());
+                    lock(&seen).push(request["method"].clone());
                     let reply = match request["method"].as_str() {
                         Some("initialize") => Ok(json!({"userAgent":"codex/fixture"})),
                         Some("thread/read") => read.clone(),
@@ -631,7 +635,7 @@ mod tests {
     }
 
     fn sent_into_a_thread(methods: &Mutex<Vec<Value>>) -> bool {
-        methods.lock().unwrap().iter().any(|method| {
+        lock(methods).iter().any(|method| {
             method
                 .as_str()
                 .is_some_and(|method| method.starts_with("turn/") || method == "thread/resume")
@@ -646,7 +650,7 @@ mod tests {
         .await?;
         let tracked = Arc::new(Mutex::new(false));
         let track = |_| {
-            *tracked.lock().unwrap() = true;
+            *lock(&tracked) = true;
             async { Ok(json!({"may_send":true,"work_id":"w"})) }
         };
         let args = json!({"thread":"sub","prompt":"p","title":"t","call_ref":"r","agent":"codex"});
@@ -664,7 +668,7 @@ mod tests {
             refused.to_string().contains("parent thread lead"),
             "{refused:#}"
         );
-        assert!(!*tracked.lock().unwrap(), "no work was registered");
+        assert!(!*lock(&tracked), "no work was registered");
         assert!(
             !sent_into_a_thread(&methods),
             "nothing was sent into the thread"
@@ -683,7 +687,7 @@ mod tests {
         .await?;
         let tracked = Arc::new(Mutex::new(false));
         let track = |_| {
-            *tracked.lock().unwrap() = true;
+            *lock(&tracked) = true;
             async { Ok(json!({"may_send":true,"work_id":"w"})) }
         };
         let args = json!({"thread":thread,"prompt":"p","call_ref":"a-q-1"});
@@ -713,7 +717,7 @@ mod tests {
             !refused.contains("thread not loaded"),
             "Codex's wording reads as a thread that only needs loading: {refused}"
         );
-        assert!(!*tracked.lock().unwrap(), "no work was registered");
+        assert!(!*lock(&tracked), "no work was registered");
         assert!(
             !sent_into_a_thread(&methods),
             "nothing was sent into the thread"
@@ -727,7 +731,7 @@ mod tests {
     async fn a_thread_the_node_cannot_place_is_refused_before_registering() -> Result<()> {
         let tracked = Arc::new(Mutex::new(false));
         let track = |_| {
-            *tracked.lock().unwrap() = true;
+            *lock(&tracked) = true;
             async { Ok(json!({"may_send":true,"work_id":"w"})) }
         };
         let args = json!({"thread":"t-1","prompt":"p","call_ref":"r","agent":"codex"});
@@ -766,7 +770,7 @@ mod tests {
             .expect_err("nothing to send into")
             .to_string();
             assert!(refused.contains(said), "{refused}");
-            assert!(!*tracked.lock().unwrap(), "no work was registered");
+            assert!(!*lock(&tracked), "no work was registered");
         }
         Ok(())
     }
@@ -775,7 +779,7 @@ mod tests {
     async fn a_send_into_a_thread_fails_when_the_node_cannot_say_who_has_it() -> Result<()> {
         let tracked = Arc::new(Mutex::new(false));
         let track = |_| {
-            *tracked.lock().unwrap() = true;
+            *lock(&tracked) = true;
             async { Ok(json!({"may_send":true,"work_id":"w"})) }
         };
         let args = json!({"thread":"t-1","prompt":"p","title":"t","call_ref":"r"});
@@ -790,7 +794,7 @@ mod tests {
         .await;
         let failed = failed.expect_err("an unanswered ready is not a skipped read");
         assert!(failed.to_string().contains("can be retried"), "{failed:#}");
-        assert!(!*tracked.lock().unwrap(), "no work was registered");
+        assert!(!*lock(&tracked), "no work was registered");
         let failed = dispatch(
             &args,
             |_| async { Ok(json!({"found":false})) },
@@ -805,7 +809,7 @@ mod tests {
             failed.to_string().contains("no execution agent"),
             "{failed:#}"
         );
-        assert!(!*tracked.lock().unwrap(), "no work was registered");
+        assert!(!*lock(&tracked), "no work was registered");
         Ok(())
     }
 

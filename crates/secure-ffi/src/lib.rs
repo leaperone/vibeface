@@ -1,8 +1,9 @@
 //! `vibeface-secure` for React Native through uniffi. The surface mirrors the WASM build so
 //! `@vibeface/secure-native` can satisfy the same `SecureApi` contract as the browser.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
+use vibeface_protocol::lock;
 use vibeface_secure as secure;
 
 pub mod lan;
@@ -24,10 +25,6 @@ impl From<secure::Error> for SecureError {
 }
 
 pub type Result<T> = std::result::Result<T, SecureError>;
-
-fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
-    state.lock().expect("secure state poisoned")
-}
 
 #[derive(uniffi::Object)]
 pub struct Identity(secure::Identity);

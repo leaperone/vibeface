@@ -2,6 +2,9 @@
 //!
 //! Every request is one QUIC bidirectional stream carrying length-prefixed JSON frames. The
 //! remote `EndpointId` is the peer's `DeviceId`, proven by the QUIC TLS handshake.
+
+use vibeface_protocol::lock;
+
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use iroh::{
@@ -1123,19 +1126,16 @@ impl Net {
         tracing::info!(event = "net.changed", ?source, "the network changed");
         self.endpoint.network_change().await;
         let mut closed = Vec::new();
-        self.connections
-            .lock()
-            .expect("connection cache")
-            .retain(|(_, alpn), connection| {
-                if connection.close_reason().is_some() {
-                    return false;
-                }
-                let keep = !redialed_on_change(alpn);
-                if !keep {
-                    closed.push(connection.clone());
-                }
-                keep
-            });
+        lock(&self.connections).retain(|(_, alpn), connection| {
+            if connection.close_reason().is_some() {
+                return false;
+            }
+            let keep = !redialed_on_change(alpn);
+            if !keep {
+                closed.push(connection.clone());
+            }
+            keep
+        });
         for connection in closed {
             connection.close(0u32.into(), b"network changed");
         }
@@ -1152,7 +1152,7 @@ impl Net {
         if let Ok(id) = endpoint_id(device_id) {
             self.lookup.remove_endpoint_info(id);
             self.close_connections(id, b"revoked");
-            self.links.lock().expect("link counts").remove(&id);
+            lock(&self.links).remove(&id);
             let mut relays = self.relays.lock().await;
             let bootstrap = self.bootstrap.lock().await;
             let adopted = self.adopted.lock().await;
@@ -1169,10 +1169,7 @@ impl Net {
     /// Uses current admission on the next SYNC dial while active requests finish.
     pub fn forget_sync_connection(&self, device_id: &str) {
         if let Ok(id) = endpoint_id(device_id) {
-            self.connections
-                .lock()
-                .expect("connection cache")
-                .remove(&(id, SYNC));
+            lock(&self.connections).remove(&(id, SYNC));
         }
     }
 
@@ -1186,7 +1183,7 @@ impl Net {
 
     pub fn drop_connection(&self, connection: &Connection, alpn: &'static [u8], reason: &[u8]) {
         let key = (connection.remote_id(), alpn);
-        let mut connections = self.connections.lock().expect("connection cache");
+        let mut connections = lock(&self.connections);
         if connections
             .get(&key)
             .is_some_and(|cached| cached.stable_id() == connection.stable_id())
@@ -1199,19 +1196,16 @@ impl Net {
 
     /// Removes any closed connection handles from the cache.
     pub fn prune_closed_connections(&self) {
-        self.connections
-            .lock()
-            .expect("connection cache")
-            .retain(|_, connection| connection.close_reason().is_none());
+        lock(&self.connections).retain(|_, connection| connection.close_reason().is_none());
     }
 
     #[cfg(test)]
     pub(crate) fn cached_connection_count(&self) -> usize {
-        self.connections.lock().expect("connection cache").len()
+        lock(&self.connections).len()
     }
 
     fn close_connections(&self, id: EndpointId, reason: &[u8]) {
-        let mut connections = self.connections.lock().expect("connection cache");
+        let mut connections = lock(&self.connections);
         connections.retain(|(peer, _), connection| {
             let keep = *peer != id;
             if !keep {
@@ -1257,7 +1251,7 @@ impl Net {
         let id = endpoint_id(device_id)?;
         ensure!(id != self.endpoint.id(), "a Node does not dial itself");
         {
-            let mut connections = self.connections.lock().expect("connection cache");
+            let mut connections = lock(&self.connections);
             connections.retain(|_, connection| connection.close_reason().is_none());
             if let Some(connection) = connections.get(&(id, alpn)) {
                 return Ok(connection.clone());
@@ -1267,15 +1261,13 @@ impl Net {
         let key = (id, alpn);
         let stable_id = connection.stable_id();
         {
-            let mut connections = self.connections.lock().expect("connection cache");
+            let mut connections = lock(&self.connections);
             connections.retain(|_, cached| cached.close_reason().is_none());
             connections.insert(key, connection.clone());
         }
         self.reap_on_close(key, stable_id, &connection);
         if alpn == SYNC {
-            self.links
-                .lock()
-                .expect("link counts")
+            lock(&self.links)
                 .entry(id)
                 .and_modify(|counts| counts.redials += 1)
                 .or_default();
@@ -1297,7 +1289,7 @@ impl Net {
         tokio::spawn(async move {
             let _ = closed.await;
             if let Some(connections) = weak_map.upgrade() {
-                let mut connections = connections.lock().expect("connection cache");
+                let mut connections = lock(&connections);
                 if connections
                     .get(&key)
                     .is_some_and(|cached| cached.stable_id() == stable_id)
@@ -1315,7 +1307,7 @@ impl Net {
     fn count_link(&self, id: EndpointId, connection: &Connection) {
         let links = self.links.clone();
         let bump = move |change: fn(&mut LinkCounts)| {
-            if let Some(counts) = links.lock().expect("link counts").get_mut(&id) {
+            if let Some(counts) = lock(&links).get_mut(&id) {
                 change(counts);
             }
         };
@@ -1361,7 +1353,7 @@ impl Net {
         let Ok(id) = endpoint_id(device_id) else {
             return (None, None);
         };
-        let connections = self.connections.lock().expect("connection cache");
+        let connections = lock(&self.connections);
         let sync = connections.get(&(id, SYNC)).into_iter();
         let others = connections
             .iter()
@@ -1381,7 +1373,7 @@ impl Net {
     pub fn link_counts(&self, device_id: &str) -> LinkCounts {
         endpoint_id(device_id)
             .ok()
-            .and_then(|id| self.links.lock().expect("link counts").get(&id).copied())
+            .and_then(|id| lock(&self.links).get(&id).copied())
             .unwrap_or_default()
     }
 
@@ -1775,7 +1767,7 @@ impl Shares {
     /// One more for `ip`'s client address, unless it already holds `limit`.
     pub fn take(&self, ip: IpAddr, limit: NonZeroUsize) -> Option<Share> {
         let client = client_address(ip);
-        let mut held = self.0.lock().expect("address shares");
+        let mut held = lock(&self.0);
         let count = held.entry(client).or_default();
         (*count < limit.get()).then(|| {
             *count += 1;
@@ -1788,7 +1780,7 @@ impl Shares {
 pub struct Share(Shares, IpAddr);
 impl Drop for Share {
     fn drop(&mut self) {
-        let mut held = (self.0).0.lock().expect("address shares");
+        let mut held = lock(&(self.0).0);
         if let Some(count) = held.get_mut(&self.1) {
             *count -= 1;
             if *count == 0 {
@@ -2397,22 +2389,10 @@ mod tests {
         // Cached SYNC connection + links entry are both removed by forget().
         let _sync_conn = client_net.connect(&server_peer, SYNC).await?;
         assert_eq!(client_net.cached_connection_count(), 1);
-        assert!(
-            client_net
-                .links
-                .lock()
-                .expect("links")
-                .contains_key(&server_net.endpoint.id())
-        );
+        assert!(lock(&client_net.links).contains_key(&server_net.endpoint.id()));
         client_net.forget(&server_peer).await;
         assert_eq!(client_net.cached_connection_count(), 0);
-        assert!(
-            !client_net
-                .links
-                .lock()
-                .expect("links")
-                .contains_key(&server_net.endpoint.id())
-        );
+        assert!(!lock(&client_net.links).contains_key(&server_net.endpoint.id()));
 
         let _ = accept_task.await;
         client_net.close().await;

@@ -1,3 +1,6 @@
+#[cfg(test)]
+use vibeface_protocol::lock;
+
 use super::store::{SpendIntent, StoredTransaction};
 use crate::net::mesh::record::Settlement;
 use alloy_consensus::TxEip1559;
@@ -783,6 +786,7 @@ impl Chain {
         let wallet = if let Some(transaction) = &existing {
             address(&transaction.intent.wallet)?
         } else {
+            #[allow(clippy::disallowed_methods)]
             let wallet = delivery
                 .wallet
                 .lock()
@@ -832,6 +836,7 @@ impl Chain {
             .split('/')
             .next()
             .context("delivery intent has no budget group")?;
+        #[allow(clippy::disallowed_methods)]
         let wallet = delivery
             .wallet
             .lock()
@@ -928,6 +933,7 @@ impl Chain {
                 .authorize_transaction(&transaction.intent, &self.config)
                 .await
                 .is_ok();
+            #[allow(clippy::disallowed_methods)]
             let unlocked = matches!(delivery.wallet.lock().map_err(|_| anyhow::anyhow!("delivery wallet lock failed"))?.status(), super::wallet::WalletStatus::Unlocked { address } if address == transaction.intent.wallet);
             if !authorized || !unlocked || !nonce_available {
                 result = transaction.observation(
@@ -1690,7 +1696,7 @@ pub(super) mod tests {
                 let captured = captured.clone();
                 let response = response.clone();
                 async move {
-                    captured.lock().unwrap().push(request.clone());
+                    lock(&captured).push(request.clone());
                     axum::Json(
                         json!({"jsonrpc":"2.0","id":request["id"],"result":response(&request)}),
                     )
@@ -1877,7 +1883,7 @@ pub(super) mod tests {
             &dir,
             crate::crypto::LocalIdentity::generate(),
         )?);
-        assert!(delivery.wallet.lock().unwrap().is_deferred());
+        assert!(lock(&delivery.wallet).is_deferred());
         let on_nonce = Arc::new(AtomicBool::new(true));
         let on_receipt = Arc::new(AtomicBool::new(false));
         let captured_delivery = delivery.clone();
@@ -1912,7 +1918,7 @@ pub(super) mod tests {
             .context("enable controlled paid delivery before creating its test wallet")?;
         let password = SecretString::new("synthetic configuration regression wallet".into());
         let wallet = {
-            let mut wallet = delivery.wallet.lock().unwrap();
+            let mut wallet = lock(&delivery.wallet);
             assert!(!wallet.is_deferred());
             wallet
                 .create(&password)
@@ -1981,11 +1987,8 @@ pub(super) mod tests {
         let reserved = delivery.with_store(|s| {
             s.reserve_budget_transaction(&intent, 0, &format!("budget-{budget_id}"), cap)
         })?;
-        let signed = delivery.wallet.lock().unwrap().sign_transaction(
-            rpc.chain.config(),
-            &intent,
-            reserved.nonce,
-        )?;
+        let signed =
+            lock(&delivery.wallet).sign_transaction(rpc.chain.config(), &intent, reserved.nonce)?;
         delivery.with_store(|s| s.sign_transaction(&resume_id, &signed.raw_tx, &signed.tx_hash))?;
         let before = delivery.with_store(|s| s.transaction(&resume_id))?;
         on_receipt.store(true, Ordering::SeqCst);
@@ -2001,9 +2004,7 @@ pub(super) mod tests {
         assert_eq!(after.nonce, before.nonce);
         assert_eq!(after.signed(), before.signed());
         assert!(
-            !rpc.requests
-                .lock()
-                .unwrap()
+            !lock(&rpc.requests)
                 .iter()
                 .any(|request| request["method"] == "eth_sendRawTransaction"),
             "configuration changes during awaits cannot reach broadcast"

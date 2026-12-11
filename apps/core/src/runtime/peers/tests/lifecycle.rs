@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::super::test_support::{create_input_bot, first_sync, node, posted, stop_nodes};
 use super::super::*;
 use crate::crypto::LocalIdentity;
@@ -17,9 +19,7 @@ async fn shutdown_releases_runtime_with_an_active_peer_sync_job() -> Result<()> 
         a.net()?.learn(&b.net()?.addr()).await;
         first_sync(&a, &peer).await?;
         ensure!(
-            a.sync_peers
-                .lock()
-                .expect("sync peers")
+            lock(&a.sync_peers)
                 .get(&peer)
                 .is_some_and(|sync| sync.synced_ms.is_some()),
             "the peer sync completed before shutdown"
@@ -211,9 +211,7 @@ async fn a_sync_policy_redial_preserves_active_streams_and_other_protocols() -> 
     let result = async {
         for (node, peer) in [(&a, &ib), (&b, &ia)] {
             node.install_membership(state.clone()).await?;
-            node.sync_peers
-                .lock()
-                .unwrap()
+            lock(&node.sync_peers)
                 .entry(peer.device_id()?)
                 .or_default()
                 .running = true;

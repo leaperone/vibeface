@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::offline_tests::{Evidence, fixture, input, provider_change};
 use super::*;
 use vibeface_secure::{
@@ -293,8 +295,8 @@ async fn every_action_stages_original_wire_with_its_explicit_policy() -> Result<
         };
         assert_eq!(actual_method, method);
     }
-    assert!(setup.evidence.lock().unwrap().counts.is_empty());
-    assert!(setup.evidence.lock().unwrap().controls.is_empty());
+    assert!(lock(&setup.evidence).counts.is_empty());
+    assert!(lock(&setup.evidence).controls.is_empty());
     setup.finish().await
 }
 
@@ -523,7 +525,7 @@ async fn sending_saved_intents_rechecks_roles_without_changing_original_requests
         );
     }
     {
-        let evidence = setup.evidence.lock().unwrap();
+        let evidence = lock(&setup.evidence);
         assert_eq!(
             evidence.counts,
             BTreeMap::from([
@@ -634,8 +636,8 @@ async fn malformed_pending_policy_is_private_and_preserved_across_restart() -> R
     );
     let stored = client.stored(move |db| db.get(&unknown_id)).await?;
     assert_eq!(stored.bytes, unknown_bytes);
-    assert!(evidence.lock().unwrap().counts.is_empty());
-    assert!(evidence.lock().unwrap().controls.is_empty());
+    assert!(lock(&evidence).counts.is_empty());
+    assert!(lock(&evidence).controls.is_empty());
     client.close();
     drop(client);
     server.await??;
@@ -648,7 +650,7 @@ async fn offline_fork_proof_does_not_inherit_online_member_stop_permission() -> 
     for (manage, forked) in [(false, false), (true, false), (false, true), (true, true)] {
         let setup = Setup::open(manage).await?;
         if forked {
-            setup.evidence.lock().unwrap().write_state = "forked".into();
+            lock(&setup.evidence).write_state = "forked".into();
             setup.client.read(ReadRequest::WriteState).await?;
             assert_eq!(
                 setup
@@ -710,8 +712,8 @@ async fn offline_fork_proof_does_not_inherit_online_member_stop_permission() -> 
                 }
             );
         }
-        assert!(evidence.lock().unwrap().counts.is_empty());
-        assert_eq!(evidence.lock().unwrap().controls.len(), usize::from(forked));
+        assert!(lock(&evidence).counts.is_empty());
+        assert_eq!(lock(&evidence).controls.len(), usize::from(forked));
         drop(client);
         std::fs::remove_dir_all(dir)?;
     }
@@ -746,7 +748,7 @@ async fn staging_rechecks_revocation_and_fork_after_waiting_for_storage() -> Res
         let (locked, entered) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
         let holder = tokio::task::spawn_blocking(move || {
-            let _guard = outbox.lock().unwrap();
+            let _guard = lock(&outbox);
             locked.send(()).unwrap();
             released.recv().unwrap();
         });
@@ -771,7 +773,7 @@ async fn staging_rechecks_revocation_and_fork_after_waiting_for_storage() -> Res
         }
     }
     assert_eq!(setup.client.pending().await?.len(), 1);
-    assert!(setup.evidence.lock().unwrap().counts.is_empty());
-    assert!(setup.evidence.lock().unwrap().controls.is_empty());
+    assert!(lock(&setup.evidence).counts.is_empty());
+    assert!(lock(&setup.evidence).controls.is_empty());
     setup.finish().await
 }
