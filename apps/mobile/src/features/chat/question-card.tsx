@@ -60,7 +60,7 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
   const about = heldTask ? `${heldTask} · ${member?.name ?? '另一台设备'}` : undefined
   if (settled) {
     const { label, mark } = settledLabel(question, settled.text)
-    return <Settled icon={warned ? CircleAlert : mark === 'ignored' ? CircleSlash : mark === 'declined' ? CircleX : CircleCheck} className={warned ? 'text-warning' : mark === 'ignored' ? undefined : mark === 'declined' ? 'text-danger' : 'text-success'} ask={ask} detail={detail} about={about}>{elsewhere ? `已由另一端回答：${displayAnswer(settled.text)}` : label}</Settled>
+    return <Settled icon={warned ? CircleAlert : mark === 'ignored' ? CircleSlash : mark === 'declined' ? CircleX : CircleCheck} className={warned ? 'text-warning' : mark === 'ignored' ? undefined : mark === 'declined' ? 'text-danger' : 'text-success'} ask={ask} detail={detail} about={about}>{elsewhere ? questionCardCopy.answeredElsewhere(displayAnswer(settled.text)) : label}</Settled>
   }
   if (question.closed || result?.status === 'closed') return <Settled icon={CircleSlash} ask={ask} detail={detail} about={about}>{questionCardCopy.expired}</Settled>
 

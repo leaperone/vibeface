@@ -48,6 +48,39 @@ export function triageEventQueueLine(status: { pending_events: number; inflight_
 export const triageUnknownEventsNote = "结果待确认的事件不会自动重试。"
 export const contextIndexLabels: Record<string, string> = { skills: 'Skill', schedules: '定时任务', memory: '记忆索引', sessions: '外部会话', sent: '发出的消息', bots: 'Bot' }
 export const memoryOrigins: Record<NonNullable<MemoryEntry['metadata']>['origin'], string> = { agent: 'Bot 记录', user: '你记录' }
+/** Memory list, conflict, and save-button copy shared by the web panel and the phone. */
+export const memoryControlCopy = {
+  resolving: '正在查明结果…',
+  save: '保存记忆',
+  protected: '由你维护，受保护',
+  botUpdatable: 'Bot 可更新',
+  essential: '优先带入上下文',
+  onDemand: '按需读取',
+  edit: '编辑记忆',
+  takeOver: '编辑并接管',
+} as const
+export function memorySavedLabel(count: number): string {
+  return `查看已保存记忆 · ${count}`
+}
+export function memoryConflictCountLabel(count: number): string {
+  return `查看记忆冲突 · ${count}`
+}
+export function remoteMemoryConflictLabel(count: number): string {
+  return `负责设备的记忆冲突 · ${count}`
+}
+export function memoryEntryMetaLine(entry: Pick<NonNullable<MemoryEntry['metadata']>, 'origin' | 'user_controlled' | 'essential'>): string {
+  return `${memoryOrigins[entry.origin]} · ${entry.user_controlled ? memoryControlCopy.protected : memoryControlCopy.botUpdatable} · ${entry.essential ? memoryControlCopy.essential : memoryControlCopy.onDemand}`
+}
+export const contextCopy = {
+  nativeSession: 'Bot 自身会话',
+  roundDetails: '本轮上下文详情',
+  backgroundWorkUnprovided: '后台工作状态未提供',
+} as const
+export const collaborationCopy = {
+  externalSessions: 'Bot 关注的外部会话',
+  botMessages: 'Bot 协作消息',
+  backgroundHistory: (count: number) => `后台工作历史 · ${count}`,
+} as const
 export const memoryConflictLabel = (reason: string) => reason === 'user_controlled' ? '受用户保护，未自动覆盖' : reason === 'epoch_changed' ? '数据版本已变化，未覆盖现有记忆' : reason === 'revision_changed' ? '记忆已被更新，未覆盖新值' : reason === 'capacity_exceeded' ? '记忆数量已达上限，未提交这条新增记忆' : '提交冲突，未覆盖现有记忆'
 export function memoryConflictRevisionLine(conflict: { expected_revision?: string | null; actual_revision?: string | null }): string {
   return `预期 ${conflict.expected_revision || '尚无版本'} · 当前 ${conflict.actual_revision || '已移除'}`
@@ -182,6 +215,8 @@ export const workCopy = {
   checkBeforeContinue: "先让 Bot 查结果，再继续。",
   cannotSupplement: "这个工作当前不能接收补充。",
   unknownRecent: "当前状态未知，显示最近记录",
+  offlineUnknown: "工作状态未知，连接后再读取",
+  planSummary: (count: number) => `最近步骤摘要 · ${count}`,
 } as const
 
 export function workStopLabel(sharingCount: number): string {

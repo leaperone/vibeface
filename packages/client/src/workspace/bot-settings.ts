@@ -26,6 +26,7 @@ export const botCopy = {
   noPrimary: "还没有主 Bot。先在 Bot 信息里设一个。",
   rememberPreference: "记为这个 Bot 的偏好",
   rewriteInstructions: (instructions: string) => `请把这个 Bot 的职责与合作约定改为：\n\n${instructions}`,
+  saveInstructions: (instructions: string) => `请把下面内容保存为这个 Bot 的职责与合作约定：\n\n${instructions}`,
 }
 
 /** An unconfirmed create keeps its fields; retrying sends them unchanged under the same ids. */
@@ -168,6 +169,19 @@ export const scheduleNextRunPending = "下次时刻待确认"
 /** Next fire time as one line; the web still wraps a known time in `<time>`. */
 export function scheduleNextRunCaption(nextRunAtMs: number, now = Date.now()): string {
   return `下次 ${formatWhen(nextRunAtMs, now)} · ${formatIn(nextRunAtMs, now)}`
+}
+
+/** Context-panel suffix after the frequency: unscheduled, or the next clock without the relative remainder. */
+export function scheduleNextRunSuffix(nextRunAtMs: number | null, now = Date.now()): string {
+  return nextRunAtMs === null ? " · 尚未安排下一次运行" : ` · 下次 ${formatWhen(nextRunAtMs, now)}`
+}
+
+export function providerModelPreference(provider: ProviderId): string {
+  return `${providerNames[provider]} 模型偏好`
+}
+
+export function providerReasoningEffort(provider: ProviderId): string {
+  return `${providerNames[provider]} 推理强度`
 }
 
 /**

@@ -174,6 +174,7 @@ export const questionCardCopy = {
   writeAnswer: '写下你的回答',
   sendAnswer: '发送回答',
   openTask: '打开所属任务',
+  answeredElsewhere: (text: string) => `已由另一端回答：${text}`,
 } as const
 
 /** Deep-link to a question that is not on screen yet: still catching up, or already gone from this work. */

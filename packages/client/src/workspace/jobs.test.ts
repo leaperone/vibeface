@@ -152,6 +152,13 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'reconciling activity copy comes from activityCopy', pattern: /这次回复的结果待确认/ },
     { files: ['apps/app/src/features/workspace/workspace-chat.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'deferred-edit copy comes from activityCopy.editDeferred', pattern: /编辑稍后输入/ },
     { files: ['apps/app/src/features/devices/join.tsx', 'apps/mobile/src/features/devices/join-requests.tsx'], rule: 'join elsewhere copy comes from joinCopy.elsewhere', pattern: /正在另一台管理设备上处理/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx', 'apps/app/src/features/chat/elements/memory-preference.tsx', 'apps/mobile/src/features/chat/memory-preference.tsx'], rule: 'memory control copy comes from memoryControlCopy', pattern: /查看已保存记忆 · \$\{|查看记忆冲突 · \$\{|负责设备的记忆冲突 · \$\{|user_controlled \? ['"]由你维护，受保护['"]|正在查明结果/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'context copy comes from contextCopy and scheduleNextRunSuffix', pattern: /尚未安排下一次运行|['"]后台工作状态未提供['"]|['"]Bot 自身会话['"]|['"]本轮上下文详情['"]/ },
+    { files: ['apps/app/src/features/workspace/collaboration-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'collaboration copy comes from collaborationCopy', pattern: /['"]Bot 关注的外部会话['"]|['"]Bot 协作消息['"]|后台工作历史 · \$\{/ },
+    { files: ['apps/app/src/features/workspace/question-card.tsx', 'apps/mobile/src/features/chat/question-card.tsx'], rule: 'answered-elsewhere copy comes from questionCardCopy.answeredElsewhere', pattern: /已由另一端回答：\$\{/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'offline work copy comes from workCopy', pattern: /工作状态未知，连接后再读取|最近步骤摘要 · \$\{/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'save-instructions copy comes from botCopy.saveInstructions', pattern: /请把下面内容保存为这个 Bot 的职责与合作约定/ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'provider preference labels come from bot-settings helpers', pattern: /providerNames\[provider\]\} 模型偏好|providerNames\[provider\]\} 推理强度/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

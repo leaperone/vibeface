@@ -56,7 +56,7 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
     const { label: settledText, mark } = settledLabel(question, settled.text)
     return <Settled ask={ask} detail={detail} about={about} focus={answering.current} role={standing === undefined || settled.beaten ? "status" : undefined}
       mark={settled.beaten ? <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-warning" /> : mark === "ignored" ? <CircleSlash aria-hidden="true" className="mt-0.5 size-4 shrink-0" /> : mark === "declined" ? <CircleX aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-danger" /> : <CircleCheck aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-success" />}>
-      <span className="text-foreground">{settled.elsewhere ? `已由另一端回答：${displayAnswer(settled.text)}` : settledText}</span>
+      <span className="text-foreground">{settled.elsewhere ? questionCardCopy.answeredElsewhere(displayAnswer(settled.text)) : settledText}</span>
     </Settled>
   }
 

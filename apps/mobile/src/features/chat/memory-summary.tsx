@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { View } from 'react-native'
 import { memoryBase, memoryResultLabel, memorySaved, memorySyncConflictLabel, type MemoryControls } from '@vibeface/client/workspace/memory.ts'
-import { memoryConflictEpochLine, memoryConflictLabel, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryMissingCopy, memoryOrigins } from '@vibeface/client/workspace/labels.ts'
+import { memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictLabel, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memorySavedLabel } from '@vibeface/client/workspace/labels.ts'
 import { newId } from '@vibeface/client/workspace/storage.ts'
 import type { BotSettings, ContextProjection, MemoryBase, MemoryControlResult } from '@vibeface/client/workspace/types.ts'
 import { ErrorText, useAction } from '@/components/action'
@@ -38,7 +38,7 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
       <Text className="text-sm text-muted">最多 500 个字符。保存后由你维护，Bot 不会自动覆盖或恢复已删除的记忆。</Text>
       {draft.result && !memorySaved(draft.result) ? <View className="gap-2"><Text accessibilityLiveRegion="polite" className="text-sm">{draft.result.current?.text ?? memoryMissingCopy}</Text><Button variant="secondary" className="self-start" disabled={busy !== null} onPress={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); setConfirmDelete(false); clear(); setNotice('') }}><Text>{memoryContinueFromCurrent}</Text></Button></View> : null}
       <View className="flex-row flex-wrap gap-2">
-        <Button disabled={!memory.writable || busy !== null || !draft.text.trim()} onPress={() => save(draft.text)}><Text>{busy ? '正在查明结果…' : '保存记忆'}</Text></Button>
+        <Button disabled={!memory.writable || busy !== null || !draft.text.trim()} onPress={() => save(draft.text)}><Text>{busy ? memoryControlCopy.resolving : memoryControlCopy.save}</Text></Button>
         {draft.base.version !== null ? <Button variant="secondary" disabled={!memory.writable || busy !== null} onPress={() => setConfirmDelete(true)}><Text>删除记忆</Text></Button> : null}
         <Button variant="ghost" disabled={busy !== null} onPress={() => { setDraft(null); setConfirmDelete(false); clear() }}><Text>取消编辑</Text></Button>
       </View>
@@ -46,15 +46,15 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
     </View> : null}
     <ErrorText error={error ? `${error} 草稿已保留，重试会先查明原操作结果。` : ''} />
     {notice ? <Text accessibilityLiveRegion="polite" className="text-sm">{notice}</Text> : null}
-    <Details label={`查看已保存记忆 · ${settings.memory.length}`}>
+    <Details label={memorySavedLabel(settings.memory.length)}>
       {settings.memory.length ? settings.memory.map((entry) => <View key={entry.memory_id} className="gap-2">
         <Text selectable>{entry.text}</Text>
-        <Text className="text-sm text-muted">{memoryOrigins[entry.metadata.origin]} · {entry.metadata.user_controlled ? '由你维护，受保护' : 'Bot 可更新'} · {entry.metadata.essential ? '优先带入上下文' : '按需读取'}</Text>
+        <Text className="text-sm text-muted">{memoryEntryMetaLine(entry.metadata)}</Text>
         <Details label="记忆版本"><Text selectable className="font-mono text-sm">数据版本 {entry.metadata.epoch} · 维护版本 {entry.metadata.control_revision} · {entry.metadata.revision}</Text><Text selectable className="font-mono text-sm">来源事件 {entry.metadata.source_event_hash}</Text></Details>
-        <Button variant="secondary" className="self-start" disabled={!memory.writable || busy !== null || draft !== null} onPress={() => start(entry)}><Text>{entry.metadata.user_controlled ? '编辑记忆' : '编辑并接管'}</Text></Button>
+        <Button variant="secondary" className="self-start" disabled={!memory.writable || busy !== null || draft !== null} onPress={() => start(entry)}><Text>{entry.metadata.user_controlled ? memoryControlCopy.edit : memoryControlCopy.takeOver}</Text></Button>
       </View>) : <Text className="text-muted">当前记录没有已保存记忆</Text>}
     </Details>
-    {settings.memory_conflicts?.length ? <Details label={`查看记忆冲突 · ${settings.memory_conflicts.length}`}>{settings.memory_conflicts.map((conflict) => <View key={conflict.history_id} className="gap-1"><Text>{memoryConflictLabel(conflict.reason)}</Text><Text selectable className="font-mono text-sm">{memoryConflictEpochLine(conflict)}</Text><Text selectable className="font-mono text-sm">{memoryConflictRevisionLine(conflict)}</Text></View>)}</Details> : null}
+    {settings.memory_conflicts?.length ? <Details label={memoryConflictCountLabel(settings.memory_conflicts.length)}>{settings.memory_conflicts.map((conflict) => <View key={conflict.history_id} className="gap-1"><Text>{memoryConflictLabel(conflict.reason)}</Text><Text selectable className="font-mono text-sm">{memoryConflictEpochLine(conflict)}</Text><Text selectable className="font-mono text-sm">{memoryConflictRevisionLine(conflict)}</Text></View>)}</Details> : null}
     <Details label={`查看同步冲突 · ${settings.memory_sync_conflicts.items.length}${settings.memory_sync_conflicts.has_more ? '+' : ''}`}>
       <Text className="text-sm text-muted">同步冲突记录共享历史中的其他分支，不代表未保存草稿或本轮待办。</Text>
       {settings.memory_sync_conflicts.items.length ? settings.memory_sync_conflicts.items.map((conflict) => <View key={`${conflict.memory_id}:${conflict.losing_revision}`} className="gap-1"><Text>{memorySyncConflictLabel(conflict.reason)}</Text><Text selectable className="font-mono text-sm">记忆 {conflict.memory_id}</Text><Text selectable className="font-mono text-sm">当前 {conflict.winning_revision} · 其他分支 {conflict.losing_revision}</Text></View>) : <Text className="text-sm text-muted">当前入口未发现同步冲突</Text>}

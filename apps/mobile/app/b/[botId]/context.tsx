@@ -7,8 +7,8 @@ import { useCallback, useRef, useState, type ReactNode } from 'react'
 import { View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
-import { formatWhen, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
-import { contextCoverageLabels, contextIndexLabels, contextInvalidation, contextStageMissing, contextStages, memoryConflictLabel, memoryConflictRecordLine, externalSessionLabels, externalSessionStatus, nativeSessionObservation, nodeName, queueHoldLabels, recentRecordsNotice, schedulerStatus, sessionConfigCarryoverCopy, shownState, staleTaskLabel, taskLabel, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { formatWhen, scheduleFrequency, scheduleNextRunSuffix } from '@vibeface/client/workspace/bot-settings.ts'
+import { collaborationCopy, contextCopy, contextCoverageLabels, contextIndexLabels, contextInvalidation, contextStageMissing, contextStages, memoryConflictLabel, memoryConflictRecordLine, externalSessionLabels, externalSessionStatus, nativeSessionObservation, nodeName, queueHoldLabels, recentRecordsNotice, remoteMemoryConflictLabel, schedulerStatus, sessionConfigCarryoverCopy, shownState, staleTaskLabel, taskLabel, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer } from '@vibeface/client/workspace/questions.ts'
 import type { BotRecord, ConversationPayload, ManagerJob } from '@vibeface/client/workspace/types.ts'
@@ -55,7 +55,7 @@ export default function BotContext() {
     {recordsNotice ? <Text className="text-sm text-warning">{recordsNotice}</Text> : null}
     {readError ? <View className="gap-2"><Text className="text-danger">{readError}</Text><Button variant="secondary" className="self-start" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button></View> : null}
     <HistoryControls key={`${shared.generation}:${shared.conversationId}`} workspace={shared} />
-    {data.scheduler?.remote?.memory_conflicts?.length ? <Fold label={`负责设备的记忆冲突 · ${data.scheduler.remote.memory_conflicts.length}`}>{data.scheduler.remote.memory_conflicts.map((conflict) => <View key={conflict.history_id} className="gap-1"><Text>{memoryConflictLabel(conflict.reason)}</Text><Text selectable className="text-sm">{memoryConflictRecordLine(conflict)}</Text></View>)}</Fold> : null}
+    {data.scheduler?.remote?.memory_conflicts?.length ? <Fold label={remoteMemoryConflictLabel(data.scheduler.remote.memory_conflicts.length)}>{data.scheduler.remote.memory_conflicts.map((conflict) => <View key={conflict.history_id} className="gap-1"><Text>{memoryConflictLabel(conflict.reason)}</Text><Text selectable className="text-sm">{memoryConflictRecordLine(conflict)}</Text></View>)}</Fold> : null}
     <ContextRecords bot={bot} data={data} shared={shared} />
   </KeyboardAwareScrollView>
 }
@@ -84,12 +84,12 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
     <SettingsGroup title="Bot 身份">
       <SettingsRow icon={Bot} label={bot.name} description="共享聊天身份" href={`/b/${bot.bot_id}`} />
       <SettingsRow icon={Laptop} label="负责设备" description={reach}><Text className="max-w-[50%] text-muted">{owner ? nodeName(owner, { nodes }) : '归属未知'}</Text></SettingsRow>
-      <SettingsRow icon={MessagesSquare} label="Bot 自身会话" description={`${nativeStatus.label}。${nativeStatus.detail}`} />
+      <SettingsRow icon={MessagesSquare} label={contextCopy.nativeSession} description={`${nativeStatus.label}。${nativeStatus.detail}`} />
     </SettingsGroup>
     <SettingsGroup title="本轮上下文">
       <SettingsRow icon={MessagesSquare} label={!connected || remote?.reachable === false ? '当前状态未知' : stage?.label ?? '状态未提供'} description={!connected || remote?.reachable === false ? '显示最近读取的编译记录。' : stage?.detail ?? contextStageMissing} />
       <SettingsRow icon={ListChecks} label="共享事实已保存" description="聊天和工作来自共享记录，AI 会话缓存不替代聊天记录。" />
-      {context ? <Fold label="本轮上下文详情">
+      {context ? <Fold label={contextCopy.roundDetails}>
         <Text>会话代次 {context.session_generation} · {providerNames[context.provider]} · {contextStages[context.stage].label}</Text>
         {context.invalidation_reason ? <Text>{contextInvalidation(context.invalidation_reason)}，本代次使用新的上下文。</Text> : null}
         <Text>{sessionConfigCarryoverCopy(Boolean(context.session_status?.pending_generation))}</Text>
@@ -111,7 +111,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
     </SettingsGroup>
     <SettingsGroup title="持久记忆和定时任务">
       <View className="p-4"><MemorySummary key={bot.conversation_id} settings={data.bot_settings} context={context} memory={shared} /></View>
-      <Fold label={`定时任务 · ${data.bot_settings.schedules.length}`}>{data.bot_settings.schedules.length ? data.bot_settings.schedules.map((schedule) => <View key={schedule.schedule_id} className="gap-1"><Text className="font-medium">{schedule.name} · {schedule.enabled ? '启用' : '已暂停'}</Text><Text className="text-sm text-muted">{scheduleFrequency(schedule)}{schedule.next_run_at_ms === null ? ' · 尚未安排下一次运行' : ` · 下次 ${formatWhen(schedule.next_run_at_ms)}`}</Text><Text selectable>{schedule.prompt}</Text></View>) : <Text className="text-muted">当前记录没有待执行定时任务</Text>}</Fold>
+      <Fold label={`定时任务 · ${data.bot_settings.schedules.length}`}>{data.bot_settings.schedules.length ? data.bot_settings.schedules.map((schedule) => <View key={schedule.schedule_id} className="gap-1"><Text className="font-medium">{schedule.name} · {schedule.enabled ? '启用' : '已暂停'}</Text><Text className="text-sm text-muted">{scheduleFrequency(schedule)}{scheduleNextRunSuffix(schedule.next_run_at_ms)}</Text><Text selectable>{schedule.prompt}</Text></View>) : <Text className="text-muted">当前记录没有待执行定时任务</Text>}</Fold>
     </SettingsGroup>
     <SettingsGroup title="问题和检查">
       {data.questions.length ? data.questions.map((question) => <SettingsRow key={question.question_id} icon={CircleHelp} label={question.text} description={awaitsAnswer(question, shared.answered) ? '等待回答' : question.closed ? '已失效' : '已回答'} href={`/b/${bot.bot_id}`} />) : <SettingsRow icon={CircleHelp} label="当前记录没有问题" />}
@@ -120,7 +120,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
         return <SettingsRow key={check.check_id} icon={CircleHelp} label="程序状态待确认" description={check.detail} href={target ? `/b/${target.bot_id}` : undefined} />
       })}
     </SettingsGroup>
-    <SettingsGroup title="Bot 关注的外部会话">
+    <SettingsGroup title={collaborationCopy.externalSessions}>
       {data.sessions.length ? data.sessions.map((session) => <View key={`${session.node}:${session.session_id}`} className="gap-2 p-4">
         <SettingsRow icon={providerIcons[session.agent]} label={providerNames[session.agent]} description={`${session.muted ? '已静音' : '关注中'} · ${!connected ? '设备可达性未知' : externalSessionLabels[externalSessionStatus(session, nodes)]}`} />
         <Text className="text-sm text-muted">{nodeName(session.node, { nodes })} · {session.cwd || '未记录项目'} · {formatWhen(session.created_at_ms)}</Text>
@@ -129,12 +129,12 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
       </View>) : <SettingsRow icon={MessagesSquare} label="尚无外部会话归属记录" description="Bot 自身运行不会自动建立这类外部记录。" />}
     </SettingsGroup>
     <SettingsGroup title="后台工作">
-      <SettingsRow icon={CalendarClock} label={scheduler ? remote?.reachable === false || !connected ? '后台工作状态未知' : open.length ? `${open.length} 项后台工作未结束` : '当前记录没有未结束的后台工作' : '后台工作状态未提供'} description="显示最近状态，不代表实际执行顺序。其他设备可能只显示近期部分记录。" />
+      <SettingsRow icon={CalendarClock} label={scheduler ? remote?.reachable === false || !connected ? '后台工作状态未知' : open.length ? `${open.length} 项后台工作未结束` : '当前记录没有未结束的后台工作' : contextCopy.backgroundWorkUnprovided} description="显示最近状态，不代表实际执行顺序。其他设备可能只显示近期部分记录。" />
       {open.map((job) => <JobObservation key={job.trigger} job={job} unknown={!connected || remote?.reachable === false} />)}
-      {history.length ? <Fold label={`后台工作历史 · ${history.length}`}>{history.map((job) => <JobObservation key={job.trigger} job={job} unknown={false} />)}</Fold> : null}
+      {history.length ? <Fold label={collaborationCopy.backgroundHistory(history.length)}>{history.map((job) => <JobObservation key={job.trigger} job={job} unknown={false} />)}</Fold> : null}
       {scheduler?.unanswered.length ? <SettingsRow icon={CircleHelp} label={`${scheduler.unanswered.length} 条消息未等到回复`} description="回到对话查看和处理。" href={`/b/${bot.bot_id}`} /> : null}
     </SettingsGroup>
-    <SettingsGroup title="Bot 协作消息">
+    <SettingsGroup title={collaborationCopy.botMessages}>
       {incoming.map((message) => {
         const sender = message.sender
         const target = sender && botNames.get(sender.conversation_id)

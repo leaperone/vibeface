@@ -174,7 +174,7 @@ function FirstCooperation({ draft, project, canRun, onSkip }: { draft: ChatDraft
     <Text role="heading" className="font-medium">先帮我做一件事</Text>
     <View className="flex-row flex-wrap gap-2">{starterExamples({ project, attachments: files.length > 0, canRun }).map(example => <Button key={example} variant="secondary" disabled={Boolean(text.trim() || files.length)} onPress={() => choose(example)}><Text className="min-w-0 shrink">{example}</Text></Button>)}</View>
     <Text role="heading" className="font-medium">合作约定 · 可选</Text>
-    <View className="flex-row flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} variant="secondary" disabled={Boolean(text.trim() || files.length)} onPress={() => choose(`请把下面内容保存为这个 Bot 的职责与合作约定：\n\n${example.text}`)}><Text>{example.label}</Text></Button>)}</View>
+    <View className="flex-row flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} variant="secondary" disabled={Boolean(text.trim() || files.length)} onPress={() => choose(botCopy.saveInstructions(example.text))}><Text>{example.label}</Text></Button>)}</View>
     <Button variant="ghost" className="self-start" onPress={onSkip}><Text>跳过，直接聊天</Text></Button>
   </View>
 }
