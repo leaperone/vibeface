@@ -91,7 +91,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
   const loaded = detail?.generation === shared?.generation && detail?.value.work.conversation_id === bot?.conversation_id && detail?.value.work.work_id === workId ? detail.value.work : null
   const work = loaded ? { ...loaded, target: loaded.target ?? undefined } : null
   if (!shared || !bot || !work) return <><Stack.Screen options={{ title: '任务' }} /><EmptyState icon={ListChecks}
-    title={readError ?? (!shared || !shared.connectionOnline ? '工作状态未知，连接后再读取' : !bot ? '找不到这个 Bot' : '正在读取工作')}
+    title={readError ?? (!shared || !shared.connectionOnline ? workCopy.offlineUnknown : !bot ? '找不到这个 Bot' : '正在读取工作')}
     action={shared?.connectionOnline && bot ? <Button variant="secondary" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button> : undefined} className="flex-1 justify-center" /></>
 
   const lookup = { nodes: shared.nodes, directory }
@@ -142,7 +142,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
         {work.cwd ? <Meta icon={FolderOpen} label="项目">{projectName(work.cwd)}</Meta> : null}
       </View> : null}
       {progress?.status && active && progress.status !== 'awaiting_input' && progressLabel(progress.status) !== '进行中' ? <Text className="text-sm text-muted">{progressLabel(progress.status)}</Text> : null}
-      {plan ? <Details label={`最近步骤摘要 · ${plan.length}`} open={active}><SummarySteps steps={plan} /></Details> : !progress?.text && work.summary && active ? <Text selectable className="mt-2">{work.summary}</Text> : null}
+      {plan ? <Details label={workCopy.planSummary(plan.length)} open={active}><SummarySteps steps={plan} /></Details> : !progress?.text && work.summary && active ? <Text selectable className="mt-2">{work.summary}</Text> : null}
       {progress?.text ? <ScrollView nestedScrollEnabled className="mt-3 max-h-96 rounded-panel bg-surface-muted" contentContainerClassName="p-3">
         <Text selectable className="font-mono text-sm">{progress.text}</Text>
       </ScrollView> : null}

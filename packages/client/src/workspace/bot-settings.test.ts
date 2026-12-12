@@ -1,7 +1,7 @@
 import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
-import { botCopy, botModelRows, firedAt, formatIn, formatWhen, lineDiff, overwriteCopy, pendingBotCopy, placeChanges, restoreRequest, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
+import { botCopy, botModelRows, firedAt, formatIn, formatWhen, lineDiff, overwriteCopy, pendingBotCopy, placeChanges, providerModelPreference, providerReasoningEffort, restoreRequest, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleNextRunSuffix, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
 import { parseBots, parseConversation } from "./model.ts"
 import type { BotChangeRecord, MemoryMetadata } from "./types.ts"
 import type { OutboxItem, OutboxStore } from "../lib/outbox.ts"
@@ -294,6 +294,11 @@ test("next runs read as a short time from now", () => {
   assert.equal(formatIn(now + 2 * 86_400_000, now), "2 天后")
   assert.equal(scheduleNextRunCaption(at(20, 21, 30), at(20, 8)), "下次 今天 21:30 · 14 小时后")
   assert.equal(scheduleNextRunPending, "下次时刻待确认")
+  assert.equal(scheduleNextRunSuffix(null, at(20, 8)), " · 尚未安排下一次运行")
+  assert.equal(scheduleNextRunSuffix(at(20, 21, 30), at(20, 8)), " · 下次 今天 21:30")
+  assert.equal(botCopy.saveInstructions("盯住构建"), "请把下面内容保存为这个 Bot 的职责与合作约定：\n\n盯住构建")
+  assert.equal(providerModelPreference("codex"), "Codex 模型偏好")
+  assert.equal(providerReasoningEffort("claude"), "Claude Code 推理强度")
 })
 
 test("schedules sort by next run with paused ones last", () => {

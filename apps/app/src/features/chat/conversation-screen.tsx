@@ -366,7 +366,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
             <h3 className="font-medium">先帮我做一件事</h3>
             <div className="flex flex-wrap gap-2">{starterExamples({ project: Boolean(bot.project), attachments: files.length > 0, canRun: agentReady }).map(example => <Button key={example} type="button" variant="secondary" className="h-auto! max-w-full whitespace-normal! py-2!" disabled={Boolean(text.trim() || files.length)} onClick={() => chooseFirst(example)}>{example}</Button>)}</div>
             <h3 className="font-medium">合作约定 <span className="text-sm text-secondary">可选</span></h3>
-            <div className="flex flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} type="button" variant="secondary" disabled={Boolean(text.trim() || files.length)} onClick={() => chooseFirst(`请把下面内容保存为这个 Bot 的职责与合作约定：\n\n${example.text}`)}>{example.label}</Button>)}</div>
+            <div className="flex flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} type="button" variant="secondary" disabled={Boolean(text.trim() || files.length)} onClick={() => chooseFirst(botCopy.saveInstructions(example.text))}>{example.label}</Button>)}</div>
             <p className="text-sm text-secondary">选择只填入可编辑草稿，由你发送；不会启动任务或增加权限。</p>
             <Button type="button" variant="ghost" size="sm" className="justify-self-start" onClick={welcome.dismiss}>跳过，直接聊天</Button>
           </div> : null}

@@ -5,9 +5,9 @@ import { AlarmClock, BookOpen, Bot, CalendarClock, Check, CirclePause, Cpu, Fold
 import { useEffect, useState, type ReactNode } from 'react'
 import { Alert, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
-import { botCopy, botModelRows, folderLabels, projectChoices, projectKey, projectPlace, scheduleDetail, scheduleFrequency, scheduleNextRunCaption, scheduleNextRunPending, sortSchedules } from '@vibeface/client/workspace/bot-settings.ts'
+import { botCopy, botModelRows, folderLabels, projectChoices, projectKey, projectPlace, providerModelPreference, providerReasoningEffort, scheduleDetail, scheduleFrequency, scheduleNextRunCaption, scheduleNextRunPending, sortSchedules } from '@vibeface/client/workspace/bot-settings.ts'
 import { contactCopy, quietScheduleRequest } from '@vibeface/client/chat/contact.ts'
-import { asProvider, messageOf, providerNames } from '@vibeface/client/lib/node.ts'
+import { asProvider, messageOf } from '@vibeface/client/lib/node.ts'
 import type { BotProject, BotRecord } from '@vibeface/client/workspace/types.ts'
 import { useAvatarPick } from '@vibeface/client/avatar/use-avatar-pick.ts'
 import { AvatarPicker } from '@/components/avatar-picker'
@@ -69,8 +69,8 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
       <SettingsRow icon={MessageSquareWarning} label="报告问题" href={{ pathname: '/report', params: { conversation: bot.conversation_id } }} /></SettingsGroup>
     {owner || models.length ? <SettingsGroup title="运行与模型">
       {owner ? <SettingsRow icon={Laptop} label="运行设备" description={[nodeName(owner, lookup), ownerNode && !ownerNode.online ? '离线' : null].filter(Boolean).join(' · ')} /> : null}
-      {models.length ? models.map(([provider, model]) => <SettingsRow key={provider} icon={providerIcons[provider]} label={`${providerNames[provider]} 模型偏好`} description={model || '设备默认'} />) : <SettingsRow icon={Cpu} label="模型"><Text className="text-muted">设备默认</Text></SettingsRow>}
-      {models.map(([provider]) => <SettingsRow key={`effort:${provider}`} icon={Cpu} label={`${providerNames[provider]} 推理强度`}><Text className="text-sm text-muted">{bot.reasoning_efforts?.[provider] ?? '设备默认'}</Text></SettingsRow>)}
+      {models.length ? models.map(([provider, model]) => <SettingsRow key={provider} icon={providerIcons[provider]} label={providerModelPreference(provider)} description={model || '设备默认'} />) : <SettingsRow icon={Cpu} label="模型"><Text className="text-muted">设备默认</Text></SettingsRow>}
+      {models.map(([provider]) => <SettingsRow key={`effort:${provider}`} icon={Cpu} label={providerReasoningEffort(provider)}><Text className="text-sm text-muted">{bot.reasoning_efforts?.[provider] ?? '设备默认'}</Text></SettingsRow>)}
     </SettingsGroup> : null}
     {empty ? <View className="flex-row items-center gap-2"><Icon as={Inbox} className="size-4 text-muted" /><Text className="text-sm text-muted">{botCopy.empty}</Text></View> : null}
     {bot.project || choices.length ? <Section icon={FolderOpen} title={folderLabels.project}>

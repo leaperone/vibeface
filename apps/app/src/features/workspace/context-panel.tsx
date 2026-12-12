@@ -7,9 +7,9 @@ import { cn } from "@/lib/utils"
 import { Link } from "@tanstack/react-router"
 import { runtimeLabel } from "@vibeface/client/chat/protocol.ts"
 import { messageOf,providerNames } from "@vibeface/client/lib/node.ts"
-import { changeTitle,formatWhen,scheduleFrequency } from "@vibeface/client/workspace/bot-settings.ts"
+import { changeTitle,formatWhen,scheduleFrequency,scheduleNextRunSuffix } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { contextCoverageLabels,contextIndexLabels,contextInvalidation,contextStageMissing,contextStages,memoryConflictEpochLine,memoryConflictLabel,memoryConflictRecordLine,memoryConflictRevisionLine,memoryContinueFromCurrent,memoryMissingCopy,memoryOrigins,nativeSessionObservation,nodeName,schedulerStatus,sessionConfigCarryoverCopy,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
+import { contextCopy,contextCoverageLabels,contextIndexLabels,contextInvalidation,contextStageMissing,contextStages,memoryConflictCountLabel,memoryConflictEpochLine,memoryConflictLabel,memoryConflictRecordLine,memoryConflictRevisionLine,memoryContinueFromCurrent,memoryControlCopy,memoryEntryMetaLine,memoryMissingCopy,memorySavedLabel,nativeSessionObservation,nodeName,remoteMemoryConflictLabel,schedulerStatus,sessionConfigCarryoverCopy,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
 import { memoryBase,memoryResultLabel,memorySaved,memorySyncConflictLabel,type MemoryControls } from "@vibeface/client/workspace/memory.ts"
 import { answerText,heldApproval } from "@vibeface/client/workspace/questions.ts"
 import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
@@ -57,7 +57,7 @@ export function ContextPanel({ bot, data, nodes, connected, onBack, memory }: Co
       <StatusPill tone="info" icon={MessagesSquare}>共享事实</StatusPill>
     </header>
     <HistoryControls key={`${workspace.generation}:${workspace.conversationId}`} workspace={workspace} />
-    {data.scheduler?.remote?.memory_conflicts?.length ? <Details label={`负责设备的记忆冲突 · ${data.scheduler.remote.memory_conflicts.length}`}>
+    {data.scheduler?.remote?.memory_conflicts?.length ? <Details label={remoteMemoryConflictLabel(data.scheduler.remote.memory_conflicts.length)}>
       <ul className="grid gap-2">{data.scheduler.remote.memory_conflicts.map((conflict) => <li key={conflict.history_id} className="grid gap-1"><p>{memoryConflictLabel(conflict.reason)}</p><p className="break-all text-sm">{memoryConflictRecordLine(conflict)}</p></li>)}</ul>
     </Details> : null}
     <section className="relative overflow-hidden rounded-panel border border-accent/15     p-4 " aria-label="上下文概览">
@@ -171,7 +171,7 @@ function AgentContinuity({ data, nodes, connected, memory }: { data: Conversatio
     ? { tone: "warning", icon: Unplug, label: "当前状态未知", detail: "连接中断或负责设备不可达，显示最近读取的记录。" }
     : scheduler
       ? { tone: "info", icon: openJobs.length ? Cpu : CircleCheck, label: openJobs.length === 1 ? schedulerStatus(openJobs[0].state).label : openJobs.length ? `${openJobs.length} 项后台工作未结束` : "状态已读取", detail: runtime ? runtimeLabel(runtime) : "当前快照尚未记录回合配置。" }
-      : { tone: "neutral", icon: CircleDashed, label: "后台工作状态未提供", detail: "Bot 身份和共享事实仍会保留。" }
+      : { tone: "neutral", icon: CircleDashed, label: contextCopy.backgroundWorkUnprovided, detail: "Bot 身份和共享事实仍会保留。" }
   const owner = data.conversation?.owner
   const ownerName = nodeName(owner ?? undefined, { nodes })
   const ownerLabel = remote?.owner
@@ -191,7 +191,7 @@ function AgentContinuity({ data, nodes, connected, memory }: { data: Conversatio
       <ol className="grid gap-2 sm:grid-cols-3" aria-label="长期 Agent 的上下文层次">
         <ContinuityLayer step="1" label="共享事实" detail={`${data.messages.length} 条消息 · ${data.works.length} 项工作`} tone="success" status="已保存" />
         <ContinuityLayer step="2" label="外部会话" detail={`${data.sessions.length} 条归属记录`} tone="info" status="外部归属" />
-        <ContinuityLayer step="3" label="Bot 自身会话" detail={nativeStatus.detail} tone={native?.resumable && !native.pending_generation ? 'info' : 'warning'} status={nativeStatus.label} />
+        <ContinuityLayer step="3" label={contextCopy.nativeSession} detail={nativeStatus.detail} tone={native?.resumable && !native.pending_generation ? 'info' : 'warning'} status={nativeStatus.label} />
       </ol>
       <div className="grid gap-2">
         <div className="flex flex-wrap items-center gap-2"><span className="font-medium">本轮上下文</span><StatusPill tone={unavailable ? 'warning' : stage?.tone ?? 'neutral'}>{unavailable ? '当前状态未知' : stage?.label ?? '未提供'}</StatusPill></div>
@@ -209,7 +209,7 @@ function AgentContinuity({ data, nodes, connected, memory }: { data: Conversatio
         <ul className="grid gap-2">{data.bot_settings.schedules.map((schedule) => <li key={schedule.schedule_id} className={cn("grid gap-1 rounded-control border bg-surface px-3 py-2", !schedule.enabled && "text-secondary")}>
           <div className="flex min-w-0 items-center gap-2"><span className="min-w-0 flex-1 truncate font-medium" title={schedule.name}>{schedule.name}</span><StatusPill tone={schedule.enabled ? "info" : "neutral"}>{schedule.enabled ? "启用" : "已暂停"}</StatusPill></div>
           <p className="line-clamp-2 whitespace-pre-wrap text-sm text-secondary">{schedule.prompt}</p>
-          <p className="text-sm text-secondary">{scheduleFrequency(schedule)}{schedule.next_run_at_ms === null ? " · 尚未安排下一次运行" : ` · 下次 ${formatWhen(schedule.next_run_at_ms)}`}</p>
+          <p className="text-sm text-secondary">{scheduleFrequency(schedule)}{scheduleNextRunSuffix(schedule.next_run_at_ms)}</p>
         </li>)}</ul>
       </Details> : <p className="text-sm text-secondary">暂无待执行定时任务</p>}
       <div className="flex min-w-0 flex-wrap items-center gap-2 rounded-control bg-surface-muted/45 px-3 py-2 text-sm">
@@ -224,7 +224,7 @@ function AgentContinuity({ data, nodes, connected, memory }: { data: Conversatio
 }
 
 function ContextDetails({ context }: { context: ContextProjection }) {
-  return <Details label="本轮上下文详情">
+  return <Details label={contextCopy.roundDetails}>
     <p>会话代次 {context.session_generation} · {contextStages[context.stage].label} · {providerLabel(context.provider)}</p>
     {context.invalidation_reason ? <p>{contextInvalidation(context.invalidation_reason)}，本代次使用新的上下文。</p> : null}
     <p>{sessionConfigCarryoverCopy(Boolean(context.session_status?.pending_generation))}</p>
@@ -268,7 +268,7 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
       <p className="text-sm text-secondary">最多 500 个字符。保存后由你维护，Bot 不会自动覆盖或恢复已删除的记忆。</p>
       {draft.result && !memorySaved(draft.result) ? <div className="grid gap-2 text-sm" role="status"><p>{draft.result.current?.text ?? memoryMissingCopy}</p><Button type="button" variant="secondary" className="justify-self-start" disabled={busy !== null} onClick={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); setConfirmDelete(false); clear(); setNotice("") }}>{memoryContinueFromCurrent}</Button></div> : null}
       <div className="flex flex-wrap gap-2">
-        <Button type="button" disabled={!memory?.writable || busy !== null || !draft.text.trim()} onClick={() => save(draft.text)}>{busy ? '正在查明结果…' : '保存记忆'}</Button>
+        <Button type="button" disabled={!memory?.writable || busy !== null || !draft.text.trim()} onClick={() => save(draft.text)}>{busy ? memoryControlCopy.resolving : memoryControlCopy.save}</Button>
         {draft.base.version !== null ? <Button type="button" variant="secondary" disabled={!memory?.writable || busy !== null} onClick={() => setConfirmDelete(true)}>删除记忆</Button> : null}
         <Button type="button" variant="ghost" disabled={busy !== null} onClick={() => { setDraft(null); setConfirmDelete(false); clear() }}>取消编辑</Button>
       </div>
@@ -276,15 +276,15 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
     </div> : null}
     {error ? <p role="alert" className="text-sm text-danger">{messageOf(error)} 草稿已保留，重试会先查明原操作结果。</p> : null}
     {notice ? <p role="status" className="text-sm">{notice}</p> : null}
-    {settings.memory.length ? <Details label={`查看已保存记忆 · ${settings.memory.length}`}>
+    {settings.memory.length ? <Details label={memorySavedLabel(settings.memory.length)}>
       <ul className="grid gap-2">{settings.memory.map((entry) => <li key={entry.memory_id} className="grid gap-2 rounded-control border bg-surface px-3 py-2">
         <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{entry.text}</p>
-        <p className="text-sm text-secondary">{memoryOrigins[entry.metadata.origin]} · {entry.metadata.user_controlled ? '由你维护，受保护' : 'Bot 可更新'} · {entry.metadata.essential ? '优先带入上下文' : '按需读取'}</p>
+        <p className="text-sm text-secondary">{memoryEntryMetaLine(entry.metadata)}</p>
         <Details label="记忆版本"><p className="break-all font-mono text-sm">数据版本 {entry.metadata.epoch} · 维护版本 {entry.metadata.control_revision} · {entry.metadata.revision}</p><p className="break-all font-mono text-sm">来源事件 {entry.metadata.source_event_hash}</p></Details>
-        <Button type="button" variant="secondary" className="justify-self-start" disabled={!memory?.writable || busy !== null || draft !== null} onClick={() => start(entry)}>{entry.metadata.user_controlled ? '编辑记忆' : '编辑并接管'}</Button>
+        <Button type="button" variant="secondary" className="justify-self-start" disabled={!memory?.writable || busy !== null || draft !== null} onClick={() => start(entry)}>{entry.metadata.user_controlled ? memoryControlCopy.edit : memoryControlCopy.takeOver}</Button>
       </li>)}</ul>
     </Details> : <p className="text-sm text-secondary">暂无已保存记忆</p>}
-    {settings.memory_conflicts?.length ? <Details label={`查看记忆冲突 · ${settings.memory_conflicts.length}`}>
+    {settings.memory_conflicts?.length ? <Details label={memoryConflictCountLabel(settings.memory_conflicts.length)}>
       <ul className="grid gap-2">{settings.memory_conflicts.map((conflict) => <li key={conflict.history_id} className="grid gap-1"><p>{memoryConflictLabel(conflict.reason)}</p><p className="break-all font-mono text-sm">{memoryConflictEpochLine(conflict)}</p><p className="break-all font-mono text-sm">{memoryConflictRevisionLine(conflict)}</p></li>)}</ul>
     </Details> : null}
     <Details label={`查看同步冲突 · ${settings.memory_sync_conflicts.items.length}${settings.memory_sync_conflicts.has_more ? '+' : ''}`}>

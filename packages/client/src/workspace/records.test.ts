@@ -4,7 +4,7 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
-import { activityCopy, confirmText, contextStageMissing, conversationCopy, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryMissingCopy, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workStopLabel } from "./labels.ts"
+import { activityCopy, collaborationCopy, confirmText, contextCopy, contextStageMissing, conversationCopy, memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memorySavedLabel, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, remoteMemoryConflictLabel, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workStopLabel } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { answeredLimit, knownWorksLimit, mergeConversation, mergeWorkspaceState, pruneAnswered, pruneDismissedQuestions, pruneSettledAnswered, recordAnswered, rememberBounded, workspaceStateLimits } from "./records.ts"
@@ -488,6 +488,8 @@ test('work, conversation and memory leftover copy stay canonical', () => {
   assert.equal(workCopy.checkBeforeContinue, '先让 Bot 查结果，再继续。')
   assert.equal(workCopy.cannotSupplement, '这个工作当前不能接收补充。')
   assert.equal(workCopy.unknownRecent, '当前状态未知，显示最近记录')
+  assert.equal(workCopy.offlineUnknown, '工作状态未知，连接后再读取')
+  assert.equal(workCopy.planSummary(3), '最近步骤摘要 · 3')
   assert.equal(workStopLabel(0), '停止任务')
   assert.equal(workStopLabel(2), '一起停止 3 个任务')
   assert.deepEqual(workComposerCopy('continue', ''), { label: '补充给 这个工作', send: '补充这个工作' })
@@ -514,6 +516,19 @@ test('session carryover and memory conflict copy stay canonical', () => {
   assert.equal(memoryConflictRecordLine(conflict), '记忆 m1 · 预期 尚无版本 · 当前 r2')
   assert.equal(memoryConflictEpochLine(conflict), '记忆 m1 · 数据版本 1 / 2')
   assert.equal(memoryConflictRevisionLine({ expected_revision: 'r1', actual_revision: '' }), '预期 r1 · 当前 已移除')
+  assert.equal(memoryControlCopy.resolving, '正在查明结果…')
+  assert.equal(memoryControlCopy.save, '保存记忆')
+  assert.equal(memorySavedLabel(1), '查看已保存记忆 · 1')
+  assert.equal(memoryConflictCountLabel(2), '查看记忆冲突 · 2')
+  assert.equal(remoteMemoryConflictLabel(3), '负责设备的记忆冲突 · 3')
+  assert.equal(memoryEntryMetaLine({ origin: 'user', user_controlled: true, essential: true }), '你记录 · 由你维护，受保护 · 优先带入上下文')
+  assert.equal(memoryEntryMetaLine({ origin: 'agent', user_controlled: false, essential: false }), 'Bot 记录 · Bot 可更新 · 按需读取')
+  assert.equal(contextCopy.nativeSession, 'Bot 自身会话')
+  assert.equal(contextCopy.roundDetails, '本轮上下文详情')
+  assert.equal(contextCopy.backgroundWorkUnprovided, '后台工作状态未提供')
+  assert.equal(collaborationCopy.externalSessions, 'Bot 关注的外部会话')
+  assert.equal(collaborationCopy.botMessages, 'Bot 协作消息')
+  assert.equal(collaborationCopy.backgroundHistory(1), '后台工作历史 · 1')
 })
 
 

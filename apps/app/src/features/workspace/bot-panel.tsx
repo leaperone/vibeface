@@ -11,8 +11,8 @@ import { webPlatform } from '@/lib/platform'
 import { Link,useNavigate } from "@tanstack/react-router"
 import { useAvatarPick } from "@vibeface/client/avatar/use-avatar-pick.ts"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
-import { asProvider,messageOf,providerNames } from "@vibeface/client/lib/node.ts"
-import { botCopy,botModelRows,folderLabels,formatWhen,projectChoices,projectKey,projectPlace,scheduleDetail,scheduleFrequency,scheduleNextRunCaption,scheduleNextRunPending,sortSchedules } from "@vibeface/client/workspace/bot-settings.ts"
+import { asProvider,messageOf } from "@vibeface/client/lib/node.ts"
+import { botCopy,botModelRows,folderLabels,formatWhen,projectChoices,projectKey,projectPlace,providerModelPreference,providerReasoningEffort,scheduleDetail,scheduleFrequency,scheduleNextRunCaption,scheduleNextRunPending,sortSchedules } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { contactCopy,quietScheduleRequest } from '@vibeface/client/chat/contact.ts'
 import { notificationPreferences,watchNotificationPreferences } from '@vibeface/client/workspace/system-notifications.ts'
@@ -134,10 +134,10 @@ export function BotPanelButton() {
             {bot.project || choices.length ? <SettingsRow icon={FolderOpen} label={folderLabels.project}>
               {workspace.writable && choices.length ? <Select label={folderLabels.project} className="max-w-48" value={"arc:" + projectNow} onValueChange={selected => { const value = selected.slice(4);  moveProject(value)  }} options={[{ value: "arc:", label: "不选" }, ...(bot.project && !choices.some((item) => item.key === projectNow) ? [{ value: "arc:" + projectNow, label: projectLabel }] : []), ...choices.map((item) => ({ value: "arc:" + item.key, label: item.label }))]} /> : <span className="max-w-48 truncate" title={bot.project?.cwd}>{projectLabel}</span>}
             </SettingsRow> : null}
-            {models.length ? models.map(([provider, model]) => <SettingsRow key={provider} icon={providerIcons[provider]} label={`${providerNames[provider]} 模型偏好`}>
+            {models.length ? models.map(([provider, model]) => <SettingsRow key={provider} icon={providerIcons[provider]} label={providerModelPreference(provider)}>
               {model ? <span className="max-w-48 truncate font-mono" title={model}>{model}</span> : <span>设备默认</span>}
             </SettingsRow>) : <SettingsRow icon={Cpu} label="模型"><span>设备默认</span></SettingsRow>}
-            {models.map(([provider]) => <SettingsRow key={`effort:${provider}`} icon={Cpu} label={`${providerNames[provider]} 推理强度`}><span>{bot.reasoning_efforts?.[provider] ?? "设备默认"}</span></SettingsRow>)}
+            {models.map(([provider]) => <SettingsRow key={`effort:${provider}`} icon={Cpu} label={providerReasoningEffort(provider)}><span>{bot.reasoning_efforts?.[provider] ?? "设备默认"}</span></SettingsRow>)}
             <SettingsRow icon={terms.primaryBot.icon} label={terms.primaryBot.label} description={botCopy.primaryHint}>
               {workspace.primary === bot.conversation_id ? <span className="inline-flex items-center gap-1 text-foreground"><Check aria-hidden="true" className="size-4 text-accent-strong" />是</span>
                 : <ActionButton disabled={!workspace.writable} action={() => workspace.makePrimary(bot.conversation_id)}>设为主 Bot</ActionButton>}

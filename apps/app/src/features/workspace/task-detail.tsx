@@ -165,7 +165,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
       {modal ? null : <span className="shrink-0 text-sm text-secondary">{elapsed}</span>}
       <RoutedAction variant="ghost" size="md" className="max-md:hidden" {...leave} aria-label="关闭" title="关闭"><X aria-hidden="true" /></RoutedAction>
     </header>
-    {!work ? <div className="grid gap-3 p-4"><EmptyState icon={ListChecks} title={!bot ? '找不到这个 Bot' : !workspace.connectionOnline ? '工作状态未知，连接后再读取' : readFailure ? '未能读取这个工作' : '正在读取工作'} /><InlineError error={readFailure} />{bot ? <Button type="button" variant="secondary" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取</Button> : null}</div> : <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-4">
+    {!work ? <div className="grid gap-3 p-4"><EmptyState icon={ListChecks} title={!bot ? '找不到这个 Bot' : !workspace.connectionOnline ? workCopy.offlineUnknown : readFailure ? '未能读取这个工作' : '正在读取工作'} /><InlineError error={readFailure} />{bot ? <Button type="button" variant="secondary" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取</Button> : null}</div> : <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-4">
       {bot ? <Link to="/b/$botId" params={{ botId }} className="flex min-h-11 w-fit items-center gap-1.5 rounded-control text-sm font-medium underline-offset-4 hover:underline"><Bot aria-hidden="true" className="size-4" /><span className="sr-only">所属 Bot </span>{bot.name}</Link> : null}
       <div className="grid gap-1"><p className="text-sm text-secondary">来源：共享历史中的工作记录。完整执行历史未提供。</p><Button type="button" variant="ghost" size="sm" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取工作</Button></div>
       {recordsNotice ? <p role="status" className="text-sm text-warning">{recordsNotice}</p> : null}
@@ -197,7 +197,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
         </> : <p>执行设备尚未提供这个任务的协调回合观察。</p>}
         <p className="text-sm text-secondary">这里显示 Bot 的准备和排队情况，任务结果仍以上面的共享记录为准。</p>
       </Details> : null}
-      {plan ? <Details label={`最近步骤摘要 · ${plan.length}`} open={taskActive(state)}><SummarySteps steps={plan} /></Details> : null}
+      {plan ? <Details label={workCopy.planSummary(plan.length)} open={taskActive(state)}><SummarySteps steps={plan} /></Details> : null}
       {taskActive(state) && (progressText || !plan && work.summary) ? <Details label="详细进展"><p className="max-h-[50dvh] overflow-auto whitespace-pre-wrap break-words text-sm">{progressText || work.summary || ""}</p></Details> : null}
       {loaded?.subagents.length ? <Details label={`Claude 子代理 · ${loaded.subagents.length}`}><div className="grid gap-4">{loaded.subagents.map(({ attempt_id, progress }) => <section key={`${attempt_id}:${progress.parent_tool_use_id}`} className="grid gap-1 break-words text-sm">
         <h3 className="font-medium">{taskLabel(progress.status)}</h3>
