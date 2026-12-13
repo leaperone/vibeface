@@ -7,7 +7,7 @@ import { useCallback, useRef, useState, type ReactNode } from 'react'
 import { View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
-import { formatWhen, scheduleFrequency, scheduleNextRunSuffix } from '@vibeface/client/workspace/bot-settings.ts'
+import { botCopy, formatWhen, scheduleFrequency, scheduleNextRunSuffix } from '@vibeface/client/workspace/bot-settings.ts'
 import { collaborationCopy, contextCopy, contextCoverageLabels, contextIndexLabels, contextInvalidation, contextStageMissing, contextStages, memoryConflictLabel, memoryConflictRecordLine, externalSessionLabels, externalSessionStatus, nativeSessionObservation, nodeName, queueHoldLabels, recentRecordsNotice, remoteMemoryConflictLabel, schedulerStatus, sessionConfigCarryoverCopy, shownState, staleTaskLabel, taskLabel, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer } from '@vibeface/client/workspace/questions.ts'
@@ -46,7 +46,7 @@ export default function BotContext() {
   const data = shared && bot && shared.conversationId === bot.conversation_id && shared.data?.conversation?.conversation_id === bot.conversation_id ? shared.data : null
   const readError = error?.generation === shared?.generation && error?.botId === botId ? error.text : null
   if (!shared || !bot || !data) return <><Stack.Screen options={{ title: '上下文和协作' }} /><EmptyState icon={MessagesSquare}
-    title={readError ?? (!shared || !shared.connectionOnline ? '上下文状态未知，连接后再读取' : !shared.synced ? '正在读取上下文' : !bot ? '找不到这个 Bot' : '正在读取这个 Bot 的上下文')}
+    title={readError ?? (!shared || !shared.connectionOnline ? '上下文状态未知，连接后再读取' : !shared.synced ? '正在读取上下文' : !bot ? botCopy.notFound : '正在读取这个 Bot 的上下文')}
     action={shared?.connectionOnline && bot ? <Button variant="secondary" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button> : undefined} className="flex-1 justify-center" /></>
   const recordsNotice = recentRecordsNotice(shared.connectionOnline, shared.synced)
   return <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-5 p-4 pb-10">

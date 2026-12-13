@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { awaitsDevice, botReach, botCanSend, canRetryJob, inputEventBody, inputTargetKey, inputTaskCommand, inputIntentLabel, inputIntents, runtimeLabel, canSend, composerHint, isQueuedReceipt, isSubmitKey, prepareSend, starterExamples, promptIntent, quoteMissing, quotePreview, replyStatusLabel, retryText, reachDevice, speakerName } from './protocol.ts'
+import { awaitsDevice, botReach, botCanSend, botReachCopy, canRetryJob, copyMessageId, inputEventBody, inputTargetKey, inputTaskCommand, inputIntentLabel, inputIntents, runtimeLabel, canSend, composerHint, isQueuedReceipt, isSubmitKey, prepareSend, starterExamples, promptIntent, quoteMissing, quotePreview, replyStatusLabel, retryText, reachDevice, speakerName } from './protocol.ts'
 import type { ManagerJob, TurnRuntime } from '../workspace/types.ts'
 import { parseInputReceipt, parseMessageRequest, parseNodes, parsePendingMessage, parseTurnRuntime, parseWorkspaceCommand, parseWorkspaceCommandNotSaved, parseWorkspaceHistory, parseWorkspaceState, record } from '../workspace/model.ts'
 import { enqueue, type OutboxItem, type OutboxRecord } from '../lib/outbox.ts'
@@ -57,7 +57,9 @@ test('chat rereads readiness only while a device that could reply is not ready y
   assert.equal(composerHint({ ...ready, bot: 'unverified' }), '', 'an unverified provider can be tried')
   assert.equal(awaitsDevice('unverified'), false, 'unknown authentication is not a pending launch')
   assert.equal(botReach([node(true, 'needs_setup'), node(true, 'starting')]), 'starting', 'a bot coming up is not a device to set up')
-  assert.equal(composerHint({ ...ready, bot: 'starting' }), 'Bot 正在启动')
+  assert.equal(composerHint({ ...ready, bot: 'starting' }), botReachCopy.starting)
+  assert.equal(botReachCopy.cannotReply, 'Bot 还不能回复')
+  assert.equal(botReachCopy.setup, '设置运行 Bot 的设备')
   assert.equal(botReach([node(false, 'needs_setup')]), 'offline')
   assert.equal(botReach([node(false, 'needs_setup'), node(true, 'needs_setup'), node(true, 'ready')]), 'ready')
   assert.equal(reachDevice([{ ...node(true, 'needs_setup'), device_id: 'setup' }, node(true, null)], 'needs_setup'), 'setup')
@@ -278,6 +280,7 @@ test('a quote names this person, another bot, or the conversation bot, and says 
   assert.equal(speakerName('assistant', undefined, 'Guide'), 'Guide')
   assert.equal(speakerName('assistant', undefined, undefined), 'Bot')
   assert.equal(quoteMissing, '原消息不在已加载的记录里')
+  assert.equal(copyMessageId, '复制消息 ID')
 })
 
 test('untyped message, queued input and history boundaries require explicit report_results booleans', () => {

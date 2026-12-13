@@ -7,6 +7,7 @@ import { ConnectionMenu } from '@/components/connection-pill'
 import { ScreenFaces } from '@/components/bot-face'
 import { EmptyState } from '@/components/kit'
 import { useWorkspace } from '@/data/context'
+import { homeEmptyCopy } from '@vibeface/client/workspace/home.ts'
 import { HomeList, NewBotButton } from '@/features/home/list'
 import { useWide } from '@/lib/layout'
 
@@ -27,7 +28,7 @@ export default function Home() {
   const insets = useSafeAreaInsets()
   if (wide) return <>
     <Stack.Screen options={{ headerShown: false }} />
-    <EmptyState icon={MessageSquare} title="选一个 Bot 开始聊天" className="flex-1 justify-center" />
+    <EmptyState icon={MessageSquare} title={homeEmptyCopy.pickBot} className="flex-1 justify-center" />
   </>
   return <>
     <Stack.Screen options={{

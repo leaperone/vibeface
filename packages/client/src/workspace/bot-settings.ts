@@ -16,6 +16,8 @@ export const folderLabels = { project: "项目文件夹", botRun: "Bot 运行目
 /** What a bot's own page says, the same on the web and the phone. `skills`: a bot with no list of its own uses them all. */
 export const botCopy = {
   notFound: "找不到这个 Bot",
+  instructionsTitle: "职责与合作约定",
+  adjustInstructions: "调整合作约定",
   primaryHint: "接手没有 Bot 负责的会话",
   /** The chat is kept but no longer listed; deleting the primary bot names the bot that takes its place. */
   deleteHint: (successor: string | null) => successor ? `「${successor}」接任主 Bot` : "停止回复，聊天不再显示",

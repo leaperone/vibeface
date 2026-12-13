@@ -245,6 +245,7 @@ export const activityCopy = {
   reconcilingTitle: "这次回复的结果待确认",
   refresh: "再查一次",
   editDeferred: "编辑稍后输入",
+  supplementNote: "补充说明（可选）",
 } as const
 
 export const memoryMissingCopy = "当前记忆已删除或这台设备尚无记录。"
@@ -291,6 +292,17 @@ export const followUpCopy: Record<FollowUp, { action: string; ask: (title: strin
   check: { action: "让 Bot 查结果", ask: (title) => `看看「${title}」做完了没有，先不要重做` },
   resume: { action: "让 Bot 接着做", ask: (title) => `接着做「${title}」` },
   retry: { action: "让 Bot 再试", ask: (title) => `再试一次「${title}」` },
+}
+/** Follow-up button when the result is known: continue the parent task, resume a stop as a new task, or redo. */
+export const followUpActionCopy = {
+  continueTask: "继续所属任务",
+  resumeAsNew: "新任务继续",
+  retryAsNew: "新任务重做",
+} as const
+export function workFollowUpActionLabel(input: { unknown: boolean; next: FollowUp; hasTaskTarget: boolean; state: string }): string {
+  if (input.unknown) return followUpCopy[input.next].action
+  if (input.hasTaskTarget) return followUpActionCopy.continueTask
+  return input.state === "interrupted" ? followUpActionCopy.resumeAsNew : followUpActionCopy.retryAsNew
 }
 /** An unknown outcome may have done its writes, so the bot checks it rather than running it again; a stopped task goes on. */
 export const followUp = (state: string, unknown: boolean): FollowUp => unknown ? "check" : state === "interrupted" ? "resume" : "retry"

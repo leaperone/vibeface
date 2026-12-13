@@ -123,12 +123,14 @@ export function webhookTestResult(data: { ok?: boolean; status?: number | null; 
  * A task's own failure: its agent's words are not a page request, so advice to refresh the page would mislead.
  * Unknown text keeps its first line under the message, since trying again may not help and the cause is the clue.
  */
+export const taskFailureFallback = '这个任务没有成功。'
+
 export function taskError(raw: string): string {
   if (chinese.test(raw)) return raw
   const known = patterns.find(([pattern]) => pattern !== malformed && pattern.test(raw))?.[1]
   if (known) return known
   const line = raw.trim().split('\n')[0].trim()
-  return line ? `这个任务没有成功。\n${line.length > 80 ? `${line.slice(0, 80)}…` : line}` : '这个任务没有成功。'
+  return line ? `${taskFailureFallback}\n${line.length > 80 ? `${line.slice(0, 80)}…` : line}` : taskFailureFallback
 }
 
 /** Why an execution failed, as the Node names it; its original text stays in 技术详情. */

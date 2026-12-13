@@ -5,7 +5,7 @@ import { PendingSection } from '@/features/workspace/pending-section'
 import { useIsMobile } from '@/lib/hooks/use-mobile'
 import { createFileRoute,Navigate } from '@tanstack/react-router'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { homeBot } from '@vibeface/client/workspace/home.ts'
+import { homeBot, homeEmptyCopy } from '@vibeface/client/workspace/home.ts'
 import { waitingItems } from '@vibeface/client/workspace/inbox.ts'
 import { MessageSquare } from 'lucide-react'
 import { useState } from 'react'
@@ -29,5 +29,5 @@ function Home() {
   const bot = homeBot({ narrow: narrow || stay !== false, conversation, bots: workspace.bots, current: workspace.conversationId })
   if (bot) return work ? <Navigate to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work }} search={message ? { message } : {}} replace /> : <Navigate to="/b/$botId" params={{ botId: bot.bot_id }} search={{ ...(routine ? { routine } : {}), ...(message ? { message } : {}), ...(notification ? { notification } : {}) }} replace />
   if (narrow || stay === false) return <ConversationList />
-  return <div className="mx-auto grid w-full max-w-(--page-width) gap-6">{items.length ? <PendingSection /> : stay ? <EmptyState icon={MessageSquare} title="选一个 Bot 开始聊天" /> : null}</div>
+  return <div className="mx-auto grid w-full max-w-(--page-width) gap-6">{items.length ? <PendingSection /> : stay ? <EmptyState icon={MessageSquare} title={homeEmptyCopy.pickBot} /> : null}</div>
 }

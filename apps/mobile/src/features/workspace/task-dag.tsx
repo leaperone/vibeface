@@ -1,7 +1,7 @@
 import { Link } from 'expo-router'
 import { memo, useMemo } from 'react'
 import { Pressable, View } from 'react-native'
-import { buildTaskDag, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
+import { buildTaskDag, taskDagDefaultTitle, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
 import type { WorkspaceTask } from '@vibeface/client/workspace/types.ts'
 import { Progress } from '@/components/arc/progress'
 import { Card } from '@/components/arc/surface'
@@ -38,7 +38,7 @@ export const TaskDagSummary = memo(function TaskDagSummary({
   tasks,
   rootTaskId,
   activeTaskId,
-  title = '任务协作进度',
+  title = taskDagDefaultTitle,
 }: {
   tasks: readonly WorkspaceTask[]
   rootTaskId?: string

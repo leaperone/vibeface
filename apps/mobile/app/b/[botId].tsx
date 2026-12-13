@@ -9,13 +9,13 @@ import { KeyboardChatScrollView, KeyboardStickyView, useReanimatedKeyboardAnimat
 import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'
 import { useSafeAreaFrame, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useCSSVariable } from 'uniwind'
-import { awaitsDevice, botReach, botCanSend, composerHint, inputTargetKey, inputIntentLabel, promptIntent, quotePreview, replyUnsettled, starterExamples, reachDevice, type QuotePreview } from '@vibeface/client/chat/protocol.ts'
+import { awaitsDevice, botReach, botCanSend, botReachCopy, composerHint, inputTargetKey, inputIntentLabel, promptIntent, quotePreview, replyUnsettled, starterExamples, reachDevice, type QuotePreview } from '@vibeface/client/chat/protocol.ts'
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { heldMessages, mergedOutcomes, messageTimes, sameReplyText } from '@vibeface/client/chat/timeline.ts'
 import { besideStream, emptyHandoffs, presenceOwnRow, replyDuration, type HandoffSummary } from '@vibeface/client/chat/presence.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
-import { cooperationExamples, useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
+import { cooperationExamples, createdWelcomeLine, firstCooperationCopy, useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { canRememberMessage } from '@vibeface/client/workspace/memory.ts'
 import { setUpOnManager } from '@vibeface/client/identity/copy.ts'
@@ -170,12 +170,12 @@ function FirstCooperation({ draft, project, canRun, onSkip }: { draft: ChatDraft
   const { text, files } = useDraftView(draft)
   const choose = (example: string) => { if (text.trim() || files.length) return; draft.changeText(example); onSkip() }
   return <View className="w-full gap-3">
-    <Text className="text-sm text-muted">选择只填入可编辑草稿，由你发送；不会启动任务或增加权限。</Text>
-    <Text role="heading" className="font-medium">先帮我做一件事</Text>
+    <Text className="text-sm text-muted">{firstCooperationCopy.draftHint}</Text>
+    <Text role="heading" className="font-medium">{firstCooperationCopy.firstAsk}</Text>
     <View className="flex-row flex-wrap gap-2">{starterExamples({ project, attachments: files.length > 0, canRun }).map(example => <Button key={example} variant="secondary" disabled={Boolean(text.trim() || files.length)} onPress={() => choose(example)}><Text className="min-w-0 shrink">{example}</Text></Button>)}</View>
-    <Text role="heading" className="font-medium">合作约定 · 可选</Text>
+    <Text role="heading" className="font-medium">{firstCooperationCopy.agreement} · {firstCooperationCopy.optional}</Text>
     <View className="flex-row flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} variant="secondary" disabled={Boolean(text.trim() || files.length)} onPress={() => choose(botCopy.saveInstructions(example.text))}><Text>{example.label}</Text></Button>)}</View>
-    <Button variant="ghost" className="self-start" onPress={onSkip}><Text>跳过，直接聊天</Text></Button>
+    <Button variant="ghost" className="self-start" onPress={onSkip}><Text>{firstCooperationCopy.skip}</Text></Button>
   </View>
 }
 
@@ -497,13 +497,13 @@ export default function ChatScreen() {
             <Icon as={Star} className="size-3.5 fill-muted text-muted" /><Text className="text-sm text-muted">主 Bot</Text>
           </View> : null}
         </View>
-        {!chat ? <View accessibilityLiveRegion="polite" className="items-center gap-2"><Text className="text-center text-muted">{live?.conversationLoading ? '正在读取聊天记录…' : live?.conversationError ? '没读到聊天记录' : offline ? '连上后可读取' : '正在连接聊天记录…'}</Text>{live && !live.conversationLoading ? <Button variant="secondary" onPress={() => void live.refreshConversation().catch((cause) => setSendError(messageOf(cause)))}><Text>重新读取</Text></Button> : null}</View> : botCanSend(reach) ? welcome.show ? null : <Starters draft={draft} project={Boolean(bot.project)} canRun={botCanSend(reach)} /> : starting ? <View role="status" className="flex-row items-center gap-1.5"><Icon as={LoaderCircle} className="text-muted" /><Text className="text-muted">Bot 正在启动</Text></View> : <>
-          <View className="flex-row items-center gap-1.5"><Icon as={MessageSquareOff} className="text-muted" /><Text className="text-muted">Bot 还不能回复</Text></View>
+        {!chat ? <View accessibilityLiveRegion="polite" className="items-center gap-2"><Text className="text-center text-muted">{live?.conversationLoading ? '正在读取聊天记录…' : live?.conversationError ? '没读到聊天记录' : offline ? '连上后可读取' : '正在连接聊天记录…'}</Text>{live && !live.conversationLoading ? <Button variant="secondary" onPress={() => void live.refreshConversation().catch((cause) => setSendError(messageOf(cause)))}><Text>重新读取</Text></Button> : null}</View> : botCanSend(reach) ? welcome.show ? null : <Starters draft={draft} project={Boolean(bot.project)} canRun={botCanSend(reach)} /> : starting ? <View role="status" className="flex-row items-center gap-1.5"><Icon as={LoaderCircle} className="text-muted" /><Text className="text-muted">{botReachCopy.starting}</Text></View> : <>
+          <View className="flex-row items-center gap-1.5"><Icon as={MessageSquareOff} className="text-muted" /><Text className="text-muted">{botReachCopy.cannotReply}</Text></View>
           {reach === 'offline' || canSetUp ? <Link href={setupHref} asChild>
-            <Button><Icon as={Bot} /><Text>{reach === 'offline' ? '查看设备' : '设置运行 Bot 的设备'}</Text></Button>
+            <Button><Icon as={Bot} /><Text>{reach === 'offline' ? botReachCopy.viewDevice : botReachCopy.setup}</Text></Button>
           </Link> : <View className="flex-row items-center gap-1.5"><Icon as={Crown} className="size-4 text-muted" /><Text className="text-sm text-muted">{setUpOnManager(workspace.members.filter((member) => member.admin).map((member) => member.name))}</Text></View>}
         </>}
-        {welcome.show ? <View className="w-full gap-3"><Text className="text-sm text-muted">Bot 已创建 · {!offline && botCanSend(reach) ? '执行设备已就绪' : '执行设备待就绪'} · 首条回复尚未收到</Text><FirstCooperation draft={draft} project={Boolean(bot.project)} canRun={botCanSend(reach)} onSkip={welcome.dismiss} /></View> : null}
+        {welcome.show ? <View className="w-full gap-3"><Text className="text-sm text-muted">{createdWelcomeLine(!offline && botCanSend(reach))}</Text><FirstCooperation draft={draft} project={Boolean(bot.project)} canRun={botCanSend(reach)} onSkip={welcome.dismiss} /></View> : null}
       </ScrollView>
     </Animated.View>}
     <RecoveryAlert top={header} />

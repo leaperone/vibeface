@@ -1,6 +1,6 @@
 import { InlineError } from '@/components/arc/product-kit'
 import type { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { historyLabels } from '@vibeface/client/workspace/history.ts'
+import { historyLabels, historyUnreadSectionsLabel } from '@vibeface/client/workspace/history.ts'
 import { historySections } from '@vibeface/client/workspace/model.ts'
 import type { HistorySection } from '@vibeface/client/workspace/types.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -20,7 +20,7 @@ export function HistoryControls({ workspace, sections = historySections }: { wor
   }, [workspace.generation, workspace.conversationId])
   const missing = sections.filter((section) => workspace.data && !workspace.data.history[section].complete)
   if (!missing.length) return null
-  return <div className="grid gap-2" aria-label="尚未读取的记录">
+  return <div className="grid gap-2" aria-label={historyUnreadSectionsLabel}>
     <div className="flex flex-wrap gap-2">{missing.map((section) => workspace.historyLoading.has(section)
       ? <Button key={section} type="button" variant="secondary" size="sm" onClick={() => workspace.cancelHistory(section)}>取消读取{historyLabels[section]}</Button>
       : <Button key={section} type="button" variant="secondary" size="sm" disabled={!workspace.connectionOnline} onClick={() => { setError(null); void workspace.loadHistory(section).catch(setError) }}>读取更多{historyLabels[section]}</Button>)}</div>

@@ -16,6 +16,9 @@ export function homeBot({ narrow, conversation, bots, current }: Home): BotRecor
   return bots.find((bot) => bot.conversation_id === current) ?? bots[0] ?? null
 }
 
+/** Empty home pane when a wide screen has the list beside it and no bot is open. */
+export const homeEmptyCopy = { pickBot: "选一个 Bot 开始聊天" } as const
+
 /** A connect attempt has failed and the next one has not got through yet, so a stopped Node never looks like an endless load. */
 export function unreachable(link: Link): boolean {
   return link.kind === "offline" || (link.kind === "connecting" && link.attempt > 0)
