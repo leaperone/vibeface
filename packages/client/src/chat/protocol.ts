@@ -43,6 +43,13 @@ export function botReach(nodes: NodeInfo[]): BotReach {
   return nodes.some((node) => !node.revoked && !node.online && node.capabilities?.manager) ? 'offline' : 'none'
 }
 export const botCanSend = (reach: BotReach) => reach === 'ready' || reach === 'unverified'
+/** Empty-chat reach copy, the same on web and mobile. `composerHint` uses `starting`. */
+export const botReachCopy = {
+  starting: 'Bot 正在启动',
+  cannotReply: 'Bot 还不能回复',
+  setup: '设置运行 Bot 的设备',
+  viewDevice: '查看设备',
+} as const
 
 export const canRetryJob = (job: ManagerJob) => job.retryable === true && job.runtime?.execution === 'not_started' && !job.pending_check && job.state === 'failed'
 /** A reply whose outcome is unknown or still being checked may have done its work: it is checked, never retried. */
@@ -65,7 +72,7 @@ export function reachDevice(nodes: NodeInfo[], reach: BotReach): string | undefi
 export const awaitsDevice = (reach: BotReach) => reach === 'starting' || reach === 'offline' || reach === 'needs_setup'
 export function composerHint(input: Omit<SendGate, 'busy'> & { bot: BotReach }): string {
   if (!input.hasConversation) return ''
-  if (input.bot === 'starting') return 'Bot 正在启动'
+  if (input.bot === 'starting') return botReachCopy.starting
   if (input.bot === 'offline') return '能运行 Bot 的设备离线了'
   if (input.bot === 'needs_setup') return '运行 Bot 的设备需设置'
   if (input.bot === 'none') return '还没设置运行 Bot 的设备'
@@ -188,6 +195,8 @@ export const heldByNetwork = (message: { state?: string }) => message.state !== 
 export const quoteLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 /** What a quote shows when the original is not among the loaded messages. */
 export const quoteMissing = '原消息不在已加载的记录里'
+/** Copy the network-held message id from the message menu. */
+export const copyMessageId = '复制消息 ID'
 /** Who a quote names: this person, another bot, or the conversation's bot. */
 export function speakerName(role: string | undefined, sender: TranscriptMessage['sender'] | undefined, botName: string | undefined) {
   return role === 'user' ? '你' : role === 'bot' ? sender?.name ?? '另一个 Bot' : botName ?? 'Bot'

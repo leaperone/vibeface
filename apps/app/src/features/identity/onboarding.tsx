@@ -3,7 +3,7 @@ import { AiSettings } from "@/features/devices/ai-settings"
 import { useNavigate } from "@tanstack/react-router"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { parseNodeSettings } from "@vibeface/client/lib/node.ts"
-import { folderLabels,pendingBotCopy,projectChoices } from "@vibeface/client/workspace/bot-settings.ts"
+import { botCopy,folderLabels,pendingBotCopy,projectChoices } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { botReadiness } from "@vibeface/client/workspace/model.ts"
 import type { PendingBot } from "@vibeface/client/workspace/types.ts"
@@ -64,7 +64,7 @@ export function Onboarding({ networkId, step }: { networkId: string; step: 4 | 5
       <form className="grid gap-4" noValidate onSubmit={(event) => { event.preventDefault(); if (busy) return; if (pending || name.trim()) void create(); else { setNameError("还没填名称"); nameInput.current?.focus() } }}>
         {/* Held read-only, not disabled, while sending: a field or button that disables under focus drops it to the page. */}
         <div className="grid gap-1.5 text-sm font-medium"><Input label="名称" ref={nameInput} error={nameError} required maxLength={512} value={name} readOnly={Boolean(pending) || busy} aria-describedby={pending ? "bot-create-pending" : undefined} onChange={(event) => { setName(event.target.value); setNameError("") }} /></div>
-        <div className="grid gap-2"><Textarea label="职责与合作约定" description="可选；创建只保存定义，不启动模型或授予权限" maxLength={8192} value={instructions} readOnly={Boolean(pending) || busy} onChange={event => setInstructions(event.target.value)} placeholder="例如：帮我跟进项目，需要我选择时再问。" /><div className="flex flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} type="button" variant="secondary" size="sm" disabled={Boolean(pending) || busy} onClick={() => setInstructions(current => `${current.trim()}${current.trim() ? '\n\n' : ''}${example.text}`)}>{example.label}</Button>)}</div></div>
+        <div className="grid gap-2"><Textarea label={botCopy.instructionsTitle} description="可选；创建只保存定义，不启动模型或授予权限" maxLength={8192} value={instructions} readOnly={Boolean(pending) || busy} onChange={event => setInstructions(event.target.value)} placeholder="例如：帮我跟进项目，需要我选择时再问。" /><div className="flex flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} type="button" variant="secondary" size="sm" disabled={Boolean(pending) || busy} onClick={() => setInstructions(current => `${current.trim()}${current.trim() ? '\n\n' : ''}${example.text}`)}>{example.label}</Button>)}</div></div>
         {project && shown ? <p className="grid gap-1 text-sm">
           <span className="font-medium">{folderLabels.project}</span>
           <span className="flex min-w-0 items-center gap-1.5"><FolderOpen aria-hidden="true" className="size-4 shrink-0 text-secondary" /><FolderPath path={project.cwd} shown={shown[project.cwd]} /></span>

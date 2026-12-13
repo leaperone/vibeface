@@ -150,12 +150,12 @@ export function BotPanelButton() {
           </SettingsGroup>
           {empty ? <EmptyState icon={NotebookPen} className="py-4" title={botCopy.empty}
             action={<Button type="button" size="sm" variant="secondary" onClick={() => { toComposer.current = true; setOpen(false) }}><MessageCircle aria-hidden="true" />去聊天里说</Button>} /> : null}
-          <SettingsGroup title="职责与合作约定">
+          <SettingsGroup title={botCopy.instructionsTitle}>
             <p className="px-4 py-3 whitespace-pre-wrap [overflow-wrap:anywhere]">{bot.instructions.trim() || botCopy.noInstructions}</p>
-            <div className="px-4 pb-3"><Button type="button" variant="secondary" size="sm" onClick={() => setRequest({ key: 'profile', text: botCopy.rewriteInstructions(bot.instructions) })}>调整合作约定</Button></div>
+            <div className="px-4 pb-3"><Button type="button" variant="secondary" size="sm" onClick={() => setRequest({ key: 'profile', text: botCopy.rewriteInstructions(bot.instructions) })}>{botCopy.adjustInstructions}</Button></div>
           </SettingsGroup>
           <SettingsGroup title="主动联系">
-            <SettingsRow icon={Bell} label="接收这个 Bot 的提醒" description={contactCopy.scope}><Switch aria-label={`接收 ${bot.name} 的提醒`} checked={!settings.mutedConversations.includes(bot.conversation_id)} disabled={!networkId} onCheckedChange={enabled => { try { const current = preferences.read(); preferences.write({ ...current, mutedConversations: enabled ? current.mutedConversations.filter(id => id !== bot.conversation_id) : [...current.mutedConversations, bot.conversation_id] }) } catch (cause) { toast(messageOf(cause), { tone: 'danger' }) } }} /></SettingsRow>
+            <SettingsRow icon={Bell} label={contactCopy.notifyBot} description={contactCopy.scope}><Switch aria-label={`接收 ${bot.name} 的提醒`} checked={!settings.mutedConversations.includes(bot.conversation_id)} disabled={!networkId} onCheckedChange={enabled => { try { const current = preferences.read(); preferences.write({ ...current, mutedConversations: enabled ? current.mutedConversations.filter(id => id !== bot.conversation_id) : [...current.mutedConversations, bot.conversation_id] }) } catch (cause) { toast(messageOf(cause), { tone: 'danger' }) } }} /></SettingsRow>
             {workspace.notificationButton.state !== 'on' ? <p className="px-4 pb-3 text-sm text-secondary">浏览器提醒尚未开启；解除静音不会申请系统权限。</p> : null}
           </SettingsGroup>
           {request ? <SettingsGroup title="修改请求草稿"><div className="p-4"><BotRequestDraft key={`${workspace.generation}:${bot.conversation_id}:${request.key}`} bot={bot} initialText={request.text} onClose={() => setRequest(null)} /></div></SettingsGroup> : null}

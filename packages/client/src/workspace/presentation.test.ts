@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { assertDeferredInputControllable, buildTaskDag, channelBotCountLine, channelCoordinatorRoster, contextSourceSummary, deferredInputAlreadySubmitted, deferredInputControllable, inputDeliveryDescriptor, inputReceiptDescriptor, inputReceiptLocksDeferredControl, pendingInputLabel, steeringSupplementReceiptLine, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor } from "./presentation.ts"
+import { assertDeferredInputControllable, buildTaskDag, channelBotCountLine, channelCoordinatorRoster, contextSourceSummary, deferredInputAlreadySubmitted, deferredInputControllable, inputDeliveryDescriptor, inputReceiptDescriptor, inputReceiptLocksDeferredControl, pendingInputLabel, steeringSupplementReceiptLine, taskDagDefaultTitle, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor } from "./presentation.ts"
 import type { PendingMessage } from "../chat/types.ts"
 import type { InputReceipt, WorkspaceAssignment, WorkspaceTask } from "./types.ts"
 
@@ -88,6 +88,7 @@ test("buildTaskDag builds hierarchy, dependency titles, and progress counts", ()
   assert.equal(dag.roots[0]?.children.length, 2)
   assert.deepEqual(dag.roots[0]?.children[1]?.dependencyTitles, ["后端接口"])
   assert.equal(dag.roots[0]?.children[0]?.assignment?.execution_node, "node-1")
+  assert.equal(taskDagDefaultTitle, "任务协作进度")
   assert.equal(taskDagProgressSummary(dag), "已完成 1/3 · 执行中 1 · 等待依赖 1")
   assert.equal(taskDagProgressSummary({ completed: 2, total: 2, running: 0, waitingDependencies: 0, waitingUser: 1 }), "已完成 2/2 · 待确认 1")
   assert.equal(taskDagNodeSubtitle({}), "所属 Bot 未加载")

@@ -41,6 +41,7 @@ test('feedback quotes an immutable task revision or scoped attachment without a 
   assert.equal(feedbackComposerCopy.saving, '正在保存反馈…')
   assert.equal(feedbackComposerCopy.send, '发送反馈到主聊天')
   assert.equal(feedbackComposerCopy.cancel, '取消反馈')
+  assert.equal(feedbackComposerCopy.viewReference, '查看引用版本')
 })
 
 test("unknown running providers still show effort-only Bot preferences without duplicates", () => {
@@ -297,6 +298,9 @@ test("next runs read as a short time from now", () => {
   assert.equal(scheduleNextRunSuffix(null, at(20, 8)), " · 尚未安排下一次运行")
   assert.equal(scheduleNextRunSuffix(at(20, 21, 30), at(20, 8)), " · 下次 今天 21:30")
   assert.equal(botCopy.saveInstructions("盯住构建"), "请把下面内容保存为这个 Bot 的职责与合作约定：\n\n盯住构建")
+  assert.equal(botCopy.instructionsTitle, "职责与合作约定")
+  assert.equal(botCopy.adjustInstructions, "调整合作约定")
+  assert.equal(botCopy.notFound, "找不到这个 Bot")
   assert.equal(providerModelPreference("codex"), "Codex 模型偏好")
   assert.equal(providerReasoningEffort("claude"), "Claude Code 推理强度")
 })

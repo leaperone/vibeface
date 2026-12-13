@@ -6,7 +6,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import type { ChatMessage } from '@/data/types'
 import { useClipboardAction } from '@/lib/use-clipboard'
-import { heldByNetwork } from '@vibeface/client/chat/protocol.ts'
+import { copyMessageId, heldByNetwork } from '@vibeface/client/chat/protocol.ts'
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
 
 export type MessageActionsProps = {
@@ -32,7 +32,7 @@ export function useMessageActions({ message, onCopy, onShare, onQuote, onRemembe
       { text: '复制整条消息', action: () => run(async () => { if (onCopy) await onCopy(message); else await copy.copy(text) }) },
       { text: '分享消息', action: () => run(async () => { if (onShare) await onShare(message); else await Share.share({ message: text }) }) },
       ...(onQuote && heldByNetwork(message) ? [{ text: '引用消息', action: () => run(() => onQuote(message)) }] : []),
-      ...(heldByNetwork(message) ? [{ text: '复制消息 ID', action: () => run(() => copy.copy(message.message_id)) }] : []),
+      ...(heldByNetwork(message) ? [{ text: copyMessageId, action: () => run(() => copy.copy(message.message_id)) }] : []),
       ...(onRemember ? [{ text: botCopy.rememberPreference, action: () => run(() => onRemember(message)) }] : []),
     ]
     if (Platform.OS === 'ios') ActionSheetIOS.showActionSheetWithOptions({ options: [...options.map(item => item.text), '取消'], cancelButtonIndex: options.length }, index => { if (current()) void options[index]?.action() })

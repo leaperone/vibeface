@@ -4,7 +4,7 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
-import { activityCopy, collaborationCopy, confirmText, contextCopy, contextStageMissing, conversationCopy, memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memorySavedLabel, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, remoteMemoryConflictLabel, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workStopLabel } from "./labels.ts"
+import { activityCopy, collaborationCopy, confirmText, contextCopy, contextStageMissing, conversationCopy, followUp, followUpActionCopy, memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memorySavedLabel, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, remoteMemoryConflictLabel, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { answeredLimit, knownWorksLimit, mergeConversation, mergeWorkspaceState, pruneAnswered, pruneDismissedQuestions, pruneSettledAnswered, recordAnswered, rememberBounded, workspaceStateLimits } from "./records.ts"
@@ -506,6 +506,11 @@ test('work, conversation and memory leftover copy stay canonical', () => {
   assert.equal(activityCopy.reconcilingTitle, '这次回复的结果待确认')
   assert.equal(activityCopy.refresh, '再查一次')
   assert.equal(activityCopy.editDeferred, '编辑稍后输入')
+  assert.equal(activityCopy.supplementNote, '补充说明（可选）')
+  assert.equal(workFollowUpActionLabel({ unknown: true, next: followUp('failed', true), hasTaskTarget: false, state: 'failed' }), '让 Bot 查结果')
+  assert.equal(workFollowUpActionLabel({ unknown: false, next: followUp('failed', false), hasTaskTarget: true, state: 'failed' }), followUpActionCopy.continueTask)
+  assert.equal(workFollowUpActionLabel({ unknown: false, next: followUp('interrupted', false), hasTaskTarget: false, state: 'interrupted' }), followUpActionCopy.resumeAsNew)
+  assert.equal(workFollowUpActionLabel({ unknown: false, next: followUp('failed', false), hasTaskTarget: false, state: 'failed' }), followUpActionCopy.retryAsNew)
 })
 
 test('session carryover and memory conflict copy stay canonical', () => {

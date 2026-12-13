@@ -144,6 +144,9 @@ export function buildTaskDag(
   return { roots, flat, total, completed, running, waitingDependencies, waitingUser, percent }
 }
 
+/** Default heading for a task DAG panel, the same on web and mobile. */
+export const taskDagDefaultTitle = "任务协作进度"
+
 /** Progress line for a task DAG, the same on web and mobile. */
 export function taskDagProgressSummary(dag: Pick<WorkspaceTaskDagSummary, "completed" | "total" | "running" | "waitingDependencies" | "waitingUser">): string {
   return [

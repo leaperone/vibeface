@@ -333,7 +333,7 @@ export function ConfirmCard({ check }: { check: PendingCheck }) {
     <ActionButton disabled={!shared.writable} action={answer('completed')}>做完了</ActionButton>
   </>}>
     <Text>{confirmText(check, device)} · 它做完了吗？</Text>
-    <Input accessibilityLabel="补充说明" placeholder="补充说明（可选）" maxLength={2000} value={note} onChangeText={setNote} />
+    <Input accessibilityLabel="补充说明" placeholder={activityCopy.supplementNote} maxLength={2000} value={note} onChangeText={setNote} />
   </ActionCard>
 }
 

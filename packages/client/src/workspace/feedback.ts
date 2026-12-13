@@ -32,6 +32,7 @@ export const feedbackComposerCopy = {
   saving: '正在保存反馈…',
   send: '发送反馈到主聊天',
   cancel: '取消反馈',
+  viewReference: '查看引用版本',
 } as const
 
 export function feedbackSavedStatus(botName: string, messageId: string | null): string {

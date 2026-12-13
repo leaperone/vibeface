@@ -1,6 +1,6 @@
 import { toast } from '@/components/arc/product-kit'
 import { useClipboard } from '@/lib/use-clipboard'
-import { heldByNetwork,quoteLine,quoteMissing,speakerName,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
+import { copyMessageId,heldByNetwork,quoteLine,quoteMissing,speakerName,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
 import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { ContextMenu, type ContextMenuItem } from '@vibeface/uiarc/context-menu/context-menu.tsx'
@@ -43,7 +43,7 @@ export function MessageMenu({ message, onQuote, children }: { message: ChatMessa
   const items: ContextMenuItem[] = [
     ...(onQuote ? [{ id: 'quote', label: '引用', icon: <TextQuote size={15} />, disabled: !heldByNetwork(message), onSelect: () => onQuote(message) }] : []),
     { id: 'copy-text', label: '复制文字', icon: <Copy size={15} />, disabled: !message.text, onSelect: () => void clipboard.copy(message.text, 'text') },
-    { id: 'copy-id', label: '复制消息 ID', icon: <Hash size={15} />, disabled: !heldByNetwork(message), onSelect: () => void clipboard.copy(message.message_id, 'id') },
+    { id: 'copy-id', label: copyMessageId, icon: <Hash size={15} />, disabled: !heldByNetwork(message), onSelect: () => void clipboard.copy(message.message_id, 'id') },
   ]
   // The target is the message itself to a screen reader, so its name is the message, not the menu.
   return <ContextMenu items={items} label={quoteLine(message.text).slice(0, 80) || '消息'}>

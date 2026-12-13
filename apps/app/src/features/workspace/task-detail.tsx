@@ -10,11 +10,11 @@ import { cn } from "@/lib/utils"
 import { Link,useNavigate } from "@tanstack/react-router"
 import { promptIntent } from "@vibeface/client/chat/protocol.ts"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
-import { outcomeUnknown,rawError,workFailure } from "@vibeface/client/lib/errors.ts"
+import { outcomeUnknown,rawError,taskFailureFallback,workFailure } from "@vibeface/client/lib/errors.ts"
 import { providerNames } from "@vibeface/client/lib/node.ts"
-import { folderLabels } from "@vibeface/client/workspace/bot-settings.ts"
+import { botCopy,folderLabels } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
-import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,workComposerCopy,workCopy,workStopLabel,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
+import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,workComposerCopy,workCopy,workFollowUpActionLabel,workStopLabel,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
 import { workChecks,type WorkCheck } from "@vibeface/client/workspace/model.ts"
 import { projectName,questionFocusGoneInWork,questionFocusSyncPending,workApproval } from "@vibeface/client/workspace/questions.ts"
 import type { WorkDetail } from '@vibeface/client/workspace/types.ts'
@@ -136,12 +136,12 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
   // A task settled by hand carries no text either, so an empty result shows no section rather than an odd placeholder.
   const failed = ["failed", "rejected", "dispatch_rejected"].includes(state)
   const cause = work ? workFailure(work) : ""
-  const result = failed ? cause || "这个任务没有成功。" : work?.result_text || cause
+  const result = failed ? cause || taskFailureFallback : work?.result_text || cause
   // It may have done its writes anyway, so it is checked first; running it again could do them twice.
   const unknown = Boolean(work && (state === "unknown" || state === "unverified" || state === "dispatch_unverified" || outcomeUnknown(work.failure, work.failure_reason)))
   const next = followUp(state ?? "", unknown)
   const taskTarget = work?.target?.kind === 'task' || work?.target?.kind === 'channel_task' ? work.target : null
-  const followUpLabel = unknown ? followUpCopy[next].action : taskTarget ? '继续所属任务' : state === 'interrupted' ? '新任务继续' : '新任务重做'
+  const followUpLabel = workFollowUpActionLabel({ unknown, next, hasTaskTarget: Boolean(taskTarget), state: state ?? '' })
   // App Server cannot withdraw one input steered into a turn, so stopping one stops every work sharing it.
   const sharing = work?.turn_id ? workspace.openWorks.filter((item) => item.conversation_id === work.conversation_id && item.work_id !== work.work_id && !item.outcome && item.thread_id === work.thread_id && item.turn_id === work.turn_id) : []
   const stop = canStop ? () => workspace.interruptWork(work.work_id) : null
@@ -165,7 +165,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
       {modal ? null : <span className="shrink-0 text-sm text-secondary">{elapsed}</span>}
       <RoutedAction variant="ghost" size="md" className="max-md:hidden" {...leave} aria-label="关闭" title="关闭"><X aria-hidden="true" /></RoutedAction>
     </header>
-    {!work ? <div className="grid gap-3 p-4"><EmptyState icon={ListChecks} title={!bot ? '找不到这个 Bot' : !workspace.connectionOnline ? workCopy.offlineUnknown : readFailure ? '未能读取这个工作' : '正在读取工作'} /><InlineError error={readFailure} />{bot ? <Button type="button" variant="secondary" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取</Button> : null}</div> : <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-4">
+    {!work ? <div className="grid gap-3 p-4"><EmptyState icon={ListChecks} title={!bot ? botCopy.notFound : !workspace.connectionOnline ? workCopy.offlineUnknown : readFailure ? '未能读取这个工作' : '正在读取工作'} /><InlineError error={readFailure} />{bot ? <Button type="button" variant="secondary" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取</Button> : null}</div> : <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-4">
       {bot ? <Link to="/b/$botId" params={{ botId }} className="flex min-h-11 w-fit items-center gap-1.5 rounded-control text-sm font-medium underline-offset-4 hover:underline"><Bot aria-hidden="true" className="size-4" /><span className="sr-only">所属 Bot </span>{bot.name}</Link> : null}
       <div className="grid gap-1"><p className="text-sm text-secondary">来源：共享历史中的工作记录。完整执行历史未提供。</p><Button type="button" variant="ghost" size="sm" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取工作</Button></div>
       {recordsNotice ? <p role="status" className="text-sm text-warning">{recordsNotice}</p> : null}

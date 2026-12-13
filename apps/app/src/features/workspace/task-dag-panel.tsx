@@ -1,7 +1,7 @@
 import { Progress } from '@vibeface/uiarc/progress/progress.tsx'
 import { Link } from '@tanstack/react-router'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { buildTaskDag, taskDagNodeSubtitle, taskDagProgressSummary, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
+import { buildTaskDag, taskDagDefaultTitle, taskDagNodeSubtitle, taskDagProgressSummary, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
 import type { WorkspaceTask } from '@vibeface/client/workspace/types.ts'
 import { ChevronRight } from 'lucide-react'
 import { WorkspaceTaskPill } from './workspace-tasks.tsx'
@@ -41,7 +41,7 @@ export function TaskDagPanel({
   tasks,
   rootTaskId,
   activeTaskId,
-  title = '任务协作进度',
+  title = taskDagDefaultTitle,
 }: {
   tasks: readonly WorkspaceTask[]
   rootTaskId?: string

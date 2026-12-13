@@ -4,6 +4,7 @@ import { useCallback, useRef, useState } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { messageOf } from '@vibeface/client/lib/node.ts'
+import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
 import { taskLabel } from '@vibeface/client/workspace/labels.ts'
 import { byTaskUrgency, taskNeedsPerson, workspaceTaskStateDescriptor } from '@vibeface/client/workspace/presentation.ts'
 import { EmptyState } from '@/components/kit'
@@ -74,7 +75,7 @@ export default function BotActivity() {
     {saved.map((record) => <TaskLine key={record.target.id} href={`/task/${record.target.id}`} title={record.title} meta="本地记录 · 只读" />)}
   </ScrollView>
   if (!loaded || !activity) return <>{title}<EmptyState icon={ListChecks}
-    title={readError ?? (!shared || !shared.connectionOnline ? '连接后再读取' : !bot ? '找不到这个 Bot' : '正在读取')}
+    title={readError ?? (!shared || !shared.connectionOnline ? '连接后再读取' : !bot ? botCopy.notFound : '正在读取')}
     action={shared?.connectionOnline && bot ? <Button variant="secondary" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button> : undefined} className="flex-1 justify-center" /></>
   const section = (name: string, data: Row[]) => ({ key: name, title: name, data, run: null })
   // Tasks no request of the person started come before the requests, so one still running is not buried under past ones.

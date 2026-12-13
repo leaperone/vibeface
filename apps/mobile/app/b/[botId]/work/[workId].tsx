@@ -6,8 +6,9 @@ import { useCallback, useRef, useState, type ReactNode } from 'react'
 import { ScrollView, View } from 'react-native'
 import { KeyboardAwareScrollView, type KeyboardAwareScrollViewRef } from 'react-native-keyboard-controller'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { outcomeUnknown, rawError, workFailure } from '@vibeface/client/lib/errors.ts'
-import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpCopy, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, workComposerCopy, workCopy, workStopLabel, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
+import { outcomeUnknown, rawError, taskFailureFallback, workFailure } from '@vibeface/client/lib/errors.ts'
+import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
+import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpCopy, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
 import { projectName, questionFocusGoneInWork, questionFocusSyncPending, workApproval } from '@vibeface/client/workspace/questions.ts'
 import { workChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
@@ -91,7 +92,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
   const loaded = detail?.generation === shared?.generation && detail?.value.work.conversation_id === bot?.conversation_id && detail?.value.work.work_id === workId ? detail.value.work : null
   const work = loaded ? { ...loaded, target: loaded.target ?? undefined } : null
   if (!shared || !bot || !work) return <><Stack.Screen options={{ title: '任务' }} /><EmptyState icon={ListChecks}
-    title={readError ?? (!shared || !shared.connectionOnline ? workCopy.offlineUnknown : !bot ? '找不到这个 Bot' : '正在读取工作')}
+    title={readError ?? (!shared || !shared.connectionOnline ? workCopy.offlineUnknown : !bot ? botCopy.notFound : '正在读取工作')}
     action={shared?.connectionOnline && bot ? <Button variant="secondary" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button> : undefined} className="flex-1 justify-center" /></>
 
   const lookup = { nodes: shared.nodes, directory }
@@ -107,7 +108,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
   const canStop = state !== 'awaiting_confirmation' && !work.outcome && !work.stop && ['accepted', 'running'].includes(work.state)
   // A failed task's text is what it said before failing, so its cause leads and that text waits in 详细信息.
   const failed = ['failed', 'rejected', 'dispatch_rejected'].includes(state)
-  const result = failed ? workFailure(work) || '这个任务没有成功。' : work.result_text || workFailure(work) || (state === 'completed' ? '没有返回文字' : state === 'interrupted' ? interruptedCopy.reason : '')
+  const result = failed ? workFailure(work) || taskFailureFallback : work.result_text || workFailure(work) || (state === 'completed' ? '没有返回文字' : state === 'interrupted' ? interruptedCopy.reason : '')
   // It may have done its writes anyway, so it is checked first; running it again could do them twice.
   const unknown = state === 'dispatch_unverified' || outcomeUnknown(work.failure, work.failure_reason)
   // Stopping one input steered into a turn stops every work sharing that turn.
@@ -115,7 +116,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
   const active = taskActive(state)
   const next = followUp(state, unknown)
   const taskTarget = work.target?.kind === 'task' || work.target?.kind === 'channel_task' ? work.target : null
-  const followUpLabel = unknown ? followUpCopy[next].action : taskTarget ? '继续所属任务' : state === 'interrupted' ? '新任务继续' : '新任务重做'
+  const followUpLabel = workFollowUpActionLabel({ unknown, next, hasTaskTarget: Boolean(taskTarget), state })
   // Its device cannot say whether it finished, so the person settles it here as in the chat; nothing is re-run.
   const check = state === 'awaiting_confirmation' ? workChecks([{ ...work, conversation_id: bot.conversation_id }], shared.nodes).find((item): item is WorkCheck => item.kind === 'work') : undefined
   const asked = promptSummary(work.prompt, work.title)

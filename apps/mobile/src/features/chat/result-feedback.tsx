@@ -37,7 +37,7 @@ export function ResultFeedback({ source, conversationId }: { source: FeedbackSou
     {!draft ? <Button variant="ghost" size="sm" className="self-start" onPress={() => { setDraft({ source: { ...source }, botId: bot.bot_id, botName: bot.name, conversationId, generation: workspace.generation, text: '' }); setSaved(null); action.clear() }}><Text>针对这个结果补充</Text></Button> : <View className="min-w-0 gap-3">
       <Text className="text-sm font-medium">针对{feedbackLabel(draft.source)}反馈给 {draft.botName}</Text>
       <Text className="text-sm text-muted">发到这个 Bot 的主聊天，原任务保持现状；是否继续工作由后续对话确认。</Text>
-      <Details label="查看引用版本"><Text selectable className="text-sm">{feedbackReference(draft.source)}</Text></Details>
+      <Details label={feedbackComposerCopy.viewReference}><Text selectable className="text-sm">{feedbackReference(draft.source)}</Text></Details>
       <Input accessibilityLabel="成果反馈" multiline textAlignVertical="top" className="min-h-24" value={draft.text} maxLength={32000} editable={action.busy === null} onChangeText={text => setDraft({ ...draft, text })} />
       {changed ? <Text accessibilityLiveRegion="polite" className="text-sm text-warning">连接已切换，草稿仍在。取消后从原成果重新开始。</Text> : null}
       <View className="flex-row flex-wrap gap-2"><Button disabled={!workspace.canSaveMessages || action.busy !== null || changed || !draft.text.trim()} onPress={save}><Text>{action.busy ? feedbackComposerCopy.saving : feedbackComposerCopy.send}</Text></Button><Button variant="ghost" disabled={action.busy !== null} onPress={() => { setDraft(null); action.clear() }}><Text>{feedbackComposerCopy.cancel}</Text></Button></View>

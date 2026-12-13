@@ -13,14 +13,14 @@ import { ChatSkeleton,ConnectionNotice,useCreateBot } from '@/features/workspace
 import { terms } from '@/lib/glossary'
 import { webPlatform } from '@/lib/platform'
 import { Link,useNavigate,useRouterState } from '@tanstack/react-router'
-import { awaitsDevice,botCanSend,botReach,canRetryJob,canSend,composerHint,inputIntentLabel,promptIntent,reachDevice,replyUnsettled,runtimeLabel,starterExamples } from '@vibeface/client/chat/protocol.ts'
+import { awaitsDevice,botCanSend,botReach,botReachCopy,canRetryJob,canSend,composerHint,inputIntentLabel,promptIntent,reachDevice,replyUnsettled,runtimeLabel,starterExamples } from '@vibeface/client/chat/protocol.ts'
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { activeHandoffs,besideStream,emptyHandoffs,latestAssistantTime,pendingOnTheWay,presenceOwnRow,presenceTicks,replyConnection,replyDuration,replyPresence } from '@vibeface/client/chat/presence.ts'
 import { requestRuns,runOutcome,taskOpen } from '@vibeface/client/chat/runs.ts'
 import { routineState } from '@vibeface/client/chat/companion-recap.ts'
-import { cooperationExamples,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
+import { cooperationExamples,createdWelcomeLine,firstCooperationCopy,useFirstCooperation } from '@vibeface/client/chat/first-cooperation.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { setUpOnManager } from '@vibeface/client/identity/copy.ts'
 import { failureText,taskError } from '@vibeface/client/lib/errors.ts'
@@ -350,10 +350,10 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
             <h2 className="max-w-full text-lg font-medium [overflow-wrap:anywhere]">{bot.name}</h2>
             {workspace.primary === bot.conversation_id ? <PrimaryMark labeled /> : null}
           </div>
-          {starting ? <p role="status" className="flex items-center gap-1.5 text-secondary"><LoaderCircle aria-hidden="true" className={`size-4 shrink-0 ${workspace.connectionOnline ? 'animate-spin' : ''}`} />Bot 正在启动</p>
+          {starting ? <p role="status" className="flex items-center gap-1.5 text-secondary"><LoaderCircle aria-hidden="true" className={`size-4 shrink-0 ${workspace.connectionOnline ? 'animate-spin' : ''}`} />{botReachCopy.starting}</p>
             : needsSetup ? <>
-            <p className="flex items-center gap-1.5 text-secondary"><MessageSquareOff aria-hidden="true" className="size-4 shrink-0" />Bot 还不能回复</p>
-            {away || canSetUp ? <RoutedAction to={setupTo} params={{ deviceId: setupDevice ?? '' }} search={{ bot: bot.bot_id }}><Bot aria-hidden="true" />{away ? '查看设备' : '设置运行 Bot 的设备'}</RoutedAction>
+            <p className="flex items-center gap-1.5 text-secondary"><MessageSquareOff aria-hidden="true" className="size-4 shrink-0" />{botReachCopy.cannotReply}</p>
+            {away || canSetUp ? <RoutedAction to={setupTo} params={{ deviceId: setupDevice ?? '' }} search={{ bot: bot.bot_id }}><Bot aria-hidden="true" />{away ? botReachCopy.viewDevice : botReachCopy.setup}</RoutedAction>
               : <p className="flex items-center gap-1.5 text-sm text-secondary"><Crown aria-hidden="true" className="size-4 shrink-0" />{setUpOnManager((directory?.members ?? []).filter((member) => member.manage).map((member) => member.name))}</p>}
           </>
             : !text.trim() && !welcome.show ? <div className="grid min-w-0 max-w-full gap-2">
@@ -362,13 +362,13 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
               </div>
             </div> : null}
           {welcome.show ? <div className="grid w-full gap-3 text-left">
-            <p className="text-sm text-secondary">Bot 已创建 · {workspace.connectionOnline && agentReady ? '执行设备已就绪' : '执行设备待就绪'} · 首条回复尚未收到</p>
-            <h3 className="font-medium">先帮我做一件事</h3>
+            <p className="text-sm text-secondary">{createdWelcomeLine(workspace.connectionOnline && agentReady)}</p>
+            <h3 className="font-medium">{firstCooperationCopy.firstAsk}</h3>
             <div className="flex flex-wrap gap-2">{starterExamples({ project: Boolean(bot.project), attachments: files.length > 0, canRun: agentReady }).map(example => <Button key={example} type="button" variant="secondary" className="h-auto! max-w-full whitespace-normal! py-2!" disabled={Boolean(text.trim() || files.length)} onClick={() => chooseFirst(example)}>{example}</Button>)}</div>
-            <h3 className="font-medium">合作约定 <span className="text-sm text-secondary">可选</span></h3>
+            <h3 className="font-medium">{firstCooperationCopy.agreement} <span className="text-sm text-secondary">{firstCooperationCopy.optional}</span></h3>
             <div className="flex flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} type="button" variant="secondary" disabled={Boolean(text.trim() || files.length)} onClick={() => chooseFirst(botCopy.saveInstructions(example.text))}>{example.label}</Button>)}</div>
-            <p className="text-sm text-secondary">选择只填入可编辑草稿，由你发送；不会启动任务或增加权限。</p>
-            <Button type="button" variant="ghost" size="sm" className="justify-self-start" onClick={welcome.dismiss}>跳过，直接聊天</Button>
+            <p className="text-sm text-secondary">{firstCooperationCopy.draftHint}</p>
+            <Button type="button" variant="ghost" size="sm" className="justify-self-start" onClick={welcome.dismiss}>{firstCooperationCopy.skip}</Button>
           </div> : null}
         </div> : workspace.synced ? <NoBot /> : null}
       />}
