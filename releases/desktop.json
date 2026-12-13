@@ -1,0 +1,8 @@
+{
+  "cli": {
+    "manifest_sha256": "ba031d1638674360c0dfbd57524644b67a15c0895250312fc8f3a03621bc4d85",
+    "source_commit": "7294bb4c8c51623df9363e25db95024ad1ecac0f",
+    "tag": "cli-v0.0.1-hourly.2026121302",
+    "version": "0.0.1-hourly.2026121302"
+  }
+}
