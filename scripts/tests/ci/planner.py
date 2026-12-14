@@ -28,29 +28,35 @@ from .support import ROOT, expect_failure
 def focused_self_test():
     from unittest.mock import patch
     root = ROOT
-    unit_jobs = ["quick-check", "crypto-web", "web-tests"]
+    light_jobs = ["quick-check"]
     for path in [*root.glob("apps/app/src/lib/*.test.ts"), *root.glob("apps/app/src/features/*/*.test.ts")]:
         plan = make_plan([path.relative_to(root).as_posix()])
-        assert plan["required_jobs"] == unit_jobs and not plan["docs_only"]
+        assert plan["scopes"] == ["web-tests"] and plan["required_jobs"] == light_jobs and not plan["docs_only"]
     for path in ("tests/e2e/onboarding.e2e.ts", "tests/e2e/fixtures.ts", "tests/e2e/e2e.native.config.ts"):
         assert make_plan([path])["docs_only"], path
     for path in ("apps/app/src/lib/nested/new.test.ts", "apps/app/src/lib/new.test.tsx"):
         assert make_plan([path])["full"], path
-    assert make_plan(["apps/app/src/lib/markdown.test.ts", "apps/core/src/api.rs"])["rust_packages"] == ["vibeface-core"]
-    assert "web-tests" not in make_plan(["apps/app/src/lib/markdown.test.ts", "apps/app/src/lib/markdown.ts"])["required_jobs"]
-    assert make_plan(["scripts/check-web.sh"])["web"], "The shared check entry must select the Web build"
+    mixed_unit = make_plan(["apps/app/src/lib/markdown.test.ts", "apps/core/src/api.rs"])
+    assert mixed_unit["scopes"] == ["node", "web-tests"] and mixed_unit["rust_packages"] == [] and mixed_unit["required_jobs"] == light_jobs
+    assert "web" in make_plan(["apps/app/src/lib/markdown.test.ts", "apps/app/src/lib/markdown.ts"])["scopes"]  # production source change: the full Web job subsumes web-tests
+    check_web = make_plan(["scripts/check-web.sh"])
+    assert check_web["scopes"] == ["web"] and not check_web["web"] and not check_web["docs_only"] and check_web["required_jobs"] == light_jobs
     plan = make_plan(["apps/app/src/lib/markdown.test.ts"])
-    needs = {job: {"result": "success" if job in unit_jobs else "skipped"} for job in JOBS}
+    needs = {job: {"result": "success" if job in light_jobs else "skipped"} for job in JOBS}
     needs["plan"] = {"result": "success"}
     gate(needs, plan)
     for result in ("skipped", "failure", "cancelled", "missing"):
         broken = json.loads(json.dumps(needs))
         if result == "missing":
-            del broken["web-tests"]
+            del broken["quick-check"]
         else:
-            broken["web-tests"]["result"] = result
+            broken["quick-check"]["result"] = result
         expect_failure(lambda: gate(broken, plan))
-    expect_failure(lambda: gate(needs, dict(plan, crypto=False)))
+    for result in ("failure", "cancelled"):
+        broken = json.loads(json.dumps(needs))
+        broken["web-tests"]["result"] = result
+        expect_failure(lambda: gate(broken, plan))
+    expect_failure(lambda: gate(needs, dict(plan, crypto=True)))
     workflow = (root / ".github/workflows/ci.yml").read_text()
     block = re.search(r"(?ms)^  web-tests:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow)[1]
     assert "needs: [plan, crypto-web]" in block and "needs.plan.outputs.web_tests == 'true'" in block
@@ -122,14 +128,16 @@ def planner_matrix():
     with patch.dict(REGISTRY, {"overlay": [{"patterns": ("README.md",), "scopes": ("desktop",)}]}):
         assert make_plan(["README.md"])["scopes"] == ["desktop", "docs"]
     web = make_plan(["apps/app/src/routes/index.tsx"])
+    assert web["scopes"] == ["web"] and not web["docs_only"] and not web["web"] and not web["crypto"]
     assert web["rust_packages"] == [] and web["test_tiers"] == []
-    assert web["required_jobs"] == ["quick-check", "crypto-web", "web", "package"]
-    assert web["package_mode"] == "web" and web["package_matrix"]["include"] == list(PLATFORMS[:1])
-    assert make_plan(["apps/app/src/content.md"])["web"]
+    assert web["required_jobs"] == ["quick-check"]
+    assert web["package_mode"] == "web" and web["package_matrix"]["include"] == []
+    content_md = make_plan(["apps/app/src/content.md"])
+    assert content_md["scopes"] == ["web"] and not content_md["docs_only"] and not content_md["web"]
     assert web["local_process_modes"] == []
     for path in ("scripts/run-delivery-live.py", "scripts/verify-delivery-protected.py", "scripts/verify-delivery-restart-observer.py"):
         selected = make_plan([path])
-        assert "delivery" in selected["scopes"] and {"quick-check","delivery"}.issubset(selected["required_jobs"])
+        assert "delivery" in selected["scopes"] and not selected["delivery"] and selected["required_jobs"] == ["quick-check"]
         assert "delivery-charity" in selected["local_process_modes"]
     for path in (
         "crates/protocol/src/lib.rs", "crates/protocol/src/delivery.rs",
@@ -137,38 +145,39 @@ def planner_matrix():
     ):
         selected = make_plan([path])
         assert selected["scopes"] == ["delivery-acceptance", "protocol"]
-        assert selected["delivery"] and "delivery" in selected["required_jobs"]
+        assert not selected["delivery"] and selected["required_jobs"] == ["quick-check"]
+        assert not selected["docs_only"] and selected["rust_packages"] == []
         assert selected["local_process_modes"] == list(dict(LOCAL_PROCESS_RULES))
-        assert selected["rust_packages"] == ["vibeface-protocol", "vibeface-bridge", "vibeface-client",
-                                             "vibeface-core", "vibeface-control", "vibeface", "vibeface-secure-ffi", "vibeface-native-transport"]
     bootstrap = make_plan(["config/public-bootstrap.json"])
-    assert bootstrap["rust_packages"] == ["vibeface-core"] and bootstrap["web"]
+    assert bootstrap["scopes"] == ["node"] and bootstrap["rust_packages"] == [] and not bootstrap["web"] and bootstrap["required_jobs"] == ["quick-check"]
     assert bootstrap["local_process_modes"] == ["auto-route", "default", "public-node", "mesh"]
     www = make_plan(["apps/www/src/routes/index.tsx"])
-    assert www["www"] and not www["web"] and not www["rust_packages"]
-    assert www["required_jobs"] == ["quick-check", "www"]
+    assert www["scopes"] == ["www"] and not www["www"] and not www["web"] and not www["rust_packages"]
+    assert www["required_jobs"] == ["quick-check"]
     assert make_plan(["packages/client/src/lib/transport.ts", "pnpm-lock.yaml"])["scopes"] == ["desktop", "mobile", "web", "www"]
     assert make_plan(["apps/mobile/app/_layout.tsx", "packages/theme/theme.css"])["scopes"] == ["mobile", "web", "www"]
     for path in ("apps/desktop/src/host/lifecycle.rs", "apps/desktop/tests/native_host.rs"):
         desktop = make_plan([path], "push")
         assert desktop["scopes"] == ["desktop"] and not desktop["full"]
-        assert desktop["required_jobs"] == ["quick-check", "desktop-check"]
-        assert not desktop["rust_packages"] and not desktop["web"] and not desktop["delivery"]
+        assert desktop["required_jobs"] == ["quick-check"]
+        assert not desktop["desktop"] and not desktop["rust_packages"] and not desktop["web"] and not desktop["delivery"]
         assert not desktop["docs_only"] and not desktop["local_process_modes"]
     for path in ("apps/mobile/app/_layout.tsx", "packages/secure-native/src/index.ts"):
         mobile = make_plan([path])
-        assert mobile["scopes"] == ["mobile"] and mobile["web"]
-        assert mobile["required_jobs"] == ["quick-check", "crypto-web", "web", "mobile-check", "package"]
+        assert mobile["scopes"] == ["mobile"] and not mobile["mobile"] and not mobile["web"]
+        assert mobile["required_jobs"] == ["quick-check"]
         assert not mobile["rust_packages"] and not mobile["docs_only"]
     for path in ("packages/client/src/lib/transport.ts", "packages/client/src/avatar/face.ts", "packages/client/src/avatar/derived-faces.json", "packages/theme/theme.css", "package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"):
-        assert make_plan([path])["mobile"], path
-    assert make_plan(["crates/secure-ffi/src/lib.rs"])["rust_packages"] == ["vibeface-secure-ffi"]
-    assert make_plan(["crates/native-transport/src/lib.rs"])["rust_packages"] == ["vibeface-client", "vibeface-core", "vibeface", "vibeface-secure-ffi", "vibeface-native-transport"]
+        assert "mobile" in make_plan([path])["scopes"] and not make_plan([path])["mobile"], path
+    assert make_plan(["crates/secure-ffi/src/lib.rs"])["scopes"] == ["secure-ffi"] and make_plan(["crates/secure-ffi/src/lib.rs"])["rust_packages"] == []
+    assert make_plan(["crates/native-transport/src/lib.rs"])["scopes"] == ["native-transport"] and make_plan(["crates/native-transport/src/lib.rs"])["rust_packages"] == []
     docs = make_plan(["README.md", "packages/docs/node.md"])
-    assert docs["docs_only"] and docs["www"] and docs["required_jobs"] == ["quick-check", "www"]
+    assert docs["docs_only"] and docs["scopes"] == ["docs", "www"] and not docs["www"] and docs["required_jobs"] == ["quick-check"]
     for path in ("README.md", "README.zh-CN.md"):
-        assert make_plan([path])["required_jobs"] == ["quick-check"]
-    assert make_plan(["README.zh-CN.md", "apps/core/src/api.rs"])["rust_packages"] == ["vibeface-core"]
+        readme = make_plan([path])
+        assert readme["docs_only"] and not readme["full"] and readme["required_jobs"] == ["quick-check"]
+    mixed_docs = make_plan(["README.zh-CN.md", "apps/core/src/api.rs"])
+    assert mixed_docs["scopes"] == ["docs", "node"] and mixed_docs["rust_packages"] == [] and not mixed_docs["docs_only"]
     for path in ("README.zh-CN.md.rs", ".agents/skills/release/SKILL.md", "scripts/release.py", "scripts/hourly.py",
                  'scripts/release_component_identity.py', 'scripts/release_format.py', 'scripts/release_context.py', 'scripts/release_source.py', 'scripts/release_archive.py', 'scripts/release_inventory.py', 'scripts/release_github.py', 'scripts/release_publisher.py', 'scripts/release_assembly.py', "scripts/tests/release/test_cli.py", "scripts/tests/release/test_publisher.py", "scripts/tests/release/test_source.py",
                  "apps/desktop/build/installer.nsi"):
@@ -180,26 +189,31 @@ def planner_matrix():
     controller = ["scripts/deploy-activate.py", "scripts/deploy-run.py", ".github/workflows/deploy-services.yml", "deploy/README.md"]
     for event in ("pull_request", "push"):
         for path in controller:
-            assert make_plan([path], event)["required_jobs"] == ["quick-check"]
+            controller_plan = make_plan([path], event)
+            assert not controller_plan["full"] and controller_plan["required_jobs"] == ["quick-check"]
         core = ["apps/core/src/api.rs"]
-        assert make_plan(controller + core, event)["required_jobs"] == make_plan(core, event)["required_jobs"]
+        combined = make_plan(controller + core, event)
+        assert not combined["full"] and set(make_plan(core, event)["scopes"]) <= set(combined["scopes"])
+        assert combined["required_jobs"] == make_plan(core, event)["required_jobs"] == ["quick-check"]
     for unknown in ("deploy/core.Dockerfile", "deploy/runtime.py", ".github/workflows/deploy-node.yml"):
         assert make_plan(controller + [unknown])["full"]
     for event in ("workflow_dispatch", "merge_group"):
         assert make_plan(controller, event)["full"]
-    # Linux import fixtures do not exercise Windows ACL/signing: keep the original full gates.
+    # Linux import fixtures do not exercise Windows ACL/signing: keep full scope metadata while branch push stays light.
     required_full = ["quick-check", "crypto-web", "web", "mobile-check", "desktop-check",
                      "rust-check", "rust-fast", "delivery", "package", "www"]
     for path in ("scripts/windows-signing.mjs", "scripts/private-control.mjs"):
         selected = make_plan([path])
-        assert selected["full"] and not selected["docs_only"] and selected["required_jobs"] == required_full
+        assert selected["full"] and not selected["docs_only"] and selected["required_jobs"] == ["quick-check"]
+        assert make_plan([path], "merge_group")["required_jobs"] == required_full
     # A quick-only Node path does not imply the complete AUTO19 change is quick-only.
     auto19_paths = [*(path for path in RELEASE_TOOL_PATHS if path != "scripts/sealed-runtime.mjs"), ".github/workflows/ci.yml", ".github/workflows/npm-publish.yml",
                     ".preflight.toml", "packages/docs/design/release-modules.md", "scripts/ci.py",
                     "scripts/hourly.py", "scripts/test_release_trains.py", "scripts/check-release-workflow.py"]
     assert len(auto19_paths) == 21
     selected = make_plan(auto19_paths)
-    assert selected["full"] and not selected["docs_only"] and selected["required_jobs"] == required_full
+    assert selected["full"] and not selected["docs_only"] and selected["required_jobs"] == ["quick-check"]
+    assert make_plan(auto19_paths, "merge_group")["required_jobs"] == required_full
     assert docs["local_process_modes"] == [] and www["local_process_modes"] == []
     assert make_plan(["apps/core/src/store/bot_settings.rs"])["local_process_modes"] == ["memory-sync", "phase5"]
     assert make_plan(["apps/core/src/agent_context.rs"])["local_process_modes"] == ["memory-sync", "chat-agent"]
@@ -224,39 +238,30 @@ def planner_matrix():
         assert make_plan([path])["local_process_modes"] == ["memory-sync", "auto-route", "default", "phase1", "chat-agent", "phase4", "public-node", "mesh", "phase5"]
     assert make_plan(["Cargo.lock"])["local_process_modes"] == ["memory-sync", "auto-route", "default", "phase1", "chat-agent", "phase4", "public-node", "mesh", "phase5", "delivery-charity"]
     assert make_plan(["apps/core/src/delivery/charity.rs"])["local_process_modes"][-1] == "delivery-charity"
-    expected = {
-        "node": ["vibeface-core"],
-        "bridge": ["vibeface-bridge", "vibeface-client", "vibeface-core", "vibeface-control", "vibeface"],
-        "protocol": ["vibeface-protocol", "vibeface-bridge", "vibeface-client", "vibeface-core", "vibeface-control", "vibeface", "vibeface-secure-ffi", "vibeface-native-transport"],
-        "secure": ["vibeface-secure", "vibeface-client", "vibeface-core", "vibeface-control", "vibeface", "vibeface-secure-ffi", "vibeface-native-transport"],
-        "client": ["vibeface-client", "vibeface-core", "vibeface"],
-        "control": ["vibeface-core", "vibeface-control", "vibeface"],
-        "cli": ["vibeface"],
-        "delivery": ["vibeface-core", "vibeface-delivery"],
-    }
-    for crate, packages in expected.items():
+    for crate in ("node", "bridge", "protocol", "secure", "client", "control", "cli", "delivery"):
         source = "apps/core/src/lib.rs" if crate == "node" else "apps/cli/src/lib.rs" if crate == "cli" else f"crates/{crate}/src/lib.rs"
         plan = make_plan([source])
-        assert plan["rust_packages"] == packages and plan["test_tiers"] == ["fast"]
-        assert plan["package_mode"] == "web" and plan["package_matrix"]["include"] == list(PLATFORMS[:1])
-    assert make_plan(["crates/control/src/lib.rs"])["node"]
-    assert make_plan(["crates/control/src/lib.rs"])["rust_packages"] == expected["control"]
+        assert crate in plan["scopes"] and not plan["docs_only"]
+        assert plan["rust_packages"] == [] and plan["test_tiers"] == [] and plan["required_jobs"] == ["quick-check"]
+        assert plan["package_mode"] == "web" and plan["package_matrix"]["include"] == []
+    control_plan = make_plan(["crates/control/src/lib.rs"])
+    assert control_plan["scopes"] == ["control"] and not control_plan["node"] and control_plan["rust_packages"] == []
     for path in ("crates/delivery/Cargo.toml", "crates/delivery/abi/Statement.sol", "crates/delivery/proof/guest/src/main.rs", "crates/delivery/proof/fixtures/manifest.json", "contracts/delivery/DeliveryEscrow.sol", "contracts/delivery/package-lock.json", "tests/fixtures/delivery-probe/Cargo.toml", "tests/fixtures/delivery-probe/Cargo.lock", "tests/fixtures/delivery-probe/src/main.rs", "apps/core/src/net/mesh/record.rs", "apps/core/src/delivery/wallet.rs", "apps/core/src/client.rs", "scripts/check-delivery.py", "scripts/install-delivery-toolchain.py"):
         selected = make_plan([path])
-        assert selected["scopes"] == ["delivery"] and selected["delivery"]
-        assert selected["rust_packages"] == expected["delivery"] and selected["web"]
-        assert "delivery" in selected["required_jobs"]
-        assert "package" in selected["required_jobs"] and selected["package_matrix"]["include"][0]["target"] == "x86_64-unknown-linux-gnu"
+        assert selected["scopes"] == ["delivery"] and not selected["delivery"] and not selected["docs_only"]
+        assert selected["rust_packages"] == [] and not selected["web"]
+        assert selected["required_jobs"] == ["quick-check"] and selected["package_matrix"]["include"] == []
     assert not docs["delivery"] and not web["delivery"]
     for path in ("Cargo.toml", "Cargo.lock", "apps/core/Cargo.toml", "apps/cli/Cargo.toml", "crates/control/Cargo.toml", ".cargo/config.toml", "rust-toolchain.toml", ".github/workflows/ci.yml", "scripts/ci.py", "new-build-input"):
-        assert make_plan([path])["rust_packages"] == list(PACKAGES)
-    assert make_plan(["apps/app/src/a.tsx", "apps/core/src/api.rs"])["rust_packages"] == ["vibeface-core"]
-    assert make_plan(["apps/cli/src/main.rs"])["rust_packages"] == ["vibeface"]
-    assert make_plan(["apps/core/schema.hcl"])["node"]
-    assert make_plan(["install.sh"])["node"]
+        selected = make_plan([path])
+        assert selected["full"] and not selected["docs_only"] and selected["rust_packages"] == [] and selected["required_jobs"] == ["quick-check"]
+    assert make_plan(["apps/app/src/a.tsx", "apps/core/src/api.rs"])["scopes"] == ["node", "web"]
+    assert make_plan(["apps/cli/src/main.rs"])["scopes"] == ["cli"]
+    assert make_plan(["apps/core/schema.hcl"])["scopes"] == ["node"]
+    assert make_plan(["install.sh"])["scopes"] == ["node"]
     for path in ("packages/client/src/avatar/derived-faces.json", "packages/client/src/avatar/face.ts"):
         shared = make_plan([path])
-        assert shared["scopes"] == ["mobile", "node"] and shared["rust_packages"] == ["vibeface-core"] and shared["web"]
+        assert shared["scopes"] == ["mobile", "node"] and not shared["docs_only"] and shared["rust_packages"] == [] and not shared["web"]
     for event in ("schedule", "workflow_dispatch", "merge_group"):
         assert make_plan(["README.md"], event)["rust_packages"] == list(PACKAGES)
         assert make_plan(["README.md"], event)["mobile"] and make_plan(["README.md"], event)["desktop"]
@@ -267,23 +272,66 @@ def planner_matrix():
     assert not make_plan(["apps/core/src/api.rs"])["npm"]
     assert not make_plan(["apps/core/src/api.rs"], channel="stable")["npm"]
     assert not make_plan(["apps/core/src/api.rs"], channel="rc")["npm"]
-    for event in ("push", "merge_group"):
-        core = make_plan(["Cargo.lock"], event)
-        assert core["test_tiers"] == ["fast"] and not core["check_msrv"] and not core["npm"]
-        assert core["package_matrix"]["include"] == list(PLATFORMS[:1])
-        assert core["package_mode"] == "web" and "rust-check" in core["required_jobs"]
+    # Light CI for pull_request and branch push across Rust, web, mobile, desktop, delivery, and full inputs.
+    light_false_flags = ("web", "web_tests", "crypto", "www", "mobile", "desktop", "node", "delivery", "npm", "check_msrv")
+    light_cases = (
+        ["apps/core/src/api.rs"],
+        ["apps/app/src/routes/index.tsx"],
+        ["apps/mobile/app/_layout.tsx"],
+        ["apps/desktop/src/host/lifecycle.rs"],
+        ["crates/delivery/Cargo.toml"],
+        ["Cargo.lock"],
+        ["Cargo.lock", "apps/web/x.ts"],
+    )
+    for event in ("pull_request", "push"):
+        for paths in light_cases:
+            light = make_plan(paths, event)
+            assert all(light[flag] is False for flag in light_false_flags), (event, paths, light)
+            assert light["rust_packages"] == [] and light["test_tiers"] == []
+            assert light["package_matrix"] == {"include": []} and light["package_mode"] == "web"
+            assert light["required_jobs"] == ["quick-check"]
+            if paths != ["apps/desktop/src/host/lifecycle.rs"] or event == "push":
+                assert not light["docs_only"], (event, paths)
+    # Non-light events retain full coverage unchanged.
+    merge_core = make_plan(["Cargo.lock"], "merge_group")
+    assert merge_core["test_tiers"] == ["fast"] and not merge_core["check_msrv"] and not merge_core["npm"]
+    assert merge_core["package_matrix"]["include"] == list(PLATFORMS[:1])
+    assert merge_core["package_mode"] == "web" and merge_core["required_jobs"] == required_full
+    assert merge_core["rust_packages"] == list(PACKAGES) and merge_core["desktop"] and merge_core["delivery"]
     pull = make_plan(["Cargo.lock"], "pull_request")
-    assert pull["test_tiers"] == [] and pull["package_matrix"]["include"] == [] and not pull["desktop"] and not pull["delivery"]
-    assert {"rust-check", "web", "mobile-check", "www"} <= set(pull["required_jobs"])
-    assert not {"rust-fast", "package", "desktop-check", "delivery", "web-tests"} & set(pull["required_jobs"])
+    assert pull["full"] and not pull["docs_only"] and not pull["extended"]
+    assert pull["test_tiers"] == [] and pull["package_matrix"] == {"include": []} and pull["package_mode"] == "web"
+    assert pull["rust_packages"] == [] and all(pull[flag] is False for flag in light_false_flags)
+    assert pull["required_jobs"] == ["quick-check"]
+    required_extended = ["quick-check", "crypto-web", "web", "mobile-check", "desktop-check",
+                         "rust-check", "rust-fast", "rust-slow", "delivery", "package", "npm-package", "npm-smoke", "www"]
     for event, ref_type in (("schedule", "branch"), ("workflow_dispatch", "branch"), ("push", "tag")):
         extended = make_plan([], event, ref_type=ref_type)
         assert extended["test_tiers"] == ["fast", "slow"] and extended["check_msrv"] and extended["npm"]
         assert extended["package_matrix"]["include"] == list(PLATFORMS)
-        assert extended["package_mode"] == "node"
+        assert extended["package_mode"] == "node" and extended["required_jobs"] == required_extended
+    # Gate accepts a light plan when only quick-check succeeds and the rest are skipped, and rejects a failed quick-check.
+    for event in ("pull_request", "push"):
+        light_plan = make_plan(["Cargo.lock", "apps/app/src/routes/index.tsx"], event)
+        light_needs = {job: {"result": "success" if job == "quick-check" else "skipped"} for job in JOBS}
+        light_needs["plan"] = {"result": "success", "outputs": {"plan": json.dumps(light_plan)}}
+        gate(light_needs)
+        for result in ("failure", "cancelled", "skipped", "missing"):
+            broken = json.loads(json.dumps(light_needs))
+            if result == "missing":
+                del broken["quick-check"]
+            else:
+                broken["quick-check"] = {"result": result}
+            expect_failure(lambda: gate(broken))
+        for result in ("failure", "cancelled"):
+            broken = json.loads(json.dumps(light_needs))
+            broken["rust-fast"] = {"result": result}
+            expect_failure(lambda: gate(broken))
+        expect_failure(lambda: gate(light_needs, dict(light_plan, required_jobs=[])))
+        expect_failure(lambda: gate(light_needs, dict(light_plan, web=True)))
     needs = {job: {"result": "success" if job in web["required_jobs"] else "skipped"} for job in JOBS}
     for source, check in (("apps/desktop/src/host/lifecycle.rs", "desktop-check"), ("apps/mobile/app/_layout.tsx", "mobile-check")):
-        selected = make_plan([source])
+        selected = make_plan([source], "merge_group")
         selected_needs = {job: {"result": "success" if job in selected["required_jobs"] else "skipped"} for job in JOBS}
         selected_needs["plan"] = {"result": "success"}
         gate(selected_needs, selected)
@@ -298,13 +346,14 @@ def planner_matrix():
     gate(needs)
     for result in ("failure", "cancelled", "skipped", "missing"):
         broken = json.loads(json.dumps(needs))
-        broken["web"] = {"result": result}
+        broken["quick-check"] = {"result": result}
         expect_failure(lambda: gate(broken))
     broken = json.loads(json.dumps(needs))
     broken["plan"]["result"] = "skipped"
     expect_failure(lambda: gate(broken))
-    www_needs = {job: {"result": "success" if job in www["required_jobs"] else "skipped"} for job in JOBS}
-    www_needs["plan"] = {"result": "success", "outputs": {"plan": json.dumps(www)}}
+    www_merge = make_plan(["apps/www/src/routes/index.tsx"], "merge_group")
+    www_needs = {job: {"result": "success" if job in www_merge["required_jobs"] else "skipped"} for job in JOBS}
+    www_needs["plan"] = {"result": "success", "outputs": {"plan": json.dumps(www_merge)}}
     gate(www_needs)
     broken = json.loads(json.dumps(www_needs))
     del broken["www"]
@@ -314,7 +363,7 @@ def planner_matrix():
         broken["rust-slow"]["result"] = result
         expect_failure(lambda: gate(broken))
     gate({job: value for job, value in needs.items() if job != "rust-slow"})
-    weakened = dict(web, required_jobs=["quick-check"])
+    weakened = dict(merge_core, required_jobs=["quick-check"])
     expect_failure(lambda: gate(needs, weakened))
     ready = make_plan([], "workflow_dispatch")
     expect_failure(lambda: gate(needs, dict(ready, test_tiers=["fast"])))
@@ -351,7 +400,7 @@ def planner_matrix():
             broken = json.loads(json.dumps(native_needs))
             broken[job] = {"result": result}
             expect_failure(lambda: gate(broken, policy="linux-native"))
-    delivery_plan = make_plan(["crates/delivery/proof/fixtures/manifest.json"])
+    delivery_plan = make_plan(["crates/delivery/proof/fixtures/manifest.json"], "merge_group")
     delivery_needs = {job: {"result": "success" if job in delivery_plan["required_jobs"] else "skipped"} for job in JOBS}
     delivery_needs["plan"] = {"result": "success", "outputs": {"plan": json.dumps(delivery_plan)}}
     gate(delivery_needs)
