@@ -104,8 +104,9 @@ def scope_plan(scopes, event, ref_type, channel, *, package_policy="standard"):
         or package_policy == "linux-native" and event != "workflow_dispatch"
     ):
         raise ValueError("Invalid CI scopes or scenario")
+    light = event in {"pull_request", "push"} and ref_type == "branch" and package_policy == "standard"
     extended = event in {"schedule", "workflow_dispatch"} or ref_type == "tag"
-    # Pull requests get lint, types, and builds only; tests and packaging run after merge on main.
+    # PRs and branch pushes run only quick-check; full coverage runs on merge_group, schedule, workflow_dispatch and release tags.
     checks_only = event == "pull_request"
     full = "full" in scopes or extended or event == "merge_group"
     affected = set(DEPENDENTS) if full else scopes & set(DEPENDENTS)
@@ -127,11 +128,38 @@ def scope_plan(scopes, event, ref_type, channel, *, package_policy="standard"):
     slow = "node" in affected and extended
     delivery = (full or "delivery" in affected or "delivery-acceptance" in scopes) and not checks_only
     platforms = PLATFORMS if "node" in affected and extended and package_policy == "standard" else PLATFORMS[:1]
+    docs_only = not crypto and not packages and not mobile and not desktop and "release-tools" not in scopes
+    if light:
+        return {
+            "full": full,
+            "extended": extended,
+            "check_msrv": False,
+            "docs_only": docs_only,
+            "event": event,
+            "package_policy": package_policy,
+            "ref_type": ref_type,
+            "channel": channel,
+            "scopes": sorted(scopes),
+            "web": False,
+            "web_tests": False,
+            "crypto": False,
+            "www": False,
+            "mobile": False,
+            "desktop": False,
+            "node": False,
+            "delivery": False,
+            "rust_packages": [],
+            "test_tiers": [],
+            "package_mode": "web",
+            "package_matrix": {"include": []},
+            "npm": False,
+            "required_jobs": [job for job in JOBS if job == "quick-check"],
+        }
     plan = {
         "full": full,
         "extended": extended,
         "check_msrv": bool(packages) and extended,
-        "docs_only": not crypto and not packages and not mobile and not desktop and "release-tools" not in scopes,
+        "docs_only": docs_only,
         "event": event,
         "package_policy": package_policy,
         "ref_type": ref_type,

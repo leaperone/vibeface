@@ -49,8 +49,9 @@ def coverage_self_test(directory, base, nonancestor):
         with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps({"workflow_runs": runs}).encode())) as query:
             cumulative = event_plan(args)
             assert cumulative["coverage_base"] == base and cumulative["coverage_head"] == head and cumulative["baseline_run_id"] == 7
-            assert cumulative["scopes"] == ["docs", "node"] and cumulative["rust_packages"] == ["vibeface-core"]
-            assert cumulative["test_tiers"] == ["fast"] and not cumulative["extended"]
+            assert cumulative["scopes"] == ["docs", "node"] and cumulative["rust_packages"] == []
+            assert cumulative["test_tiers"] == [] and not cumulative["extended"] and not cumulative["docs_only"]
+            assert cumulative["required_jobs"] == ["quick-check"]
             request = query.call_args.args[0]
             assert request.full_url == "https://api.github.com/repos/fixture/vibeface/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100"
             assert request.get_header("Authorization") == "Bearer fixture-token"
@@ -65,10 +66,12 @@ def coverage_self_test(directory, base, nonancestor):
             with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps({"workflow_runs": runs}).encode())):
                 fallback = event_plan(args)
                 assert fallback["coverage_base"] is None and fallback["coverage_reason"] == "no-trusted-main-push"
-                assert fallback["rust_packages"] == list(PACKAGES) and fallback["test_tiers"] == ["fast"]
+                assert fallback["full"] and not fallback["docs_only"]
+                assert fallback["rust_packages"] == [] and fallback["test_tiers"] == [] and fallback["required_jobs"] == ["quick-check"]
         for response in (OSError("API unavailable"), http.client.IncompleteRead(b""), urllib.error.HTTPError("https://api.github.com", 401, "unauthorized", {}, None), io.BytesIO(b"invalid JSON")):
             with patch("urllib.request.urlopen", **({"side_effect": response} if isinstance(response, Exception) else {"return_value": response})):
-                assert event_plan(args)["rust_packages"] == list(PACKAGES)
+                errored = event_plan(args)
+                assert errored["coverage_base"] is None and errored["coverage_reason"] == "no-trusted-main-push" and errored["full"] and errored["required_jobs"] == ["quick-check"]
         with patch.dict(os.environ, {"GH_TOKEN": ""}), patch("urllib.request.urlopen", side_effect=AssertionError("No token must not query the API")):
             assert event_plan(args)["coverage_base"] is None
             assert event_plan(args)["full"]
@@ -76,8 +79,9 @@ def coverage_self_test(directory, base, nonancestor):
         needs["plan"] = {"result": "success"}
         with patch("urllib.request.urlopen", side_effect=AssertionError("Gate must not query a later baseline")):
             gate(needs, cumulative)
-            for altered in (dict(cumulative, coverage_head=rust_head), dict(cumulative, coverage_base=head), dict(cumulative, coverage_base=nonancestor), dict(cumulative, coverage_base=None), dict(cumulative, scopes=["docs"]), dict(cumulative, required_jobs=["quick-check"]), dict(cumulative, event="workflow_dispatch"), dict(cumulative, local_process_modes=[])):
+            for altered in (dict(cumulative, coverage_head=rust_head), dict(cumulative, coverage_base=head), dict(cumulative, coverage_base=nonancestor), dict(cumulative, coverage_base=None), dict(cumulative, scopes=["docs"]), dict(cumulative, required_jobs=[]), dict(cumulative, required_jobs=["quick-check", "rust-check"]), dict(cumulative, event="workflow_dispatch"), dict(cumulative, local_process_modes=[])):
                 expect_failure(lambda: gate(needs, altered))
+            gate({"plan": {"result": "success"}, **{job: {"result": "success" if job == "quick-check" else "skipped"} for job in JOBS}}, fallback)
             gate({"plan": {"result": "success"}, **{job: {"result": "success"} for job in JOBS}}, fallback)
             for event in ("schedule", "workflow_dispatch", "merge_group"):
                 with patch.dict(os.environ, {"GITHUB_EVENT_NAME": event}):
@@ -93,14 +97,15 @@ def coverage_self_test(directory, base, nonancestor):
         with patch.dict(os.environ, {"GITHUB_SHA": unit_head}):
             with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps({"workflow_runs": [successful]}).encode())):
                 accumulated = event_plan(args)
-                assert accumulated["rust_packages"] == ["vibeface-core"] and "package" in accumulated["required_jobs"]
+                assert accumulated["scopes"] == ["docs", "node", "web-tests"] and accumulated["rust_packages"] == [] and accumulated["required_jobs"] == ["quick-check"]
             with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps({"workflow_runs": [dict(successful, head_sha=head)]}).encode())):
                 only_tests = event_plan(args)
-                assert only_tests["required_jobs"] == ["quick-check", "crypto-web", "web-tests"]
+                assert only_tests["scopes"] == ["web-tests"] and not only_tests["docs_only"] and not only_tests["web_tests"]
+                assert only_tests["required_jobs"] == ["quick-check"]
                 unit_needs = {job: {"result": "success" if job in only_tests["required_jobs"] else "skipped"} for job in JOBS}
                 unit_needs["plan"] = {"result": "success"}
                 gate(unit_needs, only_tests)
-                expect_failure(lambda: gate(unit_needs, dict(only_tests, web_tests=False)))
+                expect_failure(lambda: gate(unit_needs, dict(only_tests, web_tests=True)))
     print("Cumulative push coverage, API fallback and frozen gate self-tests passed")
 
 def changed_ranges_and_metadata(scratch):
@@ -125,7 +130,7 @@ def changed_ranges_and_metadata(scratch):
         git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "user.name=CI self-test", "-c", "user.email=ci@example.invalid", "commit", "--quiet", "-m", "rename and delete", cwd=directory)
         paths = changed_paths(base, "HEAD", "pull_request", cwd=directory)
         assert set(paths) == {"README.md", "README.zh-CN.md", "apps/core/src/old.rs", "apps/app/old.rs"}
-        assert make_plan(paths)["rust_packages"] == ["vibeface-core"]
+        assert make_plan(paths)["scopes"] == ["docs", "node", "web"] and make_plan(paths)["rust_packages"] == [] and make_plan(paths)["required_jobs"] == ["quick-check"]
         assert make_plan(paths)["local_process_modes"] == ["memory-sync", "auto-route", "default", "phase1", "chat-agent", "phase4", "public-node", "mesh", "phase5"]
         pr_head = git("rev-parse", "HEAD", cwd=directory).decode().strip()
         git("checkout", "--quiet", "--detach", base, cwd=directory)
@@ -147,7 +152,7 @@ def changed_ranges_and_metadata(scratch):
                 selected = event_plan(arguments)
                 diff.assert_called_with(new_base, pr_head, "pull_request")
                 assert selected == dict(make_plan(paths, "pull_request"), coverage_base=new_base, coverage_head=pr_head, coverage_reason="event-range", baseline_run_id=None)
-                assert selected["test_tiers"] == [] and "rust-check" in selected["required_jobs"]
+                assert selected["test_tiers"] == [] and selected["required_jobs"] == ["quick-check"]
         git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-c", "user.name=CI self-test", "-c", "user.email=ci@example.invalid", "merge", "--quiet", "--no-ff", "--no-edit", pr_head, cwd=directory)
         merge_head = git("rev-parse", "HEAD", cwd=directory).decode().strip()
         environment.update(GITHUB_ACTIONS="true", GITHUB_SHA=merge_head)
@@ -155,7 +160,7 @@ def changed_ranges_and_metadata(scratch):
             selected = event_plan(arguments)
             assert selected["coverage_head"] == merge_head != pr_head
             assert selected["changed_files"] == len(paths)
-            needs = {"plan": {"result": "success"}, **{job: {"result": "success"} for job in selected["required_jobs"]}}
+            needs = {"plan": {"result": "success"}, **{job: {"result": "success" if job in selected["required_jobs"] else "skipped"} for job in JOBS}}
             gate(needs, selected)
         coverage_self_test(directory, base, new_base)
         for version, channel in (("1.2.3", "stable"), ("1.2.3-rc.2", "rc"), ("1.2.3-hourly.2026101923", "hourly")):
