@@ -43,6 +43,10 @@ const stamp = (ms: number) => new Date(ms).toISOString()
 export function failureCopyText(failure: FailureRef): string {
   return [`错误编号 ${failure.ref}`, `时间 ${stamp(failure.at_ms)}`, failure.conversation_id ? `会话 ${failure.conversation_id}` : null].filter(Boolean).join('\n')
 }
+/** Button a11y for copying the short failure number, the same on web and the phone. */
+export function copyErrorRefLabel(ref: string): string {
+  return `复制错误编号 ${ref}`
+}
 
 /** The message a problem report sends to the primary bot; parts the person left out are omitted. */
 export function problemReport({ description, conversation_id, ref }: { description: string; conversation_id?: string; ref?: string }): string {

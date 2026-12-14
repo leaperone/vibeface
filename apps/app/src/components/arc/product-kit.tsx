@@ -3,7 +3,7 @@
 import { terms } from "@/lib/glossary"
 import { useClipboard } from "@/lib/use-clipboard"
 import { cn } from "@/lib/utils"
-import { failureCopyText,failureRef,type FailureRef } from "@vibeface/client/lib/error-ref.ts"
+import { copyErrorRefLabel,failureCopyText,failureRef,type FailureRef } from "@vibeface/client/lib/error-ref.ts"
 import { rawError } from "@vibeface/client/lib/errors.ts"
 import { messageOf } from "@vibeface/client/lib/node.ts"
 import { Alert } from "@vibeface/uiarc/alert/alert.tsx"
@@ -84,7 +84,7 @@ export function InlineError({ error, action, className }: { error: unknown; acti
 /** The failed request's number as `#` and eight characters; a press copies it with its time and conversation. */
 function FailureRefButton({ failure }: { failure: FailureRef }) {
   const clipboard = useClipboard(failure, { onCopied: () => toast("已复制错误编号", { tone: "success" }), onFailed: () => toast("复制失败，请重试。", { tone: "warning" }) })
-  return <Button type="button" variant="ghost" size="sm" className="font-mono tabular-nums" title="复制错误编号" aria-label={`复制错误编号 ${failure.ref}`} onClick={() => void clipboard.copy(failureCopyText(failure))}>{clipboard.copied ? <Check aria-hidden="true" className="text-success" /> : <Copy aria-hidden="true" />}#{failure.ref}</Button>
+  return <Button type="button" variant="ghost" size="sm" className="font-mono tabular-nums" title="复制错误编号" aria-label={copyErrorRefLabel(failure.ref)} onClick={() => void clipboard.copy(failureCopyText(failure))}>{clipboard.copied ? <Check aria-hidden="true" className="text-success" /> : <Copy aria-hidden="true" />}#{failure.ref}</Button>
 }
 export function StatusPill({ tone = "neutral", icon: Icon, children, className }: { tone?: Tone; icon?: LucideIcon; children: ReactNode; className?: string }) {
   return <Badge tone={tone} icon={Icon ? <Icon aria-hidden="true" /> : undefined} className={className}>{children}</Badge>

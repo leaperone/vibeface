@@ -27,6 +27,9 @@ export const botCopy = {
   requestSaved: "修改请求已保存在主聊天，等待 Bot 确认。",
   noPrimary: "还没有主 Bot。先在 Bot 信息里设一个。",
   rememberPreference: "记为这个 Bot 的偏好",
+  requestDraft: "修改请求草稿",
+  pauseSchedule: "暂停后续执行",
+  resumeSchedule: "恢复后续执行",
   rewriteInstructions: (instructions: string) => `请把这个 Bot 的职责与合作约定改为：\n\n${instructions}`,
   saveInstructions: (instructions: string) => `请把下面内容保存为这个 Bot 的职责与合作约定：\n\n${instructions}`,
 }
@@ -36,6 +39,7 @@ export const pendingBotCopy = {
   retry: "再试一次",
   unconfirmed: "上次没确认是否建好，内容保持不变。",
   rejected: "上次没建成，确认后可以修改。",
+  namePlaceholder: "例如：项目 Bot",
   instructionsPlaceholder: "例如：帮我维护项目，回答问题并检查修改。",
   instructionsNote: "这些是可编辑的职责与合作约定，不改变设备或目录权限。",
   noFolders: "还没有可用的文件夹",
@@ -247,6 +251,11 @@ export function scheduleName(scheduleId: string, bot: BotSettings | undefined, c
     if (change.kind === "schedule" && change.schedule_id === scheduleId) return (change.after ?? change.before)?.name ?? "定时任务"
   }
   return "定时任务"
+}
+
+/** Composer target when the person opened the chat on a routine, the same on web and the phone. */
+export function routineTargetLabel(name: string): string {
+  return `例行任务 · ${name}`
 }
 
 /**

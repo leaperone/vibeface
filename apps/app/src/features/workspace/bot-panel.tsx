@@ -158,7 +158,7 @@ export function BotPanelButton() {
             <SettingsRow icon={Bell} label={contactCopy.notifyBot} description={contactCopy.scope}><Switch aria-label={`接收 ${bot.name} 的提醒`} checked={!settings.mutedConversations.includes(bot.conversation_id)} disabled={!networkId} onCheckedChange={enabled => { try { const current = preferences.read(); preferences.write({ ...current, mutedConversations: enabled ? current.mutedConversations.filter(id => id !== bot.conversation_id) : [...current.mutedConversations, bot.conversation_id] }) } catch (cause) { toast(messageOf(cause), { tone: 'danger' }) } }} /></SettingsRow>
             {workspace.notificationButton.state !== 'on' ? <p className="px-4 pb-3 text-sm text-secondary">浏览器提醒尚未开启；解除静音不会申请系统权限。</p> : null}
           </SettingsGroup>
-          {request ? <SettingsGroup title="修改请求草稿"><div className="p-4"><BotRequestDraft key={`${workspace.generation}:${bot.conversation_id}:${request.key}`} bot={bot} initialText={request.text} onClose={() => setRequest(null)} /></div></SettingsGroup> : null}
+          {request ? <SettingsGroup title={botCopy.requestDraft}><div className="p-4"><BotRequestDraft key={`${workspace.generation}:${bot.conversation_id}:${request.key}`} bot={bot} initialText={request.text} onClose={() => setRequest(null)} /></div></SettingsGroup> : null}
           {rows.length ? <SettingsGroup title={`定时任务 · ${view.schedules.length}`}>
             <p className="px-4 pt-3 text-sm text-secondary">{contactCopy.pause}</p>
             {!workspace.connectionOnline || workspace.dataOrigin === 'cache' ? <p role="status" className="px-4 text-sm text-secondary">当前显示上次保存的约定和时间。连接后可查看最新内容。</p> : null}
@@ -182,7 +182,7 @@ export function BotPanelButton() {
                   <Button type="button" variant="ghost" autoFocus onClick={() => { refocus.current = schedule.schedule_id; setConfirming(null) }}>取消</Button>
                   <ActionButton variant="danger" disabled={!workspace.writable} action={() => remove(schedule, index)}>删除</ActionButton>
                 </> : <span className="-me-2 flex">
-                  <ActionButton variant="ghost" label={`${schedule.enabled ? '暂停后续执行' : '恢复后续执行'}：${schedule.name}`} disabled={!workspace.writable} action={() => workspace.controlSchedule(schedule.schedule_id, schedule.enabled ? "pause" : "resume")}>
+                  <ActionButton variant="ghost" label={`${schedule.enabled ? botCopy.pauseSchedule : botCopy.resumeSchedule}：${schedule.name}`} disabled={!workspace.writable} action={() => workspace.controlSchedule(schedule.schedule_id, schedule.enabled ? "pause" : "resume")}>
                     {schedule.enabled ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
                   </ActionButton>
                   <Button ref={returnFocus(schedule.schedule_id)} type="button" variant="ghost" size="md" aria-label="删除" title="删除" disabled={!workspace.writable} onClick={() => setConfirming(schedule.schedule_id)}>

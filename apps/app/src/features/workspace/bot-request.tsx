@@ -23,7 +23,7 @@ export function BotRequestDraft({ bot, initialText, onClose }: { bot: Pick<BotRe
     finally { saving.current = false; if (active.current) setBusy(false) }
   }
   return <div className="grid min-w-0 gap-3">
-    <Textarea id="bot-request-text" label="修改请求草稿" value={text} maxLength={65536} readOnly={busy} onChange={event => setText(event.target.value)} />
+    <Textarea id="bot-request-text" label={botCopy.requestDraft} value={text} maxLength={65536} readOnly={busy} onChange={event => setText(event.target.value)} />
     <p className="text-sm text-secondary">{contactCopy.request}</p>
     <InlineError error={error} />
     <div className="flex flex-wrap gap-2">

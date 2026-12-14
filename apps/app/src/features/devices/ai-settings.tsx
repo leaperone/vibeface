@@ -946,7 +946,7 @@ export function AiSettings({
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm">
                   <span className="flex min-w-0 items-center gap-1.5 text-warning">
                     <CircleAlert aria-hidden="true" className="size-4 shrink-0" />
-                    <span className="truncate">{primarySummary.detail ?? "需要完成配置"}</span>
+                    <span className="truncate">{primarySummary.detail ?? deviceCopy.ai.needsConfig}</span>
                   </span>
                   {primaryAction.kind === "spawn" && selectedPrimary.app_server ? (
                     <Button
@@ -2041,12 +2041,12 @@ function EndpointDetails({
         data-1p-ignore=""
         spellCheck={false}
         maxLength={4096}
-        placeholder={endpoint?.has_api_key ? "已保存，留空不改" : "可留空"}
+        placeholder={endpoint?.has_api_key ? deviceCopy.ai.savedKeyPlaceholder : deviceCopy.ai.emptyKeyPlaceholder}
         value={token}
         disabled={working}
         onChange={(event) => setToken(event.target.value)}
       />
-      <Textarea label="可用模型（每行或逗号分隔）" required spellCheck={false} value={modelText} disabled={working} onChange={(event) => setModelText(event.target.value)} />
+      <Textarea label={deviceCopy.ai.modelsField} required spellCheck={false} value={modelText} disabled={working} onChange={(event) => setModelText(event.target.value)} />
       <p className="text-sm text-secondary">模型名填 custom/{models[0] ?? "<模型名>"}</p>
       {dirty || endpoint ? (
         <div className="flex flex-wrap gap-2">
@@ -2214,7 +2214,7 @@ function BackupPolicyEditor({
             />
             <Input
               label="模型名称"
-              aria-label={`备用模型 ${index + 1}`}
+              aria-label={deviceCopy.ai.backupModel(index)}
               placeholder="模型名称"
               required
               value={candidate.model}

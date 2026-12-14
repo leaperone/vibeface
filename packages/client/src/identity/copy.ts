@@ -301,6 +301,11 @@ export const deviceCopy = {
     codexHome: '节点 Codex 目录',
     codexHomeAuto: '由节点自动创建',
     sessionsDir: '会话目录',
+    needsConfig: '需要完成配置',
+    savedKeyPlaceholder: '已保存，留空不改',
+    emptyKeyPlaceholder: '可留空',
+    modelsField: '可用模型（每行或逗号分隔）',
+    backupModel: (index: number) => `备用模型 ${index + 1}`,
   },
 }
 

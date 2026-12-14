@@ -52,7 +52,7 @@ export default function NewBot() {
     {pending ? <Text role="status" className="rounded-control bg-surface-muted p-3 text-sm">{pending.submission?.state === 'rejected' ? pendingBotCopy.rejected : pendingBotCopy.unconfirmed}</Text> : null}
     <View className="gap-2">
       <Text className="text-sm font-medium text-muted">名称</Text>
-      <Input accessibilityLabel="名称" placeholder="例如：项目 Bot" maxLength={512} value={name} editable={!locked} onChangeText={setName} />
+      <Input accessibilityLabel="名称" placeholder={pendingBotCopy.namePlaceholder} maxLength={512} value={name} editable={!locked} onChangeText={setName} />
     </View>
     <View className="gap-2">
       <Text className="text-sm font-medium text-muted">它负责什么 <Text className="text-sm text-muted/70">可选</Text></Text>

@@ -21,8 +21,8 @@ import { canRememberMessage } from '@vibeface/client/workspace/memory.ts'
 import { setUpOnManager } from '@vibeface/client/identity/copy.ts'
 import { messageOf } from '@vibeface/client/lib/node.ts'
 import { ErrorText } from '@/components/action'
-import { botCopy, scheduleName } from '@vibeface/client/workspace/bot-settings.ts'
-import { conversationCopy, queueMainTextPlaceholder, queueMainTextRefusal } from '@vibeface/client/workspace/labels.ts'
+import { botCopy, routineTargetLabel, scheduleName } from '@vibeface/client/workspace/bot-settings.ts'
+import { activityTriggerLabel, conversationCopy, queueMainTextPlaceholder, queueMainTextRefusal } from '@vibeface/client/workspace/labels.ts'
 import { unreachable } from '@vibeface/client/workspace/home.ts'
 import { botMood, BotFace, ScreenFaces, type FaceBot } from '@/components/bot-face'
 import { OfflineBar } from '@/components/connection-pill'
@@ -375,7 +375,7 @@ export default function ChatScreen() {
   if (!bot || !id) return <EmptyState icon={Bot} title={botCopy.notFound} className="flex-1 justify-center" />
   const routineTrigger = selectedTarget.startsWith('routine:') ? selectedTarget.slice(8) : null
   // Supplementing a work happens on its own page; this composer sends to the main chat, or to the routine it was opened for.
-  const targetOption: { label: string; target: InputTarget } = routineTrigger ? { label: `例行任务 · ${scheduleName(routineTrigger, live?.data?.bot_settings, live?.data?.changes)}`, target: { kind: 'routine' as const, bot_id: bot.bot_id, trigger: routineTrigger } } : { label: bot.name, target: { kind: 'bot_main' as const, bot_id: bot.bot_id } }
+  const targetOption: { label: string; target: InputTarget } = routineTrigger ? { label: routineTargetLabel(scheduleName(routineTrigger, live?.data?.bot_settings, live?.data?.changes)), target: { kind: 'routine' as const, bot_id: bot.bot_id, trigger: routineTrigger } } : { label: bot.name, target: { kind: 'bot_main' as const, bot_id: bot.bot_id } }
   const inputTarget = targetOption.target
   const targetBusy = inputTarget.kind === 'routine' ? Boolean(live?.data?.scopeJobs.some((job) => job.trigger === inputTarget.trigger && inJobGroup('stoppable', job.state))) : Boolean(chat?.replying)
   const changeTarget = async (inputTarget: string) => {
@@ -444,7 +444,7 @@ export default function ChatScreen() {
     </Pressable>
   </Link>
   const runningHandoffs = handoffs.items.filter((item) => item.active).length
-  const activityLabel = extras.attention ? `动态，${extras.attention} 项要处理` : runningHandoffs ? `动态，${runningHandoffs} 项进行中` : '动态'
+  const activityLabel = activityTriggerLabel(extras.attention, runningHandoffs)
   // No background here: the screen paints it, and a painted view would come first natively and hide the list from scrollEdgeEffects.
   return <View className="flex-1">
     <Stack.Screen options={{

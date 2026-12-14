@@ -201,6 +201,10 @@ export const copyMessageId = '复制消息 ID'
 export function speakerName(role: string | undefined, sender: TranscriptMessage['sender'] | undefined, botName: string | undefined) {
   return role === 'user' ? '你' : role === 'bot' ? sender?.name ?? '另一个 Bot' : botName ?? 'Bot'
 }
+/** Quote bar a11y: the message being quoted, the same on web and the phone. */
+export function quoteBarLabel(who: string): string {
+  return `引用 ${who} 的消息`
+}
 
 export function isSubmitKey(event: { key: string; shiftKey: boolean; isComposing: boolean; keyCode: number }): boolean {
   return event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229

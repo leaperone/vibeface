@@ -90,7 +90,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
     </Details>
     <Section icon={ScrollText} title={botCopy.instructionsTitle}><Text selectable>{bot.instructions.trim() || botCopy.noInstructions}</Text><Button variant="secondary" className="self-start" onPress={() => setRequest({ key: 'profile', text: botCopy.rewriteInstructions(bot.instructions) })}><Text>{botCopy.adjustInstructions}</Text></Button></Section>
     <SettingsGroup title="主动联系"><NotificationSettings botId={bot.bot_id} /></SettingsGroup>
-    {request ? <Section icon={ScrollText} title="修改请求草稿"><BotRequestDraft key={`${shared.generation}:${bot.conversation_id}:${request.key}`} bot={bot} initialText={request.text} onClose={() => setRequest(null)} /></Section> : null}
+    {request ? <Section icon={ScrollText} title={botCopy.requestDraft}><BotRequestDraft key={`${shared.generation}:${bot.conversation_id}:${request.key}`} bot={bot} initialText={request.text} onClose={() => setRequest(null)} /></Section> : null}
     {schedules.length ? <Section icon={CalendarClock} title="定时任务" count={schedules.length}>
       <Text className="text-sm text-muted">{contactCopy.pause}</Text>
       {!shared.connectionOnline || shared.dataOrigin === 'cache' ? <Text role="status" className="text-sm text-muted">当前显示上次保存的约定和时间。连接后可查看最新内容。</Text> : null}
@@ -110,7 +110,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
           <Text className="text-sm text-muted">按已保存的约定触发。{schedule.every_minutes === undefined ? contactCopy.once : contactCopy.recurring}</Text>
           {cause && sourceBot ? <Link href={{ pathname: '/b/[botId]', params: { botId: sourceBot.bot_id, message: cause.message_id } }} asChild><Button variant="ghost" className="self-start"><Text>查看原约定</Text></Button></Link> : null}
           <View className="flex-row flex-wrap gap-2 pt-1">
-            <ActionButton variant="secondary" size="sm" icon={schedule.enabled ? Pause : Play} disabled={!shared.writable} action={() => shared.controlSchedule(schedule.schedule_id, schedule.enabled ? 'pause' : 'resume')}>{schedule.enabled ? '暂停后续执行' : '恢复后续执行'}</ActionButton>
+            <ActionButton variant="secondary" size="sm" icon={schedule.enabled ? Pause : Play} disabled={!shared.writable} action={() => shared.controlSchedule(schedule.schedule_id, schedule.enabled ? 'pause' : 'resume')}>{schedule.enabled ? botCopy.pauseSchedule : botCopy.resumeSchedule}</ActionButton>
             <Button variant="secondary" size="sm" disabled={!shared.writable} onPress={() => Alert.alert(`删除「${schedule.name}」？`, undefined, [
               { text: '取消', style: 'cancel' },
               { text: '删除', style: 'destructive', onPress: () => void shared.controlSchedule(schedule.schedule_id, 'delete').catch((error: unknown) => Alert.alert('删除失败', messageOf(error))) },

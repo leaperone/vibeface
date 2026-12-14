@@ -9,7 +9,7 @@ import { runtimeLabel } from "@vibeface/client/chat/protocol.ts"
 import { messageOf,providerNames } from "@vibeface/client/lib/node.ts"
 import { changeTitle,formatWhen,scheduleFrequency,scheduleNextRunSuffix } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { contextCopy,contextCoverageLabels,contextIndexLabels,contextInvalidation,contextStageMissing,contextStages,memoryConflictCountLabel,memoryConflictEpochLine,memoryConflictLabel,memoryConflictRecordLine,memoryConflictRevisionLine,memoryContinueFromCurrent,memoryControlCopy,memoryEntryMetaLine,memoryMissingCopy,memorySavedLabel,nativeSessionObservation,nodeName,remoteMemoryConflictLabel,schedulerStatus,sessionConfigCarryoverCopy,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
+import { contextCopy,contextCoverageLabels,contextIndexLabels,contextInvalidation,contextStageMissing,contextStages,memoryConflictCountLabel,memoryConflictEpochLine,memoryConflictLabel,memoryConflictRecordLine,memoryConflictRevisionLine,memoryContinueFromCurrent,memoryControlCopy,memoryEntryMetaLine,memoryMissingCopy,memorySavedLabel,memorySyncConflictCountLabel,nativeSessionObservation,nodeName,openBackgroundWorkLabel,remoteMemoryConflictLabel,schedulerStatus,sessionConfigCarryoverCopy,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
 import { memoryBase,memoryResultLabel,memorySaved,memorySyncConflictLabel,type MemoryControls } from "@vibeface/client/workspace/memory.ts"
 import { answerText,heldApproval } from "@vibeface/client/workspace/questions.ts"
 import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
@@ -170,7 +170,7 @@ function AgentContinuity({ data, nodes, connected, memory }: { data: Conversatio
   const status: ContinuityStatus = unavailable
     ? { tone: "warning", icon: Unplug, label: "当前状态未知", detail: "连接中断或负责设备不可达，显示最近读取的记录。" }
     : scheduler
-      ? { tone: "info", icon: openJobs.length ? Cpu : CircleCheck, label: openJobs.length === 1 ? schedulerStatus(openJobs[0].state).label : openJobs.length ? `${openJobs.length} 项后台工作未结束` : "状态已读取", detail: runtime ? runtimeLabel(runtime) : "当前快照尚未记录回合配置。" }
+      ? { tone: "info", icon: openJobs.length ? Cpu : CircleCheck, label: openJobs.length === 1 ? schedulerStatus(openJobs[0].state).label : openJobs.length ? openBackgroundWorkLabel(openJobs.length) : "状态已读取", detail: runtime ? runtimeLabel(runtime) : "当前快照尚未记录回合配置。" }
       : { tone: "neutral", icon: CircleDashed, label: contextCopy.backgroundWorkUnprovided, detail: "Bot 身份和共享事实仍会保留。" }
   const owner = data.conversation?.owner
   const ownerName = nodeName(owner ?? undefined, { nodes })
@@ -287,7 +287,7 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
     {settings.memory_conflicts?.length ? <Details label={memoryConflictCountLabel(settings.memory_conflicts.length)}>
       <ul className="grid gap-2">{settings.memory_conflicts.map((conflict) => <li key={conflict.history_id} className="grid gap-1"><p>{memoryConflictLabel(conflict.reason)}</p><p className="break-all font-mono text-sm">{memoryConflictEpochLine(conflict)}</p><p className="break-all font-mono text-sm">{memoryConflictRevisionLine(conflict)}</p></li>)}</ul>
     </Details> : null}
-    <Details label={`查看同步冲突 · ${settings.memory_sync_conflicts.items.length}${settings.memory_sync_conflicts.has_more ? '+' : ''}`}>
+    <Details label={memorySyncConflictCountLabel(settings.memory_sync_conflicts.items.length, settings.memory_sync_conflicts.has_more)}>
       <p className="text-sm text-secondary">同步冲突记录共享历史中的其他分支，不代表未保存草稿或本轮待办。</p>
       {settings.memory_sync_conflicts.items.length ? <ul className="grid gap-2">{settings.memory_sync_conflicts.items.map((conflict) => <li key={`${conflict.memory_id}:${conflict.losing_revision}`} className="grid gap-1"><p>{memorySyncConflictLabel(conflict.reason)}</p><p className="break-all font-mono text-sm">记忆 {conflict.memory_id}</p><p className="break-all font-mono text-sm">当前 {conflict.winning_revision} · 其他分支 {conflict.losing_revision}</p></li>)}</ul> : <p className="text-sm text-secondary">当前入口未发现同步冲突</p>}
       {settings.memory_sync_conflicts.has_more ? <p className="text-sm text-secondary">仅显示前 50 项同步冲突</p> : null}

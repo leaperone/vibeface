@@ -1,4 +1,4 @@
-import { quoteLine, quoteMissing, speakerName, type QuotePreview } from '@vibeface/client/chat/protocol.ts'
+import { quoteBarLabel, quoteLine, quoteMissing, speakerName, type QuotePreview } from '@vibeface/client/chat/protocol.ts'
 import { TextQuote, X } from 'lucide-react-native'
 import { Pressable, View } from 'react-native'
 import { Button } from '@/components/arc/button'
@@ -23,7 +23,7 @@ export function QuotedLine({ quote, botName, onPress }: { quote: QuotePreview; b
 /** The message the next send quotes, right above the composer; ✕ drops it. */
 export function QuoteBar({ message, botName, onCancel }: { message: ChatMessage; botName?: string; onCancel: () => void }) {
   const who = speakerName(message.role, message.sender, botName)
-  return <View accessibilityLabel={`引用 ${who} 的消息`} className="flex-row items-center gap-2 rounded-control bg-surface-muted ps-3">
+  return <View accessibilityLabel={quoteBarLabel(who)} className="flex-row items-center gap-2 rounded-control bg-surface-muted ps-3">
     <Icon as={TextQuote} className="text-secondary" />
     <Text numberOfLines={1} className="max-w-[40%] text-sm font-medium">{who}</Text>
     <Text numberOfLines={1} className="flex-1 text-sm text-muted">{quoteLine(message.text) || '附件'}</Text>

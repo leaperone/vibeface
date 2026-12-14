@@ -4,7 +4,7 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
-import { activityCopy, collaborationCopy, confirmText, contextCopy, contextStageMissing, conversationCopy, followUp, followUpActionCopy, memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memorySavedLabel, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, remoteMemoryConflictLabel, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel } from "./labels.ts"
+import { activityCopy, activityTriggerLabel, collaborationCopy, confirmText, contextCopy, contextStageMissing, conversationCopy, followUp, followUpActionCopy, memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memoryPreferenceCopy, memorySavedLabel, memorySyncConflictCountLabel, openBackgroundWorkLabel, ownerAwayTitle, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, remoteMemoryConflictLabel, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { answeredLimit, knownWorksLimit, mergeConversation, mergeWorkspaceState, pruneAnswered, pruneDismissedQuestions, pruneSettledAnswered, recordAnswered, rememberBounded, workspaceStateLimits } from "./records.ts"
@@ -496,7 +496,17 @@ test('work, conversation and memory leftover copy stay canonical', () => {
   assert.deepEqual(workComposerCopy('new_task', '修复构建'), { label: '发送为新任务', send: '发送为新任务' })
   assert.equal(conversationCopy.unreadRoundResult, '尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。')
   assert.equal(conversationCopy.draftSavingSwitch, '草稿正在保存，完成后再切换目标。')
+  assert.equal(conversationCopy.activity, '动态')
+  assert.equal(activityTriggerLabel(2, 1), '动态，2 项要处理')
+  assert.equal(activityTriggerLabel(0, 3), '动态，3 项进行中')
+  assert.equal(activityTriggerLabel(0, 0), '动态')
+  assert.equal(ownerAwayTitle('客厅电脑'), '客厅电脑 离线，对话在等它')
   assert.equal(memoryMissingCopy, '当前记忆已删除或这台设备尚无记录。')
+  assert.equal(memoryPreferenceCopy.save, '确认保存偏好')
+  assert.equal(memoryPreferenceCopy.missing, '已删除或尚无记录')
+  assert.equal(memoryPreferenceCopy.currentVersion(null), '当前版本：已删除或尚无记录')
+  assert.notEqual(memoryPreferenceCopy.save, memoryControlCopy.save)
+  assert.notEqual(memoryPreferenceCopy.missing, memoryMissingCopy)
   assert.equal(memoryContinueFromCurrent, '按当前版本继续编辑')
   assert.equal(contextStageMissing, '当前记录未提供编译或发送状态。')
   assert.equal(reportProblemCopy.what, '遇到了什么问题')
@@ -525,6 +535,9 @@ test('session carryover and memory conflict copy stay canonical', () => {
   assert.equal(memoryControlCopy.save, '保存记忆')
   assert.equal(memorySavedLabel(1), '查看已保存记忆 · 1')
   assert.equal(memoryConflictCountLabel(2), '查看记忆冲突 · 2')
+  assert.equal(memorySyncConflictCountLabel(4, true), '查看同步冲突 · 4+')
+  assert.equal(memorySyncConflictCountLabel(1, false), '查看同步冲突 · 1')
+  assert.equal(openBackgroundWorkLabel(2), '2 项后台工作未结束')
   assert.equal(remoteMemoryConflictLabel(3), '负责设备的记忆冲突 · 3')
   assert.equal(memoryEntryMetaLine({ origin: 'user', user_controlled: true, essential: true }), '你记录 · 由你维护，受保护 · 优先带入上下文')
   assert.equal(memoryEntryMetaLine({ origin: 'agent', user_controlled: false, essential: false }), 'Bot 记录 · Bot 可更新 · 按需读取')

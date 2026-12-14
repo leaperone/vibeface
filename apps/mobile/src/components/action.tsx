@@ -2,7 +2,7 @@ import { InlineError } from '@/components/arc/feedback'
 import { Check, CircleAlert, Copy, LoaderCircle, type LucideIcon } from 'lucide-react-native'
 import { useState, type ReactNode } from 'react'
 import { View } from 'react-native'
-import { failureCopyText, failureRef, type FailureRef } from '@vibeface/client/lib/error-ref.ts'
+import { copyErrorRefLabel, failureCopyText, failureRef, type FailureRef } from '@vibeface/client/lib/error-ref.ts'
 import { messageOf } from '@vibeface/client/lib/node.ts'
 import { useClipboardAction } from '@/lib/use-clipboard'
 import { Button, type ButtonProps } from '@/components/arc/button'
@@ -34,7 +34,7 @@ export function ErrorText({ error }: { error: string }) {
 /** The failed request's number as `#` and eight characters; a press copies it with its time and conversation. */
 function FailureRefButton({ failure }: { failure: FailureRef }) {
   const { busy, copied, copy } = useClipboardAction(failure)
-  return <Button variant="ghost" size="sm" className="-my-2 -me-2" accessibilityLabel={`复制错误编号 ${failure.ref}`} disabled={busy} onPress={() => void copy(failureCopyText(failure))}>
+  return <Button variant="ghost" size="sm" className="-my-2 -me-2" accessibilityLabel={copyErrorRefLabel(failure.ref)} disabled={busy} onPress={() => void copy(failureCopyText(failure))}>
     <Icon as={copied ? Check : Copy} className={copied ? 'size-4 text-success' : 'size-4'} /><Text className="font-mono">#{failure.ref}</Text>
   </Button>
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { failureCopyText, failureRef, lastFailure, newRef, problemReport, recordFailure, requestConversation } from './error-ref.ts'
+import { copyErrorRefLabel, failureCopyText, failureRef, lastFailure, newRef, problemReport, recordFailure, requestConversation } from './error-ref.ts'
 
 test('an error number is eight base-36 characters', () => {
   assert.match(newRef(), /^[0-9a-z]{8}$/)
@@ -16,6 +16,7 @@ test('a failure is found by its thrown value, or by the words shown for it', () 
   assert.equal(failureRef(new Error('other')), undefined)
   assert.equal(lastFailure(), failure)
   assert.equal(failureCopyText(failure), `错误编号 ${failure.ref}\n时间 1970-01-01T00:00:01.000Z\n会话 conv-1`)
+  assert.equal(copyErrorRefLabel(failure.ref), `复制错误编号 ${failure.ref}`)
 })
 
 test('a request names its conversation directly or inside rpc params', () => {
