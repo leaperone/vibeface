@@ -38,7 +38,7 @@ def focused_self_test():
         assert make_plan([path])["full"], path
     mixed_unit = make_plan(["apps/app/src/lib/markdown.test.ts", "apps/core/src/api.rs"])
     assert mixed_unit["scopes"] == ["node", "web-tests"] and mixed_unit["rust_packages"] == [] and mixed_unit["required_jobs"] == light_jobs
-    assert "web-tests" not in make_plan(["apps/app/src/lib/markdown.test.ts", "apps/app/src/lib/markdown.ts"])["required_jobs"]
+    assert "web" in make_plan(["apps/app/src/lib/markdown.test.ts", "apps/app/src/lib/markdown.ts"])["scopes"]  # production source change: the full Web job subsumes web-tests
     check_web = make_plan(["scripts/check-web.sh"])
     assert check_web["scopes"] == ["web"] and not check_web["web"] and not check_web["docs_only"] and check_web["required_jobs"] == light_jobs
     plan = make_plan(["apps/app/src/lib/markdown.test.ts"])
@@ -174,7 +174,8 @@ def planner_matrix():
     docs = make_plan(["README.md", "packages/docs/node.md"])
     assert docs["docs_only"] and docs["scopes"] == ["docs", "www"] and not docs["www"] and docs["required_jobs"] == ["quick-check"]
     for path in ("README.md", "README.zh-CN.md"):
-        assert make_plan([path])["required_jobs"] == ["quick-check"]
+        readme = make_plan([path])
+        assert readme["docs_only"] and not readme["full"] and readme["required_jobs"] == ["quick-check"]
     mixed_docs = make_plan(["README.zh-CN.md", "apps/core/src/api.rs"])
     assert mixed_docs["scopes"] == ["docs", "node"] and mixed_docs["rust_packages"] == [] and not mixed_docs["docs_only"]
     for path in ("README.zh-CN.md.rs", ".agents/skills/release/SKILL.md", "scripts/release.py", "scripts/hourly.py",
@@ -188,9 +189,12 @@ def planner_matrix():
     controller = ["scripts/deploy-activate.py", "scripts/deploy-run.py", ".github/workflows/deploy-services.yml", "deploy/README.md"]
     for event in ("pull_request", "push"):
         for path in controller:
-            assert make_plan([path], event)["required_jobs"] == ["quick-check"]
+            controller_plan = make_plan([path], event)
+            assert not controller_plan["full"] and controller_plan["required_jobs"] == ["quick-check"]
         core = ["apps/core/src/api.rs"]
-        assert make_plan(controller + core, event)["required_jobs"] == make_plan(core, event)["required_jobs"] == ["quick-check"]
+        combined = make_plan(controller + core, event)
+        assert not combined["full"] and set(make_plan(core, event)["scopes"]) <= set(combined["scopes"])
+        assert combined["required_jobs"] == make_plan(core, event)["required_jobs"] == ["quick-check"]
     for unknown in ("deploy/core.Dockerfile", "deploy/runtime.py", ".github/workflows/deploy-node.yml"):
         assert make_plan(controller + [unknown])["full"]
     for event in ("workflow_dispatch", "merge_group"):
