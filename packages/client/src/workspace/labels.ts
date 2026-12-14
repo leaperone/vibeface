@@ -59,11 +59,31 @@ export const memoryControlCopy = {
   edit: '编辑记忆',
   takeOver: '编辑并接管',
 } as const
+/** Preference-card copy. Do not merge `save` into `memoryControlCopy.save`, or `missing` into `memoryMissingCopy`. */
+const memoryPreferenceMissing = '已删除或尚无记录'
+export const memoryPreferenceCopy = {
+  correct: '查看或更正偏好',
+  confirmTitle: (name: string) => `确认给 ${name} 的偏好`,
+  field: '偏好内容',
+  note: '只保存你在这里确认的偏好。引用、转贴和附件不会自动成为记忆。最多 500 个字符，保存后由你维护。',
+  missing: memoryPreferenceMissing,
+  currentVersion: (text: string | null | undefined) => `当前版本：${text ?? memoryPreferenceMissing}`,
+  switched: '连接已切换，草稿仍在。取消后从原消息重新预览。',
+  save: '确认保存偏好',
+  cancel: '取消编辑',
+  draftKept: '草稿已保留，重试会先查询原操作结果。',
+} as const
 export function memorySavedLabel(count: number): string {
   return `查看已保存记忆 · ${count}`
 }
 export function memoryConflictCountLabel(count: number): string {
   return `查看记忆冲突 · ${count}`
+}
+export function memorySyncConflictCountLabel(count: number, hasMore: boolean): string {
+  return `查看同步冲突 · ${count}${hasMore ? '+' : ''}`
+}
+export function openBackgroundWorkLabel(count: number): string {
+  return `${count} 项后台工作未结束`
 }
 export function remoteMemoryConflictLabel(count: number): string {
   return `负责设备的记忆冲突 · ${count}`
@@ -232,7 +252,14 @@ export function workComposerCopy(intent: string, title?: string | null): { label
 export const conversationCopy = {
   unreadRoundResult: "尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。",
   draftSavingSwitch: "草稿正在保存，完成后再切换目标。",
+  activity: "动态",
 } as const
+export function activityTriggerLabel(attention: number, running: number): string {
+  return attention ? `动态，${attention} 项要处理` : running ? `动态，${running} 项进行中` : conversationCopy.activity
+}
+export function ownerAwayTitle(name: string): string {
+  return `${name} 离线，对话在等它`
+}
 
 export const reportProblemCopy = {
   what: "遇到了什么问题",

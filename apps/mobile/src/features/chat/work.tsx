@@ -13,7 +13,7 @@ import { requestRuns, runOutcome, taskOpen } from '@vibeface/client/chat/runs.ts
 import { unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/node.ts'
 import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
-import { activityCopy, chatTaskState, confirmText, interruptedCopy, nodeName, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { activityCopy, chatTaskState, confirmText, interruptedCopy, nodeName, ownerAwayTitle, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
 import { assertDeferredInputControllable, inputReceiptLocksDeferredControl, taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer, foldAnswers, questionOpen, questionParts, workApproval } from '@vibeface/client/workspace/questions.ts'
@@ -150,7 +150,7 @@ export function useChatActivity(conversationId: string, botId: string) {
   const { ownerAway } = need
   return {
     todo: [
-      ...ownerAway ? [{ key: 'owner', node: <ActionCard icon={WifiOff} title={`${nodeName(ownerAway.owner, lookup)} 离线，对话在等它`}
+      ...ownerAway ? [{ key: 'owner', node: <ActionCard icon={WifiOff} title={ownerAwayTitle(nodeName(ownerAway.owner, lookup))}
         actions={<ActionButton icon={ArrowRightLeft} disabled={!shared.writable} action={() => shared.takeOver()}>换到 {nodeName(ownerAway.here, lookup)}</ActionButton>} /> }] : [],
       ...need.reconciling.map((job): Row => ({ key: `reconcile:${job.trigger}`, node: <ActionCard icon={CircleQuestionMark} title={activityCopy.reconcilingTitle} actions={<ActionButton action={() => shared.refresh()}>{activityCopy.refresh}</ActionButton>} /> })),
       ...need.checks.map((check): Row => ({ key: check.check_id, node: <ConfirmCard check={check} /> })),

@@ -1,6 +1,6 @@
 import { toast } from '@/components/arc/product-kit'
 import { useClipboard } from '@/lib/use-clipboard'
-import { copyMessageId,heldByNetwork,quoteLine,quoteMissing,speakerName,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
+import { copyMessageId,heldByNetwork,quoteBarLabel,quoteLine,quoteMissing,speakerName,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
 import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { ContextMenu, type ContextMenuItem } from '@vibeface/uiarc/context-menu/context-menu.tsx'
@@ -26,7 +26,7 @@ export function QuotedLine({ quote, botName, className = '' }: { quote: QuotePre
 /** The quote waiting above the composer; Esc in the composer or ✕ drops it. */
 export function QuoteBar({ message, botName, onCancel }: { message: ChatMessage; botName?: string; onCancel(): void }) {
   const who = speakerName(message.role, message.sender, botName)
-  return <div className="flex w-full min-w-0 items-center gap-2 rounded-control bg-surface-muted ps-3 text-sm" role="group" aria-label={`引用 ${who} 的消息`}>
+  return <div className="flex w-full min-w-0 items-center gap-2 rounded-control bg-surface-muted ps-3 text-sm" role="group" aria-label={quoteBarLabel(who)}>
     <TextQuote aria-hidden="true" className="size-4 shrink-0 text-secondary" />
     <span className="max-w-[40%] shrink-0 truncate font-medium">{who}</span>
     <span className="min-w-0 flex-1 truncate text-secondary">{quoteLine(message.text) || '附件'}</span>

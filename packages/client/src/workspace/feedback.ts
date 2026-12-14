@@ -29,10 +29,17 @@ export function feedbackMessage(source: FeedbackSource, conversationId: string, 
 export const feedbackDraftKeptError = '反馈尚未保存，草稿已保留。'
 
 export const feedbackComposerCopy = {
+  start: '针对这个结果补充',
+  heading: (label: string, botName: string) => `针对${label}反馈给 ${botName}`,
+  note: '发到这个 Bot 的主聊天，原任务保持现状；是否继续工作由后续对话确认。',
+  switched: '连接已切换，草稿仍在。取消后从原成果重新开始。',
   saving: '正在保存反馈…',
   send: '发送反馈到主聊天',
   cancel: '取消反馈',
   viewReference: '查看引用版本',
+  viewMessage: '查看反馈消息',
+  openMainChat: '打开主聊天',
+  returnToTask: '返回原任务',
 } as const
 
 export function feedbackSavedStatus(botName: string, messageId: string | null): string {

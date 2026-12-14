@@ -26,7 +26,7 @@ export function BotRequestDraft({ bot, initialText, onClose }: { bot: Pick<BotRe
     finally { saving.current = false; if (active.current) setBusy(false) }
   }
   return <View className="gap-3">
-    <Textarea accessibilityLabel="修改请求草稿" value={text} maxLength={65536} editable={!busy} onChangeText={setText} className="min-h-32" autoFocus />
+    <Textarea accessibilityLabel={botCopy.requestDraft} value={text} maxLength={65536} editable={!busy} onChangeText={setText} className="min-h-32" autoFocus />
     <Text className="text-sm text-muted">{contactCopy.request}</Text>
     <ErrorText error={error} />
     <View className="flex-row flex-wrap gap-2">

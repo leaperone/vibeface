@@ -31,15 +31,15 @@ export function ResultFeedback({ source, conversationId }: { source: FeedbackSou
     })
   }
   return <div className="grid min-w-0 gap-2">
-    {!draft ? <Button type="button" variant="ghost" size="sm" className="justify-self-start" onClick={() => { setDraft({ source: { ...source }, botId: bot.bot_id, botName: bot.name, conversationId, generation: workspace.generation, text: '' }); setSaved(null); action.clear() }}>针对这个结果补充</Button> : <div className="grid min-w-0 gap-3">
-      <p className="text-sm font-medium">针对{feedbackLabel(draft.source)}反馈给 {draft.botName}</p>
-      <p className="text-sm text-secondary">发到这个 Bot 的主聊天，原任务保持现状；是否继续工作由后续对话确认。</p>
+    {!draft ? <Button type="button" variant="ghost" size="sm" className="justify-self-start" onClick={() => { setDraft({ source: { ...source }, botId: bot.bot_id, botName: bot.name, conversationId, generation: workspace.generation, text: '' }); setSaved(null); action.clear() }}>{feedbackComposerCopy.start}</Button> : <div className="grid min-w-0 gap-3">
+      <p className="text-sm font-medium">{feedbackComposerCopy.heading(feedbackLabel(draft.source), draft.botName)}</p>
+      <p className="text-sm text-secondary">{feedbackComposerCopy.note}</p>
       <Details label={feedbackComposerCopy.viewReference}><p className="whitespace-pre-wrap break-all text-sm">{feedbackReference(draft.source)}</p></Details>
       <Textarea label="成果反馈" rows={3} value={draft.text} maxLength={32000} disabled={action.busy !== null} onChange={event => setDraft({ ...draft, text: event.currentTarget.value })} />
-      {changed ? <p role="status" className="text-sm text-warning">连接已切换，草稿仍在。取消后从原成果重新开始。</p> : null}
+      {changed ? <p role="status" className="text-sm text-warning">{feedbackComposerCopy.switched}</p> : null}
       <div className="flex flex-wrap gap-2"><Button type="button" disabled={!workspace.canSaveMessages || action.busy !== null || changed || !draft.text.trim()} onClick={save}>{action.busy ? feedbackComposerCopy.saving : feedbackComposerCopy.send}</Button><Button type="button" variant="ghost" disabled={action.busy !== null} onClick={() => { setDraft(null); action.clear() }}>{feedbackComposerCopy.cancel}</Button></div>
     </div>}
     <InlineError error={action.error} />
-    {saved ? <div role="status" className="grid gap-1 text-sm text-secondary"><p>{feedbackSavedStatus(saved.botName, saved.messageId)}</p><Link to="/b/$botId" params={{ botId: saved.botId }} search={saved.messageId ? { message: saved.messageId } : {}} className="inline-flex min-h-11 w-fit items-center underline underline-offset-4">{saved.messageId ? '查看反馈消息' : '打开主聊天'}</Link>{saved.source.kind === 'task_result' ? <Link to="/tasks/$taskId" params={{ taskId: saved.source.task_id }} className="inline-flex min-h-11 w-fit items-center underline underline-offset-4">返回原任务</Link> : null}</div> : null}
+    {saved ? <div role="status" className="grid gap-1 text-sm text-secondary"><p>{feedbackSavedStatus(saved.botName, saved.messageId)}</p><Link to="/b/$botId" params={{ botId: saved.botId }} search={saved.messageId ? { message: saved.messageId } : {}} className="inline-flex min-h-11 w-fit items-center underline underline-offset-4">{saved.messageId ? feedbackComposerCopy.viewMessage : feedbackComposerCopy.openMainChat}</Link>{saved.source.kind === 'task_result' ? <Link to="/tasks/$taskId" params={{ taskId: saved.source.task_id }} className="inline-flex min-h-11 w-fit items-center underline underline-offset-4">{feedbackComposerCopy.returnToTask}</Link> : null}</div> : null}
   </div>
 }

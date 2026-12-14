@@ -564,7 +564,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
                   <View className="min-w-0 flex-1 flex-row items-center gap-2">
                     <Icon as={CircleAlert} className="size-4 text-warning" />
                     <Text numberOfLines={2} className="min-w-0 flex-1 text-sm text-warning">
-                      {primarySummary.detail ?? '需要完成配置'}
+                      {primarySummary.detail ?? deviceCopy.ai.needsConfig}
                     </Text>
                   </View>
                   {primaryAction.kind === 'spawn' && selectedPrimary.app_server ? (
@@ -1353,7 +1353,7 @@ function EndpointDetails({
         <Input
           secureTextEntry
           accessibilityLabel="API 密钥"
-          placeholder={endpoint?.has_api_key ? '已保存，留空不改' : '可留空'}
+          placeholder={endpoint?.has_api_key ? deviceCopy.ai.savedKeyPlaceholder : deviceCopy.ai.emptyKeyPlaceholder}
           autoCapitalize="none"
           autoCorrect={false}
           value={token}
@@ -1361,7 +1361,7 @@ function EndpointDetails({
           onChangeText={setToken}
         />
       </Field>
-      <Field label="可用模型（每行或逗号分隔）">
+      <Field label={deviceCopy.ai.modelsField}>
         <Textarea
           accessibilityLabel="可用模型"
           placeholder="gpt-5"
@@ -1794,7 +1794,7 @@ function BackupPolicyEditor({
         return (
           <View key={ids[index] ?? index} className="gap-2.5 border-t border-border pt-3">
             <View className="flex-row items-center justify-between">
-              <Text className="text-sm font-medium">备用模型 {index + 1}</Text>
+              <Text className="text-sm font-medium">{deviceCopy.ai.backupModel(index)}</Text>
               <Button
                 variant="ghost"
                 disabled={disabled}
@@ -1819,7 +1819,7 @@ function BackupPolicyEditor({
               }}
             />
             <Input
-              accessibilityLabel={`备用模型 ${index + 1}`}
+              accessibilityLabel={deviceCopy.ai.backupModel(index)}
               placeholder="模型名称"
               autoCapitalize="none"
               autoCorrect={false}

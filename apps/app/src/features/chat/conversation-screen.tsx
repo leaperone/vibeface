@@ -24,9 +24,9 @@ import { cooperationExamples,createdWelcomeLine,firstCooperationCopy,useFirstCoo
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { setUpOnManager } from '@vibeface/client/identity/copy.ts'
 import { failureText,taskError } from '@vibeface/client/lib/errors.ts'
-import { botCopy,placeChanges,scheduleName,scheduleTrigger } from '@vibeface/client/workspace/bot-settings.ts'
+import { botCopy,placeChanges,routineTargetLabel,scheduleName,scheduleTrigger } from '@vibeface/client/workspace/bot-settings.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { activityCopy,chatTaskState,conversationCopy,nodeName,staleTaskLabel,taskActive,taskCopy,taskLabel,taskStale } from '@vibeface/client/workspace/labels.ts'
+import { activityCopy,activityTriggerLabel,chatTaskState,conversationCopy,nodeName,ownerAwayTitle,staleTaskLabel,taskActive,taskCopy,taskLabel,taskStale } from '@vibeface/client/workspace/labels.ts'
 import { botReadiness,historySections,pendingChecks } from '@vibeface/client/workspace/model.ts'
 import { byTaskUrgency,taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer,foldAnswers,questionParts,workApproval } from '@vibeface/client/workspace/questions.ts'
@@ -104,7 +104,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const inputTarget: InputTarget | null = bot ? selectedTarget.startsWith('routine:') ? { kind: 'routine', bot_id: bot.bot_id, trigger: selectedTarget.slice(8) } : { kind: 'bot_main', bot_id: bot.bot_id } : null
   const targetBusy = inputTarget?.kind === 'routine' ? Boolean(data?.scopeJobs.some((job) => job.trigger === inputTarget.trigger && inJobGroup('unfinished', job.state))) : botBusy
   const intent = promptIntent(text)
-  const targetLabel = inputTarget?.kind === 'routine' ? `例行任务 · ${scheduleName(inputTarget.trigger, data?.bot_settings, data?.changes)}` : bot?.name ?? 'Bot'
+  const targetLabel = inputTarget?.kind === 'routine' ? routineTargetLabel(scheduleName(inputTarget.trigger, data?.bot_settings, data?.changes)) : bot?.name ?? 'Bot'
   const stopJob = jobs.find((job) => data?.scheduler?.capabilities?.cancel === true && inJobGroup('stoppable', job.state))
   const lookup = { nodes: workspace.nodes, directory }
 
@@ -247,7 +247,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const inputStatus = (pending: PendingMessage) => <div key={pending.message_id} className="grid gap-2"><p className="line-clamp-2 text-sm">{pending.text}</p><WorkspaceInputStatus pending={pending} /></div>
   const ownerUnknown = Boolean(remote && !remote.reachable && !ownerAway && newest?.role === 'user')
   const cards = [
-    ownerAway && owner && here ? <ActionCard key="owner" icon={WifiOff} title={`${nodeName(owner, lookup)} 离线，对话在等它`} actions={
+    ownerAway && owner && here ? <ActionCard key="owner" icon={WifiOff} title={ownerAwayTitle(nodeName(owner, lookup))} actions={
       <ActionButton variant="primary" disabled={!workspace.writable} action={() => workspace.takeOver()}><ArrowRightLeft aria-hidden="true" />换到 {nodeName(here.device_id, lookup)}</ActionButton>
     } /> : null,
     unanswered.length ? <ActionCard key="unanswered" icon={MessageSquareReply} title={unanswered.length > 1 ? `${unanswered.length} 条消息没等到回复` : '这条消息没等到回复'} actions={<>
@@ -450,11 +450,11 @@ function TaskHistory({ tasks, runs, botId, attention, running, open, onOpenChang
       <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" />
     </Link></li>
   }
-  const triggerLabel = marked ? `动态，${marked} 项要处理` : running ? `动态，${running} 项进行中` : '动态'
+  const triggerLabel = activityTriggerLabel(marked, running)
   return <>
     <PageActions><Button ref={trigger} type="button" variant="ghost" size="sm" aria-label={triggerLabel} title={triggerLabel} onClick={() => onOpen(trigger.current)}><span className="relative inline-flex"><ListChecks aria-hidden="true" />{marked ? <Dot tone="warning" className="absolute -end-1 -top-1 ring-2 ring-surface" /> : running ? <Dot tone="info" className="absolute -end-1 -top-1 ring-2 ring-surface" /> : null}</span></Button></PageActions>
     <Drawer open={open} onOpenChange={onOpenChange}>
-      <DrawerContent title="动态" className="!w-full min-w-0 gap-0 sm:!max-w-md" onCloseAutoFocus={(event) => { event.preventDefault(); if (from.current) (from.current.isConnected ? from.current : trigger.current)?.focus({ preventScroll: true }) }}>
+      <DrawerContent title={conversationCopy.activity} className="!w-full min-w-0 gap-0 sm:!max-w-md" onCloseAutoFocus={(event) => { event.preventDefault(); if (from.current) (from.current.isConnected ? from.current : trigger.current)?.focus({ preventScroll: true }) }}>
         <div className="grid content-start gap-6">
           {workspace.connectionOnline && workspace.incomplete ? <p role="status" className="text-sm text-secondary">同步中</p> : null}
           {before}

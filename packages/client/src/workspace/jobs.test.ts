@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mergeOwnerJobs, parseHistoryPage } from './model.ts'
 import { inJobGroup, jobGroups, isJobState } from './types.ts'
+import { deviceCopy } from '../identity/copy.ts'
 
 function managerJob(value: unknown) {
   const page = parseHistoryPage({ conversation_id: 'chat', history_authority: 'owner', section: 'jobs',
@@ -111,6 +112,15 @@ test('jobStates and WorkspaceTaskRow stay file-local', () => {
   assert.match(presentation, /^function providerDisplayName\(/m)
 })
 
+test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
+  assert.equal(deviceCopy.ai.needsConfig, '需要完成配置')
+  assert.equal(deviceCopy.ai.savedKeyPlaceholder, '已保存，留空不改')
+  assert.equal(deviceCopy.ai.emptyKeyPlaceholder, '可留空')
+  assert.equal(deviceCopy.ai.modelsField, '可用模型（每行或逗号分隔）')
+  assert.equal(deviceCopy.ai.backupModel(0), '备用模型 1')
+  assert.notEqual(deviceCopy.ai.backupModel(0), deviceCopy.ai.backupTitle)
+})
+
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
   const root = fileURLToPath(new URL('../../../../', import.meta.url))
   const canonical = [
@@ -125,6 +135,7 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'login rail copy comes from deviceCopy.ai', pattern: /在节点终端运行命令登录 Cursor|完成后刷新状态/ },
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'App Server socket copy comes from deviceCopy.ai', pattern: /填写节点电脑上的绝对路径|本地连接文件的绝对路径/ },
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'probe catalog copy comes from deviceCopy.ai', pattern: /模型列表可能不完整，可手填|模型列表暂不可用，可手填模型名/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'endpoint copy comes from deviceCopy.ai', pattern: /需要完成配置|已保存，留空不改|可用模型（每行或逗号分隔）|备用模型 \$\{index/ },
     { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/context.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'recent-records copy comes from recentRecordsNotice', pattern: /连接已断开，显示最近记录；当前状态未知|当前连接尚未完成首读，显示已知记录/ },
     { files: ['apps/mobile/src/data/live.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'queue-main-text copy comes from queueMainTextRefusal', pattern: /连上并同步后才能发送附件|连上并同步后才能创建新任务|连上并同步后才能发给这个目标/ },
     { files: ['apps/mobile/app/b/[botId].tsx'], rule: 'queue-main-text placeholders come from queueMainTextCopy', pattern: /离线可发消息，连上后送达|正在同步，可先发消息/ },
@@ -135,9 +146,11 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory conflict revision copy comes from memoryConflictRevisionLine', pattern: /预期 \$\{.*expected_revision/ },
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'steering supplement copy comes from steeringSupplementReceiptLine', pattern: /补充 \$\{.*message_id.*\} · 执行服务已接受输入/ },
     { files: ['apps/app/src/features/chat/elements/result-feedback.tsx', 'apps/mobile/src/features/chat/result-feedback.tsx'], rule: 'feedback composer copy comes from feedbackComposerCopy', pattern: /正在保存反馈…|发送反馈到主聊天|取消反馈/ },
-    { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'pending bot copy comes from pendingBotCopy', pattern: /上次没确认是否建好，内容保持不变|上次没建成，确认后可以修改|例如：帮我维护项目，回答问题并检查修改|这些是可编辑的职责与合作约定，不改变设备或目录权限|设备能运行 Bot 后就能选|还没有可用的文件夹|连上后就能创建/ },
+    { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'pending bot copy comes from pendingBotCopy', pattern: /上次没确认是否建好，内容保持不变|上次没建成，确认后可以修改|例如：项目 Bot|例如：帮我维护项目，回答问题并检查修改|这些是可编辑的职责与合作约定，不改变设备或目录权限|设备能运行 Bot 后就能选|还没有可用的文件夹|连上后就能创建/ },
     { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'empty instructions copy comes from botCopy.noInstructions', pattern: /还没有约定，可在聊天中告诉它|请把这个 Bot 的职责与合作约定改为/ },
     { files: ['apps/app/src/features/workspace/bot-request.tsx', 'apps/mobile/src/features/chat/bot-request.tsx'], rule: 'bot request saved copy comes from botCopy.requestSaved', pattern: /修改请求已保存在主聊天，等待 Bot 确认/ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/app/src/features/workspace/bot-request.tsx', 'apps/mobile/app/b/[botId]/about.tsx', 'apps/mobile/src/features/chat/bot-request.tsx'], rule: 'request draft copy comes from botCopy.requestDraft', pattern: /修改请求草稿/ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'schedule control copy comes from botCopy pause/resume', pattern: /暂停后续执行|恢复后续执行/ },
     { files: ['apps/app/src/features/workspace/report-problem.tsx', 'apps/mobile/app/report.tsx'], rule: 'missing primary bot copy comes from botCopy.noPrimary', pattern: /还没有主 Bot。先在 Bot 信息里设一个/ },
     { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'work copy comes from workCopy helpers', pattern: /尚未读到所属任务，请先查询任务|先让 Bot 查结果，再继续|这个工作当前不能接收补充|当前状态未知，显示最近记录|一起停止 \$\{sharing\.length \+ 1\} 个任务|补充给 \$\{work\.title/ },
     { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'conversation copy comes from conversationCopy', pattern: /尚未读取到本轮的结果正文或问题|草稿正在保存，完成后再切换目标/ },
@@ -147,6 +160,7 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/workspace/question-card.tsx', 'apps/mobile/src/features/chat/question-card.tsx'], rule: 'question-card copy comes from questionCardCopy', pattern: /没确认送达|或者自己写回答|打开所属任务/ },
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/app/src/features/chat/elements/memory-preference.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx', 'apps/mobile/src/features/chat/memory-preference.tsx'], rule: 'continue-from-current copy comes from memoryContinueFromCurrent', pattern: /按当前版本继续编辑/ },
     { files: ['apps/app/src/features/chat/elements/memory-preference.tsx', 'apps/mobile/src/features/chat/message-actions.tsx'], rule: 'remember-preference copy comes from botCopy.rememberPreference', pattern: /记为这个 Bot 的偏好/ },
+    { files: ['apps/app/src/features/chat/elements/memory-preference.tsx', 'apps/mobile/src/features/chat/memory-preference.tsx'], rule: 'preference save copy comes from memoryPreferenceCopy', pattern: /确认保存偏好|已删除或尚无记录|查看或更正偏好/ },
     { files: ['apps/app/src/features/identity/recovery-controls.tsx', 'apps/mobile/src/features/recovery/recovery.tsx'], rule: 'recovery pick-file copy comes from recoveryCopy.pickFile', pattern: /选一个恢复文件。/ },
     { files: ['apps/app/src/features/lab/transfers.tsx', 'apps/mobile/app/transfers.tsx', 'apps/mobile/src/lib/use-selection-owner.ts', 'apps/mobile/src/features/chat/use-chat-draft.ts'], rule: 'selection cleanup log comes from selectionCleanupFailureLog', pattern: /选择副本清理失败，副本保留待清除/ },
     { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'reconciling activity copy comes from activityCopy', pattern: /这次回复的结果待确认/ },
@@ -169,6 +183,14 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/routes/_app/index.tsx', 'apps/mobile/app/index.tsx'], rule: 'home empty copy comes from homeEmptyCopy', pattern: /选一个 Bot 开始聊天/ },
     { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/src/features/settings/notifications.tsx'], rule: 'bot notify copy comes from contactCopy.notifyBot', pattern: /接收这个 Bot 的提醒/ },
     { files: ['apps/app/src/features/chat/elements/result-feedback.tsx', 'apps/mobile/src/features/chat/result-feedback.tsx'], rule: 'feedback reference copy comes from feedbackComposerCopy.viewReference', pattern: /查看引用版本/ },
+    { files: ['apps/app/src/features/chat/elements/result-feedback.tsx', 'apps/mobile/src/features/chat/result-feedback.tsx'], rule: 'feedback saved-link copy comes from feedbackComposerCopy', pattern: /查看反馈消息|打开主聊天|返回原任务|针对这个结果补充/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'activity trigger copy comes from activityTriggerLabel', pattern: /动态，\$\{/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'routine target copy comes from routineTargetLabel', pattern: /例行任务 · \$\{/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'owner-away copy comes from ownerAwayTitle', pattern: /离线，对话在等它/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'open background work copy comes from openBackgroundWorkLabel', pattern: /项后台工作未结束/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'sync conflict count copy comes from memorySyncConflictCountLabel', pattern: /查看同步冲突 · \$\{/ },
+    { files: ['apps/app/src/features/chat/elements/quote.tsx', 'apps/mobile/src/features/chat/quote.tsx'], rule: 'quote bar copy comes from quoteBarLabel', pattern: /引用 \$\{who\} 的消息/ },
+    { files: ['apps/app/src/components/arc/product-kit.tsx', 'apps/mobile/src/components/action.tsx'], rule: 'error-ref copy comes from copyErrorRefLabel', pattern: /复制错误编号 \$\{/ },
     { files: ['apps/app/src/features/chat/elements/quote.tsx', 'apps/mobile/src/features/chat/message-actions.tsx'], rule: 'copy-id copy comes from copyMessageId', pattern: /复制消息 ID/ },
     { files: ['apps/app/src/features/workspace/task-activity.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'supplement note copy comes from activityCopy.supplementNote', pattern: /补充说明（可选）/ },
     { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx', 'apps/app/src/features/identity/onboarding.tsx'], rule: 'instructions heading comes from botCopy.instructionsTitle', pattern: /['"]职责与合作约定['"]|['"]调整合作约定['"]/ },

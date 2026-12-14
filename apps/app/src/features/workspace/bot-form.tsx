@@ -103,7 +103,7 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
         <form className="space-y-6 pb-[env(safe-area-inset-bottom)]" noValidate onSubmit={(event) => { void submit(event) }}>
           {pending && rejected && !busy ? <p role="status" className="rounded-control bg-surface-muted p-3 text-sm">{pendingBotCopy.rejected}</p> : null}
           <FormField>
-            <Input label="名称" id="bot-name" name="bot-name" ref={nameInput} error={nameError} autoComplete="off" required maxLength={512} value={name} readOnly={Boolean(pending)} disabled={busy} onChange={(event) => { setName(event.target.value); setNameError("") }} placeholder="例如：项目 Bot" />
+            <Input label="名称" id="bot-name" name="bot-name" ref={nameInput} error={nameError} autoComplete="off" required maxLength={512} value={name} readOnly={Boolean(pending)} disabled={busy} onChange={(event) => { setName(event.target.value); setNameError("") }} placeholder={pendingBotCopy.namePlaceholder} />
           </FormField>
           <FormField>
             <Textarea label="它负责什么" description="可选" id="bot-instructions" name="bot-instructions" maxLength={8192} value={instructions} readOnly={Boolean(pending)} disabled={busy} onChange={(event) => setInstructions(event.target.value)} placeholder={pendingBotCopy.instructionsPlaceholder} />

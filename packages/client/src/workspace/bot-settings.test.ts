@@ -1,7 +1,7 @@
 import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
-import { botCopy, botModelRows, firedAt, formatIn, formatWhen, lineDiff, overwriteCopy, pendingBotCopy, placeChanges, providerModelPreference, providerReasoningEffort, restoreRequest, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleNextRunSuffix, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
+import { botCopy, botModelRows, firedAt, formatIn, formatWhen, lineDiff, overwriteCopy, pendingBotCopy, placeChanges, providerModelPreference, providerReasoningEffort, restoreRequest, routineTargetLabel, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleNextRunSuffix, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
 import { parseBots, parseConversation } from "./model.ts"
 import type { BotChangeRecord, MemoryMetadata } from "./types.ts"
 import type { OutboxItem, OutboxStore } from "../lib/outbox.ts"
@@ -42,6 +42,11 @@ test('feedback quotes an immutable task revision or scoped attachment without a 
   assert.equal(feedbackComposerCopy.send, '发送反馈到主聊天')
   assert.equal(feedbackComposerCopy.cancel, '取消反馈')
   assert.equal(feedbackComposerCopy.viewReference, '查看引用版本')
+  assert.equal(feedbackComposerCopy.start, '针对这个结果补充')
+  assert.equal(feedbackComposerCopy.heading('这个工作结果', '助手'), '针对这个工作结果反馈给 助手')
+  assert.equal(feedbackComposerCopy.viewMessage, '查看反馈消息')
+  assert.equal(feedbackComposerCopy.openMainChat, '打开主聊天')
+  assert.equal(feedbackComposerCopy.returnToTask, '返回原任务')
 })
 
 test("unknown running providers still show effort-only Bot preferences without duplicates", () => {
@@ -461,6 +466,7 @@ test('pending bot and profile copy stay canonical', () => {
   assert.equal(pendingBotCopy.retry, '再试一次')
   assert.equal(pendingBotCopy.unconfirmed, '上次没确认是否建好，内容保持不变。')
   assert.equal(pendingBotCopy.rejected, '上次没建成，确认后可以修改。')
+  assert.equal(pendingBotCopy.namePlaceholder, '例如：项目 Bot')
   assert.equal(pendingBotCopy.instructionsPlaceholder, '例如：帮我维护项目，回答问题并检查修改。')
   assert.equal(pendingBotCopy.instructionsNote, '这些是可编辑的职责与合作约定，不改变设备或目录权限。')
   assert.equal(pendingBotCopy.noFolders, '还没有可用的文件夹')
@@ -470,5 +476,9 @@ test('pending bot and profile copy stay canonical', () => {
   assert.equal(botCopy.requestSaved, '修改请求已保存在主聊天，等待 Bot 确认。')
   assert.equal(botCopy.noPrimary, '还没有主 Bot。先在 Bot 信息里设一个。')
   assert.equal(botCopy.rememberPreference, '记为这个 Bot 的偏好')
+  assert.equal(botCopy.requestDraft, '修改请求草稿')
+  assert.equal(botCopy.pauseSchedule, '暂停后续执行')
+  assert.equal(botCopy.resumeSchedule, '恢复后续执行')
+  assert.equal(routineTargetLabel('晨间巡检'), '例行任务 · 晨间巡检')
   assert.equal(botCopy.rewriteInstructions('值班'), '请把这个 Bot 的职责与合作约定改为：\n\n值班')
 })
