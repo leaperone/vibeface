@@ -3,6 +3,9 @@
 //!
 //! Sync only stores events. It never creates scheduler jobs or work, so pulling history again
 //! after a restart or from another Node replays no side effect.
+
+use vibeface_protocol::lock;
+
 use super::*;
 use crate::clock::now_ms;
 use crate::net::{self, AddressRecord, Net, SignedAddress, relay::RelayGrant};
@@ -92,7 +95,7 @@ impl Default for RemovedSyncLimits {
 
 impl RemovedSyncLimits {
     fn for_peer(&self, remote: &str) -> net::StreamLimit {
-        let mut peers = self.peers.lock().expect("removed Node sync limits");
+        let mut peers = lock(&self.peers);
         peers.retain(|_, limit| limit.strong_count() > 0);
         let peer = peers
             .get(remote)
@@ -113,7 +116,7 @@ pub(super) struct PeerDeliveryLocks {
 
 impl PeerDeliveryLocks {
     fn target(&self, target: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut targets = self.targets.lock().expect("peer delivery locks");
+        let mut targets = lock(&self.targets);
         targets.retain(|_, target| target.strong_count() > 0);
         if let Some(target) = targets.get(target).and_then(Weak::upgrade) {
             return target;
@@ -139,7 +142,7 @@ pub(super) struct BlobLocks {
 
 impl BlobLocks {
     fn for_hash(&self, hash: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut hashes = self.hashes.lock().expect("blob locks");
+        let mut hashes = lock(&self.hashes);
         hashes.retain(|_, hash| hash.strong_count() > 0);
         if let Some(lock) = hashes.get(hash).and_then(Weak::upgrade) {
             return lock;
@@ -251,7 +254,7 @@ impl iroh_relay::server::AccessControl for RelayAccess {
             Some(node) => match node.relay_admits(request).await {
                 Some(Admitted::Client(hold)) => {
                     let max = node.relay_config().relay_max_clients;
-                    let mut counted = self.counted.lock().expect("relay clients");
+                    let mut counted = lock(&self.counted);
                     max.is_none_or(|max| counted.len() < max.get())
                         && node.volunteer.usage.bind_held(request, hold)
                         && counted.insert(request.connection_id())
@@ -276,10 +279,7 @@ impl iroh_relay::server::AccessControl for RelayAccess {
         _endpoint: iroh::EndpointId,
         connection: iroh_relay::server::ConnectionId,
     ) {
-        self.counted
-            .lock()
-            .expect("relay clients")
-            .remove(&connection);
+        lock(&self.counted).remove(&connection);
     }
 }
 
@@ -459,7 +459,7 @@ impl Runtime {
     /// Ends every peer's backoff: failures from the old network say nothing about the new one.
     /// A failing peer stays failing until a sync reaches it.
     pub(super) fn retry_peers_now(&self) {
-        let mut peers = self.sync_peers.lock().expect("sync peers");
+        let mut peers = lock(&self.sync_peers);
         for entry in peers.values_mut() {
             entry.failures = entry.failures.min(1);
             entry.due = Some(Instant::now());
@@ -952,7 +952,7 @@ impl Runtime {
     /// Whether differing fork digests are new for `peer`; remembers them if so.
     fn note_forks(&self, peer: &str, theirs: &Value, ours: &Value) -> bool {
         let pair = Some(format!("{theirs}/{ours}"));
-        let mut peers = self.sync_peers.lock().expect("sync peers");
+        let mut peers = lock(&self.sync_peers);
         let known = &mut peers.entry(peer.to_owned()).or_default().forks;
         let new = *known != pair;
         *known = pair;
@@ -1073,7 +1073,7 @@ impl Runtime {
     /// hang until QUIC's idle timeout, so drop them and sync again now.
     fn note_boot(&self, peer: &str, boot: &str) {
         let restarted = {
-            let mut peers = self.sync_peers.lock().expect("sync peers");
+            let mut peers = lock(&self.sync_peers);
             let known = &mut peers.entry(peer.to_owned()).or_default().boot;
             let restarted = known.as_deref().is_some_and(|known| known != boot);
             *known = Some(boot.to_owned());
@@ -1089,7 +1089,7 @@ impl Runtime {
 
     /// Asks the sync loop to run with `peer` now, or again right after a run in progress.
     pub(super) fn wake_sync(&self, peer: &str) {
-        let mut peers = self.sync_peers.lock().expect("sync peers");
+        let mut peers = lock(&self.sync_peers);
         let entry = peers.entry(peer.to_owned()).or_default();
         entry.due = Some(Instant::now());
         entry.rerun |= entry.running;
@@ -1098,7 +1098,7 @@ impl Runtime {
     }
 
     pub(crate) fn wake_sync_all(&self) {
-        let mut peers = self.sync_peers.lock().expect("sync peers");
+        let mut peers = lock(&self.sync_peers);
         for entry in peers.values_mut() {
             entry.due = Some(Instant::now());
             entry.rerun |= entry.running;
@@ -1155,7 +1155,7 @@ impl Runtime {
             }
             for peer in peers {
                 {
-                    let mut states = self.sync_peers.lock().expect("sync peers");
+                    let mut states = lock(&self.sync_peers);
                     let entry = states.entry(peer.clone()).or_default();
                     if entry.running || entry.due.is_some_and(|due| due > now) {
                         continue;
@@ -1169,7 +1169,7 @@ impl Runtime {
                 if let Err(error) = self.background_tasks.spawn(async move {
                     let result = node.sync_peer_events(&network, &peer).await;
                     let (rerun, presence_changed) = {
-                        let mut states = node.sync_peers.lock().expect("sync peers");
+                        let mut states = lock(&node.sync_peers);
                         let entry = states.entry(peer.clone()).or_default();
                         entry.running = false;
                         let was_failing = entry.failures > 0;
@@ -1230,7 +1230,7 @@ impl Runtime {
     /// scheduler/outbox wakeups. At most one blob fetcher runs per peer at a time.
     fn spawn_peer_blob_fetch(self: &Arc<Self>, network: &str, peer: &str) {
         {
-            let mut states = self.sync_peers.lock().expect("sync peers");
+            let mut states = lock(&self.sync_peers);
             let entry = states.entry(peer.to_owned()).or_default();
             if entry.blob_running {
                 entry.blob_rerun = true;
@@ -1249,7 +1249,7 @@ impl Runtime {
                     tracing::debug!(%peer, %error, "attachment download pending");
                 }
                 let rerun = {
-                    let mut states = node.sync_peers.lock().expect("sync peers");
+                    let mut states = lock(&node.sync_peers);
                     let entry = states.entry(peer.clone()).or_default();
                     if entry.blob_rerun {
                         entry.blob_rerun = false;
@@ -1264,7 +1264,7 @@ impl Runtime {
                 }
             }
         }) {
-            let mut states = self.sync_peers.lock().expect("sync peers");
+            let mut states = lock(&self.sync_peers);
             if let Some(entry) = states.get_mut(&tracked_peer) {
                 entry.blob_running = false;
                 entry.blob_rerun = false;
@@ -1459,17 +1459,12 @@ impl Runtime {
     /// stopped. Returns whether more is left.
     async fn pull_forks(self: &Arc<Self>, network: &str, peer: &str) -> Result<bool> {
         let cursor = |after: Option<ForkKey>| {
-            self.sync_peers
-                .lock()
-                .expect("sync peers")
+            lock(&self.sync_peers)
                 .entry(peer.to_owned())
                 .or_default()
                 .fork_after = after;
         };
-        let mut after = self
-            .sync_peers
-            .lock()
-            .expect("sync peers")
+        let mut after = lock(&self.sync_peers)
             .get(peer)
             .and_then(|state| state.fork_after.clone());
         for _ in 0..MAX_FORK_PAGES {
@@ -1499,10 +1494,7 @@ impl Runtime {
     /// this Node's own store so a restart still shows it while the peer is offline.
     pub(crate) async fn peer_capabilities(&self, peer: &str, answer: Option<Value>) -> Value {
         let Some(answer) = answer else {
-            let known = self
-                .sync_peers
-                .lock()
-                .expect("sync peers")
+            let known = lock(&self.sync_peers)
                 .get(peer)
                 .and_then(|state| state.capabilities.clone());
             if let Some(known) = known {
@@ -1521,7 +1513,7 @@ impl Runtime {
             .unwrap_or(Value::Null);
         };
         let changed = {
-            let mut states = self.sync_peers.lock().expect("sync peers");
+            let mut states = lock(&self.sync_peers);
             let known = &mut states.entry(peer.to_owned()).or_default().capabilities;
             let changed = known.as_ref() != Some(&answer);
             *known = Some(answer.clone());
@@ -1550,7 +1542,7 @@ impl Runtime {
 
     /// Whether the last attempt failed and when the last successful sync finished.
     pub(super) fn peer_sync_status(&self, peer: &str) -> (bool, Option<i64>) {
-        let states = self.sync_peers.lock().expect("sync peers");
+        let states = lock(&self.sync_peers);
         states
             .get(peer)
             .map_or((false, None), |state| (state.failures > 0, state.synced_ms))
@@ -1558,7 +1550,7 @@ impl Runtime {
 
     pub(super) fn cached_peer_probe(&self, peer: &str, max_age_ms: i64) -> Option<CachedPeerProbe> {
         let now = now_ms();
-        let mut states = self.sync_peers.lock().expect("sync peers");
+        let mut states = lock(&self.sync_peers);
         let state = states.get_mut(peer)?;
         if state.failures > 0 {
             return None;
@@ -1597,7 +1589,7 @@ impl Runtime {
         path: Option<crate::net::SelectedPath>,
         rtt_ms: Option<u32>,
     ) {
-        let mut states = self.sync_peers.lock().expect("sync peers");
+        let mut states = lock(&self.sync_peers);
         let state = states.entry(peer.to_owned()).or_default();
         state.probe_checked_ms = Some(now_ms());
         state.probe_live = Some(live);
@@ -1607,7 +1599,7 @@ impl Runtime {
     }
 
     pub(super) fn clear_peer_probe_inflight(&self, peer: &str) {
-        let mut states = self.sync_peers.lock().expect("sync peers");
+        let mut states = lock(&self.sync_peers);
         if let Some(state) = states.get_mut(peer) {
             state.probe_inflight = false;
         }
@@ -1620,7 +1612,7 @@ impl Runtime {
             return;
         };
         let unconfirmed: Vec<u32> = {
-            let states = self.sync_peers.lock().expect("sync peers");
+            let states = lock(&self.sync_peers);
             peers
                 .iter()
                 .filter_map(|peer| match states.get(peer) {
@@ -1734,9 +1726,7 @@ impl Runtime {
                 tracing::warn!(event = "sync.forked", %peer, "another copy of this device wrote different events; writes stopped");
             }
         } else if confirmed {
-            self.sync_peers
-                .lock()
-                .expect("sync peers")
+            lock(&self.sync_peers)
                 .entry(peer.to_owned())
                 .or_default()
                 .confirmed = true;
@@ -1831,7 +1821,7 @@ impl Runtime {
             return Vec::new();
         };
         let local = self.identity.device_id().unwrap_or_default();
-        let states = self.sync_peers.lock().expect("sync peers");
+        let states = lock(&self.sync_peers);
         view.members
             .iter()
             .filter(|member| {
@@ -2201,10 +2191,7 @@ impl Runtime {
             if let Ok(net) = self.net() {
                 net.forget(&revoked.device_id).await;
             }
-            self.sync_peers
-                .lock()
-                .expect("sync peers")
-                .remove(&revoked.device_id);
+            lock(&self.sync_peers).remove(&revoked.device_id);
             let _ = {
                 let arg0 = (revoked.device_id).to_owned();
                 self.store
@@ -2651,7 +2638,7 @@ impl Runtime {
 
     /// An attachment source that went idle: logged at warn once per attachment until it moves on.
     fn blob_stalled(&self, peer: &str, blob: &BlobRef, offset: u64) -> anyhow::Error {
-        if self.health.lock().expect("health").blob_stalled(&blob.hash) {
+        if lock(&self.health).blob_stalled(&blob.hash) {
             tracing::warn!(event = "attachment.stalled", %peer, blob = blob.hash, offset,
                 size = blob.size, idle_s = BLOB_IDLE.as_secs(), "an attachment source stopped sending");
         }
@@ -2742,10 +2729,7 @@ impl Runtime {
             unsynced += chunk.len() as u64;
             if unsynced >= BLOB_SYNC_BYTES {
                 file.sync_data().await?;
-                self.health
-                    .lock()
-                    .expect("health")
-                    .blob_progressed(peer, &blob.hash, now_ms());
+                lock(&self.health).blob_progressed(peer, &blob.hash, now_ms());
                 {
                     let arg0 = (blob.hash).to_owned();
                     let arg1 = Some(offset);
@@ -2790,10 +2774,7 @@ impl Runtime {
         }
         tokio::fs::create_dir_all(target.parent().context("blob directory")?).await?;
         tokio::fs::rename(&part, &target).await?;
-        self.health
-            .lock()
-            .expect("health")
-            .blob_progressed(peer, &blob.hash, now_ms());
+        lock(&self.health).blob_progressed(peer, &blob.hash, now_ms());
         {
             let arg0 = (blob.hash).to_owned();
             let arg1 = None;

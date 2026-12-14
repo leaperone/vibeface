@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::super::test_support::{
     CoordinationReply, app_server, cleanup, coordination_app_server,
     coordination_app_server_with_push, coordination_server, hold_codex_approval,
@@ -164,13 +166,7 @@ async fn triage_local_setup_failures_release_their_reservation_without_handing_o
         with_agent(&node);
         bot(&node, &admin, "c", "前端", &[]).await?;
         let mut calls = coordination_app_server(&node).await?;
-        node.settings
-            .lock()
-            .unwrap()
-            .manager
-            .as_mut()
-            .unwrap()
-            .workspace = dir.join("absent-workspace");
+        lock(&node.settings).manager.as_mut().unwrap().workspace = dir.join("absent-workspace");
         node.ingest_agent_event(turn("local-failure", "t", "/tmp"))
             .await?;
         let error = node
@@ -717,7 +713,7 @@ async fn ordinary_coordination_refreshes_source_access_before_taking_the_turn_lo
     config::private_write(&program, b"#!/bin/sh\nexit 0\n")?;
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
     let original_server = {
-        let mut local = runtime.providers.lock().unwrap();
+        let mut local = lock(&runtime.providers);
         let original = local.switches.codex_app_server.clone();
         local.bins.insert(Provider::Codex, program);
         local.switches.codex_app_server.mode = crate::providers::AppServerMode::Spawn;
@@ -776,7 +772,7 @@ async fn ordinary_coordination_refreshes_source_access_before_taking_the_turn_lo
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    node.providers.lock().unwrap().switches.codex_app_server = original_server;
+    lock(&node.providers).switches.codex_app_server = original_server;
     cleanup(node, dir).await?;
     result
 }
@@ -789,7 +785,7 @@ async fn the_coordination_agents_thread_is_not_triaged() -> Result<()> {
         let _requests = coordination_app_server(&node).await?;
         node.coordination_turn(None, |_| Ok("triage".into()))
             .await?;
-        *node.triage.config.lock().unwrap() = TriageConfig {
+        *lock(&node.triage.config) = TriageConfig {
             scan_codex_sessions: false,
             ..Default::default()
         };
@@ -954,10 +950,7 @@ async fn coordination_budget_keeps_unoffered_events_and_request_deadlines() -> R
             "no turn past the budget"
         );
         assert!(
-            node.triage
-                .requests
-                .lock()
-                .unwrap()
+            lock(&node.triage.requests)
                 .contains_key(&request_id),
             "a budget refusal must not shorten the request deadline"
         );

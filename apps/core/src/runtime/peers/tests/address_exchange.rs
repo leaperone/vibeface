@@ -102,12 +102,14 @@ async fn address_exchange_request_shape_filtering_and_authority_over_quic() -> R
             // Suppress automatic gossip so only these explicit wire requests can write
             // third-member records. The actual production router/admission still runs.
             for member in &state.project()?.members {
-                node.sync_peers
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("fixture sync peer lock poisoned"))?
-                    .entry(member.device_id.clone())
-                    .or_default()
-                    .running = true;
+                {
+                    #[allow(clippy::disallowed_methods)]
+                    let mut peers = node
+                        .sync_peers
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("fixture sync peer lock poisoned"))?;
+                    peers.entry(member.device_id.clone()).or_default().running = true;
+                }
             }
             node.start_network().await?;
             node.refresh_own_address(&network).await?;
@@ -326,10 +328,12 @@ async fn address_exchange_reply_shape_and_history_continuation_over_quic() -> Re
                         request["type"] == "addresses",
                         "fixture only answers addresses"
                     );
-                    Ok(reply
+                    #[allow(clippy::disallowed_methods)]
+                    let value = reply
                         .lock()
                         .map_err(|_| anyhow::anyhow!("fixture reply lock poisoned"))?
-                        .clone())
+                        .clone();
+                    Ok(value)
                 }
             })
             .await;
@@ -350,12 +354,14 @@ async fn address_exchange_reply_shape_and_history_continuation_over_quic() -> Re
         for node in [&a, &b] {
             node.install_membership(state.clone()).await?;
         }
-        a.sync_peers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("fixture sync peer lock poisoned"))?
-            .entry(peer.clone())
-            .or_default()
-            .running = true;
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut peers = a
+                .sync_peers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fixture sync peer lock poisoned"))?;
+            peers.entry(peer.clone()).or_default().running = true;
+        }
         a.start_network().await?;
         a.refresh_own_address(&network).await?;
         // A controlled reply on RPC; SYNC retains the production Inbound handler and
@@ -386,9 +392,13 @@ async fn address_exchange_reply_shape_and_history_continuation_over_quic() -> Re
             .context("reply fixture has its production signed endpoint")?;
         let before = address_book_fixture(&a).await?;
         for body in malformed_address_bodies(&valid) {
-            *response
-                .lock()
-                .map_err(|_| anyhow::anyhow!("fixture reply lock poisoned"))? = body;
+            {
+                #[allow(clippy::disallowed_methods)]
+                let mut reply = response
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("fixture reply lock poisoned"))?;
+                *reply = body;
+            }
             let error = a
                 .exchange_addresses(&network, &peer)
                 .await
@@ -407,10 +417,13 @@ async fn address_exchange_reply_shape_and_history_continuation_over_quic() -> Re
                 "malformed reply must not write even a valid prefix"
             );
         }
-        *response
-            .lock()
-            .map_err(|_| anyhow::anyhow!("fixture reply lock poisoned"))? =
-            serde_json::to_value(AddressExchange { records: vec![] })?;
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut reply = response
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fixture reply lock poisoned"))?;
+            *reply = serde_json::to_value(AddressExchange { records: vec![] })?;
+        }
         a.exchange_addresses(&network, &peer).await?;
         ensure!(
             address_book_fixture(&a).await? == before,
@@ -418,12 +431,15 @@ async fn address_exchange_reply_shape_and_history_continuation_over_quic() -> Re
         );
         let mut invalid = valid.clone();
         invalid.signature = "address-envelope-secret-marker".into();
-        *response
-            .lock()
-            .map_err(|_| anyhow::anyhow!("fixture reply lock poisoned"))? =
-            serde_json::to_value(AddressExchange {
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut reply = response
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fixture reply lock poisoned"))?;
+            *reply = serde_json::to_value(AddressExchange {
                 records: vec![invalid, valid.clone()],
             })?;
+        }
         a.exchange_addresses(&network, &peer).await?;
         ensure!(
             address_book_fixture(&a).await?.contains(&valid),
@@ -450,10 +466,13 @@ async fn address_exchange_reply_shape_and_history_continuation_over_quic() -> Re
             seq > a.local_seq(&network, &peer).await?,
             "history continuation begins with missing signed history"
         );
-        *response
-            .lock()
-            .map_err(|_| anyhow::anyhow!("fixture reply lock poisoned"))? =
-            json!({"records":"address-envelope-secret-marker"});
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut reply = response
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fixture reply lock poisoned"))?;
+            *reply = json!({"records":"address-envelope-secret-marker"});
+        }
         ensure!(
             a.exchange_addresses(&network, &peer).await.is_err(),
             "address exchange must fail before the history continuation check"

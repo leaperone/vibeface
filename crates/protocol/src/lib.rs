@@ -2,6 +2,9 @@ pub mod amount;
 pub mod client_frame;
 pub mod delivery;
 
+mod mutex;
+pub use mutex::lock;
+
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 

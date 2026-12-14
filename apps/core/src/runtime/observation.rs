@@ -141,6 +141,7 @@ pub(crate) struct ObservationGuard {
 
 impl ObservationGuard {
     pub(crate) fn refresh(&self) {
+        #[allow(clippy::disallowed_methods)]
         if let Some(node) = self.runtime.upgrade()
             && let Ok(mut state) = node.observation.lock()
             && let Some(lease) = state.leases.get_mut(&self.id)
@@ -152,6 +153,7 @@ impl ObservationGuard {
 
 impl Drop for ObservationGuard {
     fn drop(&mut self) {
+        #[allow(clippy::disallowed_methods)]
         if let Some(node) = self.runtime.upgrade()
             && let Ok(mut state) = node.observation.lock()
         {
@@ -248,6 +250,7 @@ impl Runtime {
             return None;
         }
         let bytes = serde_json::to_vec(&payload).ok()?;
+        #[allow(clippy::disallowed_methods)]
         if let Ok(mut state) = self.observation.lock() {
             state.prune();
             let key = (network.to_owned(), scope.to_owned());
@@ -295,6 +298,7 @@ impl Runtime {
                 })
                 .await?;
         }
+        #[allow(clippy::disallowed_methods)]
         let mut state = self
             .observation
             .lock()
@@ -359,6 +363,7 @@ impl Runtime {
             "invalid progress cursor"
         );
         let source = self.identity.device_id()?;
+        #[allow(clippy::disallowed_methods)]
         let mut state = self
             .observation
             .lock()
@@ -393,6 +398,7 @@ impl Runtime {
 
     async fn poll_observed_progress(self: &Arc<Self>) {
         let streams = {
+            #[allow(clippy::disallowed_methods)]
             let Ok(mut state) = self.observation.lock() else {
                 return;
             };
@@ -426,6 +432,7 @@ impl Runtime {
         }
         .await;
         if let Err(error) = authorized {
+            #[allow(clippy::disallowed_methods)]
             if let Ok(mut state) = self.observation.lock() {
                 state.leases.retain(|_, lease| {
                     lease.network != stream.network || lease.scope != stream.scope
@@ -435,6 +442,7 @@ impl Runtime {
             return Err(error);
         }
         let cursor = {
+            #[allow(clippy::disallowed_methods)]
             let state = self
                 .observation
                 .lock()
@@ -505,6 +513,7 @@ impl Runtime {
                 .await?;
         }
         {
+            #[allow(clippy::disallowed_methods)]
             let mut state = self
                 .observation
                 .lock()

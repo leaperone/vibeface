@@ -2,6 +2,8 @@
 //! (Program Status Protocol) sequences from the child's output stream and reports them
 //! non-blockingly to the local Vibeface Node without modifying any harness configuration.
 
+use vibeface_protocol::lock;
+
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
@@ -97,10 +99,7 @@ where
         }
 
         fn push(&self, status: ProgramStatus) {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = lock(&self.inner);
             if guard.1 {
                 return;
             }
@@ -131,10 +130,7 @@ where
         }
 
         fn close(&self) {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = lock(&self.inner);
             guard.1 = true;
             self.notify.notify_one();
         }
@@ -143,10 +139,7 @@ where
             loop {
                 let notified = self.notify.notified();
                 {
-                    let mut guard = self
-                        .inner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut guard = lock(&self.inner);
                     if let Some(next) = guard.0.pop_front() {
                         return Some(next);
                     }
@@ -190,10 +183,7 @@ where
         owned
     };
     let slave_path = {
-        let _guard = PTSNAME_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock(PTSNAME_LOCK.get_or_init(|| Mutex::new(())));
         unsafe {
             if libc::grantpt(master_fd.as_raw_fd()) != 0 {
                 return Err(std::io::Error::last_os_error()).context("grantpt failed");
@@ -306,6 +296,7 @@ where
             .map(|mut sig| {
                 tokio::spawn(async move {
                     while sig.recv().await.is_some() {
+                        #[allow(clippy::disallowed_methods)]
                         if let Ok(guard) = resize_writer.lock() {
                             copy_winsize(source_fd, guard.as_raw_fd());
                         }
@@ -338,6 +329,7 @@ where
                         }
                     } => libc::SIGHUP,
                 };
+                #[allow(clippy::disallowed_methods)]
                 if let Ok(mut guard) = raw_on_sig.lock() {
                     let _ = guard.take();
                 }
@@ -360,6 +352,7 @@ where
                 match stdin.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        #[allow(clippy::disallowed_methods)]
                         let Ok(mut guard) = writer.lock() else {
                             break;
                         };
@@ -398,7 +391,9 @@ where
                     }
                     for event in events {
                         match event {
-                            ScannerEvent::Query => {
+                            ScannerEvent::Query =>
+                            {
+                                #[allow(clippy::disallowed_methods)]
                                 if let Ok(mut guard) = query_writer.lock() {
                                     let _ = guard.write_all(CAPABILITY_REPLY.as_bytes());
                                     let _ = guard.flush();
@@ -447,6 +442,7 @@ where
     // trap the user's terminal in raw mode indefinitely.
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), output_done_rx).await;
     let ephemeral_active = ephemeral_flag.load(Ordering::Acquire);
+    #[allow(clippy::disallowed_methods)]
     if let Ok(mut guard) = raw_guard.lock() {
         let _ = guard.take();
     }
@@ -523,13 +519,13 @@ mod tests {
             move |status, pid| {
                 let seen = seen_cb.clone();
                 async move {
-                    seen.lock().unwrap().push((status, pid));
+                    lock(&seen).push((status, pid));
                 }
             },
         )
         .await?;
         assert_eq!(code, 0);
-        let events = seen.lock().unwrap().clone();
+        let events = lock(&seen).clone();
         assert_eq!(events.len(), 3, "{events:?}");
         assert_ne!(events[0].1, std::process::id(), "reports child PID");
         assert_eq!(events[0].0.state, ProgramState::Working);
@@ -655,13 +651,13 @@ finally:
             move |status, _pid| {
                 let seen = seen_cb.clone();
                 async move {
-                    seen.lock().unwrap().push(status);
+                    lock(&seen).push(status);
                 }
             },
         )
         .await?;
         assert_eq!(code, 0, "child received valid OSC 7501 capability reply");
-        let states: Vec<ProgramState> = seen.lock().unwrap().iter().map(|s| s.state).collect();
+        let states: Vec<ProgramState> = lock(&seen).iter().map(|s| s.state).collect();
         assert_eq!(
             states,
             vec![

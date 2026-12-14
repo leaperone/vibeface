@@ -1,5 +1,6 @@
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
+use vibeface_protocol::lock;
 
 /// Highest event sequence observed from each author.
 pub type Vector = Map<String, Value>;
@@ -177,12 +178,12 @@ struct ReplaySnapshot {
 
 impl ReplayState {
     pub(crate) fn params(&self) -> Value {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = lock(&self.state);
         subscribe_params(&state.vector, state.notices.as_ref())
     }
 
     pub(crate) fn reserve(&self) -> ReplayAttempt {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = lock(&self.state);
         state.reserved = state.reserved.saturating_add(1);
         ReplayAttempt {
             generation: state.reserved,
@@ -192,7 +193,7 @@ impl ReplayState {
 
     pub(crate) fn push(&self, attempt: &ReplayAttempt, payload: &Value) {
         let payload = payload.get("payload").unwrap_or(payload);
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = lock(&self.state);
         if state.active == attempt.generation {
             absorb_push(&mut state.vector, payload);
             state.notices = note_notices(
@@ -200,16 +201,12 @@ impl ReplayState {
                 payload.get("notices").unwrap_or(&Value::Null),
             );
         } else if state.reserved == attempt.generation {
-            attempt
-                .buffer
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(payload.clone());
+            lock(&attempt.buffer).push(payload.clone());
         }
     }
 
     pub(crate) fn commit(&self, attempt: &ReplayAttempt, replay: Replay, answer: &Value) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = lock(&self.state);
         if state.reserved != attempt.generation {
             return false;
         }
@@ -220,10 +217,7 @@ impl ReplayState {
         // arrives as the Node's own push, so only the missing case raises the flag. Any
         // committed answer replaces a flag left by an earlier, superseded attempt.
         state.resync_pending = matches!(replay, Replay::Missing);
-        let mut buffer = attempt
-            .buffer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut buffer = lock(&attempt.buffer);
         for payload in buffer.drain(..) {
             absorb_push(&mut state.vector, &payload);
             state.notices = note_notices(
@@ -235,7 +229,7 @@ impl ReplayState {
     }
 
     pub(crate) fn take_resync(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = lock(&self.state);
         let pending = state.resync_pending;
         state.resync_pending = false;
         pending

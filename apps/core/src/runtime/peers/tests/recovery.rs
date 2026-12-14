@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::super::test_support::{create_input_bot, finish_nodes, node, stop_nodes};
 use super::super::*;
 use crate::crypto::LocalIdentity;
@@ -219,9 +221,7 @@ async fn a_node_refusing_a_peer_it_saw_removed_takes_its_veto() -> Result<()> {
         b.install_membership(vetoed(&ia, &waiting, &checkpoint, issued + 1)?)
             .await?;
         for (node, peer) in [(&a, &ib), (&b, &ia)] {
-            node.sync_peers
-                .lock()
-                .unwrap()
+            lock(&node.sync_peers)
                 .entry(peer.device_id()?)
                 .or_default()
                 .running = true;
@@ -303,9 +303,7 @@ async fn an_undisclosable_removal_still_accepts_a_members_late_veto() -> Result<
         a.install_membership(removed).await?;
         b.install_membership(vetoed(&ia, &waiting, &checkpoint, issued + 1)?)
             .await?;
-        b.sync_peers
-            .lock()
-            .unwrap()
+        lock(&b.sync_peers)
             .entry(ia.device_id()?)
             .or_default()
             .running = true;
@@ -452,7 +450,7 @@ async fn removed_node_sync_bounds_frames_streams_and_stalled_requests() -> Resul
         a.install_membership(removed).await?;
         b.install_membership(state).await?;
         // Only the explicit requests exercise this quota, without B's periodic sync racing them.
-        b.sync_peers.lock().unwrap().entry(ia.device_id()?).or_default().running = true;
+        lock(&b.sync_peers).entry(ia.device_id()?).or_default().running = true;
         for node in [&a, &b] { node.start_network().await?; }
         let limits = a.removed_sync_limits.for_peer(&ib.device_id()?);
         let first = b.net()?.endpoint.connect(a.net()?.addr(), net::SYNC).await?;

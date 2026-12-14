@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 pub use crate::outbox::{OperationSnapshot, OperationState};
 use crate::replay::{Replay, ReplayState};
 use crate::{
@@ -40,6 +42,7 @@ impl Drop for ClaimGuard {
         if !self.armed {
             return;
         }
+        #[allow(clippy::disallowed_methods)]
         let result = self
             .outbox
             .lock()
@@ -791,6 +794,7 @@ impl ReadStorageJob {
     }
 
     fn invalidate_profile(&self, target: &str) -> Result<()> {
+        #[allow(clippy::disallowed_methods)]
         let store = self
             .outbox
             .as_ref()
@@ -805,6 +809,7 @@ impl ReadStorageJob {
         proof: &crate::profile::CachedProfile,
         gate: &AtomicWriteGate,
     ) -> Result<()> {
+        #[allow(clippy::disallowed_methods)]
         let store = self
             .outbox
             .as_ref()
@@ -819,6 +824,7 @@ impl ReadStorageJob {
     }
 
     fn cache_write_gate(&self, target: &str, gate: &AtomicWriteGate) -> Result<()> {
+        #[allow(clippy::disallowed_methods)]
         let store = self
             .outbox
             .as_ref()
@@ -1262,11 +1268,12 @@ impl Client {
         Ok(())
     }
     pub fn take_decision_token(&self, operation_id: &str) -> Result<Option<DecisionToken>> {
-        Ok(self
+        #[allow(clippy::disallowed_methods)]
+        let mut tokens = self
             .decision_tokens
             .lock()
-            .map_err(|_| anyhow::anyhow!("token lock poisoned"))?
-            .remove(operation_id))
+            .map_err(|_| anyhow::anyhow!("token lock poisoned"))?;
+        Ok(tokens.remove(operation_id))
     }
     pub fn generation(&self) -> &str {
         &self.generation
@@ -1334,10 +1341,7 @@ impl Client {
         self.key.device_id()
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ClientEvent> {
-        let receiver = self
-            .initial_events
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        let receiver = lock(&self.initial_events)
             .take()
             .unwrap_or_else(|| self.events.subscribe());
         if self.replay.take_resync() {
@@ -1355,6 +1359,7 @@ impl Client {
     ) -> Result<T> {
         let outbox = self.outbox.clone();
         tokio::task::spawn_blocking(move || {
+            #[allow(clippy::disallowed_methods)]
             let mut store = outbox
                 .lock()
                 .map_err(|_| anyhow::anyhow!("outbox lock poisoned"))?;
@@ -2017,6 +2022,7 @@ impl Client {
             }
         };
         let claimed = {
+            #[allow(clippy::disallowed_methods)]
             let mut db = self
                 .outbox
                 .lock()
@@ -2105,6 +2111,7 @@ impl Client {
                         .as_str()
                         .context("token ID missing")?
                         .to_owned();
+                    #[allow(clippy::disallowed_methods)]
                     let mut secrets = self
                         .decision_tokens
                         .lock()
@@ -3475,7 +3482,7 @@ mod tests {
             drop(guard);
         }
         assert_eq!(
-            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            lock(&outbox).get(&id)?.snapshot.state,
             OperationState::Prepared
         );
         std::fs::remove_dir_all(dir)?;
@@ -3491,13 +3498,13 @@ mod tests {
                 id: id.clone(),
                 armed: true,
             };
-            let mut db = outbox.lock().unwrap();
+            let mut db = lock(&outbox);
             assert!(db.begin("missing-operation").is_err());
             drop(db);
             drop(guard);
         }
         assert_eq!(
-            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            lock(&outbox).get(&id)?.snapshot.state,
             OperationState::Prepared
         );
         std::fs::remove_dir_all(dir)?;
@@ -3522,7 +3529,7 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_eq!(
-            outbox.lock().unwrap().get(&id)?.snapshot.state,
+            lock(&outbox).get(&id)?.snapshot.state,
             OperationState::Prepared
         );
         std::fs::remove_dir_all(dir)?;
@@ -3540,7 +3547,7 @@ mod tests {
             };
             drop(guard);
         }
-        let mut db = outbox.lock().unwrap();
+        let mut db = lock(&outbox);
         assert_eq!(db.claim(&id)?.snapshot.state, OperationState::Sending);
         assert!(db.claim(&id).is_err());
         std::fs::remove_dir_all(dir)?;
@@ -4354,7 +4361,7 @@ mod offline_tests {
                 let client_id = client.client_id().to_owned();
                 let target = client.target_node().to_owned();
                 {
-                    let mut observed = evidence.lock().expect("fixture");
+                    let mut observed = lock(&evidence);
                     observed.write_state = "read_only".into();
                     observed.revoked = matches!(read, CacheRead::Revoked);
                 }
@@ -4372,7 +4379,7 @@ mod offline_tests {
                 let (locked, lock_acquired) = tokio::sync::oneshot::channel();
                 let (release, gate) = std::sync::mpsc::channel();
                 let holder = tokio::task::spawn_blocking(move || -> Result<()> {
-                    let store = outbox.lock().expect("fixture storage gate");
+                    let store = lock(&outbox);
                     locked
                         .send(())
                         .map_err(|_| anyhow::anyhow!("fixture observer left"))?;
@@ -4497,7 +4504,7 @@ mod offline_tests {
                 };
                 let result = match request["method"].as_str() {
                     Some("authenticate") => {
-                        if evidence.lock().expect("fixture evidence").revoked {
+                        if lock(&evidence).revoked {
                             json!({"initialized":true,"principal":null,"revoked":true})
                         } else {
                             json!({"network_id":state.genesis.network_id,"principal":{"source":"membership","device_id":client_id,"can_manage":can_manage}})
@@ -4510,11 +4517,11 @@ mod offline_tests {
                         json!({"subscribed":true,"vector":{},"replay":"none","notices":{"boot":"fixture","n":0}})
                     }
                     Some("write_state") => {
-                        json!({"state":evidence.lock().expect("fixture evidence").write_state})
+                        json!({"state":lock(&evidence).write_state})
                     }
                     Some("configure_node") => {
                         let settings = {
-                            let mut saved = evidence.lock().expect("fixture evidence");
+                            let mut saved = lock(&evidence);
                             *saved.counts.entry("configure_node".into()).or_default() += 1;
                             saved.settings = request["params"].clone();
                             saved.settings.clone()
@@ -4527,43 +4534,35 @@ mod offline_tests {
                     }
                     Some("configure_provider") => {
                         {
-                            let mut saved = evidence.lock().expect("fixture evidence");
+                            let mut saved = lock(&evidence);
                             *saved.counts.entry("configure_provider".into()).or_default() += 1;
                         }
                         if drop_message.as_deref() == Some("@configure_provider") {
                             socket.close(None).await?;
                             break;
                         }
-                        json!({"settings":evidence.lock().expect("fixture evidence").settings})
+                        json!({"settings":lock(&evidence).settings})
                     }
                     Some("node_settings") => {
-                        json!({"settings":evidence.lock().expect("fixture evidence").settings,"providers":[{"provider":"codex","env":{"SYNTHETIC_KEY":{"set":true}}}]})
+                        json!({"settings":lock(&evidence).settings,"providers":[{"provider":"codex","env":{"SYNTHETIC_KEY":{"set":true}}}]})
                     }
                     Some(
                         method
                         @ ("local_access" | "test_webhook" | "confirm_writable" | "delivery"),
                     ) => {
-                        let mut saved = evidence.lock().expect("fixture evidence");
+                        let mut saved = lock(&evidence);
                         *saved.counts.entry(method.into()).or_default() += 1;
                         json!({})
                     }
                     Some("rpc") => match request["params"]["method"].as_str() {
                         Some("cancel_manager") => {
                             let params = &request["params"];
-                            evidence
-                                .lock()
-                                .expect("fixture evidence")
-                                .controls
-                                .push(params.clone());
+                            lock(&evidence).controls.push(params.clone());
                             json!({"cancel_requested":true,"job":{"conversation_id":params["conversation_id"],"trigger":params["trigger"],"state":{"state":"cancelled"}}})
                         }
                         Some("interrupt_work") => {
                             let params = &request["params"];
-                            evidence
-                                .lock()
-                                .expect("fixture evidence")
-                                .controls
-                                .push(params.clone());
+                            lock(&evidence).controls.push(params.clone());
                             json!({"work_id":params["work_id"],"interrupt_requested":true,"confirmed":true})
                         }
                         Some("message") => {
@@ -4591,7 +4590,7 @@ mod offline_tests {
                                     .context("signature bytes")?,
                             )?;
                             {
-                                let mut saved = evidence.lock().expect("fixture evidence");
+                                let mut saved = lock(&evidence);
                                 *saved.counts.entry(id.clone()).or_default() += 1;
                                 saved.inputs.insert(id.clone(), params.clone());
                             }
@@ -4606,7 +4605,7 @@ mod offline_tests {
                             let id = query["body"]["message_id"]
                                 .as_str()
                                 .context("signed receipt ID")?;
-                            let saved = evidence.lock().expect("fixture evidence");
+                            let saved = lock(&evidence);
                             let original =
                                 saved.inputs.get(id).context("unrecorded signed input")?;
                             let mut body = original.clone();
@@ -4623,7 +4622,7 @@ mod offline_tests {
                             let id = request["params"]["message_id"]
                                 .as_str()
                                 .context("receipt ID")?;
-                            let saved = evidence.lock().expect("fixture evidence");
+                            let saved = lock(&evidence);
                             let input = saved
                                 .inputs
                                 .get(id)
@@ -4710,7 +4709,7 @@ mod offline_tests {
     async fn malformed_refresh_revokes_write_admission_and_never_clears_a_fork() -> Result<()> {
         let setup = GateSetup::open().await?;
         assert!(setup.client.can_send_online());
-        setup.evidence.lock().unwrap().write_state = "invalid".into();
+        lock(&setup.evidence).write_state = "invalid".into();
         assert!(setup.client.read(ReadRequest::WriteState).await.is_err());
         assert!(!setup.client.can_send_online());
         assert_eq!(setup.client.write_gate.load(), WriteGate::Unknown);
@@ -4730,7 +4729,7 @@ mod offline_tests {
             "writable",
             "invalid",
         ] {
-            setup.evidence.lock().unwrap().write_state = state.into();
+            lock(&setup.evidence).write_state = state.into();
             let response = setup.client.read(ReadRequest::WriteState).await;
             if state == "invalid" {
                 assert!(response.is_err());
@@ -4773,7 +4772,7 @@ mod offline_tests {
             .client
             .stored(|db| Ok(db.get("fork-unknown")?.bytes))
             .await?;
-        setup.evidence.lock().unwrap().write_state = "forked".into();
+        lock(&setup.evidence).write_state = "forked".into();
         let (endpoint, replacement_server) = fixture(
             &setup.node_secret,
             setup.state.clone(),
@@ -4800,10 +4799,7 @@ mod offline_tests {
             next.stored(|db| Ok(db.get("fork-unknown")?.bytes)).await?,
             original
         );
-        assert_eq!(
-            setup.evidence.lock().unwrap().counts.get("fork-unknown"),
-            Some(&1)
-        );
+        assert_eq!(lock(&setup.evidence).counts.get("fork-unknown"), Some(&1));
         next.close();
         drop(next);
         replacement_server.await??;
@@ -4879,13 +4875,13 @@ mod offline_tests {
         let (locked, acquired) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
         let holder = tokio::task::spawn_blocking(move || {
-            let _guard = outbox.lock().unwrap();
+            let _guard = lock(&outbox);
             locked.send(()).unwrap();
             released.recv().unwrap();
         });
         acquired.await?;
         let mut registered = setup.client.generations.read_storage.subscribe();
-        setup.evidence.lock().unwrap().write_state = "read_only".into();
+        lock(&setup.evidence).write_state = "read_only".into();
         let (endpoint, replacement_server) = fixture(
             &setup.node_secret,
             setup.state.clone(),
@@ -4904,7 +4900,7 @@ mod offline_tests {
             "attach is waiting for cache before closing its predecessor"
         );
         assert_eq!(setup.client.write_gate.load(), WriteGate::Restricted);
-        setup.evidence.lock().unwrap().write_state = "writable".into();
+        lock(&setup.evidence).write_state = "writable".into();
         let old = setup.client.clone();
         let stale = tokio::spawn(async move { old.read(ReadRequest::WriteState).await });
         while *registered.borrow_and_update() < 2 {
@@ -4953,7 +4949,7 @@ mod offline_tests {
             let (locked, acquired) = tokio::sync::oneshot::channel();
             let (release, released) = std::sync::mpsc::channel();
             let holder = tokio::task::spawn_blocking(move || {
-                let _guard = outbox.lock().unwrap();
+                let _guard = lock(&outbox);
                 locked.send(()).unwrap();
                 released.recv().unwrap();
             });
@@ -4963,7 +4959,7 @@ mod offline_tests {
                 futures_util::poll!(staged.as_mut()).is_pending(),
                 "entry admission passed before the storage queue"
             );
-            setup.evidence.lock().unwrap().write_state = "forked".into();
+            lock(&setup.evidence).write_state = "forked".into();
             let (endpoint, replacement_server) = fixture(
                 &setup.node_secret,
                 setup.state.clone(),
@@ -5012,7 +5008,7 @@ mod offline_tests {
         let (locked, acquired) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
         let holder = tokio::task::spawn_blocking(move || {
-            let _guard = outbox.lock().unwrap();
+            let _guard = lock(&outbox);
             locked.send(()).unwrap();
             released.recv().unwrap();
         });
@@ -5023,7 +5019,7 @@ mod offline_tests {
         while *registered.borrow_and_update() < 1 {
             registered.changed().await?;
         }
-        setup.evidence.lock().unwrap().write_state = "forked".into();
+        lock(&setup.evidence).write_state = "forked".into();
         let second = setup.client.clone();
         let fork = tokio::spawn(async move { second.read(ReadRequest::WriteState).await });
         while *registered.borrow_and_update() < 2 {
@@ -5032,7 +5028,7 @@ mod offline_tests {
         assert_eq!(setup.client.write_gate.load(), WriteGate::Forked);
         // Switch to another authenticated target while both A cache jobs wait.
         // B's writable observation must neither inherit nor clear A's confirmed fork.
-        setup.evidence.lock().unwrap().write_state = "writable".into();
+        lock(&setup.evidence).write_state = "writable".into();
         let node_b = Identity::generate()?;
         let mut state = setup.state.clone();
         state.append(vibeface_secure::membership::GovernanceEvent::grant(
@@ -5190,25 +5186,18 @@ mod offline_tests {
         )
         .await?;
         let client = Client::open(key.clone(), endpoint, dir.join("outbox")).await?;
-        evidence.lock().expect("fixture").settings = json!({"roots":["/different"],"manager":null});
+        lock(&evidence).settings = json!({"roots":["/different"],"manager":null});
         assert_eq!(
             client.reconcile(&request.id).await?.state,
             OperationState::Unknown,
             "mismatched public state is not proof"
         );
-        evidence.lock().expect("fixture").settings = serde_json::to_value(settings)?;
+        lock(&evidence).settings = serde_json::to_value(settings)?;
         assert_eq!(
             client.reconcile(&request.id).await?.state,
             OperationState::Accepted
         );
-        assert_eq!(
-            evidence
-                .lock()
-                .expect("fixture")
-                .counts
-                .get("configure_node"),
-            Some(&1)
-        );
+        assert_eq!(lock(&evidence).counts.get("configure_node"), Some(&1));
         client.close();
         drop(client);
         second.await??;
@@ -5315,7 +5304,7 @@ mod offline_tests {
             );
         }
         assert_eq!(
-            evidence.lock().expect("fixture").counts,
+            lock(&evidence).counts,
             BTreeMap::from([
                 ("configure_node".into(), 1),
                 ("configure_provider".into(), 1)
@@ -5380,7 +5369,7 @@ mod offline_tests {
                 .state,
             OperationState::Accepted
         );
-        evidence.lock().expect("fixture").write_state = "forked".into();
+        lock(&evidence).write_state = "forked".into();
         client.read(ReadRequest::WriteState).await?;
         assert!(client.can_control());
         assert!(!client.can_save_locally());
@@ -5410,7 +5399,7 @@ mod offline_tests {
             OperationState::Prepared
         );
         {
-            let saved = evidence.lock().expect("fixture");
+            let saved = lock(&evidence);
             assert!(saved.counts.is_empty());
             assert_eq!(
                 saved.controls,
@@ -5507,7 +5496,7 @@ mod offline_tests {
             OperationState::Prepared,
             "a closed transport never admits the write"
         );
-        assert!(evidence.lock().expect("fixture").counts.is_empty());
+        assert!(lock(&evidence).counts.is_empty());
         let (entry, second) = fixture(
             &node.secret_hex(),
             state.clone(),
@@ -5522,10 +5511,7 @@ mod offline_tests {
         one?;
         two?;
         second.await??;
-        assert_eq!(
-            evidence.lock().expect("fixture").counts.get("offline-a"),
-            Some(&1)
-        );
+        assert_eq!(lock(&evidence).counts.get("offline-a"), Some(&1));
         let d = next
             .stage_after(
                 input(
@@ -5572,7 +5558,7 @@ mod offline_tests {
             OperationState::Prepared,
             "unknown prerequisite blocks another lane"
         );
-        assert_eq!(evidence.lock().expect("fixture").counts.len(), 1);
+        assert_eq!(lock(&evidence).counts.len(), 1);
         assert_eq!(
             client.reconcile("offline-a").await?.state,
             OperationState::Accepted
@@ -5607,7 +5593,7 @@ mod offline_tests {
         );
         assert!(client.pending().await?.is_empty());
         assert_eq!(
-            evidence.lock().expect("fixture").counts,
+            lock(&evidence).counts,
             BTreeMap::from([
                 ("offline-a".into(), 1),
                 ("offline-b".into(), 1),
@@ -5746,7 +5732,7 @@ mod prepaid_tests {
                     Some("delivery") => {
                         let params = &request["params"];
                         let op = params["op"].as_str().context("delivery op")?;
-                        let mut saved = evidence.lock().unwrap();
+                        let mut saved = lock(&evidence);
                         saved.reads.push(op.into());
                         match op {
                             "budgets" => json!({"budgets":[saved.budget]}),
@@ -6087,7 +6073,7 @@ mod prepaid_tests {
             let staged = setup.client.stage(restored_action.clone()).await?;
             assert_eq!(staged.id, restored_packet["id"].as_str().unwrap());
             assert_eq!(staged.state, OperationState::Prepared);
-            assert_eq!(setup.evidence.lock().unwrap().mutation_count, 1);
+            assert_eq!(lock(&setup.evidence).mutation_count, 1);
 
             let setup = reopen_prepaid(setup).await?;
             let result = setup.client.send_staged(&staged.id).await?;
@@ -6105,7 +6091,7 @@ mod prepaid_tests {
                 assert_eq!(submitted.result, original.result);
             }
             {
-                let evidence = setup.evidence.lock().unwrap();
+                let evidence = lock(&setup.evidence);
                 assert_eq!(evidence.mutation_count, 2);
                 assert_eq!(
                     evidence.packets.as_slice(),
@@ -6135,7 +6121,7 @@ mod prepaid_tests {
             } else {
                 reply.as_object_mut().unwrap().remove("order_id");
             }
-            setup.evidence.lock().unwrap().prepare_reply = Some(reply);
+            lock(&setup.evidence).prepare_reply = Some(reply);
             let action = Action::Delivery(DeliveryAction::Prepare(prepare));
             let error = setup
                 .client
@@ -6162,7 +6148,7 @@ mod prepaid_tests {
             assert_eq!(restored.snapshot.id, id);
             assert_eq!(restored.bytes, serde_json::to_vec(&original_packet)?);
             {
-                let evidence = setup.evidence.lock().unwrap();
+                let evidence = lock(&setup.evidence);
                 assert_eq!(evidence.mutation_count, 1);
                 assert_eq!(evidence.packets.as_slice(), &[original_packet]);
             }
@@ -6192,7 +6178,7 @@ mod prepaid_tests {
                 OperationState::Unknown
             );
             let (original_order, original_receipt) = {
-                let evidence = setup.evidence.lock().unwrap();
+                let evidence = lock(&setup.evidence);
                 let order = evidence.prepared[0].clone();
                 let receipt = json!({
                     "order":order,
@@ -6230,7 +6216,7 @@ mod prepaid_tests {
                 ),
             ] {
                 {
-                    let mut evidence = setup.evidence.lock().unwrap();
+                    let mut evidence = lock(&setup.evidence);
                     evidence.find_intent_reply = Some(json!({"order":order}));
                     evidence.reads.clear();
                 }
@@ -6246,9 +6232,9 @@ mod prepaid_tests {
                 } else {
                     assert_eq!(result?.state, OperationState::Unknown);
                 }
-                assert_eq!(setup.evidence.lock().unwrap().reads, ["find_intent"]);
+                assert_eq!(lock(&setup.evidence).reads, ["find_intent"]);
             }
-            setup.evidence.lock().unwrap().find_intent_reply = None;
+            lock(&setup.evidence).find_intent_reply = None;
             for (field, diagnostic) in [
                 ("receipt", "delivery prepare receipt order ID mismatch"),
                 ("order", "delivery prepare readback order ID mismatch"),
@@ -6260,7 +6246,7 @@ mod prepaid_tests {
                     } else {
                         reply[field].as_object_mut().unwrap().remove("order_id");
                     }
-                    setup.evidence.lock().unwrap().receipt_reply = Some(reply);
+                    lock(&setup.evidence).receipt_reply = Some(reply);
                     let result = setup.client.reconcile(&unknown.id).await;
                     assert_eq!(
                         result
@@ -6271,8 +6257,7 @@ mod prepaid_tests {
                     );
                 }
             }
-            setup.evidence.lock().unwrap().receipt_reply =
-                Some(json!({"order":null,"receipt":null}));
+            lock(&setup.evidence).receipt_reply = Some(json!({"order":null,"receipt":null}));
             assert_eq!(
                 setup.client.reconcile(&unknown.id).await?.state,
                 OperationState::Unknown
@@ -6287,7 +6272,7 @@ mod prepaid_tests {
                 OperationState::Unknown
             );
             {
-                let mut evidence = setup.evidence.lock().unwrap();
+                let mut evidence = lock(&setup.evidence);
                 assert_eq!(evidence.mutation_count, 1);
                 evidence.receipt_reply = None;
                 evidence.reads.clear();
@@ -6300,7 +6285,7 @@ mod prepaid_tests {
             let restored = setup.client.stored(move |db| db.get(&lookup)).await?;
             assert_eq!(restored.bytes, serde_json::to_vec(&original_packet)?);
             {
-                let evidence = setup.evidence.lock().unwrap();
+                let evidence = lock(&setup.evidence);
                 assert_eq!(evidence.mutation_count, 1);
                 assert_eq!(evidence.packets.as_slice(), &[original_packet]);
                 assert_eq!(evidence.reads, ["find_intent", "receipt"]);
@@ -6378,7 +6363,7 @@ mod prepaid_tests {
             assert_eq!(restored.snapshot.state, OperationState::Prepared);
             assert_eq!(restored.bytes, original_bytes);
             {
-                let evidence = setup.evidence.lock().unwrap();
+                let evidence = lock(&setup.evidence);
                 assert_eq!(evidence.mutation_count, 0);
                 assert!(evidence.packets.is_empty());
                 assert!(!evidence.reads.iter().any(|op| op == "prepare"));
@@ -6395,7 +6380,7 @@ mod prepaid_tests {
     -> Result<()> {
         let setup = setup_prepaid(false, true, false).await?;
         let (intents, orders, budget): ([String; 2], [String; 2], DeliveryBudgetBatch) = {
-            let evidence = setup.evidence.lock().unwrap();
+            let evidence = lock(&setup.evidence);
             (
                 std::array::from_fn(|index| {
                     evidence.orders[index]["intent_id"]
@@ -6470,7 +6455,7 @@ mod prepaid_tests {
             assert_eq!(original.snapshot.target_node, setup.client.target_node());
             assert_eq!(original.snapshot.state, OperationState::Prepared);
         }
-        assert_eq!(setup.evidence.lock().unwrap().mutation_count, 0);
+        assert_eq!(lock(&setup.evidence).mutation_count, 0);
         setup.client.close();
         setup.server.abort();
         drop(setup.client);
@@ -6491,7 +6476,7 @@ mod prepaid_tests {
                 evidence,
                 server,
             } = setup_prepaid(receiver, false, true).await?;
-            let action = batch_action(receiver, &evidence.lock().unwrap());
+            let action = batch_action(receiver, &lock(&evidence));
             let operation = client.submit(Action::Delivery(action.clone())).await?;
             assert_eq!(operation.state, OperationState::Unknown);
             let id = operation.id.clone();
@@ -6520,15 +6505,13 @@ mod prepaid_tests {
             .await?;
             let client = Client::open(key.clone(), endpoint, dir.join("outbox")).await?;
             {
-                let mut evidence = evidence.lock().unwrap();
+                let mut evidence = lock(&evidence);
                 evidence.receipts = [true, false];
                 evidence.reads.clear();
             }
             assert_eq!(client.reconcile(&id).await?.state, OperationState::Unknown);
             assert_eq!(
-                evidence
-                    .lock()
-                    .unwrap()
+                lock(&evidence)
                     .reads
                     .iter()
                     .filter(|op| op.as_str() == "receipt")
@@ -6536,26 +6519,26 @@ mod prepaid_tests {
                 2
             );
             if !receiver {
-                evidence.lock().unwrap().absent_first = true;
+                lock(&evidence).absent_first = true;
                 assert_eq!(client.reconcile(&id).await?.state, OperationState::Unknown);
-                evidence.lock().unwrap().absent_first = false;
+                lock(&evidence).absent_first = false;
             }
             {
-                let mut evidence = evidence.lock().unwrap();
+                let mut evidence = lock(&evidence);
                 evidence.receipts = [true, true];
                 evidence.receipt_client = "e".repeat(64);
             }
             assert_eq!(client.reconcile(&id).await?.state, OperationState::Unknown);
-            evidence.lock().unwrap().receipt_client = key.device_id().into();
-            evidence.lock().unwrap().corrupt_budget = true;
+            lock(&evidence).receipt_client = key.device_id().into();
+            lock(&evidence).corrupt_budget = true;
             assert!(client.reconcile(&id).await.is_err());
-            evidence.lock().unwrap().corrupt_budget = false;
-            evidence.lock().unwrap().receipt_node = "f".repeat(64);
+            lock(&evidence).corrupt_budget = false;
+            lock(&evidence).receipt_node = "f".repeat(64);
             assert!(client.reconcile(&id).await.is_err());
-            evidence.lock().unwrap().receipt_node = client.target_node().into();
-            evidence.lock().unwrap().receipt_network = "f".repeat(64);
+            lock(&evidence).receipt_node = client.target_node().into();
+            lock(&evidence).receipt_network = "f".repeat(64);
             assert!(client.reconcile(&id).await.is_err());
-            evidence.lock().unwrap().receipt_network = state.genesis.network_id.clone();
+            lock(&evidence).receipt_network = state.genesis.network_id.clone();
             let mut reversed = action;
             match &mut reversed {
                 DeliveryAction::ConfirmBatch { intent_ids } => intent_ids.reverse(),
@@ -6577,7 +6560,7 @@ mod prepaid_tests {
             let repeated = client.submit(Action::Delivery(reversed.clone())).await?;
             assert_eq!(repeated.id, id);
             assert_eq!(repeated.state, OperationState::Unknown);
-            assert_eq!(evidence.lock().unwrap().mutation_count, 1);
+            assert_eq!(lock(&evidence).mutation_count, 1);
             let accepted = client.reconcile(&id).await?;
             assert_eq!(accepted.state, OperationState::Accepted);
             let staged = client
@@ -6610,7 +6593,7 @@ mod prepaid_tests {
     async fn live_prepaid_batch_ack_preserves_both_original_ids_and_terms() -> Result<()> {
         for receiver in [false, true] {
             let setup = setup_prepaid(receiver, false, false).await?;
-            let action = batch_action(receiver, &setup.evidence.lock().unwrap());
+            let action = batch_action(receiver, &lock(&setup.evidence));
             let operation = setup
                 .client
                 .submit(Action::Delivery(action.clone()))
@@ -6622,7 +6605,7 @@ mod prepaid_tests {
                 .await?;
             assert_eq!(staged.state, OperationState::Accepted);
             assert_eq!(staged.result, operation.result);
-            let evidence = setup.evidence.lock().unwrap();
+            let evidence = lock(&setup.evidence);
             assert_eq!(evidence.mutation_count, 1);
             let ids = if receiver {
                 &evidence.packets[0]["params"]["order_ids"]
@@ -6647,7 +6630,7 @@ mod prepaid_tests {
     async fn flush_admission_and_lost_ack_are_distinct_and_stable() -> Result<()> {
         for drop_ack in [false, true] {
             let setup = setup_prepaid(false, true, drop_ack).await?;
-            let batch = setup.evidence.lock().unwrap().budget.clone();
+            let batch = lock(&setup.evidence).budget.clone();
             let batch_id = delivery_flush_batch_id(&batch)?;
             let action = DeliveryAction::FlushBudget(DeliveryFlushIntent {
                 budget_id: batch.budget_id.clone(),
@@ -6681,7 +6664,7 @@ mod prepaid_tests {
                 )
                 .await?;
                 let client = setup.client.reconnect(endpoint).await?;
-                setup.evidence.lock().unwrap().budget.ready_windows.clear();
+                lock(&setup.evidence).budget.ready_windows.clear();
                 assert!(
                     client
                         .read(ReadRequest::Delivery(DeliveryRead::Budgets))
@@ -6711,7 +6694,7 @@ mod prepaid_tests {
                     OperationState::Prepared,
                     "unknown original flush blocks a later batch"
                 );
-                assert_eq!(setup.evidence.lock().unwrap().mutation_count, 1);
+                assert_eq!(lock(&setup.evidence).mutation_count, 1);
                 client.close();
                 drop(client);
                 server.abort();
@@ -6744,13 +6727,13 @@ mod prepaid_tests {
                     );
                 }
                 let action = if flush {
-                    let batch = setup.evidence.lock().unwrap().budget.clone();
+                    let batch = lock(&setup.evidence).budget.clone();
                     DeliveryAction::FlushBudget(DeliveryFlushIntent {
                         budget_id: batch.budget_id.clone(),
                         batch_id: delivery_flush_batch_id(&batch)?,
                     })
                 } else {
-                    batch_action(false, &setup.evidence.lock().unwrap())
+                    batch_action(false, &lock(&setup.evidence))
                 };
                 let original_prerequisites = if initially_dependent {
                     vec![first.id.clone()]
@@ -6803,7 +6786,7 @@ mod prepaid_tests {
                     payload
                 );
                 assert_eq!(
-                    setup.evidence.lock().unwrap().mutation_count,
+                    lock(&setup.evidence).mutation_count,
                     0,
                     "prerequisite changes are refused before any delivery send"
                 );
@@ -6819,20 +6802,19 @@ mod prepaid_tests {
     #[tokio::test]
     async fn mismatched_batch_or_stale_flush_is_rejected_before_write_admission() -> Result<()> {
         let setup = setup_prepaid(false, false, false).await?;
-        setup.evidence.lock().unwrap().orders[1]["payment"]["budget_id"] = json!("e".repeat(64));
-        let action = batch_action(false, &setup.evidence.lock().unwrap());
+        lock(&setup.evidence).orders[1]["payment"]["budget_id"] = json!("e".repeat(64));
+        let action = batch_action(false, &lock(&setup.evidence));
         assert!(setup.client.submit(Action::Delivery(action)).await.is_err());
-        assert_eq!(setup.evidence.lock().unwrap().mutation_count, 0);
+        assert_eq!(lock(&setup.evidence).mutation_count, 0);
         setup.client.close();
         setup.server.abort();
         drop(setup.client);
         drop(setup.key);
         std::fs::remove_dir_all(setup.dir)?;
         let setup = setup_prepaid(false, true, false).await?;
-        let original = setup.evidence.lock().unwrap().budget.clone();
+        let original = lock(&setup.evidence).budget.clone();
         let batch_id = delivery_flush_batch_id(&original)?;
-        setup.evidence.lock().unwrap().budget.payer =
-            "0x4444444444444444444444444444444444444444".into();
+        lock(&setup.evidence).budget.payer = "0x4444444444444444444444444444444444444444".into();
         assert!(
             setup
                 .client
@@ -6845,7 +6827,7 @@ mod prepaid_tests {
                 .await
                 .is_err()
         );
-        assert_eq!(setup.evidence.lock().unwrap().mutation_count, 0);
+        assert_eq!(lock(&setup.evidence).mutation_count, 0);
         setup.client.close();
         setup.server.abort();
         drop(setup.client);

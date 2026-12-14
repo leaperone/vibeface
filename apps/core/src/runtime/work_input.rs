@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::execution_directory::CanonicalExecutionPath;
 use super::*;
 use crate::scheduling::SteerTarget;
@@ -201,7 +203,7 @@ impl Runtime {
         if let WorkKind::Agent(provider) = work.kind {
             ensure!(
                 provider == work.resolved.provider
-                    && providers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).switches.execution.contains(&provider),
+                    && lock(&providers).switches.execution.contains(&provider),
                 "work execution permission was revoked"
             );
         }
@@ -319,12 +321,7 @@ impl Runtime {
                 );
                 if let WorkKind::Agent(provider) = work.kind {
                     ensure!(
-                        providers
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .switches
-                            .execution
-                            .contains(&provider),
+                        lock(&providers).switches.execution.contains(&provider),
                         "work execution permission was revoked"
                     );
                 }
@@ -413,9 +410,7 @@ impl Runtime {
                 );
                 store.authorize_node(network, &local)?;
                 ensure!(
-                    providers
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    lock(&providers)
                         .switches
                         .execution
                         .contains(&work.resolved.provider)
@@ -515,12 +510,7 @@ impl Runtime {
                 );
                 Self::validate_work_assignment_roots(store, network, &work.trigger)?;
                 ensure!(
-                    providers
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .switches
-                        .execution
-                        .contains(&into.provider)
+                    lock(&providers).switches.execution.contains(&into.provider)
                         && store
                             .raw_work_steer_target(network, &local, conversation, work_id)?
                             .as_ref()
@@ -558,7 +548,7 @@ mod directory_tests {
         let allowed = allowed.canonicalize()?;
         let outside = outside.canonicalize()?;
         vibeface_bridge::platform::privatefs::link_dir(&allowed, &alias)?;
-        node.settings.lock().unwrap().roots = vec![allowed.clone()];
+        lock(&node.settings).roots = vec![allowed.clone()];
         let served = allowed.clone();
         let _requests = scripted_app_server(&node, move |request| {
             if request["method"] == "thread/read" {
@@ -630,7 +620,7 @@ mod directory_tests {
         assert!(!missing.is::<AdmissionRejected>());
         assert!(missing.is::<std::io::Error>());
 
-        node.settings.lock().unwrap().roots = vec![outside];
+        lock(&node.settings).roots = vec![outside];
         let revoked = node
             .work_native_directory(Provider::Codex, Some("thread"), "")
             .await
@@ -640,7 +630,7 @@ mod directory_tests {
             revoked.to_string(),
             "execution path is outside configured roots; ask the user to allow its folder with propose_provider_config roots"
         );
-        node.settings.lock().unwrap().roots = vec![allowed.clone()];
+        lock(&node.settings).roots = vec![allowed.clone()];
         assert_eq!(
             node.work_native_directory(Provider::Codex, Some("thread"), "")
                 .await?,

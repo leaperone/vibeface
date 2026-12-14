@@ -1,4 +1,7 @@
 //! SQLite is owned by dedicated threads. Accepted calls run once even if their caller leaves.
+
+use vibeface_protocol::lock;
+
 use super::Store;
 use crate::identity::NetworkState;
 use anyhow::{Context, Result, anyhow};
@@ -99,9 +102,7 @@ impl Lane {
                     );
                     #[cfg(test)]
                     {
-                        let mut samples = samples
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut samples = lock(&samples);
                         if samples.len() == TIMING_SAMPLES {
                             samples.pop_front();
                         }
@@ -187,11 +188,7 @@ impl Lane {
                 .await
                 .context("database worker completion channel closed")?;
         }
-        let worker = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let worker = lock(&self.worker).take();
         if let Some(worker) = worker {
             worker
                 .join()
@@ -445,21 +442,9 @@ impl StoreActor {
 
     #[cfg(test)]
     pub(crate) fn take_timings(&self) -> Vec<StoreTiming> {
-        let mut samples: Vec<_> = self
-            .writer
-            .timings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect();
+        let mut samples: Vec<_> = lock(&self.writer.timings).drain(..).collect();
         if let Some(reader) = &self.reader {
-            samples.extend(
-                reader
-                    .timings
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .drain(..),
-            );
+            samples.extend(lock(&reader.timings).drain(..));
         }
         samples
     }

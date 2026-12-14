@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::fixture_rustc;
 use crate::host;
 
@@ -36,10 +38,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         static EXECUTABLE: OnceLock<Mutex<Weak<CompiledFixture>>> = OnceLock::new();
-        let mut cache = EXECUTABLE
-            .get_or_init(|| Mutex::new(Weak::new()))
-            .lock()
-            .unwrap();
+        let mut cache = lock(&EXECUTABLE.get_or_init(|| Mutex::new(Weak::new())));
         let compiled = cache.upgrade().unwrap_or_else(|| {
             let directory =
                 std::env::temp_dir().join(format!("vf-host-fixture-{}", uuid::Uuid::new_v4()));

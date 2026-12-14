@@ -1,6 +1,10 @@
 //! A work dispatched with `isolation: "worktree"` runs in a git worktree the Node makes for it,
 //! on a branch of its own, so it shares no directory with another writer. The Node only makes
 //! the worktree: merging the branch and removing the checkout stay with the dispatching bot.
+
+#[cfg(any(test, target_os = "macos"))]
+use vibeface_protocol::lock;
+
 use super::execution_directory::{worktree_source_file, worktrees_dir};
 use super::*;
 use crate::store::admission::AdmissionRejected;
@@ -188,11 +192,7 @@ async fn same_apfs_volume(src: &Path, dst_parent: &Path) -> bool {
         std::sync::OnceLock::new();
     let cache = APFS_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let dev = src_meta.dev();
-    if let Some(&cached) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&dev)
-    {
+    if let Some(&cached) = lock(&cache).get(&dev) {
         return cached;
     }
     let is_apfs = async {
@@ -234,10 +234,7 @@ async fn same_apfs_volume(src: &Path, dst_parent: &Path) -> bool {
     }
     .await
     .unwrap_or(false);
-    cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(dev, is_apfs);
+    lock(&cache).insert(dev, is_apfs);
     is_apfs
 }
 
@@ -925,7 +922,7 @@ mod tests {
         let projects = projects.canonicalize()?;
         let repository = repository(&projects)?;
         {
-            let mut settings = node.settings.lock().unwrap();
+            let mut settings = lock(&node.settings);
             settings.manager = Some(manager_settings(
                 Provider::Codex,
                 std::env::temp_dir(),
@@ -1035,7 +1032,7 @@ mod tests {
             "{listed}"
         );
 
-        node.settings.lock().unwrap().roots.clear();
+        lock(&node.settings).roots.clear();
         assert!(
             node.allowed_path(first["cwd"].as_str().context("cwd")?)
                 .is_err(),

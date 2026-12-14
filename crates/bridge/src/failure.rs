@@ -1,6 +1,9 @@
 //! Why an execution failed, as the person can act on it. This repository's own failures name
 //! their kind where they happen; the wording of upstream errors (Cursor ACP, Codex App Server)
 //! is recognized here and nowhere else.
+
+use vibeface_protocol::lock;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,18 +39,12 @@ impl ProviderTrace {
     }
 
     pub fn current(&self) -> ProviderStage {
-        self.stage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
+        lock(&self.stage).0
     }
 
     pub fn enter(&self, next: ProviderStage) {
         let previous = {
-            let mut stage = self
-                .stage
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut stage = lock(&self.stage);
             std::mem::replace(&mut *stage, (next, std::time::Instant::now()))
         };
         self.record(previous);
@@ -66,10 +63,7 @@ impl ProviderTrace {
 
 impl Drop for ProviderTrace {
     fn drop(&mut self) {
-        let stage = *self
-            .stage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stage = *lock(&self.stage);
         self.record(stage);
     }
 }

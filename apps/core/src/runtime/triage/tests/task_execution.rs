@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::super::test_support::{cleanup, controlled_pi, main_input_fact, with_agent, with_node};
 use super::super::*;
 use crate::crypto::LocalIdentity;
@@ -16,7 +18,7 @@ async fn task_bot(
     manager: crate::config::ManagerSettings,
 ) -> Result<String> {
     controlled_pi(node, dir, mode)?;
-    node.settings.lock().unwrap().manager = Some(manager);
+    lock(&node.settings).manager = Some(manager);
     node.tool_url.set("http://127.0.0.1:1".into()).unwrap();
     bot(node, admin, "c", "Bot", &[]).await?;
     node.network_id().await
@@ -32,7 +34,7 @@ async fn task_at_start(
 )> {
     let claimed = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
-    *node.claim_to_start_barrier.lock().unwrap() = Some((claimed.clone(), resume.clone()));
+    *lock(&node.claim_to_start_barrier) = Some((claimed.clone(), resume.clone()));
     let node = node.clone();
     let conversation = request.conversation.clone();
     let scope = crate::scheduling::SessionScope::Task {
@@ -199,7 +201,7 @@ async fn queued_tasks_are_refused_before_manager_launch_and_active_session_gates
             let request = queued_task(&node, &admin, "c", "early-refusal", Provider::Pi, Some("fake/frozen")).await?;
             {
                 let _controls = node.manager_controls.lock().await;
-                node.settings.lock().unwrap().manager = current.map(|provider| crate::config::ManagerSettings { provider, workspace: dir.clone(), model: "changed".into(), reasoning_effort: None, backup: crate::scheduler::BackupPolicy { automatic: true, candidates: vec![crate::scheduler::BackupModel { provider: Provider::Pi, model: "fake/backup".into(), reasoning_effort: None }] } });
+                lock(&node.settings).manager = current.map(|provider| crate::config::ManagerSettings { provider, workspace: dir.clone(), model: "changed".into(), reasoning_effort: None, backup: crate::scheduler::BackupPolicy { automatic: true, candidates: vec![crate::scheduler::BackupModel { provider: Provider::Pi, model: "fake/backup".into(), reasoning_effort: None }] } });
                 node.pending_provider_launches.store(true, Ordering::SeqCst);
             }
             if via_tick {
@@ -305,7 +307,7 @@ async fn a_task_disabled_between_claim_and_start_finishes_without_a_token_or_sdk
             );
             {
                 let _controls = node.manager_controls.lock().await;
-                node.settings.lock().unwrap().manager =
+                lock(&node.settings).manager =
                     current.map(|provider| crate::config::ManagerSettings {
                         provider,
                         ..manager
@@ -490,9 +492,7 @@ async fn task_turns_use_frozen_models_and_never_automatic_backup_but_human_turns
                 )
             };
             let network = task_bot(&node, &admin, &dir, mode, manager).await?;
-            node.providers
-                .lock()
-                .unwrap()
+            lock(&node.providers)
                 .bins
                 .insert(Provider::Claude, dir.join("missing-claude"));
             let trigger = if kind == "human" {

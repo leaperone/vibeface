@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::super::test_support::{
     cleanup, connected, delete_bot, main_input_fact, running_work, state, with_agent, with_node,
 };
@@ -320,7 +322,7 @@ async fn a_held_stop_outlives_a_failed_interrupt_and_ends_with_its_work() -> Res
 
         // Only the pacing is in memory, as after a restart; the stop itself is stored.
         refuse.store(false, Ordering::SeqCst);
-        node.stop_retries.lock().unwrap().clear();
+        lock(&node.stop_retries).clear();
         node.reconcile_works(&network).await?;
         assert_eq!(
             methods(&mut requests),
@@ -368,7 +370,7 @@ async fn a_held_stop_outlives_a_failed_interrupt_and_ends_with_its_work() -> Res
         };
         node.signal_work(&network, "w-held", ended).await?;
         assert!(held_stop(&node, "w-held").await?.is_none());
-        node.stop_retries.lock().unwrap().clear();
+        lock(&node.stop_retries).clear();
         node.reconcile_works(&network).await?;
         let again = node.interrupt_work(&network, "w-held").await?;
         assert_eq!(again["retrying"], false);
@@ -436,7 +438,7 @@ async fn a_stop_past_its_deadline_reaches_a_device_that_comes_back() -> Result<(
         // Retry by hand: the backoff from the offline attempts must not outlast the timeout.
         let interrupt = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                a.stop_retries.lock().unwrap().clear();
+                lock(&a.stop_retries).clear();
                 a.deliver_work_requests(&network).await?;
                 let Ok(request) =
                     tokio::time::timeout(Duration::from_millis(500), requests.recv()).await
@@ -501,7 +503,7 @@ async fn a_stop_past_its_deadline_reaches_a_device_that_comes_back() -> Result<(
                 })
                 .await
         }?;
-        a.stop_retries.lock().unwrap().clear();
+        lock(&a.stop_retries).clear();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 a.deliver_work_requests(&network).await?;
@@ -515,7 +517,7 @@ async fn a_stop_past_its_deadline_reaches_a_device_that_comes_back() -> Result<(
         .await
         .context("terminal work drains the asynchronous stop worker")??;
         assert!(held_stop(&a, "w-far").await?.is_none());
-        b.stop_retries.lock().unwrap().clear();
+        lock(&b.stop_retries).clear();
         b.reconcile_works(&network).await?;
         assert_eq!(
             methods(&mut requests),

@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::super::test_support::{first_sync, node, remove_directory, stop_nodes};
 use super::super::*;
 use crate::crypto::LocalIdentity;
@@ -40,7 +42,7 @@ async fn an_offline_node_is_announced_and_listed_with_its_last_capabilities() ->
             node.install_membership(state.clone()).await?;
             node.start_network().await?;
         }
-        b.settings.lock().expect("settings").manager = Some(manager_settings(
+        lock(&b.settings).manager = Some(manager_settings(
             crate::providers::Provider::Cursor,
             dir_b.join("manager-workspace"),
             String::new(),
@@ -123,7 +125,7 @@ async fn an_offline_node_keeps_its_last_capabilities_across_a_restart() -> Resul
             node.install_membership(state.clone()).await?;
             node.start_network().await?;
         }
-        b.settings.lock().expect("settings").manager = Some(manager_settings(
+        lock(&b.settings).manager = Some(manager_settings(
             crate::providers::Provider::Cursor,
             dir_b.join("manager-workspace"),
             String::new(),

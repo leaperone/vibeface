@@ -1,3 +1,6 @@
+#[cfg(test)]
+use vibeface_protocol::lock;
+
 use super::{Access, AgentAccess, Changed, Runtime};
 use crate::clock::now_ms;
 use crate::model::{WorkKind, WorkOutcome, WorkProjection};
@@ -1078,7 +1081,7 @@ pub(super) mod tests {
             std::fs::create_dir_all(&first_root)?;
             std::fs::create_dir_all(&next_root)?;
             {
-                let mut settings = node.settings.lock().unwrap();
+                let mut settings = lock(&node.settings);
                 settings.roots = vec![root.clone()];
                 settings.manager = Some(manager_settings(crate::providers::Provider::Codex, root, "fixture".into()));
             }

@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::*;
 use crate::clock::now_ms;
 use crate::manager::CursorInstance;
@@ -5,7 +7,7 @@ use crate::runtime::executor::{Executor, SteerAck, SteerInput, SteerTrace};
 use crate::work::{Probe, Signal, WorkRecord, WorkSpec, WorkState};
 use futures_util::future::BoxFuture;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex as StdMutex, PoisonError, Weak, atomic::Ordering};
+use std::sync::{Mutex as StdMutex, Weak, atomic::Ordering};
 use tokio::sync::{Mutex, watch};
 use vibeface_bridge::{
     agent::{
@@ -314,7 +316,7 @@ impl CursorExecutor {
                 .context("Cursor owner file has no parent")?,
         )?;
         owner.updated_at_ms = crate::clock::now_ms();
-        let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut owners = lock(&self.owners);
         let mut next = owners.clone();
         next.works.insert(work_id.into(), owner);
         next.prune(MAX_OWNER_WORKS, MAX_OWNER_AGENTS, Some(work_id), None);
@@ -325,7 +327,7 @@ impl CursorExecutor {
     }
 
     fn remember_agent(&self, work_id: &str, agent_id: &str) -> Result<()> {
-        let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut owners = lock(&self.owners);
         let mut next = owners.clone();
         let now = crate::clock::now_ms();
         let owner = next
@@ -349,9 +351,7 @@ impl CursorExecutor {
     }
 
     fn owner_for_work(&self, work_id: &str) -> Result<WorkOwner> {
-        self.owners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock(&self.owners)
             .works
             .get(work_id)
             .cloned()
@@ -359,12 +359,7 @@ impl CursorExecutor {
     }
 
     fn owner_for_agent(&self, agent_id: &str) -> Option<WorkOwner> {
-        self.owners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .agents
-            .get(agent_id)
-            .cloned()
+        lock(&self.owners).agents.get(agent_id).cloned()
     }
 
     fn instance(owner: &WorkOwner) -> CursorInstance {
@@ -395,11 +390,7 @@ impl CursorExecutor {
             workspace.is_absolute() && workspace.is_dir(),
             "Cursor work directory must be an existing absolute directory"
         );
-        let local = self
-            .providers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let local = lock(&self.providers).clone();
         let env = local.launch_env(Provider::Cursor);
         Ok(CursorTurn {
             owner: owner.key(),
@@ -665,7 +656,7 @@ impl CursorExecutor {
                 let kind = update["type"].as_str().unwrap_or_default();
                 if let Some(value) = update["text"].as_str() {
                     let answer = {
-                        let mut answer = text.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut answer = lock(&text);
                         match kind {
                             "text_snapshot" => *answer = value.into(),
                             "text_delta" => answer.push_str(value),
@@ -1109,7 +1100,7 @@ mod tests {
         };
         let calls = Arc::new(StdMutex::new(Vec::new()));
         let recorded = calls.clone();
-        node.providers.lock().unwrap().env.apply(
+        lock(&node.providers).env.apply(
             Provider::Cursor,
             BTreeMap::from([
                 (
@@ -1145,10 +1136,7 @@ mod tests {
             turn_binding: Some(crate::manager::TurnBinding {
                 client_id: "bot-attempt".into(),
                 record: Arc::new(move |agent, run| {
-                    recorded
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((agent, run));
+                    lock(&recorded).push((agent, run));
                     Box::pin(async { Ok(()) })
                 }),
                 started: None,
@@ -1176,7 +1164,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let journal = calls.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let journal = lock(&calls).clone();
         assert_eq!(journal.len(), 2);
         assert_eq!(journal[0], (agent.clone(), None));
         let run = journal[1]
@@ -1198,7 +1186,7 @@ mod tests {
         );
         let new_workspace = dir.join("new-workspace");
         config::private_dir(&new_workspace)?;
-        node.settings.lock().unwrap().manager = Some(manager_settings(
+        lock(&node.settings).manager = Some(manager_settings(
             Provider::Cursor,
             new_workspace,
             "different-model".into(),
@@ -1217,10 +1205,8 @@ mod tests {
             probe_recorded_reply(&node, "bot-attempt", &agent, run).await?,
             expected
         );
-        node.settings.lock().unwrap().manager = None;
-        node.providers
-            .lock()
-            .unwrap()
+        lock(&node.settings).manager = None;
+        lock(&node.providers)
             .bins
             .insert(Provider::Cursor, dir.join("no-new-binary"));
         assert_eq!(
@@ -1232,7 +1218,7 @@ mod tests {
         let saved = std::str::from_utf8(&locator_bytes)?;
         assert!(!saved.contains("fixture-api-key") && !saved.contains("FIXTURE_CURSOR_KEY"));
         let launches = std::fs::read_to_string(dir.join("bridge-starts.log"))?;
-        node.providers.lock().unwrap().env.apply(
+        lock(&node.providers).env.apply(
             Provider::Cursor,
             BTreeMap::from([("FIXTURE_CURSOR_KEY".into(), Some("rotated-key".into()))]),
         )?;
@@ -1245,7 +1231,7 @@ mod tests {
             launches,
             "changed authentication never starts another native bridge"
         );
-        node.providers.lock().unwrap().env.apply(
+        lock(&node.providers).env.apply(
             Provider::Cursor,
             BTreeMap::from([("FIXTURE_CURSOR_KEY".into(), Some("fixture-api-key".into()))]),
         )?;
@@ -1255,7 +1241,7 @@ mod tests {
             Probe::Missing
         );
         config::private_write(&locator_path, &locator_bytes)?;
-        node.providers.lock().unwrap().env.apply(
+        lock(&node.providers).env.apply(
             Provider::Cursor,
             BTreeMap::from([("FIXTURE_CURSOR_KEY".into(), None)]),
         )?;
@@ -1267,7 +1253,7 @@ mod tests {
             std::fs::read_to_string(dir.join("bridge-starts.log"))?,
             launches
         );
-        node.providers.lock().unwrap().env.apply(
+        lock(&node.providers).env.apply(
             Provider::Cursor,
             BTreeMap::from([("FIXTURE_CURSOR_KEY".into(), Some("fixture-api-key".into()))]),
         )?;
@@ -1306,7 +1292,7 @@ mod tests {
                 .count())
         })
         .await?;
-        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(lock(&calls).len(), 2);
         assert_eq!(
             std::fs::read_to_string(dir.join("sends.log"))?
                 .lines()
@@ -1345,7 +1331,7 @@ mod tests {
         configuration.providers.execution = [Provider::Cursor].into();
         let node = open_node(&dir, &configuration).await?;
         {
-            let mut local = node.providers.lock().unwrap();
+            let mut local = lock(&node.providers);
             local.bins.insert(Provider::Cursor, fake_bridge());
             local.env.apply(
                 Provider::Cursor,
@@ -1537,7 +1523,7 @@ mod tests {
         let (node, dir, network, workspace, admin) = cursor_node_with_admin().await?;
         let result = async {
             let settings = manager_settings(Provider::Cursor, workspace, "fixture-model".into());
-            node.settings.lock().unwrap().manager = Some(settings.clone());
+            lock(&node.settings).manager = Some(settings.clone());
             crate::runtime::test_support::bot(&node, &admin, "start-state", "Bot", &[]).await?;
             let key = SessionKey {
                 conversation_id: "start-state".into(),
@@ -1580,7 +1566,7 @@ mod tests {
                 let persisted = persisted.clone();
                 let started = started.clone();
                 Arc::new(move |run| {
-                    assert!(persisted.lock().unwrap().is_some());
+                    assert!(lock(&persisted).is_some());
                     let original_started = original_started.clone();
                     let started = started.clone();
                     Box::pin(async move {
@@ -1602,7 +1588,7 @@ mod tests {
                     "hang",
                     None,
                     move |session| {
-                        *saved.lock().unwrap() = Some(session.clone());
+                        *lock(&saved) = Some(session.clone());
                         async move {
                             {
                                 let persist_trigger = persist_trigger.to_owned();
@@ -1648,7 +1634,7 @@ mod tests {
             if observed.is_err() {
                 let fake_send_seen = std::fs::read_to_string(dir.join("sends.log"))
                     .is_ok_and(|log| log.lines().any(|line| line.contains("\"text\": \"hang\"")));
-                let session_saved = persisted.lock().unwrap().is_some();
+                let session_saved = lock(&persisted).is_some();
                 let durable_run_recorded = {
                     let attempt = attempt.to_owned();
                     node.store.call("cursor.manager_turn_record", move |store| store.manager_turn_record(&attempt)).await
@@ -1691,7 +1677,7 @@ mod tests {
             assert!(pending);
             assert_eq!(
                 Some(early.thread.clone()),
-                persisted.lock().unwrap().clone()
+                lock(&persisted).clone()
             );
             assert!(
                 early.turn.is_some(),
@@ -1756,7 +1742,7 @@ mod tests {
             assert_eq!(reply.output, "done: hello");
             assert!(seen(&node).await?.0.is_empty());
             assert!(seen(&node).await?.1.dynamic.is_none());
-            let delivered = shown.lock().unwrap().clone();
+            let delivered = lock(&shown).clone();
             crate::scheduler::confirm_cursor_seen(&node, &job, &delivered, &reply).await?;
             let (covers, completed_shown) = seen(&node).await?;
             assert_eq!(covers, job.basis);

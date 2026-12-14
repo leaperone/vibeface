@@ -20,6 +20,7 @@ use vibeface_bridge::agent::{self, AgentResult};
 use vibeface_bridge::failure::{ExecFailure, FailureKind, ProviderStage};
 use vibeface_bridge::transport;
 use vibeface_bridge::turn::TurnStatus;
+use vibeface_protocol::lock;
 
 /// Process groups of the running Antigravity ACP processes.
 const PIDFILE: &str = "antigravity.pid";
@@ -246,12 +247,6 @@ fn report_bytes(report: &Report) -> usize {
         },
     };
     std::mem::size_of::<Report>().saturating_add(payload)
-}
-
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn json_id_key(value: &Value) -> Option<String> {

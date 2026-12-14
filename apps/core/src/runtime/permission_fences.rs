@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use super::{Changed, NodeSettings, Runtime, manager_control::ActiveManager};
 use crate::clock::now_ms;
 use crate::{
@@ -131,7 +133,7 @@ impl Runtime {
     async fn stop_fenced_work(&self, mut record: WorkRecord) -> Result<()> {
         let at = now_ms();
         {
-            let mut retries = self.stop_retries.lock().expect("stop retries");
+            let mut retries = lock(&self.stop_retries);
             let (attempts, next) = retries.entry(record.work_id.clone()).or_insert((0, at));
             if at < *next {
                 return Ok(());
@@ -367,7 +369,7 @@ mod tests {
     ) -> Result<(String, String, AgentAccess, watch::Receiver<bool>)> {
         let directory = directory.canonicalize()?;
         {
-            let mut settings = node.settings.lock().unwrap();
+            let mut settings = lock(&node.settings);
             settings.roots = vec![directory.clone()];
             settings.manager = Some(manager_settings(
                 Provider::Codex,
@@ -376,7 +378,7 @@ mod tests {
             ));
         }
         {
-            let mut providers = node.providers.lock().unwrap();
+            let mut providers = lock(&node.providers);
             providers.switches.execution.insert(Provider::Pi);
             providers
                 .bins
@@ -744,7 +746,7 @@ mod tests {
             let method = request["method"].as_str().unwrap_or("");
             match method {
                 "thread/read" => {
-                    calls.lock().unwrap().push(method.into());
+                    lock(&calls).push(method.into());
                     assert_eq!(request["params"]["threadId"], "thread-owned");
                     json!({"result":{"thread":{"id":"thread-owned","turns":[{
                         "id":"turn-owned", "status":if ended.load(Ordering::Acquire) {
@@ -753,7 +755,7 @@ mod tests {
                     }]}}})
                 }
                 "turn/interrupt" => {
-                    calls.lock().unwrap().push(method.into());
+                    lock(&calls).push(method.into());
                     assert_eq!(request["params"]["threadId"], "thread-owned");
                     assert_eq!(request["params"]["turnId"], "turn-owned");
                     ended.store(true, Ordering::Release);
@@ -803,10 +805,10 @@ mod tests {
         assert!(*cancel.borrow());
         node.schedule_tick().await?;
         assert!(stopped.load(Ordering::Acquire));
-        node.stop_retries.lock().unwrap().clear();
+        lock(&node.stop_retries).clear();
         node.schedule_tick().await?;
         assert_eq!(
-            *requests.lock().unwrap(),
+            *lock(&requests),
             vec!["thread/read", "turn/interrupt", "thread/read"]
         );
         let query_network = network.to_owned();
@@ -878,7 +880,7 @@ mod tests {
         let allowed = directory.join("allowed");
         std::fs::create_dir(&allowed)?;
         let allowed = allowed.canonicalize()?;
-        node.settings.lock().unwrap().roots = vec![allowed.clone()];
+        lock(&node.settings).roots = vec![allowed.clone()];
         assert_eq!(
             node.allowed_path(allowed.to_str().context("allowed")?)?,
             allowed
@@ -904,12 +906,12 @@ mod tests {
         assert!(!missing_path.is::<AdmissionRejected>());
         assert!(missing_path.is::<std::io::Error>());
 
-        node.settings.lock().unwrap().roots = vec![unavailable.clone(), allowed.clone()];
+        lock(&node.settings).roots = vec![unavailable.clone(), allowed.clone()];
         assert_eq!(
             node.allowed_path(allowed.to_str().context("allowed")?)?,
             allowed
         );
-        node.settings.lock().unwrap().roots = vec![unavailable.clone()];
+        lock(&node.settings).roots = vec![unavailable.clone()];
         let missing_root = node
             .allowed_path(allowed.to_str().context("allowed")?)
             .expect_err("an unavailable root cannot prove a policy refusal");
@@ -921,7 +923,7 @@ mod tests {
             unavailable.canonicalize()?
         );
 
-        node.settings.lock().unwrap().roots.clear();
+        lock(&node.settings).roots.clear();
         let no_roots = node
             .allowed_path(allowed.to_str().context("allowed")?)
             .expect_err("an empty root grant refuses work");

@@ -1,6 +1,9 @@
 //! Finds member Nodes on the LAN over mDNS, so a new DHCP address does not cost the direct path.
 //! Adverts carry only the rotating tag from `vibeface_secure::lan`, and what they say is a
 //! dialing hint: QUIC TLS still proves the device.
+
+use vibeface_protocol::lock;
+
 use mdns_sd::{IfKind, ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::{
     collections::HashMap,
@@ -91,7 +94,7 @@ impl Lan {
     pub(super) fn refresh(&self, network: Option<&str>, members: &[String]) {
         let now = now_ms();
         let hour = hour(now);
-        let mut state = self.state.lock().expect("LAN state");
+        let mut state = lock(&self.state);
         if state.stopped {
             return;
         }
@@ -142,7 +145,7 @@ impl Lan {
     /// drop it now rather than when it expires.
     pub(super) async fn stop(&self) {
         let own = {
-            let mut state = self.state.lock().expect("LAN state");
+            let mut state = lock(&self.state);
             state.stopped = true;
             state.own.take()
         };
@@ -154,10 +157,7 @@ impl Lan {
     }
 
     pub(super) fn hints(&self, device: &str) -> Vec<SocketAddr> {
-        self.state
-            .lock()
-            .expect("LAN state")
-            .hints(device, now_ms())
+        lock(&self.state).hints(device, now_ms())
     }
 }
 
@@ -175,17 +175,14 @@ async fn watch(events: mdns_sd::Receiver<ServiceEvent>, state: Arc<Mutex<State>>
                 let Some(advert) = Advert::parse(&service, now) else {
                     continue;
                 };
-                let member = state
-                    .lock()
-                    .expect("LAN state")
-                    .learn(service.fullname, advert, now);
+                let member = lock(&state).learn(service.fullname, advert, now);
                 if let Some(member) = member {
                     tracing::debug!(%member, "member Node found on the LAN");
                     wake(&member);
                 }
             }
             ServiceEvent::ServiceRemoved(_, fullname) => {
-                state.lock().expect("LAN state").seen.remove(&fullname);
+                lock(&state).seen.remove(&fullname);
             }
             _ => {}
         }

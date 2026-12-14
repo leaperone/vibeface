@@ -1,3 +1,5 @@
+use vibeface_protocol::lock;
+
 use crate::clock::now_ms;
 use crate::command::{
     BusinessCommand, BusinessInput, BusinessMethodError, BusinessRejection, ReadConsistency,
@@ -291,6 +293,7 @@ impl BackgroundTasks {
     }
 
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) -> Result<()> {
+        #[allow(clippy::disallowed_methods)]
         let commands = self
             .commands
             .lock()
@@ -311,17 +314,8 @@ impl BackgroundTasks {
     }
 
     async fn shutdown(&self) {
-        let _ = self
-            .commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(stop) = self
-            .stop
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+        let _ = lock(&self.commands).take();
+        if let Some(stop) = lock(&self.stop).take() {
             let _ = stop.send(());
         }
         if let Some(supervisor) = self.supervisor.lock().await.take()
@@ -370,18 +364,12 @@ impl Default for Notices {
 
 impl Notices {
     pub(crate) fn current(&self, network: &str) -> Value {
-        let n = self
-            .counts
-            .lock()
-            .expect("notices")
-            .get(network)
-            .copied()
-            .unwrap_or(0);
+        let n = lock(&self.counts).get(network).copied().unwrap_or(0);
         json!({"boot":self.boot,"n":n})
     }
 
     fn next(&self, network: &str) -> Value {
-        let mut counts = self.counts.lock().expect("notices");
+        let mut counts = lock(&self.counts);
         let n = counts.entry(network.to_owned()).or_default();
         *n += 1;
         json!({"boot":self.boot,"n":*n})
@@ -654,10 +642,7 @@ impl Runtime {
             config.triage.codex_sessions = Some(provider_roots.codex_sessions.clone());
         }
         let providers = Arc::new(std::sync::Mutex::new(local));
-        let local = providers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let local = lock(&providers).clone();
         local.validate(codex_agent)?;
         let claude_env = local.env.get(Provider::Claude).clone();
         let claude = claude::Claude::open(dir, &claude_env).await;
@@ -1068,10 +1053,7 @@ impl Runtime {
 
     pub(crate) async fn handle_system_wake(&self, wake: crate::power::WakeEvent) {
         let now = now_ms();
-        self.health
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .on_system_wake(now);
+        lock(&self.health).on_system_wake(now);
         let held_shifted = self.triage.shift_held_requests_after_sleep(wake.sleep_ms);
         self.opencode.shift_after_sleep(wake.sleep_ms);
         match self
@@ -1121,10 +1103,7 @@ impl Runtime {
         if output.is_empty() {
             return;
         }
-        let mut map = self
-            .precheck_outputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut map = lock(&self.precheck_outputs);
         if map.len() >= 64
             && let Some(oldest) = map.keys().next().cloned()
         {
@@ -1133,10 +1112,7 @@ impl Runtime {
         map.insert(trigger, output);
     }
     pub(crate) fn take_precheck_output(&self, trigger: &str) -> Option<String> {
-        self.precheck_outputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(trigger)
+        lock(&self.precheck_outputs).remove(trigger)
     }
     pub async fn authorize_bearer(&self, token: &str) -> Option<AgentAccess> {
         self.agent_tokens.lock().await.get(token).cloned()

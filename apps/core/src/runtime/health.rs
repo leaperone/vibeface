@@ -3,6 +3,9 @@
 //! a row open a problem; it is logged when it begins and when it ends, never in between, and
 //! a new one goes to the primary bot once when this Node schedules that bot. Nothing here
 //! restarts a process or sends a write again.
+
+use vibeface_protocol::lock;
+
 use super::*;
 use crate::logging::{Filter, Level, Source};
 use crate::scheduling::health_turn;
@@ -1077,22 +1080,16 @@ impl Runtime {
 
     /// A provider event of a running work.
     pub(super) fn work_progressed(&self, work_id: &str) {
-        self.health
-            .lock()
-            .expect("health")
-            .progressed(work_id, now_ms());
+        lock(&self.health).progressed(work_id, now_ms());
     }
 
     pub(super) fn observe_work_tools(&self, work_id: &str, event: &Value) {
-        self.health
-            .lock()
-            .expect("health")
-            .observed_tool(work_id, event, now_ms());
+        lock(&self.health).observed_tool(work_id, event, now_ms());
     }
 
     async fn check_health(self: &Arc<Self>) {
         let now = now_ms();
-        if self.health.lock().expect("health").woke(now) {
+        if lock(&self.health).woke(now) {
             tracing::debug!("the health checks start over after a gap, as after sleep");
             return;
         }
@@ -1106,7 +1103,7 @@ impl Runtime {
             Ok(records) => {
                 ran.extend([Check::WorkStalled, Check::WorkLooping]);
                 let silent = {
-                    let mut state = self.health.lock().expect("health");
+                    let mut state = lock(&self.health);
                     found.extend(stalled_works(&mut state, &records, now));
                     found.extend(looping_works(&mut state, &records, now));
                     silent_works(&mut state, &records, now)
@@ -1127,7 +1124,7 @@ impl Runtime {
         {
             Ok(jobs) => {
                 ran.push(Check::JobStalled);
-                let mut state = self.health.lock().expect("health");
+                let mut state = lock(&self.health);
                 found.extend(stalled_jobs(&mut state, &jobs, now));
             }
             Err(error) => tracing::debug!(%error, "the job check waits for the next round"),
@@ -1135,12 +1132,7 @@ impl Runtime {
         // Not connected is no probe: the check keeps what it had.
         if let Some(answered) = self.probe_app_server().await {
             ran.push(Check::AppServerUnresponsive);
-            if let Some(since_ms) = self
-                .health
-                .lock()
-                .expect("health")
-                .app_server_probe(answered, now)
-            {
+            if let Some(since_ms) = lock(&self.health).app_server_probe(answered, now) {
                 found.push(Problem {
                     check: Check::AppServerUnresponsive,
                     subject: "codex".into(),
@@ -1154,12 +1146,8 @@ impl Runtime {
             }
         }
         let peers = self.peer_health().await;
-        found.extend(stalled_peers(
-            &mut self.health.lock().expect("health"),
-            &peers,
-            now,
-        ));
-        let (began, ended) = self.health.lock().expect("health").update(&ran, found, now);
+        found.extend(stalled_peers(&mut lock(&self.health), &peers, now));
+        let (began, ended) = lock(&self.health).update(&ran, found, now);
         for problem in &ended {
             record(problem, false);
         }
@@ -1177,7 +1165,7 @@ impl Runtime {
                 "a member Node reports a problem");
             first_keys.insert(problem.found_on(&device));
         }
-        let mut unhanded = self.health.lock().expect("health").unhanded();
+        let mut unhanded = lock(&self.health).unhanded();
         // This Node's own first, so a member's batch does not use up the limits before them.
         unhanded.sort_by_key(|(key, _)| key.device.is_some());
         for (key, problem) in unhanded {
@@ -1273,12 +1261,7 @@ impl Runtime {
         let Some(network) = self.store.call("network", |store| store.network()).await? else {
             return Ok(());
         };
-        if !self
-            .health
-            .lock()
-            .expect("health")
-            .may_hand(problem_key, now)
-        {
+        if !lock(&self.health).may_hand(problem_key, now) {
             if first {
                 tracing::info!(event = "health.handoff_limited", check = ?problem.check,
                     subject = problem.subject, "the hourly or daily limit holds this problem back from the primary bot");
@@ -1317,16 +1300,12 @@ impl Runtime {
             }
             PrimaryReminder::NoPrimaryBot | PrimaryReminder::NotOwner { .. } => {}
             PrimaryReminder::Existing(change) => {
-                self.health
-                    .lock()
-                    .expect("health")
-                    .unhanded
-                    .remove(problem_key);
+                lock(&self.health).unhanded.remove(problem_key);
                 tracing::debug!(conversation_id = change.conversation_id, check = ?problem.check,
                     "the primary bot already has this problem");
             }
             PrimaryReminder::Written(change) => {
-                self.health.lock().expect("health").handed(problem_key, now);
+                lock(&self.health).handed(problem_key, now);
                 self.publish_changed(
                     &network,
                     &change.conversation_id,
@@ -1381,10 +1360,7 @@ impl Runtime {
         let network = match owner.await {
             Ok(Some(network)) if self.manager().is_some() => network,
             Ok(_) => {
-                self.health
-                    .lock()
-                    .expect("health")
-                    .update_remote(BTreeMap::new());
+                lock(&self.health).update_remote(BTreeMap::new());
                 return Vec::new();
             }
             Err(error) => {
@@ -1432,7 +1408,7 @@ impl Runtime {
             .await
             .into_iter()
             .collect();
-        self.health.lock().expect("health").update_remote(answers)
+        lock(&self.health).update_remote(answers)
     }
 
     /// Whether `device` is the Node that schedules the primary bot.
@@ -1449,7 +1425,7 @@ impl Runtime {
 
     /// `health_problems` for a member Node: this Node's open problems, bounded.
     pub(super) fn shared_problems(&self) -> Value {
-        let state = self.health.lock().expect("health");
+        let state = lock(&self.health);
         let problems: Vec<_> = state
             .problems
             .values()
@@ -1463,7 +1439,7 @@ impl Runtime {
     /// Open problems, when the checks last ran, and the last hour's warnings and errors by event.
     pub(crate) async fn health_status(&self) -> Value {
         let (checked, problems) = {
-            let state = self.health.lock().expect("health");
+            let state = lock(&self.health);
             let mut problems: Vec<Value> = state.problems.values().map(|p| json!(p)).collect();
             problems.extend(state.remote.iter().map(|(key, problem)| {
                 let mut problem = json!(problem);
