@@ -185,6 +185,77 @@ fn memory_bound_workload_measurement() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "manual Node RPC and tool measurements with synthetic work projections"]
+async fn work_history_reads() -> Result<()> {
+    use crate::runtime::{Access, AgentAccess, UserScope, test_support};
+    use serde_json::json;
+
+    let (node, admin, directory) = test_support::node().await?;
+    let result = async {
+        test_support::bot(&node, &admin, "c", "History", &[]).await?;
+        let network = node.network_id().await?;
+        let local = node.identity.device_id()?;
+        let user = Access::User { network_id: network.clone(), scope: UserScope::Network };
+        let reader = AgentAccess::ReadOnly { network_id: network.clone(), conversation_id: "c".into() };
+        for (start, end) in [(0, 20), (20, 4000)] {
+            let network = network.clone();
+            let local = local.clone();
+            node.store.call("work_history_fixture", move |store| {
+                let tx = store.connection.transaction()?;
+                for i in start..end {
+                    let id = format!("work-{i}");
+                    let mut spec = work_spec(&local, "message:seed", &id, Provider::Codex);
+                    spec.work_id = id.clone();
+                    let (_, dispatch) = crate::work::accept(spec, i + 1);
+                    let finish = EventBody::WorkFinished {
+                        work_id: id.clone(),
+                        outcome: WorkOutcome::Completed,
+                        result_text: "r".repeat(8192),
+                        failure_reason: None,
+                        attestation: None,
+                        failure: None,
+                    };
+                    tx.execute("INSERT INTO works(network_id,work_id,conversation_id,target_node,dispatch,dispatch_rank,finish,finish_rank)
+                        VALUES(?,?,'c',?,?,?,?,?)", params![network, id, local,
+                        serde_json::to_string(&dispatch)?, format!("{i:020}:00000000000000000001:{id}"),
+                        (i != 0).then(|| serde_json::to_string(&finish)).transpose()?,
+                        (i != 0).then(|| format!("01:{i:020}:00000000000000000002:{id}"))])?;
+                }
+                tx.commit()?;
+                Ok(())
+            }).await?;
+            for _ in 0..5 {
+                let start = Instant::now();
+                let open = node.rpc(user.clone(), crate::command::business_fixture(json!({"method":"open_works"}))).await?;
+                let inbox = start.elapsed();
+                assert_eq!(open["works"].as_array().context("works")?.len(), 1);
+                assert_eq!(open["works"][0]["work_id"], "work-0");
+                let start = Instant::now();
+                let one = node.tool(reader.clone(), "work_status", json!({"work_id":"work-1"})).await?;
+                let detail = start.elapsed();
+                assert_eq!(one["work_id"], "work-1");
+                assert_eq!(one["result_text"], "r".repeat(8192));
+                let start = Instant::now();
+                let page = node.tool(reader.clone(), "work_status", json!({"limit":10})).await?;
+                let list = start.elapsed();
+                assert_eq!(page["more"], true);
+                let rows = page["works"].as_array().context("page")?;
+                assert_eq!(rows.len(), 10);
+                for (index, row) in rows.iter().enumerate() {
+                    assert_eq!(row["work_id"], format!("work-{}", end - 1 - index as i64));
+                }
+                eprintln!("rows={end} inbox_ns={} detail_ns={} list_ns={}", inbox.as_nanos(), detail.as_nanos(), list.as_nanos());
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    node.shutdown().await;
+    drop(node);
+    std::fs::remove_dir_all(directory)?;
+    result
+}
+
 #[test]
 fn eligible_journal_preserves_the_exact_grace_boundary_and_probe_rules() -> Result<()> {
     let net = net()?;
