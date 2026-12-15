@@ -137,7 +137,7 @@ export function AddDevice({ opening, manage, onOpened, onOpenChange }: { opening
             setSharing(current => current.result?.inviteId === inviteId ? { asManager: false, result: null } : current)
           }} />
           {added && !requests ? <div className="grid gap-3">
-            <p role="status" className="flex min-w-0 items-center gap-2 text-success"><CircleCheck aria-hidden="true" className="size-4 shrink-0" /><span className="truncate" title={added.name}>{added.manage ? deviceCopy.addedManager(added.name) : `已添加「${added.name}」`}</span></p>
+            <p role="status" className="flex min-w-0 items-center gap-2 text-success"><CircleCheck aria-hidden="true" className="size-4 shrink-0" /><span className="truncate" title={added.name}>{added.manage ? deviceCopy.addedManager(added.name) : addDeviceCopy.added(added.name)}</span></p>
             <div className="flex flex-wrap gap-2">
               {added.kind === "node" ? <RoutedAction to="/devices/$deviceId" params={{ deviceId: added.id }} onClick={() => setOpen(false)}><terms.ai.icon aria-hidden="true" />{addDeviceCopy.setUpAi}</RoutedAction> : null}
               {!result || (used && !expired) ? <Button type="button" variant={added.kind === "node" ? "secondary" : "primary"} className="w-fit" disabled={busy} onClick={() => void generate(false)}><BusyIcon busy={busy} icon={Plus} />{addDeviceCopy.addAnother}</Button> : null}
@@ -152,8 +152,8 @@ export function AddDevice({ opening, manage, onOpened, onOpenChange }: { opening
             {kind === "phone" ? <>
               <p className="text-sm text-secondary">{addDeviceCopy.clientHint}</p>
               {result.qr.kind === "encoded" ? <>
-                <img className="size-56 justify-self-center rounded-control bg-white p-2" src={result.qr.image} alt="用手机 App 扫码" />
-                <p className="flex items-center justify-center gap-1.5 text-sm text-secondary"><Smartphone aria-hidden="true" className="size-4 shrink-0" />用手机 App 扫码</p>
+                <img className="size-56 justify-self-center rounded-control bg-white p-2" src={result.qr.image} alt={addDeviceCopy.scanWithPhone} />
+                <p className="flex items-center justify-center gap-1.5 text-sm text-secondary"><Smartphone aria-hidden="true" className="size-4 shrink-0" />{addDeviceCopy.scanWithPhone}</p>
               </> : <InlineError error="无法生成二维码，请复制链接。" />}
               {copyButton("link", result.link, "复制链接", true)}
             </> : <>

@@ -57,7 +57,7 @@ function NoBot() {
   const create = useCreateBot()
   return bots.length
     ? <EmptyState icon={Bot} title={botCopy.notFound} className="my-auto" action={<RoutedAction variant="secondary" to="/">查看 Bot</RoutedAction>} />
-    : <EmptyState icon={Bot} title="还没有 Bot" description="给你的 Bot 起个名字，接着交代你想完成的事。" className="my-auto" action={<Button type="button" onClick={create}><Plus aria-hidden="true" />新 Bot</Button>} />
+    : <EmptyState icon={Bot} title={conversationCopy.noBots} description="给你的 Bot 起个名字，接着交代你想完成的事。" className="my-auto" action={<Button type="button" onClick={create}><Plus aria-hidden="true" />新 Bot</Button>} />
 }
 
 /** `missing`: the route names a bot this network does not have. */

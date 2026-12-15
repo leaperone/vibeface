@@ -10,6 +10,7 @@ import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import type { Attachment, PickedAttachment } from '@/data/types'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
+import { composerAttachLabel, composerCopy } from '@vibeface/client/workspace/labels.ts'
 import { privateFiles } from '@/platform/files'
 import { ComposerInput, ComposerPanel } from '@/components/arc/chat'
 
@@ -41,7 +42,7 @@ type Props<Selected extends Attachment> = {
   placeholder?: string
 }
 
-export function Composer<Selected extends Attachment>({ value, onChange, files, onFiles, onPickFiles, attachmentScope, blocked, attachDisabled = false, sending, onSend, onStop, children, above, focusOn, target, sendLabel = '发送', label = '给 Bot 发消息', placeholder = '发消息' }: Props<Selected>) {
+export function Composer<Selected extends Attachment>({ value, onChange, files, onFiles, onPickFiles, attachmentScope, blocked, attachDisabled = false, sending, onSend, onStop, children, above, focusOn, target, sendLabel = '发送', label = composerCopy.message, placeholder = '发消息' }: Props<Selected>) {
   const device = useDevice()
   const connectionGeneration = device.connectionGeneration()
   const ios = Platform.OS === 'ios'
@@ -138,7 +139,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
       { text: '取消', style: 'cancel' },
     ])
   }
-  const attach = <Button variant="ghost" iconOnly accessibilityLabel={files.length ? `添加附件，已选 ${files.length} 个` : '添加附件'} accessibilityHint={attachDisabled ? '连上并同步后才能添加附件' : undefined} disabled={!canAttach} onPress={choose}>
+  const attach = <Button variant="ghost" iconOnly accessibilityLabel={composerAttachLabel(files.length)} accessibilityHint={attachDisabled ? '连上并同步后才能添加附件' : undefined} disabled={!canAttach} onPress={choose}>
     <Icon as={Paperclip} className="text-secondary" />
   </Button>
   const controls = <View className="flex-row items-center gap-1">
@@ -153,7 +154,7 @@ export function Composer<Selected extends Attachment>({ value, onChange, files, 
   const attachments = files.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerClassName="gap-2 px-2 pt-2">
     {files.map((file, index) => <View key={`${file.uri}:${index}`} className="max-w-60 flex-row items-center gap-2 rounded-control bg-surface-muted ps-3">
       <Icon as={Paperclip} className="text-secondary" /><Text numberOfLines={1} className="shrink text-sm">{file.name}</Text>
-      <Button variant="ghost" iconOnly accessibilityLabel={`移除 ${file.name}`} disabled={sending} onPress={() => { void (async () => { try { await onFiles(files.filter((_, at) => at !== index)) } catch (cause) { Alert.alert('未能移除附件', cause instanceof Error ? cause.message : '请重试。') } })() }}><Icon as={X} /></Button>
+      <Button variant="ghost" iconOnly accessibilityLabel={composerCopy.remove(file.name)} disabled={sending} onPress={() => { void (async () => { try { await onFiles(files.filter((_, at) => at !== index)) } catch (cause) { Alert.alert('未能移除附件', cause instanceof Error ? cause.message : '请重试。') } })() }}><Icon as={X} /></Button>
     </View>)}
   </ScrollView> : undefined
   return <View className="gap-2 px-4 pb-3">

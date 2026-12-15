@@ -9,6 +9,7 @@ import Animated, { LayoutAnimationConfig, useAnimatedStyle, useSharedValue, with
 import { withUniwind } from 'uniwind'
 import { AlertPanel, ApprovalPanel, Empty, SettingsSection } from '@/components/arc/surface'
 import type { ProviderId } from '@vibeface/client/lib/node.ts'
+import { unreadCountLabel } from '@vibeface/client/workspace/labels.ts'
 import { Button } from '@/components/arc/button'
 import { ErrorText } from '@/components/action'
 import { Icon } from '@/components/arc/icon'
@@ -126,7 +127,7 @@ export function Details({ children, label = '详细信息', open: initial = fals
 
 export function Badge({ count }: { count: number }) {
   if (!count) return null
-  return <View accessibilityLabel={`${count} 条未读`} className="min-w-5 items-center rounded-pill bg-accent px-1.5">
+  return <View accessibilityLabel={unreadCountLabel(count)} className="min-w-5 items-center rounded-pill bg-accent px-1.5">
     <Text maxFontSizeMultiplier={1.4} className="text-sm leading-5 font-medium text-accent-foreground" style={{ fontVariant: ['tabular-nums'] }}>{count}</Text>
   </View>
 }

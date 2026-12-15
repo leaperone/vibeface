@@ -43,6 +43,7 @@ import { joinTicket } from '@vibeface/client/lib/transport.ts'
 import { followUp, followUpCopy, promptSummary } from "@vibeface/client/workspace/labels.ts"
 import { deliveryMark, heldByNetwork, messageKey, quoteBarLabel, quoteLine, quotePreview, replyStatusLabel, sameTarget, inputTargetKey, inputIntents, inputIntentLabel, promptIntent, awaitsDevice, botReach, botCanSend, botReachCopy, copyMessageId, canRetryJob, replyUnsettled, runtimeLabel, canSend, composerHint, starterExamples, starters, reachDevice } from "@vibeface/client/chat/protocol.ts"
 import { addDeviceCopy, deviceCopy, joinCopy, offlineCopy, setUpOnManager, waitingCopy } from "@vibeface/client/identity/copy.ts"
+import * as identityCopy from "@vibeface/client/identity/copy.ts"
 import { chatTimeline, firstUnread, messageTimes, taskMessage } from "@vibeface/client/chat/timeline.ts"
 import { accessOf } from "@vibeface/client/identity/access.ts"
 import { networkKey, storageOf } from "@vibeface/client/workspace/storage.ts"
@@ -2318,6 +2319,10 @@ function componentHarness(path: string, dependencies: Record<string, unknown>, g
     if (specifier === '@vibeface/client/workspace/labels.ts') {
       const override = dependencies[specifier]
       return { ...taskLabels, ...(typeof override === 'object' && override !== null ? override : {}) }
+    }
+    if (specifier === '@vibeface/client/identity/copy.ts') {
+      const override = dependencies[specifier]
+      return { ...identityCopy, ...(typeof override === 'object' && override !== null ? override : {}) }
     }
     if (specifier === '@vibeface/client/workspace/bot-settings.ts') {
       const override = dependencies[specifier]

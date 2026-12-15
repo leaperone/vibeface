@@ -84,11 +84,11 @@ export function TriageSettings() {
       <p className="text-sm text-secondary">{waitingCopy.forwardHint}</p>
     </div>
 
-    <Input label={`地址 · ${waitingCopy.urlHint}`} id="webhook-url" type="url" className="font-mono" placeholder="https://" value={url} onChange={(event) => setUrl(event.target.value)} />
+    <Input label={waitingCopy.urlLabel} id="webhook-url" type="url" className="font-mono" placeholder="https://" value={url} onChange={(event) => setUrl(event.target.value)} />
 
     {confirming === "secret" ? <p className="text-sm text-foreground">清除后提醒发不出去</p> : null}
     <div className="flex min-w-0 gap-2">
-      <Input label={`密钥 · ${waitingCopy.secretHint}`} id="webhook-secret" type="password" autoComplete="new-password" minLength={16} maxLength={512} className="min-w-0" placeholder={settings.webhook_secret_set ? "已设置" : "至少 16 个字符"} value={secret} onChange={(event) => setSecret(event.target.value)} />
+      <Input label={waitingCopy.secretLabel} id="webhook-secret" type="password" autoComplete="new-password" minLength={16} maxLength={512} className="min-w-0" placeholder={settings.webhook_secret_set ? waitingCopy.secretSet : waitingCopy.secretUnset} value={secret} onChange={(event) => setSecret(event.target.value)} />
       {!settings.webhook_secret_set ? null : confirming === "secret" ? <>
         <Button type="button" size="sm" variant="ghost" autoFocus onClick={() => setConfirming("")}>取消</Button>
         <Button type="button" size="sm" variant="danger" disabled={Boolean(busy)} onClick={() => { setConfirming(""); void save("webhook", {}, { webhook_secret: null }) }}>清除</Button>
@@ -124,7 +124,7 @@ export function TriageSettings() {
       <Segmented label="默认去向" labels fill value={config.default_outlet} disabled={Boolean(busy)} options={outletOptions} onChange={(value) => void save("default", { default_outlet: value })} />
     </SettingsRow>
 
-    <SettingsDisclosure icon={FolderTree} label="按文件夹另设" value={config.projects.length || undefined} open={config.projects.length > 0}>
+    <SettingsDisclosure icon={FolderTree} label={waitingCopy.perFolder} value={config.projects.length || undefined} open={config.projects.length > 0}>
       {config.projects.length ? <ul className="grid gap-1">{config.projects.map((project) => <li key={project.prefix} className="flex min-h-9 min-w-0 items-center gap-2 rounded-control bg-surface-muted/60 ps-3">
         <span className="min-w-0 flex-1 truncate font-mono text-sm" title={project.prefix}>{project.prefix.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || project.prefix}</span>
         <Select label={`${project.prefix} 的去向`} disabled={Boolean(busy)} value={"arc:" + project.outlet} onValueChange={selected => { const value = selected.slice(4);  void save("projects", { projects: config.projects.map((item) => item.prefix === project.prefix ? { ...item, outlet: value as Outlet } : item) })  }} options={outlets.map(([value, text]) => ({ value: "arc:" + value, label: text }))} />
@@ -150,7 +150,7 @@ export function TriageSettings() {
         </div>
         {token ? <div role="status" className="flex min-w-0 items-center gap-2 rounded-control border border-warning-border bg-warning-subtle px-3 py-2">
           <code className="min-w-0 flex-1 break-all font-mono text-sm">{token}</code>
-          <Button type="button" variant="ghost" size="md" aria-label="复制授权码" title="只显示这一次" onClick={() => void clipboard.copy(token)}><Copy aria-hidden="true" /></Button>
+          <Button type="button" variant="ghost" size="md" aria-label="复制授权码" title={waitingCopy.showOnce} onClick={() => void clipboard.copy(token)}><Copy aria-hidden="true" /></Button>
           <Button type="button" variant="ghost" size="md" aria-label="收起" title="收起" onClick={() => setToken("")}><X aria-hidden="true" /></Button>
         </div> : null}
         {settings.decision_tokens.length ? <ul className="grid gap-1">{settings.decision_tokens.map((item) => <li key={item.token_id} className="flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 rounded-control bg-surface-muted/60 ps-3">

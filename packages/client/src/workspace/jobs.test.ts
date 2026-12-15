@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mergeOwnerJobs, parseHistoryPage } from './model.ts'
 import { inJobGroup, jobGroups, isJobState } from './types.ts'
-import { deviceCopy } from '../identity/copy.ts'
+import { addDeviceCopy, deviceCopy, passwordCopy, waitingCopy } from '../identity/copy.ts'
+import { contactCopy } from '../chat/contact.ts'
 
 function managerJob(value: unknown) {
   const page = parseHistoryPage({ conversation_id: 'chat', history_authority: 'owner', section: 'jobs',
@@ -119,6 +120,25 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.equal(deviceCopy.ai.modelsField, '可用模型（每行或逗号分隔）')
   assert.equal(deviceCopy.ai.backupModel(0), '备用模型 1')
   assert.notEqual(deviceCopy.ai.backupModel(0), deviceCopy.ai.backupTitle)
+  assert.equal(deviceCopy.ai.backupAi(0), '备用 AI 1')
+  assert.notEqual(deviceCopy.ai.backupAi(0), deviceCopy.ai.backupModel(0))
+  assert.equal(deviceCopy.ai.deleteNamed('OPENAI_API_KEY'), '删除 OPENAI_API_KEY')
+  assert.equal(deviceCopy.ai.namedValue('OPENAI_API_KEY'), 'OPENAI_API_KEY 的值')
+  assert.equal(deviceCopy.ai.loginCommandTitle('Codex'), 'Codex 登录命令')
+  assert.notEqual(deviceCopy.ai.loginCommandTitle('Codex'), deviceCopy.ai.loginCommand(false))
+  assert.equal(addDeviceCopy.added('客厅电脑'), '已添加「客厅电脑」')
+  assert.notEqual(addDeviceCopy.added('客厅电脑'), deviceCopy.addedManager('客厅电脑'))
+  assert.equal(addDeviceCopy.scanWithPhone, '用手机 App 扫码')
+  assert.equal(deviceCopy.connectedTo('家里的电脑'), '连在「家里的电脑」上')
+  assert.equal(waitingCopy.urlLabel, '地址 · 外部聊天收消息的地址')
+  assert.equal(waitingCopy.secretLabel, '密钥 · 自己设一串，外部聊天那边填同一串')
+  assert.equal(waitingCopy.secretUnset, '至少 16 个字符')
+  assert.notEqual(waitingCopy.secretUnset, passwordCopy.short)
+  assert.equal(waitingCopy.secretSet, '已设置')
+  assert.equal(waitingCopy.perFolder, '按文件夹另设')
+  assert.equal(waitingCopy.showOnce, '只显示这一次')
+  assert.equal(contactCopy.notifyBotNamed('项目 Bot'), '接收 项目 Bot 的提醒')
+  assert.notEqual(contactCopy.notifyBotNamed('项目 Bot'), contactCopy.notifyBot)
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -136,6 +156,9 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'App Server socket copy comes from deviceCopy.ai', pattern: /填写节点电脑上的绝对路径|本地连接文件的绝对路径/ },
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'probe catalog copy comes from deviceCopy.ai', pattern: /模型列表可能不完整，可手填|模型列表暂不可用，可手填模型名/ },
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'endpoint copy comes from deviceCopy.ai', pattern: /需要完成配置|已保存，留空不改|可用模型（每行或逗号分隔）|备用模型 \$\{index/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'backup AI copy comes from deviceCopy.ai.backupAi', pattern: /备用 AI \$\{index/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'env-row copy comes from deviceCopy.ai', pattern: /删除 \$\{row\.name\}|row\.name\} 的值/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'login command title comes from deviceCopy.ai.loginCommandTitle', pattern: /\$\{name\} 登录命令/ },
     { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/context.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'recent-records copy comes from recentRecordsNotice', pattern: /连接已断开，显示最近记录；当前状态未知|当前连接尚未完成首读，显示已知记录/ },
     { files: ['apps/mobile/src/data/live.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'queue-main-text copy comes from queueMainTextRefusal', pattern: /连上并同步后才能发送附件|连上并同步后才能创建新任务|连上并同步后才能发给这个目标/ },
     { files: ['apps/mobile/app/b/[botId].tsx'], rule: 'queue-main-text placeholders come from queueMainTextCopy', pattern: /离线可发消息，连上后送达|正在同步，可先发消息/ },
@@ -194,6 +217,20 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/chat/elements/quote.tsx', 'apps/mobile/src/features/chat/message-actions.tsx'], rule: 'copy-id copy comes from copyMessageId', pattern: /复制消息 ID/ },
     { files: ['apps/app/src/features/workspace/task-activity.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'supplement note copy comes from activityCopy.supplementNote', pattern: /补充说明（可选）/ },
     { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx', 'apps/app/src/features/identity/onboarding.tsx'], rule: 'instructions heading comes from botCopy.instructionsTitle', pattern: /['"]职责与合作约定['"]|['"]调整合作约定['"]/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'follow-up request copy comes from followUpRequest', pattern: /原交代：\\n\$\{work\.prompt\}/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'reading-work copy comes from workCopy.reading', pattern: /['"]正在读取工作['"]/ },
+    { files: ['apps/app/src/features/workspace/workspace-chat.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'attachment-count copy comes from attachmentCountLabel', pattern: /个附件`/ },
+    { files: ['apps/app/src/components/arc/conversation-composer.tsx', 'apps/mobile/src/features/chat/composer.tsx'], rule: 'composer attach copy comes from composerAttachLabel', pattern: /添加附件，已选 \$\{files\.length\} 个/ },
+    { files: ['apps/app/src/components/arc/conversation-composer.tsx', 'apps/mobile/src/features/chat/composer.tsx'], rule: 'composer remove copy comes from composerCopy.remove', pattern: /移除 \$\{file\.name\}/ },
+    { files: ['apps/app/src/features/devices/add-device.tsx', 'apps/mobile/app/add-device.tsx'], rule: 'added-device copy comes from addDeviceCopy.added', pattern: /已添加「\$\{added\.name\}」/ },
+    { files: ['apps/app/src/features/devices/add-device.tsx', 'apps/mobile/app/add-device.tsx'], rule: 'scan-with-phone copy comes from addDeviceCopy.scanWithPhone', pattern: /用手机 App 扫码/ },
+    { files: ['apps/app/src/features/devices/devices.tsx', 'apps/mobile/app/device/[deviceId].tsx'], rule: 'connected-to copy comes from deviceCopy.connectedTo', pattern: /连在「\$\{entryName\}」上/ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/src/features/settings/notifications.tsx'], rule: 'named notify copy comes from contactCopy.notifyBotNamed', pattern: /接收 \$\{bot\.name\} 的提醒/ },
+    { files: ['apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/app/external-chat.tsx'], rule: 'waiting field labels come from waitingCopy', pattern: /地址 · |密钥 · / },
+    { files: ['apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/app/external-chat.tsx'], rule: 'waiting leftover copy comes from waitingCopy', pattern: /至少 16 个字符|按文件夹另设|只显示这一次/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/app/src/features/workspace/conversation-list.tsx', 'apps/mobile/src/features/home/list.tsx'], rule: 'empty-bot copy comes from conversationCopy.noBots', pattern: /['"]还没有 Bot['"]/ },
+    { files: ['apps/app/src/features/workspace/conversation-list.tsx', 'apps/mobile/src/features/home/list.tsx', 'apps/mobile/src/components/kit.tsx', 'apps/mobile/app/_layout.tsx'], rule: 'unread-count copy comes from unreadCountLabel', pattern: /\$\{(?:unread|count|unreadTotal)\} 条未读/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'bot identity heading comes from contextCopy.botIdentity', pattern: /['"]Bot 身份['"]/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

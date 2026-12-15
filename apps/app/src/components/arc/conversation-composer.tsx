@@ -1,4 +1,5 @@
 import { isSubmitKey } from '@vibeface/client/chat/protocol.ts'
+import { composerAttachLabel, composerCopy } from '@vibeface/client/workspace/labels.ts'
 import { attachmentLimit } from '@vibeface/client/workspace/model.ts'
 import { Badge } from '@vibeface/uiarc/badge/badge.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
@@ -8,7 +9,7 @@ import { useId,useRef,useState,type KeyboardEvent,type MouseEvent,type ReactNode
 import styles from './conversation.module.css'
 
 /** Arc ai-composer bound to a saved product draft and verified attachment delivery. */
-export function PromptInput({ id, value, hint, reason, disabled, onChange, onSubmit, onStop, files = [], onFiles, above, target, sendLabel = '发送', label = '给 Bot 发消息', children }: {
+export function PromptInput({ id, value, hint, reason, disabled, onChange, onSubmit, onStop, files = [], onFiles, above, target, sendLabel = '发送', label = composerCopy.message, children }: {
   id?: string; value: string; hint: string; reason: string; disabled: boolean
   onChange(value: string): void; onSubmit(): void; onStop?: () => void
   files?: File[]; onFiles?: (files: File[]) => void; above?: ReactNode; target?: ReactNode
@@ -30,9 +31,9 @@ export function PromptInput({ id, value, hint, reason, disabled, onChange, onSub
     <div className={styles.composerFrame}>
       <Textarea id={id} label={label} className={styles.input} name="text" required={!files.length} maxLength={100000} value={value} placeholder={files.length ? '给附件写句说明' : '发消息'} aria-describedby={note ? hintId : undefined} title="Enter 发送，Shift+Enter 换行" rows={focused ? 3 : 1} onFocus={() => setFocused(true)} onChange={event => onChange(event.target.value)} onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => { if (isSubmitKey(event.nativeEvent)) { event.preventDefault(); form.current?.requestSubmit() } }} />
       <div className={styles.tools}>
-        {onFiles ? <><input ref={picker} type="file" multiple hidden onChange={event => { onFiles([...files,...event.target.files ?? []]); event.target.value = '' }} /><Button type="button" variant="ghost" aria-label={files.length ? `添加附件，已选 ${files.length} 个` : '添加附件'} title="添加附件" disabled={disabled} onMouseDown={keepFocus} onClick={() => picker.current?.click()}><Paperclip aria-hidden="true" className="size-4" />附件{files.length ? <Badge>{files.length}</Badge> : null}</Button></> : null}
+        {onFiles ? <><input ref={picker} type="file" multiple hidden onChange={event => { onFiles([...files,...event.target.files ?? []]); event.target.value = '' }} /><Button type="button" variant="ghost" aria-label={composerAttachLabel(files.length)} title={composerCopy.attach} disabled={disabled} onMouseDown={keepFocus} onClick={() => picker.current?.click()}><Paperclip aria-hidden="true" className="size-4" />附件{files.length ? <Badge>{files.length}</Badge> : null}</Button></> : null}
         <div className={styles.send}>{onStop ? <Button type="button" variant="secondary" aria-label="停止" title="停止" onMouseDown={keepFocus} onClick={onStop}><Square aria-hidden="true" className="size-4" />停止</Button> : null}<Button type="submit" variant="primary" disabled={!sendable} aria-label={sendLabel} title={sendLabel} onMouseDown={keepFocus}><ArrowUp aria-hidden="true" className="size-4" />{sendLabel}</Button></div>
-        {onFiles && files.length ? <div className={styles.attachments}>{files.map((file,index) => <span key={`${file.name}:${index}`} title={file.name} className={styles.attachment} data-invalid={unfit(file) || undefined}>{unfit(file) ? <CircleAlert aria-label={file.size ? `超过 ${limit}` : '空文件'} className="size-4 shrink-0" /> : null}<FileName name={file.name} /><Button type="button" variant="ghost" aria-label={`移除 ${file.name}`} onMouseDown={keepFocus} onClick={() => onFiles(files.filter((_,at) => at !== index))}><X aria-hidden="true" className="size-4" /></Button></span>)}</div> : null}
+        {onFiles && files.length ? <div className={styles.attachments}>{files.map((file,index) => <span key={`${file.name}:${index}`} title={file.name} className={styles.attachment} data-invalid={unfit(file) || undefined}>{unfit(file) ? <CircleAlert aria-label={file.size ? `超过 ${limit}` : '空文件'} className="size-4 shrink-0" /> : null}<FileName name={file.name} /><Button type="button" variant="ghost" aria-label={composerCopy.remove(file.name)} onMouseDown={keepFocus} onClick={() => onFiles(files.filter((_,at) => at !== index))}><X aria-hidden="true" className="size-4" /></Button></span>)}</div> : null}
       </div>
     </div>
     <div className={styles.hints}>{invalid ? <p role="alert" className="flex basis-full items-center gap-2 text-danger"><CircleAlert aria-hidden="true" className="size-4 shrink-0" />{invalid.size ? `附件超过 ${limit}` : '附件是空文件'}，移除后再发送</p> : null}{note ? <p id={hintId}>{note}</p> : null}{children}</div>

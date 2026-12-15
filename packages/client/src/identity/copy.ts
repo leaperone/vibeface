@@ -100,6 +100,9 @@ export const addDeviceCopy = {
   /** After a computer joins: its AI is the next thing to set up. */
   setUpAi: '去配置它的 AI',
   addAnother: '再添加一台',
+  /** A joined client that is not a manager. Do not merge into `deviceCopy.addedManager`. */
+  added: (name: string) => `已添加「${name}」`,
+  scanWithPhone: '用手机 App 扫码',
   /** The Node numbers a name another device already has, so one suggested name is enough. */
   command: (link: string) => `vibeface join '${link}' --name '我的电脑'`,
 }
@@ -228,6 +231,7 @@ export const deviceCopy = {
   waitForCode: '请在新设备上保持加入页面打开，等安全码出现。',
   rejected: (name: string) => `已拒绝「${name}」`,
   addedManager: (name: string) => `已添加「${name}」为管理设备`,
+  connectedTo: (name: string) => `连在「${name}」上`,
   /** 可用文件夹: what it is. */
   folders: '允许 AI 读写的项目目录',
   /** A computer's bot as `botReadiness` reports it; `null`: it has none set up. */
@@ -306,17 +310,31 @@ export const deviceCopy = {
     emptyKeyPlaceholder: '可留空',
     modelsField: '可用模型（每行或逗号分隔）',
     backupModel: (index: number) => `备用模型 ${index + 1}`,
+    /** Provider picker for a backup slot. Do not merge into `backupModel` or `backupTitle`. */
+    backupAi: (index: number) => `备用 AI ${index + 1}`,
+    deleteNamed: (name: string) => `删除 ${name}`,
+    namedValue: (name: string) => `${name} 的值`,
+    loginCommandTitle: (name: string) => `${name} 登录命令`,
   },
 }
 
 /** Settings → 会话等你时: how a session that needs the person reaches them. `outlets`: where it shows by default. */
+const waitingUrlHint = '外部聊天收消息的地址'
+const waitingSecretHint = '自己设一串，外部聊天那边填同一串'
 export const waitingCopy = {
   title: '会话等你时',
   forward: '转发到外部聊天',
   /** One line under the two fields: what can receive it and where the two values come from. */
   forwardHint: '支持能收 HTTPS 消息的外部聊天，如 Grok Bot',
-  urlHint: '外部聊天收消息的地址',
-  secretHint: '自己设一串，外部聊天那边填同一串',
+  urlHint: waitingUrlHint,
+  secretHint: waitingSecretHint,
+  urlLabel: `地址 · ${waitingUrlHint}`,
+  secretLabel: `密钥 · ${waitingSecretHint}`,
+  /** Do not merge into `passwordCopy.short`. */
+  secretUnset: '至少 16 个字符',
+  secretSet: '已设置',
+  perFolder: '按文件夹另设',
+  showOnce: '只显示这一次',
   forwardHelp: 'https://github.com/leaperone/vibeface/blob/main/packages/docs/node.md#转发到外部聊天',
   outlets: { record: '只在待处理', both: '也发给外部聊天' },
   /** The home tip after joining: one tap asks the system, closing it keeps it closed. */

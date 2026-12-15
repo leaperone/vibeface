@@ -1525,7 +1525,7 @@ function ProviderDrawerBody({
               <Button type="button" size="sm" variant="danger" disabled={working} onClick={() => { setDeleting(null); void setVariable(`env:${row.name}`, row.name, null) }}>删除</Button>
             </>
           ) : (
-            <Button type="button" variant="ghost" size="sm" aria-label={`删除 ${row.name}`} disabled={working} onClick={() => setDeleting(row.name)}>
+            <Button type="button" variant="ghost" size="sm" aria-label={deviceCopy.ai.deleteNamed(row.name)} disabled={working} onClick={() => setDeleting(row.name)}>
               <Trash2 aria-hidden="true" />
             </Button>
           )}
@@ -1545,7 +1545,7 @@ function ProviderDrawerBody({
             }}
           >
             <div className="min-w-0 flex-1">
-              <Input label={`${row.name} 的值`} type="password" autoComplete="off" autoFocus aria-label={`${row.name} 的值`} className="min-w-0" maxLength={4096} value={value} onChange={(event) => setValue(event.target.value)} />
+              <Input label={deviceCopy.ai.namedValue(row.name)} type="password" autoComplete="off" autoFocus aria-label={deviceCopy.ai.namedValue(row.name)} className="min-w-0" maxLength={4096} value={value} onChange={(event) => setValue(event.target.value)} />
             </div>
             <Button type="submit" variant="secondary" disabled={working || !value}><BusyIcon busy={busy === `${item.provider}:env:${row.name}`} />保存</Button>
             <Button type="button" variant="ghost" size="md" aria-label="取消" onClick={() => { setEditing(null); setValue("") }}><X aria-hidden="true" /></Button>
@@ -1603,7 +1603,7 @@ function ProviderDrawerBody({
                   {item.setup.directory ? <FolderPath path={item.setup.directory} shown={display[item.setup.directory]} /> : null}
                   <div className="flex min-w-0 items-end gap-2">
                     <div className="min-w-0 flex-1">
-                      <Input label={`${name} 登录命令`} aria-label={`${name} 登录命令`} readOnly className="min-w-0 font-mono" value={item.setup.command} onFocus={(event) => event.target.select()} />
+                      <Input label={deviceCopy.ai.loginCommandTitle(name)} aria-label={deviceCopy.ai.loginCommandTitle(name)} readOnly className="min-w-0 font-mono" value={item.setup.command} onFocus={(event) => event.target.select()} />
                     </div>
                     <Button type="button" variant="secondary" onClick={() => { if (item.setup) void clipboard.copy(item.setup.command) }}>
                       <Copy aria-hidden="true" />复制
@@ -1626,7 +1626,7 @@ function ProviderDrawerBody({
             {item.setup.directory ? <FolderPath path={item.setup.directory} shown={display[item.setup.directory]} /> : null}
             <div className="flex min-w-0 items-end gap-2">
               <div className="min-w-0 flex-1">
-                <Input label={`${name} 登录命令`} aria-label={`${name} 登录命令`} readOnly className="min-w-0 font-mono" value={item.setup.command} onFocus={(event) => event.target.select()} />
+                <Input label={deviceCopy.ai.loginCommandTitle(name)} aria-label={deviceCopy.ai.loginCommandTitle(name)} readOnly className="min-w-0 font-mono" value={item.setup.command} onFocus={(event) => event.target.select()} />
               </div>
               <Button type="button" variant="secondary" onClick={() => { if (item.setup) void clipboard.copy(item.setup.command) }}>
                 <Copy aria-hidden="true" />复制
@@ -2203,7 +2203,7 @@ function BackupPolicyEditor({
         <div key={ids[index] ?? index} className="grid gap-2.5 border-t pt-3">
           <div className="grid gap-2 sm:grid-cols-2">
             <Select
-              label={`备用 AI ${index + 1}`}
+              label={deviceCopy.ai.backupAi(index)}
               disabled={disabled}
               value={"arc:" + candidate.provider}
               onValueChange={(selected) => {
