@@ -1562,6 +1562,18 @@ table "work_dispatches" {
   primary_key {
     columns = [column.work_id]
   }
+  index "work_dispatches_unresolved" {
+    on {
+      column = column.state
+    }
+    on {
+      column = column.work_id
+    }
+    on {
+      expr = "json_extract(spec,'$.conversation')"
+    }
+    where = "state='pending' OR state='rejected'"
+  }
   index "work_dispatches_conversation" {
     on {
       expr = "json_extract(spec,'$.conversation')"

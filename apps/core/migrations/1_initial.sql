@@ -103,3 +103,4 @@ CREATE TABLE `work_journal` (`network_id` text NOT NULL, `conversation_id` text 
 CREATE INDEX `work_journal_conversation` ON `work_journal` (`network_id`, `conversation_id`, `recorded_at_ms`, `entry_id`);
 CREATE INDEX `works_inbox` ON `works` (`network_id`, `conversation_id`, `dispatch_rank`, `work_id`) WHERE dispatch IS NOT NULL AND (finish IS NULL OR json_extract(finish,'$.outcome') IN ('unverified','failed','rejected'));
 CREATE INDEX `works_ended` ON `works` (`network_id`, `conversation_id`, `dispatch_rank`) WHERE dispatch IS NOT NULL AND finish IS NOT NULL AND json_extract(finish,'$.outcome')<>'unverified';
+CREATE INDEX `work_dispatches_unresolved` ON `work_dispatches` (`state`, `work_id`, json_extract(spec,'$.conversation')) WHERE state='pending' OR state='rejected';

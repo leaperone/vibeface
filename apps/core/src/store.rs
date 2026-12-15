@@ -71,6 +71,7 @@ static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 pub struct Store {
     pub(crate) connection: Connection,
     pub(crate) store_id: u64,
+    synced_dispatches: std::cell::RefCell<Option<work::SyncedDispatches>>,
     blob_dir: PathBuf,
     process_lock: Option<Arc<std::fs::File>>,
 }
@@ -346,6 +347,7 @@ impl Store {
         let store = Self {
             connection,
             store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            synced_dispatches: Default::default(),
             blob_dir: blob_dir_for(path),
             process_lock: None,
         };
@@ -389,6 +391,7 @@ impl Store {
         Ok(Self {
             connection,
             store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            synced_dispatches: Default::default(),
             blob_dir: blob_dir_for(path),
             process_lock: None,
         })

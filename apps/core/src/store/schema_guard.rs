@@ -86,6 +86,7 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
     ("scheduler_sessions", "scheduler_sessions_active"),
     ("work_stops", "work_stops_conversation"),
     ("work_dispatches", "work_dispatches_conversation"),
+    ("work_dispatches", "work_dispatches_unresolved"),
     (
         "conversation_setting_writes",
         "conversation_setting_observed",
