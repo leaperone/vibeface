@@ -6,11 +6,11 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use vibeface_native_transport::{LanError, LanStream, lan_connect};
 use vibeface_secure::{Channel, Handshake, Identity};
@@ -151,11 +151,12 @@ struct Request {
     bytes: Vec<u8>,
     reply: oneshot::Sender<Result<Value>>,
     before_write: Option<BeforeWrite>,
-    probe: bool,
+    probe_permit: Option<OwnedSemaphorePermit>,
 }
 struct Pending {
     reply: oneshot::Sender<Result<Value>>,
     deadline: tokio::time::Instant,
+    probe_permit: Option<OwnedSemaphorePermit>,
 }
 
 /// A bounded multiplexed Noise connection. Dropping a caller never cancels the stream reader.
@@ -164,7 +165,7 @@ pub struct Connection {
     requests: mpsc::Sender<Request>,
     probe_requests: mpsc::Sender<Request>,
     pending: Arc<AtomicUsize>,
-    probe_waiting: Arc<AtomicBool>,
+    probe_slot: Arc<Semaphore>,
     pushes: broadcast::Sender<Value>,
     shutdown: watch::Sender<bool>,
 }
@@ -180,7 +181,7 @@ impl Connection {
             requests,
             probe_requests,
             pending: Arc::new(AtomicUsize::new(0)),
-            probe_waiting: Arc::new(AtomicBool::new(false)),
+            probe_slot: Arc::new(Semaphore::new(1)),
             pushes,
             shutdown,
         }
@@ -300,7 +301,7 @@ impl Connection {
         let (requests, incoming) = mpsc::channel(LIMIT);
         let (probe_requests, probe_incoming) = mpsc::channel(1);
         let pending = Arc::new(AtomicUsize::new(0));
-        let probe_waiting = Arc::new(AtomicBool::new(false));
+        let probe_slot = Arc::new(Semaphore::new(1));
         let (pushes, _) = broadcast::channel(128);
         let (shutdown, stop) = watch::channel(false);
         let (frames_tx, frames) = mpsc::channel(16);
@@ -310,7 +311,7 @@ impl Connection {
         });
         let events = pushes.clone();
         let run_pending = pending.clone();
-        let run_probe_waiting = probe_waiting.clone();
+        let run_probe_slot = probe_slot.clone();
         tokio::spawn(async move {
             run(
                 incoming,
@@ -321,7 +322,7 @@ impl Connection {
                 events,
                 stop,
                 run_pending,
-                run_probe_waiting,
+                run_probe_slot,
             )
             .await;
             reader_task.abort();
@@ -330,7 +331,7 @@ impl Connection {
             requests,
             probe_requests,
             pending,
-            probe_waiting,
+            probe_slot,
             pushes,
             shutdown,
         }
@@ -363,49 +364,33 @@ impl Connection {
             Ok(bytes) => bytes,
             Err(_) => return ProbeOutcome::Busy,
         };
-        if self.pending.load(Ordering::Acquire) >= LIMIT
-            || self
-                .probe_waiting
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
+        if self.pending.load(Ordering::Acquire) >= LIMIT {
             return ProbeOutcome::Busy;
         }
+        let Ok(permit) = self.probe_slot.clone().try_acquire_owned() else {
+            return ProbeOutcome::Busy;
+        };
         let (reply, response) = oneshot::channel();
         match self.probe_requests.try_send(Request {
-            id: id.clone(),
+            id,
             bytes,
             reply,
             before_write: None,
-            probe: true,
+            probe_permit: Some(permit),
         }) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.probe_waiting.store(false, Ordering::Release);
-                return ProbeOutcome::Busy;
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.probe_waiting.store(false, Ordering::Release);
-                return ProbeOutcome::Dead;
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => return ProbeOutcome::Busy,
+            Err(mpsc::error::TrySendError::Closed(_)) => return ProbeOutcome::Dead,
         }
         match tokio::time::timeout(PROBE_TIMEOUT, response).await {
-            Ok(Ok(Ok(_))) => {
-                self.probe_waiting.store(false, Ordering::Release);
-                ProbeOutcome::Alive
-            }
+            Ok(Ok(Ok(_))) => ProbeOutcome::Alive,
             Ok(Ok(Err(error))) if transport_failure(&error) => {
                 self.close();
-                self.probe_waiting.store(false, Ordering::Release);
                 ProbeOutcome::Dead
             }
-            Ok(Ok(Err(_))) => {
-                self.probe_waiting.store(false, Ordering::Release);
-                ProbeOutcome::Busy
-            }
+            Ok(Ok(Err(_))) => ProbeOutcome::Busy,
             Ok(Err(_)) | Err(_) => {
                 self.close();
-                self.probe_waiting.store(false, Ordering::Release);
                 ProbeOutcome::Dead
             }
         }
@@ -437,7 +422,7 @@ impl Connection {
                 bytes,
                 reply,
                 before_write,
-                probe: false,
+                probe_permit: None,
             }),
         )
         .await
@@ -459,7 +444,7 @@ async fn run(
     pushes: broadcast::Sender<Value>,
     mut shutdown: watch::Receiver<bool>,
     pending_count: Arc<AtomicUsize>,
-    probe_waiting: Arc<AtomicBool>,
+    probe_slot: Arc<Semaphore>,
 ) {
     let mut pending: HashMap<String, Pending> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -467,7 +452,6 @@ async fn run(
     let mut last_frame_at = tokio::time::Instant::now();
     let mut last_heartbeat_tick = last_frame_at;
     let mut resumed_at = last_frame_at;
-    let mut probe_id: Option<String> = None;
     let result: Result<()> = async {
         loop {
             ensure!(!*shutdown.borrow(), "connection closed; outcome unknown");
@@ -487,9 +471,8 @@ async fn run(
                     }
                     ensure!(!*shutdown.borrow(),"connection closed before write");
                     let records = channel.seal_message(&request.bytes)?;
-                    let deadline = tokio::time::Instant::now()
-                        + if request.probe { PROBE_TIMEOUT } else { TIMEOUT };
-                    pending.insert(request.id, Pending { reply: request.reply, deadline });
+                    let deadline = tokio::time::Instant::now() + TIMEOUT;
+                    pending.insert(request.id, Pending { reply: request.reply, deadline, probe_permit: request.probe_permit });
                     pending_count.fetch_add(1, Ordering::AcqRel);
                     for record in records { tokio::time::timeout(Duration::from_secs(10), writer.send(record)).await.context("write timed out; outcome unknown")??; }
                 }
@@ -497,13 +480,13 @@ async fn run(
                     let Some(request) = request else { continue; };
                     if request.reply.is_closed() { continue; }
                     if pending.len() >= LIMIT {
-                        probe_waiting.store(false, Ordering::Release);
+                        drop(request.probe_permit);
                         let _ = request.reply.send(Err(anyhow::anyhow!("probe busy")));
                         continue;
                     }
                     let records = channel.seal_message(&request.bytes)?;
                     let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
-                    pending.insert(request.id, Pending { reply: request.reply, deadline });
+                    pending.insert(request.id, Pending { reply: request.reply, deadline, probe_permit: request.probe_permit });
                     pending_count.fetch_add(1, Ordering::AcqRel);
                     for record in records {
                         tokio::time::timeout(Duration::from_secs(10), writer.send(record))
@@ -519,12 +502,9 @@ async fn run(
                             ensure!(plain.len() <= 4 * MAX_REQUEST, "response exceeds limit");
                             let mut value: Value = serde_json::from_slice(&plain)?;
                             if let Some(id) = value["id"].as_str() {
-                                if probe_id.as_deref() == Some(id) {
-                                    probe_id = None;
-                                    probe_waiting.store(false, Ordering::Release);
-                                }
                                 if let Some(request) = pending.remove(id) {
                                     pending_count.fetch_sub(1, Ordering::AcqRel);
+                                    drop(request.probe_permit);
                                     let answer = match value["error"].as_str() { Some(error) => Err(Refused(error.into()).into()), None => Ok(value["result"].take()) };
                                     let _ = request.reply.send(answer);
                                 }
@@ -537,8 +517,11 @@ async fn run(
                 _ = tick.tick() => {
                     let expired: Vec<_> = pending.iter().filter(|(_,p)| p.deadline <= tokio::time::Instant::now()).map(|(id,_)| id.clone()).collect();
                     for id in expired {
-                        if let Some(p) = pending.remove(&id) { let _ = p.reply.send(Err(anyhow::anyhow!("request timed out; outcome unknown"))); }
-                        pending_count.fetch_sub(1, Ordering::AcqRel);
+                        if let Some(p) = pending.remove(&id) {
+                            pending_count.fetch_sub(1, Ordering::AcqRel);
+                            drop(p.probe_permit);
+                            let _ = p.reply.send(Err(anyhow::anyhow!("request timed out; outcome unknown")));
+                        }
                     }
                 }
                 _ = heartbeat.tick() => {
@@ -550,25 +533,21 @@ async fn run(
                     if now.duration_since(last_frame_at.max(resumed_at)) >= HEARTBEAT_SILENCE {
                         return Err(Disconnected.into());
                     }
-                    if probe_id.is_none()
-                        && now.duration_since(last_frame_at) >= HEARTBEAT_PROBE_IDLE
+                    if now.duration_since(last_frame_at) >= HEARTBEAT_PROBE_IDLE
                         && pending.len() < LIMIT
-                        && probe_waiting
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
+                        && let Ok(permit) = probe_slot.clone().try_acquire_owned()
                     {
                         let id = uuid::Uuid::new_v4().to_string();
                         let bytes = serde_json::to_vec(&json!({"id":id,"method":"info","params":{}}))?;
                         let (reply, _response) = oneshot::channel();
                         let records = channel.seal_message(&bytes)?;
-                        pending.insert(id.clone(), Pending { reply, deadline: tokio::time::Instant::now() + PROBE_TIMEOUT });
+                        pending.insert(id, Pending { reply, deadline: tokio::time::Instant::now() + PROBE_TIMEOUT, probe_permit: Some(permit) });
                         pending_count.fetch_add(1, Ordering::AcqRel);
                         for record in records {
                             tokio::time::timeout(Duration::from_secs(10), writer.send(record))
                                 .await
                                 .context("write timed out; outcome unknown")??;
                         }
-                        probe_id = Some(id);
                     }
                 }
             }
@@ -580,6 +559,7 @@ async fn run(
         .map(|e| e.to_string())
         .unwrap_or_else(|| "connection closed".into());
     for (_, p) in pending {
+        drop(p.probe_permit);
         let _ = p.reply.send(Err(if lost {
             Disconnected.into()
         } else {
@@ -821,7 +801,7 @@ mod admission_tests {
             requests: requests.clone(),
             probe_requests: mpsc::channel(1).0,
             pending: Arc::new(AtomicUsize::new(0)),
-            probe_waiting: Arc::new(AtomicBool::new(false)),
+            probe_slot: Arc::new(Semaphore::new(1)),
             pushes,
             shutdown,
         };
@@ -832,7 +812,7 @@ mod admission_tests {
                 bytes: vec![],
                 reply,
                 before_write: None,
-                probe: false,
+                probe_permit: None,
             })
             .await
             .map_err(|_| anyhow::anyhow!("fixture queue closed"))?;
@@ -870,6 +850,78 @@ mod admission_tests {
     }
 
     #[tokio::test]
+    async fn cancelled_probe_releases_its_slot_after_the_queue_drops_it() {
+        let (requests, _queue) = mpsc::channel(1);
+        let (probe_requests, mut probes) = mpsc::channel(1);
+        let connection = Connection {
+            requests,
+            probe_requests,
+            pending: Arc::new(AtomicUsize::new(0)),
+            probe_slot: Arc::new(Semaphore::new(1)),
+            pushes: broadcast::channel(1).0,
+            shutdown: watch::channel(false).0,
+        };
+        for _ in 0..2 {
+            let mut probe = Box::pin(connection.probe());
+            assert!(futures_util::poll!(&mut probe).is_pending());
+            drop(probe);
+            let request = probes.try_recv().expect("probe should be admitted");
+            assert!(request.reply.is_closed());
+            assert_eq!(connection.probe().await, ProbeOutcome::Busy);
+            drop(request);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_in_flight_probe_releases_its_slot_when_reply_arrives() -> Result<()> {
+        let node = Identity::generate()?;
+        let client = Identity::generate()?;
+        let target = node.device_id();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let (continue_tx, continue_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let (mut socket, mut channel) = server(&listener, &node).await?;
+            let first = receive(&mut socket, &mut channel).await?;
+            assert_eq!(first["method"], "info");
+            let _ = seen_tx.send(());
+            continue_rx.await?;
+            send(
+                &mut socket,
+                &mut channel,
+                json!({"id":first["id"],"result":{"alive":true}}),
+            )
+            .await?;
+            let second = receive(&mut socket, &mut channel).await?;
+            assert_eq!(second["method"], "info");
+            send(
+                &mut socket,
+                &mut channel,
+                json!({"id":second["id"],"result":{"alive":true}}),
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let connection = Connection::open(&origin, &client, &target).await?;
+        let first = connection.clone();
+        let caller = tokio::spawn(async move { first.probe().await });
+        seen_rx.await?;
+        caller.abort();
+        let _ = caller.await;
+        assert_eq!(connection.probe().await, ProbeOutcome::Busy);
+        let _ = continue_tx.send(());
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), connection.probe_slot.acquire())
+                .await
+                .context("cancelled in-flight probe did not release its slot")??,
+        );
+        assert_eq!(connection.probe().await, ProbeOutcome::Alive);
+        server_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn probe_reports_busy_when_its_admission_queue_is_full() {
         let (requests, _request_queue) = mpsc::channel(1);
         let (probe_requests, _probe_queue) = mpsc::channel(1);
@@ -879,7 +931,7 @@ mod admission_tests {
             requests,
             probe_requests: probe_requests.clone(),
             pending: Arc::new(AtomicUsize::new(0)),
-            probe_waiting: Arc::new(AtomicBool::new(false)),
+            probe_slot: Arc::new(Semaphore::new(1)),
             pushes,
             shutdown,
         };
@@ -890,11 +942,12 @@ mod admission_tests {
                 bytes: vec![],
                 reply,
                 before_write: None,
-                probe: true,
+                probe_permit: None,
             })
             .await
             .expect("probe queue accepts its first item");
         assert_eq!(connection.probe().await, ProbeOutcome::Busy);
+        assert_eq!(connection.probe_slot.available_permits(), 1);
     }
     #[tokio::test]
     async fn refused_before_write_keeps_the_noise_stream_usable_without_sending_the_operation()
