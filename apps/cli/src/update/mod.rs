@@ -1975,9 +1975,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            // Preserve a short TMPDIR alias for the Unix socket path limit.
-            let socket_root = std::env::temp_dir().join(root.file_name().unwrap());
-            let endpoint = Endpoint::in_private_dir(&socket_root, &format!("health-{case}.sock"))?;
+            let endpoint = Endpoint::in_private_dir(&root, &format!("health-{case}.sock"))?;
             let mut listener = Listener::bind(&endpoint).await?;
             let maintenance_server = tokio::spawn(async move {
                 let mut stream = listener.accept().await?;
