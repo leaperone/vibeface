@@ -419,11 +419,11 @@ pub struct Runtime {
     /// Runtime-owned workers, cancelled and joined by final shutdown.
     background_tasks: BackgroundTasks,
     sync_peers: std::sync::Mutex<HashMap<String, peers::PeerSync>>,
-    peer_delivery_locks: peers::PeerDeliveryLocks,
+    peer_delivery_locks: peers::KeyedLocks,
     removed_sync_limits: peers::RemovedSyncLimits,
     pub(crate) join_limits: crate::client::JoinLimits,
     /// Downloads and local uploads of the same attachment share one staging file.
-    blob_locks: peers::BlobLocks,
+    blob_locks: peers::KeyedLocks,
     /// Serializes staging quota admission without serializing active transfers.
     staging_room_lock: Mutex<()>,
     /// Changes with every process start, so peers can tell a restart from a quiet link.
@@ -717,10 +717,10 @@ impl Runtime {
             notices: Notices::default(),
             background_tasks: BackgroundTasks::new(),
             sync_peers: std::sync::Mutex::new(HashMap::new()),
-            peer_delivery_locks: peers::PeerDeliveryLocks::default(),
+            peer_delivery_locks: peers::KeyedLocks::default(),
             removed_sync_limits: peers::RemovedSyncLimits::default(),
             join_limits: crate::client::JoinLimits::default(),
-            blob_locks: peers::BlobLocks::default(),
+            blob_locks: peers::KeyedLocks::default(),
             staging_room_lock: Mutex::new(()),
             boot: uuid::Uuid::new_v4().simple().to_string(),
             sync_wakeup: tokio::sync::Notify::new(),

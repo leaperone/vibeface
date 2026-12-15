@@ -318,6 +318,56 @@ async fn measure_history_reads(dispatcher: bool) -> Result<()> {
 }
 
 #[test]
+fn work_listing_rechecks_dispatches_after_projection_changes() -> Result<()> {
+    use super::super::work::WorkStatusCandidate;
+    let dir = std::env::temp_dir().join(format!("vibeface-dispatch-{}", uuid::Uuid::new_v4()));
+    crate::config::private_dir(&dir)?;
+    let path = dir.join("node.db");
+    let store = Store::open(&path)?;
+    let db = &store.connection;
+    let waiting = |network: &str, scope: &str, visible: bool| -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        store.for_each_work_status_candidate(
+            network,
+            scope,
+            None,
+            |_| Ok(visible),
+            |item| {
+                if let WorkStatusCandidate::Dispatch(id) = item {
+                    ids.push(id);
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )?;
+        Ok(ids)
+    };
+    db.execute_batch(
+        "INSERT INTO work_dispatches(work_id,spec,state) VALUES
+             ('x','{\"conversation\":\"c\"}','accepted'),('y','{\"conversation\":\"d\"}','unverified');
+         INSERT INTO works(network_id,work_id,conversation_id,dispatch,dispatch_rank)
+             VALUES('n','x','c','{}','1');",
+    )?;
+    assert!(waiting("n", "c", true)?.is_empty());
+    assert_eq!(waiting("n", "d", true)?, ["y"]);
+    assert_eq!(waiting("other", "c", true)?, ["x"]);
+    assert!(waiting("n", "c", true)?.is_empty());
+    db.execute_batch("BEGIN; UPDATE works SET dispatch=NULL;")?;
+    assert_eq!(waiting("n", "c", true)?, ["x"]);
+    db.execute_batch("ROLLBACK;")?;
+    assert!(waiting("n", "c", true)?.is_empty());
+    Connection::open(&path)?.execute("DELETE FROM works", [])?;
+    assert!(waiting("n", "c", false)?.is_empty());
+    assert_eq!(waiting("n", "c", true)?, ["x"]);
+    db.execute_batch("BEGIN; DELETE FROM work_dispatches;")?;
+    assert!(waiting("n", "c", true)?.is_empty());
+    db.execute_batch("ROLLBACK;")?;
+    assert_eq!(waiting("n", "c", true)?, ["x"]);
+    drop(store);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn eligible_journal_preserves_the_exact_grace_boundary_and_probe_rules() -> Result<()> {
     let net = net()?;
     let store = store(&net)?;
@@ -735,7 +785,39 @@ fn scoped_lists_match_the_complete_previous_output_including_accepted_dispatches
             .iter()
             .any(|dispatch| dispatch.state == crate::work::DispatchState::Accepted)
     );
-    assert_eq!(store.pending_dispatches()?.len(), 1);
+    let pending = store.pending_dispatches()?;
+    assert_eq!(pending.len(), 1);
+    let id = &pending[0].spec.work_id;
+    store.connection.execute(
+        "WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<3999)
+         INSERT INTO work_dispatches(work_id,spec,state)
+         SELECT printf('old-%d',i),json_set(spec,'$.work_id',printf('old-%d',i)),'accepted'
+         FROM ids JOIN work_dispatches ON work_id=?",
+        [id],
+    )?;
+    // A full scan of accepted history alone exceeds this budget.
+    let mut budget = 8;
+    store.connection.progress_handler(
+        1000,
+        Some(move || {
+            budget -= 1;
+            budget == 0
+        }),
+    )?;
+    assert_eq!(store.pending_dispatches()?, pending);
+    store.connection.execute(
+        "UPDATE work_dispatches SET state='rejected' WHERE work_id=?",
+        [id],
+    )?;
+    assert!(store.pending_dispatches()?.is_empty());
+    assert!(
+        store
+            .open_dispatches(&net.network, Some("elsewhere"))?
+            .is_empty()
+    );
+    let refused = store.open_dispatches(&net.network, None)?;
+    assert_eq!(refused.len(), 1);
+    assert_eq!(&refused[0].spec.work_id, id);
     Ok(())
 }
 

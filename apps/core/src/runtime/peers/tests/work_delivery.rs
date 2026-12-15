@@ -151,11 +151,36 @@ async fn an_online_target_without_the_original_work_journal_allows_one_signed_se
     finish_nodes(result, vec![(a, dir_a), (b, dir_b)]).await
 }
 
+#[tokio::test]
+async fn keyed_locks_release_bursts_and_cancelled_waiters() {
+    let locks = KeyedLocks::default();
+    let batch: Vec<_> = (0..1000)
+        .map(|i| locks.try_lock(&i.to_string()).unwrap())
+        .collect();
+    let mut waiter = Box::pin(locks.lock("0"));
+    assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+    drop(batch);
+    assert!(locks.try_lock("0").is_none());
+    assert_eq!(locks.targets.lock().unwrap().len(), 1);
+    drop(waiter);
+    assert!(locks.targets.lock().unwrap().is_empty());
+
+    let current = locks.try_lock("0").unwrap();
+    // Simulate the previous generation finishing its drop after replacement.
+    drop(LockEntry {
+        key: "0".into(),
+        targets: locks.targets.clone(),
+    });
+    assert!(locks.try_lock("0").is_none());
+    drop(current);
+    assert!(locks.targets.lock().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn peer_delivery_locks_serialize_same_target_and_allow_other_scopes() -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let locks = Arc::new(PeerDeliveryLocks::default());
+    let locks = Arc::new(KeyedLocks::default());
     let first_active = Arc::new(AtomicBool::new(false));
     let same_peer_entered = Arc::new(AtomicBool::new(false));
     let other_peer_parallel = Arc::new(AtomicBool::new(false));
@@ -210,7 +235,7 @@ async fn peer_delivery_locks_serialize_same_target_and_allow_other_scopes() -> R
 async fn blob_locks_serialize_same_hash_and_allow_other_hashes() -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let locks = Arc::new(BlobLocks::default());
+    let locks = Arc::new(KeyedLocks::default());
     let first_active = Arc::new(AtomicBool::new(false));
     let same_hash_entered = Arc::new(AtomicBool::new(false));
     let other_hash_parallel = Arc::new(AtomicBool::new(false));

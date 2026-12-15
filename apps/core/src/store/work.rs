@@ -20,6 +20,12 @@ const REMOVED: &str = "设备已移除，结果无法确认。";
 
 const RUN_COLUMNS: &str = "work_id,conversation_id,kind,state,thread_id,turn_id,codex_epoch,outcome,evidence,probe,result_text,send_by_ms,progress,progress_at_ms";
 
+pub(super) struct SyncedDispatches {
+    network: String,
+    scope: String,
+    stamp: (u64, i64, i64, i64),
+}
+
 struct DbRunRow {
     work_id: String,
     conversation_id: String,
@@ -879,36 +885,31 @@ fn query_dispatches(
     let mut statement = connection.prepare_cached(&format!(
         "SELECT spec,state,reason,failure FROM work_dispatches WHERE {filter} ORDER BY work_id"
     ))?;
-    let rows = statement
-        .query_map(params, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
-        .map(|(spec, state, reason, failure)| {
-            let state = match state.as_str() {
-                "pending" => DispatchState::Pending,
-                "accepted" => DispatchState::Accepted,
-                "rejected" => DispatchState::Rejected {
-                    reason: reason.unwrap_or_default(),
-                    failure: failure.as_deref().map(super::enum_from).transpose()?,
-                },
-                "unverified" => DispatchState::Unverified {
-                    reason: reason.unwrap_or_default(),
-                },
-                other => bail!("unknown dispatch state {other}"),
-            };
-            Ok(Dispatch {
-                spec: serde_json::from_str(&spec)?,
-                state,
-            })
-        })
-        .collect()
+    let mut rows = statement.query(params)?;
+    let mut dispatches = Vec::new();
+    while let Some(row) = rows.next()? {
+        let spec = row.get_ref(0)?.as_str()?;
+        let state = row.get_ref(1)?.as_str()?;
+        let reason: Option<String> = row.get(2)?;
+        let failure = row.get_ref(3)?.as_str_or_null()?;
+        let state = match state {
+            "pending" => DispatchState::Pending,
+            "accepted" => DispatchState::Accepted,
+            "rejected" => DispatchState::Rejected {
+                reason: reason.unwrap_or_default(),
+                failure: failure.map(super::enum_from).transpose()?,
+            },
+            "unverified" => DispatchState::Unverified {
+                reason: reason.unwrap_or_default(),
+            },
+            other => bail!("unknown dispatch state {other}"),
+        };
+        dispatches.push(Dispatch {
+            spec: serde_json::from_str(spec)?,
+            state,
+        });
+    }
+    Ok(dispatches)
 }
 
 fn save_dispatch_row(connection: &Connection, dispatch: &Dispatch) -> Result<()> {
@@ -1287,7 +1288,20 @@ impl Store {
                 "before names no work of this conversation"
             );
         }
-        if rank.is_none() {
+        // Remember only a complete, unfiltered empty scan on a stable committed snapshot.
+        let stamp = if before.is_none() {
+            self.snapshot_stamp()?
+        } else {
+            None
+        };
+        let synced = self
+            .synced_dispatches
+            .borrow()
+            .as_ref()
+            .is_some_and(|known| {
+                Some(known.stamp) == stamp && known.network == network && known.scope == scope
+            });
+        if rank.is_none() && !synced {
             let seek = if before.is_some() {
                 "AND work_id<?3"
             } else {
@@ -1305,11 +1319,23 @@ impl Store {
                 Some(id) => statement.query(params![network, scope, id])?,
                 None => statement.query(params![network, scope])?,
             };
+            let mut empty = true;
             while let Some(row) = rows.next()? {
+                empty = false;
                 let id: String = row.get(0)?;
                 if visible(&id)? && visit(WorkStatusCandidate::Dispatch(id))?.is_break() {
                     return Ok(());
                 }
+            }
+            if empty
+                && let Some(stamp) = stamp
+                && self.snapshot_stamp()? == Some(stamp)
+            {
+                self.synced_dispatches.replace(Some(SyncedDispatches {
+                    network: network.into(),
+                    scope: scope.into(),
+                    stamp,
+                }));
             }
         }
         let seek = if rank.is_some() {

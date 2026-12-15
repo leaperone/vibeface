@@ -106,51 +106,52 @@ impl RemovedSyncLimits {
     }
 }
 
+type Targets = Arc<std::sync::Mutex<BTreeMap<Arc<str>, Weak<tokio::sync::Mutex<LockEntry>>>>>;
+
 #[derive(Default)]
-pub(super) struct PeerDeliveryLocks {
-    targets: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+pub(super) struct KeyedLocks {
+    targets: Targets,
 }
 
-impl PeerDeliveryLocks {
-    fn target(&self, target: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut targets = self.targets.lock().expect("peer delivery locks");
-        targets.retain(|_, target| target.strong_count() > 0);
-        if let Some(target) = targets.get(target).and_then(Weak::upgrade) {
-            return target;
+pub(super) struct LockEntry {
+    key: Arc<str>,
+    targets: Targets,
+}
+
+impl Drop for LockEntry {
+    fn drop(&mut self) {
+        let mut targets = self.targets.lock().expect("keyed locks");
+        // A concurrent caller may already have installed a new lock for this key.
+        if targets
+            .get(&self.key)
+            .is_some_and(|lock| lock.strong_count() == 0)
+        {
+            targets.remove(&self.key);
         }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        targets.insert(target.into(), Arc::downgrade(&lock));
-        lock
-    }
-
-    pub(super) async fn lock(&self, target: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.target(target).lock_owned().await
-    }
-
-    pub(super) fn try_lock(&self, target: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        self.target(target).try_lock_owned().ok()
     }
 }
 
-#[derive(Default)]
-pub(super) struct BlobLocks {
-    hashes: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
-}
-
-impl BlobLocks {
-    fn for_hash(&self, hash: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut hashes = self.hashes.lock().expect("blob locks");
-        hashes.retain(|_, hash| hash.strong_count() > 0);
-        if let Some(lock) = hashes.get(hash).and_then(Weak::upgrade) {
+impl KeyedLocks {
+    fn target(&self, key: &str) -> Arc<tokio::sync::Mutex<LockEntry>> {
+        let mut targets = self.targets.lock().expect("keyed locks");
+        if let Some(lock) = targets.get(key).and_then(Weak::upgrade) {
             return lock;
         }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        hashes.insert(hash.into(), Arc::downgrade(&lock));
+        let key: Arc<str> = key.into();
+        let lock = Arc::new(tokio::sync::Mutex::new(LockEntry {
+            key: key.clone(),
+            targets: self.targets.clone(),
+        }));
+        targets.insert(key, Arc::downgrade(&lock));
         lock
     }
 
-    pub(super) async fn lock(&self, hash: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.for_hash(hash).lock_owned().await
+    pub(super) async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<LockEntry> {
+        self.target(key).lock_owned().await
+    }
+
+    pub(super) fn try_lock(&self, key: &str) -> Option<tokio::sync::OwnedMutexGuard<LockEntry>> {
+        self.target(key).try_lock_owned().ok()
     }
 }
 
