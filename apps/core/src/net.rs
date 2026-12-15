@@ -740,7 +740,7 @@ pub struct Net {
     pub endpoint: Endpoint,
     lookup: MemoryLookup,
     lan: OnceLock<lan::Lan>,
-    mesh: OnceLock<Arc<mesh::Mesh>>,
+    mesh: tokio::sync::OnceCell<Arc<mesh::Mesh>>,
     /// Relays configured, run here or by member Nodes, which stay in the relay map.
     relays: Arc<tokio::sync::Mutex<RelaySet>>,
     /// The bootstrap nodes' relays, which stay in the relay map while they are bootstrap nodes.
@@ -848,7 +848,7 @@ impl Net {
             endpoint,
             lookup,
             lan: OnceLock::new(),
-            mesh: OnceLock::new(),
+            mesh: tokio::sync::OnceCell::new(),
             relays: known,
             bootstrap: Default::default(),
             adopted: Default::default(),
@@ -1032,8 +1032,15 @@ impl Net {
 
     /// Joins the mesh `config` names, keeping its records in `db`.
     pub async fn start_mesh(&self, config: &mesh::MeshConfig, db: &std::path::Path) -> Result<()> {
-        let started = mesh::Mesh::start(self, config, db).await?;
-        ensure!(self.mesh.set(started).is_ok(), "the mesh already started");
+        // Reserve initialization before opening a database or spawning self-owned tasks.
+        let mut started = false;
+        self.mesh
+            .get_or_try_init(|| {
+                started = true;
+                mesh::Mesh::start(self, config, db)
+            })
+            .await?;
+        ensure!(started, "the mesh already started");
         Ok(())
     }
 

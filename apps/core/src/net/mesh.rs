@@ -1906,6 +1906,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_one_mesh_start_opens_a_store_after_a_failed_attempt() -> Result<()> {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.artifacts")
+            .join(format!("mesh-start-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let config = crate::net::NetworkConfig {
+            bind: Some("127.0.0.1:0".parse()?),
+            ..Default::default()
+        };
+        let secret = crate::crypto::LocalIdentity::generate()
+            .secret_key_hex
+            .clone();
+        let net = Net::bind(&secret, &config, 0, vec![]).await?;
+        let mesh = MeshConfig {
+            enabled: true,
+            network: "loopback".into(),
+            ..Default::default()
+        };
+        let (a, b) = (dir.join("a.sqlite3"), dir.join("b.sqlite3"));
+        assert!(net.start_mesh(&mesh, &dir).await.is_err());
+        let (first, second) = tokio::join!(net.start_mesh(&mesh, &a), net.start_mesh(&mesh, &b));
+        assert_ne!(first.is_ok(), second.is_ok());
+        assert_eq!((a.exists(), b.exists()), (first.is_ok(), second.is_ok()));
+        assert!(net.mesh().is_some());
+        net.close().await;
+        drop(net);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelled_exchanges_release_the_last_peer_quota() -> Result<()> {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../.artifacts")
