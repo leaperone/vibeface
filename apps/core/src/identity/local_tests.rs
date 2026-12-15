@@ -41,6 +41,33 @@ fn fixture() -> Result<Fixture> {
     })
 }
 
+#[test]
+fn cached_display_authority_must_match_the_committed_signed_history() -> Result<()> {
+    let f = fixture()?;
+    let state = std::sync::Arc::new(f.store.public_state()?);
+    let node = &state.genesis.first_node.device_id;
+    f.store.authorize_display(&state, &f.network, node)?;
+    assert!(f.store.authorize_display(&state, "other", node).is_err());
+    assert!(
+        f.store
+            .authorize_display(&state, &f.network, &f.admin.device_id()?)
+            .is_err()
+    );
+    let mut changed = (*state).clone();
+    changed.genesis.signature.clear();
+    f.store.connection.execute(
+        "UPDATE networks SET bundle=? WHERE network_id=?",
+        params![serde_json::to_string(&changed)?, f.network],
+    )?;
+    assert!(f.store.authorize_display(&state, &f.network, node).is_err());
+    assert!(
+        f.store
+            .authorize_display(&std::sync::Arc::new(changed), &f.network, node)
+            .is_err()
+    );
+    Ok(())
+}
+
 fn invite(fixture: &Fixture, secret: [u8; 32]) -> Result<String> {
     let mut record = InviteRecord {
         network_id: fixture.network.clone(),

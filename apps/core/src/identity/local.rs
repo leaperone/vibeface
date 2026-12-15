@@ -186,6 +186,25 @@ impl Store {
         Ok(state)
     }
 
+    /// Only reuse a verified projection when the read transaction sees the same signed history.
+    pub(crate) fn authorize_display(
+        &self,
+        authority: &std::sync::Arc<NetworkState>,
+        network: &str,
+        local: &str,
+    ) -> Result<()> {
+        ensure!(
+            load_state(&self.connection)? == **authority,
+            "membership changed while reading the snapshot"
+        );
+        ensure!(
+            authority.genesis.network_id == network,
+            "wrong personal network"
+        );
+        crate::store::project_arc_cached(authority)?.node(local)?;
+        Ok(())
+    }
+
     pub fn recovery_since_ms(&self, recovery_key: &str) -> Result<Option<i64>> {
         crate::store::recovery_since_ms(&self.connection, recovery_key)
     }
