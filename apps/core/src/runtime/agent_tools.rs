@@ -333,68 +333,21 @@ impl Runtime {
             Tool::Context => self.agent_context(&access, &scope, &args).await,
             // Dispatches the DAG does not name yet are listed too, so none is sent twice.
             Tool::WorkStatus => {
-                let (works, dispatches) = {
-                    let access = access.clone();
-                    let network = network.to_owned();
-                    let scope = scope.clone();
-                    self.store
-                        .call("agent_tools.work_status", move |store| {
-                            let job = access
-                                .invocation()
-                                .map(|manager| {
-                                    store
-                                        .scheduler_job(&scope, manager.trigger())?
-                                        .context("this turn is not running here")
-                                })
-                                .transpose()?;
-                            let works = store
-                                .works(&network, &scope)?
-                                .into_iter()
-                                .filter_map(|work| {
-                                    match job
-                                        .as_ref()
-                                        .map(|job| {
-                                            store.scheduler_work_in_scope(
-                                                &network,
-                                                job,
-                                                &work.work_id,
-                                            )
-                                        })
-                                        .transpose()
-                                    {
-                                        Ok(Some(false)) => None,
-                                        Ok(_) => Some(Ok(work)),
-                                        Err(error) => Some(Err(error)),
-                                    }
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            let dispatches = store
-                                .undelivered_dispatches(&network, &scope)?
-                                .into_iter()
-                                .filter_map(|dispatch| {
-                                    match job
-                                        .as_ref()
-                                        .map(|job| {
-                                            store.scheduler_work_in_scope(
-                                                &network,
-                                                job,
-                                                &dispatch.spec.work_id,
-                                            )
-                                        })
-                                        .transpose()
-                                    {
-                                        Ok(Some(false)) => None,
-                                        Ok(_) => Some(Ok(dispatch)),
-                                        Err(error) => Some(Err(error)),
-                                    }
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-
-                            Ok((works, dispatches))
-                        })
-                        .await?
-                };
-                return work_status(&works, &dispatches, &args);
+                let network = network.to_owned();
+                return self
+                    .store
+                    .call("agent_tools.work_status", move |store| {
+                        let job = access
+                            .invocation()
+                            .map(|manager| {
+                                store
+                                    .scheduler_job(&scope, manager.trigger())?
+                                    .context("this turn is not running here")
+                            })
+                            .transpose()?;
+                        work_status(store, &network, &scope, job.as_ref(), &args)
+                    })
+                    .await;
             }
             Tool::CallLookup => {
                 return self
@@ -2182,9 +2135,8 @@ impl Runtime {
             store.scheduler_work_trigger(&network, &local, &job)?;
         let id = WorkSpec::id(&scope, &work_trigger, &call_ref);
         if let Some(work) = store
-            .works(&network, &scope)?
-            .into_iter()
-            .find(|work| work.work_id == id)
+            .work(&network, &id)?
+            .filter(|work| work.conversation_id == scope)
         {
             let execution = if work.target_node == local {
                 store.work_record(&id)?.filter(|record| record.conversation == scope)
@@ -2192,7 +2144,10 @@ impl Runtime {
             } else { None }.unwrap_or_else(|| projection_execution(&work));
             return Ok(execution.with(Approval::Unknown).result(json!(work)));
         }
-        if let Some(dispatch) = store.dispatch(&id)? {
+        if let Some(dispatch) = store
+            .dispatch(&id)?
+            .filter(|dispatch| dispatch.spec.conversation == scope)
+        {
             return Ok(dispatch_outcome(&dispatch));
         }
         if let Some(change) =
@@ -2370,15 +2325,18 @@ impl Runtime {
             let thread = match &spec.continues {
                 None => thread,
                 Some(original) => {
-                    let arg0 = (network).to_owned();
-                    let arg1 = (scope).to_owned();
+                    let network = network.to_owned();
+                    let scope = scope.to_owned();
+                    let original = original.to_owned();
                     self.store
-                        .call("agent_tools.works", move |store| store.works(&arg0, &arg1))
-                        .await
-                }?
-                .into_iter()
-                .find(|work| &work.work_id == original)
-                .and_then(|work| work.thread_id),
+                        .call("agent_tools.work", move |store| {
+                            Ok(store
+                                .work(&network, &original)?
+                                .filter(|work| work.conversation_id == scope)
+                                .and_then(|work| work.thread_id))
+                        })
+                        .await?
+                }
             };
             let mut tracked = self
                 .start_tracked(network, &spec, record, created, thread, args)
@@ -2815,40 +2773,78 @@ pub(crate) fn list_sessions(sessions: &[Value], args: &Value) -> Result<Value> {
         .rev()
         .filter(|row| before.is_none_or(|before| row["rank"].as_str() < Some(before)))
         .collect();
-    let rows: Vec<Value> = older
-        .iter()
-        .map(|row| crate::scheduler::session_row(row))
-        .collect();
-    let (page, more) = page(&rows, 0, args);
+    let mut collector = PageCollector::new(args);
+    for row in &older {
+        if collector
+            .push(|| Ok(crate::scheduler::session_row(row)))?
+            .is_break()
+        {
+            break;
+        }
+    }
+    let (page, more) = collector.finish();
     let next = more.then(|| older[page.len() - 1]["rank"].clone());
     Ok(json!({"sessions":page,"more":more,"next":next}))
 }
 
-/// Up to `limit` rows from `start` within `PAGE_BYTES`, and whether more follow.
-fn page(rows: &[Value], start: usize, args: &Value) -> (Vec<Value>, bool) {
-    let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
-    let mut page = Vec::new();
-    let mut used = 0;
-    for row in rows.iter().skip(start).take(limit) {
-        used += row.to_string().len();
-        if !page.is_empty() && used > PAGE_BYTES {
-            break;
+/// Collects up to `limit` rows within `PAGE_BYTES`, stopping once a further row confirms `more`.
+struct PageCollector {
+    limit: usize,
+    used: usize,
+    rows: Vec<Value>,
+    more: bool,
+}
+
+impl PageCollector {
+    fn new(args: &Value) -> Self {
+        Self {
+            limit: args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize,
+            used: 0,
+            rows: Vec::new(),
+            more: false,
         }
-        page.push(row.clone());
     }
-    let more = start + page.len() < rows.len();
-    (page, more)
+
+    fn push(&mut self, row: impl FnOnce() -> Result<Value>) -> Result<std::ops::ControlFlow<()>> {
+        if self.rows.len() == self.limit {
+            self.more = true;
+            return Ok(std::ops::ControlFlow::Break(()));
+        }
+        let row = row()?;
+        self.used += row.to_string().len();
+        if !self.rows.is_empty() && self.used > PAGE_BYTES {
+            self.more = true;
+            return Ok(std::ops::ControlFlow::Break(()));
+        }
+        self.rows.push(row);
+        Ok(std::ops::ControlFlow::Continue(()))
+    }
+
+    fn finish(self) -> (Vec<Value>, bool) {
+        (self.rows, self.more)
+    }
 }
 
 /// `work_status`: one work by `work_id` in full, or a page of this conversation's works newest
 /// first, after the work `before` names, within `PAGE_BYTES`.
 pub(crate) fn work_status(
-    works: &[crate::model::WorkProjection],
-    dispatches: &[crate::work::Dispatch],
+    store: &crate::store::Store,
+    network: &str,
+    scope: &str,
+    job: Option<&crate::scheduling::SchedulerJob>,
     args: &Value,
 ) -> Result<ToolOutcome> {
+    use crate::store::work::WorkStatusCandidate;
+    let visible = |id: &str| match job {
+        Some(job) => store.scheduler_work_in_scope(network, job, id),
+        None => Ok(true),
+    };
     if let Some(id) = args["work_id"].as_str() {
-        if let Some(work) = works.iter().find(|work| work.work_id == id) {
+        if let Some(work) = store
+            .work(network, id)?
+            .filter(|work| work.conversation_id == scope)
+        {
+            ensure!(visible(id)?, "work not found in this conversation");
             let mut row = json!(work);
             if work.result_text.len() > PAGE_BYTES {
                 row["result_text"] = json!(crate::scheduler::prefix(&work.result_text, PAGE_BYTES));
@@ -2856,30 +2852,37 @@ pub(crate) fn work_status(
             }
             return Ok(Execution::Read.result(row).for_reference(&work.call_ref));
         }
-        let dispatch = dispatches
-            .iter()
-            .find(|dispatch| dispatch.spec.work_id == id)
+        let dispatch = store
+            .dispatch(id)?
+            .filter(|dispatch| dispatch.spec.conversation == scope)
             .context("work not found in this conversation")?;
+        ensure!(visible(id)?, "work not found in this conversation");
         return Ok(Execution::Read
-            .result(dispatch_row(dispatch))
+            .result(dispatch_row(&dispatch))
             .for_reference(&dispatch.spec.call_ref));
     }
-    let rows: Vec<Value> = dispatches
-        .iter()
-        .rev()
-        .map(dispatch_row)
-        .chain(works.iter().rev().map(crate::scheduler::work_row))
-        .collect();
-    let start = match args["before"].as_str() {
-        Some(before) => {
-            rows.iter()
-                .position(|row| row["work_id"] == before)
-                .context("before names no work of this conversation")?
-                + 1
-        }
-        None => 0,
-    };
-    let (page, more) = page(&rows, start, args);
+    let mut collector = PageCollector::new(args);
+    store.for_each_work_status_candidate(
+        network,
+        scope,
+        args["before"].as_str(),
+        visible,
+        |candidate| {
+            collector.push(|| match candidate {
+                WorkStatusCandidate::Dispatch(id) => {
+                    let dispatch = store.dispatch(&id)?.context("work dispatch disappeared")?;
+                    Ok(dispatch_row(&dispatch))
+                }
+                WorkStatusCandidate::Work(id) => {
+                    let work = store
+                        .work(network, &id)?
+                        .context("work projection disappeared")?;
+                    Ok(crate::scheduler::work_row(&work))
+                }
+            })
+        },
+    )?;
+    let (page, more) = collector.finish();
     Ok(Execution::Read.result(json!({"works":page,"more":more})))
 }
 

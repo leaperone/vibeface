@@ -186,6 +186,116 @@ fn memory_bound_workload_measurement() -> Result<()> {
 }
 
 #[test]
+fn inbox_seeks_past_unverified_work_for_each_failure() -> Result<()> {
+    let net = net()?;
+    let mut store = store(&net)?;
+    let local = net.a.device_id()?;
+    let spec = work_spec(&local, "message:seed", "inbox", Provider::Codex);
+    let (_, dispatch) = crate::work::accept(spec, 1);
+    let finish = EventBody::WorkFinished {
+        work_id: "inbox".into(),
+        outcome: WorkOutcome::Failed,
+        result_text: String::new(),
+        failure_reason: None,
+        attestation: None,
+        failure: None,
+    };
+    store.connection.execute(
+        "WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<999)
+         INSERT INTO works(network_id,work_id,conversation_id,target_node,dispatch,dispatch_rank,finish,finish_rank)
+         SELECT ?1,printf('w%04d',i),'c',?2,json_set(?3,'$.work_id',printf('w%04d',i)),printf('%04d',i),
+             json_set(?4,'$.work_id',printf('w%04d',i),'$.outcome',CASE WHEN i<500 THEN 'failed' ELSE 'unverified' END),
+             printf('01:%04d',i) FROM ids",
+        params![net.network,local,serde_json::to_string(&dispatch)?,serde_json::to_string(&finish)?],
+    )?;
+    // Interrupt a quadratic scan regardless of host speed.
+    let mut budget = 200;
+    store.connection.progress_handler(
+        1000,
+        Some(move || {
+            budget -= 1;
+            budget == 0
+        }),
+    )?;
+    let open = store.open_works(&net.network, None)?;
+    assert_eq!(open.len(), 501);
+    assert_eq!(open[0].work_id, "w0499");
+    assert_eq!(open[500].work_id, "w0999");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "manual Node RPC and tool measurements with synthetic work projections"]
+async fn work_history_reads() -> Result<()> {
+    use crate::runtime::{Access, AgentAccess, UserScope, test_support};
+    use serde_json::json;
+
+    let (node, admin, directory) = test_support::node().await?;
+    let result = async {
+        test_support::bot(&node, &admin, "c", "History", &[]).await?;
+        let network = node.network_id().await?;
+        let local = node.identity.device_id()?;
+        let user = Access::User { network_id: network.clone(), scope: UserScope::Network };
+        let reader = AgentAccess::ReadOnly { network_id: network.clone(), conversation_id: "c".into() };
+        for (start, end) in [(0, 20), (20, 4000)] {
+            let network = network.clone();
+            let local = local.clone();
+            node.store.call("work_history_fixture", move |store| {
+                let tx = store.connection.transaction()?;
+                for i in start..end {
+                    let id = format!("work-{i}");
+                    let mut spec = work_spec(&local, "message:seed", &id, Provider::Codex);
+                    spec.work_id = id.clone();
+                    let (_, dispatch) = crate::work::accept(spec, i + 1);
+                    let finish = EventBody::WorkFinished {
+                        work_id: id.clone(),
+                        outcome: WorkOutcome::Completed,
+                        result_text: "r".repeat(8192),
+                        failure_reason: None,
+                        attestation: None,
+                        failure: None,
+                    };
+                    tx.execute("INSERT INTO works(network_id,work_id,conversation_id,target_node,dispatch,dispatch_rank,finish,finish_rank)
+                        VALUES(?,?,'c',?,?,?,?,?)", params![network, id, local,
+                        serde_json::to_string(&dispatch)?, format!("{i:020}:00000000000000000001:{id}"),
+                        (i != 0).then(|| serde_json::to_string(&finish)).transpose()?,
+                        (i != 0).then(|| format!("01:{i:020}:00000000000000000002:{id}"))])?;
+                }
+                tx.commit()?;
+                Ok(())
+            }).await?;
+            for _ in 0..5 {
+                let start = Instant::now();
+                let open = node.rpc(user.clone(), crate::command::business_fixture(json!({"method":"open_works"}))).await?;
+                let inbox = start.elapsed();
+                assert_eq!(open["works"].as_array().context("works")?.len(), 1);
+                assert_eq!(open["works"][0]["work_id"], "work-0");
+                let start = Instant::now();
+                let one = node.tool(reader.clone(), "work_status", json!({"work_id":"work-1"})).await?;
+                let detail = start.elapsed();
+                assert_eq!(one["work_id"], "work-1");
+                assert_eq!(one["result_text"], "r".repeat(8192));
+                let start = Instant::now();
+                let page = node.tool(reader.clone(), "work_status", json!({"limit":10})).await?;
+                let list = start.elapsed();
+                assert_eq!(page["more"], true);
+                let rows = page["works"].as_array().context("page")?;
+                assert_eq!(rows.len(), 10);
+                for (index, row) in rows.iter().enumerate() {
+                    assert_eq!(row["work_id"], format!("work-{}", end - 1 - index as i64));
+                }
+                eprintln!("rows={end} inbox_ns={} detail_ns={} list_ns={}", inbox.as_nanos(), detail.as_nanos(), list.as_nanos());
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    node.shutdown().await;
+    drop(node);
+    std::fs::remove_dir_all(directory)?;
+    result
+}
+
+#[test]
 fn eligible_journal_preserves_the_exact_grace_boundary_and_probe_rules() -> Result<()> {
     let net = net()?;
     let store = store(&net)?;

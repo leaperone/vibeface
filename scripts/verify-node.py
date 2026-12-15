@@ -1700,7 +1700,8 @@ def fixture_codex(arguments):
 
 
 READ_TOOLS = {"nodes", "context", "history_search", "history_read", "work_status", "call_lookup", "read_skill", "recall", "fetch_url", "list_bots", "read_bot", "list_sessions", "workspace_state", "workspace_history", "read_logs", "read_health"}
-WORK_TOOLS = {"dispatch_work", "interrupt_work", "hand_over_session", "propose_provider_config", "apply_provider_config", "workspace_command"}
+TASK_TOOLS = {"plan_tasks", "delegate_task", "task_gate"}
+WORK_TOOLS = TASK_TOOLS | {"dispatch_work", "interrupt_work", "hand_over_session", "propose_provider_config", "apply_provider_config", "workspace_command"}
 WAKE_TOOLS = {"remind", "message_bot"}
 SETTINGS_TOOLS = {"update_profile", "save_skill", "remove_skill", "save_schedule", "remove_schedule", "remember", "forget",
                   "create_bot", "configure_bot", "delete_bot"}
@@ -1821,20 +1822,24 @@ def fixture_manager(run, initial, bot):
         bot.end("failed")
         return
     initial_tools = {"tool_search", "tool_describe", "tool_call", "context", "read_skill", "call_lookup"}
-    # A reply-only task turn is listed reads only; every other turn dispatches without discovery.
-    # The npm acceptance also drives the published baseline, which still finds dispatch_work
-    # through discovery; the Core unit test pins the current catalog.
-    if not reply_only and "dispatch_work" in initial["custom_tools"]:
+    # Only the npm upgrade fixture runs an earlier published Core against this verifier.
+    previous_catalog = (run / "checking-npm-baseline").is_file() and "workspace_state" not in initial["custom_tools"]
+    if not previous_catalog:
+        initial_tools.add("workspace_state")
+        if not reply_only:
+            initial_tools.update(TASK_TOOLS)
+    if not reply_only and (not previous_catalog or "dispatch_work" in initial["custom_tools"]):
         initial_tools.add("dispatch_work")
     require(set(initial["custom_tools"]) == initial_tools
             and len(initial["custom_tools"]) == len(initial_tools),
-            "the provider initially receives exactly discovery, the required history/skill/read-back tools and, "
-            "where the turn may dispatch, dispatch_work")
+            "the provider initially receives exactly the scoped discovery, read and task tools")
     require(set(initial["custom_tool_schemas"]) == initial_tools,
             "every initially exposed tool has exactly one advertised schema")
     require(not (initial_tools & set(context["trigger"].get("unavailable_tools") or [])),
             "the initial entrypoints remain available in every trigger")
     expected_tools = set(READ_TOOLS) if reply_only else READ_TOOLS | WORK_TOOLS
+    if previous_catalog:
+        expected_tools -= TASK_TOOLS
     if tool_kind not in ("agent_task", "workspace_task") and not reply_only:
         expected_tools |= WAKE_TOOLS
     if main_human:
@@ -2416,8 +2421,9 @@ def require_quiet(description, predicate):
 
 
 def bot_checks(run, workspace, a, network, passed, outsider):
+    # The peer directory exposes the first nonempty line as the Bot's specialty.
     definitions = [{"bot_id": "bot-" + label, "conversation_id": "bot-history-" + label,
-                    "name": label.capitalize(), "instructions": "bot-" + label + "-instructions-sentinel",
+                    "name": label.capitalize(), "instructions": label + " specialty\nbot-" + label + "-instructions-sentinel",
                     "project": {"target_node": a.device_id, "cwd": str(workspace)}} for label in ("alpha", "beta")]
     stored = []
     before_calls = len(fixture_records(run))
@@ -2447,8 +2453,9 @@ def bot_checks(run, workspace, a, network, passed, outsider):
 
     first = [send(definition, "bot-message-" + definition["bot_id"]) for definition in definitions]
     for definition, invocation in zip(definitions, first):
-        require(invocation["bot_prompt_markers"] == [definition["instructions"]],
-                "each management prompt receives only its own Bot instructions")
+        require(invocation["bot"]["instructions"] == definition["instructions"]
+                and invocation["bot_prompt_markers"] == [definition["instructions"].splitlines()[1]],
+                "each management prompt receives its own instructions and no other Bot's private lines")
         snapshot = conversation_snapshot(a.client, definition["conversation_id"])
         require(snapshot["bot"] == next(bot for bot in stored if bot["bot_id"] == definition["bot_id"])
                 and [message["message_id"] for message in snapshot["messages"] if message["role"] == "user"]
@@ -2465,7 +2472,7 @@ def bot_checks(run, workspace, a, network, passed, outsider):
             "Bot definitions and their signed identity survive restart")
     resumed = send(definitions[0], "bot-alpha-after-restart")
     require(resumed["resumed"] and resumed["native_session_id"] == first[0]["native_session_id"]
-            and resumed["bot_prompt_markers"] == [definitions[0]["instructions"]],
+            and resumed["bot_prompt_markers"] == [definitions[0]["instructions"].splitlines()[1]],
             "restarted Bot resumes only its own native cache with its original instructions")
     passed("explicit Bot creation retries safely, isolates instructions/history/native caches and restarts without model replay",
            bot_ids=[bot["bot_id"] for bot in stored])
@@ -5148,7 +5155,12 @@ def npm_service_acceptance(options):
             require(release_archive.files(vendor, ("FILES.sha256",)) == expected_files,
                     "every installed baseline vendor byte matches the immutable published package")
             shutil.copy2(vendor / "scripts/install-node-service.sh", cleanup_script)
-            conversation, attachment, digest, messages, invocation_count = create_history("NPM")
+            baseline_marker = run / "checking-npm-baseline"
+            baseline_marker.touch(exist_ok=False)
+            try:
+                conversation, attachment, digest, messages, invocation_count = create_history("NPM")
+            finally:
+                baseline_marker.unlink()
             require(invocation_count == 1, "one controlled fixture call creates the message history")
             update = json.loads(command([binary, "update", "status", "--data-dir", node.directory]).stdout)
             require(update["distribution"] == "npm" and update["automatic"] is False,

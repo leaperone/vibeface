@@ -1257,16 +1257,7 @@ impl Runtime {
         }
         self.store
             .read(operation, move |store| {
-                let committed = store.public_state()?;
-                ensure!(
-                    &committed == authority.as_ref(),
-                    "membership changed while reading the snapshot"
-                );
-                ensure!(
-                    committed.genesis.network_id == network,
-                    "wrong personal network"
-                );
-                committed.project()?.node(&local)?;
+                store.authorize_display(&authority, &network, &local)?;
                 if let Some(scope) = scope {
                     ensure!(
                         store.has_conversation(&network, &scope)?,
@@ -1279,33 +1270,31 @@ impl Runtime {
     }
 
     async fn require_scope(&self, access: &Access, scope: &str) -> Result<()> {
-        let state = self.membership_state().await?;
-        ensure!(
-            state.genesis.network_id == access.network_id(),
-            "wrong personal network"
-        );
-        if let Some(allowed) = access.conversation_id() {
-            ensure!(allowed == scope, "outside this tool's conversation");
-        }
-        self.require_local_conversation(access.network_id(), scope)
+        self.require_local_conversation(access.network_id(), scope, access.conversation_id())
             .await
     }
 
     async fn require_conversation(&self, network: &str, scope: &str) -> Result<()> {
-        let state = self.membership_state().await?;
-        ensure!(
-            state.genesis.network_id == network,
-            "wrong personal network"
-        );
-        self.require_local_conversation(network, scope).await
+        self.require_local_conversation(network, scope, None).await
     }
 
-    async fn require_local_conversation(&self, network: &str, scope: &str) -> Result<()> {
+    async fn require_local_conversation(
+        &self,
+        network: &str,
+        scope: &str,
+        allowed: Option<&str>,
+    ) -> Result<()> {
+        let in_scope = allowed.is_none_or(|id| id == scope);
         let network = network.to_owned();
         let scope = scope.to_owned();
         let local = self.identity.device_id()?;
         self.store
             .call("require_scope", move |store| {
+                let installed = store
+                    .network()?
+                    .context("personal network is not installed")?;
+                ensure!(installed == network, "wrong personal network");
+                ensure!(in_scope, "outside this tool's conversation");
                 store.authorize_node(&network, &local)?;
                 ensure!(
                     store.has_conversation(&network, &scope)?,
@@ -1386,7 +1375,7 @@ impl Runtime {
                 current.genesis.network_id == network,
                 "wrong personal network"
             );
-            current.project()?.node(&node_id)?;
+            crate::store::project_arc_cached(&current)?.node(&node_id)?;
         } else {
             let current = self.membership_state().await?;
             ensure!(

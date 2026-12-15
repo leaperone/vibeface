@@ -436,47 +436,36 @@ impl CursorExecutor {
             );
             return Ok(owner);
         }
-        let projections = {
+        let (root, cwd) = if let Some(previous) = work.continues.clone() {
             let network = network.to_owned();
-            let conversation = work.conversation.to_owned();
+            let conversation = work.conversation.clone();
             node.store
-                .call("cursor.works", move |store| {
-                    store.works(&network, &conversation)
+                .call("cursor.lineage", move |store| {
+                    let mut id = previous;
+                    let mut seen = HashSet::new();
+                    loop {
+                        ensure!(
+                            seen.insert(id.clone()),
+                            "Cursor continuation lineage contains a cycle"
+                        );
+                        let projection = store
+                            .work(&network, &id)?
+                            .filter(|work| work.conversation_id == conversation)
+                            .context("continued Cursor work is not on this device")?;
+                        match projection.continues {
+                            Some(next) => id = next,
+                            None => return Ok((id, projection.cwd)),
+                        }
+                    }
                 })
-                .await
-        }?;
-        let by_id: HashMap<_, _> = projections
-            .into_iter()
-            .map(|projection| (projection.work_id.clone(), projection))
-            .collect();
-        let mut root = work.work_id.clone();
-        let mut next = work.continues.clone();
-        let mut seen = HashSet::new();
-        while let Some(previous) = next {
-            ensure!(
-                seen.insert(previous.clone()),
-                "Cursor continuation lineage contains a cycle"
-            );
-            let projection = by_id
-                .get(&previous)
-                .context("continued Cursor work is not on this device")?;
-            root = projection.work_id.clone();
-            next = projection.continues.clone();
-        }
+                .await?
+        } else {
+            (work.work_id.clone(), work.cwd.clone())
+        };
         let workspace = self
             .owner_for_work(&root)
-            .ok()
             .map(|owner| owner.workspace)
-            .or_else(|| {
-                if root == work.work_id {
-                    Some(PathBuf::from(&work.cwd))
-                } else {
-                    by_id
-                        .get(&root)
-                        .map(|projection| PathBuf::from(&projection.cwd))
-                }
-            })
-            .context("Cursor task workspace is not available")?;
+            .unwrap_or_else(|_| PathBuf::from(cwd));
         Ok(WorkOwner {
             network: network.into(),
             conversation: work.conversation.clone(),

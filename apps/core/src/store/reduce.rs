@@ -578,19 +578,6 @@ fn remove_schedule(
     Ok(())
 }
 
-type WorkRow = (
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    String,
-    Option<String>,
-);
-
 pub(crate) fn works_from(
     connection: &Connection,
     network: &str,
@@ -656,27 +643,28 @@ pub(crate) fn open_works_from(
     // or its own report turn's reply. The dispatching turn's reply can land after the failure
     // without having seen it, so a later rank alone does not count.
     // Separate statements so a scoped call can use the conversation index.
-    let (only, only_w) = if scope.is_some() {
-        ("conversation_id=?2", "w.conversation_id=?2")
+    let only = if scope.is_some() {
+        "w.conversation_id=?2"
     } else {
-        ("?2 IS NULL", "?2 IS NULL")
+        "?2 IS NULL"
     };
     let works = works_query(
         connection,
-        &format!("FROM works w LEFT JOIN (SELECT conversation_id, max(dispatch_rank) AS newest FROM works
-            WHERE network_id=?1 AND {only} AND dispatch IS NOT NULL
-            AND finish IS NOT NULL AND json_extract(finish,'$.outcome')<>'unverified'
-            GROUP BY conversation_id) ended ON ended.conversation_id=w.conversation_id
-         WHERE w.network_id=?1 AND {only_w} AND (
-            w.finish IS NULL OR json_extract(w.finish,'$.outcome')='unverified'
-            OR json_extract(w.finish,'$.outcome') IN ('failed','rejected') AND w.dispatch_rank=ended.newest
-            AND NOT EXISTS(SELECT 1 FROM notification_acks a WHERE a.network_id=w.network_id
-                AND a.notification_id=w.work_id AND a.client_id=?3)
-            AND NOT EXISTS(SELECT 1 FROM messages r JOIN messages u ON u.network_id=r.network_id
-                AND u.conversation_id=r.conversation_id AND u.message_id=r.in_reply_to
-                WHERE r.network_id=w.network_id AND r.conversation_id=w.conversation_id
-                AND r.role='assistant' AND r.status='completed' AND u.role='user'
-                AND u.rank>substr(w.finish_rank,3)))"),
+        &format!("FROM works w
+         WHERE w.network_id=?1 AND {only}
+            AND (w.finish IS NULL OR json_extract(w.finish,'$.outcome') IN ('unverified','failed','rejected'))
+            AND (w.finish IS NULL OR json_extract(w.finish,'$.outcome')='unverified'
+                OR w.dispatch_rank=(SELECT max(dispatch_rank) FROM works
+                    WHERE network_id=?1 AND conversation_id=w.conversation_id
+                    AND dispatch IS NOT NULL AND finish IS NOT NULL
+                    AND json_extract(finish,'$.outcome')<>'unverified')
+                AND NOT EXISTS(SELECT 1 FROM notification_acks a WHERE a.network_id=w.network_id
+                    AND a.notification_id=w.work_id AND a.client_id=?3)
+                AND NOT EXISTS(SELECT 1 FROM messages r JOIN messages u ON u.network_id=r.network_id
+                    AND u.conversation_id=r.conversation_id AND u.message_id=r.in_reply_to
+                    WHERE r.network_id=w.network_id AND r.conversation_id=w.conversation_id
+                    AND r.role='assistant' AND r.status='completed' AND u.role='user'
+                    AND u.rank>substr(w.finish_rank,3)))"),
         params![network, scope, INBOX_CLIENT],
     )?;
     let mut open = Vec::with_capacity(works.len());
@@ -729,39 +717,12 @@ pub(super) fn works_query(
     from: &str,
     params: impl rusqlite::Params,
 ) -> Result<Vec<WorkProjection>> {
-    let mut statement = connection.prepare(&format!(
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT w.work_id,w.conversation_id,w.target_node,w.dispatch,w.progress,w.thread_id,w.turn_id,w.finish,w.dispatch_rank,w.finish_rank {from} AND w.dispatch IS NOT NULL ORDER BY w.conversation_id,w.dispatch_rank"
     ))?;
-    let rows: Vec<WorkRow> = statement
-        .query_map(params, |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut works = Vec::with_capacity(rows.len());
-    for (
-        work_id,
-        conversation_id,
-        target_node,
-        dispatch,
-        progress,
-        thread_id,
-        turn_id,
-        finish,
-        dispatch_rank,
-        finish_rank,
-    ) in rows
-    {
+    let mut rows = statement.query(params)?;
+    let mut works = Vec::new();
+    while let Some(row) = rows.next()? {
         let EventBody::WorkDispatched {
             trigger,
             dispatcher,
@@ -777,38 +738,50 @@ pub(super) fn works_query(
             thread,
             isolation,
             ..
-        } = serde_json::from_str(&dispatch)?
+        } = serde_json::from_str(row.get_ref(3)?.as_str()?)?
         else {
             anyhow::bail!("work dispatch projection is corrupt");
         };
-        let (phase, summary) = match progress.map(|p| serde_json::from_str(&p)).transpose()? {
+        let (phase, summary) = match row
+            .get_ref(4)?
+            .as_str_or_null()?
+            .map(serde_json::from_str)
+            .transpose()?
+        {
             Some(EventBody::WorkProgress { phase, summary, .. }) => (Some(phase), summary),
             _ => (None, String::new()),
         };
-        let (outcome, result_text, failure_reason, failure, reported) =
-            match finish.map(|f| serde_json::from_str(&f)).transpose()? {
-                Some(EventBody::WorkFinished {
-                    outcome,
-                    result_text,
-                    failure_reason,
-                    failure,
-                    attestation,
-                    ..
-                }) => (
-                    Some(outcome),
-                    result_text,
-                    failure_reason,
-                    failure,
-                    attestation.is_none() && outcome != WorkOutcome::Unverified,
-                ),
-                _ => (None, String::new(), None, None, false),
-            };
-        let (dispatched_at_ms, finished_at_ms) =
-            crate::store::work_times(&dispatch_rank, finish_rank.as_deref(), reported);
+        let (outcome, result_text, failure_reason, failure, reported) = match row
+            .get_ref(7)?
+            .as_str_or_null()?
+            .map(serde_json::from_str)
+            .transpose()?
+        {
+            Some(EventBody::WorkFinished {
+                outcome,
+                result_text,
+                failure_reason,
+                failure,
+                attestation,
+                ..
+            }) => (
+                Some(outcome),
+                result_text,
+                failure_reason,
+                failure,
+                attestation.is_none() && outcome != WorkOutcome::Unverified,
+            ),
+            _ => (None, String::new(), None, None, false),
+        };
+        let (dispatched_at_ms, finished_at_ms) = crate::store::work_times(
+            row.get_ref(8)?.as_str()?,
+            row.get_ref(9)?.as_str_or_null()?,
+            reported,
+        );
         works.push(WorkProjection {
-            work_id,
-            conversation_id,
-            target_node,
+            work_id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            target_node: row.get(2)?,
             trigger,
             dispatcher,
             kind,
@@ -824,8 +797,8 @@ pub(super) fn works_query(
             isolation,
             phase,
             summary,
-            thread_id,
-            turn_id,
+            thread_id: row.get(5)?,
+            turn_id: row.get(6)?,
             outcome,
             result_text,
             failure_reason,

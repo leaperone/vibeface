@@ -163,7 +163,14 @@ pub(crate) struct ReplayState {
 #[derive(Clone, Debug)]
 pub(crate) struct ReplayAttempt {
     pub generation: u64,
-    buffer: Arc<Mutex<Vec<Value>>>,
+    buffer: Arc<Mutex<PendingReplay>>,
+}
+
+#[derive(Debug, Default)]
+struct PendingReplay {
+    vector: Vector,
+    notices: Option<Notices>,
+    changed_boot: bool,
 }
 
 #[derive(Debug, Default)]
@@ -186,7 +193,7 @@ impl ReplayState {
         state.reserved = state.reserved.saturating_add(1);
         ReplayAttempt {
             generation: state.reserved,
-            buffer: Arc::new(Mutex::new(Vec::new())),
+            buffer: Arc::default(),
         }
     }
 
@@ -200,11 +207,19 @@ impl ReplayState {
                 payload.get("notices").unwrap_or(&Value::Null),
             );
         } else if state.reserved == attempt.generation {
-            attempt
+            let mut pending = attempt
                 .buffer
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(payload.clone());
+                .unwrap_or_else(|error| error.into_inner());
+            absorb_push(&mut pending.vector, payload);
+            if let Some(notice) = payload.get("notices") {
+                let previous = pending.notices.as_ref();
+                let next = note_notices(previous, notice);
+                pending.changed_boot |= previous
+                    .zip(next.as_ref())
+                    .is_some_and(|(a, b)| a.boot != b.boot);
+                pending.notices = next;
+            }
         }
     }
 
@@ -220,16 +235,22 @@ impl ReplayState {
         // arrives as the Node's own push, so only the missing case raises the flag. Any
         // committed answer replaces a flag left by an earlier, superseded attempt.
         state.resync_pending = matches!(replay, Replay::Missing);
-        let mut buffer = attempt
-            .buffer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for payload in buffer.drain(..) {
-            absorb_push(&mut state.vector, &payload);
-            state.notices = note_notices(
-                state.notices.as_ref(),
-                payload.get("notices").unwrap_or(&Value::Null),
-            );
+        let pending = std::mem::take(
+            &mut *attempt
+                .buffer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        absorb(&mut state.vector, &Value::Object(pending.vector));
+        if let Some(mut notice) = pending.notices {
+            // A different boot in the middle resets even a matching answer's high count.
+            if !pending.changed_boot
+                && let Some(held) = &state.notices
+                && held.boot == notice.boot
+            {
+                notice.n = notice.n.max(held.n);
+            }
+            state.notices = Some(notice);
         }
         true
     }
@@ -410,5 +431,34 @@ mod tests {
         assert!(!state.commit(&first, Replay::None, &json!({"vector":{"a":9}})));
         assert!(state.commit(&second, Replay::None, &json!({"vector":{"a":2}})));
         assert_eq!(state.params(), json!({"vector":{"a":3}}));
+    }
+
+    #[test]
+    fn pending_pushes_keep_only_watermarks_and_preserve_boot_changes() {
+        for boots in [["a", "a", "a"], ["a", "b", "a"], ["b", "b", "b"]] {
+            let state = ReplayState::default();
+            let attempt = state.reserve();
+            let answer = json!({"vector":{"a":4}, "notices":{"boot":"a","n":99}});
+            let mut expected = note_notices(None, &answer["notices"]);
+            let mut push = json!({"author":"a","seq":5,"body":"p".repeat(8192)});
+            for _ in 0..10000 {
+                state.push(&attempt, &push);
+            }
+            for (boot, n) in boots.into_iter().zip([7, 3, 2]) {
+                push["notices"] = json!({"boot":boot,"n":n});
+                expected = note_notices(expected.as_ref(), &push["notices"]);
+                state.push(&attempt, &push);
+            }
+            assert_eq!(attempt.buffer.lock().unwrap().vector.len(), 1);
+            assert!(state.commit(&attempt, Replay::None, &answer));
+            assert!(attempt.buffer.lock().unwrap().vector.is_empty());
+            assert_eq!(
+                state.params(),
+                subscribe_params(
+                    &serde_json::from_value(json!({"a":5})).unwrap(),
+                    expected.as_ref()
+                )
+            );
+        }
     }
 }

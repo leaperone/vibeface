@@ -354,13 +354,14 @@ fn work_status_pages_newest_first_within_a_byte_cap() -> Result<()> {
         };
         store.accept_work_fixture(&net.a, &net.network, spec, 10 + i)?;
     }
-    let works = store.works(&net.network, "c")?;
     let mut seen = Vec::new();
     let mut before: Option<String> = None;
     loop {
         let page = crate::runtime::agent_tools::work_status(
-            &works,
-            &[],
+            &store,
+            &net.network,
+            "c",
+            None,
             &json!({"before":before,"limit":50}),
         )?
         .value;
@@ -377,6 +378,127 @@ fn work_status_pages_newest_first_within_a_byte_cap() -> Result<()> {
     }
     let expected: Vec<Value> = (0..30).rev().map(|i| json!(format!("w{i:02}"))).collect();
     assert_eq!(seen, expected, "every work once, newest first");
+    Ok(())
+}
+
+#[test]
+fn work_status_rejects_unknown_foreign_and_out_of_scope_ids_and_cursors() -> Result<()> {
+    use crate::scheduling::task_trigger;
+    use crate::work::{Dispatch, DispatchState, RequestedWorkKind, WorkRequest};
+
+    let net = net()?;
+    let (mut store, _) = bot_with_message(&net)?;
+    second_bot(&mut store, &net, "Other")?;
+    let local = net.a.device_id()?;
+    let main_trigger = message_trigger("m1");
+
+    let mut w_main = work_spec(&local, &main_trigger, "main-call", Provider::Codex);
+    w_main.work_id = "w-main".into();
+    store.accept_work_fixture(&net.a, &net.network, w_main, 10)?;
+
+    let mut w_task = work_spec(&local, &main_trigger, "task-call", Provider::Codex);
+    w_task.work_id = "w-task".into();
+    w_task.kind = WorkKind::Task;
+    store.accept_work_fixture(&net.a, &net.network, w_task, 11)?;
+
+    let child_trigger = task_trigger("w-task");
+    let mut w_child = work_spec(&local, &child_trigger, "child-call", Provider::Codex);
+    w_child.work_id = "w-child".into();
+    store.accept_work_fixture(&net.a, &net.network, w_child, 12)?;
+    store.append_event(
+        &net.a,
+        &net.network,
+        "c",
+        EventBody::WorkFinished {
+            work_id: "w-child".into(),
+            outcome: WorkOutcome::Completed,
+            result_text: "x".repeat(40_000),
+            failure_reason: None,
+            attestation: None,
+            failure: None,
+        },
+        vec![],
+        13,
+    )?;
+
+    let mut w_other = work_spec(&local, &main_trigger, "other-call", Provider::Codex);
+    w_other.work_id = "w-other".into();
+    w_other.conversation = "d".into();
+    store.accept_work_fixture(&net.a, &net.network, w_other, 14)?;
+
+    let dispatch = |id: &str, conversation: &str, trigger: &str, call_ref: &str| Dispatch {
+        spec: WorkRequest {
+            work_id: id.into(),
+            conversation: conversation.into(),
+            trigger: trigger.into(),
+            target: local.clone(),
+            dispatcher: local.clone(),
+            call_ref: call_ref.into(),
+            kind: RequestedWorkKind::Task,
+            model: None,
+            cwd: "/tmp".into(),
+            title: "t".into(),
+            prompt: "p".into(),
+            continues: None,
+            parent: None,
+            thread: None,
+        },
+        state: DispatchState::Pending,
+    };
+    store.save_dispatch(&dispatch("d-main", "c", &main_trigger, "d-main-call"))?;
+    store.save_dispatch(&dispatch("d-child", "c", &child_trigger, "d-child-call"))?;
+    // Already delivered in `works`: DAG projection takes precedence and is not duplicated.
+    store.save_dispatch(&dispatch("w-main", "c", &main_trigger, "main-call"))?;
+    store.save_dispatch(&dispatch("d-other", "d", &main_trigger, "d-other-call"))?;
+
+    let foreign_network = net.b.fixture_network_id()?;
+    let task_job = store
+        .scheduler_job("c", &child_trigger)?
+        .context("task job admitted for WorkKind::Task")?;
+
+    let status = |network: &str, job, args: Value| {
+        crate::runtime::agent_tools::work_status(&store, network, "c", job, &args)
+            .map(|result| result.into_response("work_status", &args))
+    };
+    for (network, job, id) in [
+        (&net.network, None, "missing"),
+        (&net.network, None, "w-other"),
+        (&net.network, None, "d-other"),
+        (&foreign_network, None, "w-child"),
+        (&net.network, Some(&task_job), "w-main"),
+        (&net.network, Some(&task_job), "d-main"),
+    ] {
+        assert!(status(network, job, json!({"work_id":id})).is_err());
+        assert!(status(network, job, json!({"before":id})).is_err());
+    }
+    let page = |job, args| status(&net.network, job, args);
+    let all = page(None, json!({}))?;
+    assert_eq!(all["more"], false);
+    assert_eq!(
+        listed(&all, "/works", "work_id"),
+        ["d-main", "d-child", "w-child", "w-task", "w-main"].map(Value::from)
+    );
+    let mid = page(None, json!({"before":"d-main","limit":2}))?;
+    assert_eq!(mid["more"], true);
+    assert_eq!(
+        listed(&mid, "/works", "work_id"),
+        [json!("d-child"), json!("w-child")]
+    );
+    let tail = page(None, json!({"before":"w-child","limit":2}))?;
+    assert_eq!(tail["more"], false);
+    assert_eq!(
+        listed(&tail, "/works", "work_id"),
+        [json!("w-task"), json!("w-main")]
+    );
+    let scoped = page(Some(&task_job), json!({"before":"d-child","limit":1}))?;
+    assert_eq!(scoped["more"], true);
+    assert_eq!(listed(&scoped, "/works", "work_id"), [json!("w-child")]);
+    let child = page(Some(&task_job), json!({"work_id":"w-child"}))?;
+    assert_eq!(child["result_truncated"], true);
+    assert_eq!(child["call_record"]["call_ref"], "child-call");
+    let pending = page(Some(&task_job), json!({"work_id":"d-child"}))?;
+    assert_eq!(pending["state"], "dispatch_waiting");
+    assert_eq!(pending["call_record"]["call_ref"], "d-child-call");
     Ok(())
 }
 
