@@ -609,11 +609,9 @@ impl Mesh {
             .address_lookup()?
             .add(Lookup(Arc::downgrade(&mesh)));
         let candidates = mesh.candidates(bootstrap);
-        let (sender, receiver) = mesh
-            .gossip
-            .subscribe(topic(&mesh.network), candidates)
-            .await?
-            .split();
+        // The first send to a fresh local channel must not yield after installing the lookups.
+        let subscription = mesh.gossip.subscribe(topic(&mesh.network), candidates);
+        let (sender, receiver) = tokio::task::unconstrained(subscription).await?.split();
         let _ = mesh.sender.set(sender);
         let tasks = [
             tokio::spawn(mesh.clone().events(receiver)),
