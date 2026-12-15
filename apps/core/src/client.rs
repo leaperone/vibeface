@@ -662,9 +662,7 @@ const JOIN_MAX_PEER_STREAMS: usize = 4;
 
 pub(crate) struct JoinLimits {
     open: Arc<tokio::sync::Semaphore>,
-    peers: std::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
-    >,
+    peers: net::PeerQuotas<JOIN_MAX_PEER_STREAMS>,
 }
 
 impl Default for JoinLimits {
@@ -676,26 +674,15 @@ impl Default for JoinLimits {
     }
 }
 
-impl JoinLimits {
-    fn for_peer(&self, remote: &str) -> net::StreamLimit {
-        let mut peers = self.peers.lock().expect("join stream limits");
-        peers.retain(|_, limit| limit.strong_count() > 0);
-        let peer = peers
-            .get(remote)
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap_or_else(|| {
-                let limit = Arc::new(tokio::sync::Semaphore::new(JOIN_MAX_PEER_STREAMS));
-                peers.insert(remote.into(), Arc::downgrade(&limit));
-                limit
-            });
-        (self.open.clone(), peer, JOIN_STREAM_TIMEOUT)
-    }
-}
-
 /// `vibeface/join/1` admits join_check, join, join_status and join_withdraw.
 /// QUIC proves the caller's key, so the session's device is the connection's remote ID.
 pub async fn serve_join(node: Arc<Runtime>, connection: Connection, remote: String) -> Result<()> {
-    let limit = node.join_limits.for_peer(&remote);
+    let peer = node.join_limits.peers.for_peer(connection.remote_id());
+    let limit = (
+        node.join_limits.open.clone(),
+        peer.slots.clone(),
+        JOIN_STREAM_TIMEOUT,
+    );
     net::serve_streams_within(
         connection,
         Some(limit),

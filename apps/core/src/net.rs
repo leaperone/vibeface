@@ -14,7 +14,7 @@ use iroh::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -740,7 +740,7 @@ pub struct Net {
     pub endpoint: Endpoint,
     lookup: MemoryLookup,
     lan: OnceLock<lan::Lan>,
-    mesh: OnceLock<Arc<mesh::Mesh>>,
+    mesh: tokio::sync::OnceCell<Arc<mesh::Mesh>>,
     /// Relays configured, run here or by member Nodes, which stay in the relay map.
     relays: Arc<tokio::sync::Mutex<RelaySet>>,
     /// The bootstrap nodes' relays, which stay in the relay map while they are bootstrap nodes.
@@ -848,7 +848,7 @@ impl Net {
             endpoint,
             lookup,
             lan: OnceLock::new(),
-            mesh: OnceLock::new(),
+            mesh: tokio::sync::OnceCell::new(),
             relays: known,
             bootstrap: Default::default(),
             adopted: Default::default(),
@@ -1032,8 +1032,15 @@ impl Net {
 
     /// Joins the mesh `config` names, keeping its records in `db`.
     pub async fn start_mesh(&self, config: &mesh::MeshConfig, db: &std::path::Path) -> Result<()> {
-        let started = mesh::Mesh::start(self, config, db).await?;
-        ensure!(self.mesh.set(started).is_ok(), "the mesh already started");
+        // Reserve initialization before opening a database or spawning self-owned tasks.
+        let mut started = false;
+        self.mesh
+            .get_or_try_init(|| {
+                started = true;
+                mesh::Mesh::start(self, config, db)
+            })
+            .await?;
+        ensure!(started, "the mesh already started");
         Ok(())
     }
 
@@ -1542,6 +1549,47 @@ where
     serve_streams_within(connection, None, MAX_FRAME, handle).await
 }
 
+type PeerEntries = Arc<Mutex<BTreeMap<EndpointId, Weak<PeerQuota>>>>;
+
+#[derive(Default)]
+pub(crate) struct PeerQuotas<const PER_PEER: usize>(PeerEntries);
+
+/// Keep this guard for the whole connection, including all outstanding stream replies.
+pub(crate) struct PeerQuota {
+    remote: EndpointId,
+    entries: PeerEntries,
+    pub(crate) slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl<const PER_PEER: usize> PeerQuotas<PER_PEER> {
+    pub(crate) fn for_peer(&self, remote: EndpointId) -> Arc<PeerQuota> {
+        let mut entries = self.0.lock().expect("peer quotas");
+        if let Some(peer) = entries.get(&remote).and_then(Weak::upgrade) {
+            return peer;
+        }
+        let peer = Arc::new(PeerQuota {
+            remote,
+            entries: self.0.clone(),
+            slots: Arc::new(tokio::sync::Semaphore::new(PER_PEER)),
+        });
+        entries.insert(remote, Arc::downgrade(&peer));
+        peer
+    }
+}
+
+impl Drop for PeerQuota {
+    fn drop(&mut self) {
+        let mut entries = self.entries.lock().expect("peer quotas");
+        // A reconnect may have replaced this entry before the last guard took the lock.
+        if entries
+            .get(&self.remote)
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+        {
+            entries.remove(&self.remote);
+        }
+    }
+}
+
 /// Bounds a protocol anyone may call: at most the first semaphore's permits of streams are
 /// answered at once across every connection sharing it, the second's from the one remote, each
 /// within the duration; a stream past any is closed unanswered.
@@ -1570,8 +1618,8 @@ pub async fn serve_streams_within<T, F, Fut>(
                 let Ok((mut send, mut recv)) = stream else { break };
                 let (permit, within) = match &limit {
                     Some((open, remote, within)) => match (
-                        remote.clone().try_acquire_owned(),
-                        open.clone().try_acquire_owned(),
+                        remote.try_acquire(),
+                        open.try_acquire(),
                     ) {
                         (Ok(remote), Ok(open)) => (Some((remote, open)), Some(*within)),
                         _ => continue,
@@ -1810,6 +1858,33 @@ pub fn client_address(ip: IpAddr) -> IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnects_share_only_the_current_peer_quota() {
+        let peers = PeerQuotas::<1>::default();
+        let remote = SecretKey::from_bytes(&[1; 32]).public();
+        let other = SecretKey::from_bytes(&[2; 32]).public();
+        let first = peers.for_peer(remote);
+        let permit = first.slots.try_acquire().unwrap();
+        assert!(peers.for_peer(remote).slots.try_acquire().is_err());
+        assert!(peers.for_peer(other).slots.try_acquire().is_ok());
+        assert!(
+            PeerQuotas::<1>::default()
+                .for_peer(remote)
+                .slots
+                .try_acquire()
+                .is_ok()
+        );
+        drop(permit);
+
+        // Simulate a reconnect replacing a dead weak entry before its destructor runs.
+        peers.0.lock().unwrap().remove(&remote);
+        let next = peers.for_peer(remote);
+        drop(first);
+        assert!(Arc::ptr_eq(&next, &peers.for_peer(remote)));
+        drop(next);
+        assert!(peers.0.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn relay_settings_are_validated() {

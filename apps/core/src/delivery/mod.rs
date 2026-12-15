@@ -18,7 +18,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
@@ -190,7 +189,7 @@ pub struct Delivery {
     pub(crate) wallet: Mutex<wallet::Wallet>,
     proofs: proof::ProofRunner,
     service_slots: tokio::sync::Semaphore,
-    peer_slots: Mutex<HashMap<String, Weak<tokio::sync::Semaphore>>>,
+    peer_slots: crate::net::PeerQuotas<2>,
     operations: tokio::sync::Mutex<()>,
     provider_operations: tokio::sync::Mutex<()>,
     publication_operations: tokio::sync::Mutex<()>,
@@ -224,7 +223,7 @@ impl Delivery {
             wallet: Mutex::new(wallet),
             proofs: Default::default(),
             service_slots: tokio::sync::Semaphore::new(16),
-            peer_slots: Mutex::new(HashMap::new()),
+            peer_slots: Default::default(),
             operations: tokio::sync::Mutex::new(()),
             provider_operations: tokio::sync::Mutex::new(()),
             publication_operations: tokio::sync::Mutex::new(()),
