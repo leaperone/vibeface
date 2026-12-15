@@ -71,6 +71,7 @@ static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 pub struct Store {
     pub(crate) connection: Connection,
     pub(crate) store_id: u64,
+    dispatch_changes: Option<Arc<std::sync::atomic::AtomicI64>>,
     synced_dispatches: std::cell::RefCell<Option<work::SyncedDispatches>>,
     blob_dir: PathBuf,
     process_lock: Option<Arc<std::fs::File>>,
@@ -87,13 +88,11 @@ impl Store {
         let schema_version: i64 =
             self.connection
                 .pragma_query_value(None, "schema_version", |row| row.get(0))?;
-        let mut stmt = self.connection.prepare_cached("SELECT total_changes()")?;
-        let total_changes: i64 = stmt.query_row([], |row| row.get(0))?;
         Ok(Some((
             self.store_id,
             data_version,
             schema_version,
-            total_changes,
+            self.connection.total_changes() as i64,
         )))
     }
 }
@@ -347,6 +346,7 @@ impl Store {
         let store = Self {
             connection,
             store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            dispatch_changes: None,
             synced_dispatches: Default::default(),
             blob_dir: blob_dir_for(path),
             process_lock: None,
@@ -391,6 +391,7 @@ impl Store {
         Ok(Self {
             connection,
             store_id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            dispatch_changes: None,
             synced_dispatches: Default::default(),
             blob_dir: blob_dir_for(path),
             process_lock: None,

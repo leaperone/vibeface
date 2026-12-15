@@ -347,11 +347,27 @@ impl StoreActor {
         let worker_publication = publication.clone();
         self.writer
             .call("initialize_membership_snapshot", move |store| {
+                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                // SQLITE_IGNORE on DELETE still deletes rows, but prevents a table clear
+                // from bypassing the update hook.
+                store
+                    .connection
+                    .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                        AuthAction::Delete {
+                            table_name: "works" | "work_dispatches",
+                        } => Authorization::Ignore,
+                        _ => Authorization::Allow,
+                    }))?;
+                let dispatch_changes = Arc::new(std::sync::atomic::AtomicI64::new(0));
+                let edits = dispatch_changes.clone();
                 let dirty = worker_publication.dirty.clone();
                 let network_dirty = worker_publication.network_dirty.clone();
                 store
                     .connection
                     .update_hook(Some(move |_, _: &str, table: &str, _| {
+                        if matches!(table, "works" | "work_dispatches") {
+                            edits.fetch_add(1, Ordering::Relaxed);
+                        }
                         if table == "log_heads" {
                             log_wakeup.notify_one();
                         }
@@ -362,6 +378,8 @@ impl StoreActor {
                             network_dirty.store(true, Ordering::Release);
                         }
                     }))?;
+                store.synced_dispatches.take();
+                store.dispatch_changes = Some(dispatch_changes);
                 let committed = worker_publication.clone();
                 store.connection.commit_hook(Some(move || {
                     if committed.network_dirty.swap(false, Ordering::AcqRel) {

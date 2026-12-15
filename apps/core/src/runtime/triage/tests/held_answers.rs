@@ -1392,7 +1392,7 @@ async fn held_work_approvals_recheck_current_assignment_and_hold_the_input_lease
                     .answer_permission_lease(attempt.answer().context("control")?)
                     .await?;
                 for id in &group_ids {
-                    assert!(node.work_input_lock(id).await.try_write_owned().is_err(),
+                    assert!(node.work_input_locks.target(id).try_write_owned().is_err(),
                         "the approval lease retains every shared Work input read lock");
                 }
                 drop(leases);
@@ -1404,7 +1404,7 @@ async fn held_work_approvals_recheck_current_assignment_and_hold_the_input_lease
                         store.finish_triage(attempt, &result)
                     }).await
                 }?;
-                let write = node.work_input_lock(&work_id).await.write_owned().await;
+                let write = node.work_input_locks.target(&work_id).write_owned().await;
                 let wake_node = node.clone();
                 let wake = tokio::spawn(async move { wake_node.wake_agent().await });
                 tokio::time::sleep(Duration::from_millis(50)).await;

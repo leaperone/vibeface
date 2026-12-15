@@ -5,7 +5,7 @@ use crate::scheduling::{
     JobOutcome, JobState, PendingCheck, SchedulerJob, SessionKey, SteerOutcome, SteerTarget,
 };
 use executor::{SteerAck, SteerTrace};
-use futures_util::FutureExt;
+use futures_util::{FutureExt, future::Either};
 use vibeface_bridge::failure::{ExecFailure, FailureKind};
 
 fn job_value(job: &SchedulerJob, checks: &[PendingCheck]) -> Result<Value> {
@@ -1436,11 +1436,15 @@ impl Runtime {
                 quoted: candidate.quoted,
             };
             let _lease = if candidate.into.attempt_id.starts_with("work:") {
-                self.work_input_lease(network, &candidate.conversation_id, &candidate.into)
-                    .await?
+                Either::Right(
+                    self.work_input_lease(network, &candidate.conversation_id, &candidate.into)
+                        .await?,
+                )
             } else {
-                self.manager_input_lease(&candidate.into.attempt_id, candidate.into.provider)
-                    .await?
+                Either::Left(
+                    self.manager_input_lease(&candidate.into.attempt_id, candidate.into.provider)
+                        .await?,
+                )
             };
             if !self
                 .store

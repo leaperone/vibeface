@@ -106,7 +106,7 @@ impl RemovedSyncLimits {
     }
 }
 
-type Targets = Arc<std::sync::Mutex<BTreeMap<Arc<str>, Weak<tokio::sync::Mutex<LockEntry>>>>>;
+type Targets = Arc<std::sync::Mutex<BTreeMap<Arc<str>, Weak<tokio::sync::RwLock<LockEntry>>>>>;
 
 #[derive(Default)]
 pub(super) struct KeyedLocks {
@@ -132,13 +132,18 @@ impl Drop for LockEntry {
 }
 
 impl KeyedLocks {
-    fn target(&self, key: &str) -> Arc<tokio::sync::Mutex<LockEntry>> {
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.targets.lock().expect("keyed locks").len()
+    }
+
+    pub(super) fn target(&self, key: &str) -> Arc<tokio::sync::RwLock<LockEntry>> {
         let mut targets = self.targets.lock().expect("keyed locks");
         if let Some(lock) = targets.get(key).and_then(Weak::upgrade) {
             return lock;
         }
         let key: Arc<str> = key.into();
-        let lock = Arc::new(tokio::sync::Mutex::new(LockEntry {
+        let lock = Arc::new(tokio::sync::RwLock::new(LockEntry {
             key: key.clone(),
             targets: self.targets.clone(),
         }));
@@ -146,12 +151,15 @@ impl KeyedLocks {
         lock
     }
 
-    pub(super) async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<LockEntry> {
-        self.target(key).lock_owned().await
+    pub(super) async fn lock(&self, key: &str) -> tokio::sync::OwnedRwLockWriteGuard<LockEntry> {
+        self.target(key).write_owned().await
     }
 
-    pub(super) fn try_lock(&self, key: &str) -> Option<tokio::sync::OwnedMutexGuard<LockEntry>> {
-        self.target(key).try_lock_owned().ok()
+    pub(super) fn try_lock(
+        &self,
+        key: &str,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<LockEntry>> {
+        self.target(key).try_write_owned().ok()
     }
 }
 
