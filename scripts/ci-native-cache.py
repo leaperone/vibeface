@@ -115,7 +115,12 @@ def seed_owner(artifact, repo_id, workflow):
             or type(run_id) is not int or run_id <= 0):
         return None
     run = api(f"actions/runs/{run_id}")
-    return run if trusted_run(run, repo_id, workflow) and same_origin(artifact, run, repo_id) else None
+    if not trusted_run(run, repo_id, workflow) or not same_origin(artifact, run, repo_id):
+        return None
+    # Reserve a slot while the producer is running, but let the next writer replace a failed seed.
+    if run["status"] == "completed" and run["conclusion"] != "success":
+        return None
+    return run
 
 
 def matching_seed(artifact, run, repo_id, workflow, name):
@@ -298,6 +303,24 @@ def rustc(args):
 
 def self_test():
     from unittest.mock import patch
+
+    run = dict(id=7, head_sha="a"*40, head_branch="main", event="push", workflow_id=2, run_attempt=1,
+               head_repository={"id": 1}, repository={"id": 1}, status="completed", conclusion="failure")
+    artifact = dict(name=SLOTS[0], id=11, size_in_bytes=8, digest="sha256:"+"0"*64, expired=False,
+                    workflow_run=dict(id=7, head_sha=run["head_sha"], head_branch="main",
+                                      repository_id=1, head_repository_id=1))
+    with patch(__name__+".api", return_value=run), patch(__name__+".full_list", return_value=[artifact]):
+        for conclusion in ("failure", "cancelled", "timed_out"):
+            run["conclusion"] = conclusion
+            assert seed_owner(artifact, 1, 2) is None
+            assert available_slot(1, 2) == SLOTS[0]
+        run.update(status="in_progress", conclusion=None)
+        assert seed_owner(artifact, 1, 2) and available_slot(1, 2) is None
+        assert not matching_seed(artifact, run, 1, 2, SLOTS[0])
+        run.update(status="completed", conclusion="success")
+        assert seed_owner(artifact, 1, 2) and matching_seed(artifact, run, 1, 2, SLOTS[0])
+        run["head_repository"] = {"id": 3}
+        assert seed_owner(artifact, 1, 2) is None
 
     workflow = (ROOT/".github/workflows/ci.yml").read_text()
     recipe = compile_recipe(workflow)

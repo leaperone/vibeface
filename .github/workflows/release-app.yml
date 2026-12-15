@@ -80,7 +80,7 @@ jobs:
       app: app
       tag: ${{ needs.identity.outputs.tag }}
       artifact_id: ${{ needs.collect.outputs.artifact_id }}
-    permissions: {contents: write, actions: read}
+    permissions: {contents: write, actions: read, id-token: write, attestations: write}
   deploy:
     needs: [identity, publish-app]
     uses: ./.github/workflows/release-deploy.yml

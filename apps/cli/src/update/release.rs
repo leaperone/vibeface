@@ -1091,6 +1091,8 @@ pub async fn stage(release: &Release, install_root: &Path) -> Result<PathBuf> {
         tokio::task::spawn_blocking(move || unpack(&archive_path, &unpack_root, &expected_name))
             .await??;
     let build = verify_build(&package, release)?;
+    #[cfg(target_os = "macos")]
+    super::macos::verify_programs(&package).await?;
     verify_binary(&package.join(PROGRAMS[0]), &release.version, "vibeface").await?;
     verify_binary(
         &package.join(PROGRAMS[1]),

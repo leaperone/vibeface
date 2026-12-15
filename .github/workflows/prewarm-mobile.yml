@@ -1,0 +1,70 @@
+name: Cache / Mobile release dependencies
+on:
+  push:
+    branches: [main]
+    paths:
+      - pnpm-lock.yaml
+      - apps/mobile/package.json
+      - apps/mobile/plugins/**
+      - packages/secure-native/**
+      - .github/actions/setup-js/action.yml
+      - .github/actions/setup-rust/action.yml
+      - Cargo.lock
+      - scripts/build-mobile-secure.sh
+      - scripts/build-mobile-gradle.sh
+      - .github/workflows/prewarm-mobile.yml
+      - .github/workflows/release-apps.yml
+      - .github/workflows/release-ios.yml
+permissions:
+  contents: read
+concurrency:
+  group: mobile-release-dependencies
+  cancel-in-progress: false
+jobs:
+  build-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/setup-rust
+        with: {targets: 'aarch64-linux-android,x86_64-linux-android'}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with: {shared-key: mobile-android}
+      - uses: ./.github/actions/setup-js
+        with: {pnpm: 'true'}
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6
+      - name: Prepare Android libraries and resolve release dependencies
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64" ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo install cargo-ndk --version 4.1.2 --locked
+          pnpm install --frozen-lockfile
+          scripts/build-mobile-secure.sh android
+          cd apps/mobile
+          npx expo prebuild --platform android --no-install
+          cd android
+          bash "$GITHUB_WORKSPACE/scripts/build-mobile-gradle.sh" :app:checkReleaseAarMetadata --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/setup-rust
+        with: {targets: 'aarch64-apple-ios,aarch64-apple-ios-sim'}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with: {shared-key: mobile-ios}
+      - uses: ./.github/actions/setup-js
+        with: {pnpm: 'true'}
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          key: ios-pods-v1-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/mobile/package.json') }}
+          path: ~/Library/Caches/CocoaPods/Pods
+      - name: Prepare iOS libraries and CocoaPods downloads
+        run: |
+          pnpm install --frozen-lockfile
+          scripts/build-mobile-secure.sh ios
+          cd apps/mobile
+          npx expo prebuild --platform ios --no-install
+          cd ios
+          pod install

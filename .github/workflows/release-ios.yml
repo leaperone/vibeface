@@ -33,9 +33,20 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.source_sha }}', persist-credentials: false}
       - uses: ./.github/actions/hayabuild-cargo-cache
+        id: mac-cache
         with: {name: ios}
       - uses: ./.github/actions/setup-rust
         with: {targets: 'aarch64-apple-ios,aarch64-apple-ios-sim'}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: steps.mac-cache.outputs.enabled != 'true'
+        with:
+          shared-key: mobile-ios
+          save-if: 'false'
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        if: steps.mac-cache.outputs.enabled != 'true'
+        with:
+          key: ios-pods-v1-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/mobile/package.json') }}
+          path: ~/Library/Caches/CocoaPods/Pods
       - uses: ./.github/actions/setup-js
         with: {pnpm: 'true'}
       - name: Verify requested release identity

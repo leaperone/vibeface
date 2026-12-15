@@ -21,6 +21,8 @@ def resolve_entry(app, environ=None):
         release_format.require(tag and env['GITHUB_REF'] == 'refs/tags/' + tag, 'publication requires exact tag ref')
     result = release_publisher.plan(app, tag or None, require_main=publish, publishing=publish)
     release_format.require(result['source_commit'] == env['GITHUB_SHA'], 'build source differs from workflow commit')
+    if publish and app == 'mobile':
+        release_format.require(env.get('ANDROID_SIGNING_CONFIGURED') == 'true', 'Mobile publication requires Android release signing')
     if result['channel'] == 'stable':
         if app in ('core', 'cli', 'desktop'):
             release_format.require(env.get('WINDOWS_SIGNING_CONFIGURED') == 'true', 'stable native release requires Windows signing')
@@ -50,6 +52,15 @@ def self_test():
         env = dict(RELEASE_TAG=context['tag'], PUBLISH='true', GITHUB_REPOSITORY=release_format.GITHUB_REPO,
                    GITHUB_REF='refs/tags/'+context['tag'], GITHUB_SHA=source)
         with patch.object(release_publisher, 'plan', return_value=context.copy()):
+            if app == 'mobile':
+                assert not resolve_entry(app, env | {'PUBLISH': 'false'})['publish']
+                try:
+                    resolve_entry(app, env)
+                except ValueError as error:
+                    assert 'Android release signing' in str(error)
+                else:
+                    raise AssertionError('unsigned Android publication accepted')
+                env['ANDROID_SIGNING_CONFIGURED'] = 'true'
             assert resolve_entry(app, env)['publish'] is True
             for change in ({'GITHUB_REPOSITORY':'fork/repo'}, {'GITHUB_REF':'refs/heads/main'}, {'PUBLISH':'yes'}, {'GITHUB_SHA':'b'*40}):
                 try:

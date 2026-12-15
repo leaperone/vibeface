@@ -13,6 +13,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from zoneinfo import ZoneInfo
@@ -29,7 +30,7 @@ INPUTS = {
     'app': ('apps/app/*', 'packages/client/*', 'packages/theme/*', 'crates/secure/*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain*', 'pnpm*', 'package.json', 'scripts/build-web*', 'scripts/check-web.sh', 'scripts/build-inputs.py'),
     'cli': ('apps/cli/*', 'crates/control/*', 'crates/client/*', 'crates/bridge/*', 'crates/native-transport/*', 'crates/secure/*', 'crates/protocol/*', 'Cargo.toml', 'Cargo.lock', '.cargo/*', 'rust-toolchain*', 'install.sh', 'scripts/install*', 'scripts/package-*', 'scripts/offline-docs*', 'packages/docs/*', 'scripts/release-contract.mjs', 'scripts/release-metadata.mjs', 'scripts/fixtures/release-contract.json', 'scripts/windows-signing.mjs', 'scripts/private-control.mjs'),
     'desktop': ('apps/desktop/*', 'crates/client/*', 'crates/native-transport/*', 'crates/secure/*', 'crates/bridge/*', 'crates/control/*', 'crates/protocol/*', 'Cargo.toml', 'Cargo.lock', '.cargo/*', 'scripts/build-desktop.mjs', 'scripts/verify-desktop.mjs', 'scripts/release-contract.mjs', 'scripts/release-metadata.mjs', 'scripts/fixtures/release-contract.json', 'scripts/sealed-runtime.mjs', 'scripts/private-control.mjs', 'scripts/zip-directory.py', 'scripts/windows-signing.mjs', 'scripts/import-mac-identity.sh', '.github/actions/native-desktop/*'),
-    'mobile': ('apps/mobile/*', 'packages/client/*', 'packages/theme/*', 'packages/secure-native/*', 'crates/secure/*', 'crates/secure-ffi/*', 'crates/native-transport/*', 'crates/protocol/*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain*', 'pnpm*', 'package.json', 'scripts/build-mobile*', 'scripts/build-ios*', 'scripts/verify-ios*', 'scripts/ios_device.py', 'scripts/ios_signing.py', '.github/workflows/release-apps.yml', '.github/workflows/release-ios.yml'),
+    'mobile': ('apps/mobile/*', 'packages/client/*', 'packages/theme/*', 'packages/secure-native/*', 'crates/secure/*', 'crates/secure-ffi/*', 'crates/native-transport/*', 'crates/protocol/*', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain*', 'pnpm*', 'package.json', 'scripts/build-mobile*', 'scripts/build-ios*', 'scripts/verify-ios*', 'scripts/ios_device.py', 'scripts/ios_signing.py', 'scripts/android_signing.py', '.github/workflows/release-apps.yml', '.github/workflows/release-ios.yml'),
     'www': ('apps/www/*', 'packages/docs/*', 'packages/theme/*', 'pnpm*', 'package.json'),
 }
 COMMON = ('scripts/release_component_identity.py', 'scripts/release_format.py', 'scripts/release_context.py', 'scripts/release_source.py', 'scripts/release_archive.py', 'scripts/release_inventory.py', 'scripts/release_github.py', 'scripts/release_publisher.py', 'scripts/release_assembly.py', 'scripts/release.py', 'scripts/release-entry.py', '.github/workflows/release-collect.yml', '.github/workflows/release-publish.yml', '.github/actions/setup-js/action.yml')
@@ -42,6 +43,8 @@ def input_digest(app, source, root=None):
         patterns += ('.github/actions/setup-web-crypto/action.yml', 'scripts/wasm-bindgen-version.py')
     if app in ('core', 'app', 'www'):
         patterns += ('scripts/release-dispatch.py', '.github/workflows/release-deploy.yml')
+    if app in ('cli', 'desktop'):
+        patterns += ('.github/actions/setup-release-gh/action.yml',)
     if app == 'cli':
         patterns += ('.github/workflows/release-native.yml', '.github/workflows/release-compose.yml', '.github/workflows/npm-publish.yml', 'scripts/publish-npm.mjs')
     if app == 'desktop':
@@ -56,11 +59,15 @@ def input_digest(app, source, root=None):
     return hashlib.sha256('\n'.join(selected).encode()).hexdigest()
 
 
-def api(path, method='GET', data=None, missing=False):
+def api(path, method='GET', data=None, missing=False, *, release_app=False):
     args = ['gh', 'api', '--method', method, f'repos/{REPO}/{path}']
     if data is not None:
         args += ['--input', '-']
-    result = subprocess.run(args, input=json.dumps(data) if data is not None else None, capture_output=True, text=True)
+    env = os.environ.copy()
+    if release_app:
+        env['GH_TOKEN'] = env['RELEASE_TAG_TOKEN']
+    env.pop('RELEASE_TAG_TOKEN', None)
+    result = subprocess.run(args, input=json.dumps(data) if data is not None else None, capture_output=True, text=True, env=env)
     if missing and result.returncode and '(HTTP 404)' in result.stderr:
         return None
     release_format.require(result.returncode == 0, f'GitHub {method} request failed: {path}')
@@ -215,6 +222,29 @@ def published_pin(tag):
     return {key: info[key] for key in ('tag', 'version', 'source_commit')} | {'manifest_sha256': sha}
 
 
+def signed_source(app, base, batch, pins):
+    # GitHub signs the Actions bot commit only when author and committer are omitted.
+    _, changes = release_source.generated(app, base, batch, pins)
+    tree = release_source.expected_tree(app, base, batch, pins)
+    remote = api('git/trees', 'POST', {
+        'base_tree': release_context.git('rev-parse', base + '^{tree}'),
+        'tree': [{'path': path, 'mode': '100644', 'type': 'blob', 'content': data.decode('utf-8')}
+                 for path, data in changes.items()]})
+    release_format.require(remote['sha'] == tree, 'generated remote tree differs from the local release tree')
+    message = f'chore(release): {app} hourly {batch}'
+    commit = api('git/commits', 'POST', {'tree': tree, 'message': message, 'parents': [base]})
+    source = commit['sha']
+    release_format.require(re.fullmatch(release_format.COMMIT, source), 'invalid generated commit')
+    proof = api('git/commits/' + source)
+    verification = proof.get('verification') or {}
+    release_format.require(verification.get('verified') is True and verification.get('reason') == 'valid'
+                           and proof['sha'] == source and proof['tree']['sha'] == tree and proof['message'] == message
+                           and [parent['sha'] for parent in proof['parents']] == [base]
+                           and proof['author']['email'] == proof['committer']['email'] == release_source.BOT,
+                           'refusing to tag an unverified or unexpected release commit')
+    return source
+
+
 def reconcile_app(app, base, batch, pins, previous_tag):
     release_format.require(app == 'core' or app in CLIENT_APPS, 'application has no scheduled release')
     value = release_source.hourly_version(app, base, batch)
@@ -232,16 +262,12 @@ def reconcile_app(app, base, batch, pins, previous_tag):
         pending = pending_attempt(app, base, batch, pins)
         if pending:
             return pending
-        tree = release_source.expected_tree(app, base, batch, pins)
-        env = dict(os.environ, GIT_AUTHOR_NAME='github-actions[bot]', GIT_AUTHOR_EMAIL=release_source.BOT,
-                   GIT_COMMITTER_NAME='github-actions[bot]', GIT_COMMITTER_EMAIL=release_source.BOT)
-        source = release_context.git('commit-tree', tree, '-p', base, '-m', f'chore(release): {app} hourly {batch}', env=env)
-        release_format.require(release_source.verify(source, app) == (base, batch), 'generated source failed verification')
-        actual = reconcile(lambda: release_context.git('-c', 'credential.helper=',
-                                                       '-c', 'credential.helper=!f() { echo username=x-access-token; echo "password=$RELEASE_TAG_TOKEN"; }; f',
-                                                       'push', 'origin', source + ':refs/tags/' + tag),
+        source = signed_source(app, base, batch, pins)
+        actual = reconcile(lambda: api('git/refs', 'POST', {'ref': 'refs/tags/' + tag, 'sha': source}, release_app=True),
                            lambda: tag_commit(tag), 'tag creation')
         release_format.require(actual == source, 'tag points to another source')
+        release_context.git('fetch', '--quiet', 'origin', 'refs/tags/' + tag + ':refs/tags/' + tag)
+        release_format.require(release_source.verify(source, app) == (base, batch), 'generated source failed verification')
         created = True
     else:
         try:
@@ -256,6 +282,23 @@ def reconcile_app(app, base, batch, pins, previous_tag):
     return {'status': 'dispatched', 'tag': tag, 'runs': [r['html_url'] for r in runs]}
 
 
+def report_core_lag(now, base, outcome):
+    if not os.environ.get('GITHUB_STEP_SUMMARY'):
+        return
+    try:
+        previous = api('actions/workflows/hourly.yml/runs?branch=main&status=success&per_page=1')['workflow_runs']
+        previous_time = previous[0]['updated_at'] if previous else None
+        age = int((now - datetime.datetime.fromisoformat(previous_time)).total_seconds()) if previous_time else None
+        summary = {'previous_success': previous_time, 'gap_seconds': age,
+                   'main_commit': base, 'status': outcome['status'], 'tag': outcome.get('tag')}
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+            print('Core reconciliation', json.dumps(summary), file=output)
+        if age is None or age > 7200:
+            print('::warning::No successful Core reconciliation in the previous two hours')
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        print('::warning::Core reconciliation history unavailable')
+
+
 def run_hourly(now):
     require_coordinator_context()
     batch = now.astimezone(datetime.timezone.utc).strftime('%Y%m%d%H')
@@ -264,6 +307,8 @@ def run_hourly(now):
     previous = latest_release_tags(('core',))
     outcomes = {'core': reconcile_app('core', base, batch, {}, previous.get('core'))}
     print(json.dumps({'batch': batch, 'main_commit': base, 'applications': outcomes}, indent=2))
+    report_core_lag(now, base, outcomes['core'])
+    release_format.require(outcomes['core']['status'] != 'failed_source_requires_fix', 'Core release retries exhausted')
     return outcomes
 
 
@@ -276,7 +321,7 @@ def client_cutoff(created_at):
 
 
 def client_batch_cutoff(created_at, event):
-    if event == 'schedule':
+    if event in ('schedule', 'workflow_run'):
         return client_cutoff(created_at)
     release_format.require(event == 'workflow_dispatch', 'clients require the daily schedule or manual dispatch')
     return created_at.astimezone(datetime.timezone.utc)
@@ -299,7 +344,8 @@ def client_source(cutoff, batch):
                 continue
             if generated_batch != tag_batch or not is_ancestor(parent, 'origin/main'):
                 continue
-            release_format.require(tag_batch == batch, 'a newer client batch already has a generated tag')
+            if tag_batch > batch:
+                return None
             sources.add(parent)
     release_format.require(len(sources) <= 1, 'daily client tags disagree on the selected main source')
     return sources.pop() if sources else green_main(cutoff)
@@ -329,19 +375,31 @@ def client_core_pin(batch, base, previous):
 def run_clients():
     require_coordinator_context()
     event = os.environ.get('GITHUB_EVENT_NAME')
-    release_format.require(event in ('schedule', 'workflow_dispatch'), 'clients require the daily schedule or manual dispatch')
+    release_format.require(event in ('schedule', 'workflow_dispatch', 'workflow_run'), 'unexpected client coordinator trigger')
     run = api('actions/runs/' + os.environ['GITHUB_RUN_ID'])
-    cutoff = client_batch_cutoff(datetime.datetime.fromisoformat(run['created_at']), event)
+    created = datetime.datetime.fromisoformat(run['created_at'])
+    cutoff = client_batch_cutoff(created, event)
+    print(json.dumps({'trigger': event, 'cutoff': cutoff.isoformat(), 'lag_seconds': int((created - cutoff).total_seconds())}))
     batch = cutoff.strftime('%Y%m%d%H')
     recent = api(f"actions/workflows/{run['workflow_id']}/runs?branch=main&per_page=100")['workflow_runs']
     for candidate in recent:
         candidate_event = candidate.get('event')
-        if candidate_event not in ('schedule', 'workflow_dispatch'):
+        if candidate_event not in ('schedule', 'workflow_dispatch', 'workflow_run') or candidate.get('conclusion') in ('cancelled', 'skipped'):
             continue
         latest_cutoff = client_batch_cutoff(datetime.datetime.fromisoformat(candidate['created_at']), candidate_event)
-        release_format.require(latest_cutoff <= cutoff, 'a newer client batch exists')
+        if latest_cutoff > cutoff:
+            print(json.dumps({'batch': batch, 'status': 'superseded', 'newer_cutoff': latest_cutoff.isoformat()}))
+            return {}
+        if (event != 'workflow_dispatch' and latest_cutoff == cutoff
+                and candidate_event != 'workflow_dispatch' and candidate.get('conclusion') == 'success'
+                and str(candidate.get('id')) != os.environ['GITHUB_RUN_ID']):
+            print(json.dumps({'batch': batch, 'status': 'already_reconciled'}))
+            return {}
     release_context.git('fetch', '--quiet', 'origin', 'main', '--tags')
     base = client_source(cutoff, batch)
+    if base is None:
+        print(json.dumps({'batch': batch, 'status': 'superseded', 'reason': 'newer generated tag'}))
+        return {}
     previous = latest_release_tags(('core', *CLIENT_APPS), core_cutoff=cutoff)
     ready, outcomes, active = {}, {}, {}
     try:
@@ -353,8 +411,14 @@ def run_clients():
         for app, (tag, source) in list(active.items()):
             try:
                 runs = release_runs(app, tag, source)
-                if app not in ready and complete_manifest(api('releases/tags/' + tag, missing=True)):
-                    ready[app] = published_pin(tag)
+                if app not in ready:
+                    manifest = complete_manifest(api('releases/tags/' + tag, missing=True))
+                    if manifest:
+                        ready[app] = published_pin(tag)
+                        if manifest.get('created_at'):
+                            published_at = datetime.datetime.fromisoformat(manifest['created_at'])
+                            print(json.dumps({'app': app, 'tag': tag,
+                                              'manifest_lag_seconds': int((published_at - cutoff).total_seconds())}))
                 if any(r['status'] != 'completed' for r in runs):
                     continue
                 successful = app in ready and any(r['conclusion'] == 'success' for r in runs)
@@ -387,7 +451,7 @@ def run_clients():
             print(json.dumps({app: outcomes[app]}), flush=True)
         if not active:
             break
-        time.sleep(60)
+        time.sleep(20 if any(app not in outcomes for app in CLIENT_APPS) else 60)
 
     for app in CLIENT_APPS:
         if app not in outcomes:

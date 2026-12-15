@@ -35,6 +35,7 @@ jobs:
           PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
           GH_TOKEN: ${{ github.token }}
           WINDOWS_SIGNING_CONFIGURED: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 != '' }}
+          ANDROID_SIGNING_CONFIGURED: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' && vars.ANDROID_CERTIFICATE_SHA256 != '' }}
           IOS_SIGNING_CONFIGURED: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 != '' && secrets.IOS_CERTIFICATE_PASSWORD != '' && secrets.IOS_PROVISIONING_PROFILE_BASE64 != '' && secrets.IOS_SHARE_PROVISIONING_PROFILE_BASE64 != '' }}
         run: python3 -B scripts/release-entry.py --app mobile
   android:
@@ -42,6 +43,7 @@ jobs:
     needs: [identity]
     uses: ./.github/workflows/release-apps.yml
     with:
+      publish: ${{ needs.identity.outputs.publish == 'true' }}
       source_sha: ${{ needs.identity.outputs.source_sha }}
       version: ${{ needs.identity.outputs.version }}
     secrets: inherit
@@ -69,4 +71,4 @@ jobs:
       app: mobile
       tag: ${{ needs.identity.outputs.tag }}
       artifact_id: ${{ needs.collect.outputs.artifact_id }}
-    permissions: {contents: write, actions: read}
+    permissions: {contents: write, actions: read, id-token: write, attestations: write}

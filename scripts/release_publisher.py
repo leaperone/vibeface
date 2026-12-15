@@ -36,6 +36,11 @@ def plan(app, tag=None, require_main=False, publishing=False, github_output=None
         require_ci(info)
         release_context.dependencies(app, required=True)
     if publishing:
+        if info['source_commit'] != info['ci_source_commit']:
+            proof = release_github.github_json('git/commits/' + info['source_commit'])
+            verification = proof.get('verification') or {}
+            release_format.require(proof['sha'] == info['source_commit'] and verification.get('verified') is True
+                                   and verification.get('reason') == 'valid', 'unverified generated release commit')
         release_format.require(release_context.run('git', 'rev-parse', info['tag'] + '^{commit}') == info['source_commit'], 'publishing requires exact existing tag')
     if github_output:
         with open(github_output, 'a') as output:

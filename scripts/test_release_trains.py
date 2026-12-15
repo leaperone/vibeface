@@ -98,42 +98,57 @@ class ReleaseTrains(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no scheduled release'):
             hourly.reconcile_app('www', 'a' * 40, '2026111802', {}, None)
 
+    def test_core_gap_summary_records_pending_status_and_warns_without_writing(self):
+        summary = Path(self.fixture_temporary.name) / 'summary'
+        runs = {'workflow_runs': [{'updated_at': '2026-11-17T23:17:00Z'}]}
+        with (patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}),
+              patch.object(hourly, 'api', return_value=runs) as api,
+              patch('sys.stdout', new_callable=StringIO) as log):
+            hourly.report_core_lag(datetime.fromisoformat('2026-11-18T02:17:00Z'), 'a' * 40, {'status': 'in_progress'})
+            api.assert_called_once_with('actions/workflows/hourly.yml/runs?branch=main&status=success&per_page=1')
+            self.assertIn('::warning::', log.getvalue())
+        self.assertIn('"gap_seconds": 10800', summary.read_text())
+        self.assertIn('in_progress', summary.read_text())
+        summary.unlink()
+
     def test_coordinator_requires_the_release_app_tag_token(self):
         with patch.dict(os.environ, {'GH_TOKEN': 'offline', 'GITHUB_REPOSITORY': hourly.REPO,
                                      'GITHUB_REF': 'refs/heads/main', 'RELEASE_TAG_TOKEN': ''}, clear=True):
             with self.assertRaisesRegex(ValueError, 'coordinator requires the release App tag token'):
                 hourly.require_coordinator_context()
 
-    def test_new_tag_push_uses_a_credential_helper_without_exposing_the_token(self):
-        base = 'a' * 40
-        source = 's' * 40
-        batch = '2026111802'
-        captured = []
+    def test_generated_commit_must_be_signed_and_match_the_local_release_tree(self):
+        base, source = 'a' * 40, 'b' * 40
+        proof = dict(sha=source, tree={'sha': 'tree'}, message='chore(release): core hourly 2026111802',
+                     author={'email': release_source.BOT}, committer={'email': release_source.BOT},
+                     parents=[{'sha': base}], verification={'verified': True, 'reason': 'valid'})
+        for mutation in ({}, {'verification': {'verified': False}}, {'parents': []}, {'tree': {'sha': 'other'}},
+                         {'committer': {'email': 'other'}}, {'message': 'other'}):
+            with (patch.object(release_source, 'generated', return_value=('version', {'Cargo.toml': b'version'})),
+                  patch.object(release_source, 'expected_tree', return_value='tree'),
+                  patch.object(release_context, 'git', return_value='base-tree'),
+                  patch.object(hourly, 'api', side_effect=[{'sha': 'tree'}, {'sha': source}, proof | mutation]) as api):
+                if mutation:
+                    with self.assertRaisesRegex(ValueError, 'unverified'):
+                        hourly.signed_source('core', base, '2026111802', {})
+                else:
+                    self.assertEqual(hourly.signed_source('core', base, '2026111802', {}), source)
+                self.assertEqual(set(api.call_args_list[1].args[2]), {'message', 'parents', 'tree'})
 
-        def git(*args, **kwargs):
-            captured.append(args)
-            if args[0] == 'commit-tree':
-                return source
-            if args[0] == '-c':
-                return ''
-            raise AssertionError(args)
-
-        run = {'html_url': 'https://example.invalid/core', 'status': 'queued', 'head_sha': source,
-               'head_branch': 'core-v0.0.1-hourly.' + batch, 'repository': {'full_name': hourly.REPO},
-               'display_title': 'core / publish'}
-        with (patch.dict(os.environ, {'RELEASE_TAG_TOKEN': 'secret-token'}, clear=False),
-              patch.object(release_source, 'hourly_version', return_value='0.0.1-hourly.' + batch),
+    def test_tag_write_uses_release_app_and_reconciles_a_lost_reply_once(self):
+        base, source = 'a' * 40, 'b' * 40
+        tag = 'core-v0.0.1-hourly.2026111802'
+        with (patch.object(release_source, 'hourly_version', return_value='0.0.1-hourly.2026111802'),
               patch.object(hourly, 'tag_commit', side_effect=[None, source]),
               patch.object(hourly, 'pending_attempt', return_value=None),
-              patch.object(release_source, 'expected_tree', return_value='tree'),
-              patch.object(release_source, 'verify', return_value=(base, batch)),
-              patch.object(release_context, 'git', side_effect=git),
-              patch.object(hourly, 'release_run_after_tag', return_value=[run])):
-            result = hourly.reconcile_app('core', base, batch, {}, None)
-        push = next(call for call in captured if call[:2] == ('-c', 'credential.helper='))
-        self.assertIn('credential.helper=!f() { echo username=x-access-token; echo "password=$RELEASE_TAG_TOKEN"; }; f', push)
-        self.assertNotIn('secret-token', ' '.join(push))
-        self.assertEqual(result['runs'], [run['html_url']])
+              patch.object(hourly, 'signed_source', return_value=source),
+              patch.object(release_source, 'verify', return_value=(base, '2026111802')),
+              patch.object(release_context, 'git'),
+              patch.object(hourly, 'api', side_effect=ValueError('lost response')) as api,
+              patch.object(hourly, 'release_run_after_tag', return_value=[{'html_url': 'ok'}])):
+            result = hourly.reconcile_app('core', base, '2026111802', {}, None)
+        api.assert_called_once_with('git/refs', 'POST', {'ref': 'refs/tags/' + tag, 'sha': source}, release_app=True)
+        self.assertEqual(result['runs'], ['ok'])
 
     def test_tag_creation_reuses_a_triggered_run_and_dispatches_once_only_when_missing(self):
         base = 'a' * 40
@@ -147,9 +162,10 @@ class ReleaseTrains(unittest.TestCase):
             with (patch.object(release_source, 'hourly_version', return_value='0.0.1-hourly.' + batch),
                   patch.object(hourly, 'tag_commit', side_effect=[None, source]),
                   patch.object(hourly, 'pending_attempt', return_value=None),
-                  patch.object(release_source, 'expected_tree', return_value='tree'),
+                  patch.object(hourly, 'signed_source', return_value=source),
                   patch.object(release_source, 'verify', return_value=(base, batch)),
-                  patch.object(release_context, 'git', side_effect=lambda *args, **kwargs: source if args[0] == 'commit-tree' else ''),
+                  patch.object(release_context, 'git'),
+                  patch.object(hourly, 'api'),
                   patch.object(hourly, 'release_run_after_tag', return_value=wait_result),
                   patch.object(hourly, 'ensure_release_run', side_effect=ensure) as dispatch):
                 result = hourly.reconcile_app('core', base, batch, {}, None)
@@ -172,15 +188,16 @@ class ReleaseTrains(unittest.TestCase):
         with (patch.object(release_source, 'hourly_version', return_value='0.0.1-hourly.' + batch),
               patch.object(hourly, 'tag_commit', side_effect=[None, source]),
               patch.object(hourly, 'pending_attempt', return_value=None),
-              patch.object(release_source, 'expected_tree', return_value='tree'),
+              patch.object(hourly, 'signed_source', return_value=source),
               patch.object(release_source, 'verify', return_value=(base, batch)),
-              patch.object(release_context, 'git', side_effect=lambda *args, **kwargs: source if args[0] == 'commit-tree' else ''),
+              patch.object(release_context, 'git'),
               patch.object(hourly, 'release_run_after_tag', return_value=[]),
               patch.object(hourly, 'release_runs', side_effect=[[], [run]]),
               patch.object(hourly, 'api', return_value=None) as api,
               patch.object(hourly.time, 'sleep')):
             result = hourly.reconcile_app('core', base, batch, {}, None)
-        api.assert_called_once_with('actions/workflows/release-core.yml/dispatches', 'POST',
+        self.assertEqual(api.call_count, 2)
+        api.assert_called_with('actions/workflows/release-core.yml/dispatches', 'POST',
                                     {'ref': 'core-v0.0.1-hourly.' + batch,
                                      'inputs': {'tag': 'core-v0.0.1-hourly.' + batch, 'publish': 'true'}})
         self.assertEqual(result['runs'], [run['html_url']])
@@ -227,8 +244,7 @@ class ReleaseTrains(unittest.TestCase):
                 self.addCleanup(release_context.git, 'tag', '-d', tag)
                 if batch == '2026111802':
                     self.assertEqual(hourly.client_source(cutoff, batch), base)
-            with self.assertRaisesRegex(ValueError, 'newer client batch'):
-                hourly.client_source(cutoff, '2026111802')
+            self.assertIsNone(hourly.client_source(cutoff, '2026111802'))
         green.assert_not_called()
 
     def test_older_client_run_cannot_publish_after_a_newer_schedule_without_tags(self):
@@ -247,16 +263,35 @@ class ReleaseTrains(unittest.TestCase):
                       patch.object(hourly, 'require_coordinator_context'),
                       patch.object(hourly, 'api', side_effect=[original, latest]),
                       patch.object(release_context, 'git') as git):
-                    with self.assertRaisesRegex(ValueError, 'newer client batch'):
-                        hourly.run_clients()
+                    with patch('sys.stdout', new_callable=StringIO) as log:
+                        self.assertEqual(hourly.run_clients(), {})
+                        self.assertIn('superseded', log.getvalue())
                 git.assert_not_called()
+
+    def test_hourly_wakeup_reuses_the_daily_cutoff_and_does_not_republish(self):
+        created = '2026-12-05T06:05:00Z'
+        self.assertEqual(hourly.client_batch_cutoff(datetime.fromisoformat(created), 'workflow_run'),
+                         datetime.fromisoformat('2026-12-05T02:00:00Z'))
+        for conclusion in ['success', 'failure']:
+            previous = dict(id=9, event='schedule', created_at='2026-12-05T02:03:00Z', conclusion=conclusion)
+            run = dict(created_at=created, workflow_id=99)
+            with (patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_run', 'GITHUB_RUN_ID': '10'}),
+                  patch.object(hourly, 'require_coordinator_context'),
+                  patch.object(hourly, 'api', side_effect=[run, {'workflow_runs': [previous]}]),
+                  patch.object(release_context, 'git', side_effect=RuntimeError('reconcile now')) as git):
+                if conclusion == 'success':
+                    self.assertEqual(hourly.run_clients(), {})
+                    git.assert_not_called()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'reconcile now'):
+                        hourly.run_clients()
 
     def test_manual_client_dispatch_uses_dispatch_utc_hour_and_recovers_recorded_core_pin(self):
         from tests.release.support import pin
 
-        with (patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'workflow_run', 'GITHUB_RUN_ID': '8'}),
+        with (patch.dict(os.environ, {'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_RUN_ID': '8'}),
               patch.object(hourly, 'require_coordinator_context')):
-            with self.assertRaisesRegex(ValueError, 'daily schedule or manual dispatch'):
+            with self.assertRaisesRegex(ValueError, 'unexpected client coordinator trigger'):
                 hourly.run_clients()
 
         base = 'a' * 40

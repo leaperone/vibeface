@@ -1,4 +1,6 @@
 use vibeface_control::inspection::{Inspection, NodeIdentity, NodeStatus};
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 pub mod release;
 mod service;
 

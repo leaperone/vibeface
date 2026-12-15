@@ -1,0 +1,16 @@
+name: Check release dependency client
+description: Provide a pinned GitHub CLI when a macOS runner lacks gh
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        if command -v gh >/dev/null; then gh --version; exit 0; fi
+        [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]
+        dir="$(mktemp -d "$RUNNER_TEMP/gh.XXXXXX")"
+        curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 90 \
+          https://github.com/cli/cli/releases/download/v2.107.0/gh_2.107.0_macOS_arm64.zip -o "$dir/gh.zip"
+        echo "91e143fc21df77ec3130b7e68711f71075dd6aae330296f25fc8819a2f574fbe  $dir/gh.zip" | shasum -a 256 -c -
+        unzip -q -j "$dir/gh.zip" '*/bin/gh' -d "$dir"
+        "$dir/gh" --version
+        echo "$dir" >> "$GITHUB_PATH"
