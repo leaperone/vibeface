@@ -1823,7 +1823,7 @@ def fixture_manager(run, initial, bot):
         return
     initial_tools = {"tool_search", "tool_describe", "tool_call", "context", "read_skill", "call_lookup"}
     # Only the npm upgrade fixture runs an earlier published Core against this verifier.
-    previous_catalog = run.name.startswith("npm-service-") and "workspace_state" not in initial["custom_tools"]
+    previous_catalog = (run / "checking-npm-baseline").is_file() and "workspace_state" not in initial["custom_tools"]
     if not previous_catalog:
         initial_tools.add("workspace_state")
         if not reply_only:
@@ -5155,7 +5155,12 @@ def npm_service_acceptance(options):
             require(release_archive.files(vendor, ("FILES.sha256",)) == expected_files,
                     "every installed baseline vendor byte matches the immutable published package")
             shutil.copy2(vendor / "scripts/install-node-service.sh", cleanup_script)
-            conversation, attachment, digest, messages, invocation_count = create_history("NPM")
+            baseline_marker = run / "checking-npm-baseline"
+            baseline_marker.touch(exist_ok=False)
+            try:
+                conversation, attachment, digest, messages, invocation_count = create_history("NPM")
+            finally:
+                baseline_marker.unlink()
             require(invocation_count == 1, "one controlled fixture call creates the message history")
             update = json.loads(command([binary, "update", "status", "--data-dir", node.directory]).stdout)
             require(update["distribution"] == "npm" and update["automatic"] is False,
