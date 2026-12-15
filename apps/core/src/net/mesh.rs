@@ -1870,6 +1870,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cancelled_exchanges_release_the_last_peer_quota() -> Result<()> {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.artifacts")
+            .join(format!("mesh-quota-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let secret = || {
+            crate::crypto::LocalIdentity::generate()
+                .secret_key_hex
+                .clone()
+        };
+        let a = Node::start(&secret(), &dir.join("a.sqlite3"), vec![]).await?;
+        let b = Node::start(&secret(), &dir.join("b.sqlite3"), vec![]).await?;
+        let result = async {
+            let connect = || a.net.endpoint.connect(b.net.addr(), &b.mesh.exchange_alpn);
+            let mut first = Box::pin(a.mesh.clone().serve(connect().await?));
+            let mut second = Box::pin(a.mesh.clone().serve(connect().await?));
+            let peers = || a.mesh.answering_peers.lock().unwrap().len();
+            ensure!(futures_util::poll!(&mut first).is_pending());
+            ensure!(futures_util::poll!(&mut second).is_pending());
+            ensure!(peers() == 1);
+            drop(first);
+            ensure!(peers() == 1, "the other connection still holds the quota");
+            drop(second);
+            ensure!(peers() == 0, "cancelled exchange retained the peer quota");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        b.stop().await;
+        a.stop().await;
+        std::fs::remove_dir_all(dir)?;
+        result
+    }
+
     fn signed_record(identity: &vibeface_secure::Identity) -> SignedMeshRecord {
         let record = MeshRecord {
             v: 1,
