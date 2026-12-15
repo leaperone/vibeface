@@ -227,6 +227,16 @@ fn inbox_seeks_past_unverified_work_for_each_failure() -> Result<()> {
 #[tokio::test]
 #[ignore = "manual Node RPC and tool measurements with synthetic work projections"]
 async fn work_history_reads() -> Result<()> {
+    measure_history_reads(false).await
+}
+
+#[tokio::test]
+#[ignore = "manual Node RPC and tool measurements on the dispatching Node"]
+async fn dispatcher_history_reads() -> Result<()> {
+    measure_history_reads(true).await
+}
+
+async fn measure_history_reads(dispatcher: bool) -> Result<()> {
     use crate::runtime::{Access, AgentAccess, UserScope, test_support};
     use serde_json::json;
 
@@ -246,6 +256,18 @@ async fn work_history_reads() -> Result<()> {
                     let id = format!("work-{i}");
                     let mut spec = work_spec(&local, "message:seed", &id, Provider::Codex);
                     spec.work_id = id.clone();
+                    if dispatcher {
+                        let request = WorkRequest {
+                            work_id: id.clone(), conversation: spec.conversation.clone(),
+                            trigger: spec.trigger.clone(), target: spec.target.clone(),
+                            dispatcher: spec.dispatcher.clone(), call_ref: spec.call_ref.clone(),
+                            kind: RequestedWorkKind::Agent(Some(Provider::Codex)), model: spec.model.clone(),
+                            cwd: spec.cwd.clone(), title: spec.title.clone(), prompt: spec.prompt.clone(),
+                            continues: None, parent: None, thread: None,
+                        };
+                        tx.execute("INSERT INTO work_dispatches(work_id,spec,state) VALUES(?,?,'accepted')",
+                            params![id, serde_json::to_string(&request)?])?;
+                    }
                     let (_, dispatch) = crate::work::accept(spec, i + 1);
                     let finish = EventBody::WorkFinished {
                         work_id: id.clone(),
