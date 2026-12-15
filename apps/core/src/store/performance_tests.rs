@@ -355,6 +355,13 @@ fn work_listing_rechecks_dispatches_after_projection_changes() -> Result<()> {
     assert_eq!(waiting("n", "c", true)?, ["x"]);
     db.execute_batch("ROLLBACK;")?;
     assert!(waiting("n", "c", true)?.is_empty());
+    db.execute(
+        "INSERT INTO work_dispatches(work_id,spec,state) SELECT 'z',spec,'pending' FROM work_dispatches WHERE work_id='x'",
+        [],
+    )?;
+    assert_eq!(waiting("n", "c", true)?, ["z"]);
+    db.execute("DELETE FROM work_dispatches WHERE work_id='z'", [])?;
+    assert!(waiting("n", "c", true)?.is_empty());
     Connection::open(&path)?.execute("DELETE FROM works", [])?;
     assert!(waiting("n", "c", false)?.is_empty());
     assert_eq!(waiting("n", "c", true)?, ["x"]);
@@ -686,7 +693,7 @@ fn signed_history_scale() -> Result<()> {
 #[test]
 fn scoped_lists_match_the_complete_previous_output_including_accepted_dispatches() -> Result<()> {
     let net = net()?;
-    let store = store(&net)?;
+    let mut store = store(&net)?;
     for (index, scope, state) in [
         (0, "c", "running"),
         (1, "elsewhere", "queued"),
