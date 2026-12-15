@@ -551,9 +551,8 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let work = reduce::works_from(&tx, network, scope)?
-            .into_iter()
-            .find(|work| work.work_id == work_id)
+        let work = reduce::work_from(&tx, network, work_id)?
+            .filter(|work| work.conversation_id == scope)
             .context("work not found in this conversation")?;
         ensure!(
             work.outcome == Some(WorkOutcome::Unverified) || unvouched && work.outcome.is_none(),
@@ -877,7 +876,7 @@ fn query_dispatches(
     filter: &str,
     params: impl rusqlite::Params,
 ) -> Result<Vec<Dispatch>> {
-    let mut statement = connection.prepare(&format!(
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT spec,state,reason,failure FROM work_dispatches WHERE {filter} ORDER BY work_id"
     ))?;
     let rows = statement
@@ -987,6 +986,13 @@ fn device_label(connection: &Connection, network: &str, device: &str) -> Result<
         .iter()
         .find(|member| member.device_id == device)
         .map_or_else(|| device.to_owned(), |member| member.name.clone()))
+}
+
+/// One candidate item in `work_status` order: undelivered dispatches first, then delivered works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkStatusCandidate {
+    Dispatch(String),
+    Work(String),
 }
 
 pub(super) fn dispatch_from(connection: &Connection, work_id: &str) -> Result<Option<Dispatch>> {
@@ -1249,6 +1255,83 @@ impl Store {
                     AND w.dispatch IS NOT NULL)",
             params![network, scope],
         )
+    }
+
+    /// Undelivered dispatches precede work history. Check the cursor's scope before
+    /// seeking so an inaccessible ID cannot be used to locate a page.
+    pub(crate) fn for_each_work_status_candidate(
+        &self,
+        network: &str,
+        scope: &str,
+        before: Option<&str>,
+        visible: impl Fn(&str) -> Result<bool>,
+        mut visit: impl FnMut(WorkStatusCandidate) -> Result<std::ops::ControlFlow<()>>,
+    ) -> Result<()> {
+        let mut rank = None;
+        if let Some(id) = before {
+            rank = self
+                .connection
+                .query_row(
+                    "SELECT dispatch_rank FROM works WHERE network_id=? AND work_id=?
+                    AND conversation_id=? AND dispatch IS NOT NULL",
+                    params![network, id, scope],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            ensure!(
+                (rank.is_some()
+                    || self
+                        .dispatch(id)?
+                        .is_some_and(|d| d.spec.conversation == scope))
+                    && visible(id)?,
+                "before names no work of this conversation"
+            );
+        }
+        if rank.is_none() {
+            let seek = if before.is_some() {
+                "AND work_id<?3"
+            } else {
+                ""
+            };
+            let mut statement = self.connection.prepare_cached(&format!(
+                "SELECT work_id FROM work_dispatches
+                 WHERE json_extract(spec,'$.conversation')=?2 {seek} AND NOT EXISTS(
+                     SELECT 1 FROM works w WHERE w.network_id=?1
+                         AND w.conversation_id=?2 AND w.work_id=work_dispatches.work_id
+                         AND w.dispatch IS NOT NULL)
+                 ORDER BY work_id DESC"
+            ))?;
+            let mut rows = match before {
+                Some(id) => statement.query(params![network, scope, id])?,
+                None => statement.query(params![network, scope])?,
+            };
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                if visible(&id)? && visit(WorkStatusCandidate::Dispatch(id))?.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+        let seek = if rank.is_some() {
+            "AND (dispatch_rank,work_id)<(?3,?4)"
+        } else {
+            ""
+        };
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT work_id FROM works WHERE network_id=?1 AND conversation_id=?2
+             AND dispatch IS NOT NULL {seek} ORDER BY dispatch_rank DESC, work_id DESC"
+        ))?;
+        let mut rows = match rank {
+            Some(rank) => statement.query(params![network, scope, rank, before])?,
+            None => statement.query(params![network, scope])?,
+        };
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if visible(&id)? && visit(WorkStatusCandidate::Work(id))?.is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Holds the first request unchanged, including its target and original deadline.

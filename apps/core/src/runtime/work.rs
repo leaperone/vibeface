@@ -284,15 +284,12 @@ impl Runtime {
                 );
                 // A refused or unknown dispatch of this Node has no result in the DAG; only this
                 // Node, which holds it, can follow it up.
-                let ended = store
-                    .works(network, &spec.conversation)?
-                    .iter()
-                    .any(|work| work.work_id == previous && work.outcome.is_some())
-                    || spec.dispatcher == settings.identity.device_id()?
-                        && store.dispatch(previous)?.is_some_and(|dispatch| {
-                            dispatch.spec.conversation == spec.conversation
-                                && dispatch.state.ended()
-                        });
+                let ended = store.work(network, previous)?.is_some_and(|work| {
+                    work.conversation_id == spec.conversation && work.outcome.is_some()
+                }) || spec.dispatcher == settings.identity.device_id()?
+                    && store.dispatch(previous)?.is_some_and(|dispatch| {
+                        dispatch.spec.conversation == spec.conversation && dispatch.state.ended()
+                    });
                 ensure!(
                     ended,
                     "the result this work follows has not reached this device"
