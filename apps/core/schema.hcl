@@ -694,6 +694,10 @@ table "works" {
     columns = [column.network_id, column.conversation_id, column.dispatch_rank, column.work_id]
     where = "dispatch IS NOT NULL"
   }
+  index "works_inbox" {
+    columns = [column.network_id, column.conversation_id, column.dispatch_rank, column.work_id]
+    where = "dispatch IS NOT NULL AND (finish IS NULL OR json_extract(finish,'$.outcome') IN ('unverified','failed','rejected'))"
+  }
 }
 table "notifications" {
   schema = schema.main

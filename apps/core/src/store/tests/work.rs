@@ -737,11 +737,25 @@ fn open_works_list_only_what_still_wants_the_user() -> Result<()> {
     assert_eq!(open(&store)?, ["running"], "the user closed it");
 
     work(&mut store, "failed-3", Some(WorkOutcome::Failed))?;
+    work(&mut store, "unknown-late", Some(WorkOutcome::Unverified))?;
+    assert_eq!(
+        open(&store)?,
+        ["running", "failed-3", "unknown-late"],
+        "a later unverified work stays open and does not follow up an earlier failure"
+    );
     work(&mut store, "done-late", Some(WorkOutcome::Completed))?;
     assert_eq!(
         open(&store)?,
-        ["running"],
-        "a later work ending follows it up"
+        ["running", "unknown-late"],
+        "a later completed work follows up the failure while leaving unverified work open"
+    );
+    assert_eq!(
+        store
+            .open_works(&net.network, Some("c"))?
+            .into_iter()
+            .map(|work| work.work_id)
+            .collect::<Vec<_>>(),
+        ["running", "unknown-late"]
     );
 
     let trigger = message_trigger("m1");

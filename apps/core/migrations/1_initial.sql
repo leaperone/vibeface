@@ -101,3 +101,4 @@ CREATE INDEX `session_digests_conversation` ON `session_digests` (`network_id`, 
 CREATE INDEX `session_digests_updated` ON `session_digests` (`network_id`, `updated_at_ms`);
 CREATE TABLE `work_journal` (`network_id` text NOT NULL, `conversation_id` text NOT NULL, `entry_id` text NOT NULL, `kind` text NOT NULL, `ref_id` text NOT NULL, `outcome` text NOT NULL, `summary` text NOT NULL, `references_json` text NOT NULL DEFAULT '[]', `rank` text NOT NULL, `recorded_at_ms` integer NOT NULL, PRIMARY KEY (`network_id`, `conversation_id`, `entry_id`));
 CREATE INDEX `work_journal_conversation` ON `work_journal` (`network_id`, `conversation_id`, `recorded_at_ms`, `entry_id`);
+CREATE INDEX `works_inbox` ON `works` (`network_id`, `conversation_id`, `dispatch_rank`, `work_id`) WHERE dispatch IS NOT NULL AND (finish IS NULL OR json_extract(finish,'$.outcome') IN ('unverified','failed','rejected'));
