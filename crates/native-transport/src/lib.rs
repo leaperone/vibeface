@@ -12,7 +12,7 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
     endpoint::{BindError, Connection, RecvStream, SendStream, presets},
 };
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use vibeface_protocol::client_frame::{
     ALPN, FrameKind, HEADER_BYTES, decode_header, encode_header,
 };
@@ -26,6 +26,7 @@ const MAX_MESSAGE_RECORDS: usize =
 /// only when it starts the relay connection, so replacing it reconnects every session on the
 /// relay; doing it within this window keeps that to once a grant, before a roam needs it.
 const RENEW_BEFORE_MS: u64 = 3_600_000;
+const DRAIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_QUEUED_FRAMES: usize = MAX_MESSAGE_RECORDS + 1;
 const MAX_QUEUED_BYTES: usize = secure::MAX_APPLICATION_MESSAGE
     + 4
@@ -369,6 +370,23 @@ impl Outgoing {
                 mpsc::error::TrySendError::Closed(_) => LanError::Closed,
             })
     }
+    async fn send_wait(&self, kind: FrameKind, data: Vec<u8>) -> Result<(), LanError> {
+        let header = encode_header(kind, data.len()).map_err(|_| LanError::FrameTooLarge)?;
+        let bytes = tokio::select! {
+            biased;
+            permit = self.bytes.clone().acquire_many_owned((data.len() + HEADER_BYTES) as u32) =>
+                permit.map_err(|_| LanError::Closed)?,
+            _ = self.queue.closed() => return Err(LanError::Closed),
+        };
+        self.queue
+            .send(QueuedFrame {
+                header,
+                data,
+                _bytes: bytes,
+            })
+            .await
+            .map_err(|_| LanError::Closed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,6 +469,7 @@ pub struct LanStream {
     _endpoint: LanEndpoint,
     connection: Connection,
     outgoing: Outgoing,
+    _owner: oneshot::Receiver<()>,
     incoming: Mutex<FrameReader>,
 }
 impl LanStream {
@@ -462,31 +481,51 @@ impl LanStream {
     ) -> Arc<Self> {
         let (outgoing, mut queue) = Outgoing::new();
         let writer = connection.clone();
+        let (mut lifetime, owner) = oneshot::channel();
+        let drain_endpoint = endpoint.endpoint.clone();
         tokio::spawn(async move {
+            let _endpoint = drain_endpoint;
             loop {
                 let next = tokio::select! {
                     next = queue.recv() => next,
                     _ = writer.closed() => return,
                 };
                 let Some(next) = next else { break };
-                let failed = send.write_all(&next.header).await.is_err()
-                    || (!next.data.is_empty() && send.write_all(&next.data).await.is_err());
+                let mut write = std::pin::pin!(async {
+                    send.write_all(&next.header).await.is_err()
+                        || (!next.data.is_empty() && send.write_all(&next.data).await.is_err())
+                });
+                // Drain accepted frames after the last owner leaves, but bound a stalled peer.
+                let failed = tokio::select! {
+                    biased;
+                    failed = &mut write => failed,
+                    _ = lifetime.closed() => tokio::time::timeout(DRAIN_WRITE_TIMEOUT, write)
+                        .await.unwrap_or(true),
+                };
                 if failed {
                     writer.close(1u32.into(), b"write failed");
                     return;
                 }
             }
-            let _ = send.finish();
+            // Keep the connection alive until QUIC acknowledges the tail or stops responding.
+            if send.finish().is_ok() {
+                let _ = tokio::time::timeout(DRAIN_WRITE_TIMEOUT, send.stopped()).await;
+            }
         });
         Arc::new(Self {
             _endpoint: endpoint,
             connection,
             outgoing,
+            _owner: owner,
             incoming: Mutex::new(FrameReader::new(recv)),
         })
     }
     pub fn send(&self, data: Vec<u8>) -> Result<(), LanError> {
         self.outgoing.send(FrameKind::Binary, data)
+    }
+    /// Wait for capacity without copying a sealed record.
+    pub async fn send_wait(&self, data: Vec<u8>) -> Result<(), LanError> {
+        self.outgoing.send_wait(FrameKind::Binary, data).await
     }
     pub async fn recv(&self) -> Result<Option<LanFrame>, LanError> {
         let mut incoming = self.incoming.lock().await;
@@ -650,8 +689,44 @@ mod tests {
         assert_eq!(outgoing.bytes.available_permits(), MAX_QUEUED_BYTES);
     }
 
-    #[test]
-    fn outgoing_queue_bounds_bytes_and_releases_dropped_frames() {
+    #[tokio::test]
+    async fn full_frame_queue_returns_unused_byte_budget() {
+        let (outgoing, mut queue) = Outgoing::new();
+        for _ in 0..MAX_QUEUED_FRAMES {
+            outgoing.send(FrameKind::Binary, vec![]).unwrap();
+        }
+        let remaining = outgoing.bytes.available_permits();
+        assert!(remaining > HEADER_BYTES);
+        assert_eq!(
+            outgoing.send(FrameKind::Binary, vec![1]),
+            Err(LanError::Backpressure)
+        );
+        assert_eq!(outgoing.bytes.available_permits(), remaining);
+        tokio::select! {
+            biased;
+            _ = outgoing.send_wait(FrameKind::Binary, vec![1]) => panic!("queue is full"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(outgoing.bytes.available_permits(), remaining);
+        let data = vec![2];
+        let ptr = data.as_ptr();
+        let (result, ()) = tokio::join!(biased;
+            outgoing.send_wait(FrameKind::Binary, data),
+            async { assert!(queue.try_recv().unwrap().data.is_empty()); }
+        );
+        result.unwrap();
+        for _ in 1..MAX_QUEUED_FRAMES {
+            assert!(queue.try_recv().unwrap().data.is_empty());
+        }
+        let last = queue.try_recv().unwrap();
+        assert_eq!(last.data, [2]);
+        assert_eq!(last.data.as_ptr(), ptr);
+        drop(last);
+        assert_eq!(outgoing.bytes.available_permits(), MAX_QUEUED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn outgoing_queue_bounds_bytes_and_releases_dropped_frames() {
         let (outgoing, mut queue) = Outgoing::new();
         assert!(matches!(
             outgoing.send(FrameKind::Binary, vec![0; MAX_FRAME_BYTES + 1]),
@@ -667,11 +742,42 @@ mod tests {
             outgoing.send(FrameKind::Binary, vec![0; MAX_FRAME_BYTES]),
             Err(LanError::Backpressure)
         ));
-        drop(queue.try_recv().unwrap());
-        outgoing
-            .send(FrameKind::Binary, vec![0; MAX_FRAME_BYTES])
-            .unwrap();
+        let (sent, ()) = tokio::join!(biased;
+            outgoing.send_wait(FrameKind::Binary, vec![0; MAX_FRAME_BYTES]),
+            async { drop(queue.try_recv().unwrap()); }
+        );
+        sent.unwrap();
         drop(queue);
+        assert_eq!(outgoing.bytes.available_permits(), MAX_QUEUED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_bytes_observes_receiver_close_with_a_write_in_flight() {
+        let (outgoing, queue) = Outgoing::new();
+        let held = outgoing
+            .bytes
+            .try_acquire_many(MAX_QUEUED_BYTES as u32)
+            .unwrap();
+        assert_eq!(
+            outgoing
+                .send_wait(FrameKind::Binary, vec![0; MAX_FRAME_BYTES + 1])
+                .await,
+            Err(LanError::FrameTooLarge)
+        );
+        let mut send = std::pin::pin!(outgoing.send_wait(FrameKind::Binary, vec![1]));
+        tokio::select! {
+            biased;
+            _ = &mut send => panic!("byte budget exhausted"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(queue);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), send)
+                .await
+                .unwrap(),
+            Err(LanError::Closed)
+        );
+        drop(held);
         assert_eq!(outgoing.bytes.available_permits(), MAX_QUEUED_BYTES);
     }
 
@@ -846,6 +952,63 @@ mod tests {
                 assert!(matches!(result, Err(LanError::Transport(reason)) if reason == expected));
             }
         }
+    }
+
+    async fn loopback_stream() -> (Endpoint, Connection, Arc<LanStream>) {
+        let (server, client) = loopback_endpoints().await;
+        let address =
+            EndpointAddr::from_parts(server.id(), [TransportAddr::Ip(server.bound_sockets()[0])]);
+        let (dialed, accepted) = tokio::join!(client.connect(address, ALPN), async {
+            server.accept().await.unwrap().await
+        });
+        let dialed = dialed.unwrap();
+        let accepted = accepted.unwrap();
+        let (send, recv) = dialed.open_bi().await.unwrap();
+        let stream = LanStream::new(LanEndpoint::from_endpoint(client), dialed, send, recv);
+        (server, accepted, stream)
+    }
+
+    #[tokio::test]
+    #[ignore = "fills the QUIC receive window and waits out the drain timeout"]
+    async fn dropping_the_last_owner_reclaims_a_stalled_writer() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (_server, peer, stream) = loopback_stream().await;
+            stream.send(vec![1]).unwrap();
+            let (_send, _unread) = peer.accept_bi().await.unwrap();
+            let _shared_endpoint = stream._endpoint.clone();
+            let bytes = stream.outgoing.bytes.clone();
+            for _ in 0..64 {
+                let send = stream.send_wait(vec![0; MAX_FRAME_BYTES]);
+                match tokio::time::timeout(Duration::from_secs(1), send).await {
+                    Ok(result) => result.unwrap(),
+                    Err(_) => break,
+                }
+            }
+            assert!(bytes.available_permits() < MAX_FRAME_BYTES + HEADER_BYTES);
+            drop(stream);
+            let _all = bytes.acquire_many(MAX_QUEUED_BYTES as u32).await.unwrap();
+        })
+        .await
+        .expect("abandoned writer retained queued frames");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_owner_drains_accepted_frames() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_server, accepted, stream) = loopback_stream().await;
+            stream.send_wait(vec![1]).await.unwrap();
+            stream.send(vec![2]).unwrap();
+            drop(stream);
+            let (_send, mut recv) = accepted.accept_bi().await.unwrap();
+            for byte in [1, 2] {
+                assert_eq!(
+                    read_wire_frame(&mut recv).await,
+                    (FrameKind::Binary, vec![byte])
+                );
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

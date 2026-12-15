@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
-use vibeface_native_transport::{LanError, LanStream, lan_connect};
+use vibeface_native_transport::{LanStream, lan_connect};
 use vibeface_secure::{Channel, Handshake, Identity};
 
 const LIMIT: usize = 64;
@@ -409,8 +409,7 @@ impl Connection {
     async fn enqueue(&self, bytes: Vec<u8>, before_write: Option<BeforeWrite>) -> Result<Value> {
         ensure!(!*self.shutdown.borrow(), "connection is closed");
         ensure!(bytes.len() <= MAX_REQUEST, "request exceeds limit");
-        let value: Value = serde_json::from_slice(&bytes)?;
-        let id = value["id"]
+        let id = serde_json::from_slice::<Value>(&bytes)?["id"]
             .as_str()
             .context("request ID missing")?
             .to_owned();
@@ -471,6 +470,7 @@ async fn run(
                     }
                     ensure!(!*shutdown.borrow(),"connection closed before write");
                     let records = channel.seal_message(&request.bytes)?;
+                    drop(request.bytes);
                     let deadline = tokio::time::Instant::now() + TIMEOUT;
                     pending.insert(request.id, Pending { reply: request.reply, deadline, probe_permit: request.probe_permit });
                     pending_count.fetch_add(1, Ordering::AcqRel);
@@ -485,6 +485,7 @@ async fn run(
                         continue;
                     }
                     let records = channel.seal_message(&request.bytes)?;
+                    drop(request.bytes);
                     let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
                     pending.insert(request.id, Pending { reply: request.reply, deadline, probe_permit: request.probe_permit });
                     pending_count.fetch_add(1, Ordering::AcqRel);
@@ -611,7 +612,7 @@ impl Writer {
     async fn send(&mut self, bytes: Vec<u8>) -> Result<()> {
         match self {
             Self::Web(s) => Ok(s.send(Message::Binary(bytes.into())).await?),
-            Self::Lan(s) => send_lan(s, bytes).await,
+            Self::Lan(s) => Ok(s.send_wait(bytes).await?),
         }
     }
     async fn close(&mut self) {
@@ -641,15 +642,6 @@ impl Reader {
             if tx.send(frame).await.is_err() || ended {
                 return;
             }
-        }
-    }
-}
-async fn send_lan(stream: &Arc<LanStream>, bytes: Vec<u8>) -> Result<()> {
-    loop {
-        match stream.send(bytes.clone()) {
-            Ok(()) => return Ok(()),
-            Err(LanError::Backpressure) => tokio::time::sleep(Duration::from_millis(5)).await,
-            Err(error) => return Err(error.into()),
         }
     }
 }
