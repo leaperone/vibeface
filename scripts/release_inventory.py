@@ -20,7 +20,9 @@ def manifest(app, output):
 
 def verify_manifest(directory, expected=None):
     directory = Path(directory)
-    info = release_format.verify_release_identity(json.loads((directory / 'release.json').read_text()), release_context.contracts())
+    path = directory / 'release.json'
+    release_format.require(path.is_file() and not path.is_symlink(), 'expected a regular release manifest')
+    info = release_format.verify_release_identity(json.loads(path.read_text()), release_context.contracts())
     if expected:
         release_format.require(all(info[k] == value for k, value in expected.items()), 'release manifest pin mismatch')
     names = {asset['name'] for asset in info['assets']}

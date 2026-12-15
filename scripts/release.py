@@ -41,7 +41,7 @@ def main():
     p = sub.add_parser('manifest')
     p.add_argument('app', choices=release_format.APPS)
     p.add_argument('directory', type=Path)
-    for command in ('publish', 'verify-public'):
+    for command in ('publish', 'verify-local', 'verify-public'):
         p = sub.add_parser(command)
         p.add_argument('app', choices=release_format.APPS)
         p.add_argument('directory', type=Path)
@@ -77,6 +77,8 @@ def main():
         release_inventory.collect(args.app, args.input_root, args.output)
     elif args.command == 'dependency':
         release_publisher.dependency(args.app, args.dependency, args.target, args.output)
+    elif args.command == 'verify-local':
+        release_inventory.verify_release(args.app, args.directory, release_context.identity(args.app))
     elif args.command == 'publish':
         release_publisher.publish(args.app, args.directory)
     elif args.command == 'verify-public':

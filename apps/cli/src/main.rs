@@ -917,6 +917,8 @@ async fn run_cli() -> Result<()> {
 
 fn exec_core(args: &[&str]) -> Result<()> {
     let binary = core_binary()?;
+    #[cfg(target_os = "macos")]
+    let binary = update::macos::service_core(&binary)?;
     #[cfg(unix)]
     {
         Err(vibeface_bridge::platform::program::become_program(

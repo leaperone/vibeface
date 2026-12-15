@@ -27,6 +27,7 @@ jobs:
       matrix:
         include:
           # Release / native restores these keys: rust-cache prefixes the job id `build` with `key`.
+          - {runner: macos-15, target: aarch64-apple-darwin, key: build}
           - {runner: windows-2025, target: x86_64-pc-windows-msvc, key: windows-static-crt-build}
           - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, key: build}
           - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, key: build}
@@ -62,3 +63,6 @@ jobs:
           if [[ "$TARGET" == *-windows-msvc ]]; then CARGO_ENCODED_RUSTFLAGS+=$'\x1f-C\x1ftarget-feature=+crt-static'; fi
           export CARGO_ENCODED_RUSTFLAGS
           cargo build --release --locked -p vibeface-core --target "$TARGET"
+          if [[ "$TARGET" == aarch64-apple-darwin ]]; then
+            cargo build --release --locked -p vibeface --target "$TARGET"
+          fi

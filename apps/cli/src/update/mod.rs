@@ -1,4 +1,6 @@
 use vibeface_control::inspection::{Inspection, NodeIdentity, NodeStatus};
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 pub mod release;
 mod service;
 
@@ -155,7 +157,18 @@ fn absolute_path(value: &str) -> Result<PathBuf, String> {
 }
 
 fn core_binary() -> Result<PathBuf> {
-    vibeface_control::sibling_core(&std::env::current_exe()?)
+    package_core(
+        std::env::current_exe()?
+            .parent()
+            .context("CLI executable has no parent")?,
+    )
+}
+
+fn package_core(package: &Path) -> Result<PathBuf> {
+    let core = package.join(PROGRAMS[1]);
+    #[cfg(target_os = "macos")]
+    let core = macos::service_core(&core)?;
+    Ok(core)
 }
 
 async fn inspect(data: &Path, core: &Path) -> Result<Inspection> {
@@ -536,7 +549,7 @@ async fn act(options: Update, data: PathBuf) -> Result<()> {
             if let Err(error) = applied {
                 match recover(&policy, &data).await {
                     Ok(()) if installed(&policy.install_root)? == journal.candidate => {
-                        maintenance_commit(&data)
+                        maintenance_commit(&data, &journal.candidate)
                             .await
                             .context("confirmed update must reopen admission")?;
                         healthy(&data, &journal.candidate, &journal.device_id).await?;
@@ -579,8 +592,8 @@ async fn act(options: Update, data: PathBuf) -> Result<()> {
     }
 }
 
-async fn maintenance_commit(data: &Path) -> Result<()> {
-    let core = core_binary()?;
+async fn maintenance_commit(data: &Path, package: &Path) -> Result<()> {
+    let core = package_core(package)?;
     let mut last = None;
     for attempt in 0..15 {
         match inspect(data, &core).await {
@@ -919,7 +932,7 @@ async fn acknowledge(
 ) -> Result<()> {
     journal.phase = Phase::Confirmed;
     persist(&data.join("update-pending.json"), journal)?;
-    service.commit(data).await?;
+    service.commit(data, &journal.candidate).await?;
     retain_committed_artifacts(policy, data, journal);
     Ok(())
 }
@@ -1064,7 +1077,7 @@ async fn recover_with_service(
             .await
             .is_ok()
     {
-        service.commit(data).await?;
+        service.commit(data, &journal.candidate).await?;
         retain_committed_artifacts(policy, data, &journal);
         return Ok(());
     }
@@ -1081,7 +1094,7 @@ async fn recover_with_service(
     journal.candidate = wanted;
     journal.phase = Phase::Confirmed;
     persist(&pending, &journal)?;
-    service.commit(data).await?;
+    service.commit(data, &journal.candidate).await?;
     if confirmed {
         retain_committed_artifacts(policy, data, &journal);
     }
@@ -1121,7 +1134,7 @@ pub(crate) async fn recover_desktop_managed(data: &Path, managed_root: &Path) ->
     let policy = desktop_managed_policy(managed_root)?;
     let journal: Journal = serde_json::from_slice(&fs::read(&pending)?)?;
     let current = installed(&policy.install_root)?;
-    let inspected = inspect(data, &current.join(PROGRAMS[1])).await?;
+    let inspected = inspect(data, &package_core(&current)?).await?;
     ensure!(
         inspected.status == NodeStatus::Stopped,
         "desktop_node_recovery_required"
@@ -1278,7 +1291,7 @@ where
     );
     let policy = desktop_managed_policy(release.managed_root)?;
     if data.join("update-pending.json").exists() && release.resume_service {
-        let inspected = inspect(data, &release.previous.join(PROGRAMS[1])).await?;
+        let inspected = inspect(data, &package_core(&release.previous)?).await?;
         ensure!(
             inspected.status == NodeStatus::Stopped,
             "desktop_node_recovery_required"
@@ -1304,7 +1317,7 @@ where
         state_reset: false,
     };
     if release.resume_service {
-        let inspected = inspect(data, &release.previous.join(PROGRAMS[1])).await?;
+        let inspected = inspect(data, &package_core(&release.previous)?).await?;
         inspected
             .require_identity(&NodeIdentity {
                 data_dir: data.to_owned(),
@@ -1409,6 +1422,7 @@ async fn wait_for_node_lock(data: &Path) -> Result<File> {
 
 async fn healthy(data: &Path, package: &Path, device_id: &str) -> Result<()> {
     let version = manifest(package)?.core_version.to_string();
+    let core = package_core(package)?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1420,7 +1434,7 @@ async fn healthy(data: &Path, package: &Path, device_id: &str) -> Result<()> {
     let mut attempts = 0_u32;
     while attempts < 150 && std::time::Instant::now() < deadline {
         attempts += 1;
-        match inspect(data, &package.join(PROGRAMS[1])).await {
+        match inspect(data, &core).await {
             Ok(inspected) => {
                 if inspected.status != NodeStatus::Running {
                     last = inspected
@@ -1903,6 +1917,7 @@ mod tests {
 
         let root = sandbox();
         let candidate = package(&root, "9.0.0");
+        privatefs::point_dir_link(&candidate, &root.join("current"))?;
         let data = root.join("data");
         private_dir(&data)?;
         let marker = root.join("candidate-inspected");
@@ -1921,7 +1936,7 @@ mod tests {
         fs::write(
             &core,
             format!(
-                "#!/bin/sh\ncat >/dev/null\ntouch '{}'\nprintf '%s\\n' '{}'\n",
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"$0\" >'{}'\nprintf '%s\\n' '{}'\n",
                 marker.display(),
                 response
             ),
@@ -1935,6 +1950,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(marker.exists(), "health must execute the candidate Core");
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            PathBuf::from(fs::read_to_string(&marker)?),
+            root.join("service-runtime/vibeface-core")
+        );
         assert!(error.to_string().contains("unexpected version or identity"));
         for (case, (web_enabled, http_enabled, http_device, succeeds)) in [
             (false, false, "other", true),
@@ -2517,9 +2537,10 @@ mod tests {
         async fn device_id(&self, _: &Path) -> Result<String> {
             Ok("device".into())
         }
-        async fn commit(&self, data: &Path) -> Result<()> {
+        async fn commit(&self, data: &Path, package: &Path) -> Result<()> {
             let pending = data.join("update-pending.json");
             let journal: Journal = serde_json::from_slice(&fs::read(&pending)?)?;
+            assert_eq!(package, journal.candidate);
             ensure!(
                 journal.phase == Phase::Confirmed,
                 "only a confirmed activation can open admission"

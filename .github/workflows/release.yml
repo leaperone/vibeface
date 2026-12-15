@@ -129,7 +129,7 @@ jobs:
       app: cli
       tag: ${{ needs.identity.outputs.tag }}
       artifact_id: ${{ needs.collect.outputs.artifact_id }}
-    permissions: {contents: write, actions: read}
+    permissions: {contents: write, actions: read, id-token: write, attestations: write}
   npm:
     needs: [identity, collect, publish-cli]
     if: needs.identity.outputs.publish == 'true' && needs.publish-cli.result == 'success'

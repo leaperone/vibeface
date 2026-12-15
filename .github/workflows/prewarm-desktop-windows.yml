@@ -1,5 +1,7 @@
-name: Cache / Windows Desktop release dependencies
+name: Cache / Desktop release dependencies
 on:
+  schedule:
+    - cron: '23 7 * * *'
   push:
     branches: [main]
     paths:
@@ -19,11 +21,17 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: desktop-windows-release-dependencies
+  group: desktop-release-dependencies
   cancel-in-progress: false
 jobs:
   dependencies:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {runner: macos-15, target: aarch64-apple-darwin}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
       run: {shell: bash}
@@ -35,27 +43,32 @@ jobs:
         run: printf 'PY=%s\n' "$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
       - uses: ./.github/actions/native-desktop
       - uses: ./.github/actions/msvc-environment
+        if: runner.os == 'Windows'
       # Match release-desktop.yml's key and desktop job before building.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         id: lookup
         with:
-          shared-key: gpui-native-x86_64-pc-windows-msvc-desktop
+          shared-key: gpui-native-${{ matrix.target }}-desktop
           lookup-only: 'true'
           save-if: 'false'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         if: steps.lookup.outputs.cache-hit != 'true'
         with:
-          shared-key: gpui-native-x86_64-pc-windows-msvc-desktop
+          shared-key: gpui-native-${{ matrix.target }}-desktop
       - name: Build exact Desktop release dependencies on a miss
         if: steps.lookup.outputs.cache-hit != 'true'
         run: |
-          target=x86_64-pc-windows-msvc
+          target="${{ matrix.target }}"
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           [[ "$(rustc -vV | sed -n 's/^host: //p')" == "$target" ]]
           CARGO_ENCODED_RUSTFLAGS="$("$PY" -B scripts/release-rustflags.py)"
-          CARGO_ENCODED_RUSTFLAGS+=$'\x1f-C\x1ftarget-feature=+crt-static'
+          if [[ "$target" == *-windows-msvc ]]; then CARGO_ENCODED_RUSTFLAGS+=$'\x1f-C\x1ftarget-feature=+crt-static'; fi
           export CARGO_ENCODED_RUSTFLAGS
           cargo build --release --locked --target "$target" -p vibeface-desktop
+          if [[ "$target" == aarch64-apple-darwin ]]; then
+            lipo "target/$target/release/vibeface-desktop" -verify_arch arm64
+            exit 0
+          fi
           binary="target/$target/release/vibeface-desktop.exe"
           "$PY" -B - "$binary" <<'PY'
           import struct, sys

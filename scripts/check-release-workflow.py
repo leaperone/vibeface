@@ -155,6 +155,11 @@ def check_entry(app, source):
                     'Desktop must consume its pinned CLI runtime tag')
             require(inherited_permission(block, header, 'actions', 'read'), 'Desktop caller must pass dependency CI read access')
         elif producer in ('android', 'ios'):
+            if producer == 'android':
+                require("publish: ${{ needs.identity.outputs.publish == 'true' }}" in block
+                        and 'ANDROID_SIGNING_CONFIGURED:' in workflow['identity']
+                        and 'vars.ANDROID_CERTIFICATE_SHA256' in workflow['identity'],
+                        'Android publication must require signing and an independent certificate pin')
             helper = 'release-apps.yml' if producer == 'android' else 'release-ios.yml'
             require('uses: ./.github/workflows/' + helper in block
                     and scalar(block, 'version') == '${{ needs.identity.outputs.version }}', 'Mobile producer identity differs')
@@ -176,6 +181,7 @@ def check_entry(app, source):
     require(needs(publish) == {'identity', 'collect'} and 'uses: ./.github/workflows/release-publish.yml' in publish
             and scalar(publish, 'app') == app and scalar(publish, 'tag') == '${{ needs.identity.outputs.tag }}'
             and scalar(publish, 'artifact_id') == '${{ needs.collect.outputs.artifact_id }}'
+            and permission(publish, 'attestations', 'write') and permission(publish, 'id-token', 'write')
             and permission(publish, 'contents', 'write') and permission(publish, 'actions', 'read'),
             'publisher must consume the collected immutable artifact for this exact tag')
     good = {'identity': 'success', 'collect': 'success'}
@@ -244,13 +250,27 @@ def check_helpers(helpers):
             'npm artifact output must name its real immutable upload')
     require("if: inputs.app == 'cli'" in collect and 'npm-package-${{ inputs.source_sha }}-${{ github.run_attempt }}' in collect,
             'npm artifacts must belong to the original CLI collector attempt')
+    android = helpers['release-apps.yml']
+    require('if: inputs.publish' in android and 'scripts/android_signing.py' in android
+            and 'vars.ANDROID_CERTIFICATE_SHA256' in android
+            and android.index('scripts/android_signing.py') < android.index('scripts/release.py mobile-provenance'),
+            'sign final Android bytes before checksums and provenance')
     publish = helpers['release-publish.yml']
     require('artifact-ids: ${{ inputs.artifact_id }}' in publish and 'fetch-depth: 0' in publish
             and "ref: '${{ inputs.tag }}'" in publish and permission(publish, 'actions', 'read')
-            and 'GH_TOKEN: ${{ github.token }}' in publish
+            and publish.count('GH_TOKEN: ${{ github.token }}') == 2
             and 'scripts/release.py plan --app "$RELEASE_APP" --tag "$RELEASE_TAG" --require-main --publish' in publish
             and 'scripts/release.py publish "$RELEASE_APP" .artifacts/release' in publish,
             'publisher must recheck exact tag/CI and publish only audited bytes')
+    require(permission(publish, 'attestations', 'write') and permission(publish, 'id-token', 'write')
+            and re.search(r'uses: actions/attest@[0-9a-f]{40} ', publish)
+            and 'subject-path: .artifacts/release/release.json' in publish
+            and 'scripts/android_signing.py .artifacts/release/*-android.apk' in publish
+            and "if: inputs.app == 'mobile'" in publish and 'vars.ANDROID_CERTIFICATE_SHA256' in publish
+            and publish.index('scripts/android_signing.py') < publish.index('uses: actions/attest@')
+            and 'scripts/release.py verify-local' in publish
+            and publish.index('scripts/release.py verify-local') < publish.index('uses: actions/attest@')
+            < publish.index('scripts/release.py publish '), 'require provenance before publication')
     compose = helpers['release-compose.yml']
     for app in ('core', 'app'):
         require(f'dependency --app cli --dependency {app} --target "$TARGET"' in compose,
@@ -303,7 +323,7 @@ def coordinator_job(source, name, group, command):
 
 def check_hourly(source):
     require(events(source) == {'schedule', 'workflow_run', 'workflow_dispatch'}
-            and re.findall(r"^    - cron: '([^']+)'$", source, re.M) == ['17 * * * *']
+            and re.findall(r"^    - cron: '([^']+)'$", source, re.M) == ['17 * * * *', '47 * * * *']
             and "workflows: ['CI / Core']" in source and 'types: [completed]' in source and 'branches: [main]' in source,
             'Core coordinator must preserve the hourly schedule and completed main CI trigger')
     block = coordinator_job(source, 'hourly', 'independent-hourly-releases', 'python3 -B scripts/hourly.py')
@@ -319,7 +339,8 @@ def check_hourly(source):
 
 
 def check_daily(source):
-    require(events(source) == {'schedule', 'workflow_dispatch'}
+    require(events(source) == {'schedule', 'workflow_dispatch', 'workflow_run'}
+            and "workflows: ['Release / Core Hourly']" in source and 'types: [completed]' in source and 'branches: [main]' in source
             and re.findall(r"^    - cron: '([^']+)'\n      timezone: ([^\n]+)$", source, re.M)
             == [('0 18 * * *', 'America/Los_Angeles')]
             and source.count('cron:') == 1,
@@ -327,9 +348,11 @@ def check_daily(source):
     block = coordinator_job(source, 'clients', 'independent-daily-client-releases', 'python3 -B scripts/hourly.py --clients')
     for ref in ('refs/heads/main', 'refs/heads/other'):
         for event in ('schedule', 'workflow_run', 'workflow_dispatch'):
-            context = {'github.ref': ref, 'github.event_name': event}
-            require(evaluate(guard(block), context=context) == (ref == 'refs/heads/main' and event in ('schedule', 'workflow_dispatch')),
-                    'client coordinator must reject all but scheduled or manual main runs')
+            for conclusion in ('success', 'failure', 'skipped', 'cancelled'):
+                context = {'github.ref': ref, 'github.event_name': event, 'github.event.workflow_run.conclusion': conclusion}
+                expected = ref == 'refs/heads/main' and (event != 'workflow_run' or conclusion == 'success')
+                require(evaluate(guard(block), context=context) == expected,
+                        'client coordinator must reject non-main runs and unsuccessful wakeups')
 
 
 def check_deployment(source, entries):
@@ -467,12 +490,16 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
             ('needs: [identity, collect]', 'needs: [identity]'),
             ('artifact_ids: ${{ needs.' + first + '.outputs.artifact_id }}', 'artifact_ids: arbitrary-name'),
             ('artifact_id: ${{ needs.collect.outputs.artifact_id }}', 'artifact_id: 123'),
-            ('permissions: {contents: write, actions: read}', 'permissions: {contents: read, actions: read}'),
+            ('permissions: {contents: write, actions: read, id-token: write, attestations: write}', 'permissions: {contents: read, actions: read}'),
+            ('attestations: write', 'attestations: none'),
             ('  actions: read\n', '  actions: none\n'),
             ('scripts/release-entry.py --app', 'scripts/release.py publish'),
         ):
             candidate = source.replace(before, after, 1)
             require(candidate != source, 'mutation did not reach ' + app + ': ' + before)
+            rejects(lambda: check_entry(app, candidate))
+        if app == 'mobile':
+            candidate = source.replace("publish: ${{ needs.identity.outputs.publish == 'true' }}", "publish: false")
             rejects(lambda: check_entry(app, candidate))
         if app == 'cli':
             candidate = source.replace('needs: [identity, collect, publish-cli]', 'needs: [identity, collect]')
@@ -488,6 +515,11 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
         ('release-collect.yml', 'steps.npm.outputs.artifact-id', 'steps.upload.outputs.artifact-id'),
         ('release-publish.yml', 'artifact-ids: ${{ inputs.artifact_id }}', 'name: mutable-name'),
         ('release-publish.yml', '--require-main --publish', '--publish'),
+        ('release-apps.yml', 'scripts/android_signing.py', 'skip'),
+        ('release-publish.yml', 'scripts/android_signing.py', 'skip'),
+        ('release-publish.yml', 'scripts/release.py verify-local', 'skip'),
+        ('release-publish.yml', 'subject-path: .artifacts/release/release.json', 'subject-path: other'),
+        ('release-publish.yml', 'attestations: write', 'attestations: none'),
         ('release-publish.yml', 'GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: empty'),
         ('release-compose.yml', '--dependency core', '--dependency app'),
         ('release-desktop.yml', '--dependency cli', '--dependency core'),
@@ -531,6 +563,7 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
     for before, after in (
         ("cron: '0 18 * * *'", "cron: '0 * * * *'"),
         ('America/Los_Angeles', 'UTC'),
+        ("github.event.workflow_run.conclusion == 'success'", "true"),
         ('  workflow_dispatch:\n', ''),
         ('on:\n', 'on:\n  push:\n'),
         ("github.ref == 'refs/heads/main'", 'true'),

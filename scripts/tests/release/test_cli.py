@@ -102,10 +102,26 @@ class CliContracts(unittest.TestCase):
                 start = text.index('    parser = argparse.ArgumentParser')
                 end = text.index('    if args.command')
                 return text[start:end].replace('release_format.', '')
-            self.assertEqual(parser_source(SOURCE / 'release.py'), parser_source(baseline.scripts / 'release.py'))
+            expected = parser_source(baseline.scripts / 'release.py').replace(
+                "('publish', 'verify-public')", "('publish', 'verify-local', 'verify-public')")
+            self.assertEqual(parser_source(SOURCE / 'release.py'), expected)
             self.assertEqual({n.args[0].value for n in ast.walk(ast.parse((SOURCE / 'release.py').read_text()))
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == 'add_parser' and n.args and isinstance(n.args[0], ast.Constant)},
                 {'plan','component','stage-native','compose','seal-bundle','manifest','collect','dependency','verify-desktop','mobile-provenance','self-test'})
+
+    def test_verify_local_requires_complete_assets_and_a_regular_manifest(self):
+        with Fixture() as f:
+            out = f.component('app')
+            self.assertEqual(f.cli('verify-local', 'app', out).stdout, '')
+            manifest = out / 'release.json'
+            original = f.root / 'manifest-copy'
+            manifest.rename(original)
+            manifest.symlink_to(original)
+            f.cli('verify-local', 'app', out, code=1)
+            manifest.unlink()
+            original.rename(manifest)
+            next(out.glob('*.tar.gz')).write_bytes(b'changed')
+            f.cli('verify-local', 'app', out, code=1)
 
     def test_argparse_and_runtime_errors(self):
         with Fixture() as f:

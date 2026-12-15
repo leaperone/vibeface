@@ -28,7 +28,7 @@ Desktop 的来源收据记录自身身份、GPUI 版本和内置 CLI 归档的�
 
 每个应用只汇总自身的构建目标。生产者通过本次运行的不可变 artifact ID 传递制品；完整校验后才追加公开 `release.json`。缺少清单的 Release 不供安装器、更新器、下游组包或部署消费。已公开 Tag 和资产字节不覆盖；同一 Tag 重跑时先对账，字节冲突时停止并使用新版本。
 
-信任边界是官方 GitHub 仓库、不可变 Tag、HTTPS 和 GitHub 提供的资产摘要。SHA256 清单不等同于独立发布签名。macOS 程序另有 Developer ID 签名与 notarization；Windows Stable 需要 Authenticode，Hourly/RC 可交付明确标注的未签名预览。
+信任边界是官方 GitHub 仓库、不可变 Tag、HTTPS 和 GitHub 提供的资产摘要。发布前重新核对完整制品和来源，并为包含各项 SHA256 的 `release.json` 创建 GitHub 构建来源证明。下载后用 `gh attestation verify release.json --repo leaperone/vibeface` 及清单中的哈希分别核对来源与制品内容。历史发布不补签。macOS 程序另有 Developer ID 签名与 notarization；Windows Stable 需要 Authenticode，Hourly/RC 可交付明确标注的未签名预览。
 
 ### CLI 包的构建信息
 
@@ -38,9 +38,9 @@ CLI 包中的 `BUILD-INFO.json` 记录包的来源。发行包中，CLI 的身�
 
 ## 自动发布
 
-`hourly.yml` 在 UTC 每小时 17 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 在 `America/Los_Angeles` 每日 18:00 定时启动客户端发布并跟随夏令时，也可在 main 手动运行（手动运行时按派发时刻的 UTC 小时与最新绿色 main / Core 截止）。构建和发布可能稍后完成。
+`hourly.yml` 在 UTC 每小时 17 分和 47 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 在 `America/Los_Angeles` 每日 18:00 定时启动客户端发布并跟随夏令时，Core 协调器成功后也会补查最近的每日批次。补查和重试均跳过缺少当前签名与来源证明检查的旧批次。相同截止点已有成功记录时跳过，旧批次被后续批次取代时记录 superseded。也可在 main 手动运行（手动运行时按派发时刻的 UTC 小时与最新绿色 main / Core 截止）。构建和发布可能稍后完成。
 
-协调器用 `vibeface-release` GitHub App 的短期 token（仓库变量 `VIBEFACE_RELEASE_APP_ID`、secret `VIBEFACE_RELEASE_APP_PRIVATE_KEY`，仅 contents/workflows 写权限）推送生成的 tag，其余 API 与派发仍用 `GITHUB_TOKEN`；tag 推送触发的发布运行会被复用，不重复派发。
+协调器通过 GitHub API 创建机器人签名提交，核对签名验证状态、父提交、生成树、提交者和消息。验证通过后才用 `vibeface-release` GitHub App 的短期 token（仓库变量 `VIBEFACE_RELEASE_APP_ID`、secret `VIBEFACE_RELEASE_APP_PRIVATE_KEY`，仅 contents/workflows 写权限）创建轻量 Tag，其余 API 与派发仍用 `GITHUB_TOKEN`。Tag 创建触发的发布运行会被复用，不重复派发。
 
 每日客户端批次固定一个通过 main push CI 的源码和 UTC 小时版本后缀，继续使用 Hourly 分发渠道。Web App、CLI/npm、Desktop 和 Mobile（Android APK 与 iOS）按构建输入或依赖 pin 的变化发布，无变化时复用完整 Release。CLI 锁定批次截止时最新完整发布且验证通过的 Hourly Core，以及本批次选定的 Web App。Desktop 锁定选定的 CLI。协调器跟踪各个组件的发布运行，可跨小时继续依赖构建。官网仅手动发布。
 
@@ -82,7 +82,7 @@ Unix 与 Windows 安装器、Rust 更新器只跟踪 `cli-v` 发布线。Stable 
 
 安装 CLI 或 Desktop 受管 Node 的后台服务时会同时注册定时更新。Desktop App 本体跟踪独立的 `desktop-v` 发布及自己的渠道。下载的 App 包通过 Release 清单、制品摘要和适用的系统签名校验后，在正常退出时切换。更换桌面 App 不替换仍在运行的后台服务。
 
-npm 安装仍由 npm 更新，不由 Rust updater 更新。npm 的 Stable、RC、Hourly 分别使用 `latest`、`rc`、`hourly` dist-tag。CLI Release 完成后，`npm-publish.yml` 通过 OIDC 发布原不可变 `.tgz`；registry 对账确认 integrity 和渠道后才报告成功，不重复发布未知结果，也不把 dist-tag 回拨到较旧版本。
+npm 安装仍由 npm 更新，不由 Rust updater 更新。npm 的 Stable、RC、Hourly 分别使用 `latest`、`rc`、`hourly` dist-tag。CLI Release 完成后，`npm-publish.yml` 通过 OIDC 发布原不可变 `.tgz`；整包索引缺少目标版本时，写入前再查询精确版本和渠道。已有版本不重发，渠道已超前时不回拨。一次运行只尝试上传一次，核对摘要和渠道后才报告成功。
 
 npm Trusted Publishing 的自动调用方保持 `release.yml`，手动入口为 `npm-publish.yml`，两者使用 `npm-release` environment。权限配置由 npm/GitHub 控制，代码改动不能证明远端 trust 已生效。
 
@@ -94,6 +94,8 @@ npm Trusted Publishing 的自动调用方保持 `release.yml`，手动入口为 
 | Linux ARM64 | `aarch64-unknown-linux-gnu` | Ubuntu 24.04 ARM64 |
 | macOS Apple Silicon | `aarch64-apple-darwin` | macOS 15 |
 | Windows x64 | `x86_64-pc-windows-msvc` | Windows 2025，静态 MSVC CRT |
+
+Android 公开发布要求配置受控发布密钥库、密码、别名、密钥密码及独立的公开证书 SHA256 指纹。由发布步骤签署最终 APK，核对单一签名者并拒绝调试证书，公开前再次验证。仅构建时不使用发布密钥。旧调试签名安装无法直接覆盖升级到新签名，换签前应验证数据保留方案。
 
 macOS Core 和 CLI 各自签名、公证，Desktop 保留其已封存依赖的签名，不再重签依赖。仓库需要现有 `MACOS_CERTIFICATE_P12_BASE64`、`MACOS_CERTIFICATE_PASSWORD`、`APPLE_API_KEY_P8_BASE64`、`APPLE_API_KEY_ID` 和 `APPLE_API_ISSUER_ID`。Windows 使用现有 `WINDOWS_CERTIFICATE_PFX_BASE64` 和相关校验配置；不会购买证书或修改系统信任设置。
 

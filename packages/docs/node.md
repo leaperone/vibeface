@@ -667,7 +667,9 @@ vibeface service uninstall
 
 `check` 只查询与校验版本信息。`apply` 仅安装声明与当前数据格式兼容的包，需要安全的空闲窗口。待投递消息、排队与活动管理轮、活动任务和待核对记录都会阻止安装，先完成或核对原任务，不需要关闭网页。升级不会调用模型或修改 Provider 密钥。
 
-自动更新使用当前账户的定时服务。macOS 在载入时及每小时检查。Linux systemd 用户定时器和 Windows 计划任务每小时检查。Linux 退出登录后能否继续运行取决于 lingering。节点停止、忙碌或有待核对结果时会推迟更新。更新日志位于数据目录的 `update.stdout.log` 与 `update.stderr.log`，`vibeface service status` 可查看定时任务状态。
+自动更新使用当前账户的定时服务。macOS 在载入时启动 Node，更新器每 3600 秒检查一次。Linux systemd 用户定时器和 Windows 计划任务每小时检查。Linux 退出登录后能否继续运行取决于 lingering。节点停止、忙碌或有待核对结果时会推迟更新。更新日志位于数据目录的 `update.stdout.log` 与 `update.stderr.log`，`vibeface service status` 可查看定时任务状态。
+
+macOS 更新器在首次执行候选 CLI 和 Core 前，分别核对 Developer ID、开发团队、程序标识、强化运行时和 Apple 公证。受管安装的服务启动、升级健康检查和维护确认都使用安装根目录下固定的 `service-runtime/vibeface-core`。运行前核对当前包，内容变化时用原子替换切换或回退。系统仍可能在访问外接盘上的项目时询问授权。
 
 更新器先核对包和存储兼容声明，再停止 Node 并切换 `current`。新进程健康检查失败时只恢复上一份程序入口，不自动还原数据库；会话、身份、配置和凭证仍保存在原数据目录。校验、网络和安装失败可通过 `update status` 与更新日志查看。
 

@@ -108,20 +108,57 @@ function registryState(packument, version, integrity) {
   return latest === undefined || compareWithinChannel(version, latest) > 0n ? 'absent' : 'superseded';
 }
 
-async function publishOnce(version, integrity, { read = readRegistry, publish, pause = sleep, attempts = 60 }) {
-  const state = registryState(await read(), version, integrity);
+// The full packument can lag behind the version and channel endpoints after npm publish.
+async function readPublished(version, request = fetch) {
+  const channel = npmDistTag(parseReleaseVersion(version).channel);
+  async function metadata(selector) {
+    const response = await request(`${registry}@leaperone%2fvibeface/${selector}`, {
+      headers: { accept: 'application/json', 'cache-control': 'no-cache' },
+      signal: AbortSignal.timeout(15000), redirect: 'error',
+    });
+    if (response.status === 404) return null;
+    assert(response.ok, `registry metadata HTTP ${response.status}`);
+    const record = await response.json();
+    assert(record?.name === packageName && typeof record.version === 'string' &&
+      typeof record.dist?.integrity === 'string', 'invalid registry version identity');
+    return record;
+  }
+  const [exact, tagged] = await Promise.all([metadata(version), metadata(channel)]);
+  if (!exact && !tagged) return null;
+  if (exact) assert.equal(exact.version, version, 'wrong registry version');
+  if (exact && tagged?.version === version) assert.equal(tagged.dist.integrity, exact.dist.integrity, 'channel integrity mismatch');
+  return {
+    versions: { ...(tagged ? { [tagged.version]: tagged } : {}), ...(exact ? { [version]: exact } : {}) },
+    'dist-tags': tagged ? { [channel]: tagged.version } : {},
+  };
+}
+
+async function publishOnce(version, integrity, { read = readRegistry, confirm = read, publish, pause = sleep, attempts = 60 }) {
+  let state = registryState(await read(), version, integrity);
+  if (state === 'absent') state = registryState(await confirm(), version, integrity);
   if (state === 'complete' || state === 'superseded') return state;
   assert.equal(state, 'absent', 'existing version has a missing or older channel tag; reconcile without republishing');
   let result;
+  const start = Date.now();
   try { result = await publish(); } catch (error) { result = error.message; }
+  const returned = Date.now();
+  console.log(`npm upload request returned after ${returned - start} ms`);
   let lastError = 'version or channel tag is not visible yet';
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt) await pause(15000);
     try {
-      if (registryState(await read(), version, integrity) === 'complete') return 'complete';
+      const record = await (attempt % 4 === 3 ? read : confirm)();
+      const state = registryState(record, version, integrity);
+      if (state === 'complete') {
+        console.log(`npm version integrity and channel confirmed after ${Date.now() - returned} ms`);
+        return 'complete';
+      }
+      lastError = state === 'unreconciled' ? 'channel is behind the published version' : 'version not visible';
+      if (attempt === 0 || attempt % 10 === 9) console.log(`npm verification attempt ${attempt + 1}: ${lastError}`);
     } catch (error) {
       if (error.message.includes('integrity mismatch')) throw error;
       lastError = error.message;
+      if (attempt === 0 || attempt % 10 === 9) console.log(`npm verification attempt ${attempt + 1}: registry read failed`);
     }
   }
   throw new Error(`npm publication is unverified (${result}); ${lastError}. Reconcile the registry before retrying.`);
@@ -201,7 +238,7 @@ async function selfTest() {
     assert.equal(registryState(registry(next, true), candidate, integrity), 'complete');
     assert.throws(() => registryState(registry(candidate, true), candidate, 'sha512-mismatch'), /integrity mismatch/);
     let writes = 0;
-    const reads = [registry(previous), registry(candidate, true)];
+    const reads = [registry(previous), null, registry(candidate, true)];
     assert.equal(await publishOnce(candidate, integrity, { read: async () => reads.shift(),
       publish: () => { writes++; throw new Error('publish response lost'); }, pause: async () => {}, attempts: 1 }), 'complete');
     assert.equal(writes, 1);
@@ -229,6 +266,28 @@ async function selfTest() {
   await assert.rejects(readRegistry(async () => ({ status: 200, ok: true, json: async () => null })), /invalid npm packument/);
   await assert.rejects(readRegistry(async () => { throw new Error('transport failed'); }), /transport failed/);
   await assert.rejects(readRegistry(async () => ({ status: 200, ok: true, json: async () => { throw new Error('invalid JSON'); } })), /invalid JSON/);
+  const response = (value, digest = integrity) => ({ ok: true, status: 200,
+    json: async () => ({ name: packageName, version: value, dist: { integrity: digest } }) });
+  const targeted = async url => response(url.endsWith('/hourly') ? newer : version);
+  assert.equal(registryState(await readPublished(version, targeted), version, integrity), 'complete');
+  await assert.rejects(readPublished(version, async () => response(newer)), /wrong registry version/);
+  await assert.rejects(readPublished(version, async url => response(version, url.endsWith('/hourly') ? 'bad' : integrity)), /integrity mismatch/);
+  assert.equal(await readPublished(version, async () => ({status: 404})), null);
+  let confirmedWrites = 0;
+  assert.equal(await publishOnce(version, integrity, {
+    read: async () => null, confirm: () => readPublished(version, targeted),
+    publish: () => { confirmedWrites++; }, attempts: 1,
+  }), 'complete');
+  const ahead = url => url.endsWith('/hourly') ? response(newer) : { status: 404 };
+  assert.equal(await publishOnce(version, integrity, {
+    read: async () => null, confirm: () => readPublished(version, ahead),
+    publish: () => { confirmedWrites++; }, attempts: 1,
+  }), 'superseded');
+  await assert.rejects(publishOnce(version, integrity, {
+    read: async () => null, confirm: () => readPublished(version, async () => response(version, 'bad')),
+    publish: () => { confirmedWrites++; }, attempts: 1,
+  }), /integrity mismatch/);
+  assert.equal(confirmedWrites, 0);
   let writes = 0;
   const publish = () => { writes++; throw new Error('publish response lost'); };
   for (const value of [packument(), packument(newer)]) {
@@ -241,7 +300,7 @@ async function selfTest() {
   }
   await assert.rejects(publishOnce(version, 'sha512-different', { read: async () => packument(), publish }), /integrity mismatch/);
   assert.equal(writes, 0);
-  const reads = [packument('0.0.1-hourly.2026110523', false), null, new Error('transient read failed'), packument(null), packument(newer)];
+  const reads = [packument('0.0.1-hourly.2026110523', false), null, null, new Error('transient read failed'), packument(null), packument(newer)];
   await publishOnce(version, integrity, { read: async () => {
     const value = reads.shift();
     if (value instanceof Error) throw value;
@@ -281,7 +340,7 @@ try {
       assert.equal(receipt.version, version);
       assert.equal(receipt.source_commit, process.env.GITHUB_SHA);
       assert(/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(receipt.integrity), 'invalid package integrity');
-      const state = await publishOnce(version, receipt.integrity, { publish: () => {
+      const state = await publishOnce(version, receipt.integrity, { confirm: () => readPublished(version), publish: () => {
         const result = spawnSync('npm', ['publish', archive, '--tag', channel, '--access', 'public', '--provenance',
           '--ignore-scripts', `--registry=${registry}`], { stdio: 'inherit' });
         return result.error?.message ?? `npm exit ${result.status}`;

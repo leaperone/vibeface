@@ -11,7 +11,7 @@ jobs:
   publish:
     name: publish-${{ inputs.app }}
     runs-on: ubuntu-24.04
-    permissions: {contents: write, actions: read}
+    permissions: {contents: write, actions: read, id-token: write, attestations: write}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.tag }}', fetch-depth: 0, persist-credentials: false}
@@ -20,11 +20,26 @@ jobs:
           artifact-ids: ${{ inputs.artifact_id }}
           merge-multiple: true
           path: .artifacts/release
-      - name: Publish verified immutable bytes and final manifest
+      - name: Verify the source and complete release before attestation
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_APP: ${{ inputs.app }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           python3 -B scripts/release.py plan --app "$RELEASE_APP" --tag "$RELEASE_TAG" --require-main --publish
-          python3 -B scripts/release.py publish "$RELEASE_APP" .artifacts/release
+          python3 -B scripts/release.py verify-local "$RELEASE_APP" .artifacts/release
+      - name: Verify the final Android signer before publication
+        if: inputs.app == 'mobile'
+        env:
+          ANDROID_CERTIFICATE_SHA256: ${{ vars.ANDROID_CERTIFICATE_SHA256 }}
+        run: python3 -B scripts/android_signing.py .artifacts/release/*-android.apk
+      - name: Attest the manifest binding every release asset
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: .artifacts/release/release.json
+          create-storage-record: false
+      - name: Publish verified immutable bytes and final manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_APP: ${{ inputs.app }}
+        run: python3 -B scripts/release.py publish "$RELEASE_APP" .artifacts/release

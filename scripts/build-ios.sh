@@ -153,11 +153,18 @@ PY
   export IOS_SIGNING_TEAM="$team" IOS_SIGNING_PROFILE_UUID="$app_uuid" IOS_SHARE_SIGNING_PROFILE_UUID="$share_uuid" IOS_SIGNING_IDENTITY="$identity"
 fi
 
+phase_start=$SECONDS
 # Hayabuild's xcodebuild shim adds -derivedDataPath to -create-xcframework; Apple's binary does not.
 PATH="/usr/bin:$PATH" "$root/scripts/build-mobile-secure.sh" ios
+echo "iOS native libraries: $((SECONDS - phase_start))s"
+phase_start=$SECONDS
 cd "$root/apps/mobile"
 npx expo prebuild --platform ios --no-install
+echo "iOS prebuild: $((SECONDS - phase_start))s"
+phase_start=$SECONDS
 (cd ios && pod install)
+echo "iOS pods: $((SECONDS - phase_start))s"
+phase_start=$SECONDS
 mkdir -p "$(dirname "$archive")"
 rm -rf "$archive"
 signing_args=()
@@ -173,6 +180,7 @@ xcodebuild \
   ARCHS=arm64 \
   ${signing_args[@]+"${signing_args[@]}"} \
   archive
+echo "iOS device archive: $((SECONDS - phase_start))s"
 
 app="$archive/Products/Applications/Vibeface.app"
 extension="$app/PlugIns/expo-sharing-extension.appex"

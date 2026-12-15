@@ -22,8 +22,8 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 | 文件 | Actions 名称 | 触发方式 | 用途 |
 | --- | --- | --- | --- |
 | `ci.yml` | CI / Core | PR、main push、merge queue、手动、复用调用 | PR 与分支 push 只运行 `quick-check`；完整覆盖在 `merge_group` 和手动 `workflow_dispatch`（含复用调用）上运行；该工作流没有 `schedule` 或 Tag 触发器，发布流程自身构建并校验产物 |
-| `hourly.yml` | Release / Core Hourly | UTC 每小时 17 分、成功的 main push CI 完成后、手动 | 仅对账 Core，按输入变化发布 Hourly Tag |
-| `daily.yml` | Release / Clients Daily | 洛杉矶时间每日 18:00（含夏令时），也可在 main 手动运行 | 启动客户端批次，构建完成时间可能更晚 |
+| `hourly.yml` | Release / Core Hourly | UTC 每小时 17 分和 47 分、成功的 main push CI 完成后、手动 | 仅对账 Core，按输入变化发布 Hourly Tag |
+| `daily.yml` | Release / Clients Daily | 洛杉矶时间每日 18:00（含夏令时）、Core 协调器成功后补查、手动 | 启动客户端批次，构建完成时间可能更晚 |
 | `release-core.yml` | Release / Core | `core-v*` push、手动 | 四平台 Core；完整发布后自动部署公共 Node |
 | `release-app.yml` | Release / Web App | `app-v*` push、手动 | 静态 Web App；完整发布后自动部署 App |
 | `release.yml` | Release / CLI | `cli-v*` push、手动 | 四平台 CLI 运行包，消费精确 Core、App 依赖；完整发布后分发同版本 npm 包 |
@@ -31,8 +31,9 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 | `release-mobile.yml` | Release / Mobile | `mobile-v*` push、手动 | Android 与 iOS 制品 |
 | `release-www.yml` | Release / Website | 手动 | 官网与文档，完整发布后自动部署官网 |
 | `npm-publish.yml` | Release / npm | CLI 发布调用、手动 | 核对原始 CLI npm artifact；stable、rc、hourly 分别使用 latest、rc、hourly；手动默认只验证 |
-| `prewarm-core.yml` | Cache / Core release dependencies | 依赖相关路径的 main push、每日定时 | 为 Linux 与 Windows 的 Core 发布预热 Rust 依赖缓存，Tag 发布读取 main 的缓存 |
-| `prewarm-desktop-windows.yml` | Cache / Windows Desktop release dependencies | 相关路径的 main push | 为 Windows Desktop 发布预热缓存 |
+| `prewarm-core.yml` | Cache / Core release dependencies | 依赖相关路径的 main push、每日定时 | 预热 Linux、Windows、macOS 的 Core 依赖和 macOS 的 CLI 依赖，Tag 发布读取 main 的缓存 |
+| `prewarm-desktop-windows.yml` | Cache / Desktop release dependencies | 相关路径的 main push、每日定时 | 预热 Windows 与 macOS Desktop 依赖 |
+| `prewarm-mobile.yml` | Cache / Mobile release dependencies | 相关路径的 main push | 预热 Android 和 iOS 原生依赖、Gradle 和 CocoaPods 下载 |
 | `deploy-node.yml`、`deploy-app.yml`、`deploy-www.yml` | Deploy / Node、Web App、Website | 自动派发或手动 | 分别消费 Core、App、www 的精确已发布 Tag；手动 `apply=false` 默认构建验证与排练 |
 
 `_ci-crypto.yml` 与 `_ci-web.yml` 仅供复用，不是手动入口。发布入口复用 `release-collect.yml`、`release-publish.yml` 和 `release-deploy.yml`，制品按不可变 artifact ID 传递。手动发布默认只构建，真正发布要求现存精确 Tag 和显式 `publish=true`。部署入口统一调用 `deploy-services.yml`，由它持有全局部署锁。`ci.yml` 的 `package_policy` 仅供复用调用，允许 `standard` 或 `linux-native`；公开手动 Core 入口没有模式参数。
@@ -48,7 +49,7 @@ description: 查看 Vibeface CI 如何按改动范围选择检查。
 
 ## PR、main 与 merge queue 的核心检查
 
-PR 与分支 push（含 `main` push）在 `CI / Core` 中只运行 `quick-check`（仍从合并快照或累计差异计算 `scopes`、`docs_only`、`full` 与 `local_process_modes`，供本地专项和 preflight 参考，PR 的 preflight 在本机运行受影响的项）；完整覆盖在 `merge_group` 和手动 `workflow_dispatch`（含复用调用）上运行；该工作流没有 `schedule` 或 Tag 触发器，发布流程自身构建并校验产物。其中 `merge_group`（merge queue）无路径筛选，执行整个工作区的核心检查；`schedule`、`workflow_dispatch` 和发布 Tag 运行全量扩展检查。下表列出路径分类对应的核心检查范围。
+PR 与分支 push（含 `main` push）在 `CI / Core` 中只运行 `quick-check`（仍从合并快照或累计差异计算 `scopes`、`docs_only`、`full` 与 `local_process_modes`，供本地专项和 preflight 参考，PR 的 preflight 在本机运行受影响的项）；完整覆盖在 `merge_group` 和手动 `workflow_dispatch`（含复用调用）上运行；该工作流没有 `schedule` 或 Tag 触发器，发布流程自身构建并校验产物。其中 `merge_group`（merge queue）无路径筛选，执行整个工作区的核心检查。下表列出路径分类对应的核心检查范围。
 
 自动 `main` push 仍从同仓库 `ci.yml` 最近的成功 main push 运行中选择已验证的祖先提交，以该提交到当前 HEAD 的累计差异冻结范围与 `scopes`、`local_process_modes`。查询只读最近 100 条成功运行，排除当前运行、相同 HEAD、其他分支和事件；无可信祖先、API 失败、无 token 或历史不匹配时记为 `full=true`，绝不退回事件的 `before`。分支 push 本身在轻量模式下必需任务固定为 `quick-check`。
 
@@ -146,9 +147,11 @@ python3 scripts/check-delivery.py --sandbox
 
 ## 定期、手动和发布检查
 
-`hourly.yml` 在 UTC 每小时 17 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 在洛杉矶时间每日 18:00 定时启动客户端批次，也可在 main 手动运行（手动运行按派发时刻的 UTC 小时截止）。批次固定通过 main push CI 的源码和 UTC 小时版本后缀，继续使用 Hourly 渠道。
+`hourly.yml` 在 UTC 每小时 17 分和 47 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 在洛杉矶时间每日 18:00 定时启动客户端批次，Core 协调器成功后也会补查最近的每日批次。相同截止点已有成功记录时跳过，旧批次被后续批次取代时记录 superseded。也可在 main 手动运行（手动运行按派发时刻的 UTC 小时截止）。批次固定通过 main push CI 的源码和 UTC 小时版本后缀，继续使用 Hourly 渠道。
 
-协调器用 `vibeface-release` GitHub App 的短期 token（仓库变量 `VIBEFACE_RELEASE_APP_ID`、secret `VIBEFACE_RELEASE_APP_PRIVATE_KEY`，仅 contents/workflows 写权限）推送生成的 tag，其余 API 与派发仍用 `GITHUB_TOKEN`；tag 推送触发的发布运行会被复用，不重复派发。
+协调器核对机器人生成提交的签名与本地重建的树，再用 `vibeface-release` GitHub App 的短期 token（仓库变量 `VIBEFACE_RELEASE_APP_ID`、secret `VIBEFACE_RELEASE_APP_PRIVATE_KEY`，仅 contents/workflows 写权限）创建轻量 Tag，其余 API 与派发仍用 `GITHUB_TOKEN`。Tag 创建触发的发布运行会被复用，不重复派发。
+
+Core 摘要记录上次成功对账、间隔与本次状态，间隔超过两小时告警。客户端日志分别记录触发延迟和新清单公开时间相对批次截止点的延迟。
 
 客户端协调器按构建输入和依赖 pin 决定是否创建新 Tag，并跟踪各个组件的发布运行。已有同批次 Tag 时沿用其中记录的 main parent。官网只通过精确 Tag 和 `publish=true` 手动发布。[构建与发布](releasing.md)
 
@@ -285,11 +288,11 @@ Rust 快、慢组和 Clippy 在计划生成后直接开始。它们不等待或�
 
 ## 缓存与并发
 
-Core 的 concurrency group 包含调用方 workflow、事件、Git ref 和 package policy。标准 Core 的首次 PR、main push 或手动验证会取消同组旧运行，main 累计覆盖选择仍保留未验证的改动；重跑仅在 `run_attempt > 1` 时追加 `run_id`，不取消新提交的运行。Core 的 schedule 和 merge queue 不取消同组正在执行的检查。
+Core 的 concurrency group 包含调用方 workflow、事件、Git ref 和 package policy。标准 Core 的首次 PR、main push 或手动验证会取消同组旧运行，main 累计覆盖选择仍保留未验证的改动；重跑仅在 `run_attempt > 1` 时追加 `run_id`，不取消新提交的运行。merge queue 不取消同组正在执行的检查。
 
 Core 和每日客户端协调器、各应用发布与部署分别遵守自己的并发规则。每个应用的同一 Tag 发布单独串行，构建验证与真实发布分组。
 
-Linux x64 制品任务使用 pnpm 缓存。
+Linux x64 制品任务使用 pnpm 缓存。Tag 只恢复 pnpm 缓存，避免为每个 Tag 重复保存。标准 PR 和 main push 只执行 quick-check，不运行 package-native。其他事件不满足 ci-native-cache.py 的工作流条件，因此当前没有启用这条编译缓存路径。脚本仅从成功的可信 main 运行恢复缓存，运行中的写入者保留槽位，已失败或取消的运行不阻塞下一次补写。
 
 `ci` 工作流中的 Rust 缓存仅在 `refs/heads/main` 或显式 `workflow_dispatch` 时保存。手动运行可为相同 ref 的后续运行预热。新增 profile 或缓存 key 在首次保存前需要冷构建。各应用 Tag 使用独立发布工作流，不属于本节缓存保存规则。
 
@@ -297,9 +300,9 @@ Rust 缓存命中不表示当前 workspace 无需编译。每次仍由 Cargo 核
 
 当前 pinned `rust-cache` 主要保存第三方依赖，未启用 `cache-workspace-crates`。单独打开该选项仍不能保证新 checkout 复用本项目产物：Cargo 会因源码文件时间更新而重编，而且精确命中的不可变缓存不会追加保存。这里保留现有配置，不通过改写源码时间绕过 Cargo 的失效检查。
 
-发布机器人自动启动的 Hourly 构建使用 GitHub 托管的 `macos-15`（iOS 为 `macos-26`）；人工触发的构建与 Stable/RC 运行在 Hayabuild，PR 不使用 Hayabuild。判断依据是 `github.triggering_actor` 以 `[bot]` 结尾且版本带 `-hourly.`，因此人工重跑这些 run 的失败任务也会改在 Hayabuild 上执行；GitHub 托管的 macOS 构建没有预热缓存，每次冷构建。iOS 的 Rust xcframework 用 `/usr/bin/xcodebuild` 生成，因为 Hayabuild 的 xcodebuild shim 会给 `-create-xcframework` 加上 `-derivedDataPath`；archive 仍经 shim 使用其 DerivedData 缓存。Hayabuild 的 job 在一次性 VM 中运行，`$CI_CACHE_DIR` 是账号专属、按仓库区分、跨 job 保留的本地 APFS 缓存盘。`hayabuild-cargo-cache` 动作在 setup-rust 之前把 `CARGO_HOME`、`RUSTUP_HOME` 放到该盘，并把仓库的 `target` 链接到盘上按构建类型命名的目录，工具链、依赖和产物都直接复用；所有构建类型的产物合计超过 40 GB 时整体清空重建，工具链与依赖目录不设上限。本仓库任何在 Hayabuild 上运行的 job 都会写该盘，且 `cargo-home/bin` 位于 PATH 最前，签名发布因此信任同仓库分支。Hayabuild 上不使用 rust-cache。缓存按 Mac 各存一份，同一账号并发的第二个 job 也用另一块盘，这两种情况首次冷构建。
+发布机器人自动启动的 Hourly 构建使用 GitHub 托管的 `macos-15`（iOS 为 `macos-26`）；人工触发的构建与 Stable/RC 运行在 Hayabuild，PR 不使用 Hayabuild。判断依据是 `github.triggering_actor` 以 `[bot]` 结尾且版本带 `-hourly.`，因此人工重跑这些 run 的失败任务也会改在 Hayabuild 上执行；GitHub 托管的 macOS 发布任务读取 main 写入的缓存。未命中时照常编译。CLI 组包和 Desktop 在缺少 gh 的 macOS ARM64 运行器上下载固定版本并核对 SHA256。iOS 的 Rust xcframework 用 `/usr/bin/xcodebuild` 生成，因为 Hayabuild 的 xcodebuild shim 会给 `-create-xcframework` 加上 `-derivedDataPath`；archive 仍经 shim 使用其 DerivedData 缓存。Hayabuild 的 job 在一次性 VM 中运行，`$CI_CACHE_DIR` 是账号专属、按仓库区分、跨 job 保留的本地 APFS 缓存盘。`hayabuild-cargo-cache` 动作在 setup-rust 之前把 `CARGO_HOME`、`RUSTUP_HOME` 放到该盘，并把仓库的 `target` 链接到盘上按构建类型命名的目录，工具链、依赖和产物都直接复用；所有构建类型的产物合计超过 40 GB 时整体清空重建，工具链与依赖目录不设上限。本仓库任何在 Hayabuild 上运行的 job 都会写该盘，且 `cargo-home/bin` 位于 PATH 最前，签名发布因此信任同仓库分支。Hayabuild 上不使用 rust-cache。缓存按 Mac 各存一份，同一账号并发的第二个 job 也用另一块盘，这两种情况首次冷构建。
 
-Android 使用官方 Gradle 缓存动作和 Gradle build cache，保留 `arm64-v8a` 与 `x86_64` 的 release 构建。手动运行可以写入其 Git ref 的缓存。缓存命中仍需执行原构建和制品检查，不能替代本次提交的验收。
+Android 使用官方 Gradle 缓存动作和 Gradle build cache，保留 `arm64-v8a` 与 `x86_64` 的 release 构建。Gradle 缓存由默认分支预热，Tag 只读。iOS 分开记录原生库、Expo 预构建、Pods 和设备归档耗时。缓存命中仍需执行原构建和制品检查，不能替代本次提交的验收。
 
 ## 合并门禁
 

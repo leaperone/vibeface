@@ -108,6 +108,22 @@ class SourceContracts(unittest.TestCase):
         self.assertEqual(release_context.git('status','--porcelain'),'')
         self.assertEqual(list(self.root.rglob('__pycache__')), [])
 
+    def test_publish_rechecks_the_signature_even_for_an_existing_generated_tag(self):
+        source = 'a' * 40
+        identity = {'source_commit': source, 'version': '0.0.1-hourly.2026111802',
+                    'channel': 'hourly', 'tag': 'core-v0.0.1-hourly.2026111802'}
+        proof = {'sha': source, 'verification': {'verified': True, 'reason': 'valid'}}
+        with (patch.object(release_context, 'identity', return_value=identity),
+              patch.object(release_context, 'run', side_effect=['', '', '', source]),
+              patch.object(release_source, 'validate_source', return_value={'ci_source_commit': self.base}),
+              patch.object(release_publisher, 'require_ci'), patch.object(release_context, 'dependencies'),
+              patch.object(release_publisher.release_github, 'github_json',
+                           side_effect=[proof | {'verification': None}, proof | {'sha': self.base}, proof])):
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, 'unverified'):
+                    release_publisher.plan('core', publishing=True)
+            self.assertEqual(release_publisher.plan('core', publishing=True), identity)
+
     def test_hourly_reconcile_one_write_and_bounded_reads(self):
         for outcome in ('delayed', 'unknown'):
             write = __import__('unittest.mock', fromlist=['Mock']).Mock(side_effect=subprocess.CalledProcessError(7, ['fixture-write']))

@@ -46,8 +46,8 @@ pub(super) trait ServiceControl {
     async fn healthy(&self, data: &Path, package: &Path, device_id: &str) -> Result<()> {
         super::healthy(data, package, device_id).await
     }
-    async fn commit(&self, data: &Path) -> Result<()> {
-        super::maintenance_commit(data).await
+    async fn commit(&self, data: &Path, package: &Path) -> Result<()> {
+        super::maintenance_commit(data, package).await
     }
 }
 
