@@ -124,17 +124,18 @@ async function readPublished(version, request = fetch) {
     return record;
   }
   const [exact, tagged] = await Promise.all([metadata(version), metadata(channel)]);
-  if (!exact) return null;
-  assert.equal(exact.version, version, 'wrong registry version');
-  if (tagged?.version === version) assert.equal(tagged.dist.integrity, exact.dist.integrity, 'channel integrity mismatch');
+  if (!exact && !tagged) return null;
+  if (exact) assert.equal(exact.version, version, 'wrong registry version');
+  if (exact && tagged?.version === version) assert.equal(tagged.dist.integrity, exact.dist.integrity, 'channel integrity mismatch');
   return {
-    versions: { ...(tagged ? { [tagged.version]: tagged } : {}), [version]: exact },
+    versions: { ...(tagged ? { [tagged.version]: tagged } : {}), ...(exact ? { [version]: exact } : {}) },
     'dist-tags': tagged ? { [channel]: tagged.version } : {},
   };
 }
 
 async function publishOnce(version, integrity, { read = readRegistry, confirm = read, publish, pause = sleep, attempts = 60 }) {
-  const state = registryState(await read(), version, integrity);
+  let state = registryState(await read(), version, integrity);
+  if (state === 'absent') state = registryState(await confirm(), version, integrity);
   if (state === 'complete' || state === 'superseded') return state;
   assert.equal(state, 'absent', 'existing version has a missing or older channel tag; reconcile without republishing');
   let result;
@@ -237,7 +238,7 @@ async function selfTest() {
     assert.equal(registryState(registry(next, true), candidate, integrity), 'complete');
     assert.throws(() => registryState(registry(candidate, true), candidate, 'sha512-mismatch'), /integrity mismatch/);
     let writes = 0;
-    const reads = [registry(previous), registry(candidate, true)];
+    const reads = [registry(previous), null, registry(candidate, true)];
     assert.equal(await publishOnce(candidate, integrity, { read: async () => reads.shift(),
       publish: () => { writes++; throw new Error('publish response lost'); }, pause: async () => {}, attempts: 1 }), 'complete');
     assert.equal(writes, 1);
@@ -277,7 +278,16 @@ async function selfTest() {
     read: async () => null, confirm: () => readPublished(version, targeted),
     publish: () => { confirmedWrites++; }, attempts: 1,
   }), 'complete');
-  assert.equal(confirmedWrites, 1);
+  const ahead = url => url.endsWith('/hourly') ? response(newer) : { status: 404 };
+  assert.equal(await publishOnce(version, integrity, {
+    read: async () => null, confirm: () => readPublished(version, ahead),
+    publish: () => { confirmedWrites++; }, attempts: 1,
+  }), 'superseded');
+  await assert.rejects(publishOnce(version, integrity, {
+    read: async () => null, confirm: () => readPublished(version, async () => response(version, 'bad')),
+    publish: () => { confirmedWrites++; }, attempts: 1,
+  }), /integrity mismatch/);
+  assert.equal(confirmedWrites, 0);
   let writes = 0;
   const publish = () => { writes++; throw new Error('publish response lost'); };
   for (const value of [packument(), packument(newer)]) {
@@ -290,7 +300,7 @@ async function selfTest() {
   }
   await assert.rejects(publishOnce(version, 'sha512-different', { read: async () => packument(), publish }), /integrity mismatch/);
   assert.equal(writes, 0);
-  const reads = [packument('0.0.1-hourly.2026110523', false), null, new Error('transient read failed'), packument(null), packument(newer)];
+  const reads = [packument('0.0.1-hourly.2026110523', false), null, null, new Error('transient read failed'), packument(null), packument(newer)];
   await publishOnce(version, integrity, { read: async () => {
     const value = reads.shift();
     if (value instanceof Error) throw value;

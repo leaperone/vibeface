@@ -228,6 +228,30 @@ class ReleaseTrains(unittest.TestCase):
             self.assertEqual(hourly.latest_release_tags(('core', *hourly.CLIENT_APPS), core_cutoff=cutoff),
                              {'core': records[2]['tag_name'], 'app': records[3]['tag_name']})
 
+    def test_daily_catchup_cannot_publish_from_before_the_signing_gates(self):
+        cutoff = datetime.fromisoformat('2026-11-18T02:00:00Z')
+        base = 'a' * 40
+        repo = {'full_name': hourly.REPO}
+        run = dict(head_sha=base, head_branch='main', path='.github/workflows/ci.yml',
+                   repository=repo, head_repository=repo, updated_at=cutoff.isoformat())
+        workflows = '\n'.join('.github/workflows/' + name for name in release_format.WORKFLOWS.values())
+        with (patch.object(hourly, 'api', return_value={'workflow_runs': [run]}),
+              patch.object(release_context, 'git', side_effect=[base, workflows]),
+              patch.object(release_context, 'blob', return_value=b'COORDINATOR_SCHEMA = 2')):
+            self.assertIsNone(hourly.green_main(cutoff))
+
+    def test_legacy_tag_without_a_run_is_not_dispatched(self):
+        tag = 'mobile-v0.0.1-hourly.2026111802'
+        with (patch.object(release_context, 'git', side_effect=[tag, 'a' * 40]),
+              patch.object(release_source, 'verify', return_value=('b' * 40, '2026111802')),
+              patch.object(hourly, 'is_ancestor', return_value=True),
+              patch.object(hourly, 'input_digest', return_value='same'),
+              patch.object(hourly, 'release_runs', return_value=[]),
+              patch.object(release_context, 'blob', return_value=b'COORDINATOR_SCHEMA = 2'),
+              patch.object(hourly, 'ensure_release_run') as dispatch):
+            self.assertIsNone(hourly.pending_attempt('mobile', 'c' * 40, '2026111902', {}))
+            dispatch.assert_not_called()
+
     def test_daily_rerun_recovers_source_from_generated_tags_and_rejects_stale_batches(self):
         cutoff = datetime.fromisoformat('2026-11-18T02:00:00Z')
         base = release_context.git('rev-parse', 'HEAD')
@@ -244,6 +268,8 @@ class ReleaseTrains(unittest.TestCase):
                 self.addCleanup(release_context.git, 'tag', '-d', tag)
                 if batch == '2026111802':
                     self.assertEqual(hourly.client_source(cutoff, batch), base)
+                    with patch.object(hourly, 'supports_release_gates', return_value=False):
+                        self.assertIsNone(hourly.client_source(cutoff, batch))
             self.assertIsNone(hourly.client_source(cutoff, '2026111802'))
         green.assert_not_called()
 

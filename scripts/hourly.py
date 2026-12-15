@@ -19,7 +19,7 @@ import time
 from zoneinfo import ZoneInfo
 
 
-COORDINATOR_SCHEMA = 2
+COORDINATOR_SCHEMA = 3
 REPO = release_format.GITHUB_REPO
 CLIENT_APPS = ('app', 'cli', 'desktop', 'mobile')
 CLIENT_TIME_ZONE = 'America/Los_Angeles'
@@ -74,6 +74,12 @@ def api(path, method='GET', data=None, missing=False, *, release_app=False):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
+def supports_release_gates(source):
+    # Tag pushes execute the workflows in that source, including during catch-up.
+    marker = f'COORDINATOR_SCHEMA = {COORDINATOR_SCHEMA}'.encode()
+    return marker in release_context.blob(source, 'scripts/hourly.py').splitlines()
+
+
 def green_main(cutoff=None):
     query = 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100'
     if cutoff is not None:
@@ -87,8 +93,11 @@ def green_main(cutoff=None):
         if source not in green:
             continue
         paths = set(release_context.git('ls-tree', '-r', '--name-only', source, '--', '.github/workflows').splitlines())
-        if required <= paths and b'COORDINATOR_SCHEMA = 2' in release_context.blob(source, 'scripts/hourly.py'):
-            return source
+        if required <= paths:
+            if supports_release_gates(source):
+                return source
+            if cutoff is not None:
+                return None
     raise ValueError('no successful main push CI source contains the independent release workflows')
 
 
@@ -173,6 +182,8 @@ def pending_attempt(app, base, batch, pins):
             break
         runs = release_runs(app, tag, source)
         if not runs:
+            if not supports_release_gates(parent):
+                break
             ensure_release_run(app, tag, source)
             return {'status': 'dispatched_existing_tag', 'tag': tag}
         if any(run['status'] != 'completed' for run in runs):
@@ -348,7 +359,10 @@ def client_source(cutoff, batch):
                 return None
             sources.add(parent)
     release_format.require(len(sources) <= 1, 'daily client tags disagree on the selected main source')
-    return sources.pop() if sources else green_main(cutoff)
+    if not sources:
+        return green_main(cutoff)
+    base = sources.pop()
+    return base if supports_release_gates(base) else None
 
 
 def client_core_pin(batch, base, previous):
@@ -398,7 +412,7 @@ def run_clients():
     release_context.git('fetch', '--quiet', 'origin', 'main', '--tags')
     base = client_source(cutoff, batch)
     if base is None:
-        print(json.dumps({'batch': batch, 'status': 'superseded', 'reason': 'newer generated tag'}))
+        print(json.dumps({'batch': batch, 'status': 'superseded', 'reason': 'newer tag or incompatible release workflows'}))
         return {}
     previous = latest_release_tags(('core', *CLIENT_APPS), core_cutoff=cutoff)
     ready, outcomes, active = {}, {}, {}

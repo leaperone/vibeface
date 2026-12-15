@@ -38,7 +38,7 @@ CLI 包中的 `BUILD-INFO.json` 记录包的来源。发行包中，CLI 的身�
 
 ## 自动发布
 
-`hourly.yml` 在 UTC 每小时 17 分和 47 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 在 `America/Los_Angeles` 每日 18:00 定时启动客户端发布并跟随夏令时，Core 协调器成功后也会补查最近的每日批次。相同截止点已有成功记录时跳过，旧批次被后续批次取代时记录 superseded。也可在 main 手动运行（手动运行时按派发时刻的 UTC 小时与最新绿色 main / Core 截止）。构建和发布可能稍后完成。
+`hourly.yml` 在 UTC 每小时 17 分和 47 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 在 `America/Los_Angeles` 每日 18:00 定时启动客户端发布并跟随夏令时，Core 协调器成功后也会补查最近的每日批次。补查和重试均跳过缺少当前签名与来源证明检查的旧批次。相同截止点已有成功记录时跳过，旧批次被后续批次取代时记录 superseded。也可在 main 手动运行（手动运行时按派发时刻的 UTC 小时与最新绿色 main / Core 截止）。构建和发布可能稍后完成。
 
 协调器通过 GitHub API 创建机器人签名提交，核对签名验证状态、父提交、生成树、提交者和消息。验证通过后才用 `vibeface-release` GitHub App 的短期 token（仓库变量 `VIBEFACE_RELEASE_APP_ID`、secret `VIBEFACE_RELEASE_APP_PRIVATE_KEY`，仅 contents/workflows 写权限）创建轻量 Tag，其余 API 与派发仍用 `GITHUB_TOKEN`。Tag 创建触发的发布运行会被复用，不重复派发。
 
@@ -82,7 +82,7 @@ Unix 与 Windows 安装器、Rust 更新器只跟踪 `cli-v` 发布线。Stable 
 
 安装 CLI 或 Desktop 受管 Node 的后台服务时会同时注册定时更新。Desktop App 本体跟踪独立的 `desktop-v` 发布及自己的渠道。下载的 App 包通过 Release 清单、制品摘要和适用的系统签名校验后，在正常退出时切换。更换桌面 App 不替换仍在运行的后台服务。
 
-npm 安装仍由 npm 更新，不由 Rust updater 更新。npm 的 Stable、RC、Hourly 分别使用 `latest`、`rc`、`hourly` dist-tag。CLI Release 完成后，`npm-publish.yml` 通过 OIDC 发布原不可变 `.tgz`；registry 对账确认 integrity 和渠道后才报告成功，不重复发布未知结果，也不把 dist-tag 回拨到较旧版本。
+npm 安装仍由 npm 更新，不由 Rust updater 更新。npm 的 Stable、RC、Hourly 分别使用 `latest`、`rc`、`hourly` dist-tag。CLI Release 完成后，`npm-publish.yml` 通过 OIDC 发布原不可变 `.tgz`；整包索引缺少目标版本时，写入前再查询精确版本和渠道。已有版本不重发，渠道已超前时不回拨。一次运行只尝试上传一次，核对摘要和渠道后才报告成功。
 
 npm Trusted Publishing 的自动调用方保持 `release.yml`，手动入口为 `npm-publish.yml`，两者使用 `npm-release` environment。权限配置由 npm/GitHub 控制，代码改动不能证明远端 trust 已生效。
 

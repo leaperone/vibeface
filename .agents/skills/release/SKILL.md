@@ -22,7 +22,7 @@ CLI/npm 共用版本。版本语法为 `X.Y.Z`、`X.Y.Z-rc.N`、`X.Y.Z-hourly.YY
 
 ## 自动发布
 
-`hourly.yml` 在 UTC 每小时 17 分和 47 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 在 `America/Los_Angeles` 每日 18:00 定时启动客户端发布并跟随夏令时，Core 协调器成功后也会补查最近的每日批次。相同截止点已有成功记录时跳过，旧批次被后续批次取代时记录 superseded。也可在 main 手动运行（手动运行时按派发时刻的 UTC 小时与最新绿色 main / Core 截止）。构建和发布可能稍后完成。每个批次按通过 main push CI 的源码与 UTC 小时版本后缀发布，继续使用 Hourly 分发渠道。Web App、CLI/npm、Desktop 和 Mobile（APK 与 iOS）按构建输入或依赖 pin 的变化发布，无变化时复用完整 Release。
+`hourly.yml` 在 UTC 每小时 17 分和 47 分、main push CI 成功后或手动运行时对账 Core。`daily.yml` 在 `America/Los_Angeles` 每日 18:00 定时启动客户端发布并跟随夏令时，Core 协调器成功后也会补查最近的每日批次。补查和重试均跳过缺少当前签名与来源证明检查的旧批次。相同截止点已有成功记录时跳过，旧批次被后续批次取代时记录 superseded。也可在 main 手动运行（手动运行时按派发时刻的 UTC 小时与最新绿色 main / Core 截止）。构建和发布可能稍后完成。每个批次按通过 main push CI 的源码与 UTC 小时版本后缀发布，继续使用 Hourly 分发渠道。Web App、CLI/npm、Desktop 和 Mobile（APK 与 iOS）按构建输入或依赖 pin 的变化发布，无变化时复用完整 Release。
 
 协调器通过 GitHub API 创建机器人签名提交，核对签名验证状态、父提交、生成树、提交者和消息。验证通过后才用 `vibeface-release` GitHub App 的短期 token（仓库变量 `VIBEFACE_RELEASE_APP_ID`、secret `VIBEFACE_RELEASE_APP_PRIVATE_KEY`，仅 contents/workflows 写权限）创建轻量 Tag，其余 API 与派发仍用 `GITHUB_TOKEN`。Tag 创建触发的发布运行会被复用，不重复派发。
 

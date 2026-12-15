@@ -292,7 +292,7 @@ Core 的 concurrency group 包含调用方 workflow、事件、Git ref 和 packa
 
 Core 和每日客户端协调器、各应用发布与部署分别遵守自己的并发规则。每个应用的同一 Tag 发布单独串行，构建验证与真实发布分组。
 
-Linux x64 制品任务使用 pnpm 缓存。编译缓存仅从成功的可信 main 运行恢复。运行中的写入者保留槽位，已失败或取消的运行不阻塞下一次补写。Tag 只恢复 pnpm 缓存，避免为每个 Tag 重复保存。
+Linux x64 制品任务使用 pnpm 缓存。Tag 只恢复 pnpm 缓存，避免为每个 Tag 重复保存。标准 PR 和 main push 只执行 quick-check，不运行 package-native。其他事件不满足 ci-native-cache.py 的工作流条件，因此当前没有启用这条编译缓存路径。脚本仅从成功的可信 main 运行恢复缓存，运行中的写入者保留槽位，已失败或取消的运行不阻塞下一次补写。
 
 `ci` 工作流中的 Rust 缓存仅在 `refs/heads/main` 或显式 `workflow_dispatch` 时保存。手动运行可为相同 ref 的后续运行预热。新增 profile 或缓存 key 在首次保存前需要冷构建。各应用 Tag 使用独立发布工作流，不属于本节缓存保存规则。
 
