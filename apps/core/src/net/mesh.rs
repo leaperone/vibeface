@@ -544,7 +544,7 @@ pub struct Mesh {
     /// pages nobody reads hold at most these permits' worth of memory.
     answering: Arc<tokio::sync::Semaphore>,
     /// Each connected device's share of `answering`, dropped with its last connection.
-    answering_peers: Mutex<HashMap<EndpointId, Arc<tokio::sync::Semaphore>>>,
+    answering_peers: super::PeerQuotas<ANSWERING_PER_PEER>,
     gateway_checks: Mutex<HashMap<(String, String), (bool, Instant)>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -597,7 +597,7 @@ impl Mesh {
             limits: Mutex::new(HashMap::new()),
             pages: Mutex::new(Bucket::with(PAGES_PER_SECOND, PAGES_BURST)),
             answering: Arc::new(tokio::sync::Semaphore::new(ANSWERING)),
-            answering_peers: Mutex::new(HashMap::new()),
+            answering_peers: Default::default(),
             gateway_checks: Mutex::new(HashMap::new()),
             tasks: Mutex::new(vec![]),
         });
@@ -657,10 +657,16 @@ impl Mesh {
 
     /// Writes the table's changes a short while after the first of them.
     async fn writer(self: Arc<Self>) {
+        let mut cleanup = tokio::time::interval(Duration::from_secs(10));
+        cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            self.written.notified().await;
-            tokio::time::sleep(WRITE_WINDOW).await;
-            self.flush();
+            tokio::select! {
+                _ = self.written.notified() => {
+                    tokio::time::sleep(WRITE_WINDOW).await;
+                    self.flush();
+                }
+                _ = cleanup.tick() => forget_idle(&self.limits, &self.buckets, Instant::now()),
+            }
         }
     }
 
@@ -955,9 +961,6 @@ impl Mesh {
                 Delivery::Pulled(peer) | Delivery::Gossip(peer) => Some(peer),
             };
             let mut buckets = self.buckets.lock().expect("mesh buckets");
-            if buckets.len() >= 4096 {
-                buckets.retain(|_, bucket| bucket.at.elapsed() < Duration::from_secs(60));
-            }
             let mut gossip = matches!(delivery, Delivery::Gossip(_))
                 .then(|| self.gossip_bucket.lock().expect("mesh gossip bucket"));
             let mut bucket = from.map(|peer| buckets.entry(peer).or_insert_with(Bucket::new));
@@ -1354,16 +1357,9 @@ impl Mesh {
 
     async fn serve(self: Arc<Self>, connection: Connection) {
         let remote = connection.remote_id();
-        let peer = self
-            .answering_peers
-            .lock()
-            .expect("mesh answering")
-            .entry(remote)
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(ANSWERING_PER_PEER)))
-            .clone();
-        let limit = (self.answering.clone(), peer, EXCHANGE_TIMEOUT);
+        let peer = self.answering_peers.for_peer(remote);
+        let limit = (self.answering.clone(), peer.slots.clone(), EXCHANGE_TIMEOUT);
         let mesh = Arc::downgrade(&self);
-        let held = mesh.clone();
         drop(self);
         serve_streams_within(
             connection,
@@ -1380,15 +1376,6 @@ impl Mesh {
             },
         )
         .await;
-        if let Some(mesh) = held.upgrade() {
-            let mut peers = mesh.answering_peers.lock().expect("mesh answering");
-            if peers
-                .get(&remote)
-                .is_some_and(|peer| Arc::strong_count(peer) == 1)
-            {
-                peers.remove(&remote);
-            }
-        }
     }
 
     /// Answers one exchange request from `remote`.
@@ -1422,7 +1409,6 @@ impl Mesh {
             Request::ProbeRelay { url } => {
                 {
                     let mut limits = self.limits.lock().expect("mesh limits");
-                    forget_idle(&mut limits);
                     let limit = limits.entry(remote).or_default();
                     ensure!(
                         limit.probe_at.is_none_or(|at| at.elapsed() >= PROBE_EVERY),
@@ -1444,7 +1430,6 @@ impl Mesh {
 
     fn admit(&self, remote: EndpointId, digest: bool) -> Result<()> {
         let mut limits = self.limits.lock().expect("mesh limits");
-        forget_idle(&mut limits);
         let limit = limits.entry(remote).or_default();
         if digest {
             ensure!(
@@ -1494,16 +1479,27 @@ impl Mesh {
     }
 }
 
-/// Drops the limits of devices idle for a minute once the table is full.
-fn forget_idle(limits: &mut HashMap<EndpointId, Limit>) {
-    if limits.len() >= 4096 {
-        limits.retain(|_, limit| {
-            [limit.digest_at, limit.lookups.0, limit.probe_at]
-                .into_iter()
-                .flatten()
-                .any(|at| at.elapsed() < Duration::from_secs(60))
-        });
+/// Keep cross-connection limits through the longest rate window, even after a disconnect.
+fn forget_idle(
+    limits: &Mutex<HashMap<EndpointId, Limit>>,
+    buckets: &Mutex<HashMap<EndpointId, Bucket>>,
+    now: Instant,
+) {
+    fn prune<T>(table: &Mutex<HashMap<EndpointId, T>>, active: impl Fn(&T) -> bool) {
+        let mut table = table.lock().expect("mesh rate limits");
+        table.retain(|_, entry| active(entry));
+        if table.capacity() > 4 * table.len() {
+            table.shrink_to_fit();
+        }
     }
+    let recent = |at| now.saturating_duration_since(at) < Duration::from_secs(60);
+    prune(limits, |limit| {
+        [limit.digest_at, limit.lookups.0, limit.probe_at]
+            .into_iter()
+            .flatten()
+            .any(recent)
+    });
+    prune(buckets, |bucket| recent(bucket.at));
 }
 
 /// Looks `device` up through `net`, which runs no mesh of its own, as a stopped Node's join
@@ -1870,6 +1866,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mesh_cleanup_keeps_each_active_window_and_releases_idle_capacity() {
+        let id = |n| iroh::SecretKey::from_bytes(&[n; 32]).public();
+        let mut buckets = HashMap::with_capacity(4096);
+        buckets.insert(id(1), Bucket::new());
+        let start = Instant::now();
+        let later = start + Duration::from_secs(60);
+        let mut limits = HashMap::with_capacity(4096);
+        for n in 1..=4 {
+            let mut limit = Limit {
+                digest_at: Some(start),
+                ..Default::default()
+            };
+            match n {
+                2 => limit.digest_at = Some(later),
+                3 => limit.lookups = (Some(later), LOOKUPS_PER_SECOND),
+                4 => limit.probe_at = Some(later),
+                _ => {}
+            }
+            limits.insert(id(n), limit);
+        }
+        buckets.insert(
+            id(2),
+            Bucket {
+                at: later,
+                ..Bucket::new()
+            },
+        );
+        let (limits, buckets) = (Mutex::new(limits), Mutex::new(buckets));
+        forget_idle(&limits, &buckets, later);
+        assert_eq!(limits.lock().unwrap().len(), 3);
+        assert!(!limits.lock().unwrap().contains_key(&id(1)));
+        assert_eq!(buckets.lock().unwrap().len(), 1);
+        assert!(buckets.lock().unwrap().contains_key(&id(2)));
+        forget_idle(&limits, &buckets, later + Duration::from_secs(60));
+        assert_eq!(limits.lock().unwrap().capacity(), 0);
+        assert_eq!(buckets.lock().unwrap().capacity(), 0);
+    }
+
     #[tokio::test]
     async fn cancelled_exchanges_release_the_last_peer_quota() -> Result<()> {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1887,7 +1922,7 @@ mod tests {
             let connect = || a.net.endpoint.connect(b.net.addr(), &b.mesh.exchange_alpn);
             let mut first = Box::pin(a.mesh.clone().serve(connect().await?));
             let mut second = Box::pin(a.mesh.clone().serve(connect().await?));
-            let peers = || a.mesh.answering_peers.lock().unwrap().len();
+            let peers = || a.mesh.answering_peers.0.lock().unwrap().len();
             ensure!(futures_util::poll!(&mut first).is_pending());
             ensure!(futures_util::poll!(&mut second).is_pending());
             ensure!(peers() == 1);

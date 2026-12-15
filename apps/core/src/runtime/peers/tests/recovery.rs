@@ -454,12 +454,12 @@ async fn removed_node_sync_bounds_frames_streams_and_stalled_requests() -> Resul
         // Only the explicit requests exercise this quota, without B's periodic sync racing them.
         b.sync_peers.lock().unwrap().entry(ia.device_id()?).or_default().running = true;
         for node in [&a, &b] { node.start_network().await?; }
-        let limits = a.removed_sync_limits.for_peer(&ib.device_id()?);
+        let peer = a.removed_sync_limits.peers.for_peer(b.net()?.endpoint.id());
         let first = b.net()?.endpoint.connect(a.net()?.addr(), net::SYNC).await?;
         let (mut stalled, mut reply) = first.open_bi().await?;
         stalled.write_all(&[0]).await?;
         tokio::time::timeout(Duration::from_secs(3), async {
-            while limits.1.available_permits() != 0 { tokio::task::yield_now().await; }
+            while peer.slots.available_permits() != 0 { tokio::task::yield_now().await; }
         }).await.context("the incomplete request did not acquire its quota")?;
         let second = b.net()?.endpoint.connect(a.net()?.addr(), net::SYNC).await?;
         assert!(tokio::time::timeout(Duration::from_secs(3), net::call(&second,
@@ -469,12 +469,12 @@ async fn removed_node_sync_bounds_frames_streams_and_stalled_requests() -> Resul
             net::read_frame(&mut reply)).await?, Ok(Some(_))), "a stalled request is closed within the deadline");
         drop(stalled);
         tokio::time::timeout(Duration::from_secs(3), async {
-            while limits.1.available_permits() != 1 { tokio::task::yield_now().await; }
+            while peer.slots.available_permits() != 1 { tokio::task::yield_now().await; }
         }).await.context("the stalled request kept its quota")?;
         let oversized = net::call(&second, &json!({"type":"membership","network_id":network,"padding":"x".repeat(REMOVED_SYNC_BYTES)})).await;
         assert!(oversized.unwrap_err().to_string().contains("frame too large"));
         tokio::time::timeout(Duration::from_secs(3), async {
-            while limits.1.available_permits() != 1 { tokio::task::yield_now().await; }
+            while peer.slots.available_permits() != 1 { tokio::task::yield_now().await; }
         }).await.context("the oversized request kept its quota")?;
         let bounded = net::call(&second, &json!({"type":"hello","network_id":network})).await?;
         assert_eq!(bounded["type"], "revoked", "a small request still receives its signed denial");

@@ -78,7 +78,7 @@ impl AddressExchange {
 
 pub(super) struct RemovedSyncLimits {
     open: Arc<tokio::sync::Semaphore>,
-    peers: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Semaphore>>>,
+    peers: net::PeerQuotas<1>,
 }
 
 impl Default for RemovedSyncLimits {
@@ -87,22 +87,6 @@ impl Default for RemovedSyncLimits {
             open: Arc::new(tokio::sync::Semaphore::new(4)),
             peers: Default::default(),
         }
-    }
-}
-
-impl RemovedSyncLimits {
-    fn for_peer(&self, remote: &str) -> net::StreamLimit {
-        let mut peers = self.peers.lock().expect("removed Node sync limits");
-        peers.retain(|_, limit| limit.strong_count() > 0);
-        let peer = peers
-            .get(remote)
-            .and_then(Weak::upgrade)
-            .unwrap_or_else(|| {
-                let limit = Arc::new(tokio::sync::Semaphore::new(1));
-                peers.insert(remote.into(), Arc::downgrade(&limit));
-                limit
-            });
-        (self.open.clone(), peer, REMOVED_SYNC_TIMEOUT)
     }
 }
 
@@ -605,7 +589,15 @@ impl Runtime {
                 // A removed Node learns why from the signed history; it checks every signature.
                 // One that holds a veto undoing that removal hands it here the same way.
                 let network = self.membership_state().await?.genesis.network_id;
-                let limit = self.removed_sync_limits.for_peer(&remote);
+                let peer = self
+                    .removed_sync_limits
+                    .peers
+                    .for_peer(connection.remote_id());
+                let limit = (
+                    self.removed_sync_limits.open.clone(),
+                    peer.slots.clone(),
+                    REMOVED_SYNC_TIMEOUT,
+                );
                 let node = Arc::downgrade(&self);
                 net::serve_streams_within(
                     connection,

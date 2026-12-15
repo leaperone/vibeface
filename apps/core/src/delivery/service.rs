@@ -94,19 +94,9 @@ impl Delivery {
             .try_acquire()
             .context("service connection budget exhausted")?;
         let remote = net::device_id(&connection.remote_id());
-        let peer_slots = {
-            let mut slots = self.peer_slots.lock().expect("service peer slots");
-            slots.retain(|_, slot| slot.strong_count() > 0);
-            match slots.get(&remote).and_then(std::sync::Weak::upgrade) {
-                Some(slot) => slot,
-                None => {
-                    let slot = Arc::new(tokio::sync::Semaphore::new(2));
-                    slots.insert(remote.clone(), Arc::downgrade(&slot));
-                    slot
-                }
-            }
-        };
-        let _peer = peer_slots
+        let peer = self.peer_slots.for_peer(connection.remote_id());
+        let _peer = peer
+            .slots
             .try_acquire()
             .context("peer service budget exhausted")?;
         let result = async {
