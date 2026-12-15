@@ -463,13 +463,19 @@ impl Runtime {
             }
         };
         let now = now_ms() as u64;
-        let grants = self.volunteer.grants.lock().expect("relay grants").clone();
+        let grants = {
+            let mut grants = self.volunteer.grants.lock().expect("relay grants");
+            grants.retain(|_, held| {
+                held.retain(|(_, expires)| *expires > now);
+                !held.is_empty()
+            });
+            grants.clone()
+        };
         let closed = self.volunteer.usage.close_unheld(|issuer, endpoint| {
             view.as_ref().is_none_or(|view| view.client(issuer).is_ok())
-                && grants.get(issuer).is_some_and(|held| {
-                    held.iter()
-                        .any(|(listed, expires)| listed == endpoint && *expires > now)
-                })
+                && grants
+                    .get(issuer)
+                    .is_some_and(|held| held.iter().any(|(listed, _)| listed == endpoint))
         });
         if closed > 0 {
             tracing::info!(
@@ -793,6 +799,12 @@ mod tests {
                 .entry(stranger.clone())
                 .or_default()
                 .push_front((expired.clone(), now_ms() as u64 - 1));
+            plain
+                .volunteer
+                .grants
+                .lock()
+                .unwrap()
+                .insert("inactive".into(), [(expired.clone(), 0)].into());
             let held = || {
                 Some(Hold {
                     issuer: stranger.clone(),
@@ -803,6 +815,12 @@ mod tests {
             let _expired = connect_to(&plain, &expired, held())?;
             assert!(plain.membership_state().await.is_err());
             assert_eq!(plain.close_unheld_grants().await, 1, "only the expired one");
+            {
+                let grants = plain.volunteer.grants.lock().unwrap();
+                assert!(!grants.contains_key("inactive"));
+                assert_eq!(grants[&stranger].len(), 1);
+                assert_eq!(grants[&stranger][0].0, other_endpoint);
+            }
 
             assert!(relaying.relay_grant(&member, "not a device").await.is_err());
             let none = plain.relay_grant(&member, &endpoint).await?;
