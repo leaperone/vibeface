@@ -651,6 +651,25 @@ mod tests {
     }
 
     #[test]
+    fn full_frame_queue_returns_unused_byte_budget() {
+        let (outgoing, mut queue) = Outgoing::new();
+        for _ in 0..MAX_QUEUED_FRAMES {
+            outgoing.send(FrameKind::Binary, vec![]).unwrap();
+        }
+        let remaining = outgoing.bytes.available_permits();
+        assert!(remaining > HEADER_BYTES);
+        assert_eq!(
+            outgoing.send(FrameKind::Binary, vec![1]),
+            Err(LanError::Backpressure)
+        );
+        assert_eq!(outgoing.bytes.available_permits(), remaining);
+        drop(queue.try_recv().unwrap());
+        outgoing.send(FrameKind::Binary, vec![2]).unwrap();
+        drop(queue);
+        assert_eq!(outgoing.bytes.available_permits(), MAX_QUEUED_BYTES);
+    }
+
+    #[test]
     fn outgoing_queue_bounds_bytes_and_releases_dropped_frames() {
         let (outgoing, mut queue) = Outgoing::new();
         assert!(matches!(
