@@ -46,7 +46,7 @@ export default function DeviceDetail() {
           <View className={tag}><Text className="text-sm text-muted">{member.kind === 'node' ? '节点' : '客户端'}</Text></View>
           {diagnostics ? <NodeStatus status={diagnostics.status} /> : member.online !== undefined ? <Online online={member.online} /> : null}
           {member.current || member.entry ? <View className={tag}><Text className="text-sm text-muted">{member.current ? self : '当前连接'}</Text></View> : null}
-          {member.current && entryName ? <View className={tag} accessibilityLabel={`连在「${entryName}」上`}><Icon as={Laptop} className="size-3.5 text-muted" /><Text className="text-sm text-muted">{entryName}</Text></View> : null}
+          {member.current && entryName ? <View className={tag} accessibilityLabel={deviceCopy.connectedTo(entryName)}><Icon as={Laptop} className="size-3.5 text-muted" /><Text className="text-sm text-muted">{entryName}</Text></View> : null}
           {member.admin ? <View className={tag}><Icon as={Crown} className="size-3.5 text-muted" /><Text className="text-sm text-muted">管理</Text></View> : null}
         </View>
         {member.kind === 'client' && member.online === false ? <Text className="text-sm text-muted">{deviceCopy.offline}</Text> : null}

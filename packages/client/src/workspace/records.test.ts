@@ -4,7 +4,7 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
-import { activityCopy, activityTriggerLabel, collaborationCopy, confirmText, contextCopy, contextStageMissing, conversationCopy, followUp, followUpActionCopy, memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memoryPreferenceCopy, memorySavedLabel, memorySyncConflictCountLabel, openBackgroundWorkLabel, ownerAwayTitle, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, remoteMemoryConflictLabel, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel } from "./labels.ts"
+import { activityCopy, activityTriggerLabel, attachmentCountLabel, collaborationCopy, composerAttachLabel, composerCopy, confirmText, contextCopy, contextStageMissing, conversationCopy, followUp, followUpActionCopy, followUpCopy, followUpRequest, memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memoryPreferenceCopy, memorySavedLabel, memorySyncConflictCountLabel, openBackgroundWorkLabel, ownerAwayTitle, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, remoteMemoryConflictLabel, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, unreadCountLabel, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { answeredLimit, knownWorksLimit, mergeConversation, mergeWorkspaceState, pruneAnswered, pruneDismissedQuestions, pruneSettledAnswered, recordAnswered, rememberBounded, workspaceStateLimits } from "./records.ts"
@@ -489,7 +489,18 @@ test('work, conversation and memory leftover copy stay canonical', () => {
   assert.equal(workCopy.cannotSupplement, '这个工作当前不能接收补充。')
   assert.equal(workCopy.unknownRecent, '当前状态未知，显示最近记录')
   assert.equal(workCopy.offlineUnknown, '工作状态未知，连接后再读取')
+  assert.equal(workCopy.reading, '正在读取工作')
   assert.equal(workCopy.planSummary(3), '最近步骤摘要 · 3')
+  assert.equal(followUpRequest('retry', { title: '', prompt: '修构建', result_text: '' }), `${followUpCopy.retry.ask('这项工作')}\n\n原交代：\n修构建`)
+  assert.equal(followUpRequest('check', { title: '发布', prompt: '发官网', result_text: '已改首页' }), `${followUpCopy.check.ask('发布')}\n\n原交代：\n发官网\n\n上次已有输出：\n已改首页`)
+  assert.equal(attachmentCountLabel(2), '2 个附件')
+  assert.equal(composerCopy.message, '给 Bot 发消息')
+  assert.equal(composerAttachLabel(0), '添加附件')
+  assert.equal(composerAttachLabel(3), '添加附件，已选 3 个')
+  assert.notEqual(composerCopy.attach, queueMainTextCopy.attachments)
+  assert.equal(conversationCopy.noBots, '还没有 Bot')
+  assert.equal(unreadCountLabel(4), '4 条未读')
+  assert.equal(contextCopy.botIdentity, 'Bot 身份')
   assert.equal(workStopLabel(0), '停止任务')
   assert.equal(workStopLabel(2), '一起停止 3 个任务')
   assert.deepEqual(workComposerCopy('continue', ''), { label: '补充给 这个工作', send: '补充这个工作' })

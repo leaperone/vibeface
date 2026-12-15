@@ -8,7 +8,7 @@ import { KeyboardAwareScrollView, type KeyboardAwareScrollViewRef } from 'react-
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { outcomeUnknown, rawError, taskFailureFallback, workFailure } from '@vibeface/client/lib/errors.ts'
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
-import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpCopy, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
+import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpRequest, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
 import { projectName, questionFocusGoneInWork, questionFocusSyncPending, workApproval } from '@vibeface/client/workspace/questions.ts'
 import { workChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
@@ -92,7 +92,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
   const loaded = detail?.generation === shared?.generation && detail?.value.work.conversation_id === bot?.conversation_id && detail?.value.work.work_id === workId ? detail.value.work : null
   const work = loaded ? { ...loaded, target: loaded.target ?? undefined } : null
   if (!shared || !bot || !work) return <><Stack.Screen options={{ title: '任务' }} /><EmptyState icon={ListChecks}
-    title={readError ?? (!shared || !shared.connectionOnline ? workCopy.offlineUnknown : !bot ? botCopy.notFound : '正在读取工作')}
+    title={readError ?? (!shared || !shared.connectionOnline ? workCopy.offlineUnknown : !bot ? botCopy.notFound : workCopy.reading)}
     action={shared?.connectionOnline && bot ? <Button variant="secondary" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button> : undefined} className="flex-1 justify-center" /></>
 
   const lookup = { nodes: shared.nodes, directory }
@@ -187,7 +187,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
           if (task.action !== 'continue') { router.push(`/task/${task.task_id}`); return }
           revision = task.revision
         }
-        const request = `${followUpCopy[next].ask(work.title || '这项工作')}\n\n原交代：\n${work.prompt}${work.result_text ? `\n\n上次已有输出：\n${work.result_text}` : ''}`
+        const request = followUpRequest(next, work)
         await shared.sendMessage(request, [], undefined, { target: taskTarget ?? { kind: 'work', work_id: workId }, intent: taskTarget ? 'continue' : 'new_task', ...(revision === undefined ? {} : { expected_revision: revision }), conversation_id: work.conversation_id, onSaved: (saved) => { if (!routeActive.current || !shared.isCurrent()) return; if (saved.target.kind === 'task' || saved.target.kind === 'channel_task') router.push(`/task/${saved.target.task_id}`) } })
       }}>{followUpLabel}</ActionButton> : null}
     <Details>

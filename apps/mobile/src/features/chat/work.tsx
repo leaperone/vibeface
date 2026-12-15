@@ -13,7 +13,7 @@ import { requestRuns, runOutcome, taskOpen } from '@vibeface/client/chat/runs.ts
 import { unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/node.ts'
 import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
-import { activityCopy, chatTaskState, confirmText, interruptedCopy, nodeName, ownerAwayTitle, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { activityCopy, attachmentCountLabel, chatTaskState, confirmText, interruptedCopy, nodeName, ownerAwayTitle, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
 import { assertDeferredInputControllable, inputReceiptLocksDeferredControl, taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer, foldAnswers, questionOpen, questionParts, workApproval } from '@vibeface/client/workspace/questions.ts'
@@ -225,7 +225,7 @@ function DeferredQueue({ inputs }: { inputs: QueuedInput[] }) {
           {button(item, { kind: 'move', before_message_id: lane[index - 1]?.input.message_id }, '上移', { icon: ArrowUp, disabled: index <= 0 })}
           {button(item, { kind: 'move', ...(lane[index + 2] ? { before_message_id: lane[index + 2].input.message_id } : {}) }, '下移', { icon: ArrowDown, disabled: index === lane.length - 1 })}
         </> : null}
-      </>}><Text numberOfLines={3}>{item.input.text || `${item.input.attachments?.length ?? 0} 个附件`}</Text></ActionCard>
+      </>}><Text numberOfLines={3}>{item.input.text || attachmentCountLabel(item.input.attachments?.length ?? 0)}</Text></ActionCard>
     })}
     <ErrorText error={error} />
   </View>

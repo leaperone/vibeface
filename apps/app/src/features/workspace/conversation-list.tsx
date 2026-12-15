@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils"
 import { Link } from "@tanstack/react-router"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { byRecent,listTime,mainConversationAttention } from "@vibeface/client/workspace/home.ts"
+import { conversationCopy, unreadCountLabel } from "@vibeface/client/workspace/labels.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { Bot,MessagesSquare,Plus,WifiOff } from "lucide-react"
 import type { ReactNode } from "react"
@@ -35,7 +36,7 @@ export function ConversationList() {
   })}</ul>
   else if (!workspace.connectionOnline) list = <EmptyState icon={WifiOff} title="正在重连" />
   else if (!workspace.synced) list = <div className="grid gap-2" aria-hidden="true">{[0, 1, 2].map((item) => <Skeleton key={item} className="h-16 rounded-panel" />)}</div>
-  else list = <EmptyState icon={Bot} title="还没有 Bot" description="给你的 Bot 起个名字，接着交代你想完成的事。" action={workspace.writable ? <Button type="button" onClick={create}><Plus aria-hidden="true" />新 Bot</Button> : undefined} />
+  else list = <EmptyState icon={Bot} title={conversationCopy.noBots} description="给你的 Bot 起个名字，接着交代你想完成的事。" action={workspace.writable ? <Button type="button" onClick={create}><Plus aria-hidden="true" />新 Bot</Button> : undefined} />
   return <div className="mx-auto grid w-full max-w-(--page-width) gap-6">
     <PendingSection />
     <div className={listStyles.listHeader}>
@@ -61,7 +62,7 @@ function Row({ botId, avatar, name, mark, preview, unread, time }: RowProps) {
       </span>
       {preview || unread ? <span className="flex min-w-0 items-center gap-2">
         <span className={cn("min-w-0 flex-1 truncate text-sm", unread ? "text-foreground" : "text-secondary")}>{preview}</span>
-        {unread ? <CountBadge count={unread} label={`${unread} 条未读`} /> : null}
+        {unread ? <CountBadge count={unread} label={unreadCountLabel(unread)} /> : null}
       </span> : null}
     </span>
   </Link>

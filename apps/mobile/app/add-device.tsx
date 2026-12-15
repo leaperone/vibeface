@@ -80,7 +80,7 @@ export default function AddDevice() {
 
   return <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
     {added && !requests ? <View className="gap-3">
-      <View role="status" className="flex-row items-center gap-2"><Icon as={CircleCheck} className="size-4 text-success" /><Text numberOfLines={1} className="flex-1 text-success">{added.manage ? deviceCopy.addedManager(added.name) : `已添加「${added.name}」`}</Text></View>
+      <View role="status" className="flex-row items-center gap-2"><Icon as={CircleCheck} className="size-4 text-success" /><Text numberOfLines={1} className="flex-1 text-success">{added.manage ? deviceCopy.addedManager(added.name) : addDeviceCopy.added(added.name)}</Text></View>
       <View className="flex-row flex-wrap gap-2">
         {added.kind === 'node' ? <Button onPress={() => router.replace(`/device/${added.id}`)}><Icon as={Sparkles} /><Text>{addDeviceCopy.setUpAi}</Text></Button> : null}
         {!result || (used && !expired) ? <Button variant={added.kind === 'node' ? 'secondary' : 'primary'} disabled={busy !== null} onPress={generate}><Icon as={Plus} /><Text>{busy === 'create' ? '生成中' : addDeviceCopy.addAnother}</Text></Button> : null}
@@ -103,7 +103,7 @@ export default function AddDevice() {
       <Segmented options={kinds} value={kind} onChange={(next) => { setKind(next); clipboard.reset() }} />
       {kind === 'phone' ? <>
         <Text className="text-sm text-muted">{addDeviceCopy.clientHint}</Text>
-        <QrCode value={result.link} label="用手机 App 扫码" />
+        <QrCode value={result.link} label={addDeviceCopy.scanWithPhone} />
         <View className="flex-row flex-wrap justify-center gap-2">
           {copyLink}
           <Button variant="secondary" onPress={() => share(result.link)}>

@@ -81,7 +81,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
   const incoming = data.messages.filter((message) => message.role === 'bot' && message.sender)
   return <>
     <Card className="gap-3"><Text role="heading" className="font-medium">本轮来源和补充归属</Text><Text className="text-sm text-muted">当前范围为 {bot.name} 的主聊天。任务、频道与例行任务使用各自的执行上下文。</Text><Text className="text-sm text-muted">已同步的消息和持久记忆，只有进入本轮来源记录才显示为引用。</Text>{!connected || remote?.reachable === false ? <Text role="status" className="text-sm text-warning">目标状态未知，显示最近的上下文记录。</Text> : null}{context ? <ScopeSources context={context} /> : <Text className="text-sm text-muted">本轮编译与省略记录尚未提供。</Text>}{shared.pendingMessages.filter((item) => item.target.kind === 'bot_main' && item.target.bot_id === bot.bot_id).map((item) => <View key={item.message_id} className="gap-2"><Text numberOfLines={2} className="text-sm">{item.text}</Text><InputStatus pending={item} /></View>)}{jobs.filter((job) => job.receipt).map((job) => <Text key={job.trigger} className="text-sm text-muted">{steeringSupplementReceiptLine({ id: job.message_id ?? job.trigger, actualTurnId: job.receipt?.actual_turn_id })}</Text>)}</Card>
-    <SettingsGroup title="Bot 身份">
+    <SettingsGroup title={contextCopy.botIdentity}>
       <SettingsRow icon={Bot} label={bot.name} description="共享聊天身份" href={`/b/${bot.bot_id}`} />
       <SettingsRow icon={Laptop} label="负责设备" description={reach}><Text className="max-w-[50%] text-muted">{owner ? nodeName(owner, { nodes }) : '归属未知'}</Text></SettingsRow>
       <SettingsRow icon={MessagesSquare} label={contextCopy.nativeSession} description={`${nativeStatus.label}。${nativeStatus.detail}`} />

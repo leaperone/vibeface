@@ -5,6 +5,8 @@ export function quietScheduleRequest(schedule: Pick<ScheduleView, 'schedule_id' 
 }
 export const contactCopy = {
   notifyBot: '接收这个 Bot 的提醒',
+  /** Switch a11y names the Bot; do not merge into `notifyBot`. */
+  notifyBotNamed: (name: string) => `接收 ${name} 的提醒`,
   scope: '只影响这台设备的提醒。任务照常执行，待处理仍会保留。',
   pause: '暂停只停止后续触发，不中断已开始的执行。',
   recurring: '周期任务无变化时可以静默结束，执行记录仍可查看；失败或需要你处理的事项仍会保留。',

@@ -14,7 +14,7 @@ import { outcomeUnknown,rawError,taskFailureFallback,workFailure } from "@vibefa
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { botCopy,folderLabels } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
-import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpCopy,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,workComposerCopy,workCopy,workFollowUpActionLabel,workStopLabel,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
+import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpRequest,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,workComposerCopy,workCopy,workFollowUpActionLabel,workStopLabel,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
 import { workChecks,type WorkCheck } from "@vibeface/client/workspace/model.ts"
 import { projectName,questionFocusGoneInWork,questionFocusSyncPending,workApproval } from "@vibeface/client/workspace/questions.ts"
 import type { WorkDetail } from '@vibeface/client/workspace/types.ts'
@@ -165,7 +165,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
       {modal ? null : <span className="shrink-0 text-sm text-secondary">{elapsed}</span>}
       <RoutedAction variant="ghost" size="md" className="max-md:hidden" {...leave} aria-label="关闭" title="关闭"><X aria-hidden="true" /></RoutedAction>
     </header>
-    {!work ? <div className="grid gap-3 p-4"><EmptyState icon={ListChecks} title={!bot ? botCopy.notFound : !workspace.connectionOnline ? workCopy.offlineUnknown : readFailure ? '未能读取这个工作' : '正在读取工作'} /><InlineError error={readFailure} />{bot ? <Button type="button" variant="secondary" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取</Button> : null}</div> : <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-4">
+    {!work ? <div className="grid gap-3 p-4"><EmptyState icon={ListChecks} title={!bot ? botCopy.notFound : !workspace.connectionOnline ? workCopy.offlineUnknown : readFailure ? '未能读取这个工作' : workCopy.reading} /><InlineError error={readFailure} />{bot ? <Button type="button" variant="secondary" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取</Button> : null}</div> : <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-4">
       {bot ? <Link to="/b/$botId" params={{ botId }} className="flex min-h-11 w-fit items-center gap-1.5 rounded-control text-sm font-medium underline-offset-4 hover:underline"><Bot aria-hidden="true" className="size-4" /><span className="sr-only">所属 Bot </span>{bot.name}</Link> : null}
       <div className="grid gap-1"><p className="text-sm text-secondary">来源：共享历史中的工作记录。完整执行历史未提供。</p><Button type="button" variant="ghost" size="sm" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取工作</Button></div>
       {recordsNotice ? <p role="status" className="text-sm text-warning">{recordsNotice}</p> : null}
@@ -231,7 +231,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
             if (task.action !== 'continue') { await navigate({ to: '/tasks/$taskId', params: { taskId: task.task_id } }); return }
             revision = task.revision
           }
-          const request = `${followUpCopy[next].ask(work.title || '这项工作')}\n\n原交代：\n${work.prompt}${work.result_text ? `\n\n上次已有输出：\n${work.result_text}` : ''}`
+          const request = followUpRequest(next, work)
           await workspace.sendMessage(request, [], undefined, { target: taskTarget ?? { kind: 'work', work_id: work.work_id }, intent: taskTarget ? 'continue' : 'new_task', ...(revision === undefined ? {} : { expected_revision: revision }), conversation_id: work.conversation_id, onSaved: (saved) => { if (!routeActive.current || !workspace.isCurrent()) return; if (saved.target.kind === 'task' || saved.target.kind === 'channel_task') void navigate({ to: '/tasks/$taskId', params: { taskId: saved.target.task_id } }) } })
         })}><BusyIcon busy={action.busy === "retry"} icon={followUpIcons[next]} />{followUpLabel}</Button>
         </div><InlineError error={action.error} />

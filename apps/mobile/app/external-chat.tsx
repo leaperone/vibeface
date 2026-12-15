@@ -58,9 +58,9 @@ function Triage() {
       <Text className="min-w-0 flex-1 text-sm text-muted">{waitingCopy.forwardHint}</Text>
       <Button variant="ghost" iconOnly accessibilityLabel="怎么接" onPress={() => { void Linking.openURL(waitingCopy.forwardHelp).catch(() => {}) }}><Icon as={CircleHelp} className="text-muted" /></Button>
     </View>
-    <Field label={`地址 · ${waitingCopy.urlHint}`}><Input accessibilityLabel="外部聊天地址" placeholder="https://" keyboardType="url" autoCapitalize="none" autoCorrect={false} className="font-mono" value={url} onChangeText={setUrl} /></Field>
-    <Field label={`密钥 · ${waitingCopy.secretHint}`}><View className="flex-row gap-2">
-      <Input secureTextEntry accessibilityLabel="外部聊天密钥" placeholder={settings.webhook_secret_set ? '已设置' : '至少 16 个字符'} maxLength={512} className="min-w-0 flex-1" value={secret} onChangeText={setSecret} />
+    <Field label={waitingCopy.urlLabel}><Input accessibilityLabel="外部聊天地址" placeholder="https://" keyboardType="url" autoCapitalize="none" autoCorrect={false} className="font-mono" value={url} onChangeText={setUrl} /></Field>
+    <Field label={waitingCopy.secretLabel}><View className="flex-row gap-2">
+      <Input secureTextEntry accessibilityLabel="外部聊天密钥" placeholder={settings.webhook_secret_set ? waitingCopy.secretSet : waitingCopy.secretUnset} maxLength={512} className="min-w-0 flex-1" value={secret} onChangeText={setSecret} />
       {settings.webhook_secret_set ? <Button variant="ghost" iconOnly accessibilityLabel="清除密钥" disabled={busy !== ''} onPress={() => void save('webhook', {}, { webhook_secret: null })}><Icon as={Trash2} /></Button> : null}
     </View></Field>
     <View className="flex-row flex-wrap items-center gap-2">
@@ -93,7 +93,7 @@ function Triage() {
       onChange={(value) => void save('default', { default_outlet: value })} /></Field> : null}
     {/* The two folds sit together as one list of extras under the choice above. */}
     <View>
-      {connected ? <Details label="按文件夹另设" open={config.projects.length > 0}>
+      {connected ? <Details label={waitingCopy.perFolder} open={config.projects.length > 0}>
         <PathList label="" items={config.projects.map((project) => project.prefix)} busy={busy !== ''}
           trailing={(prefix) => {
             const project = config.projects.find((item) => item.prefix === prefix)!
@@ -110,7 +110,7 @@ function Triage() {
           <Field label="地址"><Text selectable numberOfLines={1} className="rounded-control bg-surface-muted/60 px-3 py-2 font-mono text-sm">{settings.decision_url}</Text></Field>
           {token ? <View className="gap-1"><View className="flex-row items-center gap-2 rounded-control border border-warning-border bg-warning-subtle ps-3">
             <Text selectable className="min-w-0 flex-1 font-mono text-sm">{token}</Text>
-            <Button variant="ghost" iconOnly accessibilityLabel={clipboard.copied ? '已复制授权码' : '复制授权码'} accessibilityHint="只显示这一次" disabled={clipboard.busy} onPress={() => void clipboard.copy(token)}><Icon as={clipboard.copied ? Check : Copy} /></Button>
+            <Button variant="ghost" iconOnly accessibilityLabel={clipboard.copied ? '已复制授权码' : '复制授权码'} accessibilityHint={waitingCopy.showOnce} disabled={clipboard.busy} onPress={() => void clipboard.copy(token)}><Icon as={clipboard.copied ? Check : Copy} /></Button>
             <Button variant="ghost" iconOnly accessibilityLabel="收起" onPress={() => setToken('')}><Icon as={X} /></Button>
           </View><ErrorText error={clipboard.error} /></View> : null}
           {settings.decision_tokens.map((item) => <View key={item.token_id} className="min-h-11 flex-row items-center gap-2 rounded-control bg-surface-muted/60 ps-3">

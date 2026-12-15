@@ -21,6 +21,7 @@ import { moodLabel } from '@vibeface/client/avatar/mood.ts'
 import { useWorkspace } from '@/data/context'
 import { useLive, useSettingsAttention } from '@/data/live'
 import { emptyHome } from '@vibeface/client/workspace/home.ts'
+import { conversationCopy, unreadCountLabel } from '@vibeface/client/workspace/labels.ts'
 import { storageOf } from '@vibeface/client/workspace/storage.ts'
 import { ErrorText } from '@/components/action'
 import { fadeIn, fadeOut, move } from '@/lib/motion'
@@ -95,7 +96,7 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
         <ConnectionMenu connection={workspace.connection} /><NewBotButton />
       </View>
       <NavigationRail items={[
-        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: <Badge count={unreadTotal} />, accessibilityLabel: unreadTotal ? `消息，${unreadTotal} 条未读` : undefined },
+        { href: '/', label: '消息', icon: MessageSquare, selected: pathname === '/', notice: <Badge count={unreadTotal} />, accessibilityLabel: unreadTotal ? `消息，${unreadCountLabel(unreadTotal)}` : undefined },
         { href: '/settings', label: '设置', icon: Settings, selected: active('/settings'), notice: settingsAttention.recovery ? <Icon as={ShieldAlert} className="size-5 text-danger" /> : <Badge count={settingsAttention.count} />, accessibilityLabel: settingsAttention.recovery ? `设置，${recoveryCopy.pending}` : settingsAttention.count ? `设置，${settingsAttention.count} 项待处理` : undefined },
       ]} />
     </> : null}
@@ -113,7 +114,7 @@ export function HomeList({ sidebar, minHeight }: { sidebar?: boolean; minHeight?
     : empty === 'loading' ? <View accessibilityLabel="正在读取 Bot">{[0, 1, 2].map((item) => <View key={item} className="min-h-16 flex-row items-center gap-3 px-3 py-2.5">
       <Skeleton className="size-11 rounded-pill" />
       <View className="flex-1 gap-2"><Skeleton className="h-3.5 w-1/3 rounded-pill" /><Skeleton className="h-3 w-2/3 rounded-pill" /></View>
-    </View>)}</View> : <View className="flex-1 justify-center"><EmptyState icon={Bot} title="还没有 Bot" action={canCreate ? <Link href="/new-bot" asChild>
+    </View>)}</View> : <View className="flex-1 justify-center"><EmptyState icon={Bot} title={conversationCopy.noBots} action={canCreate ? <Link href="/new-bot" asChild>
       <Button className="min-h-11"><Icon as={Plus} /><Text>新 Bot</Text></Button>
     </Link> : <UnavailableNewBot reason={shared ? shared.readOnlyNotice || shared.writeNotice || '正在同步，连接完成后才能新建。' : `${offlineCopy.title(workspace.connection.entry)}，连接后才能新建。`} />} /></View>}
     ListFooterComponent={<View className="pb-3"><View className="mt-4 min-h-11 flex-row items-center px-3"><Text role="heading" className="flex-1 text-sm font-medium text-muted">频道</Text>{shared?.workspaceState?.channels.length ? <Link href="/channels" replace={replace} asChild><Button variant="ghost" iconOnly accessibilityLabel="管理频道"><Icon as={Plus} className="text-muted" /></Button></Link> : null}</View>
@@ -169,7 +170,7 @@ const BotRow = memo(function BotRow({ bot, mood, primary, still, digest, ...row 
 
 function Row({ href, replace, active, avatar, name, mark, label, preview, unread, time }: { href: Href; replace: boolean; active: boolean; avatar: ReactNode; name: string; mark?: ReactNode; label?: string; preview: string; unread: number; time?: string }) {
   return <Link href={href} replace={replace} asChild>
-    <Pressable accessibilityLabel={label && [label, preview, time, unread ? `${unread} 条未读` : ''].filter(Boolean).join('，')} accessibilityState={{ selected: active }} className={cn('min-h-16 flex-row items-center gap-3 rounded-control px-4 py-4 active:bg-surface-muted', active && 'bg-surface-muted')}>
+    <Pressable accessibilityLabel={label && [label, preview, time, unread ? unreadCountLabel(unread) : ''].filter(Boolean).join('，')} accessibilityState={{ selected: active }} className={cn('min-h-16 flex-row items-center gap-3 rounded-control px-4 py-4 active:bg-surface-muted', active && 'bg-surface-muted')}>
       {avatar}
       <View className="min-w-0 flex-1 gap-0.5">
         <View className="flex-row items-center gap-2">

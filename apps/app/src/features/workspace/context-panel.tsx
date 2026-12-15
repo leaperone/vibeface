@@ -91,7 +91,7 @@ export function ContextPanel({ bot, data, nodes, connected, onBack, memory }: Co
     </Details>
     <AgentContinuity data={data} nodes={nodes} connected={connected} memory={memory} />
 
-    <SettingsGroup title="Bot 身份">
+    <SettingsGroup title={contextCopy.botIdentity}>
       <SettingsRow icon={UserRound} label="Bot" description="当前聊天" children={<span className="max-w-44 truncate" title={bot.name}>{bot.name}</span>} />
       {owner ? <SettingsRow icon={Laptop} label="负责设备" description="共享聊天事实" children={<span className="max-w-44 truncate" title={ownerName}>{ownerName}</span>} /> : null}
     </SettingsGroup>

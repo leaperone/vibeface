@@ -1053,7 +1053,7 @@ function ProviderConfigModal({
                     <View className="min-w-0 flex-1 gap-2">
                       <Text className="text-sm text-muted">{deviceCopy.ai.loginCommand(item.provider === 'cursor')}</Text>
                       {item.setup.directory ? <Text selectable className="font-mono text-sm text-muted">{display[item.setup.directory] ?? item.setup.directory}</Text> : null}
-                      <CopyableId value={item.setup.command} label={`${name} 登录命令`} />
+                      <CopyableId value={item.setup.command} label={deviceCopy.ai.loginCommandTitle(name)} />
                     </View>
                   </View>
                   <View className="flex-row items-center gap-3">
@@ -1071,7 +1071,7 @@ function ProviderConfigModal({
                 <Details label="登录命令">
                   <Text className="text-sm text-muted">{deviceCopy.ai.loginSwitch}</Text>
                   {item.setup.directory ? <Text selectable className="font-mono text-sm text-muted">{display[item.setup.directory] ?? item.setup.directory}</Text> : null}
-                  <CopyableId value={item.setup.command} label={`${name} 登录命令`} />
+                  <CopyableId value={item.setup.command} label={deviceCopy.ai.loginCommandTitle(name)} />
                 </Details>
               )
             ) : null}
@@ -1664,14 +1664,14 @@ function Variables({
             <Icon as={Pencil} className="size-4" />
           </Button>
           {row.set ? (
-            <Button variant="ghost" iconOnly accessibilityLabel={`删除 ${row.name}`} disabled={working} onPress={() => confirmDelete(row.name)}>
+            <Button variant="ghost" iconOnly accessibilityLabel={deviceCopy.ai.deleteNamed(row.name)} disabled={working} onPress={() => confirmDelete(row.name)}>
               <Icon as={Trash2} className="size-4" />
             </Button>
           ) : null}
         </View>
         {editing === row.name ? (
           <View className="flex-row gap-2 pe-2 pb-1">
-            <Input secureTextEntry autoFocus accessibilityLabel={`${row.name} 的值`} className="min-w-0 flex-1" maxLength={4096} value={value} onChangeText={setValue} />
+            <Input secureTextEntry autoFocus accessibilityLabel={deviceCopy.ai.namedValue(row.name)} className="min-w-0 flex-1" maxLength={4096} value={value} onChangeText={setValue} />
             <Button variant="secondary" disabled={working || !value} onPress={() => void set(row.name, value).then((ok) => { if (ok) { setEditing(null); setValue('') } })}>
               <Text>保存</Text>
             </Button>
@@ -1809,7 +1809,7 @@ function BackupPolicyEditor({
               </Button>
             </View>
             <OptionPicker
-              label={`备用 AI ${index + 1}`}
+              label={deviceCopy.ai.backupAi(index)}
               options={providerOptions}
               value={candidate.provider}
               disabled={disabled}

@@ -95,6 +95,7 @@ export const contextCopy = {
   nativeSession: 'Bot 自身会话',
   roundDetails: '本轮上下文详情',
   backgroundWorkUnprovided: '后台工作状态未提供',
+  botIdentity: 'Bot 身份',
 } as const
 export const collaborationCopy = {
   externalSessions: 'Bot 关注的外部会话',
@@ -236,6 +237,7 @@ export const workCopy = {
   cannotSupplement: "这个工作当前不能接收补充。",
   unknownRecent: "当前状态未知，显示最近记录",
   offlineUnknown: "工作状态未知，连接后再读取",
+  reading: "正在读取工作",
   planSummary: (count: number) => `最近步骤摘要 · ${count}`,
 } as const
 
@@ -253,7 +255,24 @@ export const conversationCopy = {
   unreadRoundResult: "尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。",
   draftSavingSwitch: "草稿正在保存，完成后再切换目标。",
   activity: "动态",
+  noBots: "还没有 Bot",
 } as const
+export function unreadCountLabel(count: number): string {
+  return `${count} 条未读`
+}
+/** Composer a11y copy shared by the web and the phone. Do not merge `attach` into `queueMainTextCopy.attachments`. */
+export const composerCopy = {
+  message: "给 Bot 发消息",
+  attach: "添加附件",
+  attachCount: (count: number) => `添加附件，已选 ${count} 个`,
+  remove: (name: string) => `移除 ${name}`,
+} as const
+export function composerAttachLabel(count: number): string {
+  return count ? composerCopy.attachCount(count) : composerCopy.attach
+}
+export function attachmentCountLabel(count: number): string {
+  return `${count} 个附件`
+}
 export function activityTriggerLabel(attention: number, running: number): string {
   return attention ? `动态，${attention} 项要处理` : running ? `动态，${running} 项进行中` : conversationCopy.activity
 }
@@ -319,6 +338,12 @@ export const followUpCopy: Record<FollowUp, { action: string; ask: (title: strin
   check: { action: "让 Bot 查结果", ask: (title) => `看看「${title}」做完了没有，先不要重做` },
   resume: { action: "让 Bot 接着做", ask: (title) => `接着做「${title}」` },
   retry: { action: "让 Bot 再试", ask: (title) => `再试一次「${title}」` },
+}
+/** Follow-up prompt both work-detail screens send. Do not fold `这项工作` into `workComposerCopy`. */
+export function followUpRequest(next: FollowUp, work: { title?: string | null; prompt: string; result_text?: string | null }): string {
+  const ask = followUpCopy[next].ask(work.title || "这项工作")
+  const result = work.result_text ? `\n\n上次已有输出：\n${work.result_text}` : ""
+  return `${ask}\n\n原交代：\n${work.prompt}${result}`
 }
 /** Follow-up button when the result is known: continue the parent task, resume a stop as a new task, or redo. */
 export const followUpActionCopy = {

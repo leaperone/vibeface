@@ -16,6 +16,7 @@ import { useCSSVariable } from 'uniwind'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { recoveryCopy } from '@vibeface/client/identity/copy.ts'
+import { unreadCountLabel } from '@vibeface/client/workspace/labels.ts'
 import { factoryReset } from '@/lib/factory-reset'
 import { NavigationTabs } from '@/components/arc/navigation'
 import { Badge, Toaster } from '@/components/kit'
@@ -134,7 +135,7 @@ function Screens() {
         {tabbed ? <NavigationTabs bottom={insets.bottom} left={insets.left} right={insets.right} items={tabs.map(([href, label, icon]) => ({
           href: { pathname: href, params: { tab: '1' } }, label, icon, selected: pathname === href,
           accessibilityLabel: href === '/'
-            ? unreadTotal ? `${label}，${unreadTotal} 条未读` : label
+            ? unreadTotal ? `${label}，${unreadCountLabel(unreadTotal)}` : label
             : settingsAttention.recovery ? `${label}，${recoveryCopy.pending}` : settingsAttention.count ? `${label}，${settingsAttention.count} 项待处理` : label,
           notice: href === '/'
             ? <Badge count={unreadTotal} />
