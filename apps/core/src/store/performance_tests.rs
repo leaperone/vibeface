@@ -286,7 +286,17 @@ async fn measure_history_reads(dispatcher: bool) -> Result<()> {
                 tx.commit()?;
                 Ok(())
             }).await?;
-            for _ in 0..5 {
+            for sample in 0..10 {
+                let after_write = sample >= 5;
+                if after_write {
+                    node.store.call("work_history_unrelated_write", move |store| {
+                        store.connection.execute(
+                            "INSERT INTO triage_seen(event_id,ts_ms) VALUES(?,?)",
+                            params![format!("event-{end}-{sample}"), sample],
+                        )?;
+                        Ok(())
+                    }).await?;
+                }
                 let start = Instant::now();
                 let open = node.rpc(user.clone(), crate::command::business_fixture(json!({"method":"open_works"}))).await?;
                 let inbox = start.elapsed();
@@ -306,7 +316,7 @@ async fn measure_history_reads(dispatcher: bool) -> Result<()> {
                 for (index, row) in rows.iter().enumerate() {
                     assert_eq!(row["work_id"], format!("work-{}", end - 1 - index as i64));
                 }
-                eprintln!("rows={end} inbox_ns={} detail_ns={} list_ns={}", inbox.as_nanos(), detail.as_nanos(), list.as_nanos());
+                eprintln!("rows={end} after_write={after_write} inbox_ns={} detail_ns={} list_ns={}", inbox.as_nanos(), detail.as_nanos(), list.as_nanos());
             }
         }
         Ok::<_, anyhow::Error>(())
