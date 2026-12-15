@@ -1266,7 +1266,7 @@ impl Runtime {
                     committed.genesis.network_id == network,
                     "wrong personal network"
                 );
-                committed.project()?.node(&local)?;
+                crate::store::project_arc_cached(&authority)?.node(&local)?;
                 if let Some(scope) = scope {
                     ensure!(
                         store.has_conversation(&network, &scope)?,
