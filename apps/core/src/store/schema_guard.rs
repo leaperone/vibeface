@@ -73,6 +73,7 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
     ("messages", "messages_bot_sender"),
     ("works", "works_history"),
     ("works", "works_inbox"),
+    ("works", "works_ended"),
     ("bot_changes", "bot_changes_history"),
     ("questions", "questions_history"),
     ("session_owners", "session_owners_history"),

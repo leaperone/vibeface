@@ -694,6 +694,10 @@ table "works" {
     columns = [column.network_id, column.conversation_id, column.dispatch_rank, column.work_id]
     where = "dispatch IS NOT NULL"
   }
+  index "works_ended" {
+    columns = [column.network_id, column.conversation_id, column.dispatch_rank]
+    where = "dispatch IS NOT NULL AND finish IS NOT NULL AND json_extract(finish,'$.outcome')<>'unverified'"
+  }
   index "works_inbox" {
     columns = [column.network_id, column.conversation_id, column.dispatch_rank, column.work_id]
     where = "dispatch IS NOT NULL AND (finish IS NULL OR json_extract(finish,'$.outcome') IN ('unverified','failed','rejected'))"

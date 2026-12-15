@@ -185,6 +185,45 @@ fn memory_bound_workload_measurement() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn inbox_seeks_past_unverified_work_for_each_failure() -> Result<()> {
+    let net = net()?;
+    let mut store = store(&net)?;
+    let local = net.a.device_id()?;
+    let spec = work_spec(&local, "message:seed", "inbox", Provider::Codex);
+    let (_, dispatch) = crate::work::accept(spec, 1);
+    let finish = EventBody::WorkFinished {
+        work_id: "inbox".into(),
+        outcome: WorkOutcome::Failed,
+        result_text: String::new(),
+        failure_reason: None,
+        attestation: None,
+        failure: None,
+    };
+    store.connection.execute(
+        "WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<999)
+         INSERT INTO works(network_id,work_id,conversation_id,target_node,dispatch,dispatch_rank,finish,finish_rank)
+         SELECT ?1,printf('w%04d',i),'c',?2,json_set(?3,'$.work_id',printf('w%04d',i)),printf('%04d',i),
+             json_set(?4,'$.work_id',printf('w%04d',i),'$.outcome',CASE WHEN i<500 THEN 'failed' ELSE 'unverified' END),
+             printf('01:%04d',i) FROM ids",
+        params![net.network,local,serde_json::to_string(&dispatch)?,serde_json::to_string(&finish)?],
+    )?;
+    // Interrupt a quadratic scan regardless of host speed.
+    let mut budget = 200;
+    store.connection.progress_handler(
+        1000,
+        Some(move || {
+            budget -= 1;
+            budget == 0
+        }),
+    )?;
+    let open = store.open_works(&net.network, None)?;
+    assert_eq!(open.len(), 501);
+    assert_eq!(open[0].work_id, "w0499");
+    assert_eq!(open[500].work_id, "w0999");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "manual Node RPC and tool measurements with synthetic work projections"]
 async fn work_history_reads() -> Result<()> {
