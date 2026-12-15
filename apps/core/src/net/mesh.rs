@@ -563,6 +563,9 @@ impl Mesh {
         let endpoint = net.endpoint.clone();
         let own = device_id(&endpoint.id());
         let (table, store) = Table::open(db, &own, &config.network, now_ms())?;
+        // Both gossip and Mesh register permanent lookups. Resolve DNS before either registration.
+        let bootstrap =
+            Self::resolve_bootstrap(&config.bootstrap, endpoint.id(), &net.lookup).await;
         let gossip_alpn = gossip_alpn(&config.network);
         let gossip = Gossip::builder()
             .max_message_size(MAX_MESSAGE)
@@ -605,7 +608,7 @@ impl Mesh {
         endpoint
             .address_lookup()?
             .add(Lookup(Arc::downgrade(&mesh)));
-        let candidates = mesh.candidates().await;
+        let candidates = mesh.candidates(bootstrap);
         let (sender, receiver) = mesh
             .gossip
             .subscribe(topic(&mesh.network), candidates)
@@ -792,7 +795,7 @@ impl Mesh {
         *self.bootstrap.lock().expect("mesh bootstrap") = bootstrap;
         self.protect();
         if self.neighbors.lock().expect("mesh neighbors").is_empty() {
-            let peers = self.candidates().await;
+            let peers = self.candidates(self.bootstrap_peers().await);
             self.join(peers).await;
         }
     }
@@ -994,7 +997,7 @@ impl Mesh {
     }
 
     /// The remembered Nodes and the bootstrap nodes, whose addresses go to the address book.
-    async fn candidates(&self) -> Vec<EndpointId> {
+    fn candidates(&self, bootstrap: Vec<EndpointId>) -> Vec<EndpointId> {
         let mut peers: Vec<EndpointId> = {
             let table = self.table.lock().expect("mesh table");
             recent(&table, &self.device_id, self.allow_private)
@@ -1002,7 +1005,7 @@ impl Mesh {
                 .filter_map(|entry| endpoint_id(&entry.record.device_id).ok())
                 .collect()
         };
-        for peer in self.bootstrap_peers().await {
+        for peer in bootstrap {
             if !peers.contains(&peer) {
                 peers.push(peer);
             }
@@ -1013,19 +1016,27 @@ impl Mesh {
     /// The bootstrap nodes other than this one, whose addresses go to the address book.
     async fn bootstrap_peers(&self) -> Vec<EndpointId> {
         let bootstrap = self.bootstrap.lock().expect("mesh bootstrap").clone();
+        Self::resolve_bootstrap(&bootstrap, self.endpoint.id(), &self.lookup).await
+    }
+
+    async fn resolve_bootstrap(
+        bootstrap: &[String],
+        own: EndpointId,
+        lookup: &MemoryLookup,
+    ) -> Vec<EndpointId> {
         let mut peers = Vec::new();
         for value in bootstrap {
-            let Ok(link) = bootstrap_link(&value) else {
+            let Ok(link) = bootstrap_link(value) else {
                 continue;
             };
             let Ok(addr) = super::link_addr(&link).await else {
                 continue;
             };
-            if addr.id == self.endpoint.id() {
+            if addr.id == own {
                 continue;
             }
             peers.push(addr.id);
-            self.lookup.add_endpoint_info(addr);
+            lookup.add_endpoint_info(addr);
         }
         peers
     }
@@ -1295,13 +1306,13 @@ impl Mesh {
             };
             let neighbors = self.neighbors.lock().expect("mesh neighbors").clone();
             if regained {
-                let peers = self.candidates().await;
+                let peers = self.candidates(self.bootstrap_peers().await);
                 tracing::debug!(event = "mesh.rejoin_network_changed", peers = peers.len());
                 self.join(peers).await;
                 wait = JOIN_RETRY;
                 bootstrap_at = Instant::now();
             } else if neighbors.is_empty() {
-                let peers = self.candidates().await;
+                let peers = self.candidates(self.bootstrap_peers().await);
                 tracing::debug!(event = "mesh.rejoin", peers = peers.len());
                 self.join(peers).await;
                 wait = (wait * 2).min(JOIN_RETRY_MAX);
