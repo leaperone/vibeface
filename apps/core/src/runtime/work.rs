@@ -1180,8 +1180,8 @@ impl Runtime {
     /// Keeps the user's stop until its work ends. A stop asked again keeps its first request.
     async fn hold_stop(&self, request: &StopRequest) -> Result<bool> {
         let _input = self
-            .work_input_lock(&request.work_id)
-            .await
+            .work_input_locks
+            .target(&request.work_id)
             .write_owned()
             .await;
         let request = request.clone();
@@ -1268,7 +1268,7 @@ impl Runtime {
                 WorkKind::Agent(Provider::Pi | Provider::Antigravity)
             ) && self.stop_attempt_due(&work_id)
             {
-                let _input = self.work_input_lock(&work_id).await.write_owned().await;
+                let _input = self.work_input_locks.target(&work_id).write_owned().await;
                 tokio::time::timeout(
                     STOP_ATTEMPT_TIMEOUT,
                     self.work_executor(&record)?.interrupt(&record),

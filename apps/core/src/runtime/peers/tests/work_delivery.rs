@@ -152,6 +152,23 @@ async fn an_online_target_without_the_original_work_journal_allows_one_signed_se
 }
 
 #[tokio::test]
+async fn keyed_readers_hold_the_same_lock_until_the_last_waiter_leaves() {
+    let locks = KeyedLocks::default();
+    let first = locks.target("work").read_owned().await;
+    let second = locks.target("work").try_read_owned().unwrap();
+    let mut writer = Box::pin(locks.lock("work"));
+    assert!(futures_util::poll!(writer.as_mut()).is_pending());
+    drop(first);
+    assert!(futures_util::poll!(writer.as_mut()).is_pending());
+    assert!(locks.target("work").try_read_owned().is_err());
+    assert!(locks.try_lock("other").is_some());
+    drop(second);
+    assert_eq!(locks.len(), 1);
+    drop(writer);
+    assert_eq!(locks.len(), 0);
+}
+
+#[tokio::test]
 async fn keyed_locks_release_bursts_and_cancelled_waiters() {
     let locks = KeyedLocks::default();
     let batch: Vec<_> = (0..1000)
@@ -905,7 +922,11 @@ async fn a_saved_cancel_prevents_a_delayed_dispatch_and_survives_reload() -> Res
             payload: stop_payload,
             ..dispatch.clone()
         };
-        let guard = node.work_input_lock(&spec.work_id).await.read_owned().await;
+        let guard = node
+            .work_input_locks
+            .target(&spec.work_id)
+            .read_owned()
+            .await;
         let saved = tokio::time::timeout(
             Duration::from_secs(1),
             node.accept_peer_envelope(&network, &sender_id, stop.clone()),

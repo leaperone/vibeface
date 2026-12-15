@@ -1258,6 +1258,17 @@ impl Store {
         )
     }
 
+    pub(super) fn dispatch_stamp(&self) -> Result<Option<(u64, i64, i64, i64)>> {
+        let Some((id, data, schema, changes)) = self.snapshot_stamp()? else {
+            return Ok(None);
+        };
+        // Standalone stores without the writer hook invalidate on every local change.
+        let edits = self.dispatch_changes.as_ref().map_or(changes, |counter| {
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        });
+        Ok(Some((id, data, schema, edits)))
+    }
+
     /// Undelivered dispatches precede work history. Check the cursor's scope before
     /// seeking so an inaccessible ID cannot be used to locate a page.
     pub(crate) fn for_each_work_status_candidate(
@@ -1290,7 +1301,7 @@ impl Store {
         }
         // Remember only a complete, unfiltered empty scan on a stable committed snapshot.
         let stamp = if before.is_none() {
-            self.snapshot_stamp()?
+            self.dispatch_stamp()?
         } else {
             None
         };
@@ -1329,7 +1340,7 @@ impl Store {
             }
             if empty
                 && let Some(stamp) = stamp
-                && self.snapshot_stamp()? == Some(stamp)
+                && self.dispatch_stamp()? == Some(stamp)
             {
                 self.synced_dispatches.replace(Some(SyncedDispatches {
                     network: network.into(),

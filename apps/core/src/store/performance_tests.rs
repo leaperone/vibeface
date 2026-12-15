@@ -286,7 +286,17 @@ async fn measure_history_reads(dispatcher: bool) -> Result<()> {
                 tx.commit()?;
                 Ok(())
             }).await?;
-            for _ in 0..5 {
+            for sample in 0..10 {
+                let after_write = sample >= 5;
+                if after_write {
+                    node.store.call("work_history_unrelated_write", move |store| {
+                        store.connection.execute(
+                            "INSERT INTO triage_seen(event_id,ts_ms) VALUES(?,?)",
+                            params![format!("event-{end}-{sample}"), sample],
+                        )?;
+                        Ok(())
+                    }).await?;
+                }
                 let start = Instant::now();
                 let open = node.rpc(user.clone(), crate::command::business_fixture(json!({"method":"open_works"}))).await?;
                 let inbox = start.elapsed();
@@ -306,7 +316,7 @@ async fn measure_history_reads(dispatcher: bool) -> Result<()> {
                 for (index, row) in rows.iter().enumerate() {
                     assert_eq!(row["work_id"], format!("work-{}", end - 1 - index as i64));
                 }
-                eprintln!("rows={end} inbox_ns={} detail_ns={} list_ns={}", inbox.as_nanos(), detail.as_nanos(), list.as_nanos());
+                eprintln!("rows={end} after_write={after_write} inbox_ns={} detail_ns={} list_ns={}", inbox.as_nanos(), detail.as_nanos(), list.as_nanos());
             }
         }
         Ok::<_, anyhow::Error>(())
@@ -317,13 +327,35 @@ async fn measure_history_reads(dispatcher: bool) -> Result<()> {
     result
 }
 
-#[test]
-fn work_listing_rechecks_dispatches_after_projection_changes() -> Result<()> {
-    use super::super::work::WorkStatusCandidate;
+#[tokio::test]
+async fn work_listing_rechecks_dispatches_after_projection_changes() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("vibeface-dispatch-{}", uuid::Uuid::new_v4()));
     crate::config::private_dir(&dir)?;
-    let path = dir.join("node.db");
-    let store = Store::open(&path)?;
+    for hooked in [false, true] {
+        let path = dir.join(format!("node-{hooked}.db"));
+        let mut actor = StoreActor::from_store(Store::open(&path)?)?;
+        if hooked {
+            actor
+                .publish_membership_to(
+                    tokio::sync::watch::Sender::new((0, actor::ClientAuthorityState::Initializing)),
+                    tokio::sync::watch::Sender::new(0),
+                    Arc::new(tokio::sync::Notify::new()),
+                )
+                .await?;
+        }
+        actor
+            .call("dispatch_refresh", move |store| {
+                check_dispatch_refresh(store, &path, hooked)
+            })
+            .await?;
+        actor.shutdown().await?;
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+fn check_dispatch_refresh(store: &Store, path: &Path, hooked: bool) -> Result<()> {
+    use super::super::work::WorkStatusCandidate;
     let db = &store.connection;
     let waiting = |network: &str, scope: &str, visible: bool| -> Result<Vec<String>> {
         let mut ids = Vec::new();
@@ -351,6 +383,25 @@ fn work_listing_rechecks_dispatches_after_projection_changes() -> Result<()> {
     assert_eq!(waiting("n", "d", true)?, ["y"]);
     assert_eq!(waiting("other", "c", true)?, ["x"]);
     assert!(waiting("n", "c", true)?.is_empty());
+    let prior = store.snapshot_stamp()?;
+    let dispatch = store.dispatch_stamp()?;
+    db.execute("INSERT INTO triage_seen(event_id,ts_ms) VALUES('e',1)", [])?;
+    assert_ne!(prior, store.snapshot_stamp()?);
+    assert_eq!(dispatch == store.dispatch_stamp()?, hooked);
+    db.execute("DELETE FROM works", [])?;
+    assert_eq!(waiting("n", "c", true)?, ["x"]);
+    let project =
+        "INSERT OR REPLACE INTO works(network_id,work_id,conversation_id,dispatch,dispatch_rank)
+                   VALUES('n','x','c','{}','1')";
+    db.execute(project, [])?;
+    assert!(waiting("n", "c", true)?.is_empty());
+    db.execute(
+        "INSERT OR REPLACE INTO works(network_id,work_id,conversation_id) VALUES('n','x','c')",
+        [],
+    )?;
+    assert_eq!(waiting("n", "c", true)?, ["x"]);
+    db.execute(project, [])?;
+    assert!(waiting("n", "c", true)?.is_empty());
     db.execute_batch("BEGIN; UPDATE works SET dispatch=NULL;")?;
     assert_eq!(waiting("n", "c", true)?, ["x"]);
     db.execute_batch("ROLLBACK;")?;
@@ -362,15 +413,13 @@ fn work_listing_rechecks_dispatches_after_projection_changes() -> Result<()> {
     assert_eq!(waiting("n", "c", true)?, ["z"]);
     db.execute("DELETE FROM work_dispatches WHERE work_id='z'", [])?;
     assert!(waiting("n", "c", true)?.is_empty());
-    Connection::open(&path)?.execute("DELETE FROM works", [])?;
+    Connection::open(path)?.execute("DELETE FROM works", [])?;
     assert!(waiting("n", "c", false)?.is_empty());
     assert_eq!(waiting("n", "c", true)?, ["x"]);
     db.execute_batch("BEGIN; DELETE FROM work_dispatches;")?;
     assert!(waiting("n", "c", true)?.is_empty());
     db.execute_batch("ROLLBACK;")?;
     assert_eq!(waiting("n", "c", true)?, ["x"]);
-    drop(store);
-    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 

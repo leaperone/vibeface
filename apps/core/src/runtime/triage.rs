@@ -21,6 +21,7 @@ use crate::{
     },
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use futures_util::future::Either;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -33,6 +34,11 @@ use std::{
 use vibeface_bridge::codex::ServerRequest;
 
 mod commands;
+
+type InputLease = Either<
+    tokio::sync::OwnedRwLockReadGuard<()>,
+    tokio::sync::OwnedRwLockReadGuard<super::peers::LockEntry>,
+>;
 
 const WAKE_EVERY: Duration = Duration::from_secs(20);
 pub const TRIAGE_URL_ENV: &str = "VIBEFACE_TRIAGE_URL";
@@ -1395,7 +1401,7 @@ impl Runtime {
     async fn answer_permission_lease(
         &self,
         control: &HeldAnswerControl,
-    ) -> Result<Vec<tokio::sync::OwnedRwLockReadGuard<()>>> {
+    ) -> Result<Vec<InputLease>> {
         let request = &control.request;
         ensure!(
             self.local_permission_epoch
@@ -1452,9 +1458,9 @@ impl Runtime {
             }).await?
         };
         if let Some(attempt) = manager_attempt {
-            return Ok(vec![
+            return Ok(vec![Either::Left(
                 self.manager_input_lease(&attempt, request.provider).await?,
-            ]);
+            )]);
         }
         ensure!(
             !managed,
@@ -1516,10 +1522,14 @@ impl Runtime {
         };
         // Parent first, then stable Work order, matching cancellation's lock order.
         if let Some((_, attempt, provider)) = &parent {
-            leases.push(self.manager_input_lease(attempt, *provider).await?);
+            leases.push(Either::Left(
+                self.manager_input_lease(attempt, *provider).await?,
+            ));
         }
         for id in &work_ids {
-            leases.push(self.work_input_lock(id).await.read_owned().await);
+            leases.push(Either::Right(
+                self.work_input_locks.target(id).read_owned().await,
+            ));
         }
         let cwd = {
             let control = control.clone();

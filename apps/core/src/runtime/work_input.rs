@@ -1,7 +1,7 @@
 use super::execution_directory::CanonicalExecutionPath;
 use super::*;
 use crate::scheduling::SteerTarget;
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 
 impl Runtime {
     pub(crate) fn validate_assignment_roots(roots: &[String]) -> Result<()> {
@@ -171,10 +171,10 @@ impl Runtime {
         network: &str,
         work: &crate::work::WorkSpec,
         thread: Option<&str>,
-    ) -> Result<OwnedRwLockWriteGuard<()>> {
+    ) -> Result<OwnedRwLockWriteGuard<peers::LockEntry>> {
         let guard = self
-            .work_input_lock(&work.work_id)
-            .await
+            .work_input_locks
+            .target(&work.work_id)
             .write_owned()
             .await;
         let local = self.identity.device_id()?;
@@ -351,10 +351,10 @@ impl Runtime {
         network: &str,
         work: &crate::work::WorkSpec,
         actual_session: &str,
-    ) -> Result<OwnedRwLockWriteGuard<()>> {
+    ) -> Result<OwnedRwLockWriteGuard<peers::LockEntry>> {
         let guard = self
-            .work_input_lock(&work.work_id)
-            .await
+            .work_input_locks
+            .target(&work.work_id)
             .write_owned()
             .await;
         let local = self.identity.device_id()?;
@@ -437,28 +437,17 @@ impl Runtime {
         Ok(guard)
     }
 
-    pub(super) async fn work_input_lock(&self, work_id: &str) -> Arc<RwLock<()>> {
-        let mut locks = self.work_input_locks.lock().await;
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(work_id).and_then(std::sync::Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(RwLock::new(()));
-        locks.insert(work_id.into(), Arc::downgrade(&lock));
-        lock
-    }
-
     pub(super) async fn work_input_lease(
         &self,
         network: &str,
         conversation: &str,
         into: &SteerTarget,
-    ) -> Result<OwnedRwLockReadGuard<()>> {
+    ) -> Result<OwnedRwLockReadGuard<peers::LockEntry>> {
         let work_id = into
             .attempt_id
             .strip_prefix("work:")
             .context("invalid work input target")?;
-        let guard = self.work_input_lock(work_id).await.read_owned().await;
+        let guard = self.work_input_locks.target(work_id).read_owned().await;
         ensure!(
             self.providers().switches.execution.contains(&into.provider),
             "work execution permission was revoked"
@@ -546,6 +535,46 @@ mod directory_tests {
     use super::*;
     use crate::runtime::test_support::{node, scripted_app_server};
     use crate::store::admission::AdmissionRejected;
+
+    #[tokio::test]
+    #[ignore = "manual work input lock lookup and retention measurement"]
+    async fn work_input_lock_burst() -> Result<()> {
+        let (node, _, directory) = node().await?;
+        for count in [1, 20, 1000, 10000] {
+            let keys: Vec<_> = (0..count).map(|i| format!("work-{i}")).collect();
+            let mut guards = Vec::with_capacity(count);
+            let start = std::time::Instant::now();
+            for id in &keys {
+                guards.push(node.work_input_locks.target(id).read_owned().await);
+            }
+            let acquire = start.elapsed();
+            let start = std::time::Instant::now();
+            for i in 0..10000 {
+                drop(
+                    node.work_input_locks
+                        .target(&keys[i % count])
+                        .read_owned()
+                        .await,
+                );
+            }
+            let lookup = start.elapsed();
+            let start = std::time::Instant::now();
+            drop(guards);
+            let release = start.elapsed();
+            let retained = node.work_input_locks.len();
+            assert_eq!(retained, 0);
+            eprintln!(
+                "keys={count} acquire_ns={} lookup_ns={} release_ns={} retained={retained}",
+                acquire.as_nanos(),
+                lookup.as_nanos(),
+                release.as_nanos()
+            );
+        }
+        node.shutdown().await;
+        drop(node);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn native_directory_checks_canonical_identity_and_current_roots() -> Result<()> {
