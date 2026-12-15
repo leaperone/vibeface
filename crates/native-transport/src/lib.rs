@@ -954,21 +954,48 @@ mod tests {
         }
     }
 
+    async fn loopback_stream() -> (Endpoint, Connection, Arc<LanStream>) {
+        let (server, client) = loopback_endpoints().await;
+        let address =
+            EndpointAddr::from_parts(server.id(), [TransportAddr::Ip(server.bound_sockets()[0])]);
+        let (dialed, accepted) = tokio::join!(client.connect(address, ALPN), async {
+            server.accept().await.unwrap().await
+        });
+        let dialed = dialed.unwrap();
+        let accepted = accepted.unwrap();
+        let (send, recv) = dialed.open_bi().await.unwrap();
+        let stream = LanStream::new(LanEndpoint::from_endpoint(client), dialed, send, recv);
+        (server, accepted, stream)
+    }
+
+    #[tokio::test]
+    #[ignore = "fills the QUIC receive window and waits out the drain timeout"]
+    async fn dropping_the_last_owner_reclaims_a_stalled_writer() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (_server, peer, stream) = loopback_stream().await;
+            stream.send(vec![1]).unwrap();
+            let (_send, _unread) = peer.accept_bi().await.unwrap();
+            let _shared_endpoint = stream._endpoint.clone();
+            let bytes = stream.outgoing.bytes.clone();
+            for _ in 0..64 {
+                let send = stream.send_wait(vec![0; MAX_FRAME_BYTES]);
+                match tokio::time::timeout(Duration::from_secs(1), send).await {
+                    Ok(result) => result.unwrap(),
+                    Err(_) => break,
+                }
+            }
+            assert!(bytes.available_permits() < MAX_FRAME_BYTES + HEADER_BYTES);
+            drop(stream);
+            let _all = bytes.acquire_many(MAX_QUEUED_BYTES as u32).await.unwrap();
+        })
+        .await
+        .expect("abandoned writer retained queued frames");
+    }
+
     #[tokio::test]
     async fn dropping_the_last_owner_drains_accepted_frames() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (server, client) = loopback_endpoints().await;
-            let address = EndpointAddr::from_parts(
-                server.id(),
-                [TransportAddr::Ip(server.bound_sockets()[0])],
-            );
-            let (dialed, accepted) = tokio::join!(client.connect(address, ALPN), async {
-                server.accept().await.unwrap().await
-            });
-            let dialed = dialed.unwrap();
-            let accepted = accepted.unwrap();
-            let (send, recv) = dialed.open_bi().await.unwrap();
-            let stream = LanStream::new(LanEndpoint::from_endpoint(client), dialed, send, recv);
+            let (_server, accepted, stream) = loopback_stream().await;
             stream.send_wait(vec![1]).await.unwrap();
             stream.send(vec![2]).unwrap();
             drop(stream);
