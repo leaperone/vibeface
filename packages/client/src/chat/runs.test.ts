@@ -170,3 +170,24 @@ test("answers stay grouped when a different session started the chain", () => {
   assert.deepEqual(runs[0].questions, questions.reverse())
   assert.deepEqual(runs[0].works, works.reverse())
 })
+
+test("a cross-session cycle keeps an independent answer chain grouped in either order", () => {
+  const messages = [message("root"), message("b", { answers: "b" }), message("c", { answers: "c" })]
+  const questions = [question("b", "b"), question("c", "c")]
+  const works = [work("first", "message:root", { thread_id: "a" })]
+  for (let i = 0; i < 12; i++) {
+    messages.push(message(`a${i}`, { answers: `a${i}` }))
+    questions.push(question(`a${i}`, "a"))
+    works.push(work(`w${i}`, `message:a${i}`, { thread_id: "a" }))
+  }
+  const fromA = work("from-a", "message:a0", { thread_id: "b" })
+  const fromC = work("from-c", "message:c", { thread_id: "b" })
+  for (const pair of [[fromA, fromC], [fromC, fromA]]) {
+    const all = [...works, ...pair, work("from-b", "message:b", { thread_id: "c" })]
+    const { runs, loose } = requestRuns({ ...none, messages, questions, works: all })
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].message_id, "root")
+    assert.deepEqual(loose.questions.map(q => q.question_id), ["b"])
+    assert.deepEqual(loose.works.map(w => w.work_id), ["from-b"])
+  }
+})

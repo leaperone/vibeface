@@ -121,6 +121,8 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
     return source.answers ? questionById.get(source.answers) : source.message_id
   }
   const sessionOf = ({ about }: RunQuestion) => `${about.node}\0${about.session_id}`
+  const uniqueQuestions = questionById.size === questions.length
+  const needsQuestions = new Set<string>()
   const sessionMemo = new Map<string, string | undefined>()
   const questionMemo = new Map<string, string | undefined>()
   type AskFrame = { id: string; works: readonly W[]; index: number; single: string | undefined; hasAny: boolean; hitCycle: boolean }
@@ -138,7 +140,9 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
   const trace = (root: RunQuestion, bySession: boolean): string | undefined | null => {
     const memo = bySession ? sessionMemo : questionMemo
     const key = bySession ? sessionOf : (question: RunQuestion) => question.question_id
-    if (memo.has(key(root))) return memo.get(key(root))
+    const rootId = key(root)
+    if (memo.has(rootId)) return memo.get(rootId)
+    if (bySession && needsQuestions.has(rootId)) return null
     const stack: AskFrame[] = []
     const asking = new Set<string>()
     const push = (question: RunQuestion) => {
@@ -156,11 +160,19 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
           continue
         }
         const id = key(source)
+        if (bySession && (needsQuestions.has(id) || (id !== frame.id && asking.has(id)))) {
+          for (const active of asking) needsQuestions.add(active)
+          return null
+        }
         if (asking.has(id)) {
-          if (bySession && id !== frame.id) return null
           if (!bySession) frame.hitCycle = true
         } else if (memo.has(id)) recordVote(frame, memo.get(id))
-        else push(source)
+        else {
+          // A cycle in one branch need not expand independent sessions into individual questions.
+          const branch = !bySession && uniqueQuestions ? trace(source, true) : null
+          if (branch === null) push(source)
+          else recordVote(frame, branch)
+        }
         continue
       }
       stack.pop()
@@ -176,7 +188,7 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
   }
   const asked = (question: RunQuestion) => {
     // Cross-session cycles and duplicate IDs need the original per-question path.
-    if (questionById.size === questions.length) {
+    if (uniqueQuestions) {
       const result = trace(question, true)
       if (result !== null) return result
     }
