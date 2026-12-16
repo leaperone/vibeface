@@ -548,16 +548,21 @@ impl Bootstrap {
         lookup.retain_bootstrap(|id| keep.contains(id.as_bytes()));
     }
 
+    fn hints(&self, own: EndpointId) -> Vec<EndpointAddr> {
+        self.nodes
+            .iter()
+            .filter(|node| node.link.id != *own.as_bytes())
+            .filter_map(|node| super::link_hints(&node.link, &node.dns).ok())
+            .collect()
+    }
+
     async fn resolve(&mut self, own: EndpointId) -> Vec<EndpointAddr> {
-        let mut peers = Vec::new();
         for node in &mut self.nodes {
-            if node.link.id != *own.as_bytes()
-                && let Ok(addr) = super::link_addr_cached(&node.link, &mut node.dns).await
-            {
-                peers.push(addr);
+            if node.link.id != *own.as_bytes() {
+                super::refresh_dns(&node.link, &mut node.dns).await;
             }
         }
-        peers
+        self.hints(own)
     }
 
     fn publish(
@@ -607,6 +612,7 @@ pub struct Mesh {
     urgent: std::sync::atomic::AtomicBool,
     /// Asks `rejoin` to join again now.
     regain: Notify,
+    refresh_bootstrap: Notify,
     limits: Mutex<HashMap<EndpointId, Limit>>,
     /// Digest pages answered to every device together.
     pages: Mutex<Bucket>,
@@ -668,6 +674,7 @@ impl Mesh {
             wake: Notify::new(),
             urgent: Default::default(),
             regain: Notify::new(),
+            refresh_bootstrap: Notify::new(),
             limits: Mutex::new(HashMap::new()),
             pages: Mutex::new(Bucket::with(PAGES_PER_SECOND, PAGES_BURST)),
             answering: Arc::new(tokio::sync::Semaphore::new(ANSWERING)),
@@ -873,14 +880,26 @@ impl Mesh {
     }
 
     pub async fn set_bootstrap(&self, bootstrap: Vec<String>) {
-        self.bootstrap
-            .lock()
-            .expect("mesh bootstrap")
-            .configure(&bootstrap, &self.lookup);
+        let (peers, needs_dns) = {
+            let mut state = self.bootstrap.lock().expect("mesh bootstrap");
+            state.configure(&bootstrap, &self.lookup);
+            let peers = self
+                .lookup
+                .publish_bootstrap(state.hints(self.endpoint.id()));
+            let needs_dns = state.nodes.iter().any(|node| {
+                node.link
+                    .addrs
+                    .iter()
+                    .any(|addr| matches!(addr.host, super::Host::Name(_)))
+            });
+            (peers, needs_dns)
+        };
         self.protect();
-        let bootstrap = self.bootstrap_peers().await;
-        if self.neighbors.lock().expect("mesh neighbors").is_empty() {
-            self.join(self.candidates(bootstrap)).await;
+        // DNS must not hold the maintenance reply open after the configuration is saved.
+        if needs_dns {
+            self.refresh_bootstrap.notify_one();
+        } else if self.neighbors.lock().expect("mesh neighbors").is_empty() {
+            self.join(self.candidates(peers)).await;
         }
     }
 
@@ -1372,6 +1391,13 @@ impl Mesh {
             let regained = tokio::select! {
                 _ = tokio::time::sleep(wait) => false,
                 _ = self.regain.notified() => true,
+                _ = self.refresh_bootstrap.notified() => {
+                    let peers = self.bootstrap_peers().await;
+                    if self.neighbors.lock().expect("mesh neighbors").is_empty() {
+                        self.join(self.candidates(peers)).await;
+                    }
+                    continue;
+                }
             };
             let neighbors = self.neighbors.lock().expect("mesh neighbors").clone();
             if regained {
@@ -2087,28 +2113,27 @@ mod tests {
         let mut bootstrap = Bootstrap::default();
         let lookup = AddressBook::default();
         let ip = |last| SocketAddr::from(([192, 0, 2, last], 4100));
-        let answer = |last| EndpointAddr::new(peer).with_ip_addr(ip(last));
+        let own = iroh::SecretKey::from_bytes(&[8; 32]).public();
         bootstrap.configure(std::slice::from_ref(&link), &lookup);
         let mut snapshot = bootstrap.clone();
         snapshot.nodes[0].dns.insert(0, vec![ip(1)]);
-        bootstrap.publish(snapshot, &lookup, vec![answer(1)]);
+        let hints = snapshot.hints(own);
+        bootstrap.publish(snapshot, &lookup, hints);
         bootstrap.configure(&[link], &lookup);
         assert_eq!(bootstrap.nodes[0].dns[&0], [ip(1)]);
         let mut next = bootstrap.clone();
         next.nodes[0].dns.insert(0, vec![ip(2)]);
-        bootstrap.publish(next, &lookup, vec![answer(2)]);
+        let hints = next.hints(own);
+        bootstrap.publish(next, &lookup, hints);
         let info = lookup.get_endpoint_info(peer).unwrap();
         assert_eq!(
             info.addrs().collect::<Vec<_>>(),
             [&TransportAddr::Ip(ip(2))]
         );
         let stale = bootstrap.clone();
+        let hints = stale.hints(own);
         bootstrap.configure(&[], &lookup);
-        assert!(
-            bootstrap
-                .publish(stale, &lookup, vec![answer(3)])
-                .is_empty()
-        );
+        assert!(bootstrap.publish(stale, &lookup, hints).is_empty());
         assert!(lookup.get_endpoint_info(peer).is_none());
     }
 
@@ -2164,6 +2189,17 @@ mod tests {
         node.mesh.neighbors.lock().unwrap().insert(peer);
         node.mesh.set_bootstrap(vec![link(4102)]).await;
         let replaced = routes();
+        let dns = format!("vibeface://node/{}?addr=localhost:4103", device_id(&peer));
+        node.mesh.set_bootstrap(vec![dns]).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !routes()
+                .iter()
+                .any(|a| matches!(a, TransportAddr::Ip(ip) if ip.port() == 4103))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
         node.mesh.set_bootstrap(vec![]).await;
         let removed = routes();
         node.stop().await;

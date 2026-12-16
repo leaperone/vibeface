@@ -625,31 +625,41 @@ pub fn device_id(id: &EndpointId) -> String {
 /// Where `link` says its Node is, its DNS names resolved now; a name that does not resolve is
 /// left out.
 pub async fn link_addr(link: &NodeLink) -> Result<EndpointAddr> {
-    link_addr_cached(link, &mut HashMap::new()).await
+    let mut dns = HashMap::new();
+    refresh_dns(link, &mut dns).await;
+    link_hints(link, &dns)
 }
 
 // Each cache belongs to one unchanged link. Keep the last good answer per name on DNS failure.
-async fn link_addr_cached(
-    link: &NodeLink,
-    dns: &mut HashMap<usize, Vec<SocketAddr>>,
-) -> Result<EndpointAddr> {
+async fn refresh_dns(link: &NodeLink, dns: &mut HashMap<usize, Vec<SocketAddr>>) {
+    for (index, addr) in link.addrs.iter().enumerate() {
+        let Host::Name(name) = &addr.host else {
+            continue;
+        };
+        match tokio::net::lookup_host((name.as_str(), addr.port)).await {
+            Ok(found) => {
+                let next: Vec<_> = found.take(8).collect();
+                if !next.is_empty() {
+                    dns.insert(index, next);
+                }
+            }
+            Err(error) => tracing::debug!(event = "net.link_unresolved", %name, %error),
+        }
+    }
+}
+
+fn link_hints(link: &NodeLink, dns: &HashMap<usize, Vec<SocketAddr>>) -> Result<EndpointAddr> {
     let mut addrs = Vec::new();
     for (index, addr) in link.addrs.iter().enumerate() {
         match &addr.host {
             Host::Ip(ip) => addrs.push(TransportAddr::Ip(SocketAddr::new(*ip, addr.port))),
-            Host::Name(name) => {
-                let ips = dns.entry(index).or_default();
-                match tokio::net::lookup_host((name.as_str(), addr.port)).await {
-                    Ok(found) => {
-                        let next: Vec<_> = found.take(8).collect();
-                        if !next.is_empty() {
-                            *ips = next;
-                        }
-                    }
-                    Err(error) => tracing::debug!(event = "net.link_unresolved", %name, %error),
-                }
-                addrs.extend(ips.iter().copied().map(TransportAddr::Ip));
-            }
+            Host::Name(_) => addrs.extend(
+                dns.get(&index)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .map(TransportAddr::Ip),
+            ),
         }
     }
     if let Some(relay) = &link.relay {
