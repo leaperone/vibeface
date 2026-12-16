@@ -35,7 +35,7 @@ export function ResultFeedback({ source, conversationId }: { source: FeedbackSou
       <p className="text-sm font-medium">{feedbackComposerCopy.heading(feedbackLabel(draft.source), draft.botName)}</p>
       <p className="text-sm text-secondary">{feedbackComposerCopy.note}</p>
       <Details label={feedbackComposerCopy.viewReference}><p className="whitespace-pre-wrap break-all text-sm">{feedbackReference(draft.source)}</p></Details>
-      <Textarea label="成果反馈" rows={3} value={draft.text} maxLength={32000} disabled={action.busy !== null} onChange={event => setDraft({ ...draft, text: event.currentTarget.value })} />
+      <Textarea label={feedbackComposerCopy.field} rows={3} value={draft.text} maxLength={32000} disabled={action.busy !== null} onChange={event => setDraft({ ...draft, text: event.currentTarget.value })} />
       {changed ? <p role="status" className="text-sm text-warning">{feedbackComposerCopy.switched}</p> : null}
       <div className="flex flex-wrap gap-2"><Button type="button" disabled={!workspace.canSaveMessages || action.busy !== null || changed || !draft.text.trim()} onClick={save}>{action.busy ? feedbackComposerCopy.saving : feedbackComposerCopy.send}</Button><Button type="button" variant="ghost" disabled={action.busy !== null} onClick={() => { setDraft(null); action.clear() }}>{feedbackComposerCopy.cancel}</Button></div>
     </div>}

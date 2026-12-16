@@ -29,6 +29,12 @@ export const joinCopy = {
   deviceName: '这台设备的名字',
   join: '加入',
   joining: '加入中',
+  /** Button that starts comparing the safety code. Do not merge into `showCode`. */
+  showCodeAction: '显示安全码',
+  allowWhenMatched: '一致，允许',
+  working: '处理中',
+  reject: '拒绝',
+  rejoinTitle: '需要重新加入',
   noComputer: '还没有运行中的节点？',
   installFirst: '在电脑或服务器上安装并启动 Vibeface 节点',
   installGuide: 'https://github.com/leaperone/vibeface/blob/main/packages/docs/install.md',
@@ -204,6 +210,7 @@ export const recoveryCopy = {
   rotate: '换恢复密码',
   file: '恢复文件',
   pickFile: '选一个恢复文件。',
+  restoreTitle: '用恢复文件找回',
   codeLabel: '识别码',
   day: (at: number) => new Date(at).toLocaleDateString('zh-CN'),
 }
@@ -232,6 +239,8 @@ export const deviceCopy = {
   rejected: (name: string) => `已拒绝「${name}」`,
   addedManager: (name: string) => `已添加「${name}」为管理设备`,
   connectedTo: (name: string) => `连在「${name}」上`,
+  /** Empty-state title. Do not merge into the thrown `找不到这个设备。刷新后重试。` */
+  notFound: '找不到这个设备',
   /** 可用文件夹: what it is. */
   folders: '允许 AI 读写的项目目录',
   /** A computer's bot as `botReadiness` reports it; `null`: it has none set up. */
@@ -335,6 +344,14 @@ export const waitingCopy = {
   secretSet: '已设置',
   perFolder: '按文件夹另设',
   showOnce: '只显示这一次',
+  howToConnect: '怎么接',
+  clearSecret: '清除密钥',
+  triageStatus: '分诊状态',
+  defaultOutlet: '默认去向',
+  copyToken: '复制授权码',
+  copiedToken: '已复制授权码',
+  tokenName: '授权码名称',
+  unnamedToken: '未命名',
   forwardHelp: 'https://github.com/leaperone/vibeface/blob/main/packages/docs/node.md#转发到外部聊天',
   outlets: { record: '只在待处理', both: '也发给外部聊天' },
   /** The home tip after joining: one tap asks the system, closing it keeps it closed. */

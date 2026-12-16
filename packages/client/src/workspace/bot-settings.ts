@@ -19,6 +19,7 @@ export const botCopy = {
   instructionsTitle: "职责与合作约定",
   adjustInstructions: "调整合作约定",
   primaryHint: "接手没有 Bot 负责的会话",
+  makePrimary: "设为主 Bot",
   /** The chat is kept but no longer listed; deleting the primary bot names the bot that takes its place. */
   deleteHint: (successor: string | null) => successor ? `「${successor}」接任主 Bot` : "停止回复，聊天不再显示",
   empty: "还没有说明、定时任务和笔记",
@@ -45,6 +46,7 @@ export const pendingBotCopy = {
   noFolders: "还没有可用的文件夹",
   foldersAfterDevice: "设备能运行 Bot 后就能选",
   createWhenOnline: "连上后就能创建。",
+  responsibilityLabel: "它负责什么",
 } as const
 
 /** The heading of the card that lists what one turn changed in the bot. */

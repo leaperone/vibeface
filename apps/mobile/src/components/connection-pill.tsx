@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useReducedMotion } from 'react-native-reanimated'
 import { Modal, Pressable, useWindowDimensions, View, type HostInstance } from 'react-native'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { warmReconnectBanner } from '@vibeface/client/lib/link.ts'
+import { connectionCapsuleLabels, warmReconnectBanner } from '@vibeface/client/lib/link.ts'
 import { offlineCopy } from '@vibeface/client/identity/copy.ts'
 import { unreachable } from '@vibeface/client/workspace/home.ts'
 import { Button } from '@/components/arc/button'
@@ -18,14 +18,14 @@ import type { Connection } from '@/data/types'
 import { cn } from '@/lib/utils'
 
 const looks: Record<Connection['state'], { label: string; icon: LucideIcon; tone: Tone }> = {
-  connecting: { label: '连接中', icon: ArrowRightLeft, tone: 'info' },
-  reconnecting: { label: '恢复连接中', icon: LoaderCircle, tone: 'neutral' },
+  connecting: { label: connectionCapsuleLabels.connecting, icon: ArrowRightLeft, tone: 'info' },
+  reconnecting: { label: connectionCapsuleLabels.reconnecting, icon: LoaderCircle, tone: 'neutral' },
   syncing: { label: '同步中', icon: LoaderCircle, tone: 'info' },
-  offline: { label: '离线', icon: WifiOff, tone: 'neutral' },
-  online: { label: '在线', icon: ShieldCheck, tone: 'success' },
+  offline: { label: connectionCapsuleLabels.offline, icon: WifiOff, tone: 'neutral' },
+  online: { label: connectionCapsuleLabels.online, icon: ShieldCheck, tone: 'success' },
 }
 
-const paths: Record<NonNullable<Connection['path']>, string> = { lan: '局域网直连', direct: '外网连接', relay: '经转发' }
+const paths: Record<NonNullable<Connection['path']>, string> = { lan: connectionCapsuleLabels.lan, direct: connectionCapsuleLabels.direct, relay: connectionCapsuleLabels.relay }
 
 /** Seconds until `at`, counted down while shown; null once it passed or with no time. */
 function useSecondsUntil(at: number | null) {

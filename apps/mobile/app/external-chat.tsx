@@ -56,12 +56,12 @@ function Triage() {
   const connect = <>
     <View className="flex-row items-center gap-2">
       <Text className="min-w-0 flex-1 text-sm text-muted">{waitingCopy.forwardHint}</Text>
-      <Button variant="ghost" iconOnly accessibilityLabel="怎么接" onPress={() => { void Linking.openURL(waitingCopy.forwardHelp).catch(() => {}) }}><Icon as={CircleHelp} className="text-muted" /></Button>
+      <Button variant="ghost" iconOnly accessibilityLabel={waitingCopy.howToConnect} onPress={() => { void Linking.openURL(waitingCopy.forwardHelp).catch(() => {}) }}><Icon as={CircleHelp} className="text-muted" /></Button>
     </View>
     <Field label={waitingCopy.urlLabel}><Input accessibilityLabel="外部聊天地址" placeholder="https://" keyboardType="url" autoCapitalize="none" autoCorrect={false} className="font-mono" value={url} onChangeText={setUrl} /></Field>
     <Field label={waitingCopy.secretLabel}><View className="flex-row gap-2">
       <Input secureTextEntry accessibilityLabel="外部聊天密钥" placeholder={settings.webhook_secret_set ? waitingCopy.secretSet : waitingCopy.secretUnset} maxLength={512} className="min-w-0 flex-1" value={secret} onChangeText={setSecret} />
-      {settings.webhook_secret_set ? <Button variant="ghost" iconOnly accessibilityLabel="清除密钥" disabled={busy !== ''} onPress={() => void save('webhook', {}, { webhook_secret: null })}><Icon as={Trash2} /></Button> : null}
+      {settings.webhook_secret_set ? <Button variant="ghost" iconOnly accessibilityLabel={waitingCopy.clearSecret} disabled={busy !== ''} onPress={() => void save('webhook', {}, { webhook_secret: null })}><Icon as={Trash2} /></Button> : null}
     </View></Field>
     <View className="flex-row flex-wrap items-center gap-2">
       <Button variant="secondary" disabled={busy !== '' || (url.trim() === settings.webhook_url && !secret) || (secret.length > 0 && secret.length < 16)}
@@ -83,13 +83,13 @@ function Triage() {
     </View> : null}
   </>
   return <View className="gap-6">
-    <View accessibilityLabel="分诊状态" className="gap-1">
+    <View accessibilityLabel={waitingCopy.triageStatus} className="gap-1">
       <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{triageBudgetUsageLine(settings.status.budget)}</Text>
       <Text className="text-sm text-muted">{triageBudgetResetLine(settings.status.budget)}</Text>
       <Text className="text-sm text-muted">{triageEventQueueLine(settings.status)}</Text>
       {settings.status.unknown_events ? <Text className="text-sm text-muted">{triageUnknownEventsNote}</Text> : null}
     </View>
-    {connected ? <Field label="默认去向"><Segmented options={outlets.map(([value, label, icon]) => ({ value, label, icon }))} value={config.default_outlet} disabled={busy !== ''}
+    {connected ? <Field label={waitingCopy.defaultOutlet}><Segmented options={outlets.map(([value, label, icon]) => ({ value, label, icon }))} value={config.default_outlet} disabled={busy !== ''}
       onChange={(value) => void save('default', { default_outlet: value })} /></Field> : null}
     {/* The two folds sit together as one list of extras under the choice above. */}
     <View>
@@ -110,16 +110,16 @@ function Triage() {
           <Field label="地址"><Text selectable numberOfLines={1} className="rounded-control bg-surface-muted/60 px-3 py-2 font-mono text-sm">{settings.decision_url}</Text></Field>
           {token ? <View className="gap-1"><View className="flex-row items-center gap-2 rounded-control border border-warning-border bg-warning-subtle ps-3">
             <Text selectable className="min-w-0 flex-1 font-mono text-sm">{token}</Text>
-            <Button variant="ghost" iconOnly accessibilityLabel={clipboard.copied ? '已复制授权码' : '复制授权码'} accessibilityHint={waitingCopy.showOnce} disabled={clipboard.busy} onPress={() => void clipboard.copy(token)}><Icon as={clipboard.copied ? Check : Copy} /></Button>
+            <Button variant="ghost" iconOnly accessibilityLabel={clipboard.copied ? waitingCopy.copiedToken : waitingCopy.copyToken} accessibilityHint={waitingCopy.showOnce} disabled={clipboard.busy} onPress={() => void clipboard.copy(token)}><Icon as={clipboard.copied ? Check : Copy} /></Button>
             <Button variant="ghost" iconOnly accessibilityLabel="收起" onPress={() => setToken('')}><Icon as={X} /></Button>
           </View><ErrorText error={clipboard.error} /></View> : null}
           {settings.decision_tokens.map((item) => <View key={item.token_id} className="min-h-11 flex-row items-center gap-2 rounded-control bg-surface-muted/60 ps-3">
-            <Text numberOfLines={1} className="min-w-0 flex-1 text-sm">{item.label || '未命名'}</Text>
+            <Text numberOfLines={1} className="min-w-0 flex-1 text-sm">{item.label || waitingCopy.unnamedToken}</Text>
             <Text className="text-sm text-muted">{new Date(item.created_ms).toLocaleDateString()}</Text>
             <Button variant="ghost" iconOnly accessibilityLabel={`撤销 ${item.label || '授权码'}`} disabled={busy !== ''} onPress={() => void call('revoke', 'revoke_decision_token', { token_id: item.token_id })}><Icon as={Trash2} className="size-4" /></Button>
           </View>)}
           <View className="flex-row gap-2">
-            <Input accessibilityLabel="授权码名称" placeholder="外部聊天" maxLength={64} className="min-w-0 flex-1" value={label} editable={busy === ''} onChangeText={setLabel} />
+            <Input accessibilityLabel={waitingCopy.tokenName} placeholder="外部聊天" maxLength={64} className="min-w-0 flex-1" value={label} editable={busy === ''} onChangeText={setLabel} />
             <Button variant="secondary" disabled={busy !== ''} onPress={() => void call('token', 'create_decision_token', { label: label.trim() || '外部聊天' }).then((result) => {
               const value = (result as { token?: unknown } | null)?.token
               if (typeof value === 'string') { setToken(value); setLabel('') }

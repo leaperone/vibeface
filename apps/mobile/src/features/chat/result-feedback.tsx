@@ -38,7 +38,7 @@ export function ResultFeedback({ source, conversationId }: { source: FeedbackSou
       <Text className="text-sm font-medium">{feedbackComposerCopy.heading(feedbackLabel(draft.source), draft.botName)}</Text>
       <Text className="text-sm text-muted">{feedbackComposerCopy.note}</Text>
       <Details label={feedbackComposerCopy.viewReference}><Text selectable className="text-sm">{feedbackReference(draft.source)}</Text></Details>
-      <Input accessibilityLabel="成果反馈" multiline textAlignVertical="top" className="min-h-24" value={draft.text} maxLength={32000} editable={action.busy === null} onChangeText={text => setDraft({ ...draft, text })} />
+      <Input accessibilityLabel={feedbackComposerCopy.field} multiline textAlignVertical="top" className="min-h-24" value={draft.text} maxLength={32000} editable={action.busy === null} onChangeText={text => setDraft({ ...draft, text })} />
       {changed ? <Text accessibilityLiveRegion="polite" className="text-sm text-warning">{feedbackComposerCopy.switched}</Text> : null}
       <View className="flex-row flex-wrap gap-2"><Button disabled={!workspace.canSaveMessages || action.busy !== null || changed || !draft.text.trim()} onPress={save}><Text>{action.busy ? feedbackComposerCopy.saving : feedbackComposerCopy.send}</Text></Button><Button variant="ghost" disabled={action.busy !== null} onPress={() => { setDraft(null); action.clear() }}><Text>{feedbackComposerCopy.cancel}</Text></Button></View>
     </View>}

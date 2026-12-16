@@ -7,7 +7,7 @@ import { View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { useDelivery } from '@vibeface/client/delivery/client.ts'
-import { canRestart, deadlineRows, draftFor, evidenceLabels, modeOptions, orderActions, orderHeading, orderStatus, orderSummary, orderTitle, publicationLabel, receiverChoices, receivingBatches, settlementAmountsLabel, sizeLabel, transferCopy, walletNotice } from '@vibeface/client/delivery/model.ts'
+import { canRestart, deadlineRows, draftFor, modeOptions, orderActions, orderHeading, orderStatus, orderSummary, orderTitle, publicationLabel, receiverChoices, receivingBatches, settlementAmountsLabel, sizeLabel, transferCopy, walletNotice } from '@vibeface/client/delivery/model.ts'
 import { type DeliveryDraft, type DeliveryOrder, type DeliverySettings, type TransferFile } from '@vibeface/client/delivery/types.ts'
 import { useExperiments } from '@vibeface/client/lib/experiments.ts'
 import { ErrorText } from '@/components/action'
@@ -77,8 +77,8 @@ function Transfers({ connection }: { connection: NonNullable<ReturnType<typeof u
     {feedback('page')}
     {!status ? <Text role="status" className="text-sm text-muted">{transferCopy.loading}</Text> : <>
       <Card className="gap-3">
-        <Text role="heading" className="text-lg font-medium">传输设置</Text>
-        <Toggle label="启用文件传输" checked={status.enabled} disabled={!delivery.canManage || working} change={enabled => change({ enabled })} />
+        <Text role="heading" className="text-lg font-medium">{transferCopy.settings}</Text>
+        <Toggle label={transferCopy.enable} checked={status.enabled} disabled={!delivery.canManage || working} change={enabled => change({ enabled })} />
         {status.enabled ? <>
           <Toggle label={transferCopy.charity} checked={status.charity_enabled} disabled={!delivery.canManage || working} change={charity_enabled => change({ charity_enabled })} />
           {paid ? <Toggle label={transferCopy.paid} icon={FlaskConical} checked={status.paid_enabled} disabled={!delivery.canManage || working} change={paid_enabled => change({ paid_enabled })} /> : null}
@@ -89,14 +89,14 @@ function Transfers({ connection }: { connection: NonNullable<ReturnType<typeof u
           {status.paid_enabled || status.wallet.state !== 'absent' ? <Text className="text-sm text-muted">{walletNotice(status.wallet)}</Text> : null}
           {status.wallet.state === 'unavailable' ? <Text role="alert" className="text-sm text-warning">{status.wallet.reason}</Text> : null}
           <Details>
-            {status.wallet.address ? <Info label="设备钱包" value={status.wallet.address} /> : null}
-            {status.receiver_key ? <><Info label="当前接收密钥 ID" value={status.receiver_key.key_id} /><Info label="当前接收密钥序号" value={status.receiver_key.serial.toString()} /></> : null}
+            {status.wallet.address ? <Info label={transferCopy.deviceWallet} value={status.wallet.address} /> : null}
+            {status.receiver_key ? <><Info label={transferCopy.receiverKeyId} value={status.receiver_key.key_id} /><Info label={transferCopy.receiverKeySerial} value={status.receiver_key.serial.toString()} /></> : null}
             <Text className="text-sm text-muted">{transferCopy.walletDetails}</Text>
           </Details>
         </> : null}
       </Card>
       {status.enabled && delivery.canManage ? <Card className="gap-4">
-        <Text role="heading" className="text-lg font-medium">发送文件</Text>
+        <Text role="heading" className="text-lg font-medium">{transferCopy.sendHeading}</Text>
         {mine.length ? <View className="gap-2">
           <Text className="text-sm font-medium">{transferCopy.sendTo}</Text>
           <View className="overflow-hidden rounded-control border border-border">{mine.map((item, index) => <SelectionItem key={item.device_id} accessibilityRole="radio" accessibilityState={{ checked: draft.receiver_peer === item.device_id, disabled: working }} disabled={working}
@@ -111,7 +111,7 @@ function Transfers({ connection }: { connection: NonNullable<ReturnType<typeof u
         {paid ? <Segmented options={modeOptions} value={draft.mode} disabled={working} onChange={mode => setDraft({ ...draft, mode })} /> : null}
         {sending.mode === 'paid' ? <>
           <Text className="text-sm text-muted">{transferCopy.protected}</Text>
-          <Text className="text-sm font-medium">预付预算</Text>
+          <Text className="text-sm font-medium">{transferCopy.budget}</Text>
           {availableBudgets.map(budget => <SelectionItem key={budget.budget_id} accessibilityRole="radio" accessibilityState={{ checked: draft.budget_id === budget.budget_id, disabled: working }} disabled={working}
             className="min-h-11 flex-row items-center gap-3 rounded-control border border-border px-3" onPress={() => setDraft({ ...draft, budget_id: budget.budget_id, provider_peer: budget.provider_peer, max_gas_amount: budget.gas_cap })}>
             <Text className="min-w-0 flex-1">{budget.budget_id.slice(0, 12)} · 可分配 {budget.free}</Text>
@@ -130,7 +130,7 @@ function Transfers({ connection }: { connection: NonNullable<ReturnType<typeof u
         {feedback('form')}
         <View className="flex-row flex-wrap gap-2">
           <Button disabled={unusable} onPress={() => prepare()}>{delivery.busy === 'prepare' ? <Icon as={LoaderCircle} /> : null}<Text>{transferCopy.prepare(sending.mode)}</Text></Button>
-          {selected && canRestart(selected) && (paid || selected.mode === 'charity') ? <Button variant="secondary" disabled={unusable} onPress={() => prepare(selected.intent_id)}><Text>作为新订单再次发送</Text></Button> : null}
+          {selected && canRestart(selected) && (paid || selected.mode === 'charity') ? <Button variant="secondary" disabled={unusable} onPress={() => prepare(selected.intent_id)}><Text>{transferCopy.resendAsNew}</Text></Button> : null}
         </View>
         <Details>
           <Text className="text-sm text-muted">{transferCopy.prepareDetails}</Text>
@@ -139,12 +139,12 @@ function Transfers({ connection }: { connection: NonNullable<ReturnType<typeof u
       </Card> : null}
     </>}
     {paid && delivery.budgets.length ? <Card className="gap-3">
-      <Text role="heading" className="text-lg font-medium">预付预算</Text>
+      <Text role="heading" className="text-lg font-medium">{transferCopy.budget}</Text>
       {delivery.budgets.map(budget => <View key={budget.budget_id} className="gap-2">
         <Info label="预算" value={budget.budget_id} />
-        <Info label="可分配 / 已占用" value={`${budget.free} / ${budget.locked}`} />
-        <Info label="已收到待结算的文件片段" value={budget.ready_windows.length.toString()} />
-        <Info label="累计赚取 / 提款 / 退款" value={`${budget.earned} / ${budget.withdrawn} / ${budget.refunded}`} />
+        <Info label={transferCopy.freeAllocated} value={`${budget.free} / ${budget.locked}`} />
+        <Info label={transferCopy.pendingWindows} value={budget.ready_windows.length.toString()} />
+        <Info label={transferCopy.earnedWithdrawnRefunded} value={`${budget.earned} / ${budget.withdrawn} / ${budget.refunded}`} />
         {budget.payee.toLowerCase() === status?.wallet.address?.toLowerCase() ? <Button variant="secondary" disabled={working || budget.ready_windows.length === 0 || !delivery.canManage || !status?.enabled || !status.paid_enabled || status.wallet.state !== 'unlocked'} onPress={() => { setOrigin('page'); void delivery.flushBudget(budget.budget_id) }}><Text>结算已就绪批次（最多两窗）</Text></Button> : null}
       </View>)}
       {canConfirmBatch ? <View className="gap-2">
@@ -154,7 +154,7 @@ function Transfers({ connection }: { connection: NonNullable<ReturnType<typeof u
     </Card> : null}
     <View className="gap-3">
       <View className="flex-row items-center justify-between gap-3">
-        <Text role="heading" className="text-lg font-medium">传输记录</Text>
+        <Text role="heading" className="text-lg font-medium">{transferCopy.records}</Text>
         <Button variant="ghost" disabled={working} onPress={() => { setOrigin('page'); void delivery.refresh() }}><Icon as={delivery.busy === 'refresh' ? LoaderCircle : RefreshCw} /><Text>刷新</Text></Button>
       </View>
       {receivingBatches(delivery.orders).map(([budgetId, batch]) => <Card key={budgetId} className="gap-2">
@@ -182,10 +182,10 @@ function OrderDetails({ order, busy, canManage, walletReady, feedback, confirm, 
   return <Card className="gap-4">
     <Text role="heading" className="text-lg font-medium">{orderHeading(order)}</Text>
     <Text>{orderStatus(order)}</Text>
-    {order.name ? <Info label="文件" value={`${order.name} · ${sizeLabel(order.bytes)}`} /> : null}
+    {order.name ? <Info label={transferCopy.file} value={`${order.name} · ${sizeLabel(order.bytes)}`} /> : null}
     {paid ? <>
-      <Info label="传输方式" value={transferCopy.paid} />
-      <Info label="预付预算" value={order.payment.budget_id ?? ''} />
+      <Info label={transferCopy.mode} value={transferCopy.paid} />
+      <Info label={transferCopy.budget} value={order.payment.budget_id ?? ''} />
       <Info label={transferCopy.serviceTotal} value={order.payment.total} />
       <Info label={transferCopy.gasCap} value={order.payment.gas_cap} />
     </> : <IconLine icon={ShieldCheck} tone="text-success" text={transferCopy.charity} />}
@@ -193,36 +193,36 @@ function OrderDetails({ order, busy, canManage, walletReady, feedback, confirm, 
     {feedback}
     <View className="flex-row flex-wrap gap-2">
       {can.confirm ? <Button disabled={busy || !canManage || paid && !walletReady} onPress={confirm}><Text>{transferCopy.confirm(order.mode)}</Text></Button> : null}
-      {can.accept ? <Button disabled={busy || !canManage} onPress={accept}><Text>接收文件</Text></Button> : null}
-      {can.save ? <Button variant={order.role === 'receiver' ? 'primary' : 'secondary'} disabled={busy} onPress={save}><Icon as={ArrowDownToLine} /><Text>保存文件</Text></Button> : null}
-      <Button variant="secondary" disabled={busy || !canManage} onPress={reconcile}><Text>检查进度</Text></Button>
+      {can.accept ? <Button disabled={busy || !canManage} onPress={accept}><Text>{transferCopy.acceptFile}</Text></Button> : null}
+      {can.save ? <Button variant={order.role === 'receiver' ? 'primary' : 'secondary'} disabled={busy} onPress={save}><Icon as={ArrowDownToLine} /><Text>{transferCopy.saveFile}</Text></Button> : null}
+      <Button variant="secondary" disabled={busy || !canManage} onPress={reconcile}><Text>{transferCopy.checkProgress}</Text></Button>
     </View>
     {paid && order.phase === 'prepared' && !walletReady ? <Text className="text-sm text-warning">{transferCopy.walletFirst}</Text> : null}
     {order.payment.state === 'unknown' || order.phase === 'reconciling' ? <Text className="text-sm text-warning">{transferCopy.unknownPayment}</Text> : null}
     <Details>
-      <Text className="text-sm text-muted">{evidenceLabels[order.evidence]}。交付确认不表示真人已阅读。</Text>
-      <Info label="订单" value={order.order_id} /><Info label="付款意图" value={order.intent_id} />
-      <Info label="发送设备" value={order.source_peer} /><Info label="接收设备" value={order.receiver_peer} /><Info label="中转设备" value={order.provider_peer} />
-      <Info label="验收条件" value={paid ? '完整密文持有证明与正确密钥包可取后结算' : '公益收据'} />
+      <Text className="text-sm text-muted">{transferCopy.evidenceNote(order.evidence)}</Text>
+      <Info label={transferCopy.order} value={order.order_id} /><Info label={transferCopy.intent} value={order.intent_id} />
+      <Info label={transferCopy.sourceDevice} value={order.source_peer} /><Info label={transferCopy.receiverDevice} value={order.receiver_peer} /><Info label={transferCopy.providerDevice} value={order.provider_peer} />
+      <Info label={transferCopy.acceptance} value={paid ? transferCopy.paidAcceptance : transferCopy.charityReceipt} />
       {paid ? <>
-        <Info label="测试链 ID" value={order.payment.chain_id ?? ''} /><Info label="测试资产合约" value={order.payment.asset ?? ''} /><Info label="付款钱包" value={order.payment.payer ?? ''} /><Info label="固定收款钱包" value={order.payment.provider_wallet ?? ''} />
-        <Info label="传输费" value={order.payment.delivery_fee} /><Info label="暂存预留费" value={order.payment.reservation_fee} /><Info label="时效优先费" value={order.payment.priority_fee} />
+        <Info label={transferCopy.chainId} value={order.payment.chain_id ?? ''} /><Info label={transferCopy.asset} value={order.payment.asset ?? ''} /><Info label={transferCopy.payerWallet} value={order.payment.payer ?? ''} /><Info label={transferCopy.providerWallet} value={order.payment.provider_wallet ?? ''} />
+        <Info label={transferCopy.deliveryFee} value={order.payment.delivery_fee} /><Info label={transferCopy.reservationFee} value={order.payment.reservation_fee} /><Info label={transferCopy.priorityFee} value={order.payment.priority_fee} />
         <Info label={settlementAmountsLabel(order, 'order')} value={`${order.payment.earned} / ${order.payment.refunded}`} />
         {order.payment.settlement ? <>
           <Info label={settlementAmountsLabel(order, 'budget')} value={`${order.payment.settlement.earned} / ${order.payment.settlement.withdrawn} / ${order.payment.settlement.refunded}`} />
-          <Info label="批次状态" value={publicationLabel(order)} />
+          <Info label={transferCopy.batchStatus} value={publicationLabel(order)} />
           {order.payment.settlement.publication ? <>
-            <Info label="本批目标赚取金额" value={order.payment.settlement.publication.total_amount} />
-            <Info label="本批完整金额截止" value={new Date(order.payment.settlement.publication.economic_cutoff * 1000).toLocaleString()} />
+            <Info label={transferCopy.batchEarn} value={order.payment.settlement.publication.total_amount} />
+            <Info label={transferCopy.batchCutoff} value={new Date(order.payment.settlement.publication.economic_cutoff * 1000).toLocaleString()} />
             {order.payment.settlement.publication.availability_risk ? <Text role="status" className="text-sm text-warning">{order.payment.settlement.publication.availability_risk}</Text> : null}
           </> : null}
         </> : null}
         {deadlineRows(order).map(([label, value]) => <Info key={label} label={label} value={value} />)}
-        <Text className="text-sm text-muted">时效优先费只有在其截止前完成整单才赚取。过了时效截止，仍可在结算硬截止前完成交付。暂存费支付容量预留，不代表持续存储证明。</Text>
-        {order.payment.tx_hash ? <Info label="原交易" value={order.payment.tx_hash} /> : null}
-      </> : <Text className="text-sm text-muted">本订单免费，不调用钱包或链上付款。</Text>}
-      {order.windows.map(window => <Text key={window.index} className="text-sm text-muted">窗口 {window.index + 1} · 密文已落盘 {window.committed_bytes} / {window.bytes + 68} 字节{window.decryption_proven ? ' · 已证明解密' : ''}</Text>)}
-      {order.sha256 ? <Info label="原文件 SHA-256" value={order.sha256} /> : null}
+        <Text className="text-sm text-muted">{transferCopy.priorityFeeNote}</Text>
+        {order.payment.tx_hash ? <Info label={transferCopy.originalTx} value={order.payment.tx_hash} /> : null}
+      </> : <Text className="text-sm text-muted">{transferCopy.freeOrder}</Text>}
+      {order.windows.map(window => <Text key={window.index} className="text-sm text-muted">{transferCopy.windowLine(window.index, window.committed_bytes, window.bytes + 68, window.decryption_proven)}</Text>)}
+      {order.sha256 ? <Info label={transferCopy.sha256} value={order.sha256} /> : null}
     </Details>
   </Card>
 }

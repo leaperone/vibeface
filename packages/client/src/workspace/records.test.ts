@@ -499,6 +499,8 @@ test('work, conversation and memory leftover copy stay canonical', () => {
   assert.equal(composerAttachLabel(3), '添加附件，已选 3 个')
   assert.notEqual(composerCopy.attach, queueMainTextCopy.attachments)
   assert.equal(conversationCopy.noBots, '还没有 Bot')
+  assert.equal(conversationCopy.noMessages, '还没有消息')
+  assert.equal(workCopy.originalPromptLabel, '交代的原文')
   assert.equal(unreadCountLabel(4), '4 条未读')
   assert.equal(contextCopy.botIdentity, 'Bot 身份')
   assert.equal(workStopLabel(0), '停止任务')

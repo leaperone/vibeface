@@ -243,7 +243,7 @@ export function DeviceDetail({ deviceId }: { deviceId: string }) {
   const RemoveIcon = terms.remove.icon
   const canManage = ready?.principal.can_manage === true
   const localSession = ready?.principal.source === "local_session"
-  if (!row) return device.directory ? <EmptyState icon={terms.myDevices.icon} title="找不到这个设备" action={<RoutedAction variant="secondary" to="/devices">回到设备列表</RoutedAction>} /> : <div className="mx-auto grid w-full max-w-(--page-width) gap-4"><Skeleton className="h-16" /><Skeleton className="h-40" /></div>
+  if (!row) return device.directory ? <EmptyState icon={terms.myDevices.icon} title={deviceCopy.notFound} action={<RoutedAction variant="secondary" to="/devices">回到设备列表</RoutedAction>} /> : <div className="mx-auto grid w-full max-w-(--page-width) gap-4"><Skeleton className="h-16" /><Skeleton className="h-40" /></div>
   const Icon = deviceIcon(row)
   const diagnostics = row.kind === "node" ? describe(row) : null
   const address = row.entry && ready ? entryAddress(ready.entry) : ""

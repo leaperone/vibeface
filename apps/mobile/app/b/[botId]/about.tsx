@@ -62,7 +62,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
       <View className="min-w-0 flex-1 items-start gap-1">
         {shared.primary === bot.conversation_id
           ? <View accessible accessibilityHint={botCopy.primaryHint} className="flex-row items-center gap-1"><Icon as={Star} className="size-3.5 fill-muted text-muted" /><Text className="text-sm text-muted">主 Bot</Text></View>
-          : <ActionButton variant="secondary" size="sm" icon={Star} accessibilityHint={botCopy.primaryHint} disabled={!shared.writable} action={() => shared.makePrimary(bot.conversation_id)}>设为主 Bot</ActionButton>}
+          : <ActionButton variant="secondary" size="sm" icon={Star} accessibilityHint={botCopy.primaryHint} disabled={!shared.writable} action={() => shared.makePrimary(bot.conversation_id)}>{botCopy.makePrimary}</ActionButton>}
       </View>
     </View>
     <SettingsGroup><SettingsRow icon={MessagesSquare} label="上下文和协作" description="共享摘要、外部会话记录和后台工作" href={`/b/${bot.bot_id}/context`} />

@@ -15,7 +15,7 @@ import { moodLabel } from "@vibeface/client/avatar/mood.ts"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { entryAddress,entryKey } from "@vibeface/client/lib/node.ts"
 import { connectionPath } from "@vibeface/client/lib/entrances.ts"
-import { warmReconnect, warmReconnectBanner } from "@vibeface/client/lib/link.ts"
+import { connectionCapsuleLabels, warmReconnect, warmReconnectBanner } from "@vibeface/client/lib/link.ts"
 import { unreachableText } from "@vibeface/client/lib/transport.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { backTo,tabs } from "@vibeface/client/workspace/home.ts"
@@ -200,11 +200,11 @@ export function ConnectionCapsule({ side = "top" }: { side?: "top" | "bottom" })
   // Devices of another network this browser opened before; the current network fails over by itself.
   const others = device.entries.filter((item) => item.kind !== "local" && !device.directory?.members.some((member) => member.device_id === item.device_id))
   const state: { label: string; icon: LucideIcon; tone: string; encrypted?: boolean } = warmReconnect(device)
-    ? { label: "恢复连接中", icon: LoaderCircle, tone: "text-secondary" }
+    ? { label: connectionCapsuleLabels.reconnecting, icon: LoaderCircle, tone: "text-secondary" }
     : link.kind === "connecting" || name === null
-    ? { label: entrances.length > 1 && name !== null ? "切换中" : "连接中", icon: ArrowRightLeft, tone: "text-info" }
+    ? { label: entrances.length > 1 && name !== null ? connectionCapsuleLabels.switching : connectionCapsuleLabels.connecting, icon: ArrowRightLeft, tone: "text-info" }
     : !workspace.connectionOnline || link.kind === "offline"
-      ? { label: "离线", icon: WifiOff, tone: "text-secondary" }
+      ? { label: connectionCapsuleLabels.offline, icon: WifiOff, tone: "text-secondary" }
       : workspace.writeState.state === "forked"
       ? { label: terms.paused.label, icon: terms.paused.icon, tone: "text-warning" }
       : workspace.writeNotice && !workspace.readPending
@@ -213,7 +213,7 @@ export function ConnectionCapsule({ side = "top" }: { side?: "top" | "bottom" })
       ? { label: terms.readOnly.label, icon: terms.readOnly.icon, tone: "text-warning" }
       : link.kind === "online" && link.catchingUp || workspace.readPending || workspace.writeState.state === "aligning" || workspace.data && workspace.incomplete
         ? { label: terms.syncing.label, icon: terms.syncing.icon, tone: "text-info" }
-        : { label: device.ready && connectionPath(device.ready.entry, entrances ?? []) === "relay" ? "经转发" : "在线", icon: Wifi, tone: "text-success", encrypted: true }
+        : { label: device.ready && connectionPath(device.ready.entry, entrances ?? []) === "relay" ? connectionCapsuleLabels.relay : connectionCapsuleLabels.online, icon: Wifi, tone: "text-success", encrypted: true }
   return <Popover>
     <PopoverTrigger asChild>
       <Button variant="ghost" type="button" className="flex w-full items-center gap-2 text-left" aria-label={name === null ? state.label : `${name} · ${state.encrypted ? `${terms.encrypted.label} · ` : ""}${state.label}`}>
@@ -259,7 +259,7 @@ export function ShellSkeleton({ retry = null, onRetry, onLeave, home = false, qu
   if (retry !== null) shown.current = retry
   const offline = retry !== null || retrying
   // Offline, the page says it once in the middle; the corner status is only for a connection still in progress.
-  const status = offline ? null : <><LoaderCircle aria-hidden="true" className="size-4 animate-spin" />{queued ? `排队中，第 ${queued} 位` : '连接中'}</>
+  const status = offline ? null : <><LoaderCircle aria-hidden="true" className="size-4 animate-spin" />{queued ? `排队中，第 ${queued} 位` : connectionCapsuleLabels.connecting}</>
   return <div className="flex h-dvh" aria-busy={!offline}>
     <div className="hidden w-64 shrink-0 flex-col gap-3 border-r bg-surface-muted p-4 md:flex">
       <Wordmark />

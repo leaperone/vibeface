@@ -370,6 +370,11 @@ test('transfer limits round down in the size hint and the oversized file error',
   assert.equal(sizeLabel(1_099_999, { rounding: 'floor' }), '1.0 MB')
   assert.equal(transferCopy.maxSize(130_816), '最大 130 KB')
   assert.equal(transferCopy.tooLarge(130_816), '文件超过 130 KB，换一个小点的')
+  assert.equal(transferCopy.enable, '启用文件传输')
+  assert.equal(transferCopy.paidAcceptance, '完整密文持有证明与正确密钥包可取后结算')
+  assert.equal(transferCopy.evidenceNote('charity_receipt'), '对方已收到。交付确认不表示真人已阅读。')
+  assert.equal(transferCopy.windowLine(0, 10, 78, true), '窗口 1 · 密文已落盘 10 / 78 字节 · 已证明解密')
+  assert.equal(transferCopy.windowLine(1, 0, 68, false), '窗口 2 · 密文已落盘 0 / 68 字节')
 })
 
 test('a record reads as file name and one plain line, and offers only what this side can do', () => {

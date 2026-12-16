@@ -10,7 +10,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import Svg, { Path, Rect } from 'react-native-svg'
 import { useCSSVariable } from 'uniwind'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { joinCopy } from '@vibeface/client/identity/copy.ts'
+import { joinCopy, recoveryCopy } from '@vibeface/client/identity/copy.ts'
 import type { Joining } from '@vibeface/client/identity/persistence.ts'
 import { recoveryTarget } from '@vibeface/client/identity/recovery-link.ts'
 import { ErrorText } from '@/components/action'
@@ -67,14 +67,14 @@ export default function JoinScreen() {
           reconnecting={device.phase === 'reconnecting' || device.phase === 'disconnected'}
           onCancel={cancelJoin}
         />
-        : lane === 'recovery' ? <Panel icon={ArchiveRestore} title="用恢复文件找回"><RecoveryRestore link={url} /></Panel>
+        : lane === 'recovery' ? <Panel icon={ArchiveRestore} title={recoveryCopy.restoreTitle}><RecoveryRestore link={url} /></Panel>
         : <JoinForm busy={busy === 'join'} actionError={error} clearActionError={clear} onSubmit={submit} />}
       {choosing ? <View className="gap-1 border-t border-border pt-4">
         {lane === 'recovery'
           ? <Button variant="ghost" className="-ms-3 self-start" onPress={() => setLane('invite')}><Icon as={Link2} /><Text>{joinCopy.byLink}</Text></Button>
           : <>
             <NoComputer />
-            <Button variant="ghost" className="-ms-3 self-start" onPress={() => setLane('recovery')}><Icon as={ArchiveRestore} /><Text>用恢复文件找回</Text></Button>
+            <Button variant="ghost" className="-ms-3 self-start" onPress={() => setLane('recovery')}><Icon as={ArchiveRestore} /><Text>{recoveryCopy.restoreTitle}</Text></Button>
           </>}
       </View> : null}
     </KeyboardAwareScrollView>
@@ -110,7 +110,7 @@ function NoComputer() {
 function LostKey() {
   const device = useDevice()
   const { busy, error, run } = useRun()
-  return <Panel icon={ShieldAlert} title="需要重新加入">
+  return <Panel icon={ShieldAlert} title={joinCopy.rejoinTitle}>
     <Text className="text-muted">{self}保存的登录信息不见了。</Text>
     <ErrorText error={error} />
     <Button className="self-start" disabled={busy !== null} onPress={() => void run('restart', device.replaceLostKey)}><Text>重新开始</Text></Button>

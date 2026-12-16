@@ -47,7 +47,7 @@ export function triageEventQueueLine(status: { pending_events: number; inflight_
 
 export const triageUnknownEventsNote = "结果待确认的事件不会自动重试。"
 export const contextIndexLabels: Record<string, string> = { skills: 'Skill', schedules: '定时任务', memory: '记忆索引', sessions: '外部会话', sent: '发出的消息', bots: 'Bot' }
-export const memoryOrigins: Record<NonNullable<MemoryEntry['metadata']>['origin'], string> = { agent: 'Bot 记录', user: '你记录' }
+const memoryOrigins: Record<NonNullable<MemoryEntry['metadata']>['origin'], string> = { agent: 'Bot 记录', user: '你记录' }
 /** Memory list, conflict, and save-button copy shared by the web panel and the phone. */
 export const memoryControlCopy = {
   resolving: '正在查明结果…',
@@ -239,6 +239,7 @@ export const workCopy = {
   offlineUnknown: "工作状态未知，连接后再读取",
   reading: "正在读取工作",
   planSummary: (count: number) => `最近步骤摘要 · ${count}`,
+  originalPromptLabel: "交代的原文",
 } as const
 
 export function workStopLabel(sharingCount: number): string {
@@ -256,6 +257,7 @@ export const conversationCopy = {
   draftSavingSwitch: "草稿正在保存，完成后再切换目标。",
   activity: "动态",
   noBots: "还没有 Bot",
+  noMessages: "还没有消息",
 } as const
 export function unreadCountLabel(count: number): string {
   return `${count} 条未读`

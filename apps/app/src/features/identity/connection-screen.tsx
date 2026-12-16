@@ -237,7 +237,7 @@ export function ConnectionScreen({ lane: firstLane }: { lane?: Lane } = {}) {
       {active !== 'local' && device.localSetup ? <Button variant="ghost" type="button" onClick={() => { if (setup) setCreating(true); chooseLane('local') }}>{setup ? <CirclePlus aria-hidden="true" /> : <Laptop aria-hidden="true" />}{setup ? startCopy.create : local === 'open' ? computerName : localCopy.manage}</Button> : null}
       {active !== 'saved' && device.entries.length > 0 && !removed ? <Button variant="ghost" type="button" onClick={() => chooseLane('saved')}><MonitorSmartphone aria-hidden="true" />用过的地址</Button> : null}
       {active !== 'invite' && !choosing ? <Button variant="ghost" type="button" onClick={() => chooseLane('invite')}><Link2 aria-hidden="true" />{joinCopy.byLink}</Button> : null}
-      {active !== 'recovery' ? <Button variant="ghost" type="button" onClick={() => chooseLane('recovery')}><ArchiveRestore aria-hidden="true" />用恢复文件找回<span className="text-sm font-normal">{recoveryCopy.whenLost}</span></Button> : null}
+      {active !== 'recovery' ? <Button variant="ghost" type="button" onClick={() => chooseLane('recovery')}><ArchiveRestore aria-hidden="true" />{recoveryCopy.restoreTitle}<span className="text-sm font-normal">{recoveryCopy.whenLost}</span></Button> : null}
     </div>
   </div> : null
 
@@ -245,7 +245,7 @@ export function ConnectionScreen({ lane: firstLane }: { lane?: Lane } = {}) {
   // The join card holds its own failure, next to where a new link goes in.
   let alertInBody = false
   if (device.phase === 'blocked') body = <EmptyState icon={ShieldAlert} title="在节点本机打开，或用加入链接" />
-  else if (device.phase === 'key_lost') body = <Panel icon={ShieldAlert} title="需要重新加入">
+  else if (device.phase === 'key_lost') body = <Panel icon={ShieldAlert} title={joinCopy.rejoinTitle}>
     <p className="text-secondary">这个浏览器保存的登录信息不见了。</p>
     <Button type="button" className="w-fit justify-self-end" disabled={busy} onClick={() => void run('replace-key', device.replaceLostKey)}>重新开始</Button>
   </Panel>
