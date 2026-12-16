@@ -84,10 +84,10 @@ test('an identical record restored after erase or deletion is read from storage 
   }
 })
 
-async function withUpload(body: string) {
+async function withUpload(body: string, id = 'm1') {
   const bytes = Buffer.from(body)
   const file = { hash: createHash('sha256').update(bytes).digest('hex'), size: bytes.length, name: 'x' }
-  const item = await signed({ method: 'message', params: { conversation_id: 'chat', message_id: 'm1', text: 'hi', target: { kind: 'bot_main', bot_id: 'bot' }, intent: 'continue', sequence: 1, report_results: true, attachments: [file] } })
+  const item = await signed({ method: 'message', params: { conversation_id: 'chat', message_id: id, text: 'hi', target: { kind: 'bot_main', bot_id: 'bot' }, intent: 'continue', sequence: 1, report_results: true, attachments: [file] } })
   assert.equal(item.method, 'message')
   return { ...item, uploads: [{ ...file, data: bytes.toString('base64') }] }
 }
@@ -103,9 +103,25 @@ test('attachment verification follows the stored payload through delete, replace
     if (operation === 'erase') { f.raw.clear(); f.store.reset() }
     else if (operation === 'delete') await f.store.delete(item.key)
     else await f.store.put({ ...item, uploads: [] })
-    await f.store.put(item)
+    // Another store operation would first prune the queue and mask a late eviction.
+    await verifyOutbox([item], secure)
     assert.equal(digest.mock.callCount(), before + 2, operation)
   }
+})
+
+test('a shared upload stays verified until its last stored message is removed', async t => {
+  const f = fixture(), first = await withUpload('shared'), second = await withUpload('shared', 'm2')
+  const digest = t.mock.method(crypto.subtle, 'digest')
+  await f.store.put(first)
+  await f.store.put(second)
+  await f.store.delete(first.key)
+  const remaining = await f.store.all()
+  assert.deepEqual(remaining, [second])
+  await verifyOutbox(remaining, secure)
+  assert.equal(digest.mock.callCount(), 1)
+  await f.store.delete(second.key)
+  await verifyOutbox(remaining, secure)
+  assert.equal(digest.mock.callCount(), 2)
 })
 
 test('a digest that finishes after reset cannot restore the old payload to the cache', async t => {
@@ -116,8 +132,8 @@ test('a digest that finishes after reset cannot restore the old payload to the c
     if (reset) { reset = false; f.store.reset() }
     return digest(...args)
   })
-  await verifyOutbox([item], secure)
   f.raw.set('outbox:' + item.key, JSON.stringify(item))
+  assert.deepEqual(await f.store.all(), [item])
   assert.deepEqual(await f.store.all(), [item])
   assert.equal(pending.mock.callCount(), 2)
 })
@@ -143,9 +159,11 @@ test('a failed write leaves no attachment in the verification cache', async t =>
   f.native.set = () => { throw new Error('storage full') }
   await assert.rejects(f.store.put(item), /storage full/)
   assert.equal(f.raw.size, 0)
+  await verifyOutbox([item], secure)
+  assert.equal(digest.mock.callCount(), 2)
   f.native.set = set
   await f.store.put(item)
-  assert.equal(digest.mock.callCount(), 2)
+  assert.deepEqual(await f.store.all(), [item])
 })
 
 test('an attachment with the same hash and length but different bytes still fails closed', async () => {

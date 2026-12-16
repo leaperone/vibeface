@@ -42,6 +42,7 @@ export function validatedOutbox(raw: {
     try {
       // A slow read must not repopulate caches after a newer read, commit or reset.
       const version = ++revision
+      const cache = { ledger: raw, current: () => version === revision }
       const entries = await raw.read(); check()
       const items: OutboxItem[] = new Array(entries.length)
       const unverified: { raw?: string; item: OutboxItem }[] = []
@@ -57,16 +58,16 @@ export function validatedOutbox(raw: {
             continue
           }
         }
-        const decoded = decodeOutbox(typeof entry.raw === 'string' ? JSON.parse(entry.raw) : entry.value, entry.key)
+        const decoded = decodeOutbox(typeof entry.raw === 'string' ? JSON.parse(entry.raw) : entry.value, entry.key, raw)
         if (seenKeys.has(decoded.key)) throw new OutboxCorruptError()
         seenKeys.add(decoded.key)
         items[i] = decoded
         unverified.push({ raw: entry.raw, item: decoded })
       }
       if (unverified.length > 0) {
-        await verifyOutbox(unverified.map(u => u.item), secure, () => version === revision); check()
+        await verifyOutbox(unverified.map(u => u.item), secure, cache); check()
       }
-      if (version === revision) {
+      if (cache.current()) {
         for (let i = 0; i < unverified.length; i += 1) {
           const entry = unverified[i]
           if (typeof entry.raw === 'string') verifiedByKey.set(entry.item.key, { raw: entry.raw, item: entry.item })
@@ -78,7 +79,7 @@ export function validatedOutbox(raw: {
         }
         pruneVerifiedUploads(items)
       }
-      return { entries, items, version }
+      return { entries, items, cache }
     } catch { check(); return stop() }
   }
   return {
@@ -88,10 +89,10 @@ export function validatedOutbox(raw: {
     all: () => run(async check => (await batch(check)).items),
     put: item => run(async check => {
       for (;;) {
-        const { entries, items, version } = await batch(check)
+        const { entries, items, cache } = await batch(check)
         let validated: OutboxItem
         try {
-          validated = decodeOutbox(item, item.key); await verifyOutbox([validated], secure, () => version === revision)
+          validated = decodeOutbox(item, item.key, raw); await verifyOutbox([validated], secure, cache)
           const previous = items.find(entry => entry.key === item.key)
           if (previous && (previous.created_at_ms !== item.created_at_ms || previous.method !== item.method || previous.scope_id !== item.scope_id || JSON.stringify(previous.params) !== JSON.stringify(item.params))) throw new OutboxCorruptError()
         } catch { check(); return stop() }

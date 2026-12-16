@@ -6,17 +6,24 @@ import { decodeCanonicalBase64, sha256Hex } from '../lib/byte-codec.ts'
 const MAX_VERIFIED_UPLOADS = 32
 const MAX_VERIFIED_UPLOAD_ITEM_CHARS = 8 * 1024 * 1024
 const MAX_VERIFIED_UPLOAD_TOTAL_CHARS = 16 * 1024 * 1024
-const verifiedUploads = new Map<string, { data: string; size: number }>()
+type Upload = { hash: string; size: number; data: string }
+// The bounded index must not keep payloads alive after both ledger and upload objects disappear.
+const verifiedUploads = new Map<string, { bytes: WeakMap<object, string>; size: number; chars: number }>()
 let verifiedUploadTotalChars = 0
-function isVerifiedUpload(hash: string, size: number, data: string): boolean {
-  const cached = verifiedUploads.get(hash)
-  return cached !== undefined && cached.size === size && cached.data === data
+function isVerifiedUpload(file: Upload, ledger?: object): boolean {
+  const cached = verifiedUploads.get(file.hash)
+  if (!cached || cached.size !== file.size) return false
+  const data = cached.bytes.get(ledger ?? file)
+  if (data === undefined || data !== file.data) return false
+  // Workspace checks run again on the same file without a ledger.
+  if (ledger) cached.bytes.set(file, data)
+  return true
 }
-function rememberVerifiedUpload(hash: string, size: number, data: string): void {
+function rememberVerifiedUpload(file: Upload, ledger: object, { hash, size, data }: Upload): void {
   if (data.length > MAX_VERIFIED_UPLOAD_ITEM_CHARS) return
   const existing = verifiedUploads.get(hash)
   if (existing !== undefined) {
-    verifiedUploadTotalChars -= existing.data.length
+    verifiedUploadTotalChars -= existing.chars
     verifiedUploads.delete(hash)
   }
   while (
@@ -25,10 +32,13 @@ function rememberVerifiedUpload(hash: string, size: number, data: string): void 
   ) {
     const oldest = verifiedUploads.entries().next().value
     if (oldest === undefined) break
-    verifiedUploadTotalChars -= oldest[1].data.length
+    verifiedUploadTotalChars -= oldest[1].chars
     verifiedUploads.delete(oldest[0])
   }
-  verifiedUploads.set(hash, { data, size })
+  const bytes = new WeakMap<object, string>()
+  bytes.set(ledger, data)
+  bytes.set(file, data)
+  verifiedUploads.set(hash, { bytes, size, chars: data.length })
   verifiedUploadTotalChars += data.length
 }
 // Only a live ledger may retain verified bytes. Callers rechecking a selection can reuse them.
@@ -45,7 +55,7 @@ export function pruneVerifiedUploads(items: OutboxItem[], changedKey?: string, r
   }
   for (const hash of unused) {
     const cached = verifiedUploads.get(hash)
-    if (cached) verifiedUploadTotalChars -= cached.data.length
+    if (cached) verifiedUploadTotalChars -= cached.chars
     verifiedUploads.delete(hash)
   }
 }
@@ -83,7 +93,7 @@ function attachment(value: unknown) {
   validTarget(file.hash); text(file.name)
   if (count(file.size) < 1 || Number(file.size) > attachmentLimit) fail()
 }
-function decode(value: unknown, physicalKey: unknown, nested = false): OutboxItem {
+function decode(value: unknown, physicalKey: unknown, nested = false, ledger?: object): OutboxItem {
   const item = record(value), method = methods.find(method => method === item.method)
   if (!method) fail()
   const options = ['rejected', ...(method === 'message' ? ['uploads', 'delivery', 'entry_device_id', 'receipt', 'release_expected_event', 'release_command_id', 'rejection_code', 'prerequisite'] : method === 'workspace_command' ? ['command_rejection'] : [])]
@@ -131,7 +141,7 @@ function decode(value: unknown, physicalKey: unknown, nested = false): OutboxIte
         const raw = record(file); keys(raw, ['hash', 'size', 'name', 'data'])
         attachment({ hash: file.hash, size: file.size, name: file.name })
         const data = text(file.data)
-        if (!isVerifiedUpload(file.hash, file.size, data)) {
+        if (!isVerifiedUpload(file, ledger)) {
           const bytes = decodeCanonicalBase64(data)
           if (bytes === null || bytes.length !== file.size) fail()
         }
@@ -162,11 +172,11 @@ function decode(value: unknown, physicalKey: unknown, nested = false): OutboxIte
   }
   return result
 }
-export function decodeOutbox(value: unknown, physicalKey: unknown): OutboxItem {
-  try { return decode(value, physicalKey) } catch { return fail() }
+export function decodeOutbox(value: unknown, physicalKey: unknown, ledger?: object): OutboxItem {
+  try { return decode(value, physicalKey, false, ledger) } catch { return fail() }
 }
 /** Verify the entire batch before a caller can select or send a single item. */
-export async function verifyOutbox(items: OutboxItem[], secure: Pick<SecureApi, 'verify' | 'attestationPayload'>, canCache?: () => boolean): Promise<void> {
+export async function verifyOutbox(items: OutboxItem[], secure: Pick<SecureApi, 'verify' | 'attestationPayload'>, cache?: { ledger: object; current(): boolean }): Promise<void> {
   try {
     if (typeof secure?.verify !== 'function' || typeof secure.attestationPayload !== 'function') fail()
     for (const item of items) {
@@ -180,11 +190,11 @@ export async function verifyOutbox(items: OutboxItem[], secure: Pick<SecureApi, 
       if (item.method === 'message') {
         for (const file of item.uploads ?? []) {
           const { hash, size, data } = file
-          if (isVerifiedUpload(hash, size, data)) continue
+          if (isVerifiedUpload(file, cache?.ledger)) continue
           const bytes = decodeCanonicalBase64(data)
           if (bytes === null || bytes.length !== size || await sha256Hex(bytes) !== hash) fail()
           if (file.hash !== hash || file.size !== size || file.data !== data) fail()
-          if (canCache?.()) rememberVerifiedUpload(hash, size, data)
+          if (cache?.current()) rememberVerifiedUpload(file, cache.ledger, { hash, size, data })
         }
         if (item.prerequisite) await verifyOutbox([item.prerequisite], secure)
         if (item.release_command_id !== undefined) {
