@@ -134,3 +134,23 @@ test("a deep chain of answers stays with the original request without overflowin
   assert.deepEqual(runs[0].questions, questions.reverse())
   assert.deepEqual(loose, { works: [], sent: [], questions: [] })
 })
+
+test("repeated answers in one session agree only when its other triggers agree", () => {
+  const messages = [message("root"), message("other")]
+  const works = [work("first", "message:root", { thread_id: "s" })]
+  const questions = Array.from({ length: 12 }, (_, i) => question(`q${i}`, "s"))
+  for (const { question_id } of questions) {
+    messages.push(message(question_id, { answers: question_id }))
+    works.push(work(question_id, `message:${question_id}`, { thread_id: "s" }))
+  }
+  const input = { ...none, messages, works, questions }
+  const { runs } = requestRuns(input)
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].message_id, "root")
+  assert.equal(runs[0].questions.length, questions.length)
+  assert.equal(runs[0].works.length, works.length)
+  for (const trigger of ["message:other", "message:missing"]) {
+    const mixed = [...works, work("extra", trigger, { thread_id: "s" })]
+    assert.deepEqual(requestRuns({ ...input, works: mixed }).loose.questions, [...questions].reverse())
+  }
+})
