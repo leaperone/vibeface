@@ -1026,6 +1026,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_burst_of_closed_fronts_does_not_pin_the_live_table() {
+        let usage = Usage::new(None);
+        let burst: Vec<_> = (0..1024).map(|_| usage.open_front().2).collect();
+        drop(burst);
+        let live = usage.live.lock().unwrap();
+        assert!(live.is_empty());
+        assert!(live.capacity() < 128, "retained {} slots", live.capacity());
+    }
+
+    #[test]
+    fn only_live_grants_share_the_budget_while_members_stay_connected() -> Result<()> {
+        let usage = Usage::new(None);
+        let key = iroh::SecretKey::generate();
+        let other = iroh::SecretKey::generate();
+        let (member, _member_guard) = open_bound(&usage, &key, None)?.unwrap();
+        let (unrelated, _other_guard) = open_bound(&usage, &other, None)?.unwrap();
+        spend(&unrelated, 100);
+        spend(&member, 30);
+        member.written.store(20, Ordering::Relaxed);
+        let open = |issuer: &str, max_bytes| {
+            open_bound(
+                &usage,
+                &key,
+                Some(Hold {
+                    issuer: issuer.into(),
+                    max_bytes,
+                }),
+            )
+        };
+        assert!(open("denied", 50)?.is_none());
+        let (a, first) = open("a", 100)?.unwrap();
+        spend(&a, 20);
+        let (b, second) = open("b", 200)?.unwrap();
+        let left = |c: &Counter| c.budget.get().unwrap().load(Ordering::Relaxed);
+        assert_eq!(left(&b), 30);
+        drop(first);
+        let (c, third) = open("c", 300)?.unwrap();
+        assert!(Arc::ptr_eq(
+            b.budget.get().unwrap(),
+            c.budget.get().unwrap()
+        ));
+        assert_eq!(usage.close_unheld(|issuer, _| issuer != "b"), 1);
+        drop((second, third));
+        spend(&member, 5);
+        let (fresh, _guard) = open("d", 100)?.unwrap();
+        assert_eq!(left(&fresh), 45);
+        assert_eq!(left(&a), 30);
+        Ok(())
+    }
+
     /// Two connections of one endpoint, open together or one right after the other, spend one
     /// grant's bytes between them.
     #[test]
