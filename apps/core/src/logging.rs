@@ -1561,6 +1561,22 @@ mod tests {
     }
 
     #[test]
+    fn private_paths_keep_escaped_quotes_and_nested_suffixes_readable() {
+        let root = std::env::temp_dir().join(format!("redaction-{}", uuid::Uuid::new_v4()));
+        let nested = root.join("资料 \"draft\"");
+        add_private_path(&root);
+        add_private_path(&nested);
+        add_private_path(&nested);
+
+        let message = format!("{} at {}/file", nested.display(), root.display());
+        let expected = "[local-path] at [local-path]/file";
+        assert_eq!(redact(&message, &[]), expected);
+        let json = serde_json::to_string(&message).unwrap();
+        let scrubbed = redact(&json, &[]);
+        assert_eq!(serde_json::from_str::<String>(&scrubbed).unwrap(), expected);
+    }
+
+    #[test]
     fn redaction_blanks_secrets_invites_and_bearers_in_written_lines() {
         let token = "ab".repeat(32);
         assert_eq!(
