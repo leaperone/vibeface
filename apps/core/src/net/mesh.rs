@@ -878,9 +878,9 @@ impl Mesh {
             .expect("mesh bootstrap")
             .configure(&bootstrap, &self.lookup);
         self.protect();
+        let bootstrap = self.bootstrap_peers().await;
         if self.neighbors.lock().expect("mesh neighbors").is_empty() {
-            let peers = self.candidates(self.bootstrap_peers().await);
-            self.join(peers).await;
+            self.join(self.candidates(bootstrap)).await;
         }
     }
 
@@ -2161,9 +2161,9 @@ mod tests {
                 .collect::<HashSet<_>>()
         };
         node.mesh.set_bootstrap(vec![link(4101)]).await;
+        node.mesh.neighbors.lock().unwrap().insert(peer);
         node.mesh.set_bootstrap(vec![link(4102)]).await;
         let replaced = routes();
-        node.mesh.neighbors.lock().unwrap().insert(peer);
         node.mesh.set_bootstrap(vec![]).await;
         let removed = routes();
         node.stop().await;
