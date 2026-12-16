@@ -1946,6 +1946,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_mesh_cancels_a_stalled_pull() -> Result<()> {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.artifacts")
+            .join(format!("mesh-pull-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let secret = crate::crypto::LocalIdentity::generate();
+        let node = Node::start(&secret.secret_key_hex, &dir.join("mesh.sqlite3"), vec![]).await?;
+        let peer = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0".parse::<SocketAddr>()?)?
+            .alpns(vec![node.mesh.exchange_alpn.clone()])
+            .bind()
+            .await?;
+        node.mesh.lookup.add_endpoint_info(peer.addr());
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            node.mesh.spawn_pull(peer.id());
+            let connection = peer.accept().await.context("peer stopped")?.await?;
+            let _stream = connection.accept_bi().await?;
+            node.mesh.close().await;
+            ensure!(
+                node.mesh.pulling.lock().unwrap().is_empty(),
+                "a stalled pull outlived Mesh::close"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        peer.close().await;
+        node.stop().await;
+        std::fs::remove_dir_all(dir)?;
+        result?
+    }
+
+    #[tokio::test]
     async fn cancelled_exchanges_release_the_last_peer_quota() -> Result<()> {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../.artifacts")
