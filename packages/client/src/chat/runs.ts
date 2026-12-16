@@ -121,26 +121,8 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
     return source.answers ? questionById.get(source.answers) : source.message_id
   }
   const sessionOf = ({ about }: RunQuestion) => `${about.node}\0${about.session_id}`
-  const askedMemo = new Map<string, string | undefined>()
-  // When all answers point back into this session, every question sees the same
-  // non-answer sources. Following all permutations of those answers adds no information.
-  if (questions.length > 1 && questionById.size === questions.length) {
-    sessions: for (const [session, group] of worksBySession) {
-      if (group.length < 2) continue
-      const local: string[] = []
-      const sources = new Set<string | undefined>()
-      for (const work of group) {
-        const source = sourceOf(work.trigger)
-        if (typeof source === "object") {
-          if (sessionOf(source) !== session) continue sessions
-          local.push(source.question_id)
-        } else sources.add(source)
-      }
-      const result = sources.size === 1 ? sources.values().next().value : undefined
-      for (const id of local) askedMemo.set(id, result)
-    }
-  }
-
+  const sessionMemo = new Map<string, string | undefined>()
+  const questionMemo = new Map<string, string | undefined>()
   type AskFrame = { id: string; works: readonly W[]; index: number; single: string | undefined; hasAny: boolean; hitCycle: boolean }
   const recordVote = (frame: AskFrame, vote: string | undefined) => {
     if (!frame.hasAny) {
@@ -151,36 +133,54 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
       frame.index = frame.works.length
     }
   }
-  // Only cache cycle-free traversals. Their descendants are already cached, so
-  // none can be on the active stack when a cached result is reused.
-  const asked = (root: RunQuestion): string | undefined => {
-    if (askedMemo.has(root.question_id)) return askedMemo.get(root.question_id)
+  // Questions in one session see the same works. Unless sessions form a cycle,
+  // answers within that session add no new sources and can all be skipped.
+  const trace = (root: RunQuestion, bySession: boolean): string | undefined | null => {
+    const memo = bySession ? sessionMemo : questionMemo
+    const key = bySession ? sessionOf : (question: RunQuestion) => question.question_id
+    if (memo.has(key(root))) return memo.get(key(root))
     const stack: AskFrame[] = []
     const asking = new Set<string>()
     const push = (question: RunQuestion) => {
-      asking.add(question.question_id)
-      stack.push({ id: question.question_id, works: worksBySession.get(sessionOf(question)) ?? [], index: 0, single: undefined, hasAny: false, hitCycle: false })
+      const id = key(question)
+      asking.add(id)
+      stack.push({ id, works: worksBySession.get(sessionOf(question)) ?? [], index: 0, single: undefined, hasAny: false, hitCycle: false })
     }
     push(root)
     while (stack.length) {
       const frame = stack[stack.length - 1]
       if (frame.index < frame.works.length) {
         const source = sourceOf(frame.works[frame.index++].trigger)
-        if (typeof source !== "object") recordVote(frame, source)
-        else if (asking.has(source.question_id)) frame.hitCycle = true
-        else if (askedMemo.has(source.question_id)) recordVote(frame, askedMemo.get(source.question_id))
+        if (typeof source !== "object") {
+          recordVote(frame, source)
+          continue
+        }
+        const id = key(source)
+        if (asking.has(id)) {
+          if (bySession && id !== frame.id) return null
+          if (!bySession) frame.hitCycle = true
+        } else if (memo.has(id)) recordVote(frame, memo.get(id))
         else push(source)
         continue
       }
       stack.pop()
       asking.delete(frame.id)
-      if (!frame.hitCycle) askedMemo.set(frame.id, frame.single)
+      // A cycle-free result only visited descendants that are themselves cached.
+      if (!frame.hitCycle) memo.set(frame.id, frame.single)
       if (!stack.length) return frame.single
       const parent = stack[stack.length - 1]
       if (frame.hitCycle) parent.hitCycle = true
       recordVote(parent, frame.single)
     }
     return undefined
+  }
+  const asked = (question: RunQuestion) => {
+    // Cross-session cycles and duplicate IDs need the original per-question path.
+    if (questionById.size === questions.length) {
+      const result = trace(question, true)
+      if (result !== null) return result
+    }
+    return trace(question, false) ?? undefined
   }
   const known = new Map<string, string | undefined>()
   const requestOf = (trigger: string) => {

@@ -154,3 +154,19 @@ test("repeated answers in one session agree only when its other triggers agree",
     assert.deepEqual(requestRuns({ ...input, works: mixed }).loose.questions, [...questions].reverse())
   }
 })
+
+test("answers stay grouped when a different session started the chain", () => {
+  const messages = [message("root")]
+  const works = [work("first", "message:root", { thread_id: "original" })]
+  const questions = [question("start", "original")]
+  for (let i = 0; i < 12; i++) {
+    messages.push(message(`a${i}`, { answers: questions[i].question_id }))
+    works.push(work(`w${i}`, `message:a${i}`, { thread_id: "next" }))
+    questions.push(question(`q${i}`, "next"))
+  }
+  const { runs } = requestRuns({ ...none, messages, works, questions })
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].message_id, "root")
+  assert.deepEqual(runs[0].questions, questions.reverse())
+  assert.deepEqual(runs[0].works, works.reverse())
+})
