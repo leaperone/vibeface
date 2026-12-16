@@ -66,6 +66,7 @@ const DERIVED_TABLES: &[&str] = &[
     "work_journal",
 ];
 const DERIVED_INDEXES: &[(&str, &str)] = &[
+    ("events", "events_forks_ordered"),
     ("events", "events_input_identity"),
     ("work_runs", "work_runs_reconcile"),
     ("messages", "messages_history"),
