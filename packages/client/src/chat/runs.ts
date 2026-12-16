@@ -82,12 +82,17 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
   const resolveTaskMessage = (startTrigger: string): string | undefined => {
     if (taskMsgCache.has(startTrigger)) return taskMsgCache.get(startTrigger)
     let trigger = startTrigger
-    const seen = new Set<string>()
+    const path: string[] = []
     let result: string | undefined
-    while (trigger && !seen.has(trigger)) {
-      seen.add(trigger)
-      const jobMsg = jobMessageByTrigger.get(trigger)
-      let messageId = jobMsg
+    while (trigger) {
+      if (taskMsgCache.has(trigger)) {
+        result = taskMsgCache.get(trigger)
+        break
+      }
+      // Revisiting a trigger before this walk finishes means the chain ends in a cycle.
+      taskMsgCache.set(trigger, undefined)
+      path.push(trigger)
+      let messageId = jobMessageByTrigger.get(trigger)
       if (messageId === undefined && (trigger.startsWith("message:") || trigger.startsWith("bot_message:"))) {
         messageId = trigger.slice(trigger.indexOf(":") + 1)
       }
@@ -105,89 +110,96 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
       }
       trigger = workId !== undefined ? (workTriggerById.get(workId) ?? "") : ""
     }
-    taskMsgCache.set(startTrigger, result)
+    for (const key of path) taskMsgCache.set(key, result)
     return result
   }
 
-  const asking = new Set<string>()
-  const askedMemo = new Map<string, { result: string | undefined; visited: Set<string> }>()
-  // Memoize a question's resolved request only when its entire DFS hit zero cycles, and reuse
-  // the cached entry only when none of its visited questions are currently active in `asking`.
-  const follow = (
-    trigger: string,
-    visited: Set<string>,
-    state: { hitCycle: boolean },
-  ): string | null | undefined => {
-    const resolved = resolveTaskMessage(trigger)
-    const source = resolved !== undefined ? byId.get(resolved) : undefined
+  const sourceOf = (trigger: string): string | RunQuestion | undefined => {
+    const id = resolveTaskMessage(trigger)
+    const source = id === undefined ? undefined : byId.get(id)
     if (source?.role !== "user") return undefined
-    if (!source.answers) return source.message_id
-    if (asking.has(source.answers)) {
-      state.hitCycle = true
-      return null
-    }
-    const question = questionById.get(source.answers)
-    return question ? asked(question, visited, state) : undefined
+    return source.answers ? questionById.get(source.answers) : source.message_id
   }
-  // Works share a session when one continues another, so a question belongs to a request only when all of them lead to it.
-  const asked = (
-    question: RunQuestion,
-    parentVisited: Set<string>,
-    parentState: { hitCycle: boolean },
-  ): string | undefined => {
-    const qid = question.question_id
-    const cached = askedMemo.get(qid)
-    if (cached !== undefined) {
-      let overlaps = false
-      for (const active of asking) {
-        if (cached.visited.has(active)) {
-          overlaps = true
-          break
+  const sessionOf = ({ about }: RunQuestion) => `${about.node}\0${about.session_id}`
+  const uniqueQuestions = questionById.size === questions.length
+  const needsQuestions = new Set<string>()
+  const sessionMemo = new Map<string, string | undefined>()
+  const questionMemo = new Map<string, string | undefined>()
+  type AskFrame = { id: string; works: readonly W[]; index: number; single: string | undefined; hasAny: boolean; hitCycle: boolean }
+  const recordVote = (frame: AskFrame, vote: string | undefined) => {
+    if (!frame.hasAny) {
+      frame.single = vote
+      frame.hasAny = true
+    } else if (vote !== frame.single) {
+      frame.single = undefined
+      frame.index = frame.works.length
+    }
+  }
+  // Questions in one session see the same works. Unless sessions form a cycle,
+  // answers within that session add no new sources and can all be skipped.
+  const trace = (root: RunQuestion, bySession: boolean): string | undefined | null => {
+    const memo = bySession ? sessionMemo : questionMemo
+    const key = bySession ? sessionOf : (question: RunQuestion) => question.question_id
+    const rootId = key(root)
+    if (memo.has(rootId)) return memo.get(rootId)
+    if (bySession && needsQuestions.has(rootId)) return null
+    const stack: AskFrame[] = []
+    const asking = new Set<string>()
+    const push = (question: RunQuestion) => {
+      const id = key(question)
+      asking.add(id)
+      stack.push({ id, works: worksBySession.get(sessionOf(question)) ?? [], index: 0, single: undefined, hasAny: false, hitCycle: false })
+    }
+    push(root)
+    while (stack.length) {
+      const frame = stack[stack.length - 1]
+      if (frame.index < frame.works.length) {
+        const source = sourceOf(frame.works[frame.index++].trigger)
+        if (typeof source !== "object") {
+          recordVote(frame, source)
+          continue
         }
-      }
-      if (!overlaps) {
-        for (const id of cached.visited) parentVisited.add(id)
-        return cached.result
-      }
-    }
-    const localVisited = new Set<string>([qid])
-    const localState = { hitCycle: false }
-    asking.add(qid)
-    let result: string | undefined
-    try {
-      const sessionWorks = worksBySession.get(`${question.about.node}\0${question.about.session_id}`)
-      if (sessionWorks !== undefined) {
-        let single: string | undefined
-        let hasAny = false
-        let conflict = false
-        for (let i = 0; i < sessionWorks.length; i += 1) {
-          const request = follow(sessionWorks[i].trigger, localVisited, localState)
-          if (request !== null) {
-            if (!hasAny) {
-              single = request
-              hasAny = true
-            } else if (request !== single) {
-              conflict = true
-              break
-            }
-          }
+        const id = key(source)
+        if (bySession && (needsQuestions.has(id) || (id !== frame.id && asking.has(id)))) {
+          for (const active of asking) needsQuestions.add(active)
+          return null
         }
-        result = hasAny && !conflict ? single : undefined
+        if (asking.has(id)) {
+          if (!bySession) frame.hitCycle = true
+        } else if (memo.has(id)) recordVote(frame, memo.get(id))
+        else {
+          // A cycle in one branch need not expand independent sessions into individual questions.
+          const branch = !bySession && uniqueQuestions ? trace(source, true) : null
+          if (branch === null) push(source)
+          else recordVote(frame, branch)
+        }
+        continue
       }
-    } finally {
-      asking.delete(qid)
+      stack.pop()
+      asking.delete(frame.id)
+      // A cycle-free result only visited descendants that are themselves cached.
+      if (!frame.hitCycle) memo.set(frame.id, frame.single)
+      if (!stack.length) return frame.single
+      const parent = stack[stack.length - 1]
+      if (frame.hitCycle) parent.hitCycle = true
+      recordVote(parent, frame.single)
     }
-    if (!localState.hitCycle) {
-      askedMemo.set(qid, { result, visited: localVisited })
-    } else {
-      parentState.hitCycle = true
+    return undefined
+  }
+  const asked = (question: RunQuestion) => {
+    // Cross-session cycles and duplicate IDs need the original per-question path.
+    if (uniqueQuestions) {
+      const result = trace(question, true)
+      if (result !== null) return result
     }
-    for (const id of localVisited) parentVisited.add(id)
-    return result
+    return trace(question, false) ?? undefined
   }
   const known = new Map<string, string | undefined>()
   const requestOf = (trigger: string) => {
-    if (!known.has(trigger)) known.set(trigger, follow(trigger, new Set(), { hitCycle: false }) ?? undefined)
+    if (!known.has(trigger)) {
+      const source = sourceOf(trigger)
+      known.set(trigger, typeof source === "object" ? asked(source) : source)
+    }
     return known.get(trigger)
   }
 
@@ -218,7 +230,7 @@ export function requestRuns<W extends RunWork, S extends RunSent, Q extends RunQ
   }
   for (let i = questions.length - 1; i >= 0; i -= 1) {
     const question = questions[i]
-    ;(runOf(asked(question, new Set(), { hitCycle: false }))?.questions ?? loose.questions).push(question)
+    ;(runOf(asked(question))?.questions ?? loose.questions).push(question)
   }
   // A request with nothing under it is no run, so a reply still under way only marks one that exists.
   for (const job of jobs) {

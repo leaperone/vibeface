@@ -116,3 +116,78 @@ test("a run is active while a reply or a work of it is really under way", () => 
   assert.deepEqual(active({ works: shown, underWay: () => false }), { m2: false, m1: false }, "a work the screen shows as stale, or as waiting for an offline device, marks no run")
   assert.deepEqual(active({ works: shown, underWay: (item) => item.work_id === "away", jobs: [job("message:m1", "running")] }), { m2: true, m1: true }, "while its reply runs, the request does")
 })
+
+test("a deep chain of answers stays with the original request without overflowing the stack", () => {
+  const count = 12_000
+  const messages = [message("root")]
+  const works: WorkRecord[] = []
+  const questions: ReturnType<typeof question>[] = []
+  for (let i = 0; i < count; i++) {
+    works.push(work(`w${i}`, i ? `message:a${i}` : "message:root", { thread_id: `s${i}` }))
+    questions.push(question(`q${i}`, `s${i}`))
+    messages.push(message(`a${i + 1}`, { answers: `q${i}` }))
+  }
+  const { runs, loose } = requestRuns({ ...none, messages, works, questions })
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].message_id, "root")
+  assert.deepEqual(runs[0].works, works.reverse())
+  assert.deepEqual(runs[0].questions, questions.reverse())
+  assert.deepEqual(loose, { works: [], sent: [], questions: [] })
+})
+
+test("repeated answers in one session agree only when its other triggers agree", () => {
+  const messages = [message("root"), message("other")]
+  const works = [work("first", "message:root", { thread_id: "s" })]
+  const questions = Array.from({ length: 12 }, (_, i) => question(`q${i}`, "s"))
+  for (const { question_id } of questions) {
+    messages.push(message(question_id, { answers: question_id }))
+    works.push(work(question_id, `message:${question_id}`, { thread_id: "s" }))
+  }
+  const input = { ...none, messages, works, questions }
+  const { runs } = requestRuns(input)
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].message_id, "root")
+  assert.equal(runs[0].questions.length, questions.length)
+  assert.equal(runs[0].works.length, works.length)
+  for (const trigger of ["message:other", "message:missing"]) {
+    const mixed = [...works, work("extra", trigger, { thread_id: "s" })]
+    assert.deepEqual(requestRuns({ ...input, works: mixed }).loose.questions, [...questions].reverse())
+  }
+})
+
+test("answers stay grouped when a different session started the chain", () => {
+  const messages = [message("root")]
+  const works = [work("first", "message:root", { thread_id: "original" })]
+  const questions = [question("start", "original")]
+  for (let i = 0; i < 12; i++) {
+    messages.push(message(`a${i}`, { answers: questions[i].question_id }))
+    works.push(work(`w${i}`, `message:a${i}`, { thread_id: "next" }))
+    questions.push(question(`q${i}`, "next"))
+  }
+  const { runs } = requestRuns({ ...none, messages, works, questions })
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].message_id, "root")
+  assert.deepEqual(runs[0].questions, questions.reverse())
+  assert.deepEqual(runs[0].works, works.reverse())
+})
+
+test("a cross-session cycle keeps an independent answer chain grouped in either order", () => {
+  const messages = [message("root"), message("b", { answers: "b" }), message("c", { answers: "c" })]
+  const questions = [question("b", "b"), question("c", "c")]
+  const works = [work("first", "message:root", { thread_id: "a" })]
+  for (let i = 0; i < 12; i++) {
+    messages.push(message(`a${i}`, { answers: `a${i}` }))
+    questions.push(question(`a${i}`, "a"))
+    works.push(work(`w${i}`, `message:a${i}`, { thread_id: "a" }))
+  }
+  const fromA = work("from-a", "message:a0", { thread_id: "b" })
+  const fromC = work("from-c", "message:c", { thread_id: "b" })
+  for (const pair of [[fromA, fromC], [fromC, fromA]]) {
+    const all = [...works, ...pair, work("from-b", "message:b", { thread_id: "c" })]
+    const { runs, loose } = requestRuns({ ...none, messages, questions, works: all })
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].message_id, "root")
+    assert.deepEqual(loose.questions.map(q => q.question_id), ["b"])
+    assert.deepEqual(loose.works.map(w => w.work_id), ["from-b"])
+  }
+})
