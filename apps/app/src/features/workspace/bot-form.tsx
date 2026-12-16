@@ -106,7 +106,7 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
             <Input label="名称" id="bot-name" name="bot-name" ref={nameInput} error={nameError} autoComplete="off" required maxLength={512} value={name} readOnly={Boolean(pending)} disabled={busy} onChange={(event) => { setName(event.target.value); setNameError("") }} placeholder={pendingBotCopy.namePlaceholder} />
           </FormField>
           <FormField>
-            <Textarea label="它负责什么" description="可选" id="bot-instructions" name="bot-instructions" maxLength={8192} value={instructions} readOnly={Boolean(pending)} disabled={busy} onChange={(event) => setInstructions(event.target.value)} placeholder={pendingBotCopy.instructionsPlaceholder} />
+            <Textarea label={pendingBotCopy.responsibilityLabel} description="可选" id="bot-instructions" name="bot-instructions" maxLength={8192} value={instructions} readOnly={Boolean(pending)} disabled={busy} onChange={(event) => setInstructions(event.target.value)} placeholder={pendingBotCopy.instructionsPlaceholder} />
             <div className="mt-2 flex flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} type="button" variant="secondary" size="sm" disabled={Boolean(pending) || busy} onClick={() => setInstructions(current => `${current.trim()}${current.trim() ? '\n\n' : ''}${example.text}`)}>{example.label}</Button>)}</div>
             <FieldNote>{pendingBotCopy.instructionsNote}</FieldNote>
           </FormField>

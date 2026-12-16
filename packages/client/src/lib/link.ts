@@ -32,6 +32,18 @@ export function warmReconnectBanner(queued?: number | null): string {
   return queued ? `恢复连接中，排队第 ${queued} 位` : '正在恢复连接，显示最近记录'
 }
 
+/** Short connection-capsule labels shared by the web shell and the phone pill. Do not merge the components. */
+export const connectionCapsuleLabels = {
+  connecting: '连接中',
+  reconnecting: '恢复连接中',
+  switching: '切换中',
+  offline: '离线',
+  online: '在线',
+  relay: '经转发',
+  lan: '局域网直连',
+  direct: '外网连接',
+} as const
+
 /** Events that make no sense in the current state leave it unchanged. */
 export function nextLink(link: Link, event: LinkEvent): Link {
   if (event.type === 'revoked') return { kind: 'revoked' }

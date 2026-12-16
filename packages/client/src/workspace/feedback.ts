@@ -40,6 +40,7 @@ export const feedbackComposerCopy = {
   viewMessage: '查看反馈消息',
   openMainChat: '打开主聊天',
   returnToTask: '返回原任务',
+  field: '成果反馈',
 } as const
 
 export function feedbackSavedStatus(botName: string, messageId: string | null): string {

@@ -140,7 +140,7 @@ export function BotPanelButton() {
             {models.map(([provider]) => <SettingsRow key={`effort:${provider}`} icon={Cpu} label={providerReasoningEffort(provider)}><span>{bot.reasoning_efforts?.[provider] ?? "设备默认"}</span></SettingsRow>)}
             <SettingsRow icon={terms.primaryBot.icon} label={terms.primaryBot.label} description={botCopy.primaryHint}>
               {workspace.primary === bot.conversation_id ? <span className="inline-flex items-center gap-1 text-foreground"><Check aria-hidden="true" className="size-4 text-accent-strong" />是</span>
-                : <ActionButton disabled={!workspace.writable} action={() => workspace.makePrimary(bot.conversation_id)}>设为主 Bot</ActionButton>}
+                : <ActionButton disabled={!workspace.writable} action={() => workspace.makePrimary(bot.conversation_id)}>{botCopy.makePrimary}</ActionButton>}
             </SettingsRow>
           </SettingsGroup>
           <SettingsGroup>

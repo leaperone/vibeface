@@ -79,7 +79,7 @@ export function TriageSettings() {
   const webhookForm = <form className="grid gap-2" onSubmit={(event) => { event.preventDefault(); void save("webhook", { webhook_url: url }, secret ? { webhook_secret: secret } : {}).then((result) => { if (result !== null) setSecret((current) => current === secret ? "" : current) }) }}>
     <div className="grid gap-0.5">
       <p className="flex items-center gap-2 text-sm font-medium text-foreground"><Send aria-hidden="true" className="size-4" />把提醒发给{chat}
-        <a href={waitingCopy.forwardHelp} target="_blank" rel="noopener noreferrer" aria-label="怎么接" title="怎么接" className="hit-area relative ms-auto text-secondary hover:text-foreground"><CircleHelp aria-hidden="true" className="size-4" /></a>
+        <a href={waitingCopy.forwardHelp} target="_blank" rel="noopener noreferrer" aria-label={waitingCopy.howToConnect} title={waitingCopy.howToConnect} className="hit-area relative ms-auto text-secondary hover:text-foreground"><CircleHelp aria-hidden="true" className="size-4" /></a>
       </p>
       <p className="text-sm text-secondary">{waitingCopy.forwardHint}</p>
     </div>
@@ -92,7 +92,7 @@ export function TriageSettings() {
       {!settings.webhook_secret_set ? null : confirming === "secret" ? <>
         <Button type="button" size="sm" variant="ghost" autoFocus onClick={() => setConfirming("")}>取消</Button>
         <Button type="button" size="sm" variant="danger" disabled={Boolean(busy)} onClick={() => { setConfirming(""); void save("webhook", {}, { webhook_secret: null }) }}>清除</Button>
-      </> : <Button type="button" variant="ghost" size="md" aria-label="清除密钥" title="清除密钥" disabled={Boolean(busy)} onClick={() => setConfirming("secret")}><Trash2 aria-hidden="true" /></Button>}
+      </> : <Button type="button" variant="ghost" size="md" aria-label={waitingCopy.clearSecret} title={waitingCopy.clearSecret} disabled={Boolean(busy)} onClick={() => setConfirming("secret")}><Trash2 aria-hidden="true" /></Button>}
     </div>
     <div className="flex flex-wrap items-center gap-2">
       <Button type="submit" variant="secondary" disabled={Boolean(busy) || (url.trim() === settings.webhook_url && !secret)}><BusyIcon busy={busy === "webhook"} />保存</Button>
@@ -113,15 +113,15 @@ export function TriageSettings() {
 
   return <>
     {header}
-    <div role="status" aria-label="分诊状态" className="grid gap-1 px-4 py-3 text-sm text-secondary sm:ps-15">
+    <div role="status" aria-label={waitingCopy.triageStatus} className="grid gap-1 px-4 py-3 text-sm text-secondary sm:ps-15">
       <p className="tabular-nums">{triageBudgetUsageLine(settings.status.budget)}</p>
       <p>{triageBudgetResetLine(settings.status.budget)}</p>
       <p>{triageEventQueueLine(settings.status)}</p>
       {settings.status.unknown_events ? <p>{triageUnknownEventsNote}</p> : null}
     </div>
     {connected ? <>
-    <SettingsRow icon={MessageCircleQuestionMark} label="默认去向" stacked>
-      <Segmented label="默认去向" labels fill value={config.default_outlet} disabled={Boolean(busy)} options={outletOptions} onChange={(value) => void save("default", { default_outlet: value })} />
+    <SettingsRow icon={MessageCircleQuestionMark} label={waitingCopy.defaultOutlet} stacked>
+      <Segmented label={waitingCopy.defaultOutlet} labels fill value={config.default_outlet} disabled={Boolean(busy)} options={outletOptions} onChange={(value) => void save("default", { default_outlet: value })} />
     </SettingsRow>
 
     <SettingsDisclosure icon={FolderTree} label={waitingCopy.perFolder} value={config.projects.length || undefined} open={config.projects.length > 0}>
@@ -150,12 +150,12 @@ export function TriageSettings() {
         </div>
         {token ? <div role="status" className="flex min-w-0 items-center gap-2 rounded-control border border-warning-border bg-warning-subtle px-3 py-2">
           <code className="min-w-0 flex-1 break-all font-mono text-sm">{token}</code>
-          <Button type="button" variant="ghost" size="md" aria-label="复制授权码" title={waitingCopy.showOnce} onClick={() => void clipboard.copy(token)}><Copy aria-hidden="true" /></Button>
+          <Button type="button" variant="ghost" size="md" aria-label={waitingCopy.copyToken} title={waitingCopy.showOnce} onClick={() => void clipboard.copy(token)}><Copy aria-hidden="true" /></Button>
           <Button type="button" variant="ghost" size="md" aria-label="收起" title="收起" onClick={() => setToken("")}><X aria-hidden="true" /></Button>
         </div> : null}
         {settings.decision_tokens.length ? <ul className="grid gap-1">{settings.decision_tokens.map((item) => <li key={item.token_id} className="flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 rounded-control bg-surface-muted/60 ps-3">
           {confirming === item.token_id ? <span className="order-first basis-full pt-2 text-sm text-foreground">撤销后它不能再代你回答</span> : null}
-          <span className="min-w-0 flex-1 truncate text-sm">{item.label || "未命名"}</span>
+          <span className="min-w-0 flex-1 truncate text-sm">{item.label || waitingCopy.unnamedToken}</span>
           <span className="shrink-0 text-sm text-secondary tabular-nums">{new Date(item.created_ms).toLocaleDateString('zh-CN', { dateStyle: 'long' })}</span>
           {confirming === item.token_id ? <>
             <Button type="button" size="sm" variant="ghost" autoFocus onClick={() => setConfirming("")}>取消</Button>
@@ -163,7 +163,7 @@ export function TriageSettings() {
           </> : <Button type="button" variant="ghost" size="md" aria-label={`撤销 ${item.label || "授权码"}`} title="撤销" disabled={Boolean(busy)} onClick={() => setConfirming(item.token_id)}><Trash2 aria-hidden="true" /></Button>}
         </li>)}</ul> : null}
         <div className="flex min-w-0 gap-2">
-          <Input label="授权码名称" aria-label="授权码名称" className="min-w-0" placeholder={chat} maxLength={64} value={label} disabled={Boolean(busy)} onChange={(event) => setLabel(event.target.value)} />
+          <Input label={waitingCopy.tokenName} aria-label={waitingCopy.tokenName} className="min-w-0" placeholder={chat} maxLength={64} value={label} disabled={Boolean(busy)} onChange={(event) => setLabel(event.target.value)} />
           <Button type="button" variant="secondary" disabled={Boolean(busy)} onClick={() => void call("token", "create_decision_token", { label: label.trim() || chat }).then((result) => {
             const value = (result as { token?: unknown } | null)?.token
             if (typeof value === "string") { setToken(value); setLabel("") }

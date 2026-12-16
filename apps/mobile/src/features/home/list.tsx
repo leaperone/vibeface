@@ -161,7 +161,7 @@ function NotifyTip() {
 
 const BotRow = memo(function BotRow({ bot, mood, primary, still, digest, ...row }: { bot: BotRecord; mood: Mood; primary: boolean; unread: number; digest: SessionDigest | null; time?: string; active: boolean; replace: boolean; still: boolean }) {
   const last = bot.last_message
-  const preview = digest ? sessionDigestPreview(digest) : last ? `${last.role === 'user' ? '你：' : ''}${last.text}` : '还没有消息'
+  const preview = digest ? sessionDigestPreview(digest) : last ? `${last.role === 'user' ? '你：' : ''}${last.text}` : conversationCopy.noMessages
   return <Row {...row} href={`/b/${bot.bot_id}`} avatar={<BotFace bot={bot} mood={mood} size={44} still={still} />} name={bot.name}
     mark={primary ? <Icon as={Star} className="size-3.5 fill-muted text-muted" /> : null}
     label={[bot.name, primary ? '主 Bot' : '', moodLabel[mood]].filter(Boolean).join('，')}

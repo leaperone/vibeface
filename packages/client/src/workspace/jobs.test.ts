@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mergeOwnerJobs, parseHistoryPage } from './model.ts'
 import { inJobGroup, jobGroups, isJobState } from './types.ts'
-import { addDeviceCopy, deviceCopy, passwordCopy, waitingCopy } from '../identity/copy.ts'
+import { addDeviceCopy, deviceCopy, joinCopy, passwordCopy, recoveryCopy, waitingCopy } from '../identity/copy.ts'
 import { contactCopy } from '../chat/contact.ts'
 
 function managerJob(value: unknown) {
@@ -111,6 +111,9 @@ test('jobStates and WorkspaceTaskRow stay file-local', () => {
   assert.match(presentation, /^function channelMemberRoster\(/m)
   assert.equal(/^export function providerDisplayName\b/m.test(presentation), false)
   assert.match(presentation, /^function providerDisplayName\(/m)
+  const labels = readFileSync(join(root, 'packages/client/src/workspace/labels.ts'), 'utf8')
+  assert.equal(/^export const memoryOrigins\b/m.test(labels), false)
+  assert.match(labels, /^const memoryOrigins\b/m)
 })
 
 test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
@@ -139,6 +142,24 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.equal(waitingCopy.showOnce, '只显示这一次')
   assert.equal(contactCopy.notifyBotNamed('项目 Bot'), '接收 项目 Bot 的提醒')
   assert.notEqual(contactCopy.notifyBotNamed('项目 Bot'), contactCopy.notifyBot)
+  assert.equal(joinCopy.showCodeAction, '显示安全码')
+  assert.notEqual(joinCopy.showCodeAction, joinCopy.showCode)
+  assert.equal(joinCopy.allowWhenMatched, '一致，允许')
+  assert.equal(joinCopy.working, '处理中')
+  assert.equal(joinCopy.reject, '拒绝')
+  assert.equal(joinCopy.rejoinTitle, '需要重新加入')
+  assert.equal(deviceCopy.notFound, '找不到这个设备')
+  assert.notEqual(deviceCopy.notFound, '找不到这个设备。刷新后重试。')
+  assert.equal(waitingCopy.howToConnect, '怎么接')
+  assert.equal(waitingCopy.clearSecret, '清除密钥')
+  assert.equal(waitingCopy.triageStatus, '分诊状态')
+  assert.equal(waitingCopy.defaultOutlet, '默认去向')
+  assert.equal(waitingCopy.copyToken, '复制授权码')
+  assert.equal(waitingCopy.copiedToken, '已复制授权码')
+  assert.notEqual(waitingCopy.copiedToken, waitingCopy.copyToken)
+  assert.equal(waitingCopy.tokenName, '授权码名称')
+  assert.equal(waitingCopy.unnamedToken, '未命名')
+  assert.equal(recoveryCopy.restoreTitle, '用恢复文件找回')
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -231,6 +252,18 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/app/src/features/workspace/conversation-list.tsx', 'apps/mobile/src/features/home/list.tsx'], rule: 'empty-bot copy comes from conversationCopy.noBots', pattern: /['"]还没有 Bot['"]/ },
     { files: ['apps/app/src/features/workspace/conversation-list.tsx', 'apps/mobile/src/features/home/list.tsx', 'apps/mobile/src/components/kit.tsx', 'apps/mobile/app/_layout.tsx'], rule: 'unread-count copy comes from unreadCountLabel', pattern: /\$\{(?:unread|count|unreadTotal)\} 条未读/ },
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'bot identity heading comes from contextCopy.botIdentity', pattern: /['"]Bot 身份['"]/ },
+    { files: ['apps/app/src/features/lab/transfers.tsx', 'apps/mobile/app/transfers.tsx'], rule: 'transfer field labels come from transferCopy', pattern: /['"]启用文件传输['"]|['"]当前接收密钥 ID['"]|['"]测试资产合约['"]|['"]固定收款钱包['"]|['"]本批目标赚取金额['"]|['"]原文件 SHA-256['"]/ },
+    { files: ['apps/app/src/features/devices/join.tsx', 'apps/mobile/src/features/devices/join-requests.tsx'], rule: 'join approval actions come from joinCopy', pattern: /['"]显示安全码['"]|['"]一致，允许['"]/ },
+    { files: ['apps/app/src/features/devices/devices.tsx', 'apps/mobile/app/device/[deviceId].tsx'], rule: 'missing-device copy comes from deviceCopy.notFound', pattern: /['"]找不到这个设备['"]/ },
+    { files: ['apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/app/external-chat.tsx'], rule: 'waiting leftover copy comes from waitingCopy token fields', pattern: /['"]复制授权码['"]|['"]授权码名称['"]|['"]怎么接['"]|['"]清除密钥['"]|['"]分诊状态['"]|['"]默认去向['"]/ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'make-primary copy comes from botCopy.makePrimary', pattern: /['"]设为主 Bot['"]/ },
+    { files: ['apps/app/src/features/workspace/conversation-list.tsx', 'apps/mobile/src/features/home/list.tsx'], rule: 'empty preview copy comes from conversationCopy.noMessages', pattern: /['"]还没有消息['"]/ },
+    { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'responsibility label comes from pendingBotCopy.responsibilityLabel', pattern: /['"]它负责什么['"]/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'original prompt label comes from workCopy.originalPromptLabel', pattern: /['"]交代的原文['"]/ },
+    { files: ['apps/app/src/features/chat/elements/result-feedback.tsx', 'apps/mobile/src/features/chat/result-feedback.tsx'], rule: 'feedback field copy comes from feedbackComposerCopy.field', pattern: /['"]成果反馈['"]/ },
+    { files: ['apps/app/src/features/identity/connection-screen.tsx', 'apps/app/src/features/identity/recovery-controls.tsx', 'apps/mobile/app/join.tsx'], rule: 'restore title comes from recoveryCopy.restoreTitle', pattern: /['"]用恢复文件找回['"]/ },
+    { files: ['apps/app/src/features/identity/connection-screen.tsx', 'apps/mobile/app/join.tsx'], rule: 'rejoin title comes from joinCopy.rejoinTitle', pattern: /['"]需要重新加入['"]/ },
+    { files: ['apps/app/src/features/workspace/workspace-shell.tsx', 'apps/mobile/src/components/connection-pill.tsx'], rule: 'connection capsule labels come from connectionCapsuleLabels', pattern: /['"]恢复连接中['"]|['"]经转发['"]|['"]局域网直连['"]/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

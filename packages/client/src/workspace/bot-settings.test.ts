@@ -47,6 +47,7 @@ test('feedback quotes an immutable task revision or scoped attachment without a 
   assert.equal(feedbackComposerCopy.viewMessage, '查看反馈消息')
   assert.equal(feedbackComposerCopy.openMainChat, '打开主聊天')
   assert.equal(feedbackComposerCopy.returnToTask, '返回原任务')
+  assert.equal(feedbackComposerCopy.field, '成果反馈')
 })
 
 test("unknown running providers still show effort-only Bot preferences without duplicates", () => {
@@ -472,6 +473,8 @@ test('pending bot and profile copy stay canonical', () => {
   assert.equal(pendingBotCopy.noFolders, '还没有可用的文件夹')
   assert.equal(pendingBotCopy.foldersAfterDevice, '设备能运行 Bot 后就能选')
   assert.equal(pendingBotCopy.createWhenOnline, '连上后就能创建。')
+  assert.equal(pendingBotCopy.responsibilityLabel, '它负责什么')
+  assert.equal(botCopy.makePrimary, '设为主 Bot')
   assert.equal(botCopy.noInstructions, '还没有约定，可在聊天中告诉它。')
   assert.equal(botCopy.requestSaved, '修改请求已保存在主聊天，等待 Bot 确认。')
   assert.equal(botCopy.noPrimary, '还没有主 Bot。先在 Bot 信息里设一个。')

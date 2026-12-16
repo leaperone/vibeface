@@ -237,7 +237,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
         </div><InlineError error={action.error} />
       </div> : null}
       <Details>
-        {asked.folded ? <DetailRow label="交代的原文" value={<span className="whitespace-pre-wrap break-words">{work.prompt}</span>} /> : null}
+        {asked.folded ? <DetailRow label={workCopy.originalPromptLabel} value={<span className="whitespace-pre-wrap break-words">{work.prompt}</span>} /> : null}
         {failed && work.result_text ? <DetailRow label="已有输出" value={<span className="whitespace-pre-wrap break-words">{work.result_text}</span>} /> : null}
         {work.failure_reason && (check || rawError(work.failure_reason)) ? <DetailRow label={check ? "说明" : "原始错误"} value={<span className="break-words">{work.failure_reason}</span>} /> : null}
         {work.cwd ? <DetailRow label="文件夹" value={work.cwd} mono /> : null}

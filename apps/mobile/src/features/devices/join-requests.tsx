@@ -75,9 +75,9 @@ function JoinCard({ request, auto, onAllowed }: { request: JoinRequest; auto: bo
   const allow = () => run('allow', async () => { const asManager = request.kind === 'client' && manage; await device.approveJoin(request.join_id, asManager); started.delete(request.join_id); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); onAllowed?.({ id: request.device_id, kind: request.kind, name: request.name || '新设备', manage: asManager }, request.invite_id) })
   return <ActionCard kind="approval" icon={deviceIcon({ kind: request.kind, name: request.name, current: false })} tone="info" title={`${request.name || '新设备'} 想加入`}
     meta={formName[deviceForm(request.kind, request.name)]} actions={<>
-    <Button variant="ghost" disabled={busy !== null} onPress={() => void run('reject', async () => { await device.rejectJoin(request.join_id); started.delete(request.join_id) })}><Text>拒绝</Text></Button>
-    {asking ? <Button disabled={busy !== null || elsewhere} onPress={start}><Text>{busy === 'start' ? '处理中' : '显示安全码'}</Text></Button> : <>
-      <Button disabled={!request.code || busy !== null || elsewhere} onPress={() => void allow()}><Text>{busy === 'allow' ? '处理中' : '一致，允许'}</Text></Button>
+    <Button variant="ghost" disabled={busy !== null} onPress={() => void run('reject', async () => { await device.rejectJoin(request.join_id); started.delete(request.join_id) })}><Text>{joinCopy.reject}</Text></Button>
+    {asking ? <Button disabled={busy !== null || elsewhere} onPress={start}><Text>{busy === 'start' ? joinCopy.working : joinCopy.showCodeAction}</Text></Button> : <>
+      <Button disabled={!request.code || busy !== null || elsewhere} onPress={() => void allow()}><Text>{busy === 'allow' ? joinCopy.working : joinCopy.allowWhenMatched}</Text></Button>
     </>}
   </>}>
     <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-muted">{elsewhere ? joinCopy.elsewhere : asking && busy !== 'start' ? deviceCopy.startCode : request.code ? deviceCopy.compareCode : deviceCopy.waitForCode}</Text>

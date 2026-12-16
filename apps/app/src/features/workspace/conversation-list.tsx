@@ -28,7 +28,7 @@ export function ConversationList() {
   let list: ReactNode
   if (bots.length) list = <ul className="grid gap-0.5">{bots.map((bot) => {
     const last = bot.last_message, mood = botMood(bot, workspace)
-    const preview = latestNotification.get(bot.conversation_id)?.text.trim() || (last ? `${last.role === "user" ? "你：" : ""}${last.text}` : "还没有消息")
+    const preview = latestNotification.get(bot.conversation_id)?.text.trim() || (last ? `${last.role === "user" ? "你：" : ""}${last.text}` : conversationCopy.noMessages)
     return <li key={bot.bot_id}>
       <Row botId={bot.bot_id} avatar={<BotFace bot={bot} mood={mood} size={44} />} unread={unread[bot.conversation_id] ?? 0} time={last ? listTime(last.created_at_ms, now) : undefined} preview={preview}
         name={bot.name} mark={<>{workspace.primary === bot.conversation_id ? <PrimaryMark /> : null}<MoodTag mood={mood} /></>} />

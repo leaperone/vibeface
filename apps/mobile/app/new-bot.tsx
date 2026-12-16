@@ -55,8 +55,8 @@ export default function NewBot() {
       <Input accessibilityLabel="名称" placeholder={pendingBotCopy.namePlaceholder} maxLength={512} value={name} editable={!locked} onChangeText={setName} />
     </View>
     <View className="gap-2">
-      <Text className="text-sm font-medium text-muted">它负责什么 <Text className="text-sm text-muted/70">可选</Text></Text>
-      <Textarea accessibilityLabel="它负责什么" placeholder={pendingBotCopy.instructionsPlaceholder} className="min-h-28" maxLength={8192} value={instructions} editable={!locked} onChangeText={setInstructions} />
+      <Text className="text-sm font-medium text-muted">{pendingBotCopy.responsibilityLabel} <Text className="text-sm text-muted/70">可选</Text></Text>
+      <Textarea accessibilityLabel={pendingBotCopy.responsibilityLabel} placeholder={pendingBotCopy.instructionsPlaceholder} className="min-h-28" maxLength={8192} value={instructions} editable={!locked} onChangeText={setInstructions} />
       <View className="flex-row flex-wrap gap-2">{cooperationExamples.map(example => <Button key={example.label} variant="secondary" size="sm" disabled={locked} onPress={() => setInstructions(current => `${current.trim()}${current.trim() ? '\n\n' : ''}${example.text}`)}><Text>{example.label}</Text></Button>)}</View>
       <Text className="text-sm text-muted">{pendingBotCopy.instructionsNote}</Text>
     </View>

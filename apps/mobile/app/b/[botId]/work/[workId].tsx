@@ -191,7 +191,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
         await shared.sendMessage(request, [], undefined, { target: taskTarget ?? { kind: 'work', work_id: workId }, intent: taskTarget ? 'continue' : 'new_task', ...(revision === undefined ? {} : { expected_revision: revision }), conversation_id: work.conversation_id, onSaved: (saved) => { if (!routeActive.current || !shared.isCurrent()) return; if (saved.target.kind === 'task' || saved.target.kind === 'channel_task') router.push(`/task/${saved.target.task_id}`) } })
       }}>{followUpLabel}</ActionButton> : null}
     <Details>
-      {asked.folded ? <Detail label="交代的原文">{work.prompt}</Detail> : null}
+      {asked.folded ? <Detail label={workCopy.originalPromptLabel}>{work.prompt}</Detail> : null}
       {failed && work.result_text ? <Detail label="已有输出">{work.result_text}</Detail> : null}
       {work.failure_reason && rawError(work.failure_reason) ? <Detail label="原始错误">{work.failure_reason}</Detail> : null}
       {work.cwd ? <Detail label="文件夹" mono>{work.cwd}</Detail> : null}

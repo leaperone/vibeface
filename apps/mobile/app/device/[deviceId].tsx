@@ -30,7 +30,7 @@ export default function DeviceDetail() {
   const { busy, error, run, clear } = useRun()
   const switching = useRun()
   const [removing, setRemoving] = useState(false)
-  if (!member) return <EmptyState icon={MonitorSmartphone} title="找不到这个设备" className="flex-1 justify-center" />
+  if (!member) return <EmptyState icon={MonitorSmartphone} title={deviceCopy.notFound} className="flex-1 justify-center" />
   const diagnostics = member.kind === 'node' ? nodeScreen.describe(member) : null
   const manageable = device.ready?.principal.can_manage === true && member.kind === 'client' && !member.current
   const removable = device.ready?.principal.can_manage === true && !member.admin && !member.current && !member.entry
