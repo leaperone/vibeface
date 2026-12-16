@@ -31,6 +31,24 @@ function rememberVerifiedUpload(hash: string, size: number, data: string): void 
   verifiedUploads.set(hash, { data, size })
   verifiedUploadTotalChars += data.length
 }
+// Only a live ledger may retain verified bytes. Callers rechecking a selection can reuse them.
+export function pruneVerifiedUploads(items: OutboxItem[], changedKey?: string, replacement?: OutboxItem): void {
+  if (!verifiedUploads.size) return
+  const unused = new Set(verifiedUploads.keys())
+  const keep = (item: OutboxItem) => {
+    if (item.method === 'message' && item.uploads) for (const file of item.uploads) unused.delete(file.hash)
+  }
+  if (replacement) keep(replacement)
+  for (const item of items) {
+    if (!unused.size) return
+    if (item.key !== changedKey) keep(item)
+  }
+  for (const hash of unused) {
+    const cached = verifiedUploads.get(hash)
+    if (cached) verifiedUploadTotalChars -= cached.data.length
+    verifiedUploads.delete(hash)
+  }
+}
 import { requestKey } from '../lib/secure.ts'
 import type { SecureApi } from '../secure-api.ts'
 import { attachmentLimit, parseInputReceipt, parseWorkspaceCommandNotSaved } from './model.ts'
@@ -148,7 +166,7 @@ export function decodeOutbox(value: unknown, physicalKey: unknown): OutboxItem {
   try { return decode(value, physicalKey) } catch { return fail() }
 }
 /** Verify the entire batch before a caller can select or send a single item. */
-export async function verifyOutbox(items: OutboxItem[], secure: Pick<SecureApi, 'verify' | 'attestationPayload'>): Promise<void> {
+export async function verifyOutbox(items: OutboxItem[], secure: Pick<SecureApi, 'verify' | 'attestationPayload'>, canCache?: () => boolean): Promise<void> {
   try {
     if (typeof secure?.verify !== 'function' || typeof secure.attestationPayload !== 'function') fail()
     for (const item of items) {
@@ -161,10 +179,12 @@ export async function verifyOutbox(items: OutboxItem[], secure: Pick<SecureApi, 
       if (item.method === 'workspace_command' && await requestKey(secure.attestationPayload(network, 'workspace', JSON.stringify({ type: 'workspace_commanded', command: item.params.command })), client) !== item.params.command_id) fail()
       if (item.method === 'message') {
         for (const file of item.uploads ?? []) {
-          if (isVerifiedUpload(file.hash, file.size, file.data)) continue
-          const bytes = decodeCanonicalBase64(file.data)
-          if (bytes === null || bytes.length !== file.size || await sha256Hex(bytes) !== file.hash) fail()
-          rememberVerifiedUpload(file.hash, file.size, file.data)
+          const { hash, size, data } = file
+          if (isVerifiedUpload(hash, size, data)) continue
+          const bytes = decodeCanonicalBase64(data)
+          if (bytes === null || bytes.length !== size || await sha256Hex(bytes) !== hash) fail()
+          if (file.hash !== hash || file.size !== size || file.data !== data) fail()
+          if (canCache?.()) rememberVerifiedUpload(hash, size, data)
         }
         if (item.prerequisite) await verifyOutbox([item.prerequisite], secure)
         if (item.release_command_id !== undefined) {

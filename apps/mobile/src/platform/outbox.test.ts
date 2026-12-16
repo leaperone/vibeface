@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import { mobileOutbox } from './outbox.ts'
-import { decodeOutbox } from '../../../../packages/client/src/workspace/outbox-codec.ts'
+import { decodeOutbox, verifyOutbox } from '../../../../packages/client/src/workspace/outbox-codec.ts'
 import { enqueue, settle, OutboxCorruptError, type OutboxItem } from '../../../../packages/client/src/lib/outbox.ts'
 import { writeBody, writeKeySuffix, ownerBody, type WriteOperation } from '../../../../packages/client/src/workspace/write-request.ts'
 import { requestKey } from '../../../../packages/client/src/lib/secure.ts'
@@ -82,6 +82,80 @@ test('an identical record restored after erase or deletion is read from storage 
     assert.notEqual(restored, first, operation)
     assert.deepEqual(restored, first)
   }
+})
+
+async function withUpload(body: string) {
+  const bytes = Buffer.from(body)
+  const file = { hash: createHash('sha256').update(bytes).digest('hex'), size: bytes.length, name: 'x' }
+  const item = await signed({ method: 'message', params: { conversation_id: 'chat', message_id: 'm1', text: 'hi', target: { kind: 'bot_main', bot_id: 'bot' }, intent: 'continue', sequence: 1, report_results: true, attachments: [file] } })
+  assert.equal(item.method, 'message')
+  return { ...item, uploads: [{ ...file, data: bytes.toString('base64') }] }
+}
+
+test('attachment verification follows the stored payload through delete, replacement and erase', async t => {
+  const digest = t.mock.method(crypto.subtle, 'digest')
+  for (const operation of ['delete', 'replace', 'erase']) {
+    const f = fixture(), item = await withUpload(operation)
+    const before = digest.mock.callCount()
+    await f.store.put(item)
+    await f.store.all()
+    assert.equal(digest.mock.callCount(), before + 1, 'unchanged bytes reuse the digest')
+    if (operation === 'erase') { f.raw.clear(); f.store.reset() }
+    else if (operation === 'delete') await f.store.delete(item.key)
+    else await f.store.put({ ...item, uploads: [] })
+    await f.store.put(item)
+    assert.equal(digest.mock.callCount(), before + 2, operation)
+  }
+})
+
+test('a digest that finishes after reset cannot restore the old payload to the cache', async t => {
+  const f = fixture(), item = await withUpload('deferred')
+  const digest = crypto.subtle.digest.bind(crypto.subtle)
+  let reset = true
+  const pending = t.mock.method(crypto.subtle, 'digest', async (...args: Parameters<typeof digest>) => {
+    if (reset) { reset = false; f.store.reset() }
+    return digest(...args)
+  })
+  await verifyOutbox([item], secure)
+  f.raw.set('outbox:' + item.key, JSON.stringify(item))
+  assert.deepEqual(await f.store.all(), [item])
+  assert.equal(pending.mock.callCount(), 2)
+})
+
+test('an old storage read cannot refill either cache after reset', async t => {
+  const f = fixture(), item = await withUpload('old read')
+  const digest = t.mock.method(crypto.subtle, 'digest')
+  const key = 'outbox:' + item.key, raw = JSON.stringify(item)
+  f.raw.set(key, raw)
+  const pending = f.store.all()
+  f.raw.clear()
+  f.store.reset()
+  const [old] = await pending
+  f.raw.set(key, raw)
+  assert.notEqual((await f.store.all())[0], old)
+  assert.equal(digest.mock.callCount(), 2)
+})
+
+test('a failed write leaves no attachment in the verification cache', async t => {
+  const f = fixture(), item = await withUpload('not saved')
+  const digest = t.mock.method(crypto.subtle, 'digest')
+  const set = f.native.set
+  f.native.set = () => { throw new Error('storage full') }
+  await assert.rejects(f.store.put(item), /storage full/)
+  assert.equal(f.raw.size, 0)
+  f.native.set = set
+  await f.store.put(item)
+  assert.equal(digest.mock.callCount(), 2)
+})
+
+test('an attachment with the same hash and length but different bytes still fails closed', async () => {
+  const f = fixture(), item = await withUpload('first')
+  await f.store.put(item)
+  const changed = { ...item, uploads: [{ ...item.uploads[0], data: Buffer.from('other').toString('base64') }] }
+  const raw = JSON.stringify(changed)
+  f.raw.set('outbox:' + item.key, raw)
+  await assert.rejects(f.store.all(), OutboxCorruptError)
+  assert.equal(f.raw.get('outbox:' + item.key), raw)
 })
 
 test('a corrupt final record stops actual enqueue and settle, retaining every raw byte', async () => {
