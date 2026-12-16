@@ -116,3 +116,21 @@ test("a run is active while a reply or a work of it is really under way", () => 
   assert.deepEqual(active({ works: shown, underWay: () => false }), { m2: false, m1: false }, "a work the screen shows as stale, or as waiting for an offline device, marks no run")
   assert.deepEqual(active({ works: shown, underWay: (item) => item.work_id === "away", jobs: [job("message:m1", "running")] }), { m2: true, m1: true }, "while its reply runs, the request does")
 })
+
+test("a deep chain of answers stays with the original request without overflowing the stack", () => {
+  const count = 12_000
+  const messages = [message("root")]
+  const works: WorkRecord[] = []
+  const questions: ReturnType<typeof question>[] = []
+  for (let i = 0; i < count; i++) {
+    works.push(work(`w${i}`, i ? `message:a${i}` : "message:root", { thread_id: `s${i}` }))
+    questions.push(question(`q${i}`, `s${i}`))
+    messages.push(message(`a${i + 1}`, { answers: `q${i}` }))
+  }
+  const { runs, loose } = requestRuns({ ...none, messages, works, questions })
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].message_id, "root")
+  assert.deepEqual(runs[0].works, works.reverse())
+  assert.deepEqual(runs[0].questions, questions.reverse())
+  assert.deepEqual(loose, { works: [], sent: [], questions: [] })
+})
