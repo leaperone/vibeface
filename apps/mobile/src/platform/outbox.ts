@@ -6,7 +6,6 @@ type MMKVOutbox = { getAllKeys(): string[]; getString(key: string): string | und
 /** Production MMKV boundary. Keep raw strings untouched even if the last item is damaged. */
 export function mobileOutbox(store: MMKVOutbox, secure: Pick<SecureApi, 'verify' | 'attestationPayload'>, lifecycle?: OutboxLifecycle) {
   const prefix = 'outbox:'
-  const parsedByKey = new Map<string, { raw: string; value: unknown }>()
   const readRaw = () => {
     const keys = store.getAllKeys()
     const rawEntries: { key: string; raw: string }[] = []
@@ -22,27 +21,9 @@ export function mobileOutbox(store: MMKVOutbox, secure: Pick<SecureApi, 'verify'
   const snapshots = new WeakMap<RawOutboxEntry[], Map<string, string>>()
   return validatedOutbox({
     async read() {
-      const raw = readRaw()
+      const entries = readRaw()
       const snapshot = new Map<string, string>()
-      const entries: RawOutboxEntry[] = new Array(raw.length)
-      for (let i = 0; i < raw.length; i += 1) {
-        const { key, raw: text } = raw[i]
-        snapshot.set(key, text)
-        const cached = parsedByKey.get(key)
-        let value: unknown
-        if (cached !== undefined && cached.raw === text) {
-          value = cached.value
-        } else {
-          value = JSON.parse(text) as unknown
-          parsedByKey.set(key, { raw: text, value })
-        }
-        entries[i] = { key, value, raw: text }
-      }
-      if (parsedByKey.size > snapshot.size) {
-        for (const cachedKey of parsedByKey.keys()) {
-          if (!snapshot.has(cachedKey)) parsedByKey.delete(cachedKey)
-        }
-      }
+      for (const entry of entries) snapshot.set(entry.key, entry.raw)
       snapshots.set(entries, snapshot)
       return entries
     },
@@ -54,15 +35,14 @@ export function mobileOutbox(store: MMKVOutbox, secure: Pick<SecureApi, 'verify'
         if (before.get(now[i].key) !== now[i].raw) throw new OutboxChangedError()
       }
       guard()
+      snapshots.delete(entries)
       if ('put' in mutation) {
         const encoded = JSON.stringify(mutation.put)
         store.set(prefix + mutation.put.key, encoded)
-        parsedByKey.set(mutation.put.key, { raw: encoded, value: mutation.put })
+        return encoded
       } else {
         store.remove(prefix + mutation.delete)
-        parsedByKey.delete(mutation.delete)
       }
-      snapshots.delete(entries)
     },
   }, secure, lifecycle)
 }
