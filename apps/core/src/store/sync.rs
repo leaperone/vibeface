@@ -13,7 +13,8 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use std::{collections::BTreeMap, path::PathBuf};
+use sha2::{Digest as _, Sha256};
+use std::{collections::BTreeMap, ops::ControlFlow, path::PathBuf};
 
 pub const MAX_PULL_EVENTS: usize = 1024;
 pub const MAX_PULL_BYTES: usize = 8 * 1024 * 1024;
@@ -119,44 +120,78 @@ impl Store {
         Ok(events)
     }
 
-    /// `(author, seq, hash)` of every event from each forked author's first fork on, on every
-    /// branch: the fork evidence two Nodes compare. Which branch is main differs by replica, so
-    /// it is left out.
-    fn fork_keys(&self, network: &str) -> Result<Vec<(String, u64, String)>> {
-        let forks: Vec<(String, u64)> = self
-            .connection
-            .prepare(
-                "SELECT author,min(seq) FROM events WHERE network_id=? AND main=0 GROUP BY author",
-            )?
-            .query_map([network], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut keys = Vec::new();
-        for sql in [
-            "SELECT seq,hash FROM events WHERE network_id=? AND author=? AND seq>=? AND main=1",
-            "SELECT seq,hash FROM events WHERE network_id=? AND author=? AND seq>=? AND main=0",
-        ] {
-            let mut statement = self.connection.prepare(sql)?;
-            for (author, fork) in &forks {
-                for row in statement.query_map(params![network, author, fork], |r| {
-                    Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
-                })? {
-                    let (seq, hash) = row?;
-                    keys.push((author.clone(), seq, hash));
+    /// Merge all branches from each author's first fork, regardless of which is main here.
+    fn visit_fork_hashes(
+        &self,
+        network: &str,
+        after: Option<&(String, u64, String)>,
+        mut visit: impl FnMut(&str) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        // Unary + on bound parameters keeps SQLite STAT4 from recompiling cached range scans.
+        let mut first = self.connection.prepare_cached(
+            "SELECT author,seq FROM events WHERE network_id = +?1 AND main=0 AND author >= +?2 \
+             ORDER BY author,seq LIMIT 1",
+        )?;
+        let read_author =
+            |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?));
+        let mut next = first
+            .query_row(
+                params![network, after.map_or("", |k| k.0.as_str())],
+                read_author,
+            )
+            .optional()?;
+        if next.is_none() {
+            return Ok(());
+        }
+        let mut following = self.connection.prepare_cached(
+            "SELECT author,seq FROM events WHERE network_id = +?1 AND main=0 AND author > +?2 \
+             ORDER BY author,seq LIMIT 1",
+        )?;
+        let mut keys = self.connection.prepare_cached(
+            "SELECT seq,hash FROM events WHERE network_id = +?1 AND author = +?2 AND seq >= +?3 AND main=1 \
+               AND (?4 IS NULL OR seq>?3 OR hash>?4) \
+             UNION ALL \
+             SELECT seq,hash FROM events WHERE network_id = +?1 AND author = +?2 AND seq >= +?3 AND main=0 \
+               AND (?4 IS NULL OR seq>?3 OR hash>?4) \
+             ORDER BY seq,hash",
+        )?;
+        while let Some((author, fork)) = next {
+            let cursor = after.filter(|k| k.0 == author);
+            let start = cursor.map_or(fork, |k| fork.max(k.1));
+            // A peer's unsigned cursor can exceed SQLite's largest integer.
+            if let Ok(start) = i64::try_from(start) {
+                let after_hash = cursor.filter(|k| k.1 >= fork).map(|k| k.2.as_str());
+                let mut rows = keys.query(params![network, author, start, after_hash])?;
+                while let Some(row) = rows.next()? {
+                    let hash = row.get_ref(1)?.as_str()?;
+                    if visit(hash)?.is_break() {
+                        return Ok(());
+                    }
                 }
             }
+            next = following
+                .query_row(params![network, author], read_author)
+                .optional()?;
         }
-        keys.sort();
-        Ok(keys)
+        Ok(())
     }
 
     /// Empty without forks; otherwise differs whenever two Nodes hold different fork evidence.
     pub fn fork_digest(&self, network: &str) -> Result<String> {
-        let keys = self.fork_keys(network)?;
-        if keys.is_empty() {
+        let mut hasher = Sha256::new();
+        let mut any = false;
+        self.visit_fork_hashes(network, None, |hash| {
+            if any {
+                hasher.update(b",");
+            }
+            hasher.update(hash.as_bytes());
+            any = true;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if !any {
             return Ok(String::new());
         }
-        let hashes: Vec<&str> = keys.iter().map(|(_, _, hash)| hash.as_str()).collect();
-        Ok(crate::crypto::digest(hashes.join(",").as_bytes()))
+        Ok(hex::encode(hasher.finalize()))
     }
 
     /// The fork evidence after `after` in `(author, seq, hash)` order, within the batch limits.
@@ -166,24 +201,24 @@ impl Store {
         after: Option<&(String, u64, String)>,
     ) -> Result<Vec<SignedEvent>> {
         let mut events = Vec::new();
-        let mut bytes = 0;
-        for (_, _, hash) in self
-            .fork_keys(network)?
-            .iter()
-            .filter(|key| after.is_none_or(|after| *key > after))
-            .take(MAX_PULL_EVENTS)
-        {
-            let envelope: String = self.connection.query_row(
-                "SELECT envelope FROM events WHERE network_id=? AND hash=?",
-                params![network, hash],
-                |r| r.get(0),
-            )?;
-            bytes += envelope.len();
+        let mut bytes = 0usize;
+        let mut stmt = self
+            .connection
+            .prepare_cached("SELECT envelope FROM events WHERE network_id=? AND hash=?")?;
+        self.visit_fork_hashes(network, after, |hash| {
+            let mut rows = stmt.query(params![network, hash])?;
+            let row = rows.next()?.context("missing fork event envelope")?;
+            let envelope = row.get_ref(0)?.as_str()?;
+            bytes = bytes.saturating_add(envelope.len());
             if bytes > MAX_PULL_BYTES && !events.is_empty() {
-                break;
+                return Ok(ControlFlow::Break(()));
             }
-            events.push(serde_json::from_str(&envelope)?);
-        }
+            events.push(serde_json::from_str(envelope)?);
+            if events.len() == MAX_PULL_EVENTS || bytes > MAX_PULL_BYTES {
+                return Ok(ControlFlow::Break(()));
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
         Ok(events)
     }
 
