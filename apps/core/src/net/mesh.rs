@@ -504,6 +504,12 @@ impl Bucket {
     }
 }
 
+#[derive(Default)]
+struct Tasks {
+    closed: bool,
+    set: tokio::task::JoinSet<()>,
+}
+
 pub struct Mesh {
     pub network: String,
     device_id: String,
@@ -546,7 +552,7 @@ pub struct Mesh {
     /// Each connected device's share of `answering`, dropped with its last connection.
     answering_peers: super::PeerQuotas<ANSWERING_PER_PEER>,
     gateway_checks: Mutex<HashMap<(String, String), (bool, Instant)>>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: tokio::sync::Mutex<Tasks>,
 }
 
 impl std::fmt::Debug for Mesh {
@@ -602,7 +608,7 @@ impl Mesh {
             answering: Arc::new(tokio::sync::Semaphore::new(ANSWERING)),
             answering_peers: Default::default(),
             gateway_checks: Mutex::new(HashMap::new()),
-            tasks: Mutex::new(vec![]),
+            tasks: Default::default(),
         });
         mesh.protect();
         endpoint
@@ -613,13 +619,13 @@ impl Mesh {
         let subscription = mesh.gossip.subscribe(topic(&mesh.network), candidates);
         let (sender, receiver) = tokio::task::unconstrained(subscription).await?.split();
         let _ = mesh.sender.set(sender);
-        let tasks = [
-            tokio::spawn(mesh.clone().events(receiver)),
-            tokio::spawn(mesh.clone().announcer()),
-            tokio::spawn(mesh.clone().rejoin()),
-            tokio::spawn(mesh.clone().writer()),
-        ];
-        mesh.tasks.lock().expect("mesh tasks").extend(tasks);
+        {
+            let mut tasks = mesh.tasks.try_lock().expect("new mesh");
+            tasks.set.spawn(mesh.clone().events(receiver));
+            tasks.set.spawn(mesh.clone().announcer());
+            tasks.set.spawn(mesh.clone().rejoin());
+            tasks.set.spawn(mesh.clone().writer());
+        }
         Ok(mesh)
     }
 
@@ -632,9 +638,9 @@ impl Mesh {
 
     /// Stops gossip and the mesh's tasks, which hold it until then, and writes what is pending.
     pub async fn close(&self) {
-        for task in self.tasks.lock().expect("mesh tasks").drain(..) {
-            task.abort();
-        }
+        let mut tasks = self.tasks.lock().await;
+        tasks.closed = true;
+        tasks.set.shutdown().await;
         let _ = self.gossip.shutdown().await;
         self.flush();
     }
@@ -666,7 +672,11 @@ impl Mesh {
                     tokio::time::sleep(WRITE_WINDOW).await;
                     self.flush();
                 }
-                _ = cleanup.tick() => forget_idle(&self.limits, &self.buckets, Instant::now()),
+                _ = cleanup.tick() => {
+                    forget_idle(&self.limits, &self.buckets, &self.gateway_checks, Instant::now());
+                    let mut tasks = self.tasks.lock().await;
+                    while tasks.set.try_join_next().is_some() {}
+                }
             }
         }
     }
@@ -901,9 +911,9 @@ impl Mesh {
             .table
             .lock()
             .expect("mesh table")
-            .online(now_ms())
-            .filter(|entry| entry.record.device_id == device)
-            .find_map(|entry| {
+            .get(device)
+            .filter(|entry| entry.online(now_ms()))
+            .and_then(|entry| {
                 entry.record.roles.iter().find_map(|role| match role {
                     Role::Gateway { url } => Some(url.clone()),
                     _ => None,
@@ -919,12 +929,7 @@ impl Mesh {
             .lock()
             .expect("gateway checks")
             .get(&key)
-            && at.elapsed()
-                < if *ok {
-                    GATEWAY_OK_FOR
-                } else {
-                    GATEWAY_FAILED_FOR
-                }
+            && at.elapsed() < gateway_ttl(*ok)
         {
             return *ok;
         }
@@ -935,11 +940,10 @@ impl Mesh {
                 false
             }
         };
-        let mut checks = self.gateway_checks.lock().expect("gateway checks");
-        if checks.len() >= 4 * GATEWAY_CHECKS {
-            checks.retain(|_, (_, at)| at.elapsed() < GATEWAY_OK_FOR);
-        }
-        checks.insert(key, (ok, Instant::now()));
+        self.gateway_checks
+            .lock()
+            .expect("gateway checks")
+            .insert(key, (ok, Instant::now()));
         ok
     }
 
@@ -1063,7 +1067,7 @@ impl Mesh {
                             self.broadcast(&own).await;
                         }
                     }
-                    self.spawn_pull(peer);
+                    self.spawn_pull(peer).await;
                 }
                 Ok(Event::NeighborDown(peer)) => {
                     self.neighbors.lock().expect("mesh neighbors").remove(&peer);
@@ -1084,7 +1088,7 @@ impl Mesh {
                         .next()
                         .copied();
                     if let Some(peer) = peer {
-                        self.spawn_pull(peer);
+                        self.spawn_pull(peer).await;
                     }
                 }
                 Ok(_) => {}
@@ -1096,7 +1100,12 @@ impl Mesh {
         }
     }
 
-    fn spawn_pull(self: &Arc<Self>, peer: EndpointId) {
+    async fn spawn_pull(self: &Arc<Self>, peer: EndpointId) {
+        let mut tasks = self.tasks.lock().await;
+        if tasks.closed {
+            return;
+        }
+        while tasks.set.try_join_next().is_some() {}
         if !self.pulling.lock().expect("mesh pulls").insert(peer) {
             return;
         }
@@ -1108,11 +1117,11 @@ impl Mesh {
                 }
             }
         }
-        let mesh = self.clone();
-        tokio::spawn(async move {
-            let _pulling = Pulling(mesh.clone(), peer);
-            if let Err(error) = mesh.pull(peer).await {
-                tracing::debug!(event = "mesh.pull_failed", peer = %peer.fmt_short(), %error);
+        // Register the guard before spawning so even an unpolled task releases its peer.
+        let pulling = Pulling(self.clone(), peer);
+        tasks.set.spawn(async move {
+            if let Err(error) = pulling.0.pull(pulling.1).await {
+                tracing::debug!(event = "mesh.pull_failed", peer = %pulling.1.fmt_short(), %error);
             }
         });
     }
@@ -1488,14 +1497,26 @@ impl Mesh {
     }
 }
 
+fn gateway_ttl(ok: bool) -> Duration {
+    if ok {
+        GATEWAY_OK_FOR
+    } else {
+        GATEWAY_FAILED_FOR
+    }
+}
+
 /// Keep cross-connection limits through the longest rate window, even after a disconnect.
 fn forget_idle(
     limits: &Mutex<HashMap<EndpointId, Limit>>,
     buckets: &Mutex<HashMap<EndpointId, Bucket>>,
+    checks: &Mutex<HashMap<(String, String), (bool, Instant)>>,
     now: Instant,
 ) {
-    fn prune<T>(table: &Mutex<HashMap<EndpointId, T>>, active: impl Fn(&T) -> bool) {
-        let mut table = table.lock().expect("mesh rate limits");
+    fn prune<K: Eq + std::hash::Hash, T>(
+        table: &Mutex<HashMap<K, T>>,
+        active: impl Fn(&T) -> bool,
+    ) {
+        let mut table = table.lock().expect("mesh cleanup");
         table.retain(|_, entry| active(entry));
         if table.capacity() > 4 * table.len() {
             table.shrink_to_fit();
@@ -1509,6 +1530,9 @@ fn forget_idle(
             .any(recent)
     });
     prune(buckets, |bucket| recent(bucket.at));
+    prune(checks, |(ok, at)| {
+        now.saturating_duration_since(*at) < gateway_ttl(*ok)
+    });
 }
 
 /// Looks `device` up through `net`, which runs no mesh of its own, as a stopped Node's join
@@ -1904,14 +1928,26 @@ mod tests {
             },
         );
         let (limits, buckets) = (Mutex::new(limits), Mutex::new(buckets));
-        forget_idle(&limits, &buckets, later);
+        let checks = Mutex::new(HashMap::from([
+            (("a".into(), "url".into()), (true, start)),
+            (("b".into(), "url".into()), (false, start)),
+        ]));
+        forget_idle(&limits, &buckets, &checks, later);
         assert_eq!(limits.lock().unwrap().len(), 3);
         assert!(!limits.lock().unwrap().contains_key(&id(1)));
         assert_eq!(buckets.lock().unwrap().len(), 1);
         assert!(buckets.lock().unwrap().contains_key(&id(2)));
-        forget_idle(&limits, &buckets, later + Duration::from_secs(60));
+        assert_eq!(checks.lock().unwrap().len(), 2);
+        forget_idle(&limits, &buckets, &checks, later + Duration::from_secs(60));
         assert_eq!(limits.lock().unwrap().capacity(), 0);
         assert_eq!(buckets.lock().unwrap().capacity(), 0);
+        forget_idle(&limits, &buckets, &checks, start + GATEWAY_FAILED_FOR);
+        assert_eq!(
+            checks.lock().unwrap().values().copied().collect::<Vec<_>>(),
+            [(true, start)]
+        );
+        forget_idle(&limits, &buckets, &checks, start + GATEWAY_OK_FOR);
+        assert_eq!(checks.lock().unwrap().capacity(), 0);
     }
 
     #[tokio::test]
@@ -1946,6 +1982,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_lookup_requires_a_current_record_and_matching_check() -> Result<()> {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.artifacts")
+            .join(format!("mesh-gateway-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let secret = crate::crypto::LocalIdentity::generate();
+        let node = Node::start(&secret.secret_key_hex, &dir.join("mesh.sqlite3"), vec![]).await?;
+        let url = "https://gateway.example".to_string();
+        for (device, seq, ok) in [
+            ("live", now_ms(), true),
+            ("old", 0, true),
+            ("failed", now_ms(), false),
+        ] {
+            let mut e = entry(device.to_owned(), seq);
+            e.record.roles.push(Role::Gateway { url: url.clone() });
+            node.mesh.table().insert_own(e.signed, e.record, seq);
+            node.mesh
+                .gateway_checks
+                .lock()
+                .unwrap()
+                .insert((device.to_owned(), url.clone()), (ok, Instant::now()));
+        }
+        let live = node.mesh.gateway_of("live").await;
+        let old = node.mesh.gateway_of("old").await;
+        let failed = node.mesh.gateway_of("failed").await;
+        let missing = node.mesh.gateway_of("missing").await;
+        node.stop().await;
+        std::fs::remove_dir_all(dir)?;
+        assert_eq!(live, Some(url));
+        assert_eq!((old, failed, missing), (None, None, None));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn closing_mesh_cancels_a_stalled_pull() -> Result<()> {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../.artifacts")
@@ -1961,10 +2031,14 @@ mod tests {
             .await?;
         node.mesh.lookup.add_endpoint_info(peer.addr());
         let result = tokio::time::timeout(Duration::from_secs(5), async {
-            node.mesh.spawn_pull(peer.id());
+            node.mesh.spawn_pull(peer.id()).await;
             let connection = peer.accept().await.context("peer stopped")?.await?;
             let _stream = connection.accept_bi().await?;
+            let other = iroh::SecretKey::from_bytes(&[7; 32]).public();
+            node.mesh.spawn_pull(other).await;
+            ensure!(node.mesh.pulling.lock().unwrap().len() == 2);
             node.mesh.close().await;
+            node.mesh.spawn_pull(other).await;
             ensure!(
                 node.mesh.pulling.lock().unwrap().is_empty(),
                 "a stalled pull outlived Mesh::close"
