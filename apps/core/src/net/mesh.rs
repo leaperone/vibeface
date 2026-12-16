@@ -2018,6 +2018,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacing_bootstrap_drops_obsolete_routes_but_keeps_member_addresses() -> Result<()> {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.artifacts")
+            .join(format!("mesh-routes-{}", uuid::Uuid::new_v4()));
+        crate::config::private_dir(&dir)?;
+        let secret = crate::crypto::LocalIdentity::generate();
+        let node = Node::start(&secret.secret_key_hex, &dir.join("mesh.sqlite3"), vec![]).await?;
+        let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let address = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let link = |port| {
+            format!(
+                "vibeface://node/{}?addr={}",
+                device_id(&peer),
+                address(port)
+            )
+        };
+        let member = EndpointAddr::new(peer).with_ip_addr(address(4100));
+        node.net.learn(&member).await;
+        let routes = || {
+            node.net
+                .lookup
+                .get_endpoint_info(peer)
+                .into_iter()
+                .flat_map(|info| info.addrs().cloned().collect::<Vec<_>>())
+                .collect::<HashSet<_>>()
+        };
+        node.mesh.set_bootstrap(vec![link(4101)]).await;
+        node.mesh.set_bootstrap(vec![link(4102)]).await;
+        let replaced = routes();
+        node.mesh.set_bootstrap(vec![]).await;
+        let removed = routes();
+        node.stop().await;
+        std::fs::remove_dir_all(dir)?;
+        assert_eq!(
+            replaced,
+            HashSet::from([
+                TransportAddr::Ip(address(4100)),
+                TransportAddr::Ip(address(4102))
+            ])
+        );
+        assert_eq!(removed, HashSet::from([TransportAddr::Ip(address(4100))]));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn closing_mesh_cancels_a_stalled_pull() -> Result<()> {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../.artifacts")
