@@ -504,6 +504,8 @@ impl Bucket {
     }
 }
 
+type GatewayChecks = HashMap<(String, String), (bool, Instant)>;
+
 #[derive(Default)]
 struct Tasks {
     closed: bool,
@@ -551,7 +553,7 @@ pub struct Mesh {
     answering: Arc<tokio::sync::Semaphore>,
     /// Each connected device's share of `answering`, dropped with its last connection.
     answering_peers: super::PeerQuotas<ANSWERING_PER_PEER>,
-    gateway_checks: Mutex<HashMap<(String, String), (bool, Instant)>>,
+    gateway_checks: Mutex<GatewayChecks>,
     tasks: tokio::sync::Mutex<Tasks>,
 }
 
@@ -1509,7 +1511,7 @@ fn gateway_ttl(ok: bool) -> Duration {
 fn forget_idle(
     limits: &Mutex<HashMap<EndpointId, Limit>>,
     buckets: &Mutex<HashMap<EndpointId, Bucket>>,
-    checks: &Mutex<HashMap<(String, String), (bool, Instant)>>,
+    checks: &Mutex<GatewayChecks>,
     now: Instant,
 ) {
     fn prune<K: Eq + std::hash::Hash, T>(
@@ -2024,6 +2026,7 @@ mod tests {
         let secret = crate::crypto::LocalIdentity::generate();
         let node = Node::start(&secret.secret_key_hex, &dir.join("mesh.sqlite3"), vec![]).await?;
         let peer = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0".parse::<SocketAddr>()?)?
             .alpns(vec![node.mesh.exchange_alpn.clone()])
