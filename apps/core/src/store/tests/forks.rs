@@ -94,6 +94,22 @@ fn causal_clocks_preserve_exact_fork_history_across_import_orders_and_recomputat
         body: user(&net, "after-merge", "after merge"),
         blobs: vec![],
     })?;
+    let mut evidence = [
+        left.clone(),
+        right.clone(),
+        left_tail.clone(),
+        right_tail.clone(),
+    ];
+    evidence[..2].sort_by(|a, b| a.hash.cmp(&b.hash));
+    evidence[2..].sort_by(|a, b| a.hash.cmp(&b.hash));
+    let expected_digest = crate::crypto::digest(
+        evidence
+            .iter()
+            .map(|e| e.hash.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+            .as_bytes(),
+    );
     let orders = [
         vec![
             left.clone(),
@@ -166,6 +182,20 @@ fn causal_clocks_preserve_exact_fork_history_across_import_orders_and_recomputat
             pending, 0,
             "both missing dependencies and their waiting child cascaded"
         );
+        // The branch imported first must not affect the digest or an exclusive cursor.
+        assert_eq!(target.fork_digest(&net.network)?, expected_digest);
+        assert_eq!(target.fork_events(&net.network, None)?, evidence);
+        for (i, item) in evidence.iter().enumerate() {
+            let after = (net.a.device_id()?, seq_of(item)?, item.hash.clone());
+            assert_eq!(
+                target.fork_events(&net.network, Some(&after))?,
+                evidence[i + 1..]
+            );
+        }
+        let end = (net.a.device_id()?, u64::MAX, String::new());
+        assert!(target.fork_events(&net.network, Some(&end))?.is_empty());
+        assert!(target.fork_events("other", None)?.is_empty());
+        assert!(target.fork_digest("other")?.is_empty());
         for envelope in prelude.iter().chain(&order) {
             let event: Event = serde_json::from_str(&envelope.canonical_body)?;
             workspace::assert_causal_reads_match_recursive_history(
