@@ -148,11 +148,11 @@ impl Store {
              ORDER BY author,seq LIMIT 1",
         )?;
         let mut keys = self.connection.prepare_cached(
-            "SELECT seq,hash FROM events WHERE network_id = +?1 AND author = +?2 AND seq >= +?3 AND main=1 \
-               AND (?4 IS NULL OR seq>?3 OR hash>?4) \
+            "SELECT seq,hash FROM events WHERE network_id = +?1 AND author = +?2 AND main=1 \
+               AND (seq,hash) > (+?3,+?4) \
              UNION ALL \
-             SELECT seq,hash FROM events WHERE network_id = +?1 AND author = +?2 AND seq >= +?3 AND main=0 \
-               AND (?4 IS NULL OR seq>?3 OR hash>?4) \
+             SELECT seq,hash FROM events WHERE network_id = +?1 AND author = +?2 AND main=0 \
+               AND (seq,hash) > (+?3,+?4) \
              ORDER BY seq,hash",
         )?;
         while let Some((author, fork)) = next {
@@ -160,7 +160,8 @@ impl Store {
             let start = cursor.map_or(fork, |k| fork.max(k.1));
             // A peer's unsigned cursor can exceed SQLite's largest integer.
             if let Ok(start) = i64::try_from(start) {
-                let after_hash = cursor.filter(|k| k.1 >= fork).map(|k| k.2.as_str());
+                // Valid event hashes are non-empty lowercase SHA-256 hex, so "" starts at `start`.
+                let after_hash = cursor.filter(|k| k.1 >= fork).map_or("", |k| k.2.as_str());
                 let mut rows = keys.query(params![network, author, start, after_hash])?;
                 while let Some(row) = rows.next()? {
                     let hash = row.get_ref(1)?.as_str()?;

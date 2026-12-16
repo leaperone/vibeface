@@ -92,6 +92,10 @@ table "events" {
     columns = [column.network_id, column.author, column.seq]
     where   = "main = 0"
   }
+  index "events_forks_ordered" {
+    columns = [column.network_id, column.author, column.seq, column.hash]
+    where   = "main = 0"
+  }
   index "events_order" {
     columns = [column.network_id, column.scope_id, column.lamport, column.created_at_ms, column.hash]
   }
