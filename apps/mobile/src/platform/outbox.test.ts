@@ -63,6 +63,27 @@ test('production MMKV factory round trips every known request without changing s
   assert.deepEqual([...f.raw], before)
 })
 
+test('an identical record restored after erase or deletion is read from storage again', async () => {
+  for (const operation of ['erase', 'delete']) {
+    const f = fixture(), item = await message()
+    const key = 'outbox:' + item.key, raw = JSON.stringify(item)
+    f.raw.set(key, raw)
+    const [first] = await f.store.all()
+    assert.equal((await f.store.all())[0], first)
+    if (operation === 'erase') {
+      f.raw.clear()
+      f.store.reset()
+    } else {
+      await f.store.delete(item.key)
+    }
+    assert.equal(f.raw.size, 0)
+    f.raw.set(key, raw)
+    const [restored] = await f.store.all()
+    assert.notEqual(restored, first, operation)
+    assert.deepEqual(restored, first)
+  }
+})
+
 test('a corrupt final record stops actual enqueue and settle, retaining every raw byte', async () => {
   for (const broken of ['{', 'null', '[]', 'false', '"s"', JSON.stringify({ ...await ack(), method: 'future_method' })]) {
     const f = fixture(), item = await ack()
