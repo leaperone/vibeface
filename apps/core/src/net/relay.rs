@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::{
@@ -240,24 +240,43 @@ fn prefix(ip: IpAddr) -> Prefix {
     }
 }
 
+/// Below this capacity, reuse the buffer. Shrink sparse tables with room for new arrivals.
+fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() >= 64 && map.len() <= map.capacity() / 8 {
+        map.shrink_to(map.len() * 2);
+    }
+}
+
 /// What each endpoint moves through this Node's relay. The front gives each connection a
 /// private binding and counts its bytes; the relay binds the endpoint once it admits it.
 #[derive(Default)]
 pub struct Usage {
     db: Option<Arc<RelayDb>>,
-    live: Mutex<HashMap<String, Live>>,
-    /// The bytes each grant-admitted endpoint has left, shared by all its connections so
-    /// parallel or quick reconnections cannot each spend a whole grant. Locked after `live`.
-    budgets: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    live: Mutex<LiveState>,
     /// Bytes taken from live counts that are not in the store yet. The store is written outside
     /// `live`, so a slow write holds up no other connection; a write comes off here while the
     /// store's connection is still held, so a budget made under that connection counts each
     /// byte once. Locked after `live` and after the store's connection.
-    inflight: Mutex<HashMap<String, u64>>,
+    inflight: Mutex<HashMap<Arc<str>, u64>>,
+}
+
+#[derive(Default)]
+struct LiveState {
+    fronts: HashMap<Arc<str>, Live>,
+    budgets: HashMap<Arc<str>, Grant>,
+    /// Before a first grant, only ordinary fronts can have unflushed bytes for that endpoint.
+    /// The Arc value keeps its address unique until removal. It never leaves this index.
+    ordinary: BTreeMap<(Arc<str>, usize), Arc<Counter>>,
+}
+
+struct Grant {
+    remaining: Arc<AtomicU64>,
+    /// Count grant-admitted fronts only. A counter may outlive its guard.
+    held: usize,
 }
 
 struct Live {
-    endpoint: Option<String>,
+    endpoint: Option<Arc<str>>,
     /// Bound and not yet counted as a connection in the store.
     uncounted: bool,
     /// The member whose grant admitted the connection, if a grant did.
@@ -294,7 +313,7 @@ impl Default for Counter {
 }
 
 /// Flushes and forgets a front connection when it ends.
-pub(crate) struct FrontGuard(Arc<Usage>, String);
+pub(crate) struct FrontGuard(Arc<Usage>, Arc<str>);
 impl Drop for FrontGuard {
     fn drop(&mut self) {
         self.0.close_front(&self.1);
@@ -315,9 +334,10 @@ impl Usage {
 
     pub(crate) fn open_front(self: &Arc<Self>) -> (String, Arc<Counter>, FrontGuard) {
         let front = crate::crypto::random_hex(32);
+        let key: Arc<str> = Arc::from(front.as_str());
         let counter = Arc::new(Counter::default());
-        self.live.lock().expect("relay usage").insert(
-            front.clone(),
+        self.live.lock().expect("relay usage").fronts.insert(
+            key.clone(),
             Live {
                 endpoint: None,
                 uncounted: false,
@@ -325,7 +345,7 @@ impl Usage {
                 counter: counter.clone(),
             },
         );
-        (front.clone(), counter, FrontGuard(self.clone(), front))
+        (front, counter, FrontGuard(self.clone(), key))
     }
 
     /// The relay admitted `request`: its front connection carries this endpoint from now on.
@@ -346,41 +366,46 @@ impl Usage {
         if headers.next().is_some() {
             return false;
         }
-        let endpoint = super::device_id(&request.endpoint_id());
+        let endpoint: Arc<str> = super::device_id(&request.endpoint_id()).into();
         let mut store = None;
         loop {
             let mut live = self.live.lock().expect("relay usage");
-            let bound = match live.get(front) {
-                Some(bound) if bound.endpoint.is_none() => match &hold {
-                    None => true,
-                    Some(hold) => {
-                        match self.budget(&live, &endpoint, hold.max_bytes, store.as_ref()) {
-                            Budget::Left(budget) => {
-                                let bound = live.get_mut(front).expect("front");
-                                let _ = bound.counter.budget.set(budget);
-                                bound.issuer = Some(hold.issuer.clone());
-                                true
-                            }
-                            Budget::Spent => false,
-                            Budget::Unread => {
-                                drop(live);
-                                match self.stored(&endpoint) {
-                                    Some(read) => store = Some(read),
-                                    None => return false,
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                },
-                _ => false,
+            let LiveState {
+                fronts,
+                budgets,
+                ordinary,
+            } = &mut *live;
+            let Some(bound) = fronts.get_mut(front) else {
+                return false;
             };
-            if bound {
-                let bound = live.get_mut(front).expect("front");
-                bound.endpoint = Some(endpoint);
-                bound.uncounted = true;
+            if bound.endpoint.is_some() {
+                return false;
             }
-            return bound;
+            if let Some(hold) = &hold {
+                match self.budget(budgets, ordinary, &endpoint, hold.max_bytes, store.as_ref()) {
+                    Budget::Left(budget) => {
+                        let _ = bound.counter.budget.set(budget);
+                    }
+                    Budget::Spent => return false,
+                    Budget::Unread => {
+                        drop(live);
+                        let Some(read) = self.stored(&endpoint) else {
+                            return false;
+                        };
+                        store = Some(read);
+                        continue;
+                    }
+                }
+            } else {
+                ordinary.insert(
+                    (endpoint.clone(), Arc::as_ptr(&bound.counter).addr()),
+                    bound.counter.clone(),
+                );
+            }
+            bound.endpoint = Some(endpoint);
+            bound.issuer = hold.map(|hold| hold.issuer);
+            bound.uncounted = true;
+            return true;
         }
     }
 
@@ -396,15 +421,16 @@ impl Usage {
     /// the store has been read.
     fn budget(
         &self,
-        live: &HashMap<String, Live>,
-        endpoint: &str,
+        budgets: &mut HashMap<Arc<str>, Grant>,
+        ordinary: &BTreeMap<(Arc<str>, usize), Arc<Counter>>,
+        endpoint: &Arc<str>,
         max_bytes: u64,
         store: Option<&Stored<'_>>,
     ) -> Budget {
-        let mut budgets = self.budgets.lock().expect("relay budgets");
-        if let Some(budget) = budgets.get(endpoint) {
-            return if budget.load(Ordering::Relaxed) > 0 {
-                Budget::Left(budget.clone())
+        if let Some(grant) = budgets.get_mut(endpoint) {
+            return if grant.remaining.load(Ordering::Relaxed) > 0 {
+                grant.held += 1;
+                Budget::Left(grant.remaining.clone())
             } else {
                 Budget::Spent
             };
@@ -421,27 +447,32 @@ impl Usage {
             .get(endpoint)
             .copied()
             .unwrap_or(0);
-        let unwritten: u64 = live
-            .values()
-            .filter(|live| live.endpoint.as_deref() == Some(endpoint))
-            .map(|live| {
-                live.counter.read.load(Ordering::Relaxed)
-                    + live.counter.written.load(Ordering::Relaxed)
-            })
-            .sum();
-        let left = max_bytes.saturating_sub(stored.saturating_add(inflight + unwritten));
+        let used = ordinary
+            .range((endpoint.clone(), 0)..)
+            .take_while(|((id, _), _)| id == endpoint)
+            .fold(stored.saturating_add(inflight), |sum, (_, counter)| {
+                sum.saturating_add(counter.read.load(Ordering::Relaxed))
+                    .saturating_add(counter.written.load(Ordering::Relaxed))
+            });
+        let left = max_bytes.saturating_sub(used);
         if left == 0 {
             return Budget::Spent;
         }
         let budget = Arc::new(AtomicU64::new(left));
-        budgets.insert(endpoint.to_owned(), budget.clone());
+        budgets.insert(
+            endpoint.clone(),
+            Grant {
+                remaining: budget.clone(),
+                held: 1,
+            },
+        );
         Budget::Left(budget)
     }
 
     /// Moves what `live` read and wrote since the last take into `inflight`, with whether it is
     /// still to be counted as a connection.
-    fn take(live: &mut Live, inflight: &mut HashMap<String, u64>) -> Option<Pending> {
-        let endpoint = live.endpoint.clone()?;
+    fn take(live: &mut Live, inflight: &mut HashMap<Arc<str>, u64>) -> Option<Pending> {
+        let endpoint = live.endpoint.as_ref()?;
         let read = live.counter.read.swap(0, Ordering::Relaxed);
         let written = live.counter.written.swap(0, Ordering::Relaxed);
         let connections = u64::from(std::mem::take(&mut live.uncounted));
@@ -449,14 +480,14 @@ impl Usage {
             return None;
         }
         *inflight.entry(endpoint.clone()).or_default() += read + written;
-        Some((endpoint, read, written, connections))
+        Some((endpoint.clone(), read, written, connections))
     }
 
     /// Closes each grant-admitted connection whose `(issuer, endpoint)` `holds` turns down.
     pub fn close_unheld(&self, holds: impl Fn(&str, &str) -> bool) -> usize {
         let live = self.live.lock().expect("relay usage");
         let mut closed = 0;
-        for live in live.values() {
+        for live in live.fronts.values() {
             if let (Some(issuer), Some(endpoint)) = (&live.issuer, &live.endpoint)
                 && !holds(issuer, endpoint)
             {
@@ -476,9 +507,10 @@ impl Usage {
         let pending = {
             let mut live = self.live.lock().expect("relay usage");
             let mut inflight = self.inflight.lock().expect("relay inflight");
-            live.values_mut()
+            live.fronts
+                .values_mut()
                 .filter_map(|live| Self::take(live, &mut inflight))
-                .collect()
+                .collect::<Vec<_>>()
         };
         self.write(pending);
     }
@@ -486,17 +518,23 @@ impl Usage {
     fn close_front(&self, front: &str) {
         let pending = {
             let mut live = self.live.lock().expect("relay usage");
-            let Some(mut closed) = live.remove(front) else {
+            let Some(mut closed) = live.fronts.remove(front) else {
                 return;
             };
-            if let Some(endpoint) = &closed.endpoint
-                && closed.counter.budget.get().is_some()
-                && !live.values().any(|other| {
-                    other.endpoint.as_ref() == Some(endpoint)
-                        && other.counter.budget.get().is_some()
-                })
-            {
-                self.budgets.lock().expect("relay budgets").remove(endpoint);
+            shrink_map(&mut live.fronts);
+            let Some(endpoint) = &closed.endpoint else {
+                return;
+            };
+            if closed.issuer.is_some() {
+                let grant = live.budgets.get_mut(endpoint).expect("live grant");
+                grant.held -= 1;
+                if grant.held == 0 {
+                    live.budgets.remove(endpoint);
+                    shrink_map(&mut live.budgets);
+                }
+            } else {
+                live.ordinary
+                    .remove(&(endpoint.clone(), Arc::as_ptr(&closed.counter).addr()));
             }
             if self.db.is_none() {
                 return;
@@ -506,10 +544,10 @@ impl Usage {
                 &mut self.inflight.lock().expect("relay inflight"),
             )
         };
-        self.write(pending.into_iter().collect());
+        self.write(pending);
     }
 
-    fn write(&self, pending: Vec<Pending>) {
+    fn write(&self, pending: impl IntoIterator<Item = Pending>) {
         let Some(db) = &self.db else {
             return;
         };
@@ -521,6 +559,7 @@ impl Usage {
                 *bytes = bytes.saturating_sub(read + written);
                 if *bytes == 0 {
                     inflight.remove(&endpoint);
+                    shrink_map(&mut inflight);
                 }
             }
         }
@@ -528,7 +567,7 @@ impl Usage {
 }
 
 /// An endpoint, the bytes it read and wrote, and the connections it opened.
-type Pending = (String, u64, u64, u64);
+type Pending = (Arc<str>, u64, u64, u64);
 /// The store's connection, held, and the bytes it has for one endpoint.
 type Stored<'a> = (std::sync::MutexGuard<'a, rusqlite::Connection>, u64);
 
@@ -1026,6 +1065,127 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_burst_of_closed_fronts_does_not_pin_the_live_table() {
+        let usage = Usage::new(None);
+        let burst: Vec<_> = (0..1024).map(|_| usage.open_front().2).collect();
+        drop(burst);
+        let live = usage.live.lock().unwrap();
+        assert!(live.fronts.is_empty());
+        assert!(
+            live.fronts.capacity() < 128,
+            "retained {} slots",
+            live.fronts.capacity()
+        );
+    }
+
+    #[test]
+    fn a_burst_releases_grant_and_inflight_capacity_with_one_front_left() -> Result<()> {
+        let dir = dir("burst");
+        let usage = Usage::new(Some(RelayDb::open(&dir.join("mesh.sqlite3"))?));
+        let hold = Hold {
+            issuer: "member".into(),
+            max_bytes: 100,
+        };
+        let mut guards = Vec::new();
+        for _ in 0..256 {
+            let key = iroh::SecretKey::generate();
+            let (counter, guard) = open_bound(&usage, &key, Some(hold.clone()))?.unwrap();
+            spend(&counter, 1);
+            guards.push(guard);
+        }
+        usage.flush();
+        let inflight = usage.inflight.lock().unwrap();
+        assert!(inflight.is_empty());
+        assert!(inflight.capacity() < 128);
+        drop(inflight);
+        let survivor = guards.pop().unwrap();
+        drop(guards);
+        let live = usage.live.lock().unwrap();
+        assert_eq!(live.fronts.len(), 1);
+        assert_eq!(live.budgets.len(), 1);
+        assert!(live.fronts.capacity() < 128);
+        assert!(live.budgets.capacity() < 128);
+        drop(live);
+        drop(survivor);
+        assert!(usage.live.lock().unwrap().budgets.is_empty());
+        drop(usage);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_connections_on_one_endpoint_track_bytes_across_out_of_order_closes() -> Result<()> {
+        let usage = Usage::new(None);
+        let key = iroh::SecretKey::generate();
+        let (c0, g0) = open_bound(&usage, &key, None)?.unwrap();
+        let (c1, g1) = open_bound(&usage, &key, None)?.unwrap();
+        let (c2, g2) = open_bound(&usage, &key, None)?.unwrap();
+        let (c3, g3) = open_bound(&usage, &key, None)?.unwrap();
+        spend(&c0, 10);
+        spend(&c1, 20);
+        spend(&c2, 30);
+        spend(&c3, 40);
+        drop(g0);
+        drop(g2);
+        let hold = Hold {
+            issuer: "member".into(),
+            max_bytes: 100,
+        };
+        let (first, first_guard) = open_bound(&usage, &key, Some(hold.clone()))?.unwrap();
+        assert_eq!(first.budget.get().unwrap().load(Ordering::Relaxed), 40);
+        drop(first_guard);
+        drop(g3);
+        let (second, second_guard) = open_bound(&usage, &key, Some(hold))?.unwrap();
+        assert_eq!(second.budget.get().unwrap().load(Ordering::Relaxed), 80);
+        drop((second_guard, g1));
+        let live = usage.live.lock().unwrap();
+        assert!(live.fronts.is_empty());
+        assert!(live.ordinary.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_live_grants_share_the_budget_while_members_stay_connected() -> Result<()> {
+        let usage = Usage::new(None);
+        let key = iroh::SecretKey::generate();
+        let other = iroh::SecretKey::generate();
+        let (member, _member_guard) = open_bound(&usage, &key, None)?.unwrap();
+        let (unrelated, _other_guard) = open_bound(&usage, &other, None)?.unwrap();
+        spend(&unrelated, 100);
+        spend(&member, 30);
+        member.written.store(20, Ordering::Relaxed);
+        let open = |issuer: &str, max_bytes| {
+            open_bound(
+                &usage,
+                &key,
+                Some(Hold {
+                    issuer: issuer.into(),
+                    max_bytes,
+                }),
+            )
+        };
+        assert!(open("denied", 50)?.is_none());
+        let (a, first) = open("a", 100)?.unwrap();
+        spend(&a, 20);
+        let (b, second) = open("b", 200)?.unwrap();
+        let left = |c: &Counter| c.budget.get().unwrap().load(Ordering::Relaxed);
+        assert_eq!(left(&b), 30);
+        drop(first);
+        let (c, third) = open("c", 300)?.unwrap();
+        assert!(Arc::ptr_eq(
+            b.budget.get().unwrap(),
+            c.budget.get().unwrap()
+        ));
+        assert_eq!(usage.close_unheld(|issuer, _| issuer != "b"), 1);
+        drop((second, third));
+        spend(&member, 5);
+        let (fresh, _guard) = open("d", 100)?.unwrap();
+        assert_eq!(left(&fresh), 45);
+        assert_eq!(left(&a), 30);
+        Ok(())
+    }
+
     /// Two connections of one endpoint, open together or one right after the other, spend one
     /// grant's bytes between them.
     #[test]
@@ -1085,7 +1245,14 @@ mod tests {
             issuer: "member".into(),
             max_bytes: 100,
         };
-        let inflight = || usage.inflight.lock().unwrap().get(&endpoint).copied();
+        let inflight = || {
+            usage
+                .inflight
+                .lock()
+                .unwrap()
+                .get(endpoint.as_str())
+                .copied()
+        };
         let until = |done: &dyn Fn() -> bool| {
             let started = Instant::now();
             while !done() && started.elapsed() < Duration::from_secs(5) {
@@ -1330,6 +1497,7 @@ mod tests {
                     .live
                     .lock()
                     .unwrap()
+                    .fronts
                     .values()
                     .any(|live| live.endpoint.as_deref() == Some(endpoint.as_str()))
             };
