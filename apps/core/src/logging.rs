@@ -1,6 +1,9 @@
 //! One structured log per Node: JSON lines in `node.log`, rotated by size while the Node runs.
 //! Every record, whether from `tracing`, a browser, the CLI or a subprocess's stderr, is written
 //! by [`Sink::write`], the one place that redacts and that counts repeats instead of writing them.
+mod private_paths;
+
+use self::private_paths::PrivatePaths;
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -46,42 +49,17 @@ const STATE_EVENTS: &[&str] = &[
     "sync.stalled",
     "sync.recovered",
 ];
-static PRIVATE_PATHS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+static PRIVATE_PATHS: OnceLock<RwLock<PrivatePaths>> = OnceLock::new();
 
 pub fn add_private_path(path: &Path) {
     if !path.is_absolute() || path.parent().is_none() {
         return;
     }
-    let mut paths = PRIVATE_PATHS
+    PRIVATE_PATHS
         .get_or_init(Default::default)
         .write()
-        .expect("private paths");
-    let text = path.to_string_lossy().trim_end_matches('/').to_owned();
-    let mut additions = vec![text];
-    let parts: Vec<_> = path.components().collect();
-    if parts.len() >= 3 && matches!(parts[1].as_os_str().to_str(), Some("Users" | "home")) {
-        additions.push(
-            parts[..3]
-                .iter()
-                .collect::<PathBuf>()
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
-    for value in additions {
-        for encoded in [
-            value.clone(),
-            serde_json::to_string(&value)
-                .unwrap()
-                .trim_matches('"')
-                .to_owned(),
-        ] {
-            if encoded.len() > 1 && !paths.contains(&encoded) {
-                paths.push(encoded);
-            }
-        }
-    }
-    paths.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        .expect("private paths")
+        .add_path(path);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -304,19 +282,25 @@ fn with_cached_filter<R>(secrets: &[String], f: impl FnOnce(&PatternFilter) -> R
     })
 }
 
-fn redact_with_filter(text: &str, secrets: &[String], secret_filter: &PatternFilter) -> String {
-    let mut cow = std::borrow::Cow::Borrowed(text);
+fn redact_with_filter(
+    text: &str,
+    secrets: &[String],
+    secret_filter: &PatternFilter,
+    json: bool,
+) -> String {
     // Registered paths are absolute, including their JSON-escaped forms.
-    if cow.contains(['/', '\\'])
+    let mut cow = if text.contains(['/', '\\'])
         && let Some(paths) = PRIVATE_PATHS.get()
     {
         let paths = paths.read().expect("private paths");
-        for path in paths.iter() {
-            if cow.contains(path.as_str()) {
-                cow = std::borrow::Cow::Owned(cow.replace(path, "[local-path]"));
-            }
+        if json {
+            paths.redact_record(text)
+        } else {
+            paths.redact(text)
         }
-    }
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     let replaced = secret_filter.replace_all(&cow, secrets, "[redacted]");
     if let std::borrow::Cow::Owned(owned) = replaced {
         cow = std::borrow::Cow::Owned(owned);
@@ -340,7 +324,9 @@ fn redact_with_filter(text: &str, secrets: &[String], secret_filter: &PatternFil
 
 /// Blanks known secrets, invite tickets and bearer credentials. Every log line passes here.
 pub fn redact(text: &str, secrets: &[String]) -> String {
-    with_cached_filter(secrets, |filter| redact_with_filter(text, secrets, filter))
+    with_cached_filter(secrets, |filter| {
+        redact_with_filter(text, secrets, filter, false)
+    })
 }
 
 fn blank_credentials(text: &str, credentials: &[String]) -> String {
@@ -526,9 +512,9 @@ impl Sink {
         secrets.filter = PatternFilter::build(&secrets.values, 8);
     }
 
-    fn redact(&self, text: &str) -> String {
+    fn redact(&self, text: &str, json: bool) -> String {
         let secrets = self.secrets.read().expect("log secrets");
-        redact_with_filter(text, &secrets.values, &secrets.filter)
+        redact_with_filter(text, &secrets.values, &secrets.filter, json)
     }
 
     #[cfg(test)]
@@ -636,7 +622,7 @@ impl Sink {
 
     fn line(&self, record: &Record) -> Option<String> {
         let line = serde_json::to_string(record).ok()?;
-        let mut line = self.redact(&line);
+        let mut line = self.redact(&line, true);
         line.push('\n');
         Some(line)
     }
@@ -717,7 +703,7 @@ pub fn add_secret(secret: &str) {
 /// `text` with the secrets known to this process blanked, for a raw cause shown outside node.log.
 pub fn scrub(text: &str) -> String {
     match SINK.get() {
-        Some(sink) => sink.redact(text),
+        Some(sink) => sink.redact(text, false),
         None => redact(text, &environment_secrets()),
     }
 }
@@ -1241,8 +1227,8 @@ pub fn read(dir: &Path, filter: &Filter) -> Result<Vec<Record>> {
             }
             let text = String::from_utf8_lossy(line);
             let scrubbed = match (SINK.get(), &fallback_secrets) {
-                (Some(sink), _) => sink.redact(&text),
-                (None, Some((vals, pat))) => redact_with_filter(&text, vals, pat),
+                (Some(sink), _) => sink.redact(&text, true),
+                (None, Some((vals, pat))) => redact_with_filter(&text, vals, pat, true),
                 (None, None) => unreachable!(),
             };
             let Ok(record) = serde_json::from_str::<Record>(&scrubbed) else {
@@ -1558,6 +1544,52 @@ mod tests {
             thread_id: None,
             fields: Map::new(),
         }
+    }
+
+    #[test]
+    fn private_paths_keep_escaped_quotes_and_nested_suffixes_readable() {
+        let root = std::env::temp_dir().join(format!("redaction-{}", uuid::Uuid::new_v4()));
+        let nested = root.join("资料 \"draft\"");
+        add_private_path(&root);
+        add_private_path(&nested);
+        add_private_path(&nested);
+
+        let message = format!("{} at {}/file", nested.display(), root.display());
+        let expected = "[local-path] at [local-path]/file";
+        assert_eq!(redact(&message, &[]), expected);
+        let json = serde_json::to_string(&message).unwrap();
+        let scrubbed = redact(&json, &[]);
+        assert_eq!(serde_json::from_str::<String>(&scrubbed).unwrap(), expected);
+    }
+
+    #[test]
+    fn raw_path_must_not_consume_a_json_delimiter() {
+        let dir = scratch("log-delimiter");
+        let sink = Sink::open(&dir, MAX_FILE_BYTES, KEEP_FILES).unwrap();
+        let root = if cfg!(windows) {
+            r"C:\fixtures"
+        } else {
+            "/fixtures"
+        };
+        let stem = format!("{root}/draft-{}", uuid::Uuid::new_v4());
+        let quoted = format!("{stem}\"");
+        add_private_path(Path::new(&quoted));
+        sink.write(&record(1, Level::Info, Source::Node, &stem));
+        sink.write(&record(2, Level::Info, Source::Node, &quoted));
+        let escaped = serde_json::to_string(&quoted).unwrap();
+        let mut debug = record(3, Level::Info, Source::Node, &escaped);
+        debug.fields.insert("nested".into(), json!([escaped]));
+        sink.write(&debug);
+        let lines = fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(lines.matches("[local-path]").count(), 3);
+        let back = read(&dir, &Filter::default()).unwrap();
+        assert_eq!(back.len(), 3);
+        assert_eq!(back[2].message, r#""[local-path]""#);
+        assert_eq!(back[2].fields["nested"], json!([r#""[local-path]""#]));
+        assert_eq!(back[0].message, stem);
+        assert_eq!(back[1].message, "[local-path]");
+        sink.close(&dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
