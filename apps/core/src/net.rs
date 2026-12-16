@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
-    address_lookup::memory::MemoryLookup,
+    address_lookup::{EndpointData, EndpointInfo, memory::MemoryLookup},
     endpoint::{
         BindOpts, Connection, PortmapperConfig, ReadExactError, RecvStream, SendStream, presets,
     },
@@ -625,14 +625,31 @@ pub fn device_id(id: &EndpointId) -> String {
 /// Where `link` says its Node is, its DNS names resolved now; a name that does not resolve is
 /// left out.
 pub async fn link_addr(link: &NodeLink) -> Result<EndpointAddr> {
+    link_addr_cached(link, &mut HashMap::new()).await
+}
+
+// Each cache belongs to one unchanged link. Keep the last good answer per name on DNS failure.
+async fn link_addr_cached(
+    link: &NodeLink,
+    dns: &mut HashMap<usize, Vec<SocketAddr>>,
+) -> Result<EndpointAddr> {
     let mut addrs = Vec::new();
-    for addr in &link.addrs {
+    for (index, addr) in link.addrs.iter().enumerate() {
         match &addr.host {
             Host::Ip(ip) => addrs.push(TransportAddr::Ip(SocketAddr::new(*ip, addr.port))),
-            Host::Name(name) => match tokio::net::lookup_host((name.as_str(), addr.port)).await {
-                Ok(found) => addrs.extend(found.take(8).map(TransportAddr::Ip)),
-                Err(error) => tracing::debug!(event = "net.link_unresolved", %name, %error),
-            },
+            Host::Name(name) => {
+                let ips = dns.entry(index).or_default();
+                match tokio::net::lookup_host((name.as_str(), addr.port)).await {
+                    Ok(found) => {
+                        let next: Vec<_> = found.take(8).collect();
+                        if !next.is_empty() {
+                            *ips = next;
+                        }
+                    }
+                    Err(error) => tracing::debug!(event = "net.link_unresolved", %name, %error),
+                }
+                addrs.extend(ips.iter().copied().map(TransportAddr::Ip));
+            }
         }
     }
     if let Some(relay) = &link.relay {
@@ -736,9 +753,71 @@ impl RelaySet {
 type ConnectionKey = (EndpointId, &'static [u8]);
 type ConnectionCache = Arc<Mutex<HashMap<ConnectionKey, Connection>>>;
 
+#[derive(Default)]
+struct AddressBook {
+    memory: MemoryLookup,
+    // Save the independent member record only while a bootstrap link overlays it.
+    overlaid: Mutex<HashMap<EndpointId, Option<EndpointData>>>,
+}
+
+impl AddressBook {
+    fn get_endpoint_info(&self, id: EndpointId) -> Option<EndpointInfo> {
+        self.memory.get_endpoint_info(id)
+    }
+
+    fn learn(&self, addr: EndpointAddr) {
+        let mut overlaid = self.overlaid.lock().expect("address book");
+        overlaid.remove(&addr.id);
+        self.memory.set_endpoint_info(addr);
+    }
+
+    fn forget(&self, id: EndpointId) {
+        let mut overlaid = self.overlaid.lock().expect("address book");
+        overlaid.remove(&id);
+        self.memory.remove_endpoint_info(id);
+    }
+
+    fn retain_bootstrap(&self, keep: impl Fn(EndpointId) -> bool) {
+        self.overlaid
+            .lock()
+            .expect("address book")
+            .retain(|&id, member| {
+                if keep(id) {
+                    return true;
+                }
+                if let Some(data) = member.take() {
+                    self.memory
+                        .set_endpoint_info(EndpointInfo::from_parts(id, data));
+                } else {
+                    self.memory.remove_endpoint_info(id);
+                }
+                false
+            });
+    }
+
+    fn publish_bootstrap(&self, peers: Vec<EndpointAddr>) -> Vec<EndpointId> {
+        let mut overlaid = self.overlaid.lock().expect("address book");
+        let mut ids = Vec::with_capacity(peers.len());
+        for addr in peers {
+            ids.push(addr.id);
+            if addr.addrs.is_empty() {
+                continue;
+            }
+            let member = overlaid
+                .entry(addr.id)
+                .or_insert_with(|| self.memory.get_endpoint_info(addr.id).map(|info| info.data));
+            let mut data = member.clone().unwrap_or_default();
+            data.add_addrs(addr.addrs);
+            self.memory
+                .set_endpoint_info(EndpointInfo::from_parts(addr.id, data));
+        }
+        ids
+    }
+}
+
 pub struct Net {
     pub endpoint: Endpoint,
-    lookup: MemoryLookup,
+    lookup: Arc<AddressBook>,
     lan: OnceLock<lan::Lan>,
     mesh: tokio::sync::OnceCell<Arc<mesh::Mesh>>,
     /// Relays configured, run here or by member Nodes, which stay in the relay map.
@@ -815,12 +894,12 @@ impl Net {
             map.insert(url.clone(), Arc::new(relay_config(url, token)));
         }
         let known = Arc::new(tokio::sync::Mutex::new(RelaySet::from_configured(known)));
-        let lookup = MemoryLookup::new();
+        let lookup = Arc::new(AddressBook::default());
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&seed))
             .alpns(ALPNS.iter().map(|alpn| alpn.to_vec()).collect())
             .relay_mode(RelayMode::Custom(map))
-            .address_lookup(lookup.clone());
+            .address_lookup(lookup.memory.clone());
         // iroh starts with wildcard sockets on random ports; replace them so a configured
         // address is the only one, and the default uses the listen port.
         builder = builder.clear_ip_transports();
@@ -891,7 +970,7 @@ impl Net {
     /// a peer's home relay may be one that refuses this Node, and it could become home here.
     pub async fn learn(&self, addr: &EndpointAddr) {
         if addr.id != self.endpoint.id() {
-            self.lookup.set_endpoint_info(addr.clone());
+            self.lookup.learn(addr.clone());
         }
     }
 
@@ -1157,7 +1236,7 @@ impl Net {
 
     pub async fn forget(&self, device_id: &str) {
         if let Ok(id) = endpoint_id(device_id) {
-            self.lookup.remove_endpoint_info(id);
+            self.lookup.forget(id);
             self.close_connections(id, b"revoked");
             self.links.lock().expect("link counts").remove(&id);
             let mut relays = self.relays.lock().await;

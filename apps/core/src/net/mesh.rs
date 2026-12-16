@@ -5,7 +5,7 @@ use crate::clock::now_ms_u64 as now_ms;
 pub mod record;
 pub mod table;
 
-use super::{MemoryLookup, Net, call, device_id, endpoint_id, serve_streams_within};
+use super::{AddressBook, Net, call, device_id, endpoint_id, serve_streams_within};
 use anyhow::{Context as _, Result, ensure};
 use futures_util::{StreamExt as _, stream::BoxStream, stream::FuturesUnordered};
 use iroh::{
@@ -512,6 +512,68 @@ struct Tasks {
     set: tokio::task::JoinSet<()>,
 }
 
+#[derive(Clone)]
+struct BootstrapNode {
+    link: NodeLink,
+    dns: HashMap<usize, Vec<SocketAddr>>,
+}
+
+#[derive(Clone, Default)]
+struct Bootstrap {
+    nodes: Vec<BootstrapNode>,
+    revision: u64,
+}
+
+impl Bootstrap {
+    fn configure(&mut self, links: &[String], lookup: &AddressBook) {
+        self.revision += 1;
+        let mut keep = HashSet::new();
+        self.nodes = links
+            .iter()
+            .filter_map(|value| bootstrap_link(value).ok())
+            .map(|link| {
+                let dns = self
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.link == link)
+                    .map(|node| {
+                        keep.insert(link.id);
+                        std::mem::take(&mut node.dns)
+                    })
+                    .unwrap_or_default();
+                BootstrapNode { link, dns }
+            })
+            .collect();
+        // Connected nodes may not refresh for a long time. Retire edited hints now.
+        lookup.retain_bootstrap(|id| keep.contains(id.as_bytes()));
+    }
+
+    async fn resolve(&mut self, own: EndpointId) -> Vec<EndpointAddr> {
+        let mut peers = Vec::new();
+        for node in &mut self.nodes {
+            if node.link.id != *own.as_bytes()
+                && let Ok(addr) = super::link_addr_cached(&node.link, &mut node.dns).await
+            {
+                peers.push(addr);
+            }
+        }
+        peers
+    }
+
+    fn publish(
+        &mut self,
+        snapshot: Self,
+        lookup: &AddressBook,
+        peers: Vec<EndpointAddr>,
+    ) -> Vec<EndpointId> {
+        if self.revision != snapshot.revision {
+            return vec![];
+        }
+        *self = snapshot;
+        lookup.publish_bootstrap(peers)
+    }
+}
+
 pub struct Mesh {
     pub network: String,
     device_id: String,
@@ -519,7 +581,7 @@ pub struct Mesh {
     advertise: Vec<SocketAddr>,
     endpoint: Endpoint,
     /// The Net's address book, where bootstrap nodes' addresses go.
-    lookup: MemoryLookup,
+    lookup: Arc<AddressBook>,
     gossip: Gossip,
     sender: OnceLock<GossipSender>,
     gossip_alpn: Vec<u8>,
@@ -531,7 +593,7 @@ pub struct Mesh {
     written: Notify,
     changes: watch::Sender<u64>,
     roles: Mutex<Vec<Role>>,
-    bootstrap: Mutex<Vec<String>>,
+    bootstrap: Mutex<Bootstrap>,
     /// The personal network's other Nodes.
     members: Mutex<Vec<String>>,
     neighbors: Mutex<HashSet<EndpointId>>,
@@ -572,8 +634,9 @@ impl Mesh {
         let own = device_id(&endpoint.id());
         let (table, store) = Table::open(db, &own, &config.network, now_ms())?;
         // Both gossip and Mesh register permanent lookups. Resolve DNS before either registration.
-        let bootstrap =
-            Self::resolve_bootstrap(&config.bootstrap, endpoint.id(), &net.lookup).await;
+        let mut bootstrap = Bootstrap::default();
+        bootstrap.configure(&config.bootstrap, &net.lookup);
+        let resolved = bootstrap.resolve(endpoint.id()).await;
         let gossip_alpn = gossip_alpn(&config.network);
         let gossip = Gossip::builder()
             .max_message_size(MAX_MESSAGE)
@@ -596,7 +659,7 @@ impl Mesh {
             written: Notify::new(),
             changes: watch::Sender::new(0),
             roles: Mutex::new(vec![]),
-            bootstrap: Mutex::new(config.bootstrap.clone()),
+            bootstrap: Mutex::new(bootstrap),
             members: Mutex::new(vec![]),
             neighbors: Mutex::new(HashSet::new()),
             pulling: Mutex::new(HashSet::new()),
@@ -616,10 +679,17 @@ impl Mesh {
         endpoint
             .address_lookup()?
             .add(Lookup(Arc::downgrade(&mesh)));
-        let candidates = mesh.candidates(bootstrap);
+        let peers = mesh.lookup.publish_bootstrap(resolved);
+        let candidates = mesh.candidates(peers);
         // The first send to a fresh local channel must not yield after installing the lookups.
         let subscription = mesh.gossip.subscribe(topic(&mesh.network), candidates);
-        let (sender, receiver) = tokio::task::unconstrained(subscription).await?.split();
+        let (sender, receiver) = match tokio::task::unconstrained(subscription).await {
+            Ok(topic) => topic.split(),
+            Err(error) => {
+                mesh.lookup.retain_bootstrap(|_| false);
+                return Err(error.into());
+            }
+        };
         let _ = mesh.sender.set(sender);
         {
             let mut tasks = mesh.tasks.try_lock().expect("new mesh");
@@ -697,9 +767,9 @@ impl Mesh {
             self.bootstrap
                 .lock()
                 .expect("mesh bootstrap")
+                .nodes
                 .iter()
-                .filter_map(|value| bootstrap_link(value).ok())
-                .map(|link| link.device_id()),
+                .map(|node| node.link.device_id()),
         );
         self.table
             .lock()
@@ -714,8 +784,9 @@ impl Mesh {
             .bootstrap
             .lock()
             .expect("mesh bootstrap")
+            .nodes
             .iter()
-            .filter_map(|value| bootstrap_link(value).ok())
+            .map(|node| node.link.clone())
             .collect();
         let mut relays: Vec<RelayUrl> = links
             .iter()
@@ -802,7 +873,10 @@ impl Mesh {
     }
 
     pub async fn set_bootstrap(&self, bootstrap: Vec<String>) {
-        *self.bootstrap.lock().expect("mesh bootstrap") = bootstrap;
+        self.bootstrap
+            .lock()
+            .expect("mesh bootstrap")
+            .configure(&bootstrap, &self.lookup);
         self.protect();
         if self.neighbors.lock().expect("mesh neighbors").is_empty() {
             let peers = self.candidates(self.bootstrap_peers().await);
@@ -1019,30 +1093,16 @@ impl Mesh {
 
     /// The bootstrap nodes other than this one, whose addresses go to the address book.
     async fn bootstrap_peers(&self) -> Vec<EndpointId> {
-        let bootstrap = self.bootstrap.lock().expect("mesh bootstrap").clone();
-        Self::resolve_bootstrap(&bootstrap, self.endpoint.id(), &self.lookup).await
-    }
-
-    async fn resolve_bootstrap(
-        bootstrap: &[String],
-        own: EndpointId,
-        lookup: &MemoryLookup,
-    ) -> Vec<EndpointId> {
-        let mut peers = Vec::new();
-        for value in bootstrap {
-            let Ok(link) = bootstrap_link(value) else {
-                continue;
-            };
-            let Ok(addr) = super::link_addr(&link).await else {
-                continue;
-            };
-            if addr.id == own {
-                continue;
-            }
-            peers.push(addr.id);
-            lookup.add_endpoint_info(addr);
-        }
-        peers
+        let mut snapshot = {
+            let mut state = self.bootstrap.lock().expect("mesh bootstrap");
+            state.revision += 1;
+            state.clone()
+        };
+        let peers = snapshot.resolve(self.endpoint.id()).await;
+        self.bootstrap
+            .lock()
+            .expect("mesh bootstrap")
+            .publish(snapshot, &self.lookup, peers)
     }
 
     async fn events(self: Arc<Self>, mut receiver: GossipReceiver) {
@@ -2017,6 +2077,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn bootstrap_refresh_replaces_dns_answers_and_rejects_late_results() {
+        let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let link = format!(
+            "vibeface://node/{}?addr=node.example:4100",
+            device_id(&peer)
+        );
+        let mut bootstrap = Bootstrap::default();
+        let lookup = AddressBook::default();
+        let ip = |last| SocketAddr::from(([192, 0, 2, last], 4100));
+        let answer = |last| EndpointAddr::new(peer).with_ip_addr(ip(last));
+        bootstrap.configure(std::slice::from_ref(&link), &lookup);
+        let mut snapshot = bootstrap.clone();
+        snapshot.nodes[0].dns.insert(0, vec![ip(1)]);
+        bootstrap.publish(snapshot, &lookup, vec![answer(1)]);
+        bootstrap.configure(&[link], &lookup);
+        assert_eq!(bootstrap.nodes[0].dns[&0], [ip(1)]);
+        let mut next = bootstrap.clone();
+        next.nodes[0].dns.insert(0, vec![ip(2)]);
+        bootstrap.publish(next, &lookup, vec![answer(2)]);
+        let info = lookup.get_endpoint_info(peer).unwrap();
+        assert_eq!(
+            info.addrs().collect::<Vec<_>>(),
+            [&TransportAddr::Ip(ip(2))]
+        );
+        let stale = bootstrap.clone();
+        bootstrap.configure(&[], &lookup);
+        assert!(
+            bootstrap
+                .publish(stale, &lookup, vec![answer(3)])
+                .is_empty()
+        );
+        assert!(lookup.get_endpoint_info(peer).is_none());
+    }
+
+    #[test]
+    fn bootstrap_removal_never_restores_superseded_or_forgotten_members() {
+        let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let addr =
+            |port| EndpointAddr::new(peer).with_ip_addr(SocketAddr::from(([127, 0, 0, 1], port)));
+        let lookup = AddressBook::default();
+        lookup.learn(addr(4100));
+        lookup.publish_bootstrap(vec![addr(4100)]);
+        lookup.retain_bootstrap(|_| false);
+        assert_eq!(lookup.get_endpoint_info(peer).unwrap().addrs().count(), 1);
+        lookup.publish_bootstrap(vec![addr(4101)]);
+        lookup.learn(addr(4102));
+        lookup.retain_bootstrap(|_| false);
+        let current = lookup.get_endpoint_info(peer).unwrap();
+        assert!(current.addrs().eq(addr(4102).addrs.iter()));
+        lookup.publish_bootstrap(vec![addr(4103)]);
+        lookup.forget(peer);
+        lookup.retain_bootstrap(|_| false);
+        assert!(lookup.get_endpoint_info(peer).is_none());
+    }
+
     #[tokio::test]
     async fn replacing_bootstrap_drops_obsolete_routes_but_keeps_member_addresses() -> Result<()> {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2047,6 +2163,7 @@ mod tests {
         node.mesh.set_bootstrap(vec![link(4101)]).await;
         node.mesh.set_bootstrap(vec![link(4102)]).await;
         let replaced = routes();
+        node.mesh.neighbors.lock().unwrap().insert(peer);
         node.mesh.set_bootstrap(vec![]).await;
         let removed = routes();
         node.stop().await;
@@ -2077,7 +2194,7 @@ mod tests {
             .alpns(vec![node.mesh.exchange_alpn.clone()])
             .bind()
             .await?;
-        node.mesh.lookup.add_endpoint_info(peer.addr());
+        node.net.learn(&peer.addr()).await;
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             node.mesh.spawn_pull(peer.id()).await;
             let connection = peer.accept().await.context("peer stopped")?.await?;
