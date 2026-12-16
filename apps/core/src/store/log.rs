@@ -862,8 +862,9 @@ fn insert_event(
     } else {
         envelope.hash.clone()
     };
-    connection.execute(
+    connection.prepare_cached(
         "INSERT INTO events(network_id,author,seq,hash,scope_id,lamport,created_at_ms,seen_at_ms,envelope,main,effective,kind,subject,causal_chain,causal_clock) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )?.execute(
         params![network, event.author, event.seq, envelope.hash, event.scope_id, lamport, event.created_at_ms, seen_at_ms, serde_json::to_string(envelope)?, main, effective, event.body.kind(), event.body.subject(), chain, serde_json::to_string(&clock)?],
     )?;
     for blob in &event.blobs {
