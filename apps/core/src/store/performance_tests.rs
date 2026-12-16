@@ -481,6 +481,36 @@ fn eligible_journal_preserves_the_exact_grace_boundary_and_probe_rules() -> Resu
 }
 
 #[test]
+fn event_batch_reuses_one_insert_with_fresh_bindings() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let net = net()?;
+    let batch = created(&mut store(&net)?, &net, &net.a)?;
+    assert!(batch.len() > 1);
+    let mut replica = store(&net)?;
+    let prepares = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = prepares.clone();
+    // SQLite calls the authorizer when compiling a statement.
+    replica
+        .connection
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Insert {
+                table_name: "events",
+            } = ctx.action
+            {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))?;
+    replica.ingest_events_at(&net.network, &batch, 50)?;
+    let read = replica.events_from(&net.network, &net.a.device_id()?, 1, 100)?;
+    assert_eq!(read, batch);
+    assert_eq!(prepares.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
 fn assistant_fork_tail_skips_recompute_but_first_and_earlier_forks_do_not() -> Result<()> {
     let net = net()?;
     let mut origin = store(&net)?;
