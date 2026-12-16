@@ -1332,3 +1332,34 @@ fn sent_bot_replies_seek_by_reply_instead_of_scanning_the_conversation() -> Resu
     assert!(!plan.contains("messages_history"), "{plan}");
     Ok(())
 }
+
+#[test]
+fn fork_page_seeks_past_siblings_at_the_same_sequence() -> Result<()> {
+    let net = net()?;
+    let store = store(&net)?;
+    let author = net.a.device_id()?;
+    store.connection.execute(
+        "WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<4096)
+         INSERT INTO events(network_id,author,seq,hash,scope_id,lamport,created_at_ms,seen_at_ms,
+                            envelope,main,effective,kind,causal_chain,causal_clock)
+         SELECT ?1,?2,1,printf('%064x',i),'c',1,1,1,
+                json_object('hash',printf('%064x',i),'canonical_body','{}','signature',''),
+                i=4095,0,'fixture',printf('branch-%d',i),'{}' FROM ids",
+        params![net.network, author],
+    )?;
+    // Visiting all 4,096 siblings exceeds this budget even without a sort.
+    let mut budget = 8;
+    store.connection.progress_handler(
+        1000,
+        Some(move || {
+            budget -= 1;
+            budget == 0
+        }),
+    )?;
+    let after = (author, 1, format!("{:064x}", 4094));
+    let page = store.fork_events(&net.network, Some(&after))?;
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].hash, format!("{:064x}", 4095));
+    assert_eq!(page[1].hash, format!("{:064x}", 4096));
+    Ok(())
+}
