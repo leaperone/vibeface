@@ -8,12 +8,17 @@ use std::{
 const PLACEHOLDER: &str = "[local-path]";
 
 #[derive(Default)]
+struct Bucket {
+    offsets: Vec<usize>,
+    can_match_marker: bool,
+}
+
+#[derive(Default)]
 pub(super) struct PrivatePaths {
     // Offsets into this append-only string also give the original registration order.
     data: String,
-    buckets: BTreeMap<Reverse<usize>, (usize, Vec<usize>)>,
-    // Raw quotes and backslashes can consume JSON delimiters or half of an escape.
-    raw_only: Vec<usize>,
+    buckets: BTreeMap<Reverse<usize>, Bucket>,
+    has_escapes: bool,
     // Only rejects impossible starts. Every hit still requires a full byte comparison.
     prefix_bits: [u64; 32],
 }
@@ -34,45 +39,37 @@ impl PrivatePaths {
 
     fn insert_raw_and_json(&mut self, value: &str) {
         let escapes = value.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\');
-        self.insert_literal(value, escapes);
+        self.insert_literal(value);
         if escapes {
+            self.has_escapes = true;
             let encoded = serde_json::to_string(value).expect("string serializes to json");
             // Strip only outer JSON quotes so a trailing escaped quote (`\"`) stays intact.
-            self.insert_literal(&encoded[1..encoded.len() - 1], false);
+            self.insert_literal(&encoded[1..encoded.len() - 1]);
         }
     }
 
-    fn insert_literal(&mut self, literal: &str, raw_only: bool) {
+    fn insert_literal(&mut self, literal: &str) {
         let len = literal.len();
         if len <= 1 {
             return;
         }
         let bytes = literal.as_bytes();
-        let (max_offset, offsets) = self.buckets.entry(Reverse(len)).or_default();
+        let bucket = self.buckets.entry(Reverse(len)).or_default();
+        let offsets = &mut bucket.offsets;
         let data = self.data.as_bytes();
-        let at = match offsets.binary_search_by(|&o| data[o..o + len].cmp(bytes)) {
-            Ok(i) => {
-                // A raw literal can also be the escaped form of another path.
-                if !raw_only && let Ok(at) = self.raw_only.binary_search(&offsets[i]) {
-                    self.raw_only.remove(at);
-                }
-                return;
-            }
-            Err(at) => at,
+        let Err(at) = offsets.binary_search_by(|&o| data[o..o + len].cmp(bytes)) else {
+            return;
         };
         let offset = self.data.len();
         if self.data.capacity() - offset < len {
             self.data.reserve_exact(len + offset / 16);
         }
         self.data.push_str(literal);
-        if raw_only {
-            self.raw_only.push(offset);
-        }
         if offsets.len() == offsets.capacity() {
             offsets.reserve_exact(1 + offsets.len() / 8);
         }
         offsets.insert(at, offset);
-        *max_offset = offset;
+        bucket.can_match_marker |= literal.contains(['[', ']']);
         let (word, mask) = prefix_bit(&bytes[..len.min(4)]);
         self.prefix_bits[word] |= mask;
     }
@@ -82,7 +79,41 @@ impl PrivatePaths {
         self.prefix_bits[word] & mask != 0
     }
 
-    pub(super) fn redact<'a>(&self, text: &'a str, json: bool) -> Cow<'a, str> {
+    // A debug field can already contain an escaped path before the record is serialized.
+    // Match inside strings so a raw quote cannot consume the closing JSON delimiter.
+    pub(super) fn redact_record<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if !self.has_escapes {
+            return self.redact(text);
+        }
+        #[derive(serde::Deserialize)]
+        struct Field<'a>(#[serde(borrow)] Cow<'a, str>);
+
+        let mut out = String::new();
+        let mut copied = 0;
+        let mut pos = 0;
+        while let Some(next) = text[pos..].find('"') {
+            let start = pos + next;
+            let mut fields =
+                serde_json::Deserializer::from_str(&text[start..]).into_iter::<Field>();
+            let Some(Ok(Field(value))) = fields.next() else {
+                // A malformed record must not pass through with unredacted fields.
+                return Cow::Borrowed("");
+            };
+            pos = start + fields.byte_offset();
+            if let Cow::Owned(redacted) = self.redact(&value) {
+                out.push_str(&text[copied..start]);
+                out.push_str(&serde_json::to_string(&redacted).expect("string serializes to json"));
+                copied = pos;
+            }
+        }
+        if copied == 0 {
+            return Cow::Borrowed(text);
+        }
+        out.push_str(&text[copied..]);
+        Cow::Owned(out)
+    }
+
+    pub(super) fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let Some((&Reverse(min_len), _)) = self.buckets.last_key_value() else {
             return Cow::Borrowed(text);
         };
@@ -96,41 +127,47 @@ impl PrivatePaths {
         }
         let data = self.data.as_bytes();
         let mut cow = Cow::Borrowed(text);
-        for (&Reverse(len), (max_offset, offsets)) in &self.buckets {
+        let mut hits = Vec::new();
+        for (&Reverse(len), bucket) in &self.buckets {
+            let offsets = &bucket.offsets;
             let mut min_offset = 0;
-            while min_offset <= *max_offset && cow.len() >= len {
+            while cow.len() >= len {
+                hits.clear();
                 // A long line can have many more separators than registered paths.
-                let best = if offsets.len() <= 16 && cow.len() >= 256 {
-                    offsets
-                        .iter()
-                        .copied()
-                        .filter(|&off| {
-                            off >= min_offset && cow.contains(&self.data[off..off + len])
-                        })
-                        .min()
+                if offsets.len() <= 16 && cow.len() >= 256 {
+                    hits.extend(offsets.iter().copied().filter(|&off| {
+                        off >= min_offset && cow.contains(&self.data[off..off + len])
+                    }));
                 } else {
                     let bytes = cow.as_bytes();
-                    candidate_starts(&cow)
-                        .take_while(|&p| p <= bytes.len() - len)
-                        .filter_map(|p| {
-                            let slice = &bytes[p..p + len];
-                            if !self.has_prefix(&slice[..len.min(4)]) {
-                                return None;
-                            }
-                            let i = offsets
-                                .binary_search_by(|&o| data[o..o + len].cmp(slice))
-                                .ok()?;
-                            Some(offsets[i])
-                        })
-                        .filter(|&off| off >= min_offset)
-                        .min()
-                };
-                let Some(off) = best else { break };
-                if !json || self.raw_only.binary_search(&off).is_err() {
-                    cow = Cow::Owned(cow.replace(&self.data[off..off + len], PLACEHOLDER));
+                    for p in candidate_starts(&cow).take_while(|&p| p <= bytes.len() - len) {
+                        let slice = &bytes[p..p + len];
+                        if self.has_prefix(&slice[..len.min(4)])
+                            && let Ok(i) =
+                                offsets.binary_search_by(|&o| data[o..o + len].cmp(slice))
+                            && offsets[i] >= min_offset
+                            && hits.last() != Some(&offsets[i])
+                        {
+                            hits.push(offsets[i]);
+                        }
+                    }
                 }
-                // A replacement may form a new match, but never revisit earlier literals.
-                min_offset = off + len;
+                if hits.is_empty() {
+                    break;
+                }
+                hits.sort_unstable();
+                hits.dedup();
+                // New matches across a replacement must include one of its brackets.
+                if bucket.can_match_marker {
+                    hits.truncate(1);
+                }
+                for &off in &hits {
+                    cow = Cow::Owned(cow.replace(&self.data[off..off + len], PLACEHOLDER));
+                    min_offset = off + len;
+                }
+                if !bucket.can_match_marker {
+                    break;
+                }
             }
         }
         cow
@@ -167,25 +204,33 @@ mod tests {
     #[test]
     fn same_length_overlap_and_marker_cascade() {
         let fwd = build(&["/abc/def", "/def/ghi"]);
-        assert_eq!(fwd.redact("/abc/def/ghi", false), "[local-path]/ghi");
+        assert_eq!(fwd.redact("/abc/def/ghi"), "[local-path]/ghi");
         let long = format!("{}{}", "text ".repeat(100), "/abc/def/ghi");
-        assert_eq!(
-            fwd.redact(&long, false),
-            long.replace("/abc/def", PLACEHOLDER)
-        );
+        assert_eq!(fwd.redact(&long), long.replace("/abc/def", PLACEHOLDER));
         let mut rev = build(&["/def/ghi", "/abc/def", "/def/ghi"]);
-        assert_eq!(rev.redact("/abc/def/ghi", false), "/abc[local-path]");
+        assert_eq!(rev.redact("/abc/def/ghi"), "/abc[local-path]");
         rev.insert_raw_and_json("/abc/def/ghi");
-        assert_eq!(rev.redact("/abc/def/ghi", false), "[local-path]");
+        assert_eq!(rev.redact("/abc/def/ghi"), "[local-path]");
         let cross = build(&["/a[local-path]/b", "/secret/very/long/path"]);
-        assert_eq!(
-            cross.redact("/a/secret/very/long/path/b", false),
-            "[local-path]"
-        );
+        assert_eq!(cross.redact("/a/secret/very/long/path/b"), "[local-path]");
         let later = build(&["/aaaaaaaaaaaa", "/[local-path]"]);
-        assert_eq!(later.redact("//aaaaaaaaaaaa", false), "[local-path]");
+        assert_eq!(later.redact("//aaaaaaaaaaaa"), "[local-path]");
         let earlier = build(&["/[local-path]", "/aaaaaaaaaaaa"]);
-        assert_eq!(earlier.redact("//aaaaaaaaaaaa", false), "/[local-path]");
+        assert_eq!(earlier.redact("//aaaaaaaaaaaa"), "/[local-path]");
+    }
+
+    #[test]
+    fn many_equal_length_matches_keep_the_registration_order() {
+        let mut reg = build(&["/aaa/bbb", "/bbb/ccc"]);
+        let mut parts = vec!["/aaa/bbb/ccc".to_owned()];
+        for i in 0..64 {
+            let path = format!("/dir{i:04}");
+            reg.insert_raw_and_json(&path);
+            parts.push(path);
+        }
+        parts.push("/dir0000".to_owned());
+        let expected = format!("[local-path]/ccc{}", " [local-path]".repeat(65));
+        assert_eq!(reg.redact(&parts.join(" ")), expected);
     }
 
     #[test]
@@ -193,9 +238,9 @@ mod tests {
         for paths in [[r"/a\\b", r"/a\b"], [r"/a\b", r"/a\\b"]] {
             let reg = build(&paths);
             for path in paths {
-                assert_eq!(reg.redact(path, false), PLACEHOLDER);
+                assert_eq!(reg.redact(path), PLACEHOLDER);
                 let json = serde_json::to_string(path).unwrap();
-                assert_eq!(reg.redact(&json, true), r#""[local-path]""#);
+                assert_eq!(reg.redact_record(&json), r#""[local-path]""#);
             }
         }
     }
@@ -213,10 +258,9 @@ mod tests {
             .collect();
         paths.iter().for_each(|p| reg.insert_raw_and_json(p));
         let stats = |r: &PrivatePaths| {
-            let (n, cap) = r
-                .buckets
-                .values()
-                .fold((0, 0), |(n, c), (_, v)| (n + v.len(), c + v.capacity()));
+            let (n, cap) = r.buckets.values().fold((0, 0), |(n, c), b| {
+                (n + b.offsets.len(), c + b.offsets.capacity())
+            });
             (r.data.len(), r.data.capacity(), n, cap)
         };
         let before = stats(&reg);
@@ -226,12 +270,12 @@ mod tests {
         for i in [0, 128, 255] {
             let line = format!("中文 {}/s {}", paths[i * 2], paths[i * 2 + 1]);
             let expected = "中文 [local-path]/s [local-path]";
-            assert_eq!(reg.redact(&line, false), expected);
+            assert_eq!(reg.redact(&line), expected);
             let json = serde_json::to_string(&line).unwrap();
-            let scrubbed = reg.redact(&json, true);
+            let scrubbed = reg.redact_record(&json);
             assert_eq!(serde_json::from_str::<String>(&scrubbed).unwrap(), expected);
         }
-        let miss = reg.redact("中文🚀/srv/miss/路径", false);
+        let miss = reg.redact("中文🚀/srv/miss/路径");
         assert!(matches!(miss, Cow::Borrowed(_)));
     }
 }

@@ -292,7 +292,12 @@ fn redact_with_filter(
     let mut cow = if text.contains(['/', '\\'])
         && let Some(paths) = PRIVATE_PATHS.get()
     {
-        paths.read().expect("private paths").redact(text, json)
+        let paths = paths.read().expect("private paths");
+        if json {
+            paths.redact_record(text)
+        } else {
+            paths.redact(text)
+        }
     } else {
         std::borrow::Cow::Borrowed(text)
     };
@@ -1571,8 +1576,16 @@ mod tests {
         add_private_path(Path::new(&quoted));
         sink.write(&record(1, Level::Info, Source::Node, &stem));
         sink.write(&record(2, Level::Info, Source::Node, &quoted));
+        let escaped = serde_json::to_string(&quoted).unwrap();
+        let mut debug = record(3, Level::Info, Source::Node, &escaped);
+        debug.fields.insert("nested".into(), json!([escaped]));
+        sink.write(&debug);
+        let lines = fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(lines.matches("[local-path]").count(), 3);
         let back = read(&dir, &Filter::default()).unwrap();
-        assert_eq!(back.len(), 2);
+        assert_eq!(back.len(), 3);
+        assert_eq!(back[2].message, r#""[local-path]""#);
+        assert_eq!(back[2].fields["nested"], json!([r#""[local-path]""#]));
         assert_eq!(back[0].message, stem);
         assert_eq!(back[1].message, "[local-path]");
         sink.close(&dir).unwrap();
