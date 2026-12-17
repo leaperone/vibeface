@@ -80,10 +80,10 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
   const botNames = new Map(shared.bots.map((item) => [item.conversation_id, item]))
   const incoming = data.messages.filter((message) => message.role === 'bot' && message.sender)
   return <>
-    <Card className="gap-3"><Text role="heading" className="font-medium">本轮来源和补充归属</Text><Text className="text-sm text-muted">当前范围为 {bot.name} 的主聊天。任务、频道与例行任务使用各自的执行上下文。</Text><Text className="text-sm text-muted">已同步的消息和持久记忆，只有进入本轮来源记录才显示为引用。</Text>{!connected || remote?.reachable === false ? <Text role="status" className="text-sm text-warning">目标状态未知，显示最近的上下文记录。</Text> : null}{context ? <ScopeSources context={context} /> : <Text className="text-sm text-muted">本轮编译与省略记录尚未提供。</Text>}{shared.pendingMessages.filter((item) => item.target.kind === 'bot_main' && item.target.bot_id === bot.bot_id).map((item) => <View key={item.message_id} className="gap-2"><Text numberOfLines={2} className="text-sm">{item.text}</Text><InputStatus pending={item} /></View>)}{jobs.filter((job) => job.receipt).map((job) => <Text key={job.trigger} className="text-sm text-muted">{steeringSupplementReceiptLine({ id: job.message_id ?? job.trigger, actualTurnId: job.receipt?.actual_turn_id })}</Text>)}</Card>
+    <Card className="gap-3"><Text role="heading" className="font-medium">{contextCopy.roundSources}</Text><Text className="text-sm text-muted">{contextCopy.roundScope(bot.name)}</Text><Text className="text-sm text-muted">{contextCopy.syncedCiteNote}</Text>{!connected || remote?.reachable === false ? <Text role="status" className="text-sm text-warning">{contextCopy.unknownTarget}</Text> : null}{context ? <ScopeSources context={context} /> : <Text className="text-sm text-muted">{contextCopy.compileMissing}</Text>}{shared.pendingMessages.filter((item) => item.target.kind === 'bot_main' && item.target.bot_id === bot.bot_id).map((item) => <View key={item.message_id} className="gap-2"><Text numberOfLines={2} className="text-sm">{item.text}</Text><InputStatus pending={item} /></View>)}{jobs.filter((job) => job.receipt).map((job) => <Text key={job.trigger} className="text-sm text-muted">{steeringSupplementReceiptLine({ id: job.message_id ?? job.trigger, actualTurnId: job.receipt?.actual_turn_id })}</Text>)}</Card>
     <SettingsGroup title={contextCopy.botIdentity}>
       <SettingsRow icon={Bot} label={bot.name} description="共享聊天身份" href={`/b/${bot.bot_id}`} />
-      <SettingsRow icon={Laptop} label="负责设备" description={reach}><Text className="max-w-[50%] text-muted">{owner ? nodeName(owner, { nodes }) : '归属未知'}</Text></SettingsRow>
+      <SettingsRow icon={Laptop} label={contextCopy.responsibleDevice} description={reach}><Text className="max-w-[50%] text-muted">{owner ? nodeName(owner, { nodes }) : '归属未知'}</Text></SettingsRow>
       <SettingsRow icon={MessagesSquare} label={contextCopy.nativeSession} description={`${nativeStatus.label}。${nativeStatus.detail}`} />
     </SettingsGroup>
     <SettingsGroup title="本轮上下文">
@@ -94,8 +94,8 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
         {context.invalidation_reason ? <Text>{contextInvalidation(context.invalidation_reason)}，本代次使用新的上下文。</Text> : null}
         <Text>{sessionConfigCarryoverCopy(Boolean(context.session_status?.pending_generation))}</Text>
         <Text className="text-sm text-muted">本轮编译时因预算省略的数量。内容仍在共享记录，可按需读取。</Text>
-        {Object.entries(context.coverage).map(([key, count]) => typeof count === 'number' ? <Text key={key} className="text-sm">{contextCoverageLabels[key] ?? '其他内容'} · {count}</Text> : null)}
-        {Object.entries(context.coverage.bot_indexes_omitted).map(([key, count]) => <Text key={`index:${key}`} className="text-sm">{contextIndexLabels[key] ?? '其他索引'} · {count}</Text>)}
+        {Object.entries(context.coverage).map(([key, count]) => typeof count === 'number' ? <Text key={key} className="text-sm">{contextCoverageLabels[key] ?? contextCopy.otherContent} · {count}</Text> : null)}
+        {Object.entries(context.coverage.bot_indexes_omitted).map(([key, count]) => <Text key={`index:${key}`} className="text-sm">{contextIndexLabels[key] ?? contextCopy.otherIndex} · {count}</Text>)}
         <Text className="text-sm">稳定内容 {context.stable_bytes} 字节 · 本轮内容 {context.dynamic_bytes} 字节</Text>
         <Text selectable className="font-mono text-sm">稳定指纹 {context.stable_fingerprint}</Text><Text selectable className="font-mono text-sm">本轮指纹 {context.dynamic_fingerprint}</Text>
       </Fold> : null}
@@ -113,7 +113,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
       <View className="p-4"><MemorySummary key={bot.conversation_id} settings={data.bot_settings} context={context} memory={shared} /></View>
       <Fold label={`定时任务 · ${data.bot_settings.schedules.length}`}>{data.bot_settings.schedules.length ? data.bot_settings.schedules.map((schedule) => <View key={schedule.schedule_id} className="gap-1"><Text className="font-medium">{schedule.name} · {schedule.enabled ? '启用' : '已暂停'}</Text><Text className="text-sm text-muted">{scheduleFrequency(schedule)}{scheduleNextRunSuffix(schedule.next_run_at_ms)}</Text><Text selectable>{schedule.prompt}</Text></View>) : <Text className="text-muted">当前记录没有待执行定时任务</Text>}</Fold>
     </SettingsGroup>
-    <SettingsGroup title="问题和检查">
+    <SettingsGroup title={contextCopy.questionsAndChecks}>
       {data.questions.length ? data.questions.map((question) => <SettingsRow key={question.question_id} icon={CircleHelp} label={question.text} description={awaitsAnswer(question, shared.answered) ? '等待回答' : question.closed ? '已失效' : '已回答'} href={`/b/${bot.bot_id}`} />) : <SettingsRow icon={CircleHelp} label="当前记录没有问题" />}
       {data.checks.map((check) => {
         const target = botNames.get(check.conversation_id)
@@ -123,12 +123,12 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
     <SettingsGroup title={collaborationCopy.externalSessions}>
       {data.sessions.length ? data.sessions.map((session) => <View key={`${session.node}:${session.session_id}`} className="gap-2 p-4">
         <SettingsRow icon={providerIcons[session.agent]} label={providerNames[session.agent]} description={`${session.muted ? '已静音' : '关注中'} · ${!connected ? '设备可达性未知' : externalSessionLabels[externalSessionStatus(session, nodes)]}`} />
-        <Text className="text-sm text-muted">{nodeName(session.node, { nodes })} · {session.cwd || '未记录项目'} · {formatWhen(session.created_at_ms)}</Text>
+        <Text className="text-sm text-muted">{nodeName(session.node, { nodes })} · {session.cwd || collaborationCopy.unrecordedProject} · {formatWhen(session.created_at_ms)}</Text>
         {session.summary ? <Text selectable>{session.summary}</Text> : null}
         <Details label="归属记录详情"><Text selectable className="font-mono text-sm">{session.session_id}</Text><Text className="text-sm text-muted">这是外部会话的归属记录。设备可达不代表会话仍在运行，也不提供 Bot 自身会话的恢复状态。</Text></Details>
       </View>) : <SettingsRow icon={MessagesSquare} label="尚无外部会话归属记录" description="Bot 自身运行不会自动建立这类外部记录。" />}
     </SettingsGroup>
-    <SettingsGroup title="后台工作">
+    <SettingsGroup title={contextCopy.backgroundWork}>
       <SettingsRow icon={CalendarClock} label={scheduler ? remote?.reachable === false || !connected ? '后台工作状态未知' : open.length ? openBackgroundWorkLabel(open.length) : '当前记录没有未结束的后台工作' : contextCopy.backgroundWorkUnprovided} description="显示最近状态，不代表实际执行顺序。其他设备可能只显示近期部分记录。" />
       {open.map((job) => <JobObservation key={job.trigger} job={job} unknown={!connected || remote?.reachable === false} />)}
       {history.length ? <Fold label={collaborationCopy.backgroundHistory(history.length)}>{history.map((job) => <JobObservation key={job.trigger} job={job} unknown={false} />)}</Fold> : null}
@@ -157,5 +157,5 @@ function JobObservation({ job, unknown }: { job: ManagerJob; unknown: boolean })
 }
 
 function MessageRecord({ icon, label, text, time, bot, sent }: { icon: LucideIcon; label: string; text: string; time: number; bot?: BotRecord; sent?: boolean }) {
-  return <View className="gap-2 p-4"><SettingsRow icon={icon} label={label} description={formatWhen(time)} href={bot ? `/b/${bot.bot_id}` : undefined} /><Text selectable>{text}</Text>{sent ? <Text className="text-sm text-muted">这里只记录了发出的消息，对方是否收到或回复尚不清楚。</Text> : null}</View>
+  return <View className="gap-2 p-4"><SettingsRow icon={icon} label={label} description={formatWhen(time)} href={bot ? `/b/${bot.bot_id}` : undefined} /><Text selectable>{text}</Text>{sent ? <Text className="text-sm text-muted">{collaborationCopy.sentOnly}</Text> : null}</View>
 }

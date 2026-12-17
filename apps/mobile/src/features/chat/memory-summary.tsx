@@ -30,19 +30,19 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
   }
   return <View className="gap-3">
     <Text className="text-sm text-muted">已保存 {settings.memory.length} · 待提交 {settings.memory_staged_count ?? '未提供'} · 提交冲突 {settings.memory_conflicts?.length ?? '未提供'} · 本轮省略 {context?.coverage.memory_omitted ?? '未提供'}</Text>
-    <Text className="text-sm text-muted">待提交和提交冲突来自负责设备最近的观察。Bot 待提交记忆只在本轮成功后保存。由你维护的记忆始终受保护。省略的记忆仍可按需读取。</Text>
+    <Text className="text-sm text-muted">{memoryControlCopy.ownerObservation}</Text>
     <Button variant="secondary" className="self-start" disabled={!memory.writable || busy !== null || draft !== null} onPress={() => start()}><Text>新增记忆</Text></Button>
     {draft ? <View className="gap-3 rounded-panel border border-border p-3">
       <Text className="text-sm font-medium">记忆内容</Text>
       <Input accessibilityLabel="记忆内容" multiline textAlignVertical="top" className="min-h-24" value={draft.text} editable={busy === null} onChangeText={(text) => setDraft({ ...draft, text })} />
-      <Text className="text-sm text-muted">最多 500 个字符。保存后由你维护，Bot 不会自动覆盖或恢复已删除的记忆。</Text>
+      <Text className="text-sm text-muted">{memoryControlCopy.editLimit}</Text>
       {draft.result && !memorySaved(draft.result) ? <View className="gap-2"><Text accessibilityLiveRegion="polite" className="text-sm">{draft.result.current?.text ?? memoryMissingCopy}</Text><Button variant="secondary" className="self-start" disabled={busy !== null} onPress={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); setConfirmDelete(false); clear(); setNotice('') }}><Text>{memoryContinueFromCurrent}</Text></Button></View> : null}
       <View className="flex-row flex-wrap gap-2">
         <Button disabled={!memory.writable || busy !== null || !draft.text.trim()} onPress={() => save(draft.text)}><Text>{busy ? memoryControlCopy.resolving : memoryControlCopy.save}</Text></Button>
         {draft.base.version !== null ? <Button variant="secondary" disabled={!memory.writable || busy !== null} onPress={() => setConfirmDelete(true)}><Text>删除记忆</Text></Button> : null}
         <Button variant="ghost" disabled={busy !== null} onPress={() => { setDraft(null); setConfirmDelete(false); clear() }}><Text>取消编辑</Text></Button>
       </View>
-      {confirmDelete ? <View className="gap-2"><Text className="text-sm">删除后 Bot 不会自动恢复这条记忆。</Text><View className="flex-row flex-wrap gap-2"><Button variant="danger" disabled={!memory.writable || busy !== null} onPress={() => save(null)}><Text>确认删除记忆</Text></Button><Button variant="ghost" disabled={busy !== null} onPress={() => setConfirmDelete(false)}><Text>保留记忆</Text></Button></View></View> : null}
+      {confirmDelete ? <View className="gap-2"><Text className="text-sm">{memoryControlCopy.deleteWarning}</Text><View className="flex-row flex-wrap gap-2"><Button variant="danger" disabled={!memory.writable || busy !== null} onPress={() => save(null)}><Text>{memoryControlCopy.confirmDelete}</Text></Button><Button variant="ghost" disabled={busy !== null} onPress={() => setConfirmDelete(false)}><Text>{memoryControlCopy.keep}</Text></Button></View></View> : null}
     </View> : null}
     <ErrorText error={error ? `${error} 草稿已保留，重试会先查明原操作结果。` : ''} />
     {notice ? <Text accessibilityLiveRegion="polite" className="text-sm">{notice}</Text> : null}
@@ -50,15 +50,15 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
       {settings.memory.length ? settings.memory.map((entry) => <View key={entry.memory_id} className="gap-2">
         <Text selectable>{entry.text}</Text>
         <Text className="text-sm text-muted">{memoryEntryMetaLine(entry.metadata)}</Text>
-        <Details label="记忆版本"><Text selectable className="font-mono text-sm">数据版本 {entry.metadata.epoch} · 维护版本 {entry.metadata.control_revision} · {entry.metadata.revision}</Text><Text selectable className="font-mono text-sm">来源事件 {entry.metadata.source_event_hash}</Text></Details>
+        <Details label={memoryControlCopy.versionLabel}><Text selectable className="font-mono text-sm">数据版本 {entry.metadata.epoch} · 维护版本 {entry.metadata.control_revision} · {entry.metadata.revision}</Text><Text selectable className="font-mono text-sm">来源事件 {entry.metadata.source_event_hash}</Text></Details>
         <Button variant="secondary" className="self-start" disabled={!memory.writable || busy !== null || draft !== null} onPress={() => start(entry)}><Text>{entry.metadata.user_controlled ? memoryControlCopy.edit : memoryControlCopy.takeOver}</Text></Button>
       </View>) : <Text className="text-muted">当前记录没有已保存记忆</Text>}
     </Details>
     {settings.memory_conflicts?.length ? <Details label={memoryConflictCountLabel(settings.memory_conflicts.length)}>{settings.memory_conflicts.map((conflict) => <View key={conflict.history_id} className="gap-1"><Text>{memoryConflictLabel(conflict.reason)}</Text><Text selectable className="font-mono text-sm">{memoryConflictEpochLine(conflict)}</Text><Text selectable className="font-mono text-sm">{memoryConflictRevisionLine(conflict)}</Text></View>)}</Details> : null}
     <Details label={memorySyncConflictCountLabel(settings.memory_sync_conflicts.items.length, settings.memory_sync_conflicts.has_more)}>
-      <Text className="text-sm text-muted">同步冲突记录共享历史中的其他分支，不代表未保存草稿或本轮待办。</Text>
-      {settings.memory_sync_conflicts.items.length ? settings.memory_sync_conflicts.items.map((conflict) => <View key={`${conflict.memory_id}:${conflict.losing_revision}`} className="gap-1"><Text>{memorySyncConflictLabel(conflict.reason)}</Text><Text selectable className="font-mono text-sm">记忆 {conflict.memory_id}</Text><Text selectable className="font-mono text-sm">当前 {conflict.winning_revision} · 其他分支 {conflict.losing_revision}</Text></View>) : <Text className="text-sm text-muted">当前入口未发现同步冲突</Text>}
-      {settings.memory_sync_conflicts.has_more ? <Text className="text-sm text-muted">仅显示前 50 项同步冲突</Text> : null}
+      <Text className="text-sm text-muted">{memoryControlCopy.syncConflictNote}</Text>
+      {settings.memory_sync_conflicts.items.length ? settings.memory_sync_conflicts.items.map((conflict) => <View key={`${conflict.memory_id}:${conflict.losing_revision}`} className="gap-1"><Text>{memorySyncConflictLabel(conflict.reason)}</Text><Text selectable className="font-mono text-sm">记忆 {conflict.memory_id}</Text><Text selectable className="font-mono text-sm">当前 {conflict.winning_revision} · 其他分支 {conflict.losing_revision}</Text></View>) : <Text className="text-sm text-muted">{memoryControlCopy.noSyncConflicts}</Text>}
+      {settings.memory_sync_conflicts.has_more ? <Text className="text-sm text-muted">{memoryControlCopy.syncConflictCap}</Text> : null}
     </Details>
   </View>
 }

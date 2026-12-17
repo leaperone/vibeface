@@ -513,7 +513,7 @@ export default function ChatScreen() {
         {scrollButton.id === id && scrollButton.visible ? <View pointerEvents="box-none" className={ios ? 'absolute -top-13 w-full max-w-3xl self-center items-end px-4' : 'absolute -top-14 w-full max-w-3xl self-center items-end px-4'}>
           <Button variant="secondary" iconOnly className="rounded-pill bg-surface" accessibilityLabel="回到底部" onPress={toLatest}><Icon as={ArrowDown} /></Button>
         </View> : null}
-        {location.kind !== 'found' ? <View className="bg-background"><View role="status" className="w-full max-w-3xl gap-2 self-center px-4 py-2"><Text className="text-sm text-muted">{location.text}</Text>{location.kind === 'failed' ? <Button variant="secondary" onPress={location.retry}><Text>重新定位原记录</Text></Button> : null}</View></View> : null}
+        {location.kind !== 'found' ? <View className="bg-background"><View role="status" className="w-full max-w-3xl gap-2 self-center px-4 py-2"><Text className="text-sm text-muted">{location.text}</Text>{location.kind === 'failed' ? <Button variant="secondary" onPress={location.retry}><Text>{conversationCopy.relocateRecord}</Text></Button> : null}</View></View> : null}
         <DraftComposer draft={draft} attachmentScope={JSON.stringify([workspace.networkId, id, inputTargetKey(inputTarget)])}
           sendMode={workspace.mainSendMode ?? (chat ? { kind: 'full' } : { kind: 'blocked', reason: '尚未完成首读' })} targetKind={inputTarget.kind}
           blocked={blocked} sending={sendingScope === draftScopeKey} onSend={send} onStop={live?.writable && (inputTarget.kind === 'bot_main' ? chat?.stoppable : targetBusy) ? () => void live.stopInputTarget({ target: targetOption.target }).catch((cause) => setSendError(messageOf(cause))) : undefined}
@@ -541,10 +541,10 @@ function RoutineRecord({ workspace, botId, conversationId, trigger, notification
   const record = useNotificationRecord({ workspace, conversationId, target: { kind: 'routine', bot_id: botId, trigger }, notificationId })
   const bot = workspace?.bots.find((bot) => bot.bot_id === botId)
   const state = routineState(workspace?.data ?? null, trigger, Boolean(workspace?.connectionOnline && workspace.dataOrigin === 'network'))
-  return <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-3 p-4 pb-32" accessibilityLabel="原例行记录">
+  return <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-3 p-4 pb-32" accessibilityLabel={conversationCopy.routineRecord}>
     <Text role="heading" className="text-sm font-medium">{scheduleName(trigger, workspace?.data?.bot_settings, workspace?.data?.changes)}</Text>
-    {state ? <Text role="status" className="text-sm text-muted">{state} · 原例行执行记录</Text> : null}
+    {state ? <Text role="status" className="text-sm text-muted">{state} · {conversationCopy.routineExecution}</Text> : null}
     {record.kind === 'record' ? record.content.kind === 'question' ? <QuestionCard question={record.content.question} /> : bot ? <Message message={record.content.message} bot={bot} offline={!workspace?.connectionOnline} attachmentScope={attachmentScope} readAttachment={readAttachment} /> : null : <Text role="status" className="text-sm text-muted">{!notificationId && state ? conversationCopy.unreadRoundResult : record.text}</Text>}
-    {record.kind === 'failed' ? <Button variant="secondary" onPress={record.retry}><Text>重新读取原记录</Text></Button> : null}
+    {record.kind === 'failed' ? <Button variant="secondary" onPress={record.retry}><Text>{conversationCopy.rereadRecord}</Text></Button> : null}
   </ScrollView>
 }

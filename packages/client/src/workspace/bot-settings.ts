@@ -33,6 +33,11 @@ export const botCopy = {
   resumeSchedule: "恢复后续执行",
   rewriteInstructions: (instructions: string) => `请把这个 Bot 的职责与合作约定改为：\n\n${instructions}`,
   saveInstructions: (instructions: string) => `请把下面内容保存为这个 Bot 的职责与合作约定：\n\n${instructions}`,
+  outreach: "主动联系",
+  changeLook: "换长相",
+  runDevice: "运行设备",
+  quietContact: "仅变化时联系",
+  cachedScheduleNote: "当前显示上次保存的约定和时间。连接后可查看最新内容。",
 }
 
 /** An unconfirmed create keeps its fields; retrying sends them unchanged under the same ids. */

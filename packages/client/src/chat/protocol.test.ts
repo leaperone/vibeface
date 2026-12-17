@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { awaitsDevice, botReach, botCanSend, botReachCopy, canRetryJob, copyMessageId, inputEventBody, inputTargetKey, inputTaskCommand, inputIntentLabel, inputIntents, runtimeLabel, canSend, composerHint, isQueuedReceipt, isSubmitKey, prepareSend, starterExamples, promptIntent, quoteBarLabel, quoteMissing, quotePreview, replyStatusLabel, retryText, reachDevice, speakerName } from './protocol.ts'
+import { awaitsDevice, botReach, botCanSend, botReachCopy, canRetryJob, copyMessageId, inputEventBody, inputTargetKey, inputTaskCommand, inputIntentLabel, inputIntents, runtimeLabel, canSend, composerHint, isQueuedReceipt, isSubmitKey, prepareSend, starterExamples, promptIntent, quoteBarLabel, quoteCancelLabel, quoteMissing, quotePreview, replyStatusLabel, retryText, reachDevice, speakerName } from './protocol.ts'
 import type { ManagerJob, TurnRuntime } from '../workspace/types.ts'
 import { parseInputReceipt, parseMessageRequest, parseNodes, parsePendingMessage, parseTurnRuntime, parseWorkspaceCommand, parseWorkspaceCommandNotSaved, parseWorkspaceHistory, parseWorkspaceState, record } from '../workspace/model.ts'
 import { enqueue, type OutboxItem, type OutboxRecord } from '../lib/outbox.ts'
@@ -282,6 +282,8 @@ test('a quote names this person, another bot, or the conversation bot, and says 
   assert.equal(quoteMissing, '原消息不在已加载的记录里')
   assert.equal(copyMessageId, '复制消息 ID')
   assert.equal(quoteBarLabel('你'), '引用 你 的消息')
+  assert.equal(quoteCancelLabel, '取消引用')
+  assert.notEqual(quoteCancelLabel, quoteBarLabel('你'))
 })
 
 test('untyped message, queued input and history boundaries require explicit report_results booleans', () => {

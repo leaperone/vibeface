@@ -160,6 +160,24 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.equal(waitingCopy.tokenName, '授权码名称')
   assert.equal(waitingCopy.unnamedToken, '未命名')
   assert.equal(recoveryCopy.restoreTitle, '用恢复文件找回')
+  assert.equal(addDeviceCopy.regenerateLink, '重新生成链接')
+  assert.equal(joinCopy.rejected.includes('重新生成链接'), true)
+  assert.notEqual(addDeviceCopy.regenerateLink, joinCopy.rejected)
+  assert.equal(deviceCopy.unnamed(0), '设备 1')
+  assert.equal(deviceCopy.ai.inheritLocal, '沿用本机')
+  assert.equal(deviceCopy.ai.effortAuto, '思考深度：自动')
+  assert.notEqual(deviceCopy.ai.effortAuto, deviceCopy.ai.effortLabel)
+  assert.equal(deviceCopy.ai.noToolsHint, '未检测到 AI 工具，装好后点下方「检测」。')
+  assert.equal(deviceCopy.ai.noToolsInstalled, '未检测到已安装的 AI 工具。')
+  assert.notEqual(deviceCopy.ai.noToolsInstalled, deviceCopy.ai.noToolsHint)
+  assert.equal(deviceCopy.ai.cursorCliLogin, 'Cursor 使用本机 CLI 订阅登录。')
+  assert.equal(deviceCopy.ai.systemVarsInactive, '用已在运行的 Codex 时，这些变量不生效。')
+  assert.equal(deviceCopy.ai.disableAi, '停用 AI')
+  assert.notEqual(deviceCopy.ai.disableAi, deviceCopy.ai.disableLabel)
+  assert.equal(deviceCopy.ai.conversationAi, '对话 AI')
+  assert.notEqual(deviceCopy.ai.conversationAi, deviceCopy.ai.coordinatorTitle)
+  assert.equal(deviceCopy.ai.currentPrimary, '当前主力')
+  assert.notEqual(deviceCopy.ai.currentPrimary, deviceCopy.ai.simpleTitle)
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -264,6 +282,17 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/identity/connection-screen.tsx', 'apps/app/src/features/identity/recovery-controls.tsx', 'apps/mobile/app/join.tsx'], rule: 'restore title comes from recoveryCopy.restoreTitle', pattern: /['"]用恢复文件找回['"]/ },
     { files: ['apps/app/src/features/identity/connection-screen.tsx', 'apps/mobile/app/join.tsx'], rule: 'rejoin title comes from joinCopy.rejoinTitle', pattern: /['"]需要重新加入['"]/ },
     { files: ['apps/app/src/features/workspace/workspace-shell.tsx', 'apps/mobile/src/components/connection-pill.tsx'], rule: 'connection capsule labels come from connectionCapsuleLabels', pattern: /['"]恢复连接中['"]|['"]经转发['"]|['"]局域网直连['"]/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'work leftover copy comes from workCopy', pattern: /来源：共享历史中的工作记录|重新读取工作|执行设备尚未提供这个任务的协调回合观察|这里显示 Bot 的准备和排队情况/ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'bot leftover copy comes from botCopy', pattern: /['"]主动联系['"]|['"]仅变化时联系['"]|当前显示上次保存的约定和时间/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'context leftover copy comes from contextCopy', pattern: /['"]本轮来源和补充归属['"]|已同步的消息和持久记忆，只有进入本轮来源记录|目标状态未知，显示最近的上下文记录|本轮编译与省略记录尚未提供/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory leftover copy comes from memoryControlCopy', pattern: /待提交和提交冲突来自负责设备最近的观察|最多 500 个字符。保存后由你维护|删除后 Bot 不会自动恢复这条记忆|当前入口未发现同步冲突|仅显示前 50 项同步冲突/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'routine leftover copy comes from conversationCopy', pattern: /['"]原例行记录['"]|['"]重新定位原记录['"]|['"]重新读取原记录['"]/ },
+    { files: ['apps/app/src/features/chat/elements/quote.tsx', 'apps/mobile/src/features/chat/quote.tsx'], rule: 'quote cancel copy comes from quoteCancelLabel', pattern: /['"]取消引用['"]/ },
+    { files: ['apps/app/src/features/devices/add-device.tsx', 'apps/mobile/app/add-device.tsx'], rule: 'regenerate-link copy comes from addDeviceCopy.regenerateLink', pattern: /['"]重新生成链接['"]/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'AI leftover copy comes from deviceCopy.ai', pattern: /未检测到 AI 工具，装好后点下方|未检测到已安装的 AI 工具|Cursor 使用本机 CLI 订阅登录|用已在运行的 Codex 时，这些变量不生效|['"]思考深度：自动['"]|['"]沿用本机['"]/ },
+    { files: ['apps/app/src/features/workspace/collaboration-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'sent-only copy comes from collaborationCopy.sentOnly', pattern: /这里只记录了发出的消息，对方是否收到或回复尚不清楚/ },
+    { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'unnamed device copy comes from deviceCopy.unnamed', pattern: /设备 \$\{index \+ 1\}/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'AI picker leftover copy comes from deviceCopy.ai', pattern: /['"]对话 AI['"]|['"]当前主力['"]|['"]停用 AI['"]/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

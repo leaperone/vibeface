@@ -167,7 +167,7 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
     </header>
     {!work ? <div className="grid gap-3 p-4"><EmptyState icon={ListChecks} title={!bot ? botCopy.notFound : !workspace.connectionOnline ? workCopy.offlineUnknown : readFailure ? '未能读取这个工作' : workCopy.reading} /><InlineError error={readFailure} />{bot ? <Button type="button" variant="secondary" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取</Button> : null}</div> : <div className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto p-4">
       {bot ? <Link to="/b/$botId" params={{ botId }} className="flex min-h-11 w-fit items-center gap-1.5 rounded-control text-sm font-medium underline-offset-4 hover:underline"><Bot aria-hidden="true" className="size-4" /><span className="sr-only">所属 Bot </span>{bot.name}</Link> : null}
-      <div className="grid gap-1"><p className="text-sm text-secondary">来源：共享历史中的工作记录。完整执行历史未提供。</p><Button type="button" variant="ghost" size="sm" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>重新读取工作</Button></div>
+      <div className="grid gap-1"><p className="text-sm text-secondary">{workCopy.historySource}</p><Button type="button" variant="ghost" size="sm" className="justify-self-start" disabled={!workspace.connectionOnline} onClick={() => setRetry((value) => value + 1)}>{workCopy.reread}</Button></div>
       {recordsNotice ? <p role="status" className="text-sm text-warning">{recordsNotice}</p> : null}
       <InlineError error={readFailure} action={{ label: '重新读取', onClick: () => setRetry((value) => value + 1) }} />
       {device || work.cwd || agent ? <p className="flex min-w-0 items-center gap-x-3 text-sm text-secondary">
@@ -190,12 +190,12 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
           </div>
         </Details>
       </section> : null}
-      {work.kind === 'task' ? <Details label="协调回合">
+      {work.kind === 'task' ? <Details label={workCopy.coordinationRound}>
         {coordination ? <>
           <p>{!workspace.connectionOnline || workspace.nodes.find((node) => node.device_id === device)?.online === false ? workCopy.unknownRecent : schedulerStatus(coordination.state).label}{coordination.lane ? ` · ${agentLaneLabels[coordination.lane]}` : ''}</p>
           {coordination.hold_reason ? <p>{queueHoldLabels[coordination.hold_reason]}</p> : null}
-        </> : <p>执行设备尚未提供这个任务的协调回合观察。</p>}
-        <p className="text-sm text-secondary">这里显示 Bot 的准备和排队情况，任务结果仍以上面的共享记录为准。</p>
+        </> : <p>{workCopy.missingCoordination}</p>}
+        <p className="text-sm text-secondary">{workCopy.queueNote}</p>
       </Details> : null}
       {plan ? <Details label={workCopy.planSummary(plan.length)} open={taskActive(state)}><SummarySteps steps={plan} /></Details> : null}
       {taskActive(state) && (progressText || !plan && work.summary) ? <Details label="详细进展"><p className="max-h-[50dvh] overflow-auto whitespace-pre-wrap break-words text-sm">{progressText || work.summary || ""}</p></Details> : null}
@@ -238,10 +238,10 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
       </div> : null}
       <Details>
         {asked.folded ? <DetailRow label={workCopy.originalPromptLabel} value={<span className="whitespace-pre-wrap break-words">{work.prompt}</span>} /> : null}
-        {failed && work.result_text ? <DetailRow label="已有输出" value={<span className="whitespace-pre-wrap break-words">{work.result_text}</span>} /> : null}
-        {work.failure_reason && (check || rawError(work.failure_reason)) ? <DetailRow label={check ? "说明" : "原始错误"} value={<span className="break-words">{work.failure_reason}</span>} /> : null}
+        {failed && work.result_text ? <DetailRow label={workCopy.existingOutput} value={<span className="whitespace-pre-wrap break-words">{work.result_text}</span>} /> : null}
+        {work.failure_reason && (check || rawError(work.failure_reason)) ? <DetailRow label={check ? "说明" : workCopy.originalError} value={<span className="break-words">{work.failure_reason}</span>} /> : null}
         {work.cwd ? <DetailRow label="文件夹" value={work.cwd} mono /> : null}
-        <CopyDiagnostics label="复制编号" lines={[["任务编号", work.work_id], ["设备编号", device]]} />
+        <CopyDiagnostics label="复制编号" lines={[[workCopy.taskId, work.work_id], ["设备编号", device]]} />
       </Details>
       {workspace.pendingMessages.filter((item) => item.target.kind === 'work' && item.target.work_id === workId).map((item) => <WorkspaceInputStatus key={item.message_id} pending={item} />)}
     </div>}

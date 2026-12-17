@@ -130,8 +130,8 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
   return <KeyboardAwareScrollView ref={scroll} keyboardShouldPersistTaps="handled" bottomOffset={16} contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
     <Stack.Screen options={{ title: work.title || '任务' }} />
     <Button variant="ghost" className="self-start" accessibilityLabel={`打开所属 Bot ${bot.name}`} onPress={() => router.push(`/b/${bot.bot_id}`)}><Icon as={Bot} /><Text>{bot.name}</Text></Button>
-    <Text className="text-sm text-muted">来源：共享历史中的工作记录。完整执行历史未提供。</Text>
-    <Button variant="ghost" className="self-start" disabled={!shared.connectionOnline} onPress={() => setRetry((value) => value + 1)}><Text>重新读取工作</Text></Button>
+    <Text className="text-sm text-muted">{workCopy.historySource}</Text>
+    <Button variant="ghost" className="self-start" disabled={!shared.connectionOnline} onPress={() => setRetry((value) => value + 1)}><Text>{workCopy.reread}</Text></Button>
     {recordsNotice ? <Text className="text-sm text-warning">{recordsNotice}</Text> : null}
     {readError ? <View className="gap-2"><Text className="text-danger">{readError}</Text><Button variant="secondary" className="self-start" onPress={() => setRetry((value) => value + 1)}><Text>重新读取</Text></Button></View> : null}
     <View className="gap-1">
@@ -154,12 +154,12 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
       <Text className="text-sm">{subagentUsageLabel(progress.usage)}</Text>
       {progress.tools.map(tool => <Text key={tool.tool_use_id} className="text-sm">{subagentToolLabels[tool.kind]} · {taskLabel(tool.status)}</Text>)}
     </View>)}</View></Details> : null}
-    {work.kind === 'task' ? <Details label="协调回合">
+    {work.kind === 'task' ? <Details label={workCopy.coordinationRound}>
       {coordination ? <>
         <Text>{!shared.connectionOnline || !shared.synced || shared.nodes.find((node) => node.device_id === device)?.online === false ? workCopy.unknownRecent : schedulerStatus(coordination.state).label}{coordination.lane ? ` · ${agentLaneLabels[coordination.lane]}` : ''}</Text>
         {coordination.hold_reason ? <Text>{queueHoldLabels[coordination.hold_reason]}</Text> : null}
-      </> : <Text>执行设备尚未提供这个任务的协调回合观察。</Text>}
-      <Text className="text-sm text-muted">这里显示 Bot 的准备和排队情况，任务结果仍以上面的共享记录为准。</Text>
+      </> : <Text>{workCopy.missingCoordination}</Text>}
+      <Text className="text-sm text-muted">{workCopy.queueNote}</Text>
     </Details> : null}
     {asked.summary ? <Section title="交代的事"><Text selectable>{asked.summary}</Text></Section> : null}
     {result && !active ? <Section title={!failed && (work.result_text || state === 'completed') ? '结果' : '原因'}><Text selectable className={cn(failed && 'text-danger')}>{result}</Text></Section> : null}
@@ -192,12 +192,12 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
       }}>{followUpLabel}</ActionButton> : null}
     <Details>
       {asked.folded ? <Detail label={workCopy.originalPromptLabel}>{work.prompt}</Detail> : null}
-      {failed && work.result_text ? <Detail label="已有输出">{work.result_text}</Detail> : null}
-      {work.failure_reason && rawError(work.failure_reason) ? <Detail label="原始错误">{work.failure_reason}</Detail> : null}
+      {failed && work.result_text ? <Detail label={workCopy.existingOutput}>{work.result_text}</Detail> : null}
+      {work.failure_reason && rawError(work.failure_reason) ? <Detail label={workCopy.originalError}>{work.failure_reason}</Detail> : null}
       {work.cwd ? <Detail label="文件夹" mono>{work.cwd}</Detail> : null}
       <View className="gap-0.5">
-        <Text className="text-sm text-muted">任务编号</Text>
-        <CopyableId value={work.work_id} label="任务编号" />
+        <Text className="text-sm text-muted">{workCopy.taskId}</Text>
+        <CopyableId value={work.work_id} label={workCopy.taskId} />
       </View>
     </Details>
     {shared.pendingMessages.filter((item) => item.target.kind === 'work' && item.target.work_id === workId).map((item) => <InputStatus key={item.message_id} pending={item} />)}

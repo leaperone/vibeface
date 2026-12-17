@@ -135,7 +135,7 @@ function SessionRows({ sessions, nodes, connected }: { sessions: SessionHandoff[
         const reach = connected ? externalSessionStatus(session, nodes) : "unknown"
         return <div key={`${session.node}:${session.session_id}`} className={cn("grid min-w-0 gap-1 rounded-control border border-dashed p-3", session.muted && "text-secondary")}>
           <div className="flex min-w-0 items-center gap-2"><span className="grid size-7 shrink-0 place-items-center rounded-control bg-surface-muted"><Icon aria-hidden="true" className="size-4" /></span><span className="min-w-0 flex-1 truncate font-medium">{providerNames[session.agent]}</span><StatusPill tone={session.muted ? "neutral" : "info"}>{session.muted ? "已静音" : "关注中"}</StatusPill><StatusPill tone={reach === "revoked" ? "danger" : reach === "offline" ? "warning" : "neutral"}>{externalSessionLabels[reach]}</StatusPill></div>
-          <p className="ps-9 text-sm text-secondary">{nodeName(session.node, { nodes })} · {session.cwd || "未记录项目"}</p>
+          <p className="ps-9 text-sm text-secondary">{nodeName(session.node, { nodes })} · {session.cwd || collaborationCopy.unrecordedProject}</p>
           {session.summary ? <p className="ps-9 line-clamp-3 whitespace-pre-wrap break-words text-sm text-secondary">{session.summary}</p> : null}
           <time className="ps-9 text-sm text-secondary" dateTime={new Date(session.created_at_ms).toISOString()}>{when(session.created_at_ms)}</time>
           <Details label="查看归属记录详情" className="ps-9"><DetailRow label="外部会话编号" value={session.session_id} mono /><p>这是外部会话归属记录。设备可达不代表会话仍在运行，也不能证明 Bot 自身原生会话可续接。</p></Details>
@@ -151,7 +151,7 @@ function SentMessage({ sent, botName, botId }: { sent: SentBotMessage; botName: 
     <div className="flex min-w-0 flex-wrap items-center gap-2"><Send aria-hidden="true" className="size-4 shrink-0 text-info" /><span className="min-w-0 flex-1 truncate font-medium">发给 {botName}</span><StatusPill tone="info">协作消息</StatusPill></div>
     <p className="line-clamp-4 whitespace-pre-wrap break-words text-sm">{sent.text}</p>
     <time className="text-sm text-secondary" dateTime={new Date(sent.created_at_ms).toISOString()}>{when(sent.created_at_ms)}</time>
-    <p className="text-sm text-secondary">这里只记录了发出的消息，对方是否收到或回复尚不清楚。</p>
+    <p className="text-sm text-secondary">{collaborationCopy.sentOnly}</p>
   </RecordBody></RecordPanel>
   return botId ? <Link to="/b/$botId" params={{ botId }} className="block rounded-panel outline-none  ">{body}</Link> : body
 }

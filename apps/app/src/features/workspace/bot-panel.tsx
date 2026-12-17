@@ -11,6 +11,7 @@ import { webPlatform } from '@/lib/platform'
 import { Link,useNavigate } from "@tanstack/react-router"
 import { useAvatarPick } from "@vibeface/client/avatar/use-avatar-pick.ts"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
+import { deviceCopy } from "@vibeface/client/identity/copy.ts"
 import { asProvider,messageOf } from "@vibeface/client/lib/node.ts"
 import { botCopy,botModelRows,folderLabels,formatWhen,projectChoices,projectKey,projectPlace,providerModelPreference,providerReasoningEffort,scheduleDetail,scheduleFrequency,scheduleNextRunCaption,scheduleNextRunPending,sortSchedules } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
@@ -70,7 +71,7 @@ export function BotPanelButton() {
   const ownerNode = workspace.nodes.find((node) => node.device_id === owner)
   // The pick on show belongs to one bot: switching bots drops it (useAvatarPick compares bot_id).
   const look = useAvatarPick(bot ?? { bot_id: "", avatar: null, avatar_version: null }, (version, avatar) => workspace.setBotAvatar(bot!.conversation_id, version, avatar),
-    (caught) => toast(messageOf(caught, "换长相"), { tone: "danger", cause: caught }))
+    (caught) => toast(messageOf(caught, botCopy.changeLook), { tone: "danger", cause: caught }))
   if (!bot) return null
   const deleteHint = botCopy.deleteHint(workspace.primary === bot.conversation_id ? workspace.bots.find((item) => item.successor)?.name ?? null : null)
   const shown = { bot_id: bot.bot_id, avatar: look.avatar }
@@ -96,7 +97,7 @@ export function BotPanelButton() {
   const deviceName = owner ? nodeName(owner, { nodes: workspace.nodes, directory }) : ""
   const mood = botMood(bot, workspace)
   const lookup = { nodes: workspace.nodes, directory }
-  const choices = projectChoices(workspace.nodes, (node, index) => nodeName(node.device_id, lookup, node.local ? "这台电脑" : `设备 ${index + 1}`))
+  const choices = projectChoices(workspace.nodes, (node, index) => nodeName(node.device_id, lookup, node.local ? "这台电脑" : deviceCopy.unnamed(index)))
   const projectNow = bot.project ? projectKey(bot.project) : ""
   const projectLabel = bot.project ? projectPlace(bot.project, owner, (id) => nodeName(id, lookup)) : "不选"
   const moveProject = (key: string) => void workspace.setBotProject(bot.conversation_id, choices.find((item) => item.key === key)?.project ?? null)
@@ -127,7 +128,7 @@ export function BotPanelButton() {
             <AvatarPicker botId={bot.bot_id} avatar={look.avatar} face={look.face} disabled={!workspace.writable} busy={look.pending} pick={look.pick} />
           </SettingsGroup>
           <SettingsGroup>
-            {owner ? <SettingsRow icon={Laptop} label="运行设备">
+            {owner ? <SettingsRow icon={Laptop} label={botCopy.runDevice}>
               {ownerNode && !ownerNode.online ? <span className="inline-flex items-center gap-1 text-warning"><WifiOff aria-hidden="true" className="size-4" />离线</span> : null}
               <span className="max-w-48 truncate" title={deviceName}>{deviceName}</span>
             </SettingsRow> : null}
@@ -154,14 +155,14 @@ export function BotPanelButton() {
             <p className="px-4 py-3 whitespace-pre-wrap [overflow-wrap:anywhere]">{bot.instructions.trim() || botCopy.noInstructions}</p>
             <div className="px-4 pb-3"><Button type="button" variant="secondary" size="sm" onClick={() => setRequest({ key: 'profile', text: botCopy.rewriteInstructions(bot.instructions) })}>{botCopy.adjustInstructions}</Button></div>
           </SettingsGroup>
-          <SettingsGroup title="主动联系">
+          <SettingsGroup title={botCopy.outreach}>
             <SettingsRow icon={Bell} label={contactCopy.notifyBot} description={contactCopy.scope}><Switch aria-label={contactCopy.notifyBotNamed(bot.name)} checked={!settings.mutedConversations.includes(bot.conversation_id)} disabled={!networkId} onCheckedChange={enabled => { try { const current = preferences.read(); preferences.write({ ...current, mutedConversations: enabled ? current.mutedConversations.filter(id => id !== bot.conversation_id) : [...current.mutedConversations, bot.conversation_id] }) } catch (cause) { toast(messageOf(cause), { tone: 'danger' }) } }} /></SettingsRow>
             {workspace.notificationButton.state !== 'on' ? <p className="px-4 pb-3 text-sm text-secondary">浏览器提醒尚未开启；解除静音不会申请系统权限。</p> : null}
           </SettingsGroup>
           {request ? <SettingsGroup title={botCopy.requestDraft}><div className="p-4"><BotRequestDraft key={`${workspace.generation}:${bot.conversation_id}:${request.key}`} bot={bot} initialText={request.text} onClose={() => setRequest(null)} /></div></SettingsGroup> : null}
           {rows.length ? <SettingsGroup title={`定时任务 · ${view.schedules.length}`}>
             <p className="px-4 pt-3 text-sm text-secondary">{contactCopy.pause}</p>
-            {!workspace.connectionOnline || workspace.dataOrigin === 'cache' ? <p role="status" className="px-4 text-sm text-secondary">当前显示上次保存的约定和时间。连接后可查看最新内容。</p> : null}
+            {!workspace.connectionOnline || workspace.dataOrigin === 'cache' ? <p role="status" className="px-4 text-sm text-secondary">{botCopy.cachedScheduleNote}</p> : null}
             {rows.map(({ schedule, deleted }, index) => {
               const once = schedule.every_minutes === undefined
               const detail = scheduleDetail(schedule)
@@ -188,7 +189,7 @@ export function BotPanelButton() {
                   <Button ref={returnFocus(schedule.schedule_id)} type="button" variant="ghost" size="md" aria-label="删除" title="删除" disabled={!workspace.writable} onClick={() => setConfirming(schedule.schedule_id)}>
                     <Trash2 aria-hidden="true" />
                   </Button>
-                  {!once ? <Button type="button" variant="ghost" size="sm" onClick={() => setRequest({ key: `schedule:${schedule.schedule_id}`, text: quietScheduleRequest(schedule) })}>仅变化时联系</Button> : null}
+                  {!once ? <Button type="button" variant="ghost" size="sm" onClick={() => setRequest({ key: `schedule:${schedule.schedule_id}`, text: quietScheduleRequest(schedule) })}>{botCopy.quietContact}</Button> : null}
                 </span>}
               </SettingsRow>
             })}

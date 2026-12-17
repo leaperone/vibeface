@@ -58,6 +58,16 @@ export const memoryControlCopy = {
   onDemand: '按需读取',
   edit: '编辑记忆',
   takeOver: '编辑并接管',
+  ownerObservation: '待提交和提交冲突来自负责设备最近的观察。Bot 待提交记忆只在本轮成功后保存。由你维护的记忆始终受保护。省略的记忆仍可按需读取。',
+  /** Memory editor limit. Do not merge into `memoryPreferenceCopy.note`. */
+  editLimit: '最多 500 个字符。保存后由你维护，Bot 不会自动覆盖或恢复已删除的记忆。',
+  deleteWarning: '删除后 Bot 不会自动恢复这条记忆。',
+  confirmDelete: '确认删除记忆',
+  keep: '保留记忆',
+  syncConflictNote: '同步冲突记录共享历史中的其他分支，不代表未保存草稿或本轮待办。',
+  noSyncConflicts: '当前入口未发现同步冲突',
+  syncConflictCap: '仅显示前 50 项同步冲突',
+  versionLabel: '记忆版本',
 } as const
 /** Preference-card copy. Do not merge `save` into `memoryControlCopy.save`, or `missing` into `memoryMissingCopy`. */
 const memoryPreferenceMissing = '已删除或尚无记录'
@@ -96,11 +106,24 @@ export const contextCopy = {
   roundDetails: '本轮上下文详情',
   backgroundWorkUnprovided: '后台工作状态未提供',
   botIdentity: 'Bot 身份',
+  roundSources: '本轮来源和补充归属',
+  roundScope: (name: string) => `当前范围为 ${name} 的主聊天。任务、频道与例行任务使用各自的执行上下文。`,
+  syncedCiteNote: '已同步的消息和持久记忆，只有进入本轮来源记录才显示为引用。',
+  unknownTarget: '目标状态未知，显示最近的上下文记录。',
+  compileMissing: '本轮编译与省略记录尚未提供。',
+  otherContent: '其他内容',
+  otherIndex: '其他索引',
+  questionsAndChecks: '问题和检查',
+  responsibleDevice: '负责设备',
+  /** Section heading. Do not merge into `backgroundWorkUnprovided` or `openBackgroundWorkLabel`. */
+  backgroundWork: '后台工作',
 } as const
 export const collaborationCopy = {
   externalSessions: 'Bot 关注的外部会话',
   botMessages: 'Bot 协作消息',
   backgroundHistory: (count: number) => `后台工作历史 · ${count}`,
+  sentOnly: '这里只记录了发出的消息，对方是否收到或回复尚不清楚。',
+  unrecordedProject: '未记录项目',
 } as const
 export const memoryConflictLabel = (reason: string) => reason === 'user_controlled' ? '受用户保护，未自动覆盖' : reason === 'epoch_changed' ? '数据版本已变化，未覆盖现有记忆' : reason === 'revision_changed' ? '记忆已被更新，未覆盖新值' : reason === 'capacity_exceeded' ? '记忆数量已达上限，未提交这条新增记忆' : '提交冲突，未覆盖现有记忆'
 export function memoryConflictRevisionLine(conflict: { expected_revision?: string | null; actual_revision?: string | null }): string {
@@ -240,6 +263,15 @@ export const workCopy = {
   reading: "正在读取工作",
   planSummary: (count: number) => `最近步骤摘要 · ${count}`,
   originalPromptLabel: "交代的原文",
+  historySource: "来源：共享历史中的工作记录。完整执行历史未提供。",
+  /** Retry control. Do not merge into `reading`. */
+  reread: "重新读取工作",
+  missingCoordination: "执行设备尚未提供这个任务的协调回合观察。",
+  queueNote: "这里显示 Bot 的准备和排队情况，任务结果仍以上面的共享记录为准。",
+  coordinationRound: "协调回合",
+  existingOutput: "已有输出",
+  originalError: "原始错误",
+  taskId: "任务编号",
 } as const
 
 export function workStopLabel(sharingCount: number): string {
@@ -258,6 +290,12 @@ export const conversationCopy = {
   activity: "动态",
   noBots: "还没有 Bot",
   noMessages: "还没有消息",
+  routineRecord: "原例行记录",
+  /** Status suffix. Do not merge into `routineRecord`. */
+  routineExecution: "原例行执行记录",
+  relocateRecord: "重新定位原记录",
+  /** Failed routine record retry. Do not merge into `relocateRecord` or `workCopy.reread`. */
+  rereadRecord: "重新读取原记录",
 } as const
 export function unreadCountLabel(count: number): string {
   return `${count} 条未读`

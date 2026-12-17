@@ -1,6 +1,6 @@
 import { toast } from '@/components/arc/product-kit'
 import { useClipboard } from '@/lib/use-clipboard'
-import { copyMessageId,heldByNetwork,quoteBarLabel,quoteLine,quoteMissing,speakerName,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
+import { copyMessageId,heldByNetwork,quoteBarLabel,quoteCancelLabel,quoteLine,quoteMissing,speakerName,type QuotePreview as SharedPreview } from '@vibeface/client/chat/protocol.ts'
 import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { ContextMenu, type ContextMenuItem } from '@vibeface/uiarc/context-menu/context-menu.tsx'
@@ -30,7 +30,7 @@ export function QuoteBar({ message, botName, onCancel }: { message: ChatMessage;
     <TextQuote aria-hidden="true" className="size-4 shrink-0 text-secondary" />
     <span className="max-w-[40%] shrink-0 truncate font-medium">{who}</span>
     <span className="min-w-0 flex-1 truncate text-secondary">{quoteLine(message.text) || '附件'}</span>
-    <Button type="button" variant="ghost" size="sm" aria-label="取消引用" title="取消引用（Esc）" onMouseDown={(event) => event.preventDefault()} onClick={onCancel}><X aria-hidden="true" className="size-4" /></Button>
+    <Button type="button" variant="ghost" size="sm" aria-label={quoteCancelLabel} title={`${quoteCancelLabel}（Esc）`} onMouseDown={(event) => event.preventDefault()} onClick={onCancel}><X aria-hidden="true" className="size-4" /></Button>
   </div>
 }
 

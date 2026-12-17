@@ -486,7 +486,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
   const primaryChoices: [string, string][] = [
     ...(!manager ? [['', '未选择'] as [string, string]] : []),
     ...agentOptions.map((item): [string, string] => [item.provider, providerNames[item.provider]]),
-    ...(manager ? [[disablePrimaryValue, '停用 AI'] as [string, string]] : []),
+    ...(manager ? [[disablePrimaryValue, deviceCopy.ai.disableAi] as [string, string]] : []),
   ]
 
   return (
@@ -520,7 +520,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
             {agentOptions.length ? (
               <>
                 <View className="flex-row items-center justify-between gap-2">
-                  <Text className="text-sm font-medium">{showMultiTool ? '对话 AI' : '当前主力'}</Text>
+                  <Text className="text-sm font-medium">{showMultiTool ? deviceCopy.ai.conversationAi : deviceCopy.ai.currentPrimary}</Text>
                   {selectedPrimary ? <ProviderStatusPill item={selectedPrimary} /> : null}
                 </View>
                 <OptionPicker
@@ -539,7 +539,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
                 />
               </>
             ) : (
-              <Text className="text-sm text-muted">未检测到 AI 工具，装好后点下方「检测」。</Text>
+              <Text className="text-sm text-muted">{deviceCopy.ai.noToolsHint}</Text>
             )}
           </View>
 
@@ -702,7 +702,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
             })
           ) : (
             <View className="p-4">
-              <Text className="text-sm text-muted">未检测到已安装的 AI 工具。</Text>
+              <Text className="text-sm text-muted">{deviceCopy.ai.noToolsInstalled}</Text>
             </View>
           )}
 
@@ -1658,7 +1658,7 @@ function Variables({
             {required ? providerKeyName(row.name) : row.name}
           </Text>
           <Text className={cn('text-sm', missing ? 'text-warning' : 'text-muted')}>
-            {row.set ? '已保存' : row.inherited ? '沿用本机' : '未填'}
+            {row.set ? '已保存' : row.inherited ? deviceCopy.ai.inheritLocal : '未填'}
           </Text>
           <Button variant="ghost" iconOnly accessibilityLabel={`${row.set ? '替换' : '填写'} ${row.name}`} disabled={working} onPress={() => { setEditing(row.name); setValue('') }}>
             <Icon as={Pencil} className="size-4" />
@@ -1711,8 +1711,8 @@ function Variables({
         </Button>
       </View>
       <Text className="text-sm text-muted">只存在这个节点，保存后不回显。</Text>
-      {item.provider === 'cursor' ? <Text className="text-sm text-muted">Cursor 使用本机 CLI 订阅登录。</Text> : null}
-      {item.app_server?.mode === 'system' ? <Text className="text-sm text-muted">用已在运行的 Codex 时，这些变量不生效。</Text> : null}
+      {item.provider === 'cursor' ? <Text className="text-sm text-muted">{deviceCopy.ai.cursorCliLogin}</Text> : null}
+      {item.app_server?.mode === 'system' ? <Text className="text-sm text-muted">{deviceCopy.ai.systemVarsInactive}</Text> : null}
     </Field>
   )
 }
@@ -1836,7 +1836,7 @@ function BackupPolicyEditor({
                 onChange={(val) => update(index, { ...candidate, reasoning_effort: val || null })}
               />
             ) : (
-              <Text className="text-sm text-muted">思考深度：自动</Text>
+              <Text className="text-sm text-muted">{deviceCopy.ai.effortAuto}</Text>
             )}
           </View>
         )

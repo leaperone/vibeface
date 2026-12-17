@@ -881,7 +881,7 @@ export function AiSettings({
               <div className="flex min-w-0 flex-wrap items-end justify-between gap-3">
                 <div className="min-w-0 flex-1 sm:max-w-72">
                   <Select
-                    label={showMultiTool ? "对话 AI" : "当前主力"}
+                    label={showMultiTool ? deviceCopy.ai.conversationAi : deviceCopy.ai.currentPrimary}
                     className="w-full"
                     disabled={writeDisabled}
                     value={"arc:" + (manager?.provider ?? "")}
@@ -897,7 +897,7 @@ export function AiSettings({
                     options={[
                       ...(!manager ? [{ value: "arc:", label: "未选择" }] : []),
                       ...agentOptions.map((item) => ({ value: "arc:" + item.provider, label: providerNames[item.provider] })),
-                      ...(manager ? [{ value: "arc:" + disablePrimaryValue, label: "停用 AI" }] : []),
+                      ...(manager ? [{ value: "arc:" + disablePrimaryValue, label: deviceCopy.ai.disableAi }] : []),
                     ]}
                   />
                 </div>
@@ -911,7 +911,7 @@ export function AiSettings({
                 ) : null}
               </div>
             ) : (
-              <p className="text-sm text-secondary">未检测到 AI 工具，装好后点下方「检测」。</p>
+              <p className="text-sm text-secondary">{deviceCopy.ai.noToolsHint}</p>
             )}
 
             {confirmDisable ? (
@@ -1125,7 +1125,7 @@ export function AiSettings({
               })}
             </ul>
           ) : (
-            <p className="p-4 text-sm text-secondary">未检测到已安装的 AI 工具。</p>
+            <p className="p-4 text-sm text-secondary">{deviceCopy.ai.noToolsInstalled}</p>
           )}
 
           {/* Uninstalled tools folded cleanly at bottom (Orca Available to install / OpenBot Other) */}
@@ -1512,7 +1512,7 @@ function ProviderDrawerBody({
             <span className="min-w-0 flex-1 truncate font-mono text-sm" title={row.name}>{row.name}</span>
           )}
           <span className={cn("shrink-0 text-sm", missing ? "text-warning" : "text-secondary")}>
-            {row.set ? "已保存" : row.inherited ? "沿用本机" : "未填"}
+            {row.set ? "已保存" : row.inherited ? deviceCopy.ai.inheritLocal : "未填"}
           </span>
           {deleting === row.name && row.set ? null : (
             <Button type="button" variant="ghost" size="sm" aria-label={`${row.set ? "替换" : "填写"} ${row.name}`} disabled={working} onClick={() => { setEditing(row.name); setValue("") }}>
@@ -1759,8 +1759,8 @@ function ProviderDrawerBody({
                 </div>
               </form>
               <p className="text-sm text-secondary">只存在{whereLabel(subject)}，保存后不回显。</p>
-              {item.provider === "cursor" ? <p className="text-sm text-secondary">Cursor 使用本机 CLI 订阅登录。</p> : null}
-              {item.app_server?.mode === "system" ? <p className="text-sm text-secondary">用已在运行的 Codex 时，这些变量不生效。</p> : null}
+              {item.provider === "cursor" ? <p className="text-sm text-secondary">{deviceCopy.ai.cursorCliLogin}</p> : null}
+              {item.app_server?.mode === "system" ? <p className="text-sm text-secondary">{deviceCopy.ai.systemVarsInactive}</p> : null}
             </div>
 
             <div className="grid gap-2 border-t pt-4 text-sm text-secondary">
@@ -2237,7 +2237,7 @@ function BackupPolicyEditor({
                 />
               </div>
             ) : (
-              <span className="text-sm text-secondary">思考深度：自动</span>
+              <span className="text-sm text-secondary">{deviceCopy.ai.effortAuto}</span>
             )}
             <Button
               type="button"
