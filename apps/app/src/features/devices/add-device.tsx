@@ -145,7 +145,7 @@ export function AddDevice({ opening, manage, onOpened, onOpenChange }: { opening
           </div> : !result || (used && !requests && !expired) ? <Button type="button" variant={requests ? "secondary" : "primary"} className="w-fit" disabled={busy} onClick={() => void generate()}><BusyIcon busy={busy} icon={Link2} />生成链接</Button> : null}
           {expired ? <div className="grid gap-2">
             <p role="status" className="text-sm text-secondary">链接已过期</p>
-            <Button type="button" variant={requests ? "secondary" : "primary"} className="w-fit" disabled={busy} onClick={() => void generate()}><BusyIcon busy={busy} icon={Link2} />重新生成链接</Button>
+            <Button type="button" variant={requests ? "secondary" : "primary"} className="w-fit" disabled={busy} onClick={() => void generate()}><BusyIcon busy={busy} icon={Link2} />{addDeviceCopy.regenerateLink}</Button>
           </div> : null}
           {available ? <div className="grid gap-3">
             <Segmented label="新设备是" labels fill value={kind} options={[...kinds]} onChange={(next) => { setKind(next); clipboard.reset(); setError(""); setShown("link") }} />

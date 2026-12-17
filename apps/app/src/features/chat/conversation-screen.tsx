@@ -337,7 +337,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   return (
     <section className="conversation-screen" aria-label="对话" onKeyDown={(event) => { if (event.key === 'Escape' && quoting && !event.defaultPrevented && event.target instanceof HTMLElement && event.target.id === 'message-text') { event.preventDefault(); setQuoting(null) } }}>
       {history}
-      {location.kind !== 'found' ? <div role="status" className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-2 px-4 py-2 text-sm text-secondary"><p>{location.text}</p>{location.kind === 'failed' ? <Button type="button" variant="secondary" size="sm" onClick={location.retry}>重新定位原记录</Button> : null}</div> : null}
+      {location.kind !== 'found' ? <div role="status" className="mx-auto flex w-full max-w-3xl flex-wrap items-center gap-2 px-4 py-2 text-sm text-secondary"><p>{location.text}</p>{location.kind === 'failed' ? <Button type="button" variant="secondary" size="sm" onClick={location.retry}>{conversationCopy.relocateRecord}</Button> : null}</div> : null}
       {routeRoutine && bot ? <RoutineRecord workspace={workspace} botId={bot.bot_id} trigger={routeRoutine} notificationId={routeNotification} /> : <Chat
         key={conversationId}
         entries={entries}
@@ -525,10 +525,10 @@ function JobLine({ job, retry, refresh }: { job: ManagerJob; retry?: () => Promi
 function RoutineRecord({ workspace, botId, trigger, notificationId }: { workspace: ReturnType<typeof useWorkspace>; botId: string; trigger: string; notificationId: string | null }) {
   const record = useNotificationRecord({ workspace, conversationId: workspace.conversationId, target: { kind: 'routine', bot_id: botId, trigger }, notificationId })
   const state = routineState(workspace.data, trigger, workspace.connectionOnline && workspace.dataOrigin === 'network')
-  return <div className="mx-auto grid w-full max-w-3xl gap-3 overflow-y-auto px-4 py-6" aria-label="原例行记录">
+  return <div className="mx-auto grid w-full max-w-3xl gap-3 overflow-y-auto px-4 py-6" aria-label={conversationCopy.routineRecord}>
     <h2 className="text-sm font-medium">{scheduleName(trigger, workspace.data?.bot_settings, workspace.data?.changes)}</h2>
-    {state ? <p role="status" className="text-sm text-secondary">{state} · 原例行执行记录</p> : null}
+    {state ? <p role="status" className="text-sm text-secondary">{state} · {conversationCopy.routineExecution}</p> : null}
     {record.kind === 'record' ? record.content.kind === 'question' ? <QuestionCard question={record.content.question} /> : <Chat entries={[{ key: record.content.message.message_id, message: record.content.message }]} empty={null} /> : <p role="status" className="text-sm text-secondary">{!notificationId && state ? conversationCopy.unreadRoundResult : record.text}</p>}
-    {record.kind === 'failed' ? <Button type="button" variant="secondary" onClick={record.retry}>重新读取原记录</Button> : null}
+    {record.kind === 'failed' ? <Button type="button" variant="secondary" onClick={record.retry}>{conversationCopy.rereadRecord}</Button> : null}
   </div>
 }

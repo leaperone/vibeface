@@ -109,6 +109,8 @@ export const addDeviceCopy = {
   /** A joined client that is not a manager. Do not merge into `deviceCopy.addedManager`. */
   added: (name: string) => `已添加「${name}」`,
   scanWithPhone: '用手机 App 扫码',
+  /** Button that spends the current link and makes a new one. Do not merge into `joinCopy.rejected`. */
+  regenerateLink: '重新生成链接',
   /** The Node numbers a name another device already has, so one suggested name is enough. */
   command: (link: string) => `vibeface join '${link}' --name '我的电脑'`,
 }
@@ -239,6 +241,7 @@ export const deviceCopy = {
   rejected: (name: string) => `已拒绝「${name}」`,
   addedManager: (name: string) => `已添加「${name}」为管理设备`,
   connectedTo: (name: string) => `连在「${name}」上`,
+  unnamed: (index: number) => `设备 ${index + 1}`,
   /** Empty-state title. Do not merge into the thrown `找不到这个设备。刷新后重试。` */
   notFound: '找不到这个设备',
   /** 可用文件夹: what it is. */
@@ -324,6 +327,20 @@ export const deviceCopy = {
     deleteNamed: (name: string) => `删除 ${name}`,
     namedValue: (name: string) => `${name} 的值`,
     loginCommandTitle: (name: string) => `${name} 登录命令`,
+    inheritLocal: '沿用本机',
+    /** Shown when effort is provider-controlled. Do not merge into `effortLabel`. */
+    effortAuto: '思考深度：自动',
+    noToolsHint: '未检测到 AI 工具，装好后点下方「检测」。',
+    /** Empty tools list. Do not merge into `noToolsHint`. */
+    noToolsInstalled: '未检测到已安装的 AI 工具。',
+    cursorCliLogin: 'Cursor 使用本机 CLI 订阅登录。',
+    systemVarsInactive: '用已在运行的 Codex 时，这些变量不生效。',
+    /** Picker action. Do not merge into `disableLabel`. */
+    disableAi: '停用 AI',
+    /** Picker heading in multi-tool mode. Do not merge into `coordinatorTitle` or `roleBadge`. */
+    conversationAi: '对话 AI',
+    /** Picker heading in single-tool mode. Do not merge into `simpleTitle`. */
+    currentPrimary: '当前主力',
   },
 }
 

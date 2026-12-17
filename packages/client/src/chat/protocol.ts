@@ -205,6 +205,8 @@ export function speakerName(role: string | undefined, sender: TranscriptMessage[
 export function quoteBarLabel(who: string): string {
   return `引用 ${who} 的消息`
 }
+/** Quote bar cancel control. Do not merge into `quoteBarLabel`. */
+export const quoteCancelLabel = '取消引用'
 
 export function isSubmitKey(event: { key: string; shiftKey: boolean; isComposing: boolean; keyCode: number }): boolean {
   return event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229

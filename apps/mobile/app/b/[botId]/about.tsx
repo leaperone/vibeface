@@ -19,6 +19,7 @@ import { Button } from '@/components/arc/button'
 import { Icon } from '@/components/arc/icon'
 import { Text } from '@/components/arc/text'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
+import { deviceCopy } from '@vibeface/client/identity/copy.ts'
 import { useWorkspace } from '@/data/context'
 import { nodeName } from '@vibeface/client/workspace/labels.ts'
 import { useLive } from '@/data/live'
@@ -45,7 +46,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
   const schedules = sortSchedules(view?.schedules ?? [])
   const empty = view && !bot.project && !bot.instructions.trim() && !schedules.length && !view.memory.length && !view.skills.length
   const lookup = { nodes: shared.nodes, directory }
-  const choices = projectChoices(shared.nodes, (node, index) => nodeName(node.device_id, lookup, `设备 ${index + 1}`))
+  const choices = projectChoices(shared.nodes, (node, index) => nodeName(node.device_id, lookup, deviceCopy.unnamed(index)))
   const projectNow = bot.project ? projectKey(bot.project) : ''
   const owner = shared.conversationId === bot.conversation_id ? shared.data?.conversation?.owner : undefined
   const ownerNode = shared.nodes.find((node) => node.device_id === owner)
@@ -68,7 +69,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
     <SettingsGroup><SettingsRow icon={MessagesSquare} label="上下文和协作" description="共享摘要、外部会话记录和后台工作" href={`/b/${bot.bot_id}/context`} />
       <SettingsRow icon={MessageSquareWarning} label="报告问题" href={{ pathname: '/report', params: { conversation: bot.conversation_id } }} /></SettingsGroup>
     {owner || models.length ? <SettingsGroup title="运行与模型">
-      {owner ? <SettingsRow icon={Laptop} label="运行设备" description={[nodeName(owner, lookup), ownerNode && !ownerNode.online ? '离线' : null].filter(Boolean).join(' · ')} /> : null}
+      {owner ? <SettingsRow icon={Laptop} label={botCopy.runDevice} description={[nodeName(owner, lookup), ownerNode && !ownerNode.online ? '离线' : null].filter(Boolean).join(' · ')} /> : null}
       {models.length ? models.map(([provider, model]) => <SettingsRow key={provider} icon={providerIcons[provider]} label={providerModelPreference(provider)} description={model || '设备默认'} />) : <SettingsRow icon={Cpu} label="模型"><Text className="text-muted">设备默认</Text></SettingsRow>}
       {models.map(([provider]) => <SettingsRow key={`effort:${provider}`} icon={Cpu} label={providerReasoningEffort(provider)}><Text className="text-sm text-muted">{bot.reasoning_efforts?.[provider] ?? '设备默认'}</Text></SettingsRow>)}
     </SettingsGroup> : null}
@@ -85,15 +86,15 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
         })}
       </View> : <Text selectable>{place}</Text>}
     </Section> : null}
-    <Details label="换长相">
+    <Details label={botCopy.changeLook}>
       <AvatarPicker botId={bot.bot_id} avatar={look.avatar} face={look.face} disabled={!shared.writable} busy={look.pending} pick={look.pick} />
     </Details>
     <Section icon={ScrollText} title={botCopy.instructionsTitle}><Text selectable>{bot.instructions.trim() || botCopy.noInstructions}</Text><Button variant="secondary" className="self-start" onPress={() => setRequest({ key: 'profile', text: botCopy.rewriteInstructions(bot.instructions) })}><Text>{botCopy.adjustInstructions}</Text></Button></Section>
-    <SettingsGroup title="主动联系"><NotificationSettings botId={bot.bot_id} /></SettingsGroup>
+    <SettingsGroup title={botCopy.outreach}><NotificationSettings botId={bot.bot_id} /></SettingsGroup>
     {request ? <Section icon={ScrollText} title={botCopy.requestDraft}><BotRequestDraft key={`${shared.generation}:${bot.conversation_id}:${request.key}`} bot={bot} initialText={request.text} onClose={() => setRequest(null)} /></Section> : null}
     {schedules.length ? <Section icon={CalendarClock} title="定时任务" count={schedules.length}>
       <Text className="text-sm text-muted">{contactCopy.pause}</Text>
-      {!shared.connectionOnline || shared.dataOrigin === 'cache' ? <Text role="status" className="text-sm text-muted">当前显示上次保存的约定和时间。连接后可查看最新内容。</Text> : null}
+      {!shared.connectionOnline || shared.dataOrigin === 'cache' ? <Text role="status" className="text-sm text-muted">{botCopy.cachedScheduleNote}</Text> : null}
       {schedules.map((schedule) => {
         const cause = [...shared.data?.changes ?? []].reverse().find(record => record.change.kind === 'schedule' && record.change.schedule_id === schedule.schedule_id && record.cause)?.cause
         const sourceBot = cause ? shared.bots.find(item => item.conversation_id === cause.conversation_id) : undefined
@@ -117,7 +118,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
             ])}>
               <Icon as={Trash2} /><Text>删除</Text>
             </Button>
-            {schedule.every_minutes !== undefined ? <Button variant="secondary" size="sm" onPress={() => setRequest({ key: `schedule:${schedule.schedule_id}`, text: quietScheduleRequest(schedule) })}><Text>仅变化时联系</Text></Button> : null}
+            {schedule.every_minutes !== undefined ? <Button variant="secondary" size="sm" onPress={() => setRequest({ key: `schedule:${schedule.schedule_id}`, text: quietScheduleRequest(schedule) })}><Text>{botCopy.quietContact}</Text></Button> : null}
           </View>
         </View>
       </View>})}

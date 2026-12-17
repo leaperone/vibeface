@@ -5,6 +5,7 @@ import { FieldNote,FormField } from "@/components/arc/form-field"
 import { BusyIcon,InlineError } from "@/components/arc/product-kit"
 import { Link,useNavigate } from "@tanstack/react-router"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
+import { deviceCopy } from "@vibeface/client/identity/copy.ts"
 import { messageOf } from "@vibeface/client/lib/node.ts"
 import { folderLabels,folderSetup,pendingBotCopy,projectChoices,projectKey } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
@@ -43,7 +44,7 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
   const setup = ready ? folderSetup(workspace.nodes, ready.principal, ready.entry.device_id) : undefined
   const botDevice = setup?.add ?? false
   const setupDevice = pending ? undefined : setup?.device
-  const projects = projectChoices(workspace.nodes, (node, index) => nodeName(node.device_id, { nodes: workspace.nodes, directory }, node.local ? "这台电脑" : `设备 ${index + 1}`))
+  const projects = projectChoices(workspace.nodes, (node, index) => nodeName(node.device_id, { nodes: workspace.nodes, directory }, node.local ? "这台电脑" : deviceCopy.unnamed(index)))
   const savedProject = pending?.project
   const savedProjectLabel = savedProject
     ? projects.find((item) => item.key === projectKey(savedProject))?.label ?? `${nodeName(savedProject.target_node, { nodes: workspace.nodes, directory }, "原来的设备")} · ${savedProject.cwd}`

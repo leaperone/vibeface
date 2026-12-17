@@ -97,7 +97,7 @@ export default function AddDevice() {
     }} />
     {expired ? <View className="gap-2">
       <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-muted">链接已过期</Text>
-      <Button variant={requests ? 'secondary' : 'primary'} className="self-start" disabled={busy !== null} onPress={generate}><Icon as={Link2} /><Text>重新生成链接</Text></Button>
+      <Button variant={requests ? 'secondary' : 'primary'} className="self-start" disabled={busy !== null} onPress={generate}><Icon as={Link2} /><Text>{addDeviceCopy.regenerateLink}</Text></Button>
     </View> : null}
     {available ? <View className="gap-4">
       <Segmented options={kinds} value={kind} onChange={(next) => { setKind(next); clipboard.reset() }} />

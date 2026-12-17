@@ -5,6 +5,7 @@ import { useState } from 'react'
 import { Pressable, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
+import { deviceCopy } from '@vibeface/client/identity/copy.ts'
 import { folderLabels, folderSetup, pendingBotCopy, projectChoices, projectKey } from '@vibeface/client/workspace/bot-settings.ts'
 import { nodeName } from '@vibeface/client/workspace/labels.ts'
 import { projectName } from '@vibeface/client/workspace/questions.ts'
@@ -31,7 +32,7 @@ export default function NewBot() {
   const { busy, error, run } = useAction()
   if (!shared) return null
   const lookup = { nodes: shared.nodes, directory }
-  const projects = projectChoices(shared.nodes, (node, index) => nodeName(node.device_id, lookup, `设备 ${index + 1}`))
+  const projects = projectChoices(shared.nodes, (node, index) => nodeName(node.device_id, lookup, deviceCopy.unnamed(index)))
   const same = (item?: BotProject) => item?.target_node === project?.target_node && item?.cwd === project?.cwd
   const options: { project?: BotProject; label: string }[] = [{ project: undefined, label: '不选' }, ...projects]
   const saved = pending?.project && projectKey(pending.project)
