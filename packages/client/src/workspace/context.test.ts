@@ -555,6 +555,9 @@ test('queued superseding Bot input defers approval answers until writable', asyn
     assert.deepEqual(ws.answeredQuestionIds, [], 'aligning only stores the answer locally')
     assert.equal(ws.render().pendingAnswers.length, 1, 'aligning keeps a durable answer pending')
 
+    ws.setWriteState('read_only')
+    await ws.render().refresh()
+    ws.render()
     ws.setWriteState('writable')
     await ws.render().refresh()
     for (let i = 0; i < 16 && ws.answeredQuestionIds.length === 0; i += 1) { await settle(); ws.render() }

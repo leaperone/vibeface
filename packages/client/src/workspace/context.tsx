@@ -160,7 +160,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     const previous = writeStateRef.current.state
     writeStateRef.current = next
     setWriteState(next)
-    if (previous === 'aligning' && next.state === 'writable') settleOutboxRef.current()
+    if (previous !== 'writable' && next.state === 'writable') settleOutboxRef.current()
   }
   const [conversationId, setConversationId] = useState("")
   const [data, setData] = useState<ConversationPayload | null>(null)
@@ -999,8 +999,9 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     }
   }, [connection, connectionGeneration])
 
-  const withMutation = async <T,>(key: string, work: () => Promise<T>, allowAligning = false) => {
-    if (!allowAligning || writeStateRef.current.state !== 'aligning') requireWritable()
+  const withMutation = async <T,>(key: string, work: () => Promise<T>, allowDeferred = false) => {
+    const canDefer = allowDeferred && (writeStateRef.current.state === 'aligning' || !bootedRef.current || !sameRead())
+    if (!canDefer) requireWritable()
     else {
       ledgerGuard()
       if (!joined) throw new Error("本机管理不能发送。用加入链接加入后再操作。")
@@ -1461,7 +1462,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     if (queueMain && queueBotId && queueConversationId && options) {
       await queueLocalMainMessage({ conversation_id: queueConversationId, bot_id: queueBotId, text, quotes: options.quotes, onPrepared: options.onPrepared, beforeQueue: options.supersede && intent !== 'new_task' && queueTarget ? async () => {
         for (const question of questionsRef.current.filter((question) => question.conversation_id === queueConversationId && (question.target ? sameTarget(question.target, queueTarget) : true) && awaitsAnswer(question, answeredRef.current))) {
-          await answerQuestion(question, ignoredAnswer, writeStateRef.current.state === 'aligning')
+          await answerQuestion(question, ignoredAnswer, writeStateRef.current.state !== 'writable' || !bootedRef.current || !sameRead())
         }
       } : undefined, onSaved: options.onSaved })
       return true
