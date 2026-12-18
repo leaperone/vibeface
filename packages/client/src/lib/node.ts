@@ -75,6 +75,8 @@ export type ProviderChange = {
   env?: Record<string, string | null>; app_server?: { mode: AppServerMode; socket: string | null }; connect_local?: boolean
   /** opencode only. `null` removes the endpoint and its token; `api_key` omitted keeps the stored token, `null` deletes it. */
   opencode_endpoint?: { protocol: EndpointProtocol; base_url: string; models: string[]; api_key?: string | null } | null
+  /** Pi's Node-owned compatible model service. */
+  pi_endpoint?: { protocol: EndpointProtocol; base_url: string; models: string[]; api_key?: string | null } | null
 }
 const endpointProtocols = ['openai_compatible', 'anthropic', 'openai'] as const
 export type EndpointProtocol = typeof endpointProtocols[number]
@@ -274,7 +276,7 @@ export function availability(item: Pick<ProviderStatus, 'app_server' | 'state' |
 
 /** Providers in use, installed, or configured to connect to an external App Server get a row; others fold away. */
 export function providerGroups(providers: readonly ProviderStatus[]): { shown: ProviderStatus[]; folded: ProviderStatus[] } {
-  const shown = providers.filter((item) => item.installed || item.roles.length > 0 || item.app_server?.mode === 'system')
+  const shown = providers.filter((item) => item.installed || item.roles.length > 0 || item.app_server?.mode === 'system' || item.endpoint !== null)
   return { shown, folded: providers.filter((item) => !shown.includes(item)) }
 }
 
@@ -290,7 +292,7 @@ export function usesMultiToolMode(response: Pick<NodeSettingsResponse, 'settings
   return expectsExecution ? execution.length !== 1 || execution[0].provider !== manager.provider : execution.length > 0
 }
 
-const keyServices: Record<string, string> = { OPENAI_API_KEY: 'OpenAI', ANTHROPIC_API_KEY: 'Anthropic', GEMINI_API_KEY: 'Gemini' }
+const keyServices: Record<string, string> = { OPENAI_API_KEY: 'OpenAI', ANTHROPIC_API_KEY: 'Anthropic', GEMINI_API_KEY: 'Gemini', PI_ENDPOINT_API_KEY: 'Pi 模型服务' }
 /** A required key variable named after its service when recognized. */
 export const providerKeyName = (name: string) => keyServices[name] ? `${keyServices[name]} 密钥` : name
 
@@ -544,7 +546,7 @@ export function parseProvider(value: unknown): ProviderStatus {
   if (probe.checked_at_ms !== null && (typeof probe.checked_at_ms !== 'number' || !Number.isSafeInteger(probe.checked_at_ms) || probe.checked_at_ms < 0)) throw new Error('检查时间无效。')
   const observed = record(v.observed)
   const endpoint = v.endpoint === null ? null : record(v.endpoint, '自定义模型服务')
-  if (endpoint && provider !== 'opencode') throw new Error('只有 opencode 可以使用自定义模型服务。')
+  if (endpoint && provider !== 'opencode' && provider !== 'pi') throw new Error('只有 opencode 和 pi 可以使用自定义模型服务。')
   return {
     provider,
     endpoint: endpoint === null ? null : { protocol: oneOf(endpoint.protocol, endpointProtocols), base_url: text(endpoint.base_url), models: strings(endpoint.models), has_api_key: boolean(endpoint.has_api_key) },

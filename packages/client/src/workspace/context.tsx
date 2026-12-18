@@ -155,7 +155,13 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   nodesRef.current = nodes
   const [writeState, setWriteState] = useState<WriteStatus>({ state: "writable", conflicts: [] })
   const writeStateRef = useRef<WriteStatus>(writeState)
-  const updateWriteState = (next: WriteStatus) => { writeStateRef.current = next; setWriteState(next) }
+  const settleOutboxRef = useRef<() => void>(() => {})
+  const updateWriteState = (next: WriteStatus) => {
+    const previous = writeStateRef.current.state
+    writeStateRef.current = next
+    setWriteState(next)
+    if (previous === 'aligning' && next.state === 'writable') settleOutboxRef.current()
+  }
   const [conversationId, setConversationId] = useState("")
   const [data, setData] = useState<ConversationPayload | null>(null)
   const [dataOrigin, setDataOrigin] = useState<'none' | 'cache' | 'network'>('none')
@@ -821,7 +827,6 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   /** After a (re)connection: confirm what the entry has, resubmit the rest byte for byte, stop at an unknown. */
   const settleOutbox = async () => {
     if (!tabs.leader() || !current()) return
-    flushMessagesRef.current()
     for (const item of (await outbox.all()).filter((item) => item.method === 'workspace_command' && item.rejected === undefined)) void submitWorkspaceCommand(item).catch((caught) => showError(caught, '确认操作结果'))
     const result = await settle({ ...outbox, all: async () => (await outbox.all()).filter(item => item.method !== "control_memory" && item.method !== 'message' && item.method !== 'workspace_command') }, {
       recorded: async (item) => { requireCurrent(); return recorded(item) },
@@ -845,7 +850,9 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     }
     await outboxChanged()
     if (result.confirmed.length || result.resubmitted.length || result.rejected.length) scheduleRefresh()
+    flushMessagesRef.current()
   }
+  settleOutboxRef.current = () => { void settleOutbox().catch(showRefreshError) }
 
   const finishInitialRead = (part: "local" | "workspace") => {
     const reads = initialReads.current
@@ -992,8 +999,12 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     }
   }, [connection, connectionGeneration])
 
-  const withMutation = async <T,>(key: string, work: () => Promise<T>) => {
-    requireWritable()
+  const withMutation = async <T,>(key: string, work: () => Promise<T>, allowAligning = false) => {
+    if (!allowAligning || writeStateRef.current.state !== 'aligning') requireWritable()
+    else {
+      ledgerGuard()
+      if (!joined) throw new Error("本机管理不能发送。用加入链接加入后再操作。")
+    }
     const mutations = inFlight.current
     if (mutations.has(key)) throw new Error("上一个操作还没结束。稍等一下。")
     mutations.add(key)
@@ -1390,7 +1401,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   flushMessagesRef.current = flushMessages
   const canSaveMessages = !ledgerFailed && joined && booted && loadedMessageConnection.current === connection && renderedConnection.current === connection && writeState.state === 'writable' && bots.length > 0
   const canQueueLocalMainMessages = !ledgerFailed && joined && renderedConnection.current === connection && (writeState.state === 'writable' || writeState.state === 'aligning')
-  const queueLocalMainMessage = async (input: { conversation_id: string; bot_id: string; text: string; quotes?: string; onPrepared?: InputOptions['onPrepared']; onSaved?: InputOptions['onSaved'] }) => {
+  const queueLocalMainMessage = async (input: { conversation_id: string; bot_id: string; text: string; quotes?: string; onPrepared?: InputOptions['onPrepared']; beforeQueue?: () => Promise<void>; onSaved?: InputOptions['onSaved'] }) => {
     ledgerGuard()
     if (!canQueueLocalMainMessages || !alive.current) {
       await outbox.all(); ledgerGuard()
@@ -1417,6 +1428,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         },
         onCorrupt: corruptLedger,
         onPrepared: input.onPrepared,
+        beforeQueue: input.beforeQueue,
       })
       await outboxChanged().catch((caught) => showError(caught, '读取已保存的输入'))
       try { input.onSaved?.(pending) }
@@ -1433,17 +1445,33 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   }
   const sendMessage = async (text: string, files: AttachmentFile[] = [], sent: Attachment[] = [], options?: InputOptions) => {
     ledgerGuard()
-    if (!canSaveMessages || !alive.current) {
+    const selectedForQueue = bots.find((bot) => bot.conversation_id === activeId.current)
+    const targetForQueue = options?.target ?? (selectedForQueue ? { kind: 'bot_main' as const, bot_id: selectedForQueue.bot_id } : undefined)
+    const queueTarget = targetForQueue?.kind === 'bot_main' ? targetForQueue : undefined
+    const queueBotId = queueTarget?.bot_id
+    const queueBot = queueBotId ? bots.find((bot) => bot.bot_id === queueBotId) : undefined
+    const queueConversationId = options?.conversation_id ?? queueBot?.conversation_id ?? (!options?.target ? selectedForQueue?.conversation_id : undefined)
+    const queueTargetMatches = Boolean(queueBot && (!options?.conversation_id || queueBot.conversation_id === options.conversation_id))
+    const queueMain = Boolean(queueBotId && queueTargetMatches && queueConversationId && !files.length && !sent.length && canQueueLocalMainMessages)
+    const intent = options?.intent ?? 'continue'
+    if (!canSaveMessages && !queueMain || !alive.current) {
       await outbox.all(); ledgerGuard()
       throw new Error(writeState.state === 'writable' ? '先读取已授权的工作区，再保存输入。' : writeNotices[writeState.state])
     }
-    const selected = bots.find((bot) => bot.conversation_id === activeId.current)
+    if (queueMain && queueBotId && queueConversationId && options) {
+      await queueLocalMainMessage({ conversation_id: queueConversationId, bot_id: queueBotId, text, quotes: options.quotes, onPrepared: options.onPrepared, beforeQueue: options.supersede && intent !== 'new_task' && queueTarget ? async () => {
+        for (const question of questionsRef.current.filter((question) => question.conversation_id === queueConversationId && (question.target ? sameTarget(question.target, queueTarget) : true) && awaitsAnswer(question, answeredRef.current))) {
+          await answerQuestion(question, ignoredAnswer, writeStateRef.current.state === 'aligning')
+        }
+      } : undefined, onSaved: options.onSaved })
+      return true
+    }
+    const selected = selectedForQueue
     let target: InputTarget = options?.target ?? (selected ? { kind: 'bot_main', bot_id: selected.bot_id } : (() => { throw new Error('还没选 Bot。先选一个。') })())
     const id = targetConversation(target, options?.conversation_id)
     let revision = options?.expected_revision
     let localTask: LocalTask | undefined
     let channelKey: string | undefined
-    const intent = options?.intent ?? 'continue'
     if (intent === 'new_task' || target.kind === 'channel_member') {
       if (!files.length && !sent.length) inputText(text, '消息内容', 65536)
       const bot = botsRef.current.find((bot) => bot.conversation_id === id)
@@ -1700,7 +1728,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
    * The person's answer to a question: a message whose ID comes from the question, so any retry is the same write.
    * An unknown outcome stays in the outbox; trying again sends the stored request without signing anew.
    */
-  const answerQuestion = (question: Question, input: string) => withMutation(`answer:${question.question_id}`, async (): Promise<AnswerResult> => {
+  const answerQuestion = (question: Question, input: string, queueOnly = false) => withMutation(`answer:${question.question_id}`, async (): Promise<AnswerResult> => {
       const text = inputText(input, "回答", 65536)
       const key = prefix + writeKeySuffix({ method: "answer", params: { question_id: question.question_id, text } })
       let item = (await outbox.all()).find((entry) => entry.key === key)
@@ -1711,6 +1739,10 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         params: { question_id: question.question_id, text, attestation: await attest(question.conversation_id, writeBody({ method: "answer", params: { question_id: question.question_id, text } }, clientId)) },
       })
       await outboxChanged()
+      if (queueOnly) {
+        updateAnswered((previous) => recordAnswered(previous, question.question_id, text))
+        return { status: "answered", text }
+      }
       let result: AnswerResult
       try { result = parseAnswer(await rpc("answer", item.params), question.question_id) }
       catch (caught) {
@@ -1722,7 +1754,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
       if (result.status !== "closed") updateAnswered((previous) => recordAnswered(previous, question.question_id, result.text))
       scheduleRefresh()
       return result
-    })
+    }, queueOnly)
   return {
     info: connection.info, generation: connectionGeneration, isCurrent: current, connectionOnline: current(), connectionText: current() ? "已建立端到端加密连接" : "连接已断开，输入可保存在本机；结果未知的输入只查询，不自动重发。",
     error, noticeText, view, setView: (next: WorkspaceView) => {

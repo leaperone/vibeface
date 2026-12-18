@@ -1670,10 +1670,10 @@ function ProviderDrawerBody({
       ) : null}
 
       {/* opencode custom model service */}
-      {item.provider === "opencode" ? (
+      {item.provider === "opencode" || item.provider === "pi" ? (
         <section className="grid gap-2 border-t pt-4">
-          <h5 className="text-sm font-medium">{deviceCopy.ai.endpointTitle}</h5>
-          <EndpointDetails key={JSON.stringify(item.endpoint)} endpoint={item.endpoint} working={working} busy={busy} save={change} />
+          <h5 className="text-sm font-medium">{item.provider === "pi" ? "内置 Pi 模型服务" : deviceCopy.ai.endpointTitle}</h5>
+          <EndpointDetails key={JSON.stringify(item.endpoint)} endpoint={item.endpoint} working={working} busy={busy} save={change} provider={item.provider} />
         </section>
       ) : null}
 
@@ -1990,11 +1990,13 @@ function EndpointDetails({
   working,
   busy,
   save,
+  provider = "opencode",
 }: {
   endpoint: ProviderEndpoint | null
   working: boolean
   busy: string
   save(key: string, value: Omit<Change, "provider">): Promise<boolean>
+  provider?: ProviderId
 }) {
   const [protocol, setProtocol] = useState<EndpointProtocol>(endpoint?.protocol ?? "openai_compatible")
   const [baseUrl, setBaseUrl] = useState(endpoint?.base_url ?? "")
@@ -2014,7 +2016,7 @@ function EndpointDetails({
         event.preventDefault()
         if (working || !dirty || !baseUrl.trim() || !models.length) return
         void save("endpoint", {
-          opencode_endpoint: { protocol, base_url: baseUrl.trim(), models, ...(token.trim() ? { api_key: token.trim() } : {}) },
+          ...(provider === "pi" ? { pi_endpoint: { protocol, base_url: baseUrl.trim(), models, ...(token.trim() ? { api_key: token.trim() } : {}) } } : { opencode_endpoint: { protocol, base_url: baseUrl.trim(), models, ...(token.trim() ? { api_key: token.trim() } : {}) } }),
         }).then((saved) => {
           if (saved) {
             setToken("")
@@ -2047,12 +2049,12 @@ function EndpointDetails({
         onChange={(event) => setToken(event.target.value)}
       />
       <Textarea label={deviceCopy.ai.modelsField} required spellCheck={false} value={modelText} disabled={working} onChange={(event) => setModelText(event.target.value)} />
-      <p className="text-sm text-secondary">模型名填 custom/{models[0] ?? "<模型名>"}</p>
+      <p className="text-sm text-secondary">模型名填 {provider === "pi" ? `vibeface/${models[0] ?? "<模型名>"}` : `custom/${models[0] ?? "<模型名>"}`}</p>
       {dirty || endpoint ? (
         <div className="flex flex-wrap gap-2">
           {dirty ? (
             <Button type="submit" variant="secondary" size="sm" disabled={working || !baseUrl.trim() || !models.length}>
-              <BusyIcon busy={busy === "opencode:endpoint"} />保存
+              <BusyIcon busy={busy === `${provider}:endpoint`} />保存
             </Button>
           ) : null}
           {!endpoint ? null : deleting ? (
@@ -2060,11 +2062,11 @@ function EndpointDetails({
               <Button type="button" variant="ghost" size="sm" autoFocus onClick={() => setDeleting(false)}>取消</Button>
               <Button type="button" variant="danger" size="sm" disabled={working} onClick={() => {
                 setDeleting(false)
-                void save("endpoint_delete", { opencode_endpoint: null }).then((ok) => {
+                void save("endpoint_delete", provider === "pi" ? { pi_endpoint: null } : { opencode_endpoint: null }).then((ok) => {
                   if (ok) toast("已删除", { tone: "success" })
                 })
               }}>
-                <BusyIcon busy={busy === "opencode:endpoint_delete"} />删除
+                <BusyIcon busy={busy === `${provider}:endpoint_delete`} />删除
               </Button>
             </>
           ) : (

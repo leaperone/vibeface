@@ -904,6 +904,9 @@ pub struct Providers {
     /// token is the private opencode variable `OPENCODE_ENDPOINT_API_KEY`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_endpoint: Option<OpencodeEndpoint>,
+    /// A Node-owned Pi-compatible model service. Its key stays in `ProviderEnv`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_endpoint: Option<PiEndpoint>,
 }
 
 /// The API an opencode custom endpoint speaks.
@@ -935,6 +938,7 @@ pub struct OpencodeEndpoint {
 }
 
 pub const OPENCODE_ENDPOINT_KEY: &str = "OPENCODE_ENDPOINT_API_KEY";
+pub const PI_ENDPOINT_KEY: &str = "PI_ENDPOINT_API_KEY";
 const ENDPOINT_NO_TOKEN: &str = "no-token";
 
 impl OpencodeEndpoint {
@@ -989,6 +993,81 @@ impl OpencodeEndpoint {
     }
 }
 
+/// A compatible model endpoint used by the Node-owned Pi bot. The endpoint metadata is safe to
+/// expose in settings. The token is kept separately in `ProviderEnv`.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PiEndpoint {
+    pub protocol: EndpointProtocol,
+    pub base_url: String,
+    pub models: Vec<String>,
+}
+
+impl PiEndpoint {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.base_url.len() <= 2048
+                && !self.base_url.contains(['{', '}'])
+                && reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                }),
+            "the Pi endpoint base URL must be an http or https URL without credentials or braces"
+        );
+        ensure!(
+            (1..=64).contains(&self.models.len()),
+            "a Pi endpoint lists 1 to 64 models"
+        );
+        let mut seen = BTreeSet::new();
+        for model in &self.models {
+            ensure!(!model.is_empty(), "a Pi endpoint model needs a name");
+            ensure!(
+                !model.contains(['{', '}']),
+                "Pi endpoint model {model} has braces"
+            );
+            crate::model::validate_model(model)?;
+            ensure!(
+                seen.insert(model),
+                "Pi endpoint model {model} is listed twice"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn config_content(&self, has_key: bool) -> String {
+        let api_key = if has_key {
+            format!("${PI_ENDPOINT_KEY}")
+        } else {
+            ENDPOINT_NO_TOKEN.to_owned()
+        };
+        let api = match self.protocol {
+            EndpointProtocol::OpenaiCompatible | EndpointProtocol::Openai => "openai-completions",
+            EndpointProtocol::Anthropic => "anthropic-messages",
+        };
+        let models: Vec<Value> = self
+            .models
+            .iter()
+            .map(|model| {
+                json!({
+                    "id": model,
+                    "name": model,
+                    "contextWindow": 128000,
+                    "maxTokens": 16384,
+                    "input": ["text"],
+                    "reasoning": true,
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+                })
+            })
+            .collect();
+        json!({"providers":{"vibeface":{"baseUrl":self.base_url,"api":api,"apiKey":api_key,"models":models}}}).to_string()
+    }
+
+    pub(crate) fn default_model(&self) -> Option<String> {
+        self.models.first().map(|model| format!("vibeface/{model}"))
+    }
+}
+
 impl Providers {
     /// Whether the App Server is in use: for the bot (`codex_agent`) or to execute work.
     pub fn app_server_used(&self, codex_agent: bool) -> bool {
@@ -1029,6 +1108,9 @@ impl Providers {
             );
         }
         if let Some(endpoint) = &self.opencode_endpoint {
+            endpoint.validate()?;
+        }
+        if let Some(endpoint) = &self.pi_endpoint {
             endpoint.validate()?;
         }
         Ok(())
@@ -1139,7 +1221,7 @@ fn validate(provider: Provider, name: &str, value: &str) -> Result<()> {
         "Cursor uses the official CLI subscription login; authentication overrides are unsupported"
     );
     ensure!(
-        !name.starts_with("VIBEFACE_")
+        (!name.starts_with("VIBEFACE_") || name == PI_ENDPOINT_KEY)
             && !provider
                 .reserved_env()
                 .iter()
@@ -1221,6 +1303,7 @@ pub struct ProviderRoots {
     pub codex_home: PathBuf,
     pub codex_sessions: PathBuf,
     pub pi_sessions: PathBuf,
+    pub pi_agent: PathBuf,
     pub opencode: PathBuf,
 }
 
@@ -1230,6 +1313,7 @@ impl ProviderRoots {
         Self {
             codex_sessions: codex_home.join("sessions"),
             pi_sessions: data_dir.join("providers/pi/sessions"),
+            pi_agent: data_dir.join("providers/pi/agent"),
             opencode: data_dir.join("providers/opencode"),
             codex_home,
         }
@@ -1238,7 +1322,10 @@ impl ProviderRoots {
     pub fn env(&self, provider: Provider) -> BTreeMap<String, String> {
         let paths = match provider {
             Provider::Codex => vec![("CODEX_HOME", self.codex_home.clone())],
-            Provider::Pi => vec![("PI_CODING_AGENT_SESSION_DIR", self.pi_sessions.clone())],
+            Provider::Pi => vec![
+                ("PI_CODING_AGENT_DIR", self.pi_agent.clone()),
+                ("PI_CODING_AGENT_SESSION_DIR", self.pi_sessions.clone()),
+            ],
             Provider::Opencode => vec![
                 ("XDG_DATA_HOME", self.opencode.join("data")),
                 ("XDG_CONFIG_HOME", self.opencode.join("config")),
@@ -1297,6 +1384,18 @@ impl ProviderRoots {
                     .map(|(name, value)| (name, Some(value)))
                     .collect(),
             )?;
+        }
+        if let Some(endpoint) = &local.switches.pi_endpoint {
+            privatefs::create_dir(&self.pi_agent)?;
+            privatefs::write_atomic(
+                &self.pi_agent.join("models.json"),
+                endpoint
+                    .config_content(local.env.get(Provider::Pi).contains_key(PI_ENDPOINT_KEY))
+                    .as_bytes(),
+            )
+            .map_err(|_| anyhow::anyhow!("could not prepare private Pi model configuration"))?;
+        } else {
+            let _ = std::fs::remove_file(self.pi_agent.join("models.json"));
         }
         Ok(())
     }
