@@ -51,6 +51,7 @@ export type QueueLocalMainMessageInput = {
   guard?: () => void
   onCorrupt?: () => never
   onPrepared?: InputOptions['onPrepared']
+  beforeQueue?: () => Promise<void>
 }
 
 /**
@@ -58,7 +59,7 @@ export type QueueLocalMainMessageInput = {
  * into the device's local outbox without requiring an online or aligned Node session.
  */
 export async function queueLocalMainMessage(input: QueueLocalMainMessageInput): Promise<PendingMessage> {
-  const { platform, networkId, clientId, conversationId, botId, text, quotes, guard, onCorrupt, onPrepared } = input
+  const { platform, networkId, clientId, conversationId, botId, text, quotes, guard, onCorrupt, onPrepared, beforeQueue } = input
   const prefix = `${networkId}.${clientId}:`
   const target: InputTarget = { kind: 'bot_main', bot_id: botId }
   const lane = messageLane({ target, conversation_id: conversationId })
@@ -137,6 +138,7 @@ export async function queueLocalMainMessage(input: QueueLocalMainMessageInput): 
     checkReady()
     const attestation = { device_id: clientId, signature }
     onPrepared?.({ message_id: prepared.body.message_id, conversation_id: conversationId, target })
+    await beforeQueue?.()
     const queued = await enqueue(scopedOutbox, {
       key: prefix + writeKeySuffix({ method: 'message', params: prepared.body }),
       method: 'message',

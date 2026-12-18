@@ -1390,7 +1390,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   flushMessagesRef.current = flushMessages
   const canSaveMessages = !ledgerFailed && joined && booted && loadedMessageConnection.current === connection && renderedConnection.current === connection && writeState.state === 'writable' && bots.length > 0
   const canQueueLocalMainMessages = !ledgerFailed && joined && renderedConnection.current === connection && (writeState.state === 'writable' || writeState.state === 'aligning')
-  const queueLocalMainMessage = async (input: { conversation_id: string; bot_id: string; text: string; quotes?: string; onPrepared?: InputOptions['onPrepared']; onSaved?: InputOptions['onSaved'] }) => {
+  const queueLocalMainMessage = async (input: { conversation_id: string; bot_id: string; text: string; quotes?: string; onPrepared?: InputOptions['onPrepared']; beforeQueue?: () => Promise<void>; onSaved?: InputOptions['onSaved'] }) => {
     ledgerGuard()
     if (!canQueueLocalMainMessages || !alive.current) {
       await outbox.all(); ledgerGuard()
@@ -1417,6 +1417,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
         },
         onCorrupt: corruptLedger,
         onPrepared: input.onPrepared,
+        beforeQueue: input.beforeQueue,
       })
       await outboxChanged().catch((caught) => showError(caught, '读取已保存的输入'))
       try { input.onSaved?.(pending) }
@@ -1435,21 +1436,23 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     ledgerGuard()
     const selectedForQueue = bots.find((bot) => bot.conversation_id === activeId.current)
     const targetForQueue = options?.target ?? (selectedForQueue ? { kind: 'bot_main' as const, bot_id: selectedForQueue.bot_id } : undefined)
-    const queueBotId = targetForQueue?.kind === 'bot_main' ? targetForQueue.bot_id : undefined
-    const queueConversationId = options?.conversation_id ?? selectedForQueue?.conversation_id
-    const queueMain = Boolean(queueBotId && queueConversationId && !files.length && !sent.length && canQueueLocalMainMessages)
+    const queueTarget = targetForQueue?.kind === 'bot_main' ? targetForQueue : undefined
+    const queueBotId = queueTarget?.bot_id
+    const queueBot = queueBotId ? bots.find((bot) => bot.bot_id === queueBotId) : undefined
+    const queueConversationId = options?.conversation_id ?? queueBot?.conversation_id ?? (!options?.target ? selectedForQueue?.conversation_id : undefined)
+    const queueTargetMatches = Boolean(queueBot && (!options?.conversation_id || queueBot.conversation_id === options.conversation_id))
+    const queueMain = Boolean(queueBotId && queueTargetMatches && queueConversationId && !files.length && !sent.length && canQueueLocalMainMessages)
     const intent = options?.intent ?? 'continue'
     if (!canSaveMessages && !queueMain || !alive.current) {
       await outbox.all(); ledgerGuard()
       throw new Error(writeState.state === 'writable' ? '先读取已授权的工作区，再保存输入。' : writeNotices[writeState.state])
     }
     if (queueMain && queueBotId && queueConversationId && options) {
-      await queueLocalMainMessage({ conversation_id: queueConversationId, bot_id: queueBotId, text, quotes: options.quotes, onPrepared: options.onPrepared, onSaved: options.onSaved })
-      if (options.supersede && intent !== 'new_task' && targetForQueue?.kind === 'bot_main') {
-        for (const question of questionsRef.current.filter((question) => question.conversation_id === queueConversationId && (question.target ? sameTarget(question.target, targetForQueue) : true) && awaitsAnswer(question, answeredRef.current))) {
+      await queueLocalMainMessage({ conversation_id: queueConversationId, bot_id: queueBotId, text, quotes: options.quotes, onPrepared: options.onPrepared, beforeQueue: options.supersede && intent !== 'new_task' && queueTarget ? async () => {
+        for (const question of questionsRef.current.filter((question) => question.conversation_id === queueConversationId && (question.target ? sameTarget(question.target, queueTarget) : true) && awaitsAnswer(question, answeredRef.current))) {
           await answerQuestion(question, ignoredAnswer).catch(() => undefined)
         }
-      }
+      } : undefined, onSaved: options.onSaved })
       return true
     }
     const selected = selectedForQueue

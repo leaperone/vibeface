@@ -86,6 +86,24 @@ test('queueLocalMainMessage signs, increments sequence, and writes verifiable sa
   assert.equal(savedSequences[messageLane({ conversation_id: conversationId, target: { kind: 'bot_main', bot_id: botId } })], 2)
 })
 
+test('queueLocalMainMessage runs beforeQueue before the durable outbox write', async () => {
+  const harness = makeHarness()
+  let observed = false
+  await queueLocalMainMessage({
+    platform: harness.platform,
+    networkId,
+    clientId,
+    conversationId,
+    botId,
+    text: '审批先处理',
+    beforeQueue: async () => {
+      observed = harness.outboxItems.size === 0
+    },
+  })
+  assert.equal(observed, true)
+  assert.equal(harness.outboxItems.size, 1)
+})
+
 test('queueLocalMainMessage refuses writes and skips signing when outbox or input-sequences is corrupt', async () => {
   const harness = makeHarness()
   const badKey = `${networkId}.${clientId}:message:corrupt-1`
