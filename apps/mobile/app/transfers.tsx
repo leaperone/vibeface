@@ -149,7 +149,7 @@ function Transfers({ connection }: { connection: NonNullable<ReturnType<typeof u
       </View>)}
       {canConfirmBatch ? <View className="gap-2">
         {preparedBatch.map(order => <Text key={order.order_id} className="text-sm">{order.name} · 服务费 {order.payment.total}</Text>)}
-        <Button disabled={working || !delivery.canManage || !status?.enabled || !status.paid_enabled || status.wallet.state !== 'unlocked'} onPress={() => { setOrigin('page'); void delivery.confirmBatch(preparedBatch) }}><Text>确认这两笔并同批分配预算</Text></Button>
+        <Button disabled={working || !delivery.canManage || !status?.enabled || !status.paid_enabled || status.wallet.state !== 'unlocked'} onPress={() => { setOrigin('page'); void delivery.confirmBatch(preparedBatch) }}><Text>{transferCopy.confirmBatchBudget}</Text></Button>
       </View> : null}
     </Card> : null}
     <View className="gap-3">

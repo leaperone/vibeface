@@ -205,9 +205,9 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
         <p>{subagentUsageLabel(progress.usage)}</p>
         {progress.tools.map(tool => <p key={tool.tool_use_id}>{subagentToolLabels[tool.kind]} · {taskLabel(tool.status)}</p>)}
       </section>)}</div></Details> : null}
-      {asked.summary ? <section className="grid gap-1"><h3 className="text-sm font-medium text-secondary">交代的事</h3><p className="break-words">{asked.summary}</p></section> : null}
+      {asked.summary ? <section className="grid gap-1"><h3 className="text-sm font-medium text-secondary">{workCopy.askedHeading}</h3><p className="break-words">{asked.summary}</p></section> : null}
       {result && !taskActive(state) && !check ? <section className="grid gap-1"><h3 className="text-sm font-medium text-secondary">{failed || !work.result_text ? "原因" : "结果"}</h3>{!failed && work.result_text ? <Markdown text={result} /> : <p className={`whitespace-pre-wrap break-words ${failed ? "text-danger" : ""}`}>{result}</p>}</section> : null}
-      {sharing.length && stop ? <section className="grid gap-1"><h3 className="text-sm font-medium text-secondary">会一起停止</h3>
+      {sharing.length && stop ? <section className="grid gap-1"><h3 className="text-sm font-medium text-secondary">{workCopy.stopTogetherHeading}</h3>
         <ul className="grid gap-1">{sharing.map((item) => <li key={item.work_id} className="flex min-w-0 items-center gap-2"><Link2 aria-hidden="true" className="size-4 shrink-0 text-secondary" /><span className="truncate">{item.title || "任务"}</span></li>)}</ul></section> : null}
       {question || focusQuestion ? <div ref={questionRef} className="scroll-mt-4">{question ? <QuestionCard key={question.question_id} question={question} inTask /> : <p role="status" className="text-sm text-secondary">{!workspace.synced ? questionFocusSyncPending : questionFocusGoneInWork}</p>}</div> : null}
       {stop ? <div className="grid gap-2">

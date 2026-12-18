@@ -59,7 +59,7 @@ export default function DeviceDetail() {
       {member.entry && (device.ready?.principal.can_manage || device.ready?.principal.source === 'local_session')
         ? <SettingsRow href="/ai" icon={Sparkles} label="Bot 与任务" description={deviceCopy.botStatus[deviceCopy.botState(member.bot, member.online)]} />
         : <SettingsRow icon={Bot} label={deviceCopy.botStatus[deviceCopy.botState(member.bot, member.online)]} />}
-      {!member.entry && device.ready?.principal.can_manage && target ? <SettingsRow icon={ArrowRightLeft} label="切换到它" disabled={switching.busy !== null} onPress={() => void switching.run('switch', ({ rebind }) => device.connect(target, rebind))}>
+      {!member.entry && device.ready?.principal.can_manage && target ? <SettingsRow icon={ArrowRightLeft} label={deviceCopy.switchToIt} disabled={switching.busy !== null} onPress={() => void switching.run('switch', ({ rebind }) => device.connect(target, rebind))}>
         {switching.error ? <View className="basis-full ps-11"><ErrorText error={switching.error} /></View> : null}
       </SettingsRow> : null}
     </SettingsGroup> : null}

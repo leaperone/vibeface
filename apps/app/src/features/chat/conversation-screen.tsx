@@ -323,14 +323,14 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   if (missing) return <section className="conversation-screen" aria-label="对话"><Chat key="missing" entries={[]} empty={<NoBot />} /></section>
   const history = active && bot ? <TaskHistory key={`task-history:${conversationId}`} tasks={tasks} runs={runs} botId={bot.bot_id} attention={attention} running={runningHandoffs} open={activityOpen} onOpenChange={setActivityOpen} onOpen={openActivity} from={activityFrom}
     before={<>
-      {cards.length || requery ? <ActivitySection title="要处理">{cards}{requery && !reconciling.length ? <div className="grid gap-2"><p className="text-sm text-secondary">再查一次只会更新记录，不会重新执行。</p><ActionButton variant="ghost" className="justify-self-start" disabled={!workspace.connectionOnline} action={() => workspace.refresh()}>再查一次</ActionButton></div> : null}</ActivitySection> : null}
+      {cards.length || requery ? <ActivitySection title="要处理">{cards}{requery && !reconciling.length ? <div className="grid gap-2"><p className="text-sm text-secondary">再查一次只会更新记录，不会重新执行。</p><ActionButton variant="ghost" className="justify-self-start" disabled={!workspace.connectionOnline} action={() => workspace.refresh()}>{activityCopy.refresh}</ActionButton></div> : null}</ActivitySection> : null}
       {sending.length ? <ActivitySection title="发送中">{sending.map(inputStatus)}</ActivitySection> : null}
       {inputTarget ? <InputQueue target={inputTarget} /> : null}
     </>}
     after={<>
-      {changeGroups.length ? <ActivitySection title="最近改动">{changeGroups.map((records) => <ChangeCard key={records[0].change_id} records={records} schedules={data?.bot_settings?.schedules ?? []} overwritten={data?.overwritten ?? []} />)}</ActivitySection> : null}
+      {changeGroups.length ? <ActivitySection title={conversationCopy.recentChanges}>{changeGroups.map((records) => <ChangeCard key={records[0].change_id} records={records} schedules={data?.bot_settings?.schedules ?? []} overwritten={data?.overwritten ?? []} />)}</ActivitySection> : null}
       {grouped.loose.sent.length ? <ActivitySection title="发给其他 Bot">{grouped.loose.sent.map(sentRow)}</ActivitySection> : null}
-      {runtime ? <ActivitySection title="运行信息"><p className="text-sm text-secondary">{runtimeLabel(runtime)}</p></ActivitySection> : null}
+      {runtime ? <ActivitySection title={conversationCopy.runtimeInfo}><p className="text-sm text-secondary">{runtimeLabel(runtime)}</p></ActivitySection> : null}
     </>} /> : null
   if (bot && !data) return <section className="conversation-screen" aria-label="对话">{history}<ChatSkeleton /></section>
 
@@ -398,7 +398,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
         }}
       >
         <InlineError error={sendError} className="basis-full" />
-        {inputTarget.kind === 'routine' ? <Button type="button" variant="ghost" size="sm" onClick={() => chooseInput('main')}>改回主聊天</Button> : null}
+        {inputTarget.kind === 'routine' ? <Button type="button" variant="ghost" size="sm" onClick={() => chooseInput('main')}>{conversationCopy.backToMain}</Button> : null}
         {needsSetup && !starting && !activeJobs.some((job) => inJobGroup('executing', job.state)) && entries.length && !notice ? <Link to={setupTo} params={{ deviceId: setupDevice ?? '' }} search={{ bot: bot?.bot_id }} className="inline-flex items-center gap-0.5 font-medium text-foreground underline-offset-4 hover:underline max-md:min-h-11">去设置<ChevronRight aria-hidden="true" className="size-3.5" /></Link> : null}
       </PromptInput> : null}
     </section>
@@ -516,9 +516,9 @@ function SentToBot({ sent, to }: { sent: SentBotMessage; to: { name: string; bot
 /** `retry`: 重试, only offered while its message is the newest. */
 function JobLine({ job, retry, refresh }: { job: ManagerJob; retry?: () => Promise<void>; refresh: () => Promise<void> }) {
   return <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-    <span className="flex shrink-0 items-center gap-1 text-danger"><CircleX aria-hidden="true" className="size-4 shrink-0" />没能回复</span>
+    <span className="flex shrink-0 items-center gap-1 text-danger"><CircleX aria-hidden="true" className="size-4 shrink-0" />{conversationCopy.failedReply}</span>
     {job.failure ? <span className="min-w-0 truncate text-secondary" title={job.failure.detail}>{failureText(job.failure.kind) || failureReason(job.failure.detail)}</span> : null}
-    {retry ? <ActionButton variant="ghost" className="-ms-1" action={retry}><RotateCcw aria-hidden="true" />重试</ActionButton> : <ActionButton variant="ghost" action={refresh}>再查一次</ActionButton>}
+    {retry ? <ActionButton variant="ghost" className="-ms-1" action={retry}><RotateCcw aria-hidden="true" />重试</ActionButton> : <ActionButton variant="ghost" action={refresh}>{activityCopy.refresh}</ActionButton>}
   </div>
 }
 

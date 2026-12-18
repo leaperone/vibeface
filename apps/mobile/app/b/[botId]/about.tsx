@@ -109,7 +109,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
           </View>
           <Text numberOfLines={2} className="text-sm text-muted">{scheduleDetail(schedule) || schedule.prompt}</Text>
           <Text className="text-sm text-muted">按已保存的约定触发。{schedule.every_minutes === undefined ? contactCopy.once : contactCopy.recurring}</Text>
-          {cause && sourceBot ? <Link href={{ pathname: '/b/[botId]', params: { botId: sourceBot.bot_id, message: cause.message_id } }} asChild><Button variant="ghost" className="self-start"><Text>查看原约定</Text></Button></Link> : null}
+          {cause && sourceBot ? <Link href={{ pathname: '/b/[botId]', params: { botId: sourceBot.bot_id, message: cause.message_id } }} asChild><Button variant="ghost" className="self-start"><Text>{botCopy.viewOriginal}</Text></Button></Link> : null}
           <View className="flex-row flex-wrap gap-2 pt-1">
             <ActionButton variant="secondary" size="sm" icon={schedule.enabled ? Pause : Play} disabled={!shared.writable} action={() => shared.controlSchedule(schedule.schedule_id, schedule.enabled ? 'pause' : 'resume')}>{schedule.enabled ? botCopy.pauseSchedule : botCopy.resumeSchedule}</ActionButton>
             <Button variant="secondary" size="sm" disabled={!shared.writable} onPress={() => Alert.alert(`删除「${schedule.name}」？`, undefined, [

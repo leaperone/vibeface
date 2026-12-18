@@ -74,6 +74,7 @@
 | #943、#944、#945、#946、#948、#950 | 浏览器 WebSocket 修复、核心热点性能优化、Mobile 性能、共享文案整理 | 不适用：不改变用户可见行为；#944 对 `crates/client` 的改动已随合并进入桌面端，桌面测试与 client 测试通过 |
 | 本轮 leftover copy | 共享传输字段、加入审批、分诊授权码、连接胶囊短标签、工作/反馈/找回标题 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover JSX copy | 共享工作详情、上下文、记忆、引用取消、AI picker 等 JSX 文本节点 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
+| leftover action copy | 共享稍后输入按钮、协作状态说明、工作详情标题、扫码退出、授权码生成等 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 
 ### 不适用
 

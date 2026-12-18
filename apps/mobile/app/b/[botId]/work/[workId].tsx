@@ -161,11 +161,11 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
       </> : <Text>{workCopy.missingCoordination}</Text>}
       <Text className="text-sm text-muted">{workCopy.queueNote}</Text>
     </Details> : null}
-    {asked.summary ? <Section title="交代的事"><Text selectable>{asked.summary}</Text></Section> : null}
+    {asked.summary ? <Section title={workCopy.askedHeading}><Text selectable>{asked.summary}</Text></Section> : null}
     {result && !active ? <Section title={!failed && (work.result_text || state === 'completed') ? '结果' : '原因'}><Text selectable className={cn(failed && 'text-danger')}>{result}</Text></Section> : null}
     {check ? <ConfirmCard check={check} /> : null}
     {question || focusQuestion ? <View onLayout={focusQuestion ? ({ nativeEvent }) => { if (located.current !== focusQuestion) { located.current = focusQuestion; const y = Math.max(0, nativeEvent.layout.y - 16); requestAnimationFrame(() => scroll.current?.scrollTo({ y, animated: false })) } } : undefined}>{question ? <QuestionCard key={question.question_id} question={question} inTask /> : <Text role="status" className="text-sm text-muted">{!shared.synced ? questionFocusSyncPending : questionFocusGoneInWork}</Text>}</View> : null}
-    {canStop && sharing.length ? <Section title="会一起停止">
+    {canStop && sharing.length ? <Section title={workCopy.stopTogetherHeading}>
       {sharing.map((item) => <View key={item.work_id} className="flex-row items-center gap-2">
         <Icon as={Link2} className="size-4 text-muted" /><Text numberOfLines={1} className="shrink">{item.title || '任务'}</Text>
       </View>)}

@@ -180,7 +180,7 @@ export function RecoveryReview() {
           <Icon as={deviceIcon({ kind: member.kind, name: member.name, current: false })} className="size-4 text-muted" />
           <View className="min-w-0 flex-1 py-1.5">
             <Text numberOfLines={1} className={gone ? 'text-muted line-through' : undefined}>{member.name}</Text>
-            {gone ? <Text className="text-sm text-danger">生效后移出</Text> : null}
+            {gone ? <Text className="text-sm text-danger">{recoveryCopy.removeAfterEffective}</Text> : null}
           </View>
           {required ? <Text className="text-sm text-muted">当前连接</Text> : <>
             <Text className="text-sm">丢了</Text>

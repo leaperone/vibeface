@@ -129,7 +129,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
       </View>) : <SettingsRow icon={MessagesSquare} label="尚无外部会话归属记录" description="Bot 自身运行不会自动建立这类外部记录。" />}
     </SettingsGroup>
     <SettingsGroup title={contextCopy.backgroundWork}>
-      <SettingsRow icon={CalendarClock} label={scheduler ? remote?.reachable === false || !connected ? '后台工作状态未知' : open.length ? openBackgroundWorkLabel(open.length) : '当前记录没有未结束的后台工作' : contextCopy.backgroundWorkUnprovided} description="显示最近状态，不代表实际执行顺序。其他设备可能只显示近期部分记录。" />
+      <SettingsRow icon={CalendarClock} label={scheduler ? remote?.reachable === false || !connected ? '后台工作状态未知' : open.length ? openBackgroundWorkLabel(open.length) : '当前记录没有未结束的后台工作' : contextCopy.backgroundWorkUnprovided} description={collaborationCopy.recentStatusNote} />
       {open.map((job) => <JobObservation key={job.trigger} job={job} unknown={!connected || remote?.reachable === false} />)}
       {history.length ? <Fold label={collaborationCopy.backgroundHistory(history.length)}>{history.map((job) => <JobObservation key={job.trigger} job={job} unknown={false} />)}</Fold> : null}
       {scheduler?.unanswered.length ? <SettingsRow icon={CircleHelp} label={`${scheduler.unanswered.length} 条消息未等到回复`} description="回到对话查看和处理。" href={`/b/${bot.bot_id}`} /> : null}

@@ -397,6 +397,8 @@ export const transferCopy = {
   prepareDetails: '下一步会把文件交给当前连接的可信设备加密，还不付款。同一文件和条款不会重复发送。原订单完成后，选择相同文件和条款，点“作为新订单再次发送”才会另建一笔。',
   prepare: (mode: DeliveryMode) => mode === 'paid' ? '查看费用' : '下一步',
   confirm: (mode: DeliveryMode) => mode === 'paid' ? '确认并分配预算' : '确认发送',
+  /** Two-order paid batch. Do not merge into `confirm`. */
+  confirmBatchBudget: '确认这两笔并同批分配预算',
   maxSize: (bytes: number) => `最大 ${sizeLabel(bytes, { rounding: 'floor' })}`,
   tooLarge: (bytes: number) => `文件超过 ${sizeLabel(bytes, { rounding: 'floor' })}，换一个小点的`,
   enable: '启用文件传输',

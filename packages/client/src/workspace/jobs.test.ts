@@ -7,6 +7,9 @@ import { mergeOwnerJobs, parseHistoryPage } from './model.ts'
 import { inJobGroup, jobGroups, isJobState } from './types.ts'
 import { addDeviceCopy, deviceCopy, joinCopy, passwordCopy, recoveryCopy, waitingCopy } from '../identity/copy.ts'
 import { contactCopy } from '../chat/contact.ts'
+import { transferCopy } from '../delivery/model.ts'
+import { botCopy } from './bot-settings.ts'
+import { activityCopy, collaborationCopy, conversationCopy, workCopy, workStopLabel } from './labels.ts'
 
 function managerJob(value: unknown) {
   const page = parseHistoryPage({ conversation_id: 'chat', history_authority: 'owner', section: 'jobs',
@@ -178,6 +181,33 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.notEqual(deviceCopy.ai.conversationAi, deviceCopy.ai.coordinatorTitle)
   assert.equal(deviceCopy.ai.currentPrimary, '当前主力')
   assert.notEqual(deviceCopy.ai.currentPrimary, deviceCopy.ai.simpleTitle)
+  assert.equal(joinCopy.pasteInstead, '不扫了，粘贴链接')
+  assert.notEqual(joinCopy.pasteInstead, joinCopy.paste)
+  assert.notEqual(joinCopy.pasteInstead, joinCopy.pasteFirst)
+  assert.equal(waitingCopy.createToken, '生成授权码')
+  assert.notEqual(waitingCopy.createToken, waitingCopy.copyToken)
+  assert.equal(recoveryCopy.removeAfterEffective, '生效后移出')
+  assert.notEqual(recoveryCopy.removeAfterEffective, recoveryCopy.autoEnter)
+  assert.equal(deviceCopy.switchToIt, '切换到它')
+  assert.equal(transferCopy.confirmBatchBudget, '确认这两笔并同批分配预算')
+  assert.notEqual(transferCopy.confirmBatchBudget, transferCopy.confirm('paid'))
+  assert.equal(botCopy.viewOriginal, '查看原约定')
+  assert.notEqual(botCopy.viewOriginal, botCopy.adjustInstructions)
+  assert.equal(collaborationCopy.recentStatusNote, '显示最近状态，不代表实际执行顺序。其他设备可能只显示近期部分记录。')
+  assert.equal(workCopy.askedHeading, '交代的事')
+  assert.notEqual(workCopy.askedHeading, workCopy.originalPromptLabel)
+  assert.equal(workCopy.stopTogetherHeading, '会一起停止')
+  assert.notEqual(workCopy.stopTogetherHeading, workStopLabel(1))
+  assert.equal(conversationCopy.backToMain, '改回主聊天')
+  assert.equal(conversationCopy.failedReply, '没能回复')
+  assert.equal(conversationCopy.recentChanges, '最近改动')
+  assert.equal(conversationCopy.runtimeInfo, '运行信息')
+  assert.equal(activityCopy.saveEdit, '保存输入修改')
+  assert.equal(activityCopy.abandonEdit, '放弃编辑')
+  assert.equal(activityCopy.handleNow, '现在处理')
+  assert.equal(activityCopy.editInput, '编辑输入')
+  assert.notEqual(activityCopy.editInput, activityCopy.editDeferred)
+  assert.equal(activityCopy.cancelDeferred, '取消稍后输入')
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -293,6 +323,18 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/workspace/collaboration-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'sent-only copy comes from collaborationCopy.sentOnly', pattern: /这里只记录了发出的消息，对方是否收到或回复尚不清楚/ },
     { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'unnamed device copy comes from deviceCopy.unnamed', pattern: /设备 \$\{index \+ 1\}/ },
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'AI picker leftover copy comes from deviceCopy.ai', pattern: /['"]对话 AI['"]|['"]当前主力['"]|['"]停用 AI['"]/ },
+    { files: ['apps/app/src/features/workspace/collaboration-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'recent-status copy comes from collaborationCopy.recentStatusNote', pattern: /显示最近状态，不代表实际执行顺序/ },
+    { files: ['apps/app/src/features/lab/transfers.tsx', 'apps/mobile/app/transfers.tsx'], rule: 'batch-confirm copy comes from transferCopy.confirmBatchBudget', pattern: /确认这两笔并同批分配预算/ },
+    { files: ['apps/app/src/features/identity/connection-screen.tsx', 'apps/mobile/src/features/devices/scanner.tsx'], rule: 'scanner paste copy comes from joinCopy.pasteInstead', pattern: /不扫了，粘贴链接/ },
+    { files: ['apps/app/src/features/workspace/workspace-chat.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'deferred-input actions come from activityCopy', pattern: /保存输入修改|放弃编辑|现在处理|['"]编辑输入['"]|>编辑输入<|>取消稍后输入<|取消稍后输入/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'asked/stop headings come from workCopy', pattern: /交代的事|会一起停止/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'back-to-main copy comes from conversationCopy.backToMain', pattern: /改回主聊天/ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'view-original copy comes from botCopy.viewOriginal', pattern: /查看原约定/ },
+    { files: ['apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/app/external-chat.tsx'], rule: 'create-token copy comes from waitingCopy.createToken', pattern: /生成授权码/ },
+    { files: ['apps/app/src/features/identity/recovery-controls.tsx', 'apps/mobile/src/features/recovery/recovery.tsx'], rule: 'remove-after-effective copy comes from recoveryCopy.removeAfterEffective', pattern: /生效后移出/ },
+    { files: ['apps/app/src/features/devices/devices.tsx', 'apps/mobile/app/device/[deviceId].tsx'], rule: 'switch-device copy comes from deviceCopy.switchToIt', pattern: /切换到它/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId]/activity.tsx'], rule: 'activity headings come from conversationCopy', pattern: /最近改动|运行信息/ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'failed-reply copy comes from conversationCopy.failedReply', pattern: /没能回复/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

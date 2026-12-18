@@ -69,7 +69,7 @@ function Scanner({ onTicket, onCancel }: { onTicket(ticket: string): void; onCan
   }, [])
   return <div className="grid gap-3">
     {error ? <InlineError error={error} /> : <video ref={video} className="aspect-square w-full rounded-control bg-black object-cover" playsInline muted aria-label="对准二维码" />}
-    <Button type="button" variant="ghost" className="-ms-3 w-fit" onClick={onCancel}>不扫了，粘贴链接</Button>
+    <Button type="button" variant="ghost" className="-ms-3 w-fit" onClick={onCancel}>{joinCopy.pasteInstead}</Button>
   </div>
 }
 
