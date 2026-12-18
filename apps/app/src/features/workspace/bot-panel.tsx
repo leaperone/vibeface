@@ -177,7 +177,7 @@ export function BotPanelButton() {
                   {!schedule.enabled || schedule.next_run_at_ms !== null ? <span aria-hidden="true">·</span> : null}<span>{scheduleFrequency(schedule)}</span>
                   {detail ? <span className="basis-full truncate" title={detail}>{detail}</span> : null}
                   <span className="basis-full">按已保存的约定触发。{once ? contactCopy.once : contactCopy.recurring}</span>
-                  {cause && workspace.bots.some(item => item.conversation_id === cause.conversation_id) ? <Link to="/" search={{ conversation: cause.conversation_id, message: cause.message_id }} className="min-h-11 underline underline-offset-4" onClick={() => setOpen(false)}>查看原约定</Link> : null}
+                  {cause && workspace.bots.some(item => item.conversation_id === cause.conversation_id) ? <Link to="/" search={{ conversation: cause.conversation_id, message: cause.message_id }} className="min-h-11 underline underline-offset-4" onClick={() => setOpen(false)}>{botCopy.viewOriginal}</Link> : null}
                 </span>}>
                 {confirming === schedule.schedule_id ? <>
                   <Button type="button" variant="ghost" autoFocus onClick={() => { refocus.current = schedule.schedule_id; setConfirming(null) }}>取消</Button>

@@ -13,7 +13,7 @@ import { requestRuns, runOutcome, taskOpen } from '@vibeface/client/chat/runs.ts
 import { unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/node.ts'
 import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
-import { activityCopy, attachmentCountLabel, chatTaskState, confirmText, interruptedCopy, nodeName, ownerAwayTitle, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { activityCopy, attachmentCountLabel, chatTaskState, confirmText, conversationCopy, interruptedCopy, nodeName, ownerAwayTitle, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
 import { assertDeferredInputControllable, inputReceiptLocksDeferredControl, taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer, foldAnswers, questionOpen, questionParts, workApproval } from '@vibeface/client/workspace/questions.ts'
@@ -214,13 +214,13 @@ function DeferredQueue({ inputs }: { inputs: QueuedInput[] }) {
       const index = lane.findIndex((other) => other.input.message_id === item.input.message_id)
       const draft = editing?.id === item.input.message_id ? editing : null
       if (draft) return <ActionCard key={item.input.message_id} title={activityCopy.editDeferred} icon={Hourglass} actions={<>
-        {button(item, { kind: 'edit', text: draft.text, attachments: item.input.attachments ?? [] }, '保存输入修改', { variant: 'secondary' })}
-        <Button variant="ghost" disabled={busy !== null} onPress={() => setEditing(null)}><Text>放弃编辑</Text></Button>
+        {button(item, { kind: 'edit', text: draft.text, attachments: item.input.attachments ?? [] }, activityCopy.saveEdit, { variant: 'secondary' })}
+        <Button variant="ghost" disabled={busy !== null} onPress={() => setEditing(null)}><Text>{activityCopy.abandonEdit}</Text></Button>
       </>}><Textarea accessibilityLabel={activityCopy.editDeferred} value={draft.text} maxLength={100000} onChangeText={(text) => setEditing({ id: draft.id, text })} /></ActionCard>
       return <ActionCard key={item.input.message_id} title="已保存，稍后处理" icon={Hourglass} actions={<>
-        {button(item, { kind: 'release' }, '现在处理', { variant: 'secondary' })}
-        <Button variant="ghost" disabled={lockedFor(item)} onPress={() => setEditing({ id: item.input.message_id, text: item.input.text })}><Text>编辑输入</Text></Button>
-        {button(item, { kind: 'cancel' }, '取消稍后输入')}
+        {button(item, { kind: 'release' }, activityCopy.handleNow, { variant: 'secondary' })}
+        <Button variant="ghost" disabled={lockedFor(item)} onPress={() => setEditing({ id: item.input.message_id, text: item.input.text })}><Text>{activityCopy.editInput}</Text></Button>
+        {button(item, { kind: 'cancel' }, activityCopy.cancelDeferred)}
         {lane.length > 1 ? <>
           {button(item, { kind: 'move', before_message_id: lane[index - 1]?.input.message_id }, '上移', { icon: ArrowUp, disabled: index <= 0 })}
           {button(item, { kind: 'move', ...(lane[index + 2] ? { before_message_id: lane[index + 2].input.message_id } : {}) }, '下移', { icon: ArrowDown, disabled: index === lane.length - 1 })}
@@ -299,9 +299,9 @@ function JobLine({ job }: { job: ManagerJob }) {
   const retry = shared && newest?.role === 'user' && newest.message_id === job.message_id && !replyUnsettled(job)
     ? () => shared.retryReply(newest.message_id) : undefined
   return <View className="flex-row flex-wrap items-center gap-x-2 gap-y-1">
-    <View className="flex-row items-center gap-1"><Icon as={CircleX} className="size-4 text-danger" /><Text className="text-sm text-danger">没能回复</Text></View>
+    <View className="flex-row items-center gap-1"><Icon as={CircleX} className="size-4 text-danger" /><Text className="text-sm text-danger">{conversationCopy.failedReply}</Text></View>
     {reason ? <Text className="shrink text-sm text-muted">{reason}</Text> : null}
-    {shared ? retry ? <ActionButton variant="ghost" disabled={!shared.writable} action={retry}>重试</ActionButton> : <ActionButton variant="ghost" action={() => shared.refresh()}>再查一次</ActionButton> : null}
+    {shared ? retry ? <ActionButton variant="ghost" disabled={!shared.writable} action={retry}>重试</ActionButton> : <ActionButton variant="ghost" action={() => shared.refresh()}>{activityCopy.refresh}</ActionButton> : null}
   </View>
 }
 

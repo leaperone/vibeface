@@ -142,7 +142,7 @@ function TransferPage({ connection }: { connection: NonNullable<ReturnType<typeo
       </div>)}
       {canConfirmBatch ? <div className="grid gap-2">
         {preparedBatch.map(order => <p key={order.order_id} className="text-sm">{order.name} · 服务费 {order.payment.total}</p>)}
-        <Button type="button" disabled={working || !delivery.canManage || !status?.enabled || !status.paid_enabled || status.wallet.state !== 'unlocked'} onClick={() => { setOrigin('page'); void delivery.confirmBatch(preparedBatch) }}>确认这两笔并同批分配预算</Button>
+        <Button type="button" disabled={working || !delivery.canManage || !status?.enabled || !status.paid_enabled || status.wallet.state !== 'unlocked'} onClick={() => { setOrigin('page'); void delivery.confirmBatch(preparedBatch) }}>{transferCopy.confirmBatchBudget}</Button>
       </div> : null}
     </section> : null}
     <section aria-labelledby="transfer-orders" className="grid gap-3">

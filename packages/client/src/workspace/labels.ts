@@ -124,6 +124,8 @@ export const collaborationCopy = {
   backgroundHistory: (count: number) => `后台工作历史 · ${count}`,
   sentOnly: '这里只记录了发出的消息，对方是否收到或回复尚不清楚。',
   unrecordedProject: '未记录项目',
+  /** Status-order disclaimer. Do not merge into `backgroundWorkUnprovided`. */
+  recentStatusNote: '显示最近状态，不代表实际执行顺序。其他设备可能只显示近期部分记录。',
 } as const
 export const memoryConflictLabel = (reason: string) => reason === 'user_controlled' ? '受用户保护，未自动覆盖' : reason === 'epoch_changed' ? '数据版本已变化，未覆盖现有记忆' : reason === 'revision_changed' ? '记忆已被更新，未覆盖新值' : reason === 'capacity_exceeded' ? '记忆数量已达上限，未提交这条新增记忆' : '提交冲突，未覆盖现有记忆'
 export function memoryConflictRevisionLine(conflict: { expected_revision?: string | null; actual_revision?: string | null }): string {
@@ -263,6 +265,10 @@ export const workCopy = {
   reading: "正在读取工作",
   planSummary: (count: number) => `最近步骤摘要 · ${count}`,
   originalPromptLabel: "交代的原文",
+  /** Section heading. Do not merge into `originalPromptLabel`. */
+  askedHeading: "交代的事",
+  /** Section heading. Do not merge into `workStopLabel`. */
+  stopTogetherHeading: "会一起停止",
   historySource: "来源：共享历史中的工作记录。完整执行历史未提供。",
   /** Retry control. Do not merge into `reading`. */
   reread: "重新读取工作",
@@ -296,6 +302,11 @@ export const conversationCopy = {
   relocateRecord: "重新定位原记录",
   /** Failed routine record retry. Do not merge into `relocateRecord` or `workCopy.reread`. */
   rereadRecord: "重新读取原记录",
+  backToMain: "改回主聊天",
+  /** Failed job row. Do not merge into log `eventTitles`. */
+  failedReply: "没能回复",
+  recentChanges: "最近改动",
+  runtimeInfo: "运行信息",
 } as const
 export function unreadCountLabel(count: number): string {
   return `${count} 条未读`
@@ -331,6 +342,12 @@ export const activityCopy = {
   reconcilingTitle: "这次回复的结果待确认",
   refresh: "再查一次",
   editDeferred: "编辑稍后输入",
+  /** Button while a deferred input is already open. Do not merge into `editDeferred`. */
+  editInput: "编辑输入",
+  saveEdit: "保存输入修改",
+  abandonEdit: "放弃编辑",
+  handleNow: "现在处理",
+  cancelDeferred: "取消稍后输入",
   supplementNote: "补充说明（可选）",
 } as const
 

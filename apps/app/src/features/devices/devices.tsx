@@ -276,7 +276,7 @@ export function DeviceDetail({ deviceId }: { deviceId: string }) {
     {row.kind === "node" && !copied ? row.entry && (canManage || localSession) ? <Section title={terms.ai.label} bare><AiSettings targetName={isLoopback(address) ? undefined : row.name} /></Section> : <Section title={terms.ai.label}>
       <div className="grid gap-1">
         <p>{deviceCopy.botStatus[deviceCopy.botState(row.bot, row.online)]}</p>
-        {canManage && target ? <Button type="button" variant="secondary" className="mt-2 w-fit" disabled={action.busy !== null} onClick={() => void action.run("switch", () => device.connect(target))}><ArrowRightLeft aria-hidden="true" />切换到它</Button>
+        {canManage && target ? <Button type="button" variant="secondary" className="mt-2 w-fit" disabled={action.busy !== null} onClick={() => void action.run("switch", () => device.connect(target))}><ArrowRightLeft aria-hidden="true" />{deviceCopy.switchToIt}</Button>
           : <p className="text-sm text-secondary">{canManage ? "连到它后才能修改" : editOnManager(rows.filter((item) => item.admin).map((item) => item.name))}</p>}
         {action.errorKey === "switch" ? <InlineError error={action.error} /> : null}
       </div>

@@ -489,4 +489,6 @@ test('pending bot and profile copy stay canonical', () => {
   assert.equal(botCopy.runDevice, '运行设备')
   assert.equal(botCopy.quietContact, '仅变化时联系')
   assert.equal(botCopy.cachedScheduleNote, '当前显示上次保存的约定和时间。连接后可查看最新内容。')
+  assert.equal(botCopy.viewOriginal, '查看原约定')
+  assert.notEqual(botCopy.viewOriginal, botCopy.adjustInstructions)
 })

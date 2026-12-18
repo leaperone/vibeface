@@ -20,6 +20,8 @@ export const joinCopy = {
   scan: '扫码加入',
   paste: '或粘贴加入链接',
   pasteFirst: '粘贴加入链接',
+  /** Scanner escape. Do not merge into `paste` or `pasteFirst`. */
+  pasteInstead: '不扫了，粘贴链接',
   linkFilled: '已填入加入链接',
   /** This computer is not the manager currently comparing the safety code. */
   elsewhere: '正在另一台管理设备上处理',
@@ -213,6 +215,8 @@ export const recoveryCopy = {
   file: '恢复文件',
   pickFile: '选一个恢复文件。',
   restoreTitle: '用恢复文件找回',
+  /** Pending-recovery row after the wait ends. Do not merge into `autoEnter`. */
+  removeAfterEffective: '生效后移出',
   codeLabel: '识别码',
   day: (at: number) => new Date(at).toLocaleDateString('zh-CN'),
 }
@@ -244,6 +248,7 @@ export const deviceCopy = {
   unnamed: (index: number) => `设备 ${index + 1}`,
   /** Empty-state title. Do not merge into the thrown `找不到这个设备。刷新后重试。` */
   notFound: '找不到这个设备',
+  switchToIt: '切换到它',
   /** 可用文件夹: what it is. */
   folders: '允许 AI 读写的项目目录',
   /** A computer's bot as `botReadiness` reports it; `null`: it has none set up. */
@@ -367,6 +372,8 @@ export const waitingCopy = {
   defaultOutlet: '默认去向',
   copyToken: '复制授权码',
   copiedToken: '已复制授权码',
+  /** Create a new triage token. Do not merge into `copyToken` or `tokenName`. */
+  createToken: '生成授权码',
   tokenName: '授权码名称',
   unnamedToken: '未命名',
   forwardHelp: 'https://github.com/leaperone/vibeface/blob/main/packages/docs/node.md#转发到外部聊天',

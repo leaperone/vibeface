@@ -5,7 +5,7 @@ import { Pressable, ScrollView, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { messageOf } from '@vibeface/client/lib/node.ts'
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
-import { taskLabel } from '@vibeface/client/workspace/labels.ts'
+import { conversationCopy, taskLabel } from '@vibeface/client/workspace/labels.ts'
 import { byTaskUrgency, taskNeedsPerson, workspaceTaskStateDescriptor } from '@vibeface/client/workspace/presentation.ts'
 import { EmptyState } from '@/components/kit'
 import { Button } from '@/components/arc/button'
@@ -84,7 +84,7 @@ export default function BotActivity() {
     ...activity.runs.map((run) => ({ key: `run:${run.key}`, title: run.text, data: run.rows, run })),
     section('任务对话', byTaskUrgency((shared.workspaceState?.tasks ?? []).filter((task) => task.owner_bot === botId)).map((task) => ({ key: task.task_id, node: <TaskLine href={`/task/${task.task_id}`} title={task.title}
       meta={workspaceTaskStateDescriptor[task.state].label} warning={taskNeedsPerson(task)} reason={task.waiting_reason} /> }))),
-    section('最近改动', activity.changes), section('运行信息', activity.runtime),
+    section(conversationCopy.recentChanges, activity.changes), section(conversationCopy.runtimeInfo, activity.runtime),
   ].filter(({ data }) => data.length)
   if (!sections.length) return <>{title}<EmptyState icon={ListChecks} title="暂无动态" className="flex-1 justify-center" /></>
   // ponytail: plain ScrollView; a virtualized list would unmount a half-typed note in a card scrolled far away.

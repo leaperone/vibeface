@@ -527,7 +527,7 @@ export default function ChatScreen() {
           {sendError ? <ErrorText error={sendError} /> : null}
           {inputTarget.kind !== "bot_main" ? <View className="flex-row items-center gap-2 px-2">
             <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted">{targetOption.label}</Text>
-            <Button variant="ghost" size="sm" onPress={() => { void changeTarget('main').catch((cause) => { if (currentScope.current === draftScopeKey) setSendError(messageOf(cause)) }) }}><Text>改回主聊天</Text></Button>
+            <Button variant="ghost" size="sm" onPress={() => { void changeTarget('main').catch((cause) => { if (currentScope.current === draftScopeKey) setSendError(messageOf(cause)) }) }}><Text>{conversationCopy.backToMain}</Text></Button>
           </View> : null}
         </> : null}
         </DraftComposer>

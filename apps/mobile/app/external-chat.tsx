@@ -123,7 +123,7 @@ function Triage() {
             <Button variant="secondary" disabled={busy !== ''} onPress={() => void call('token', 'create_decision_token', { label: label.trim() || '外部聊天' }).then((result) => {
               const value = (result as { token?: unknown } | null)?.token
               if (typeof value === 'string') { setToken(value); setLabel('') }
-            })}><Icon as={busy === 'token' ? LoaderCircle : Plus} /><Text>生成授权码</Text></Button>
+            })}><Icon as={busy === 'token' ? LoaderCircle : Plus} /><Text>{waitingCopy.createToken}</Text></Button>
           </View>
         </Details>
       </Details> : <View className="gap-4">{connect}</View>}

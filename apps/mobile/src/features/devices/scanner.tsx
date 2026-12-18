@@ -2,6 +2,7 @@ import { CameraView, useCameraPermissions } from 'expo-camera'
 import { Camera } from 'lucide-react-native'
 import { useCallback, useEffect, useState } from 'react'
 import { AppState, Linking, View } from 'react-native'
+import { joinCopy } from '@vibeface/client/identity/copy.ts'
 import { ErrorText, useAction } from '@/components/action'
 import { Panel } from '@/components/kit'
 import { Button } from '@/components/arc/button'
@@ -48,6 +49,6 @@ export function Scanner({ title, onScanned, onCancel }: { title: string; onScann
       </> : <View className="aspect-square overflow-hidden rounded-panel bg-surface-muted">
         <CameraView style={{ flex: 1 }} barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onMountError={() => setCameraFailed(true)} onBarcodeScanned={({ data }) => onScanned(data)} />
       </View>}
-    <Button variant="ghost" className="-ms-3 self-start" onPress={onCancel}><Text>不扫了，粘贴链接</Text></Button>
+    <Button variant="ghost" className="-ms-3 self-start" onPress={onCancel}><Text>{joinCopy.pasteInstead}</Text></Button>
   </Panel>
 }

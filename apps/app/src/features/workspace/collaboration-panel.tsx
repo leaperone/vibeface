@@ -190,7 +190,7 @@ export function CollaborationPanel({ data, botId, className }: CollaborationPane
   return <div className={cn("grid min-w-0 gap-5", className)}>
     <OwnerCard data={data} nodes={workspace.nodes} />
     {scheduler ? <Section title="未结束的后台工作" count={open.length}>
-      <p className="px-1 text-sm text-secondary">显示最近状态，不代表实际执行顺序。其他设备可能只显示近期部分记录。</p>
+      <p className="px-1 text-sm text-secondary">{collaborationCopy.recentStatusNote}</p>
       {open.length ? <ul className="grid gap-2">{open.map((job) => <JobRow key={job.trigger} job={job} data={data} botId={botId} nodes={workspace.nodes} />)}</ul> : <RecordPanel><RecordBody className="py-5 text-sm text-secondary">{scheduler.remote?.reachable === false ? "负责设备不可达，当前后台工作状态未知。" : "当前记录没有未结束的后台工作。"}</RecordBody></RecordPanel>}
       {history.length ? <Details label={collaborationCopy.backgroundHistory(history.length)}><ul className="grid gap-2">{history.map((job) => <JobRow key={job.trigger} job={job} data={data} botId={botId} nodes={workspace.nodes} />)}</ul></Details> : null}
     </Section> : <RecordPanel><RecordBody className="flex items-start gap-2 py-4 text-sm text-secondary"><Unplug aria-hidden="true" className="mt-0.5 size-4 shrink-0" />后台工作状态暂未提供。</RecordBody></RecordPanel>}

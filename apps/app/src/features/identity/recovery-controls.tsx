@@ -245,7 +245,7 @@ export function RecoveryReview() {
           <Icon aria-hidden="true" className="size-4 shrink-0 text-secondary" />
           <span className="grid min-w-0 flex-1 py-1.5">
             <span className={cn('truncate', gone && 'text-secondary line-through')}>{member.name}</span>
-            {gone ? <span className="text-sm text-danger">生效后移出</span> : null}
+            {gone ? <span className="text-sm text-danger">{recoveryCopy.removeAfterEffective}</span> : null}
           </span>
           {required ? <span className="text-sm text-secondary">当前连接</span>
             : <label className="-me-3 flex min-h-11 cursor-pointer items-center gap-2 px-3 text-sm">丢了<Switch checked={gone} onCheckedChange={next => { const checked = next === true;  setLost(checked ? [...lost, member.device_id] : lost.filter((id) => id !== member.device_id))  }} /></label>}

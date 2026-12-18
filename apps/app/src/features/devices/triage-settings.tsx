@@ -167,7 +167,7 @@ export function TriageSettings() {
           <Button type="button" variant="secondary" disabled={Boolean(busy)} onClick={() => void call("token", "create_decision_token", { label: label.trim() || chat }).then((result) => {
             const value = (result as { token?: unknown } | null)?.token
             if (typeof value === "string") { setToken(value); setLabel("") }
-          })}><BusyIcon busy={busy === "token"} icon={Plus} />生成授权码</Button>
+          })}><BusyIcon busy={busy === "token"} icon={Plus} />{waitingCopy.createToken}</Button>
         </div>
       </Details>
     </SettingsDisclosure> : <div className="grid gap-3 px-4 py-3 sm:ps-15">
