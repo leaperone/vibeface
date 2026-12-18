@@ -121,7 +121,7 @@ Bot 通过本机 `vibeface tool` 命令调用限定到当前网络和聊天的�
 | 产品 | 程序 | 登录 | Node 怎么运行 |
 |---|---|---|---|
 | Claude Code | `claude` | 直接复用宿主机 Claude CLI 登录，或使用现有认证环境。未登录时直接执行 `claude auth login` | `claude -p` 进程（顺序 Bot 回合复用常驻暖进程），`bypassPermissions` |
-| pi | npm 包 `@earendil-works/pi-coding-agent` 的 `pi` | pi 里的 `/login`，或所用服务的密钥变量 | 每轮和每个任务一个 `pi --mode rpc --no-extensions` 进程 |
+| pi | npm 包 `@earendil-works/pi-coding-agent` 的 `pi` | pi 里的 `/login`，或所用服务的密钥变量 | Bot 会话复用健康的 `pi --mode rpc --no-extensions` 进程，派发工作每项独立启动进程 |
 | opencode | `opencode` | **AI 服务** 提供带私有 XDG 与 DB 路径的 `opencode --standalone auth login`，或现有认证环境 | 回环地址上的一个 `opencode serve`；Node 建的会话允许全部工具、拒绝提问，规则排在本人配置之后。Bot 的常驻指令写入会话指令条目（`PUT /api/experimental/session/{id}/instructions/entries/vibeface`），新建会话或恢复会话需要重发指令时写入，压缩上下文不丢；opencode 没有该接口（404/405）时回合失败并提示升级。子 Agent 的会话不带这些规则 |
 
 #### opencode 自定义模型服务
@@ -563,7 +563,7 @@ Node 从整张表里抽取开放 relay 并行验证，先按历史通过次数�
 
 管理 Agent 忙时，追加消息进入持久队列。尚未开始的本人消息优先于工作结果等后续轮次，同一 Bot 的主聊天一次只运行一个管理轮。独立 Agent task 各有本机 session 和 Memory staging writer，定时 routine 每次使用独立临时 session，不复用主聊天的 token、Context 或原生历史。管理轮派发工作后即结束，不等待工作；工作结束时它的结果作为新的一轮入队，Agent 汇报并可继续派发。关闭网页不会停止 Node 上的工作，但执行设备关机、休眠或断网会影响推进。
 
-`vibeface tool` 供正在运行的 Bot 轮次调用。Node 为该轮注入工具地址和 `VIBEFACE_TOOL_TOKEN`，并在轮次结束后撤销权限。普通终端不会继承这份令牌。不要从其他会话读取或复制令牌，也不要把已登录网页的凭据用于工具入口。
+`vibeface tool` 供正在运行的 Bot 轮次调用。Node 为该轮注入工具地址和短期令牌。普通终端不会继承这份令牌。Pi 常驻会话通过 Node 私有的 `VIBEFACE_TOOL_TOKEN_FILE` 动态读取当前回合令牌，常驻会话结束或 Node 停止后删除令牌文件。不要从其他会话读取或复制令牌，也不要把已登录网页的凭据用于工具入口。
 
 要交办新工作，请用已加入个人网络、持有成员签名身份的浏览器打开 Bot 聊天，发送包含目标、项目目录和范围的新任务，让 Bot 在新一轮调用 `dispatch_work`。浏览器尚未加入时，先按[添加自己的设备](#添加自己的设备)完成客户端加入和批准。普通终端可读取状态、配置本机，例如 `vibeface node settings`、`vibeface node configure`；本机操作者权限和本机管理 cookie 都不能代替成员签名派发。
 
@@ -572,7 +572,7 @@ Node 从整张表里抽取开放 relay 并行验证，先按历史通过次数�
 - **停止当前回复**只请求取消当前管理轮，并撤销该轮的 Node 工具权限。已输出的部分回复保留为一条标记“已停止”的回答。取消待确认时不能当作已经停止，也不停止已派发的工作。
 - **停止工作**作用于选中的工作，中断它的原生 turn，并一并停止它委派出的工作。任何入口都能停止其他设备上的工作。停止请求先存在本机再发送，直到工作结束都不会放弃：目标离线时入口以 3 秒起、最长 1 分钟的间隔持续投递，设备上线后照样收到并停下；执行设备在 `turn/interrupt` 失败或重启后先读回合再重发，回合已结束就不再中断。页面显示“停止中”，30 秒仍未确认显示“还在尝试停止”。执行器接受中断后 30 秒回合仍未结束时再读一次：仍在运行就再发，读不到则进入待核对。
 
-Codex、Claude Code、pi 和 OpenCode 的活动输入走各自原生补充路径。每条输入区分设备保存、执行设备接纳、服务接受、实际回合归属和结果未知，不能仅凭提交成功显示 Bot 已读。完整附件按同目标顺序交付。当前 Cursor ACP 适配器未提供原生 steer，活动补充仍有缺口。Codex 线程创建时把本轮工具令牌和本机工具地址写进 Shell 环境，续接同一线程沿用该令牌；每次使用仍核验当前 attempt 和权限围栏。Node 重启沿用上次的工具端口，端口变化时 Codex 开新线程；Claude Code、pi、OpenCode 和 Cursor 每轮重新拿到工具地址，原会话继续使用。Codex 以 App Server 回合结束确认停止。Claude Code、pi 和 OpenCode 以 Provider 终态或受管进程退出确认，Cursor 须 Provider 终态。停止得到确认时保留 native session，下一轮接着用；无法确认时进入待确认并保留部分回复，native session 作废，下一轮重建。停止回复与停止已派发工作分别操作。
+Codex、Claude Code、pi 和 OpenCode 的活动输入走各自原生补充路径。每条输入区分设备保存、执行设备接纳、服务接受、实际回合归属和结果未知，不能仅凭提交成功显示 Bot 已读。完整附件按同目标顺序交付。当前 Cursor ACP 适配器未提供原生 steer，活动补充仍有缺口。Codex 线程创建时把本轮工具令牌和本机工具地址写进 Shell 环境，续接同一线程沿用该令牌；每次使用仍核验当前 attempt 和权限围栏。Node 重启沿用上次的工具端口，端口变化时 Codex 开新线程；Claude Code、OpenCode 和 Cursor 每轮重新拿到工具地址；Pi 常驻 Bot 会话固定 Node 私有工具文件路径，每轮刷新文件内容，原会话继续使用。Codex 以 App Server 回合结束确认停止。Claude Code、pi 和 OpenCode 以 Provider 终态或受管进程退出确认，Cursor 须 Provider 终态。停止得到确认时保留 native session，下一轮接着用；无法确认时进入待确认并保留部分回复，native session 作废，下一轮重建。停止回复与停止已派发工作分别操作。
 
 Agent 通过 Node 的 `dispatch_work` 工具派发工作，例如 `vibeface tool dispatch_work --json '{"title":"跑测试","prompt":"...","cwd":"...","call_ref":"REF","target_node":"<设备编号>"}'`。`title` 是给本人看的几个字，任务卡片以它为名，`prompt` 放在详细信息里。省略 `target_node` 时派发到本机，由 `agent` 指定的产品执行。即使启用了多个执行产品，也可省略 `agent`：新工作优先使用当前 Bot 的产品，未启用该产品执行时选第一个已启用的产品；带 `thread` 或 `continues` 时沿用原工作的产品。Codex 工作由 CLI 先向 Node 登记，再直接连本机 App Server 开线程、以完全访问（`approvalPolicy=never`、`danger-full-access`）发一个 turn，Node 记录并观察它。`target_node` 是另一台设备时，任务交给那台设备的协调 Agent，作为它的一轮执行，由它在本机派发，不能再向其他设备派发；远端任务由目标 Bot 选择并冻结模型。`continues` 填原工作编号时，在原工作的 thread 上继续；`thread` 填本机已有线程时，消息进入该线程，与 `continues` 互斥。目标 Node 核对派发方仍是成员且处于进行中的调度轮次，并要求 `cwd` 位于目标自己 `config.json` 的 `roots` 内，不满足时拒绝，页面显示“未接收”。同一轮用同一 `call_ref` 重试得到同一工作，不会启动第二个 turn；结果不明时用 `call_lookup` 查询。另一台设备 30 分钟还没接收任务时，Node 给派发的 Bot 写一条一次性提醒，由它告诉本人任务还没送到；派发仍显示“等设备接收”并继续投递，不重发，也不改变状态。工作结果无法确认满 5 分钟仍没有结清时，同样提醒一次，说明它在等本人确认；本人确认后 Bot 照常收到结果。
 
