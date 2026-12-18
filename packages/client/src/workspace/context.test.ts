@@ -188,6 +188,7 @@ async function mountWorkspace(platformExtra: Record<string, unknown> = {}) {
   let botsGate: Promise<void> | null = null
   let signGate: Promise<void> | null = null
   const createdTaskIds: string[] = []
+  const answeredQuestionIds: string[] = []
   const submittedMessages: Record<string, unknown>[] = []
 
   const sign = (payload: string) => createHash('sha256').update(payload).digest('hex').repeat(2)
@@ -239,6 +240,7 @@ async function mountWorkspace(platformExtra: Record<string, unknown> = {}) {
         return { conversation_id: params.conversation_id, target: params.target, available: false, context: null, reason: 'none' }
       }
       if (method === 'answer') {
+        answeredQuestionIds.push(String(params.question_id))
         return { status: 'answered', message: { message_id: answerId(String(params.question_id)), text: String(params.text) } }
       }
       if (method === 'dismiss_question') {
@@ -328,6 +330,7 @@ async function mountWorkspace(platformExtra: Record<string, unknown> = {}) {
       render()
     },
     createdTaskIds,
+    answeredQuestionIds,
     unmount: hooks.unmount,
   }
 }
@@ -533,6 +536,29 @@ test('WorkspaceProvider queues local bot_main text during aligning without flush
     assert.equal(ws.submittedMessages.length, 1)
     assert.equal(ws.submittedMessages[0].message_id, saved.message_id)
     assert.equal(ws.submittedMessages[0].text, '同步期间先排队')
+  } finally { ws.unmount() }
+})
+
+test('queued superseding Bot input defers approval answers until writable', async () => {
+  const ws = await mountWorkspace()
+  try {
+    ws.setWriteState('aligning')
+    ws.setQuestions([makeQuestion('q-align')])
+    await ws.render().refresh()
+    ws.render()
+    assert.equal(ws.render().writeState.state, 'aligning')
+    assert.equal(await ws.render().sendMessage('先排队并忽略审批', [], [], {
+      target: { kind: 'bot_main', bot_id: bot.bot_id },
+      conversation_id: conversationId,
+      supersede: true,
+    }), true)
+    assert.deepEqual(ws.answeredQuestionIds, [], 'aligning only stores the answer locally')
+    assert.equal(ws.render().pendingAnswers.length, 1, 'aligning keeps a durable answer pending')
+
+    ws.setWriteState('writable')
+    await ws.render().refresh()
+    for (let i = 0; i < 16 && ws.answeredQuestionIds.length === 0; i += 1) { await settle(); ws.render() }
+    assert.deepEqual(ws.answeredQuestionIds, ['q-align'])
   } finally { ws.unmount() }
 })
 
