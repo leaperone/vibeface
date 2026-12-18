@@ -12,7 +12,6 @@ use std::{
     process::Command,
     time::Duration,
 };
-#[cfg(test)]
 use vibeface_bridge::platform::privatefs;
 use vibeface_bridge::transport;
 use vibeface_control::{
@@ -1807,15 +1806,19 @@ fn is_loopback(url: &Url) -> bool {
 struct ToolContext {
     url: Url,
     token: String,
+    token_file: Option<PathBuf>,
     client: reqwest::Client,
 }
 
 impl ToolContext {
     fn from_env() -> Result<Self> {
-        Self::new(
-            std::env::var("VIBEFACE_NODE_URL").ok().as_deref(),
-            std::env::var("VIBEFACE_TOOL_TOKEN").ok().as_deref(),
-        )
+        let url = std::env::var("VIBEFACE_NODE_URL").ok();
+        let token = std::env::var("VIBEFACE_TOOL_TOKEN").ok();
+        let token_file = std::env::var_os("VIBEFACE_TOOL_TOKEN_FILE").map(PathBuf::from);
+        if token.as_deref().is_some_and(|token| !token.is_empty()) {
+            return Self::new(url.as_deref(), token.as_deref());
+        }
+        Self::new_with_token_file(url.as_deref(), token_file.as_deref())
     }
 
     fn new(node_url: Option<&str>, token: Option<&str>) -> Result<Self> {
@@ -1835,10 +1838,47 @@ impl ToolContext {
             Ok(Self {
                 url,
                 token: token.to_owned(),
+                token_file: None,
                 client,
             })
         };
         context().context("tool authorization requires a live Bot turn; open an authenticated browser enrolled in your personal network and send a new task in the Bot chat for the Bot to dispatch; do not copy tool tokens from other sessions")
+    }
+
+    fn new_with_token_file(node_url: Option<&str>, token_file: Option<&Path>) -> Result<Self> {
+        let url = origin(node_url.context("VIBEFACE_NODE_URL is required")?)?;
+        ensure!(
+            is_loopback(&url),
+            "SDK tools must connect to a loopback node URL"
+        );
+        let token_file = token_file.context("VIBEFACE_TOOL_TOKEN is required")?;
+        ensure!(
+            !token_file.as_os_str().is_empty(),
+            "VIBEFACE_TOOL_TOKEN_FILE is empty"
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            url,
+            token: String::new(),
+            token_file: Some(token_file.to_owned()),
+            client,
+        })
+    }
+
+    fn authorization_token(&self) -> Result<String> {
+        if let Some(path) = &self.token_file {
+            let bytes = privatefs::read_private_bounded(path, 4096, "VIBEFACE_TOOL_TOKEN_FILE")?;
+            let token =
+                String::from_utf8(bytes).context("VIBEFACE_TOOL_TOKEN_FILE is not valid UTF-8")?;
+            ensure!(!token.is_empty(), "VIBEFACE_TOOL_TOKEN_FILE is empty");
+            return Ok(token);
+        }
+        ensure!(!self.token.is_empty(), "VIBEFACE_TOOL_TOKEN is empty");
+        Ok(self.token.clone())
     }
 }
 
@@ -1852,6 +1892,7 @@ impl std::fmt::Display for CliToolFailure {
 impl std::error::Error for CliToolFailure {}
 
 async fn post_tool(tools: &ToolContext, name: &str, arguments: Value) -> Result<Value> {
+    let token = tools.authorization_token()?;
     let request = tools
         .client
         .post(
@@ -1859,7 +1900,7 @@ async fn post_tool(tools: &ToolContext, name: &str, arguments: Value) -> Result<
                 .url
                 .join("sdk.v1.SdkCustomToolCallbackService/CallCustomTool")?,
         )
-        .bearer_auth(&tools.token)
+        .bearer_auth(token)
         .json(&json!({"toolName":name,"args":arguments,"agentId":"cli"}))
         .build()
         .map_err(|error| {
@@ -3087,6 +3128,41 @@ mod tests {
             assert_eq!(context.url.as_str().trim_end_matches('/'), url);
             assert_eq!(context.token, "fixture-token");
         }
+    }
+
+    #[test]
+    fn resident_tool_context_reads_the_current_token_file_for_each_call() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeface-tool-token-{}", uuid::Uuid::new_v4()));
+        privatefs::create_dir(&dir).unwrap();
+        let path = dir.join("token");
+        privatefs::write_atomic(&path, b"first-token").unwrap();
+        let context =
+            ToolContext::new_with_token_file(Some("http://127.0.0.1:1"), Some(&path)).unwrap();
+        assert_eq!(context.authorization_token().unwrap(), "first-token");
+        privatefs::write_atomic(&path, b"second-token").unwrap();
+        assert_eq!(context.authorization_token().unwrap(), "second-token");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resident_tool_context_rejects_token_file_links_and_oversized_files() {
+        let dir =
+            std::env::temp_dir().join(format!("vibeface-tool-token-{}", uuid::Uuid::new_v4()));
+        privatefs::create_dir(&dir).unwrap();
+        let target = dir.join("target");
+        let link = dir.join("link");
+        privatefs::write_atomic(&target, b"token").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let linked =
+            ToolContext::new_with_token_file(Some("http://127.0.0.1:1"), Some(&link)).unwrap();
+        assert!(linked.authorization_token().is_err());
+        privatefs::write_atomic(&target, &vec![b'x'; 4097]).unwrap();
+        let oversized =
+            ToolContext::new_with_token_file(Some("http://127.0.0.1:1"), Some(&target)).unwrap();
+        assert!(oversized.authorization_token().is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

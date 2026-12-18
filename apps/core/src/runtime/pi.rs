@@ -1,7 +1,8 @@
-//! pi runs bot turns and dispatched work through `pi --mode rpc`, one process per turn: no
-//! process idles between turns, and each turn starts with its own environment and instructions.
-//! Before a prompt is sent the Node keeps where pi writes the session, so after a restart it
-//! reads the turn back from that file and never sends it again.
+//! pi runs Bot turns and dispatched work through `pi --mode rpc`. Bot sessions keep a healthy
+//! RPC process between turns when their launch configuration is unchanged; dispatched work keeps
+//! its existing one-process-per-work boundary. Before a prompt is sent the Node keeps where pi
+//! writes the session, so after a restart it reads the turn back from that file and never sends it
+//! again.
 use super::child_pipes::PipedChild;
 use super::claude::{Guide, Processes};
 use super::executor::{Executor, SteerAck, SteerInput, SteerTrace};
@@ -39,6 +40,8 @@ const PREFLIGHT: Duration = Duration::from_secs(600);
 const SETTLE: Duration = Duration::from_secs(6);
 /// A dispatched image larger than this is refused.
 const MAX_IMAGE: u64 = 10 << 20;
+/// Bounds resident Bot processes when many routine sessions create unique native IDs.
+const RESIDENT_MAX: usize = 32;
 /// The first words of a message steered into a running reply.
 const STEER_LEAD: &str =
     "The user sent another message in this conversation while you were replying.";
@@ -53,6 +56,61 @@ pub struct Pi {
     preparing: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
     /// Sessions a work resumes, from its start until its pi has ended.
     resuming: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Completed Bot sessions keep their RPC process so the next turn avoids a cold launch.
+    resident: tokio::sync::Mutex<HashMap<String, Resident>>,
+    resident_busy: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+struct Resident {
+    process: Process,
+    key: ResidentKey,
+    token: Option<ResidentToken>,
+    last_used: std::time::Instant,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ResidentKey {
+    bin: PathBuf,
+    cwd: PathBuf,
+    env_digest: String,
+    model: String,
+    reasoning_effort: Option<String>,
+    guide_digest: Option<String>,
+}
+
+impl ResidentKey {
+    fn from_launch(launch: &Launch, model: &str, effort: Option<&str>, instructions: &str) -> Self {
+        let mut env = launch.env.clone();
+        env.remove("VIBEFACE_TOOL_TOKEN");
+        Self {
+            bin: launch.bin.clone(),
+            cwd: launch.cwd.clone(),
+            env_digest: crate::crypto::digest(&serde_json::to_vec(&env).unwrap_or_default()),
+            model: model.to_owned(),
+            reasoning_effort: effort.map(str::to_owned),
+            guide_digest: (!instructions.is_empty())
+                .then(|| crate::crypto::digest(instructions.as_bytes())),
+        }
+    }
+}
+
+struct ResidentClaim<'a> {
+    owner: &'a Pi,
+    session: String,
+}
+
+struct ResidentToken(PathBuf);
+
+impl Drop for ResidentToken {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Drop for ResidentClaim<'_> {
+    fn drop(&mut self) {
+        lock(&self.owner.resident_busy).remove(&self.session);
+    }
 }
 
 /// A session claimed for a work that resumes it; released when that work's pi is done.
@@ -934,6 +992,92 @@ impl Process {
 }
 
 impl Pi {
+    fn resident_token_path(&self, session: &str) -> Result<PathBuf> {
+        vibeface_protocol::validate_id(session).map_err(anyhow::Error::msg)?;
+        Ok(self
+            .dir
+            .join("resident-tokens")
+            .join(crate::crypto::digest(session.as_bytes())))
+    }
+
+    fn write_resident_token(&self, session: &str, token: &str) -> Result<PathBuf> {
+        let path = self.resident_token_path(session)?;
+        config::private_dir(path.parent().context("resident Pi token has no parent")?)?;
+        config::private_write(&path, token.as_bytes())?;
+        Ok(path)
+    }
+
+    async fn take_resident(
+        &self,
+        session: &str,
+        key: &ResidentKey,
+    ) -> Option<(Process, Option<ResidentToken>)> {
+        let resident = self.resident.lock().await.remove(session)?;
+        let Resident {
+            mut process,
+            key: resident_key,
+            token,
+            last_used,
+        } = resident;
+        if resident_key == *key
+            && last_used.elapsed() <= Duration::from_secs(15 * 60)
+            && process.child.is_alive()
+        {
+            Some((process, token))
+        } else {
+            let _ = process.end().await;
+            None
+        }
+    }
+
+    async fn retain_resident(
+        &self,
+        session: &str,
+        key: ResidentKey,
+        process: Process,
+        token: Option<ResidentToken>,
+    ) {
+        let evicted = {
+            let mut residents = self.resident.lock().await;
+            residents.insert(
+                session.to_owned(),
+                Resident {
+                    process,
+                    key,
+                    token,
+                    last_used: std::time::Instant::now(),
+                },
+            );
+            let mut evicted = Vec::new();
+            while residents.len() > RESIDENT_MAX {
+                let Some(oldest) = residents
+                    .iter()
+                    .min_by_key(|(_, resident)| resident.last_used)
+                    .map(|(session, _)| session.clone())
+                else {
+                    break;
+                };
+                if let Some(resident) = residents.remove(&oldest) {
+                    evicted.push(resident);
+                }
+            }
+            evicted
+        };
+        for resident in evicted {
+            let _ = resident.process.end().await;
+        }
+    }
+
+    async fn resident_idle(&self, session: &str) -> bool {
+        self.resident.lock().await.contains_key(session)
+    }
+
+    async fn discard_resident(&self, session: &str) {
+        if let Some(resident) = self.resident.lock().await.remove(session) {
+            let _ = resident.process.end().await;
+        }
+    }
+
     pub(super) async fn native_directory(&self, session: &str) -> Result<PathBuf> {
         let cwd = self
             .pointer(session)?
@@ -948,6 +1092,11 @@ impl Pi {
 
     /// Ends the pi processes an earlier Node run left, so their turns are read back as they are.
     pub(crate) async fn new(data_dir: &Path) -> Self {
+        if let Err(error) = std::fs::remove_dir_all(data_dir.join("pi/resident-tokens"))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(event = "pi.resident_tokens_cleanup_failed", %error);
+        }
         Self {
             dir: data_dir.join("pi"),
             sessions: ProviderRoots::new(data_dir).pi_sessions,
@@ -955,12 +1104,23 @@ impl Pi {
             live: Default::default(),
             preparing: Default::default(),
             resuming: Default::default(),
+            resident: Default::default(),
+            resident_busy: Default::default(),
         }
     }
 
     /// Ends every running pi; the Node calls this before it exits.
     pub(super) async fn stop(&self) {
         self.processes.stop().await;
+        let residents = std::mem::take(&mut *self.resident.lock().await);
+        for (_, resident) in residents {
+            let _ = resident.process.end().await;
+        }
+        if let Err(error) = std::fs::remove_dir_all(self.dir.join("resident-tokens"))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(event = "pi.resident_tokens_cleanup_failed", %error);
+        }
     }
 
     fn pointer_path(&self, session: &str) -> Result<PathBuf> {
@@ -1190,9 +1350,22 @@ impl Pi {
                 .filter(|pointer| pointer.file.is_file()),
             None => None,
         };
+        if resumed.is_none()
+            && let Some(previous) = previous
+        {
+            self.discard_resident(previous).await;
+        }
         let session = match (&resumed, previous) {
             (Some(_), Some(id)) => id.to_owned(),
             _ => uuid::Uuid::new_v4().to_string(),
+        };
+        ensure!(
+            lock(&self.resident_busy).insert(session.clone()),
+            "pi session is already running"
+        );
+        let _resident_claim = ResidentClaim {
+            owner: self,
+            session: session.clone(),
         };
         let prompt = context
             .prompt_for_session(resumed.is_some())
@@ -1203,11 +1376,11 @@ impl Pi {
             None => vec!["--session-id".into(), session.clone()],
         };
         // The instructions go in a file: with the tool catalog they can outgrow one argument.
-        let guide = context.instructions();
-        let guide = if guide.is_empty() {
+        let instructions = context.instructions();
+        let guide = if instructions.is_empty() {
             None
         } else {
-            let guide = Guide::write(&self.dir.join("guides"), &guide)
+            let guide = Guide::write(&self.dir.join("guides"), &instructions)
                 .map_err(|error| ManagerError::not_started_at(ProviderStage::Record, error))?;
             args.extend([
                 "--append-system-prompt".into(),
@@ -1221,23 +1394,70 @@ impl Pi {
         if let Some(effort) = &config.reasoning_effort {
             args.extend(["--thinking".into(), effort.clone()]);
         }
+        let mut env = context.child_env();
+        let resident_token_path = if config.tool_token.is_some() {
+            let path = self
+                .resident_token_path(&session)
+                .map_err(|error| ManagerError::not_started_at(ProviderStage::Record, error))?;
+            env.remove("VIBEFACE_TOOL_TOKEN");
+            env.insert(
+                "VIBEFACE_TOOL_TOKEN_FILE".into(),
+                path.display().to_string(),
+            );
+            Some(path)
+        } else {
+            env.remove("VIBEFACE_TOOL_TOKEN");
+            env.remove("VIBEFACE_TOOL_TOKEN_FILE");
+            None
+        };
         let launch = Launch {
             bin: bin.to_owned(),
             cwd: config.workspace.clone(),
-            env: context.child_env(),
+            env,
             args,
             guide,
         };
+        let resident_key = ResidentKey::from_launch(
+            &launch,
+            &config.model,
+            config.reasoning_effort.as_deref(),
+            &instructions,
+        );
         if *cancel.borrow() {
             return Err(stopped(previous));
         }
-        let (mut process, after) =
-            self.open(&launch, &session, &mut cancel)
-                .await
-                .map_err(|failure| {
-                    report.enter(failure.stage);
-                    error(failure.outcome, previous, failure.failure)
-                })?;
+        let (mut process, after, resident_token) = if let Some((process, resident_token)) =
+            self.take_resident(&session, &resident_key).await
+        {
+            if let (Some(path), Some(token)) =
+                (resident_token_path.as_ref(), config.tool_token.as_deref())
+            {
+                if let Err(error) = self.write_resident_token(&session, token) {
+                    let _ = process.end().await;
+                    return Err(ManagerError::not_started_at(ProviderStage::Record, error));
+                }
+                debug_assert!(path.is_file());
+            }
+            let after = resumed.as_ref().and_then(|pointer| pointer.after.clone());
+            (process, after, resident_token)
+        } else {
+            let resident_token = if let Some(token) = config.tool_token.as_deref() {
+                let path = self
+                    .write_resident_token(&session, token)
+                    .map_err(|error| ManagerError::not_started_at(ProviderStage::Record, error))?;
+                Some(ResidentToken(path))
+            } else {
+                None
+            };
+            let (process, after) =
+                self.open(&launch, &session, &mut cancel)
+                    .await
+                    .map_err(|failure| {
+                        report.enter(failure.stage);
+                        error(failure.outcome, previous, failure.failure)
+                    })?;
+            (process, after, resident_token)
+        };
         let native = Some(session.as_str());
         report.enter(ProviderStage::Record);
         if let Some(turn) = &config.turn_binding
@@ -1407,10 +1627,39 @@ impl Pi {
             }
         };
         drop(live);
-        process.end().await;
+        let output = match outcome {
+            Ok(output) => output,
+            Err(error) => {
+                process.end().await;
+                return Err(error);
+            }
+        };
+        if process.child.is_alive() && process.events.failure().is_none() {
+            let pointer = match self.pointer(&session) {
+                Ok(Some(pointer)) => pointer,
+                Ok(None) => {
+                    let _ = process.end().await;
+                    return Err(anyhow::anyhow!("resident Pi session pointer disappeared"));
+                }
+                Err(error) => {
+                    let _ = process.end().await;
+                    return Err(error);
+                }
+            };
+            if let Err(error) =
+                self.keep(&session, &pointer.file, &pointer.cwd, process.child.token())
+            {
+                let _ = process.end().await;
+                return Err(anyhow::anyhow!("keep resident Pi session: {error:#}"));
+            }
+            self.retain_resident(&session, resident_key, process, resident_token)
+                .await;
+        } else {
+            let _ = process.end().await;
+        }
         Ok(AgentResult {
             session_id: Some(session),
-            output: report.redact_text(outcome?),
+            output: report.redact_text(output),
             usage: None,
         })
     }
@@ -1927,9 +2176,10 @@ impl Executor for Pi {
             let Some(at) = entries.iter().position(|entry| {
                 is_message(entry, "user") && text(&entry["message"]).contains(&marker)
             }) else {
+                let resident_idle = self.resident_idle(&into.thread_id).await;
                 return Some(
                     if self.live_turn(&into.thread_id, &into.turn_id).is_some()
-                        || self.processes.tracked(&pointer.tree)
+                        || (self.processes.tracked(&pointer.tree) && !resident_idle)
                     {
                         SteerTrace::Pending
                     } else {
@@ -2793,6 +3043,11 @@ mod tests {
             ]
         );
         let session = first.session_id.context("session")?;
+        let resident_token = pi.resident_token_path(&session)?;
+        assert!(
+            resident_token.is_file(),
+            "resident process keeps the tool token file"
+        );
         let next = run_manager(
             &config,
             "more",
@@ -2809,10 +3064,13 @@ mod tests {
             .filter(|line| line["argv"].is_array())
             .collect();
         let argv = |at: usize| serde_json::from_value::<Vec<String>>(starts[at]["argv"].clone());
-        let (first, second) = (argv(0)?, argv(1)?);
-        for args in [&first, &second] {
-            assert!(args.windows(2).any(|pair| pair == ["--thinking", "high"]));
-        }
+        assert_eq!(
+            starts.len(),
+            1,
+            "the second turn reuses the resident Pi process"
+        );
+        let first = argv(0)?;
+        assert!(first.windows(2).any(|pair| pair == ["--thinking", "high"]));
         assert_eq!(
             first[..5],
             [
@@ -2831,12 +3089,19 @@ mod tests {
         assert_eq!(starts[0]["guide"], "Answer briefly.");
         assert_eq!(starts[0]["guide_private"], true);
         assert!(
-            !Path::new(guide).exists(),
-            "an ended process releases its guide"
+            Path::new(guide).exists(),
+            "a resident process keeps its guide"
         );
-        assert_eq!(second[3], "--session");
-        assert!(second[4].ends_with(&format!("_{session}.jsonl")));
         assert_eq!(starts[0]["run"], "1");
+        pi.stop().await;
+        assert!(
+            !Path::new(guide).exists(),
+            "stopping releases the resident guide"
+        );
+        assert!(
+            !resident_token.exists(),
+            "stopping removes the resident tool token file"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

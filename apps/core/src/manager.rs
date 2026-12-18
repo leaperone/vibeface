@@ -133,7 +133,8 @@ pub enum Sdk {
         bin: PathBuf,
         processes: Arc<crate::runtime::claude::Processes>,
     },
-    /// Each turn runs its own `pi --mode rpc` process; see `runtime::pi`.
+    /// Bot turns reuse a healthy resident `pi --mode rpc` process; dispatched work keeps its own
+    /// process boundary. See `runtime::pi`.
     Pi {
         bin: PathBuf,
         pi: Arc<crate::runtime::pi::Pi>,
