@@ -98,10 +98,11 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
   const live = workspace.liveProgress.filter((progress) => progress.kind === 'manager' && progress.conversation_id === conversationId && progress.text && !streamReplaced(jobs, data?.messages ?? [], progress.trigger))
   const gate = { ...chatSlot, hasConversation: Boolean(conversationId), loaded: Boolean(data) }
   const reach = botReach(workspace.nodes), agentReady = botCanSend(reach)
-  const sendDisabled = !workspace.canSaveMessages || !bot || !canSend({ ...gate, busy: false })
+  const inputTarget: InputTarget | null = bot ? selectedTarget.startsWith('routine:') ? { kind: 'routine', bot_id: bot.bot_id, trigger: selectedTarget.slice(8) } : { kind: 'bot_main', bot_id: bot.bot_id } : null
+  const canQueueBotMessage = inputTarget?.kind === 'bot_main' && workspace.canQueueLocalMainMessages
+  const sendDisabled = (!workspace.canSaveMessages && !canQueueBotMessage) || !bot || !canSend({ ...gate, busy: false })
   const botBusy = activeJobs.length > 0
   // Supplementing a work happens on its own page; this composer sends to the main chat, or to the routine it was opened for.
-  const inputTarget: InputTarget | null = bot ? selectedTarget.startsWith('routine:') ? { kind: 'routine', bot_id: bot.bot_id, trigger: selectedTarget.slice(8) } : { kind: 'bot_main', bot_id: bot.bot_id } : null
   const targetBusy = inputTarget?.kind === 'routine' ? Boolean(data?.scopeJobs.some((job) => job.trigger === inputTarget.trigger && inJobGroup('unfinished', job.state))) : botBusy
   const intent = promptIntent(text)
   const targetLabel = inputTarget?.kind === 'routine' ? routineTargetLabel(scheduleName(inputTarget.trigger, data?.bot_settings, data?.changes)) : bot?.name ?? 'Bot'

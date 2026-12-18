@@ -290,4 +290,6 @@ test('node settings keep a neutral unchecked provider and parse explicit probe e
   assert.throws(() => parseProvider({ ...opencode, endpoint: { ...endpoint, models: 'qwen3' } }))
   assert.throws(() => parseProvider({ ...opencode, endpoint: { ...endpoint, has_api_key: undefined } }))
   assert.throws(() => parseProvider({ ...provider, endpoint }))
+  const pi = { ...provider, provider: 'pi', probe: { ...provider.probe, provider: 'pi' } }
+  assert.deepEqual(parseProvider({ ...pi, endpoint }).endpoint, endpoint)
 })

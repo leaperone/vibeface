@@ -132,6 +132,8 @@ pub struct ProviderChange {
     /// opencode's custom model service; `null` removes it and its token.
     #[serde(default, deserialize_with = "present")]
     opencode_endpoint: Option<Option<EndpointChange>>,
+    #[serde(default, deserialize_with = "present")]
+    pi_endpoint: Option<Option<EndpointChange>>,
 }
 
 #[derive(Deserialize)]
@@ -278,6 +280,49 @@ impl ProviderChange {
                 }
             };
         }
+        if let Some(endpoint) = self.pi_endpoint {
+            ensure!(
+                provider == Provider::Pi,
+                "only pi has a Node-owned endpoint"
+            );
+            let key = providers::PI_ENDPOINT_KEY.to_owned();
+            target.local.switches.pi_endpoint = match endpoint {
+                Some(endpoint) => {
+                    if let Some(api_key) = endpoint.api_key {
+                        env.insert(key, api_key);
+                    }
+                    Some(providers::PiEndpoint {
+                        protocol: endpoint.protocol,
+                        base_url: endpoint.base_url.trim().to_owned(),
+                        models: endpoint.models,
+                    })
+                }
+                None => {
+                    env.insert(key, None);
+                    None
+                }
+            };
+            if let Some(manager) = target.manager.as_mut()
+                && manager.provider == Provider::Pi
+            {
+                match target.local.switches.pi_endpoint.as_ref() {
+                    Some(endpoint)
+                        if !endpoint
+                            .models
+                            .iter()
+                            .any(|model| manager.model == format!("vibeface/{model}")) =>
+                    {
+                        if let Some(model) = endpoint.default_model() {
+                            manager.model = model;
+                        }
+                    }
+                    None if manager.model.starts_with("vibeface/") => {
+                        manager.model = provider.model("");
+                    }
+                    _ => {}
+                }
+            }
+        }
         target.local.env.apply(provider, env)
     }
 }
@@ -363,10 +408,20 @@ impl Runtime {
 
     /// What a newly chosen bot starts with; the workspace is created when it is chosen.
     fn default_manager(&self, provider: Provider) -> Result<ManagerSettings> {
+        let model = if provider == Provider::Pi {
+            self.providers()
+                .switches
+                .pi_endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.default_model())
+                .unwrap_or_else(|| provider.model(""))
+        } else {
+            provider.model("")
+        };
         Ok(ManagerSettings {
             provider,
             workspace: self.data_dir.canonicalize()?.join("manager-workspace"),
-            model: provider.model(""),
+            model,
             reasoning_effort: None,
             backup: Default::default(),
         })
@@ -666,13 +721,19 @@ impl Runtime {
             "execution_model":execution_model, "execution_readiness":execution_readiness,
             "authentication_source":roots.authentication_source(provider, local),
             "setup":setup,
-            "endpoint":(provider == Provider::Opencode).then(|| {
-                local.switches.opencode_endpoint.as_ref().map(|endpoint| {
-                    json!({"protocol":endpoint.protocol,"base_url":endpoint.base_url,
-                        "models":endpoint.models,
-                        "has_api_key":configured.contains_key(providers::OPENCODE_ENDPOINT_KEY)})
-                })
-            }),
+            "endpoint": if provider == Provider::Opencode {
+                local.switches.opencode_endpoint.as_ref().map(|endpoint| json!({
+                    "protocol":endpoint.protocol,"base_url":endpoint.base_url,
+                    "models":endpoint.models,
+                    "has_api_key":configured.contains_key(providers::OPENCODE_ENDPOINT_KEY)
+                }))
+            } else if provider == Provider::Pi {
+                local.switches.pi_endpoint.as_ref().map(|endpoint| json!({
+                    "protocol":endpoint.protocol,"base_url":endpoint.base_url,
+                    "models":endpoint.models,
+                    "has_api_key":configured.contains_key(providers::PI_ENDPOINT_KEY)
+                }))
+            } else { None },
         })
     }
 
@@ -697,7 +758,12 @@ impl Runtime {
 
     pub(crate) async fn node_settings(&self) -> Result<Value> {
         let settings = self.settings_snapshot();
-        let default = self.default_manager(Provider::Codex)?;
+        let default_provider = if self.providers().switches.pi_endpoint.is_some() {
+            Provider::Pi
+        } else {
+            Provider::Codex
+        };
+        let default = self.default_manager(default_provider)?;
         let defaults = json!({"workspace":default.workspace});
         let local = self.providers();
         let mut providers = Vec::new();
@@ -841,6 +907,9 @@ impl Runtime {
             discovery::complete_local(&mut next, connect, codex_config.as_deref(), &self.host)
                 .await?;
         }
+        // The edit may have changed the Pi endpoint. Reapply Node-owned roots after the edit so
+        // the private models.json and its key reference match the saved provider settings.
+        roots.apply(&mut next)?;
         let filled = discovery::missing(
             &Target {
                 local: &mut next,
@@ -2030,6 +2099,105 @@ mod tests {
             .await
             .is_err()
         );
+        drop(node);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pi_endpoint_token_is_private_and_write_only() -> Result<()> {
+        let (node, admin, dir) = super::super::test_support::node().await?;
+        let owner = admin.device_id()?;
+        let endpoint = |api_key: Option<Value>| {
+            let mut endpoint = json!({"protocol":"openai_compatible",
+                "base_url":"http://127.0.0.1:11434/v1","models":["model-a"]});
+            if let Some(api_key) = api_key {
+                endpoint["api_key"] = api_key;
+            }
+            endpoint
+        };
+        let settings = node.configure_provider(
+            serde_json::from_value(json!({"provider":"pi","pi_endpoint":endpoint(Some(json!("synthetic-pi-token")))}))?,
+            &owner,
+            None,
+        ).await?;
+        let status = settings["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["provider"] == "pi")
+            .unwrap();
+        assert_eq!(status["endpoint"]["has_api_key"], true);
+        assert!(!settings.to_string().contains("synthetic-pi-token"));
+        let saved = Config::load(&dir)?;
+        assert_eq!(
+            saved.provider_env.get(Provider::Pi)[providers::PI_ENDPOINT_KEY],
+            "synthetic-pi-token"
+        );
+        assert!(!serde_json::to_string(&saved.providers)?.contains("synthetic-pi-token"));
+        let removed = node.configure_provider(
+            serde_json::from_value(json!({"provider":"pi","pi_endpoint":{"protocol":"openai_compatible","base_url":"http://127.0.0.1:11434/v1","models":["model-a"],"api_key":null}}))?,
+            &owner,
+            None,
+        ).await?;
+        let status = removed["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["provider"] == "pi")
+            .unwrap();
+        assert_eq!(status["endpoint"]["has_api_key"], false);
+        drop(node);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pi_endpoint_changes_keep_the_manager_model_in_sync() -> Result<()> {
+        let (node, admin, dir) = super::super::test_support::node().await?;
+        let owner = admin.device_id()?;
+        let endpoint = |models: &[&str]| {
+            json!({
+                "protocol":"openai_compatible",
+                "base_url":"http://127.0.0.1:11434/v1",
+                "models":models,
+            })
+        };
+        node.configure_provider(
+            serde_json::from_value(json!({"provider":"pi","pi_endpoint":endpoint(&["model-a"])}))?,
+            &owner,
+            None,
+        )
+        .await?;
+        node.configure_provider(
+            serde_json::from_value(json!({"provider":"pi","bot":true}))?,
+            &owner,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            node.manager().expect("Pi manager").model,
+            "vibeface/model-a"
+        );
+
+        node.configure_provider(
+            serde_json::from_value(json!({"provider":"pi","pi_endpoint":endpoint(&["model-b"])}))?,
+            &owner,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            node.manager().expect("Pi manager").model,
+            "vibeface/model-b"
+        );
+
+        node.configure_provider(
+            serde_json::from_value(json!({"provider":"pi","pi_endpoint":null}))?,
+            &owner,
+            None,
+        )
+        .await?;
+        assert_eq!(node.manager().expect("Pi manager").model, "");
         drop(node);
         std::fs::remove_dir_all(dir)?;
         Ok(())

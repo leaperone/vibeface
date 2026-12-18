@@ -1433,17 +1433,31 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
   }
   const sendMessage = async (text: string, files: AttachmentFile[] = [], sent: Attachment[] = [], options?: InputOptions) => {
     ledgerGuard()
-    if (!canSaveMessages || !alive.current) {
+    const selectedForQueue = bots.find((bot) => bot.conversation_id === activeId.current)
+    const targetForQueue = options?.target ?? (selectedForQueue ? { kind: 'bot_main' as const, bot_id: selectedForQueue.bot_id } : undefined)
+    const queueBotId = targetForQueue?.kind === 'bot_main' ? targetForQueue.bot_id : undefined
+    const queueConversationId = options?.conversation_id ?? selectedForQueue?.conversation_id
+    const queueMain = Boolean(queueBotId && queueConversationId && !files.length && !sent.length && canQueueLocalMainMessages)
+    const intent = options?.intent ?? 'continue'
+    if (!canSaveMessages && !queueMain || !alive.current) {
       await outbox.all(); ledgerGuard()
       throw new Error(writeState.state === 'writable' ? '先读取已授权的工作区，再保存输入。' : writeNotices[writeState.state])
     }
-    const selected = bots.find((bot) => bot.conversation_id === activeId.current)
+    if (queueMain && queueBotId && queueConversationId && options) {
+      await queueLocalMainMessage({ conversation_id: queueConversationId, bot_id: queueBotId, text, quotes: options.quotes, onPrepared: options.onPrepared, onSaved: options.onSaved })
+      if (options.supersede && intent !== 'new_task' && targetForQueue?.kind === 'bot_main') {
+        for (const question of questionsRef.current.filter((question) => question.conversation_id === queueConversationId && (question.target ? sameTarget(question.target, targetForQueue) : true) && awaitsAnswer(question, answeredRef.current))) {
+          await answerQuestion(question, ignoredAnswer).catch(() => undefined)
+        }
+      }
+      return true
+    }
+    const selected = selectedForQueue
     let target: InputTarget = options?.target ?? (selected ? { kind: 'bot_main', bot_id: selected.bot_id } : (() => { throw new Error('还没选 Bot。先选一个。') })())
     const id = targetConversation(target, options?.conversation_id)
     let revision = options?.expected_revision
     let localTask: LocalTask | undefined
     let channelKey: string | undefined
-    const intent = options?.intent ?? 'continue'
     if (intent === 'new_task' || target.kind === 'channel_member') {
       if (!files.length && !sent.length) inputText(text, '消息内容', 65536)
       const bot = botsRef.current.find((bot) => bot.conversation_id === id)
