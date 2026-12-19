@@ -37,6 +37,8 @@ export const joinCopy = {
   working: '处理中',
   reject: '拒绝',
   rejoinTitle: '需要重新加入',
+  /** Lost-key restart. Do not merge into the in-progress title「正在重新开始」. */
+  restart: '重新开始',
   noComputer: '还没有运行中的节点？',
   installFirst: '在电脑或服务器上安装并启动 Vibeface 节点',
   installGuide: 'https://github.com/leaperone/vibeface/blob/main/packages/docs/install.md',
@@ -113,6 +115,12 @@ export const addDeviceCopy = {
   scanWithPhone: '用手机 App 扫码',
   /** Button that spends the current link and makes a new one. Do not merge into `joinCopy.rejected`. */
   regenerateLink: '重新生成链接',
+  /** Short expired status. Do not merge into `nodeJoinCopy.expired`. */
+  linkExpired: '链接已过期',
+  /** Do not merge into `copyCommand`. */
+  copyLink: '复制链接',
+  /** Do not merge into `regenerateLink` or `waitingCopy.createToken`. */
+  generateLink: '生成链接',
   /** The Node numbers a name another device already has, so one suggested name is enough. */
   command: (link: string) => `vibeface join '${link}' --name '我的电脑'`,
 }
@@ -246,6 +254,8 @@ export const deviceCopy = {
   addedManager: (name: string) => `已添加「${name}」为管理设备`,
   connectedTo: (name: string) => `连在「${name}」上`,
   unnamed: (index: number) => `设备 ${index + 1}`,
+  /** Fallback when a pending bot still names a device that is no longer listed. */
+  originalDevice: '原来的设备',
   /** Empty-state title. Do not merge into the thrown `找不到这个设备。刷新后重试。` */
   notFound: '找不到这个设备',
   switchToIt: '切换到它',
@@ -376,6 +386,8 @@ export const waitingCopy = {
   createToken: '生成授权码',
   tokenName: '授权码名称',
   unnamedToken: '未命名',
+  /** Token revoke a11y. Do not merge the fallback into `unnamedToken`. */
+  revokeNamed: (label?: string | null) => `撤销 ${label || '授权码'}`,
   forwardHelp: 'https://github.com/leaperone/vibeface/blob/main/packages/docs/node.md#转发到外部聊天',
   outlets: { record: '只在待处理', both: '也发给外部聊天' },
   /** The home tip after joining: one tap asks the system, closing it keeps it closed. */

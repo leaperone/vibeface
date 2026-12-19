@@ -160,7 +160,7 @@ export function TriageSettings() {
           {confirming === item.token_id ? <>
             <Button type="button" size="sm" variant="ghost" autoFocus onClick={() => setConfirming("")}>取消</Button>
             <Button type="button" size="sm" variant="danger" disabled={Boolean(busy)} onClick={() => { setConfirming(""); void call("revoke", "revoke_decision_token", { token_id: item.token_id }) }}>撤销</Button>
-          </> : <Button type="button" variant="ghost" size="md" aria-label={`撤销 ${item.label || "授权码"}`} title="撤销" disabled={Boolean(busy)} onClick={() => setConfirming(item.token_id)}><Trash2 aria-hidden="true" /></Button>}
+          </> : <Button type="button" variant="ghost" size="md" aria-label={waitingCopy.revokeNamed(item.label)} title="撤销" disabled={Boolean(busy)} onClick={() => setConfirming(item.token_id)}><Trash2 aria-hidden="true" /></Button>}
         </li>)}</ul> : null}
         <div className="flex min-w-0 gap-2">
           <Input label={waitingCopy.tokenName} aria-label={waitingCopy.tokenName} className="min-w-0" placeholder={chat} maxLength={64} value={label} disabled={Boolean(busy)} onChange={(event) => setLabel(event.target.value)} />

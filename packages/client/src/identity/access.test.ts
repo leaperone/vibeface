@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { accessOf, returnPath } from './access.ts'
-import { hoursUntil, joinCopy, recoveryCopy, whenText } from './copy.ts'
+import { addDeviceCopy, deviceCopy, hoursUntil, joinCopy, nodeJoinCopy, recoveryCopy, waitingCopy, whenText } from './copy.ts'
 
 const browser = { ready: false, phase: 'disconnected', joining: false, savedEntries: 0, invitation: false, offlineRetryMs: null }
 
@@ -39,6 +39,18 @@ test('a recovery wait reads in whole hours and as a day people say', () => {
   assert.equal(joinCopy.rejoinTitle, '需要重新加入')
   assert.equal(joinCopy.pasteInstead, '不扫了，粘贴链接')
   assert.notEqual(joinCopy.pasteInstead, joinCopy.paste)
+  assert.equal(joinCopy.restart, '重新开始')
+  assert.equal(addDeviceCopy.linkExpired, '链接已过期')
+  assert.notEqual(addDeviceCopy.linkExpired, nodeJoinCopy.expired)
+  assert.equal(addDeviceCopy.copyLink, '复制链接')
+  assert.notEqual(addDeviceCopy.copyLink, addDeviceCopy.copyCommand)
+  assert.equal(addDeviceCopy.generateLink, '生成链接')
+  assert.notEqual(addDeviceCopy.generateLink, addDeviceCopy.regenerateLink)
+  assert.notEqual(addDeviceCopy.generateLink, waitingCopy.createToken)
+  assert.equal(waitingCopy.revokeNamed('办公'), '撤销 办公')
+  assert.equal(waitingCopy.revokeNamed(''), '撤销 授权码')
+  assert.notEqual(waitingCopy.revokeNamed(''), waitingCopy.unnamedToken)
+  assert.equal(deviceCopy.originalDevice, '原来的设备')
   assert.equal(recoveryCopy.removeAfterEffective, '生效后移出')
   assert.notEqual(recoveryCopy.removeAfterEffective, recoveryCopy.autoEnter)
   assert.equal(whenText(new Date(2026, 9, 27, 23, 5).getTime(), now), '今天 23:05')

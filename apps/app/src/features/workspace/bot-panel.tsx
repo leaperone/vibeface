@@ -176,7 +176,7 @@ export function BotPanelButton() {
                     : schedule.next_run_at_ms !== null ? <time dateTime={new Date(schedule.next_run_at_ms).toISOString()} title={formatWhen(schedule.next_run_at_ms)}>{scheduleNextRunCaption(schedule.next_run_at_ms)}</time> : <span>{scheduleNextRunPending}</span>}
                   {!schedule.enabled || schedule.next_run_at_ms !== null ? <span aria-hidden="true">·</span> : null}<span>{scheduleFrequency(schedule)}</span>
                   {detail ? <span className="basis-full truncate" title={detail}>{detail}</span> : null}
-                  <span className="basis-full">按已保存的约定触发。{once ? contactCopy.once : contactCopy.recurring}</span>
+                  <span className="basis-full">{botCopy.savedScheduleTrigger}{once ? contactCopy.once : contactCopy.recurring}</span>
                   {cause && workspace.bots.some(item => item.conversation_id === cause.conversation_id) ? <Link to="/" search={{ conversation: cause.conversation_id, message: cause.message_id }} className="min-h-11 underline underline-offset-4" onClick={() => setOpen(false)}>{botCopy.viewOriginal}</Link> : null}
                 </span>}>
                 {confirming === schedule.schedule_id ? <>

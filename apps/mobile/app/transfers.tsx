@@ -159,7 +159,7 @@ function Transfers({ connection }: { connection: NonNullable<ReturnType<typeof u
       </View>
       {receivingBatches(delivery.orders).map(([budgetId, batch]) => <Card key={budgetId} className="gap-2">
         {batch.map(order => <Text key={order.order_id} className="text-sm">{orderTitle(order)}</Text>)}
-        <Button disabled={working || !delivery.canManage || !status?.enabled || !status.paid_enabled} onPress={() => { setOrigin('page'); void delivery.acceptBatch(batch) }}><Text>同时接收这两份文件</Text></Button>
+        <Button disabled={working || !delivery.canManage || !status?.enabled || !status.paid_enabled} onPress={() => { setOrigin('page'); void delivery.acceptBatch(batch) }}><Text>{transferCopy.acceptBoth}</Text></Button>
       </Card>)}
       {delivery.orders.length ? <View className="overflow-hidden rounded-panel border border-border bg-surface  ">{delivery.orders.map((order, index) => <Button variant="ghost" key={order.order_id} accessibilityRole="button" accessibilityState={{ selected: selected?.order_id === order.order_id }}
         className={cn('min-h-16 flex-row items-center gap-3 px-4 py-3 active:bg-surface-muted', index > 0 && 'border-t border-border', selected?.order_id === order.order_id && 'bg-surface-muted/60')} onPress={() => delivery.select(order.order_id)}>

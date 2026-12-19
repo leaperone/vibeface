@@ -28,7 +28,7 @@ export function BotRequestDraft({ bot, initialText, onClose }: { bot: Pick<BotRe
     <InlineError error={error} />
     <div className="flex flex-wrap gap-2">
       <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>取消</Button>
-      <Button type="button" loading={busy} disabled={!workspace.canSaveMessages || !text.trim()} onClick={() => void send()}>发送给 Bot</Button>
+      <Button type="button" loading={busy} disabled={!workspace.canSaveMessages || !text.trim()} onClick={() => void send()}>{botCopy.sendToBot}</Button>
     </div>
   </div>
 }

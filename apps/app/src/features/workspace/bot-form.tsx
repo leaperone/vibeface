@@ -47,7 +47,7 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
   const projects = projectChoices(workspace.nodes, (node, index) => nodeName(node.device_id, { nodes: workspace.nodes, directory }, node.local ? "这台电脑" : deviceCopy.unnamed(index)))
   const savedProject = pending?.project
   const savedProjectLabel = savedProject
-    ? projects.find((item) => item.key === projectKey(savedProject))?.label ?? `${nodeName(savedProject.target_node, { nodes: workspace.nodes, directory }, "原来的设备")} · ${savedProject.cwd}`
+    ? projects.find((item) => item.key === projectKey(savedProject))?.label ?? `${nodeName(savedProject.target_node, { nodes: workspace.nodes, directory }, deviceCopy.originalDevice)} · ${savedProject.cwd}`
     : "不选"
 
   useEffect(() => {

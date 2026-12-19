@@ -86,8 +86,8 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
       <SettingsRow icon={Laptop} label={contextCopy.responsibleDevice} description={reach}><Text className="max-w-[50%] text-muted">{owner ? nodeName(owner, { nodes }) : '归属未知'}</Text></SettingsRow>
       <SettingsRow icon={MessagesSquare} label={contextCopy.nativeSession} description={`${nativeStatus.label}。${nativeStatus.detail}`} />
     </SettingsGroup>
-    <SettingsGroup title="本轮上下文">
-      <SettingsRow icon={MessagesSquare} label={!connected || remote?.reachable === false ? '当前状态未知' : stage?.label ?? '状态未提供'} description={!connected || remote?.reachable === false ? '显示最近读取的编译记录。' : stage?.detail ?? contextStageMissing} />
+    <SettingsGroup title={contextCopy.roundHeading}>
+      <SettingsRow icon={MessagesSquare} label={!connected || remote?.reachable === false ? contextCopy.statusUnknown : stage?.label ?? '状态未提供'} description={!connected || remote?.reachable === false ? '显示最近读取的编译记录。' : stage?.detail ?? contextStageMissing} />
       <SettingsRow icon={ListChecks} label="共享事实已保存" description="聊天和工作来自共享记录，AI 会话缓存不替代聊天记录。" />
       {context ? <Fold label={contextCopy.roundDetails}>
         <Text>会话代次 {context.session_generation} · {providerNames[context.provider]} · {contextStages[context.stage].label}</Text>
@@ -100,7 +100,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
         <Text selectable className="font-mono text-sm">稳定指纹 {context.stable_fingerprint}</Text><Text selectable className="font-mono text-sm">本轮指纹 {context.dynamic_fingerprint}</Text>
       </Fold> : null}
     </SettingsGroup>
-    <SettingsGroup title="共享摘要"><View className="gap-2 p-4"><Text nativeID="bot-history-search" className="text-sm">搜索这个 Bot 已加载的历史</Text><Input accessibilityLabel="搜索这个 Bot 已加载的历史" accessibilityLabelledBy="bot-history-search" value={historyQuery} onChangeText={setHistoryQuery} placeholder="输入关键词" /><Text className="text-sm text-muted">范围为 {bot.name} 当前已加载的 {data.messages.length} 条主聊天消息。</Text></View>
+    <SettingsGroup title="共享摘要"><View className="gap-2 p-4"><Text nativeID="bot-history-search" className="text-sm">{contextCopy.searchLoadedHistory}</Text><Input accessibilityLabel={contextCopy.searchLoadedHistory} accessibilityLabelledBy="bot-history-search" value={historyQuery} onChangeText={setHistoryQuery} placeholder={contextCopy.searchPlaceholder} /><Text className="text-sm text-muted">{contextCopy.loadedMainMessages(bot.name, data.messages.length)}</Text></View>
       <SettingsRow icon={MessagesSquare} label="消息" description={`${data.messages.length} 条已加载消息`} href={`/b/${bot.bot_id}`} />
       <SettingsRow icon={ListChecks} label="工作" description={`${data.works.length} 项已加载工作`} />
       {data.works.map((work) => {
@@ -114,7 +114,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
       <Fold label={`定时任务 · ${data.bot_settings.schedules.length}`}>{data.bot_settings.schedules.length ? data.bot_settings.schedules.map((schedule) => <View key={schedule.schedule_id} className="gap-1"><Text className="font-medium">{schedule.name} · {schedule.enabled ? '启用' : '已暂停'}</Text><Text className="text-sm text-muted">{scheduleFrequency(schedule)}{scheduleNextRunSuffix(schedule.next_run_at_ms)}</Text><Text selectable>{schedule.prompt}</Text></View>) : <Text className="text-muted">当前记录没有待执行定时任务</Text>}</Fold>
     </SettingsGroup>
     <SettingsGroup title={contextCopy.questionsAndChecks}>
-      {data.questions.length ? data.questions.map((question) => <SettingsRow key={question.question_id} icon={CircleHelp} label={question.text} description={awaitsAnswer(question, shared.answered) ? '等待回答' : question.closed ? '已失效' : '已回答'} href={`/b/${bot.bot_id}`} />) : <SettingsRow icon={CircleHelp} label="当前记录没有问题" />}
+      {data.questions.length ? data.questions.map((question) => <SettingsRow key={question.question_id} icon={CircleHelp} label={question.text} description={awaitsAnswer(question, shared.answered) ? contextCopy.waitingAnswer : question.closed ? '已失效' : '已回答'} href={`/b/${bot.bot_id}`} />) : <SettingsRow icon={CircleHelp} label="当前记录没有问题" />}
       {data.checks.map((check) => {
         const target = botNames.get(check.conversation_id)
         return <SettingsRow key={check.check_id} icon={CircleHelp} label="程序状态待确认" description={check.detail} href={target ? `/b/${target.bot_id}` : undefined} />
@@ -141,7 +141,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
         return <MessageRecord key={`received:${message.message_id}`} icon={MessagesSquare} label={`收到 ${sender?.name ?? '另一个 Bot'} 的消息`} text={message.text} time={message.created_at_ms} bot={target} />
       })}
       {data.sent.map((message) => <MessageRecord key={`sent:${message.message_id}`} icon={Send} label={`发给 ${botNames.get(message.to)?.name ?? '另一个 Bot'}`} text={message.text} time={message.created_at_ms} bot={botNames.get(message.to)} sent />)}
-      {data.sent_coverage.omitted ? <Text className="px-4 py-2 text-sm text-muted">另有 {data.sent_coverage.omitted} 条发往其他 Bot 的消息未列出：较早的，或不确定由当前主聊天发出。</Text> : null}
+      {data.sent_coverage.omitted ? <Text className="px-4 py-2 text-sm text-muted">{collaborationCopy.otherBotOmitted(data.sent_coverage.omitted)}</Text> : null}
       {!incoming.length && !data.sent.length ? <SettingsRow icon={MessagesSquare} label="当前记录没有 Bot 协作消息" /> : null}
     </SettingsGroup>
     <Text className="text-sm text-muted">这里显示当前已加载的记录，不包含完整 AI 会话或提示词。回答、停止和结算仍在原有对话与任务详情中进行。</Text>

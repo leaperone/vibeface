@@ -142,9 +142,9 @@ export function AddDevice({ opening, manage, onOpened, onOpenChange }: { opening
               {added.kind === "node" ? <RoutedAction to="/devices/$deviceId" params={{ deviceId: added.id }} onClick={() => setOpen(false)}><terms.ai.icon aria-hidden="true" />{addDeviceCopy.setUpAi}</RoutedAction> : null}
               {!result || (used && !expired) ? <Button type="button" variant={added.kind === "node" ? "secondary" : "primary"} className="w-fit" disabled={busy} onClick={() => void generate(false)}><BusyIcon busy={busy} icon={Plus} />{addDeviceCopy.addAnother}</Button> : null}
             </div>
-          </div> : !result || (used && !requests && !expired) ? <Button type="button" variant={requests ? "secondary" : "primary"} className="w-fit" disabled={busy} onClick={() => void generate()}><BusyIcon busy={busy} icon={Link2} />生成链接</Button> : null}
+          </div> : !result || (used && !requests && !expired) ? <Button type="button" variant={requests ? "secondary" : "primary"} className="w-fit" disabled={busy} onClick={() => void generate()}><BusyIcon busy={busy} icon={Link2} />{addDeviceCopy.generateLink}</Button> : null}
           {expired ? <div className="grid gap-2">
-            <p role="status" className="text-sm text-secondary">链接已过期</p>
+            <p role="status" className="text-sm text-secondary">{addDeviceCopy.linkExpired}</p>
             <Button type="button" variant={requests ? "secondary" : "primary"} className="w-fit" disabled={busy} onClick={() => void generate()}><BusyIcon busy={busy} icon={Link2} />{addDeviceCopy.regenerateLink}</Button>
           </div> : null}
           {available ? <div className="grid gap-3">
@@ -155,10 +155,10 @@ export function AddDevice({ opening, manage, onOpened, onOpenChange }: { opening
                 <img className="size-56 justify-self-center rounded-control bg-white p-2" src={result.qr.image} alt={addDeviceCopy.scanWithPhone} />
                 <p className="flex items-center justify-center gap-1.5 text-sm text-secondary"><Smartphone aria-hidden="true" className="size-4 shrink-0" />{addDeviceCopy.scanWithPhone}</p>
               </> : <InlineError error="无法生成二维码，请复制链接。" />}
-              {copyButton("link", result.link, "复制链接", true)}
+              {copyButton("link", result.link, addDeviceCopy.copyLink, true)}
             </> : <>
               <ol className="grid gap-3">
-                <li className="flex min-w-0 items-center gap-3"><Step n={1} />{copyButton("link", result.link, "复制链接", true)}</li>
+                <li className="flex min-w-0 items-center gap-3"><Step n={1} />{copyButton("link", result.link, addDeviceCopy.copyLink, true)}</li>
                 <li className="flex min-w-0 items-start gap-3"><Step n={2} /><Laptop aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-secondary" /><span className="min-w-0 [overflow-wrap:anywhere]">{addDeviceCopy.openThere}</span></li>
               </ol>
               <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-sm text-secondary">

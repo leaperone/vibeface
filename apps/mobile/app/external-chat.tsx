@@ -116,7 +116,7 @@ function Triage() {
           {settings.decision_tokens.map((item) => <View key={item.token_id} className="min-h-11 flex-row items-center gap-2 rounded-control bg-surface-muted/60 ps-3">
             <Text numberOfLines={1} className="min-w-0 flex-1 text-sm">{item.label || waitingCopy.unnamedToken}</Text>
             <Text className="text-sm text-muted">{new Date(item.created_ms).toLocaleDateString()}</Text>
-            <Button variant="ghost" iconOnly accessibilityLabel={`撤销 ${item.label || '授权码'}`} disabled={busy !== ''} onPress={() => void call('revoke', 'revoke_decision_token', { token_id: item.token_id })}><Icon as={Trash2} className="size-4" /></Button>
+            <Button variant="ghost" iconOnly accessibilityLabel={waitingCopy.revokeNamed(item.label)} disabled={busy !== ''} onPress={() => void call('revoke', 'revoke_decision_token', { token_id: item.token_id })}><Icon as={Trash2} className="size-4" /></Button>
           </View>)}
           <View className="flex-row gap-2">
             <Input accessibilityLabel={waitingCopy.tokenName} placeholder="外部聊天" maxLength={64} className="min-w-0 flex-1" value={label} editable={busy === ''} onChangeText={setLabel} />

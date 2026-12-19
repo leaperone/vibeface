@@ -40,6 +40,8 @@ export const botCopy = {
   cachedScheduleNote: "当前显示上次保存的约定和时间。连接后可查看最新内容。",
   /** Link back to the request that produced these instructions. Do not merge into `adjustInstructions`. */
   viewOriginal: "查看原约定",
+  sendToBot: "发送给 Bot",
+  savedScheduleTrigger: "按已保存的约定触发。",
 }
 
 /** An unconfirmed create keeps its fields; retrying sends them unchanged under the same ids. */

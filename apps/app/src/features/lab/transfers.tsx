@@ -152,7 +152,7 @@ function TransferPage({ connection }: { connection: NonNullable<ReturnType<typeo
       </div>
       {receivingBatches(delivery.orders).map(([budgetId, batch]) => <div key={budgetId} className="grid gap-2 rounded-panel border bg-surface p-4">
         {batch.map(order => <p key={order.order_id} className="text-sm">{orderTitle(order)}</p>)}
-        <Button type="button" disabled={working || !delivery.canManage || !status?.enabled || !status.paid_enabled} onClick={() => { setOrigin('page'); void delivery.acceptBatch(batch) }}>同时接收这两份文件</Button>
+        <Button type="button" disabled={working || !delivery.canManage || !status?.enabled || !status.paid_enabled} onClick={() => { setOrigin('page'); void delivery.acceptBatch(batch) }}>{transferCopy.acceptBoth}</Button>
       </div>)}
       {delivery.orders.length ? <ul className="divide-y overflow-hidden rounded-panel border bg-surface">{delivery.orders.map(order => {
         const Icon = roleIcons[order.role]

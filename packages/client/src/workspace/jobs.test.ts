@@ -5,11 +5,11 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mergeOwnerJobs, parseHistoryPage } from './model.ts'
 import { inJobGroup, jobGroups, isJobState } from './types.ts'
-import { addDeviceCopy, deviceCopy, joinCopy, passwordCopy, recoveryCopy, waitingCopy } from '../identity/copy.ts'
+import { addDeviceCopy, deviceCopy, joinCopy, nodeJoinCopy, passwordCopy, recoveryCopy, waitingCopy } from '../identity/copy.ts'
 import { contactCopy } from '../chat/contact.ts'
 import { transferCopy } from '../delivery/model.ts'
 import { botCopy } from './bot-settings.ts'
-import { activityCopy, collaborationCopy, conversationCopy, workCopy, workStopLabel } from './labels.ts'
+import { activityCopy, collaborationCopy, contextCopy, conversationCopy, memoryControlCopy, reportProblemCopy, workCopy, workStopLabel } from './labels.ts'
 
 function managerJob(value: unknown) {
   const page = parseHistoryPage({ conversation_id: 'chat', history_authority: 'owner', section: 'jobs',
@@ -208,6 +208,39 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.equal(activityCopy.editInput, '编辑输入')
   assert.notEqual(activityCopy.editInput, activityCopy.editDeferred)
   assert.equal(activityCopy.cancelDeferred, '取消稍后输入')
+  assert.equal(activityCopy.confirmStopped, '确认已停止')
+  assert.equal(collaborationCopy.otherBotOmitted(3), '另有 3 条发往其他 Bot 的消息未列出：较早的，或不确定由当前主聊天发出。')
+  assert.equal(transferCopy.acceptBoth, '同时接收这两份文件')
+  assert.notEqual(transferCopy.acceptBoth, transferCopy.acceptFile)
+  assert.equal(botCopy.sendToBot, '发送给 Bot')
+  assert.equal(botCopy.savedScheduleTrigger, '按已保存的约定触发。')
+  assert.equal(addDeviceCopy.linkExpired, '链接已过期')
+  assert.notEqual(addDeviceCopy.linkExpired, nodeJoinCopy.expired)
+  assert.equal(addDeviceCopy.copyLink, '复制链接')
+  assert.notEqual(addDeviceCopy.copyLink, addDeviceCopy.copyCommand)
+  assert.equal(addDeviceCopy.generateLink, '生成链接')
+  assert.notEqual(addDeviceCopy.generateLink, addDeviceCopy.regenerateLink)
+  assert.notEqual(addDeviceCopy.generateLink, waitingCopy.createToken)
+  assert.equal(reportProblemCopy.attachErrorRef, '附带错误编号')
+  assert.equal(reportProblemCopy.attachErrorRefLabel('ab12'), '附带错误编号 #ab12')
+  assert.notEqual(reportProblemCopy.attachErrorRef, reportProblemCopy.attachSession)
+  assert.equal(contextCopy.searchLoadedHistory, '搜索这个 Bot 已加载的历史')
+  assert.equal(contextCopy.searchPlaceholder, '输入关键词')
+  assert.equal(contextCopy.loadedMainMessages('项目 Bot', 4), '范围为 项目 Bot 当前已加载的 4 条主聊天消息。')
+  assert.equal(contextCopy.roundHeading, '本轮上下文')
+  assert.notEqual(contextCopy.roundHeading, contextCopy.roundDetails)
+  assert.equal(contextCopy.waitingAnswer, '等待回答')
+  assert.equal(contextCopy.statusUnknown, '当前状态未知')
+  assert.notEqual(contextCopy.statusUnknown, workCopy.unknownRecent)
+  assert.equal(memoryControlCopy.add, '新增记忆')
+  assert.notEqual(memoryControlCopy.add, memoryControlCopy.edit)
+  assert.equal(memoryControlCopy.delete, '删除记忆')
+  assert.notEqual(memoryControlCopy.delete, memoryControlCopy.confirmDelete)
+  assert.equal(joinCopy.restart, '重新开始')
+  assert.equal(waitingCopy.revokeNamed('办公'), '撤销 办公')
+  assert.equal(waitingCopy.revokeNamed(''), '撤销 授权码')
+  assert.notEqual(waitingCopy.revokeNamed(''), waitingCopy.unnamedToken)
+  assert.equal(deviceCopy.originalDevice, '原来的设备')
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -335,6 +368,23 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/devices/devices.tsx', 'apps/mobile/app/device/[deviceId].tsx'], rule: 'switch-device copy comes from deviceCopy.switchToIt', pattern: /切换到它/ },
     { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId]/activity.tsx'], rule: 'activity headings come from conversationCopy', pattern: /最近改动|运行信息/ },
     { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'failed-reply copy comes from conversationCopy.failedReply', pattern: /没能回复/ },
+    { files: ['apps/app/src/features/workspace/collaboration-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'other-bot omitted copy comes from collaborationCopy.otherBotOmitted', pattern: /条发往其他 Bot 的消息未列出/ },
+    { files: ['apps/app/src/features/lab/transfers.tsx', 'apps/mobile/app/transfers.tsx'], rule: 'accept-both copy comes from transferCopy.acceptBoth', pattern: /同时接收这两份文件/ },
+    { files: ['apps/app/src/features/workspace/bot-request.tsx', 'apps/mobile/src/features/chat/bot-request.tsx'], rule: 'send-to-bot copy comes from botCopy.sendToBot', pattern: /['"]发送给 Bot['"]|>发送给 Bot</ },
+    { files: ['apps/app/src/features/workspace/task-activity.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'confirm-stopped copy comes from activityCopy.confirmStopped', pattern: /确认已停止/ },
+    { files: ['apps/app/src/features/devices/add-device.tsx', 'apps/mobile/app/add-device.tsx'], rule: 'link-expired copy comes from addDeviceCopy.linkExpired', pattern: /['"]链接已过期['"]|>链接已过期</ },
+    { files: ['apps/app/src/features/devices/add-device.tsx', 'apps/mobile/app/add-device.tsx'], rule: 'copy-link copy comes from addDeviceCopy.copyLink', pattern: /['"]复制链接['"]|>复制链接</ },
+    { files: ['apps/app/src/features/devices/add-device.tsx', 'apps/mobile/app/add-device.tsx'], rule: 'generate-link copy comes from addDeviceCopy.generateLink', pattern: /['"]生成链接['"]|>生成链接</ },
+    { files: ['apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'saved-schedule copy comes from botCopy.savedScheduleTrigger', pattern: /按已保存的约定触发/ },
+    { files: ['apps/app/src/features/workspace/report-problem.tsx', 'apps/mobile/app/report.tsx'], rule: 'error-ref copy comes from reportProblemCopy.attachErrorRef', pattern: /附带错误编号/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'loaded-history copy comes from contextCopy', pattern: /搜索这个 Bot 已加载的历史|当前已加载的 .* 条主聊天消息|['"]输入关键词['"]/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'round heading comes from contextCopy.roundHeading', pattern: /['"]本轮上下文['"]|>本轮上下文</ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'status-unknown copy comes from contextCopy.statusUnknown', pattern: /['"]当前状态未知['"]/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory add/delete copy comes from memoryControlCopy', pattern: /['"]新增记忆['"]|>新增记忆<|>删除记忆<|['"]删除记忆['"]/ },
+    { files: ['apps/app/src/features/identity/connection-screen.tsx', 'apps/mobile/app/join.tsx'], rule: 'restart copy comes from joinCopy.restart', pattern: /['"]重新开始['"]|>重新开始</ },
+    { files: ['apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/app/external-chat.tsx'], rule: 'revoke-token copy comes from waitingCopy.revokeNamed', pattern: /撤销 \$\{/ },
+    { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'original-device copy comes from deviceCopy.originalDevice', pattern: /原来的设备/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'waiting-answer copy comes from contextCopy.waitingAnswer', pattern: /['"]等待回答['"]/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

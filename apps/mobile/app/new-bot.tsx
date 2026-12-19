@@ -36,7 +36,7 @@ export default function NewBot() {
   const same = (item?: BotProject) => item?.target_node === project?.target_node && item?.cwd === project?.cwd
   const options: { project?: BotProject; label: string }[] = [{ project: undefined, label: '不选' }, ...projects]
   const saved = pending?.project && projectKey(pending.project)
-  if (pending?.project && !projects.some((item) => item.key === saved)) options.push({ project: pending.project, label: `${nodeName(pending.project.target_node, lookup, '原来的设备')} · ${projectName(pending.project.cwd)}` })
+  if (pending?.project && !projects.some((item) => item.key === saved)) options.push({ project: pending.project, label: `${nodeName(pending.project.target_node, lookup, deviceCopy.originalDevice)} · ${projectName(pending.project.cwd)}` })
   const create = () => run('create', async () => {
     const bot = await shared.createBot(pending ? { name: pending.name, instructions: pending.instructions, project: pending.project } : { name, instructions, project })
     if (bot) router.replace(`/b/${bot.bot_id}`)
