@@ -5241,6 +5241,29 @@ test("conversation keeps unknown and newly edited drafts across connection chang
   } finally { app.close() }
 })
 
+test('web main composer clears after local acceptance without waiting for the send promise', async () => {
+  let release!: (value: boolean) => void
+  let sends = 0
+  const accepted = new Promise<boolean>((resolve) => { release = resolve })
+  const saved: PendingMessage = { report_results: true, message_id: 'saved-locally', conversation_id: 'chat', target: { kind: 'bot_main', bot_id: 'bot' }, intent: 'continue', sequence: 1, text: '先保存再继续', created_at_ms: 1, delivery: 'saved', attachments: [] }
+  const shared = { ...parityShared(), interrupted: [], view: 'chat', chatSlot: { conversationId: 'chat', missing: false }, sendMessage: (_text: string, _files: unknown[], _sent: unknown, options?: InputOptions) => { sends++; options?.onSaved?.(saved); return accepted } }
+  const harness = conversationHarness(() => shared)
+  try {
+    const composer = harness.composer
+    const change = composer()?.onChange as ((value: string) => void) | undefined
+    change?.('先保存再继续')
+    composer()
+    assert.equal(composer()?.disabled, false)
+    const submit = composer()?.onSubmit as (() => void) | undefined
+    submit?.()
+    assert.equal(sends, 1)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(composer()?.value, '', 'local acceptance clears the composer before network settlement')
+    release(true)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  } finally { harness.app.close() }
+})
+
 test("an old action completion cannot clear a new generation's busy state", async () => {
   let generation = 1
   const old = pendingResult(), fresh = pendingResult()
