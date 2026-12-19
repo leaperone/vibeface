@@ -42,7 +42,7 @@ export function ConfirmCard({ check, inbox = false }: { check: PendingCheck; inb
   if (check.kind === "process") return <ActionCard
     icon={Cpu}
     title="程序还在运行"
-    trailing={<ActionButton variant="primary" disabled={disabled} action={() => workspace.confirmStopped(check)}><CircleStop aria-hidden="true" />确认已停止</ActionButton>}
+    trailing={<ActionButton variant="primary" disabled={disabled} action={() => workspace.confirmStopped(check)}><CircleStop aria-hidden="true" />{activityCopy.confirmStopped}</ActionButton>}
   >
     <p className="text-secondary">{checkReason(check)}</p>
     <Details>

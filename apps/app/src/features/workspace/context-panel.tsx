@@ -97,7 +97,7 @@ export function ContextPanel({ bot, data, nodes, connected, onBack, memory }: Co
     </SettingsGroup>
 
     <SettingsGroup title="共享上下文">
-      <div className="grid gap-2 px-4 pt-3 text-sm"><Input label={`搜索这个 Bot 已加载的历史 范围为 ${bot.name} 当前已加载的 ${data.messages.length} 条主聊天消息。`} type="search" value={historyQuery} onChange={(event) => setHistoryQuery(event.currentTarget.value)} placeholder="输入关键词" /><span className="text-secondary">范围为 {bot.name} 当前已加载的 {data.messages.length} 条主聊天消息。</span></div>
+      <div className="grid gap-2 px-4 pt-3 text-sm"><Input label={`${contextCopy.searchLoadedHistory} ${contextCopy.loadedMainMessages(bot.name, data.messages.length)}`} type="search" value={historyQuery} onChange={(event) => setHistoryQuery(event.currentTarget.value)} placeholder={contextCopy.searchPlaceholder} /><span className="text-secondary">{contextCopy.loadedMainMessages(bot.name, data.messages.length)}</span></div>
       <SettingsRow icon={MessageCircle} label="消息摘要" description="共享聊天事实" children={<span>{data.messages.length} 条</span>} />
       {messages.length ? <Details label="查看最近消息">
         <ul className="grid gap-3">
@@ -168,7 +168,7 @@ function AgentContinuity({ data, nodes, connected, memory }: { data: Conversatio
   const activeJob = openJobs[0]
   const runtime = activeJob?.runtime ?? (scheduler?.jobs ?? []).flatMap((job) => job.runtime ? [job.runtime] : []).sort((left, right) => right.attempted_at_ms - left.attempted_at_ms)[0]
   const status: ContinuityStatus = unavailable
-    ? { tone: "warning", icon: Unplug, label: "当前状态未知", detail: "连接中断或负责设备不可达，显示最近读取的记录。" }
+    ? { tone: "warning", icon: Unplug, label: contextCopy.statusUnknown, detail: "连接中断或负责设备不可达，显示最近读取的记录。" }
     : scheduler
       ? { tone: "info", icon: openJobs.length ? Cpu : CircleCheck, label: openJobs.length === 1 ? schedulerStatus(openJobs[0].state).label : openJobs.length ? openBackgroundWorkLabel(openJobs.length) : "状态已读取", detail: runtime ? runtimeLabel(runtime) : "当前快照尚未记录回合配置。" }
       : { tone: "neutral", icon: CircleDashed, label: contextCopy.backgroundWorkUnprovided, detail: "Bot 身份和共享事实仍会保留。" }
@@ -194,7 +194,7 @@ function AgentContinuity({ data, nodes, connected, memory }: { data: Conversatio
         <ContinuityLayer step="3" label={contextCopy.nativeSession} detail={nativeStatus.detail} tone={native?.resumable && !native.pending_generation ? 'info' : 'warning'} status={nativeStatus.label} />
       </ol>
       <div className="grid gap-2">
-        <div className="flex flex-wrap items-center gap-2"><span className="font-medium">本轮上下文</span><StatusPill tone={unavailable ? 'warning' : stage?.tone ?? 'neutral'}>{unavailable ? '当前状态未知' : stage?.label ?? '未提供'}</StatusPill></div>
+        <div className="flex flex-wrap items-center gap-2"><span className="font-medium">{contextCopy.roundHeading}</span><StatusPill tone={unavailable ? 'warning' : stage?.tone ?? 'neutral'}>{unavailable ? contextCopy.statusUnknown : stage?.label ?? '未提供'}</StatusPill></div>
         <p className="text-sm text-secondary">{unavailable ? '下面保留最近读取的编译记录，当前执行和续接状态未知。' : stage?.detail ?? contextStageMissing}</p>
         {context ? <ContextDetails context={context} /> : null}
       </div>
@@ -262,14 +262,14 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
       <ContinuityStat label="本轮省略" value={context?.coverage.memory_omitted ?? null} />
     </div>
     <p className="text-sm text-secondary">{memoryControlCopy.ownerObservation}</p>
-    <Button type="button" variant="secondary" className="justify-self-start" disabled={!memory?.writable || busy !== null || draft !== null} onClick={() => start()}>新增记忆</Button>
+    <Button type="button" variant="secondary" className="justify-self-start" disabled={!memory?.writable || busy !== null || draft !== null} onClick={() => start()}>{memoryControlCopy.add}</Button>
     {draft ? <div className="grid gap-3 rounded-panel border p-3">
       <div className="grid gap-2"><Textarea label="记忆内容" aria-label="记忆内容" rows={3} value={draft.text} disabled={busy !== null} onChange={(event) => setDraft({ ...draft, text: event.target.value })} /></div>
       <p className="text-sm text-secondary">{memoryControlCopy.editLimit}</p>
       {draft.result && !memorySaved(draft.result) ? <div className="grid gap-2 text-sm" role="status"><p>{draft.result.current?.text ?? memoryMissingCopy}</p><Button type="button" variant="secondary" className="justify-self-start" disabled={busy !== null} onClick={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); setConfirmDelete(false); clear(); setNotice("") }}>{memoryContinueFromCurrent}</Button></div> : null}
       <div className="flex flex-wrap gap-2">
         <Button type="button" disabled={!memory?.writable || busy !== null || !draft.text.trim()} onClick={() => save(draft.text)}>{busy ? memoryControlCopy.resolving : memoryControlCopy.save}</Button>
-        {draft.base.version !== null ? <Button type="button" variant="secondary" disabled={!memory?.writable || busy !== null} onClick={() => setConfirmDelete(true)}>删除记忆</Button> : null}
+        {draft.base.version !== null ? <Button type="button" variant="secondary" disabled={!memory?.writable || busy !== null} onClick={() => setConfirmDelete(true)}>{memoryControlCopy.delete}</Button> : null}
         <Button type="button" variant="ghost" disabled={busy !== null} onClick={() => { setDraft(null); setConfirmDelete(false); clear() }}>取消编辑</Button>
       </div>
       {confirmDelete ? <div className="flex flex-wrap items-center gap-2"><p className="text-sm">{memoryControlCopy.deleteWarning}</p><Button type="button" variant="danger" disabled={!memory?.writable || busy !== null} onClick={() => save(null)}>{memoryControlCopy.confirmDelete}</Button><Button type="button" variant="ghost" disabled={busy !== null} onClick={() => setConfirmDelete(false)}>{memoryControlCopy.keep}</Button></div> : null}
@@ -359,7 +359,7 @@ function QuestionSummary({ question }: { question: Question }) {
   const answer = question.answer ? answerText(question, question.answer.text) : undefined
   // A held approval's 忽略 or own words decline it, as its own 拒绝 does.
   const refused = question.answer ? heldApproval(question) && answerText(question, question.answer.text) !== "允许本次" : false
-  const settled = question.answer ? refused ? '已拒绝' : "已回答" : question.closed ? "已失效" : "等待回答"
+  const settled = question.answer ? refused ? '已拒绝' : "已回答" : question.closed ? "已失效" : contextCopy.waitingAnswer
   return <li className="grid min-w-0 gap-1 rounded-control border bg-surface px-3 py-2">
     <div className="flex min-w-0 items-center gap-2"><StatusPill tone={question.answer ? refused ? 'danger' : "success" : question.closed ? "neutral" : "warning"} icon={question.answer ? refused ? CircleX : CircleCheck : question.closed ? CircleX : CircleHelp}>{settled}</StatusPill><span className="min-w-0 truncate font-medium" title={question.text}>{question.text}</span></div>
     {question.answer ? <p className="line-clamp-2 text-sm text-secondary [overflow-wrap:anywhere]">{answer}</p> : null}

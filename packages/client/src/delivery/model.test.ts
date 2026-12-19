@@ -373,6 +373,8 @@ test('transfer limits round down in the size hint and the oversized file error',
   assert.equal(transferCopy.enable, '启用文件传输')
   assert.equal(transferCopy.confirmBatchBudget, '确认这两笔并同批分配预算')
   assert.notEqual(transferCopy.confirmBatchBudget, transferCopy.confirm('paid'))
+  assert.equal(transferCopy.acceptBoth, '同时接收这两份文件')
+  assert.notEqual(transferCopy.acceptBoth, transferCopy.acceptFile)
   assert.equal(transferCopy.paidAcceptance, '完整密文持有证明与正确密钥包可取后结算')
   assert.equal(transferCopy.evidenceNote('charity_receipt'), '对方已收到。交付确认不表示真人已阅读。')
   assert.equal(transferCopy.windowLine(0, 10, 78, true), '窗口 1 · 密文已落盘 10 / 78 字节 · 已证明解密')

@@ -113,7 +113,7 @@ function LostKey() {
   return <Panel icon={ShieldAlert} title={joinCopy.rejoinTitle}>
     <Text className="text-muted">{self}保存的登录信息不见了。</Text>
     <ErrorText error={error} />
-    <Button className="self-start" disabled={busy !== null} onPress={() => void run('restart', device.replaceLostKey)}><Text>重新开始</Text></Button>
+    <Button className="self-start" disabled={busy !== null} onPress={() => void run('restart', device.replaceLostKey)}><Text>{joinCopy.restart}</Text></Button>
   </Panel>
 }
 

@@ -176,7 +176,7 @@ function CollaborationMessages({ data, botNames }: { data: ConversationPayload; 
       })}
     </div>
     <p className="px-1 text-sm text-secondary">协作消息与任务分别记录，执行情况在任务详情中查看。</p>
-    {data.sent_coverage.omitted ? <p className="px-1 text-sm text-secondary">另有 {data.sent_coverage.omitted} 条发往其他 Bot 的消息未列出：较早的，或不确定由当前主聊天发出。</p> : null}
+    {data.sent_coverage.omitted ? <p className="px-1 text-sm text-secondary">{collaborationCopy.otherBotOmitted(data.sent_coverage.omitted)}</p> : null}
   </Section>
 }
 

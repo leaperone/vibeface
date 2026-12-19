@@ -62,6 +62,10 @@ export const memoryControlCopy = {
   /** Memory editor limit. Do not merge into `memoryPreferenceCopy.note`. */
   editLimit: '最多 500 个字符。保存后由你维护，Bot 不会自动覆盖或恢复已删除的记忆。',
   deleteWarning: '删除后 Bot 不会自动恢复这条记忆。',
+  /** Button that starts a new memory draft. Do not merge into `edit` or `essential`. */
+  add: '新增记忆',
+  /** Button that opens the delete confirm. Do not merge into `confirmDelete`. */
+  delete: '删除记忆',
   confirmDelete: '确认删除记忆',
   keep: '保留记忆',
   syncConflictNote: '同步冲突记录共享历史中的其他分支，不代表未保存草稿或本轮待办。',
@@ -117,6 +121,14 @@ export const contextCopy = {
   responsibleDevice: '负责设备',
   /** Section heading. Do not merge into `backgroundWorkUnprovided` or `openBackgroundWorkLabel`. */
   backgroundWork: '后台工作',
+  searchLoadedHistory: '搜索这个 Bot 已加载的历史',
+  searchPlaceholder: '输入关键词',
+  loadedMainMessages: (name: string, count: number) => `范围为 ${name} 当前已加载的 ${count} 条主聊天消息。`,
+  /** Round heading. Do not merge into `roundDetails`. */
+  roundHeading: '本轮上下文',
+  waitingAnswer: '等待回答',
+  /** Short status label. Do not merge into `workCopy.unknownRecent` or `recentRecordsNotice`. */
+  statusUnknown: '当前状态未知',
 } as const
 export const collaborationCopy = {
   externalSessions: 'Bot 关注的外部会话',
@@ -126,6 +138,7 @@ export const collaborationCopy = {
   unrecordedProject: '未记录项目',
   /** Status-order disclaimer. Do not merge into `backgroundWorkUnprovided`. */
   recentStatusNote: '显示最近状态，不代表实际执行顺序。其他设备可能只显示近期部分记录。',
+  otherBotOmitted: (count: number) => `另有 ${count} 条发往其他 Bot 的消息未列出：较早的，或不确定由当前主聊天发出。`,
 } as const
 export const memoryConflictLabel = (reason: string) => reason === 'user_controlled' ? '受用户保护，未自动覆盖' : reason === 'epoch_changed' ? '数据版本已变化，未覆盖现有记忆' : reason === 'revision_changed' ? '记忆已被更新，未覆盖新值' : reason === 'capacity_exceeded' ? '记忆数量已达上限，未提交这条新增记忆' : '提交冲突，未覆盖现有记忆'
 export function memoryConflictRevisionLine(conflict: { expected_revision?: string | null; actual_revision?: string | null }): string {
@@ -336,6 +349,9 @@ export const reportProblemCopy = {
   attachSession: "附带当前会话",
   attachNamedSession: (name: string) => `附带会话「${name}」`,
   sendWhenOnline: "连上后就能发送。",
+  /** Prefix. Do not merge into `attachSession`. */
+  attachErrorRef: "附带错误编号",
+  attachErrorRefLabel: (ref: string) => `附带错误编号 #${ref}`,
 } as const
 
 export const activityCopy = {
@@ -349,6 +365,7 @@ export const activityCopy = {
   handleNow: "现在处理",
   cancelDeferred: "取消稍后输入",
   supplementNote: "补充说明（可选）",
+  confirmStopped: "确认已停止",
 } as const
 
 export const memoryMissingCopy = "当前记忆已删除或这台设备尚无记录。"

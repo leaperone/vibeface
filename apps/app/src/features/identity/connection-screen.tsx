@@ -247,7 +247,7 @@ export function ConnectionScreen({ lane: firstLane }: { lane?: Lane } = {}) {
   if (device.phase === 'blocked') body = <EmptyState icon={ShieldAlert} title="在节点本机打开，或用加入链接" />
   else if (device.phase === 'key_lost') body = <Panel icon={ShieldAlert} title={joinCopy.rejoinTitle}>
     <p className="text-secondary">这个浏览器保存的登录信息不见了。</p>
-    <Button type="button" className="w-fit justify-self-end" disabled={busy} onClick={() => void run('replace-key', device.replaceLostKey)}>重新开始</Button>
+    <Button type="button" className="w-fit justify-self-end" disabled={busy} onClick={() => void run('replace-key', device.replaceLostKey)}>{joinCopy.restart}</Button>
   </Panel>
   else if (device.phase === 'removed') body = <Removed busy={busy} run={run} />
   else if (device.phase === 'restarting') body = <Panel icon={LoaderCircle} busy title="正在重新开始">

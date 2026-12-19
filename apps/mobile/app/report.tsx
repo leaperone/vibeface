@@ -56,8 +56,8 @@ export default function Report() {
         <Switch accessibilityLabel={conversationName ? reportProblemCopy.attachNamedSession(conversationName) : reportProblemCopy.attachSession} value={withConversation} onValueChange={setWithConversation} />
       </View> : null}
       {failure ? <View className="min-h-11 flex-row items-center gap-3">
-        <Text className="min-w-0 flex-1">附带错误编号 <Text className="font-mono">#{failure.ref}</Text></Text>
-        <Switch accessibilityLabel={`附带错误编号 ${failure.ref}`} value={withRef} onValueChange={setWithRef} />
+        <Text className="min-w-0 flex-1">{reportProblemCopy.attachErrorRef} <Text className="font-mono">#{failure.ref}</Text></Text>
+        <Switch accessibilityLabel={`${reportProblemCopy.attachErrorRef} ${failure.ref}`} value={withRef} onValueChange={setWithRef} />
       </View> : null}
     </View> : null}
     <ErrorText error={error} />

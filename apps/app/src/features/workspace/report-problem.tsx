@@ -47,7 +47,7 @@ export function ReportProblem() {
           </FormField>
           {conversation || failure ? <div className="grid gap-2">
             {conversation ? <Checkbox label={conversationName ? reportProblemCopy.attachNamedSession(conversationName) : reportProblemCopy.attachSession} checked={withConversation} disabled={busy} onCheckedChange={(next) => setWithConversation(next === true)} /> : null}
-            {failure ? <Checkbox label={`附带错误编号 #${failure.ref}`} checked={withRef} disabled={busy} onCheckedChange={(next) => setWithRef(next === true)} /> : null}
+            {failure ? <Checkbox label={reportProblemCopy.attachErrorRefLabel(failure.ref)} checked={withRef} disabled={busy} onCheckedChange={(next) => setWithRef(next === true)} /> : null}
           </div> : null}
           <InlineError error={action.error} />
           {!primary ? <p role="status" className="text-sm text-secondary">{botCopy.noPrimary}</p> : !workspace.writable ? <p role="status" className="text-sm text-secondary">{workspace.writeNotice || reportProblemCopy.sendWhenOnline}</p> : null}

@@ -315,7 +315,7 @@ export function ConfirmCard({ check }: { check: PendingCheck }) {
   if (!shared) return null
   const lookup = { nodes: shared.nodes, directory }
   if (check.kind === 'process') return <ActionCard icon={CircleQuestionMark} title="上次回复的程序还在运行"
-    actions={<ActionButton disabled={!shared.writable} action={() => shared.confirmStopped(check)}>确认已停止</ActionButton>} />
+    actions={<ActionButton disabled={!shared.writable} action={() => shared.confirmStopped(check)}>{activityCopy.confirmStopped}</ActionButton>} />
   const device = nodeName(check.target_node, lookup)
   if (check.kind === 'device') return <ActionCard icon={confirmIcons[check.reason]} title={`${check.works.length} 个任务`}>
     <Text>{confirmText(check, device)} · 它们做完了吗？</Text>

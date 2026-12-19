@@ -31,7 +31,7 @@ export function BotRequestDraft({ bot, initialText, onClose }: { bot: Pick<BotRe
     <ErrorText error={error} />
     <View className="flex-row flex-wrap gap-2">
       <Button variant="ghost" disabled={busy} onPress={onClose}><Text>取消</Text></Button>
-      <Button disabled={busy || !shared?.canSaveMessages || !text.trim()} accessibilityState={{ busy }} onPress={() => void send()}><Text>{busy ? '保存到聊天…' : '发送给 Bot'}</Text></Button>
+      <Button disabled={busy || !shared?.canSaveMessages || !text.trim()} accessibilityState={{ busy }} onPress={() => void send()}><Text>{busy ? '保存到聊天…' : botCopy.sendToBot}</Text></Button>
     </View>
   </View>
 }

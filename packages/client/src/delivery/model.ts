@@ -406,6 +406,8 @@ export const transferCopy = {
   sendHeading: '发送文件',
   records: '传输记录',
   acceptFile: '接收文件',
+  /** Two-order receive. Do not merge into `acceptFile`. */
+  acceptBoth: '同时接收这两份文件',
   saveFile: '保存文件',
   checkProgress: '检查进度',
   mode: '传输方式',

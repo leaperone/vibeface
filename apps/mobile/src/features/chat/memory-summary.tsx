@@ -31,7 +31,7 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
   return <View className="gap-3">
     <Text className="text-sm text-muted">已保存 {settings.memory.length} · 待提交 {settings.memory_staged_count ?? '未提供'} · 提交冲突 {settings.memory_conflicts?.length ?? '未提供'} · 本轮省略 {context?.coverage.memory_omitted ?? '未提供'}</Text>
     <Text className="text-sm text-muted">{memoryControlCopy.ownerObservation}</Text>
-    <Button variant="secondary" className="self-start" disabled={!memory.writable || busy !== null || draft !== null} onPress={() => start()}><Text>新增记忆</Text></Button>
+    <Button variant="secondary" className="self-start" disabled={!memory.writable || busy !== null || draft !== null} onPress={() => start()}><Text>{memoryControlCopy.add}</Text></Button>
     {draft ? <View className="gap-3 rounded-panel border border-border p-3">
       <Text className="text-sm font-medium">记忆内容</Text>
       <Input accessibilityLabel="记忆内容" multiline textAlignVertical="top" className="min-h-24" value={draft.text} editable={busy === null} onChangeText={(text) => setDraft({ ...draft, text })} />
@@ -39,7 +39,7 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
       {draft.result && !memorySaved(draft.result) ? <View className="gap-2"><Text accessibilityLiveRegion="polite" className="text-sm">{draft.result.current?.text ?? memoryMissingCopy}</Text><Button variant="secondary" className="self-start" disabled={busy !== null} onPress={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); setConfirmDelete(false); clear(); setNotice('') }}><Text>{memoryContinueFromCurrent}</Text></Button></View> : null}
       <View className="flex-row flex-wrap gap-2">
         <Button disabled={!memory.writable || busy !== null || !draft.text.trim()} onPress={() => save(draft.text)}><Text>{busy ? memoryControlCopy.resolving : memoryControlCopy.save}</Text></Button>
-        {draft.base.version !== null ? <Button variant="secondary" disabled={!memory.writable || busy !== null} onPress={() => setConfirmDelete(true)}><Text>删除记忆</Text></Button> : null}
+        {draft.base.version !== null ? <Button variant="secondary" disabled={!memory.writable || busy !== null} onPress={() => setConfirmDelete(true)}><Text>{memoryControlCopy.delete}</Text></Button> : null}
         <Button variant="ghost" disabled={busy !== null} onPress={() => { setDraft(null); setConfirmDelete(false); clear() }}><Text>取消编辑</Text></Button>
       </View>
       {confirmDelete ? <View className="gap-2"><Text className="text-sm">{memoryControlCopy.deleteWarning}</Text><View className="flex-row flex-wrap gap-2"><Button variant="danger" disabled={!memory.writable || busy !== null} onPress={() => save(null)}><Text>{memoryControlCopy.confirmDelete}</Text></Button><Button variant="ghost" disabled={busy !== null} onPress={() => setConfirmDelete(false)}><Text>{memoryControlCopy.keep}</Text></Button></View></View> : null}
