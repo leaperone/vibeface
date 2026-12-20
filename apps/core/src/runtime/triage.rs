@@ -307,7 +307,7 @@ fn remember(
     }
     tracing::info!(event = "request.answered", request = %request_id, origin = request.origin(), %decision, %by,
         answered = sent.is_ok(), "held request answered");
-    // ponytail: forget answers past 1024; a restart forgets them all, as the requests.
+    // forget answers past 1024; a restart forgets them all, as the requests.
     if answered.len() > 1024 {
         answered.clear();
     }

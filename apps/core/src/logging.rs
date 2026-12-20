@@ -1329,7 +1329,7 @@ fn submitted(source: Source, sender: &str, value: &Value, now_ms: i64) -> Result
 #[derive(Default)]
 pub struct RateLimit {
     windows: Mutex<HashMap<String, (i64, u32)>>,
-    // ponytail: in memory only; after a Node restart a batch that was in flight when it stopped
+    // in memory only; after a Node restart a batch that was in flight when it stopped
     // can be written twice.
     seqs: Mutex<HashMap<String, (u64, i64)>>,
 }

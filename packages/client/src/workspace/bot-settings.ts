@@ -226,7 +226,7 @@ export function lineDiff(before: string, after: string): DiffLine[] {
   while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail += 1
   a = a.slice(head, a.length - tail); b = b.slice(head, b.length - tail)
   const keep = (lines: DiffLine[]) => lines.filter((line) => line.text.trim())
-  // ponytail: a huge rewrite reads as all-removed then all-added instead of a quadratic table.
+  // a huge rewrite reads as all-removed then all-added instead of a quadratic table.
   if (a.length * b.length > 1_000_000) return keep([...a.map((text) => ({ kind: "removed" as const, text })), ...b.map((text) => ({ kind: "added" as const, text }))])
   // Longest common subsequence table, filled from the end.
   const width = b.length + 1

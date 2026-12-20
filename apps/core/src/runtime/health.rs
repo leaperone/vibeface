@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 const INTERVAL: Duration = Duration::from_secs(60);
 /// A longer gap between rounds means the computer slept: that round only resets the baseline.
 const ASLEEP_MS: i64 = 3 * INTERVAL.as_millis() as i64;
-/// ponytail: one fixed limit; per-provider limits if long silent turns trip it.
+/// one fixed limit; per-provider limits if long silent turns trip it.
 const WORK_STALL_MS: i64 = 10 * 60_000;
 /// A running work this long without a progress event is told to the bot that dispatched it,
 /// once. An agent can stay quiet through a long command, so this only tells: nothing is stopped.
@@ -24,10 +24,10 @@ const MAX_TOOL_WORKS: usize = 128;
 const MAX_TOOL_BYTES: usize = 64 * 1024;
 /// Ten hello rounds (`peers::HELLO_INTERVAL`) without a finished sync.
 const SYNC_STALL_MS: i64 = 10 * 60_000;
-/// ponytail: one limit for every waiting state; a long but legitimate active turn can trip it
+/// one limit for every waiting state; a long but legitimate active turn can trip it
 /// for the inputs queued behind it, which costs one reminder.
 const JOB_STALL_MS: i64 = 30 * 60_000;
-/// ponytail: at most 10 s per probe, so one round stays under its minute.
+/// at most 10 s per probe, so one round stays under its minute.
 const APP_SERVER_TIMEOUT: Duration = Duration::from_secs(10);
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -39,7 +39,7 @@ pub(crate) const MAX_LOG_READ: usize = 200;
 const MAX_SHARED_PROBLEMS: usize = 32;
 const MAX_SUBJECT_BYTES: usize = 256;
 const MAX_DETAIL_CHARS: usize = 500;
-/// ponytail: one fixed wait per member, asked all at once, so a round stays under its minute.
+/// one fixed wait per member, asked all at once, so a round stays under its minute.
 const PEER_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(
@@ -1168,7 +1168,7 @@ impl Runtime {
         }
         // A problem the primary bot did not get, for a limit, a missing bot or a failed write,
         // goes again each round while it stays open. Only its first try logs at info.
-        // ponytail: one store transaction per open problem a minute, as on a Node that does not
+        // one store transaction per open problem a minute, as on a Node that does not
         // schedule the primary bot; back off per key if that write lock ever shows up.
         let mut first_keys: BTreeSet<_> = began.iter().map(Problem::key).collect();
         for (device, problem) in self.member_problems(&peers).await {

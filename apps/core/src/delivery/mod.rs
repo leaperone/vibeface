@@ -767,7 +767,7 @@ impl Delivery {
             None => vec![],
         };
         providers.sort_by_key(|(seen, _)| std::cmp::Reverse(*seen));
-        // ponytail: the 256 most recent; paging if a picker ever needs more.
+        // the 256 most recent; paging if a picker ever needs more.
         let providers: Vec<Value> = providers
             .into_iter()
             .take(256)

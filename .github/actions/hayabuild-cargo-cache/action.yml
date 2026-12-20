@@ -22,7 +22,7 @@ runs:
         [[ -n "${CI_CACHE_DIR:-}" ]] || { echo enabled=false >> "$GITHUB_OUTPUT"; exit 0; }
         echo enabled=true >> "$GITHUB_OUTPUT"
         root="$CI_CACHE_DIR/cargo-target" dir="$CI_CACHE_DIR/cargo-target/$NAME"
-        # ponytail: one size cap over every flavour instead of per-version pruning; hourly versions and
+        # one size cap over every flavour instead of per-version pruning; hourly versions and
         # rustc upgrades leave stale artifacts until the whole tree resets.
         if [[ -d "$root" ]] && (( $(du -sk "$root" | cut -f1) > 40000000 )); then rm -rf "$root"; fi
         mkdir -p "$dir" "$CI_CACHE_DIR/cargo-home/bin" "$CI_CACHE_DIR/rustup-home"

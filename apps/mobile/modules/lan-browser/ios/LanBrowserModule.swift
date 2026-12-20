@@ -34,7 +34,7 @@ public class LanBrowserModule: Module {
     stop()
   }
 
-  // ponytail: a browse that fails stays stopped until JS listens again, on the next return to the foreground.
+  // a browse that fails stays stopped until JS listens again, on the next return to the foreground.
   private func start() {
     guard !destroyed, browser == nil else { return }
     session &+= 1
