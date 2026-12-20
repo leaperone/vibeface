@@ -234,7 +234,8 @@ def published_pin(tag):
 
 
 def signed_source(app, base, batch, pins):
-    # GitHub signs the Actions bot commit only when author and committer are omitted.
+    # GitHub signs the Actions bot commit only when author and committer are omitted;
+    # GitHub-signed API commits keep author = github-actions[bot] and record committer = GitHub <noreply@github.com>.
     _, changes = release_source.generated(app, base, batch, pins)
     tree = release_source.expected_tree(app, base, batch, pins)
     remote = api('git/trees', 'POST', {
@@ -247,12 +248,41 @@ def signed_source(app, base, batch, pins):
     source = commit['sha']
     release_format.require(re.fullmatch(release_format.COMMIT, source), 'invalid generated commit')
     proof = api('git/commits/' + source)
-    verification = proof.get('verification') or {}
-    release_format.require(verification.get('verified') is True and verification.get('reason') == 'valid'
-                           and proof['sha'] == source and proof['tree']['sha'] == tree and proof['message'] == message
-                           and [parent['sha'] for parent in proof['parents']] == [base]
-                           and proof['author']['email'] == proof['committer']['email'] == release_source.BOT,
-                           'refusing to tag an unverified or unexpected release commit')
+    proof = proof if isinstance(proof, dict) else {}
+    verification = proof.get('verification') if isinstance(proof.get('verification'), dict) else {}
+    verified = verification.get('verified')
+    reason = verification.get('reason')
+    author = proof.get('author') if isinstance(proof.get('author'), dict) else {}
+    committer = proof.get('committer') if isinstance(proof.get('committer'), dict) else {}
+    author_email = author.get('email')
+    committer_email = committer.get('email')
+    committer_name = committer.get('name')
+    proof_tree = proof.get('tree').get('sha') if isinstance(proof.get('tree'), dict) else None
+    raw_parents = proof.get('parents')
+    proof_parents = (
+        [parent.get('sha') for parent in raw_parents]
+        if isinstance(raw_parents, list) and all(isinstance(parent, dict) for parent in raw_parents)
+        else None
+    )
+    mismatches = []
+    if not (verified is True and reason == 'valid'):
+        mismatches.append('verification')
+    if proof.get('sha') != source:
+        mismatches.append('sha')
+    if proof_tree != tree:
+        mismatches.append('tree')
+    if proof.get('message') != message:
+        mismatches.append('message')
+    if proof_parents != [base]:
+        mismatches.append('parents')
+    mismatches.extend(release_source.identity_mismatches(author_email, committer_email, committer_name))
+    release_format.require(
+        not mismatches,
+        'refusing to tag an unverified or unexpected release commit '
+        f"(mismatches={','.join(mismatches)}, verified={verified!r}, reason={reason!r}, "
+        f'author_email={author_email!r}, committer_email={committer_email!r}, '
+        f'committer_name={committer_name!r})',
+    )
     return source
 
 

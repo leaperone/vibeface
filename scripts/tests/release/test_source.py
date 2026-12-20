@@ -35,8 +35,10 @@ class SourceContracts(unittest.TestCase):
         for p in reversed(cls.patches):p.stop()
         cls.temporary.cleanup()
 
-    def commit(self,tree,message='chore(release): core hourly 2026111409',parents=None,author=None):
-        env=dict(os.environ,GIT_AUTHOR_EMAIL=author or release_source.BOT,GIT_COMMITTER_EMAIL=author or release_source.BOT)
+    def commit(self,tree,message='chore(release): core hourly 2026111409',parents=None,author=None,committer=None,committer_name=None):
+        env=dict(os.environ,GIT_AUTHOR_EMAIL=author or release_source.BOT,GIT_COMMITTER_EMAIL=committer or author or release_source.BOT)
+        if committer_name is not None:
+            env['GIT_COMMITTER_NAME']=committer_name
         args=['commit-tree',tree]
         for parent in parents or [self.base]:args+=['-p',parent]
         return release_context.git(*args,'-m',message,env=env)
@@ -88,6 +90,32 @@ class SourceContracts(unittest.TestCase):
         detached=self.commit(nexttree,parents=[unrelated])
         with self.assertRaisesRegex(ValueError,'parent must be on main'):release_source.validate_source(detached,'core')
         release_context.git('update-ref','refs/remotes/origin/main',self.base)
+
+    def test_verify_accepts_github_signed_committer_and_rejects_unexpected_identities(self):
+        tree = release_source.expected_tree('core', self.base, '2026111409')
+        github_signed = self.commit(tree, author=release_source.BOT, committer='noreply@github.com', committer_name='GitHub')
+        legacy_bot = self.commit(tree, author=release_source.BOT, committer=release_source.BOT, committer_name='github-actions[bot]')
+        for good in (github_signed, legacy_bot):
+            self.assertEqual(release_source.verify(good, 'core'), (self.base, '2026111409'))
+            self.assertEqual(release_source.validate_source(good, 'core'), {'ci_source_commit': self.base})
+        rejected = (
+            ('author', 'other@example.invalid', 'noreply@github.com', 'GitHub'),
+            ('author', 'other@example.invalid', release_source.BOT, 'github-actions[bot]'),
+            ('committer', release_source.BOT, 'noreply@github.com', 'NotGitHub'),
+            ('committer', release_source.BOT, 'other@example.invalid', 'GitHub'),
+            ('author,committer', 'other@example.invalid', 'other@example.invalid', 'Other'),
+        )
+        for expected_mismatch, author, committer, committer_name in rejected:
+            bad = self.commit(tree, author=author, committer=committer, committer_name=committer_name)
+            with self.subTest(author=author, committer=committer, committer_name=committer_name):
+                with self.assertRaises(ValueError) as caught:
+                    release_source.verify(bad, 'core')
+                detail = str(caught.exception)
+                self.assertIn('unexpected Hourly author', detail)
+                self.assertIn(f'mismatches={expected_mismatch}', detail)
+                self.assertIn(f'author_email={author!r}', detail)
+                self.assertIn(f'committer_email={committer!r}', detail)
+                self.assertIn(f'committer_name={committer_name!r}', detail)
 
     def test_exact_ci_every_eligibility_field(self):
         source='a'*40
