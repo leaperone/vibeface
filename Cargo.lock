@@ -11880,7 +11880,7 @@ dependencies = [
 
 [[package]]
 name = "vibeface-core"
-version = "0.0.1-hourly.2026112310"
+version = "0.0.1-hourly.2026122015"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
