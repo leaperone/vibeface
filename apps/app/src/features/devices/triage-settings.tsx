@@ -3,7 +3,7 @@ import { terms } from "@/lib/glossary"
 import { useClipboard } from "@/lib/use-clipboard"
 import { cn } from "@/lib/utils"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
-import { waitingCopy } from "@vibeface/client/identity/copy.ts"
+import { deviceCopy, waitingCopy } from "@vibeface/client/identity/copy.ts"
 import { webhookTestResult } from "@vibeface/client/lib/errors.ts"
 import { parseTriageSettings } from "@vibeface/client/workspace/model.ts"
 import { triageBudgetResetLine, triageBudgetUsageLine, triageEventQueueLine, triageUnknownEventsNote } from "@vibeface/client/workspace/labels.ts"
@@ -131,7 +131,7 @@ export function TriageSettings() {
         <Button type="button" variant="ghost" size="md" aria-label={`移除 ${project.prefix}`} title="移除" disabled={Boolean(busy)} onClick={() => void save("projects", { projects: config.projects.filter((item) => item.prefix !== project.prefix) })}><X aria-hidden="true" /></Button>
       </li>)}</ul> : null}
       <div className="flex min-w-0 gap-2">
-        <Input label="文件夹路径" aria-label="文件夹路径" className="min-w-0 font-mono" placeholder="~/projects" value={prefix} disabled={Boolean(busy)} onChange={(event) => setPrefix(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addProject() } }} />
+        <Input label={deviceCopy.folderPath} aria-label={deviceCopy.folderPath} className="min-w-0 font-mono" placeholder="~/projects" value={prefix} disabled={Boolean(busy)} onChange={(event) => setPrefix(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addProject() } }} />
         <Button type="button" variant="secondary" disabled={Boolean(busy) || !prefix.trim()} onClick={addProject}><Plus aria-hidden="true" />添加</Button>
       </div>
     </SettingsDisclosure>

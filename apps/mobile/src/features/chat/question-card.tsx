@@ -110,8 +110,8 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
       </Button>
     </View> : <View className="gap-2">
       {question.choices.map((choice, index) => {
-        const riskLabel = choice.risk === 'high' ? '高风险' : choice.risk === 'medium' ? '中风险' : undefined
-        const choiceAccessibilityLabel = [displayAnswer(choice.label), choice.recommended ? '推荐' : undefined, riskLabel, choice.description].filter(Boolean).join('，')
+        const riskLabel = choice.risk === 'high' ? questionCardCopy.highRisk : choice.risk === 'medium' ? questionCardCopy.mediumRisk : undefined
+        const choiceAccessibilityLabel = [displayAnswer(choice.label), choice.recommended ? questionCardCopy.recommended : undefined, riskLabel, choice.description].filter(Boolean).join('，')
         return <Button variant="ghost" key={index} accessibilityRole="button" accessibilityLabel={choiceAccessibilityLabel} accessibilityState={{ disabled, busy: busy === `choice:${index}` }} disabled={disabled} onPress={() => void send(`choice:${index}`, choice.label)}
         className={cn(row, 'active:bg-surface-muted', disabled && 'opacity-50')}>
         {/* The one choice that approves a held request reads as the primary action. */}
@@ -119,8 +119,8 @@ export function QuestionCard({ question, answer, inTask = false }: { question: Q
         <View className="min-w-0 flex-1 gap-1">
           <View className="flex-row flex-wrap items-center gap-1.5">
             <Text className={cn('min-w-0 font-medium', choice.action === 'allow_once' && 'text-accent')}>{displayAnswer(choice.label)}</Text>
-            {choice.recommended ? <Text className="rounded-control bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-accent">推荐</Text> : null}
-            {choice.risk === 'high' ? <Text className="rounded-control bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-danger">高风险</Text> : choice.risk === 'medium' ? <Text className="rounded-control bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-warning">中风险</Text> : null}
+            {choice.recommended ? <Text className="rounded-control bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-accent">{questionCardCopy.recommended}</Text> : null}
+            {choice.risk === 'high' ? <Text className="rounded-control bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-danger">{questionCardCopy.highRisk}</Text> : choice.risk === 'medium' ? <Text className="rounded-control bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-warning">{questionCardCopy.mediumRisk}</Text> : null}
           </View>
           {choice.description ? <Text className="text-xs text-muted">{choice.description}</Text> : null}
         </View>

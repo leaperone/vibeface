@@ -318,21 +318,21 @@ export function ConfirmCard({ check }: { check: PendingCheck }) {
     actions={<ActionButton disabled={!shared.writable} action={() => shared.confirmStopped(check)}>{activityCopy.confirmStopped}</ActionButton>} />
   const device = nodeName(check.target_node, lookup)
   if (check.kind === 'device') return <ActionCard icon={confirmIcons[check.reason]} title={`${check.works.length} 个任务`}>
-    <Text>{confirmText(check, device)} · 它们做完了吗？</Text>
+    <Text>{confirmText(check, device)} · {activityCopy.theyFinishedAsk}</Text>
     {check.works.map((work) => <View key={work.work_id} className="gap-2">
-      <Text numberOfLines={2} className="font-medium">{work.title || '任务结果'}</Text>
+      <Text numberOfLines={2} className="font-medium">{work.title || activityCopy.resultFallback}</Text>
       <View className="flex-row gap-2">
-        <ActionButton variant="secondary" disabled={!shared.writable} action={() => shared.resolveCheck(work, 'interrupted', '')}>没做完</ActionButton>
-        <ActionButton disabled={!shared.writable} action={() => shared.resolveCheck(work, 'completed', '')}>做完了</ActionButton>
+        <ActionButton variant="secondary" disabled={!shared.writable} action={() => shared.resolveCheck(work, 'interrupted', '')}>{activityCopy.unfinished}</ActionButton>
+        <ActionButton disabled={!shared.writable} action={() => shared.resolveCheck(work, 'completed', '')}>{activityCopy.finished}</ActionButton>
       </View>
     </View>)}
   </ActionCard>
   const answer = (choice: 'completed' | 'interrupted') => () => shared.resolveCheck(check, choice, note)
-  return <ActionCard icon={confirmIcons[check.reason]} title={check.title || '任务结果'} actions={<>
-    <ActionButton variant="secondary" disabled={!shared.writable} action={answer('interrupted')}>没做完</ActionButton>
-    <ActionButton disabled={!shared.writable} action={answer('completed')}>做完了</ActionButton>
+  return <ActionCard icon={confirmIcons[check.reason]} title={check.title || activityCopy.resultFallback} actions={<>}
+    <ActionButton variant="secondary" disabled={!shared.writable} action={answer('interrupted')}>{activityCopy.unfinished}</ActionButton>
+    <ActionButton disabled={!shared.writable} action={answer('completed')}>{activityCopy.finished}</ActionButton>
   </>}>
-    <Text>{confirmText(check, device)} · 它做完了吗？</Text>
+    <Text>{confirmText(check, device)} · {activityCopy.itFinishedAsk}</Text>
     <Input accessibilityLabel="补充说明" placeholder={activityCopy.supplementNote} maxLength={2000} value={note} onChangeText={setNote} />
   </ActionCard>
 }

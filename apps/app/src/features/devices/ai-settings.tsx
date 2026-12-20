@@ -983,7 +983,7 @@ export function AiSettings({
           {showMultiTool && selectedPrimary && manager ? (
             <div className="px-4 py-1.5">
               <Details
-                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? `${manager.backup.candidates.length} 个` : "未开启"}`}
+                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? `${manager.backup.candidates.length} 个` : deviceCopy.ai.backupOff}`}
                 open={manager.backup.candidates.length > 0 || undefined}
               >
                 <BackupPolicyForm
@@ -1271,7 +1271,7 @@ function InstantModelAndEffort({
 
   const modelOptions = models
     ? [
-        ...(!cursor || !manager.model.trim() ? [{ value: "arc:", label: cursor ? "选择模型" : copy.default }] : []),
+        ...(!cursor || !manager.model.trim() ? [{ value: "arc:", label: cursor ? deviceCopy.ai.pickModel : copy.default }] : []),
         ...(modelTyped(manager.model, models) ? [{ value: "arc:" + manager.model, label: manager.model }] : []),
         ...models.map((model) => ({ value: "arc:" + model.id, label: model.name })),
         { value: "arc:" + otherModel, label: copy.other },
@@ -1493,7 +1493,7 @@ function ProviderDrawerBody({
     !canSetProviderEnvironment(item.provider, varName)
       ? Promise.resolve(false)
       : change(key, { env: { [varName]: next } }).then((ok) => {
-          if (ok) toast(next === null ? `已删除「${varName}」` : `已保存「${varName}」`, { tone: "success" })
+          if (ok) toast(next === null ? deviceCopy.ai.deletedNamed(varName) : deviceCopy.ai.savedNamed(varName), { tone: "success" })
           return ok
         })
 
@@ -2144,10 +2144,10 @@ function Folders({
         <div className="flex min-w-0 items-end gap-2">
           <div className="min-w-0 flex-1">
             <Input
-              label="文件夹路径"
-              aria-label="文件夹路径"
+              label={deviceCopy.folderPath}
+              aria-label={deviceCopy.folderPath}
               className="min-w-0 font-mono"
-              placeholder={roots.length || suggested.length ? "其他文件夹" : "~/projects"}
+              placeholder={roots.length || suggested.length ? deviceCopy.otherFolder : "~/projects"}
               value={folder}
               disabled={busy}
               onChange={(event) => setFolder(event.target.value)}
@@ -2215,9 +2215,9 @@ function BackupPolicyEditor({
               options={providerIds.map((provider) => ({ value: "arc:" + provider, label: providerNames[provider] }))}
             />
             <Input
-              label="模型名称"
+              label={deviceCopy.ai.modelName}
               aria-label={deviceCopy.ai.backupModel(index)}
-              placeholder="模型名称"
+              placeholder={deviceCopy.ai.modelName}
               required
               value={candidate.model}
               disabled={disabled}

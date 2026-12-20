@@ -590,7 +590,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
           {showMultiTool && selectedPrimary && manager ? (
             <View className="border-t border-border px-3 py-1">
               <Details
-                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? `${manager.backup.candidates.length} 个` : '未开启'}`}
+                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? `${manager.backup.candidates.length} 个` : deviceCopy.ai.backupOff}`}
                 open={manager.backup.candidates.length > 0}
               >
                 <BackupPolicyForm
@@ -1513,7 +1513,7 @@ function ModelPicker({
     ...(!required ? [['', copy.default] as [string, string]] : []),
     ...models.map((model): [string, string] => [model.id, model.name]),
   ]
-  const shown = options.find(([id]) => id === value)?.[1] ?? (value || '选择模型')
+  const shown = options.find(([id]) => id === value)?.[1] ?? (value || deviceCopy.ai.pickModel)
   const choose = (next: () => void) => {
     setOpen(false)
     next()
@@ -1636,7 +1636,7 @@ function Variables({
     !canSetProviderEnvironment(item.provider, name)
       ? Promise.resolve(false)
       : change(`env:${name}`, { env: { [name]: next } }).then((ok) => {
-          if (ok) toast(next === null ? `已删除「${name}」` : `已保存「${name}」`, 'success')
+          if (ok) toast(next === null ? deviceCopy.ai.deletedNamed(name) : deviceCopy.ai.savedNamed(name), 'success')
           return ok
         })
   const rows = item.env.filter((row) => row.name !== 'CODEX_HOME' && row.required === required && canSetProviderEnvironment(item.provider, row.name))
@@ -1820,7 +1820,7 @@ function BackupPolicyEditor({
             />
             <Input
               accessibilityLabel={deviceCopy.ai.backupModel(index)}
-              placeholder="模型名称"
+              placeholder={deviceCopy.ai.modelName}
               autoCapitalize="none"
               autoCorrect={false}
               value={candidate.model}

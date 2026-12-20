@@ -76,6 +76,7 @@
 | leftover JSX copy | 共享工作详情、上下文、记忆、引用取消、AI picker 等 JSX 文本节点 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover action copy | 共享稍后输入按钮、协作状态说明、工作详情标题、扫码退出、授权码生成等 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover control copy | 共享省略协作消息、同时接收、发送给 Bot、确认已停止、链接过期、记忆增删、上下文搜索等 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
+| leftover confirm/AI/avatar/node copy | 共享问题卡风险、工作确认、AI 保存提示、头像选择、节点连接短标签 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 
 ### 不适用
 

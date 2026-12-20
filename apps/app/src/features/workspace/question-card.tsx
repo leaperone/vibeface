@@ -132,8 +132,8 @@ export function QuestionCard({ question, answer, inbox = false, inTask = false }
           <span className="grid min-w-0 flex-1 gap-0.5">
             <span className="flex min-w-0 flex-wrap items-center gap-1.5">
               <span className={`min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] ${choice.action === "allow_once" ? "font-medium text-accent-strong" : ""}`}>{displayAnswer(choice.label)}</span>
-              {choice.recommended ? <Badge size="sm" tone="info">推荐</Badge> : null}
-              {choice.risk === "high" ? <Badge size="sm" tone="danger">高风险</Badge> : choice.risk === "medium" ? <Badge size="sm" tone="warning">中风险</Badge> : null}
+              {choice.recommended ? <Badge size="sm" tone="info">{questionCardCopy.recommended}</Badge> : null}
+              {choice.risk === "high" ? <Badge size="sm" tone="danger">{questionCardCopy.highRisk}</Badge> : choice.risk === "medium" ? <Badge size="sm" tone="warning">{questionCardCopy.mediumRisk}</Badge> : null}
             </span>
             {choice.description ? <span className="whitespace-pre-wrap [overflow-wrap:anywhere] text-xs font-normal text-secondary">{choice.description}</span> : null}
           </span>
