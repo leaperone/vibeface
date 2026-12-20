@@ -442,7 +442,7 @@ impl Opencode {
         let dir = self.dir.canonicalize()?;
         let password = crate::crypto::random_hex(32);
         crate::logging::add_secret(&password);
-        // ponytail: the port may be taken before the serve binds it; the next use starts again.
+        // the port may be taken before the serve binds it; the next use starts again.
         let port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
@@ -641,7 +641,7 @@ impl Opencode {
                 return Ok(None);
             }
         }
-        // ponytail: a message 4096 back reads as gone; turns and works read recent ones.
+        // a message 4096 back reads as gone; turns and works read recent ones.
         Ok(None)
     }
 
@@ -1834,7 +1834,7 @@ impl Executor for Opencode {
                     Err(failure) => return reject(failure),
                 }
             }
-            // ponytail: opencode takes no effort per message; a model variant would carry it.
+            // opencode takes no effort per message; a model variant would carry it.
             let model = match parse_model(work.execution_model().unwrap_or_default()) {
                 Ok(model) => model,
                 Err(failure) => return reject(failure),

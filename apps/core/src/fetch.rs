@@ -181,7 +181,7 @@ fn title(html: &str) -> Option<String> {
 }
 
 /// The visible text of an HTML page: no scripts, styles or tags, entities decoded, one blank
-/// line between blocks. ponytail: a tag scanner, not a parser; malformed pages read roughly.
+/// line between blocks. a tag scanner, not a parser; malformed pages read roughly.
 pub fn html_text(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut out = String::new();

@@ -1590,7 +1590,7 @@ impl Store {
             note,
             at,
         )?;
-        // ponytail: a work run for another device's bot is not told; its owner has no record of
+        // a work run for another device's bot is not told; its owner has no record of
         // the run. Marking the period keeps this Node from retrying it every round.
         tx.execute(
             "INSERT OR REPLACE INTO identity_meta(key,value) VALUES(?,?)",

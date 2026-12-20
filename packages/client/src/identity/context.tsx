@@ -632,7 +632,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
         const ownFailure = failedWay
           ? failedWay.device_id === target.entry.device_id
           : batch.length === 1 && head.device_id === target.entry.device_id
-        // ponytail: the first three rounds after a drop only, so a long time offline does not push crash records out;
+        // the first three rounds after a drop only, so a long time offline does not push crash records out;
         // a switch the person made is no failure.
         const round = 'attempt' in linkRef.current ? linkRef.current.attempt : 0
         if (round <= 3 && reconnect.current === target) reportLog({ level: 'info', event: 'connection.attempt_failed', message: messageOf(cause).slice(0, 300), fields: {
@@ -1996,7 +1996,7 @@ export function DeviceProvider({ platform, children, restart }: { platform: Plat
   }, [recovery?.status])
   useEffect(() => {
     if (!ready) return
-    // ponytail: any invalidation refreshes the directory and join list; filter on join events if this gets chatty.
+    // any invalidation refreshes the directory and join list; filter on join events if this gets chatty.
     // Membership, recovery and join changes are pushed, including joins waiting on another member Node.
     const refresh = () => { void refreshDirectory().catch(() => {}) }
     if (ready.principal.can_manage) refresh()

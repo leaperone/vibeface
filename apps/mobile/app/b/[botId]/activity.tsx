@@ -87,7 +87,7 @@ export default function BotActivity() {
     section(conversationCopy.recentChanges, activity.changes), section(conversationCopy.runtimeInfo, activity.runtime),
   ].filter(({ data }) => data.length)
   if (!sections.length) return <>{title}<EmptyState icon={ListChecks} title="暂无动态" className="flex-1 justify-center" /></>
-  // ponytail: plain ScrollView; a virtualized list would unmount a half-typed note in a card scrolled far away.
+  // plain ScrollView; a virtualized list would unmount a half-typed note in a card scrolled far away.
   return <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-8 p-4 pb-10">
     {title}
     {sections.map(({ key, title: heading, data, run }) => {

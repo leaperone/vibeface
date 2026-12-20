@@ -24,7 +24,7 @@ class LanBrowserModule : Module() {
   private val callbacks = mutableMapOf<String, NsdManager.ServiceInfoCallback>()
   /**
    * Older Android resolves one service at a time, once.
-   * ponytail: an address change shows up when the Node's hourly name change does; resolve on a beat if that is too slow.
+   * an address change shows up when the Node's hourly name change does; resolve on a beat if that is too slow.
    */
   private val waiting = ArrayDeque<Pair<DiscoveryLifetime.Ticket, NsdServiceInfo>>()
   private val lifetime = DiscoveryLifetime()

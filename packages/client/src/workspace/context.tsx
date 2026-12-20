@@ -1038,7 +1038,7 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     // Another tab may have written since this connection last rendered; merge that value before saving.
     const next = new Set([...ignoredNotificationsRef.current, ...readIgnoredNotifications()])
     for (const id of allowed) next.add(id)
-    // shortcut: keep the latest 200 local reminder IDs, revisit when ignored history needs to be unbounded.
+    // keep the latest 200 local reminder IDs, revisit when ignored history needs to be unbounded.
     const saved = [...next].slice(-200)
     writeStorage(ignoredInboxKey, saved, true)
     ignoredNotificationsRef.current = new Set(saved)
