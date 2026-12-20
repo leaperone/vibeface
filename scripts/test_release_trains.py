@@ -120,20 +120,66 @@ class ReleaseTrains(unittest.TestCase):
     def test_generated_commit_must_be_signed_and_match_the_local_release_tree(self):
         base, source = 'a' * 40, 'b' * 40
         proof = dict(sha=source, tree={'sha': 'tree'}, message='chore(release): core hourly 2026111802',
-                     author={'email': release_source.BOT}, committer={'email': release_source.BOT},
+                     author={'email': release_source.BOT, 'name': 'github-actions[bot]'},
+                     committer={'email': 'noreply@github.com', 'name': 'GitHub'},
                      parents=[{'sha': base}], verification={'verified': True, 'reason': 'valid'})
-        for mutation in ({}, {'verification': {'verified': False}}, {'parents': []}, {'tree': {'sha': 'other'}},
-                         {'committer': {'email': 'other'}}, {'message': 'other'}):
-            with (patch.object(release_source, 'generated', return_value=('version', {'Cargo.toml': b'version'})),
-                  patch.object(release_source, 'expected_tree', return_value='tree'),
-                  patch.object(release_context, 'git', return_value='base-tree'),
-                  patch.object(hourly, 'api', side_effect=[{'sha': 'tree'}, {'sha': source}, proof | mutation]) as api):
-                if mutation:
-                    with self.assertRaisesRegex(ValueError, 'unverified'):
-                        hourly.signed_source('core', base, '2026111802', {})
-                else:
+        valid_cases = (
+            {},
+            {'committer': {'email': 'noreply@github.com'}},
+            {'committer': {'email': release_source.BOT, 'name': 'github-actions[bot]'}},
+            {'author': {'email': release_source.BOT}, 'committer': {'email': release_source.BOT}},
+        )
+        for mutation in valid_cases:
+            with self.subTest(valid=mutation):
+                with (patch.object(release_source, 'generated', return_value=('version', {'Cargo.toml': b'version'})),
+                      patch.object(release_source, 'expected_tree', return_value='tree'),
+                      patch.object(release_context, 'git', return_value='base-tree'),
+                      patch.object(hourly, 'api', side_effect=[{'sha': 'tree'}, {'sha': source}, proof | mutation]) as api):
                     self.assertEqual(hourly.signed_source('core', base, '2026111802', {}), source)
-                self.assertEqual(set(api.call_args_list[1].args[2]), {'message', 'parents', 'tree'})
+                    self.assertEqual(set(api.call_args_list[1].args[2]), {'message', 'parents', 'tree'})
+
+        invalid_cases = (
+            ({'verification': {'verified': False, 'reason': 'unsigned'}},
+             ('mismatches=verification', 'verified=False', "reason='unsigned'")),
+            ({'verification': {'verified': True, 'reason': 'expired_key'}},
+             ('mismatches=verification', 'verified=True', "reason='expired_key'")),
+            ({'verification': None},
+             ('mismatches=verification', 'verified=None', 'reason=None')),
+            ({'sha': 'c' * 40}, ('mismatches=sha',)),
+            ({'tree': {'sha': 'other'}}, ('mismatches=tree',)),
+            ({'message': 'other'}, ('mismatches=message',)),
+            ({'parents': []}, ('mismatches=parents',)),
+            ({'committer': {'email': 'other@example.invalid', 'name': 'Other'}},
+             ('mismatches=committer', "committer_email='other@example.invalid'", "committer_name='Other'")),
+            ({'committer': {'email': 'noreply@github.com', 'name': 'NotGitHub'}},
+             ('mismatches=committer', "committer_email='noreply@github.com'", "committer_name='NotGitHub'")),
+            ({'committer': {'email': 'noreply@github.com', 'name': ''}},
+             ('mismatches=committer', "committer_email='noreply@github.com'", "committer_name=''")),
+            ({'author': {'email': 'other@example.invalid'}},
+             ('mismatches=author', "author_email='other@example.invalid'",
+              "committer_email='noreply@github.com'", "committer_name='GitHub'")),
+            ({'author': {'email': 'other@example.invalid'}, 'committer': {'email': release_source.BOT}},
+             ('mismatches=author', "author_email='other@example.invalid'",
+              f'committer_email={release_source.BOT!r}')),
+        )
+        for mutation, expected_fragments in invalid_cases:
+            with self.subTest(invalid=mutation):
+                with (patch.object(release_source, 'generated', return_value=('version', {'Cargo.toml': b'version'})),
+                      patch.object(release_source, 'expected_tree', return_value='tree'),
+                      patch.object(release_context, 'git', return_value='base-tree'),
+                      patch.object(hourly, 'api', side_effect=[{'sha': 'tree'}, {'sha': source}, proof | mutation]) as api):
+                    with self.assertRaises(ValueError) as caught:
+                        hourly.signed_source('core', base, '2026111802', {})
+                    detail = str(caught.exception)
+                    self.assertIn('refusing to tag an unverified or unexpected release commit', detail)
+                    for fragment in expected_fragments:
+                        self.assertIn(fragment, detail)
+                    self.assertIn('verified=', detail)
+                    self.assertIn('reason=', detail)
+                    self.assertIn('author_email=', detail)
+                    self.assertIn('committer_email=', detail)
+                    self.assertIn('committer_name=', detail)
+                    self.assertEqual(set(api.call_args_list[1].args[2]), {'message', 'parents', 'tree'})
 
     def test_tag_write_uses_release_app_and_reconciles_a_lost_reply_once(self):
         base, source = 'a' * 40, 'b' * 40

@@ -11,9 +11,25 @@ import release_format
 
 
 BOT = '41898282+github-actions[bot]@users.noreply.github.com'
+GITHUB_COMMITTER_EMAIL = 'noreply@github.com'
+GITHUB_COMMITTER_NAME = 'GitHub'
 
 
 RUST = {'core': 'vibeface-core', 'cli': 'vibeface', 'desktop': 'vibeface-desktop'}
+
+
+def identity_mismatches(author_email, committer_email, committer_name=None):
+    mismatches = []
+    if author_email != BOT:
+        mismatches.append('author')
+    valid_committer = (
+        committer_email == BOT
+        or (committer_email == GITHUB_COMMITTER_EMAIL
+            and (committer_name is None or committer_name == GITHUB_COMMITTER_NAME))
+    )
+    if not valid_committer:
+        mismatches.append('committer')
+    return mismatches
 
 
 def hour_of(batch):
@@ -98,7 +114,19 @@ def verify(source, app, root=None):
     base = parts[1]
     match = re.fullmatch(r'chore\(release\): ' + app + r' hourly ([0-9]{10})', release_context.git('show', '-s', '--format=%B', source, root=root))
     release_format.require(match, 'Hourly application/message mismatch')
-    release_format.require(release_context.git('show', '-s', '--format=%ae%n%ce', source, root=root).splitlines() == [BOT, BOT], 'unexpected Hourly author')
+    identity_parts = release_context.git('show', '-s', '--format=%x00%ae%x00%ce%x00%cn%x00', source, root=root).split('\x00')
+    release_format.require(
+        len(identity_parts) == 5 and identity_parts[0] == '' and identity_parts[4] == '',
+        'unexpected Hourly author (unable to parse commit identity)',
+    )
+    author_email, committer_email, committer_name = identity_parts[1:4]
+    mismatches = identity_mismatches(author_email, committer_email, committer_name)
+    release_format.require(
+        not mismatches,
+        f"unexpected Hourly author (mismatches={','.join(mismatches)}, "
+        f'author_email={author_email!r}, committer_email={committer_email!r}, '
+        f'committer_name={committer_name!r})',
+    )
     pins = json.loads(release_context.blob(source, f'releases/{app}.json', root)) if release_format.DEPENDENCIES[app] else {}
     release_format.require(expected_tree(app, base, match[1], pins, root) == release_context.git('rev-parse', source + '^{tree}', root=root), 'Hourly source differs from exact selected version and pins')
     return base, match[1]
