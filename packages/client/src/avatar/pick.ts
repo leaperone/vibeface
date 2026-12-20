@@ -1,5 +1,14 @@
 import { faceOf, sameAvatar, type Avatar, type Eyes, type Face, type Hue, type Outline } from './face.ts'
 
+/** Avatar picker row and restore copy shared by the web and the phone. Do not merge `restoreDefault` into the gateway reset. */
+export const avatarPickerCopy = {
+  outline: '轮廓',
+  eyes: '眼睛',
+  color: '颜色',
+  restoreDefault: '恢复默认',
+  changing: '正在换',
+} as const
+
 export const outlineNames: Record<Outline, string> = { round: '圆', squircle: '方圆', drop: '水滴', bean: '豆子', cloud: '云朵' }
 export const eyeNames: Record<Eyes, string> = { dot: '圆点眼', pill: '竖条眼', oval: '椭圆眼', wide: '大眼' }
 export const hueNames: Record<Hue, string> = {

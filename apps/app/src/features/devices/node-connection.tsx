@@ -2,7 +2,7 @@ import { SettingsDisclosure,SettingsGroup,toast } from "@/components/arc/product
 import { terms } from "@/lib/glossary"
 import { useClipboard } from "@/lib/use-clipboard"
 import { cn } from "@/lib/utils"
-import { nodeDiagnosticText,nodeDiagnosticTime,nodeStatusLabels,transportFacts,type NodeDiagnostics } from "@vibeface/client/workspace/node-diagnostics.ts"
+import { nodeConnectionCopy,nodeDiagnosticText,nodeDiagnosticTime,nodeStatusLabels,transportFacts,type NodeDiagnostics } from "@vibeface/client/workspace/node-diagnostics.ts"
 import type { useNodeChecks } from "@vibeface/client/workspace/use-node-checks.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { ArrowDown,Copy,Globe,RadioTower,RefreshCw,Route } from "lucide-react"
@@ -44,7 +44,7 @@ export function NodeConnection({ name, diagnostics, checks, canRefresh }: {
       {pathLabel ? <p className="min-w-0 text-sm text-secondary [overflow-wrap:anywhere]">{pathLabel}</p> : null}
       {canRefresh || canCopy ? <div className="ms-auto flex flex-wrap gap-2">
         {canRefresh ? <Button type="button" variant="secondary" loading={checks.checking} onClick={checks.refresh}>
-          <RefreshCw aria-hidden="true" />重新检查
+          <RefreshCw aria-hidden="true" />{nodeConnectionCopy.recheck}
         </Button> : null}
         {canCopy ? <Button type="button" variant="ghost" loading={clipboard.state.status === "pending"} onClick={() => void clipboard.copy(nodeDiagnosticText(name, diagnostics))}>
           <Copy aria-hidden="true" />复制详情
@@ -55,7 +55,7 @@ export function NodeConnection({ name, diagnostics, checks, canRefresh }: {
     {checks.failed && canRefresh ? <p role="status" className="text-sm text-warning">暂时无法更新连接信息，请重新检查。</p> : null}
 
     {hops.length ? <div className="grid min-w-0 gap-2">
-      <h3 className="text-sm font-medium">连接路径</h3>
+      <h3 className="text-sm font-medium">{nodeConnectionCopy.hopsTitle}</h3>
       <ol role="list" className="grid min-w-0 list-none gap-1">
         {hops.map((hop, index) => {
           const Icon = hopIcons[hop.kind]
@@ -63,7 +63,7 @@ export function NodeConnection({ name, diagnostics, checks, canRefresh }: {
             <Icon aria-hidden="true" className="mt-0.5 size-4 text-secondary" />
             <div className="min-w-0 [overflow-wrap:anywhere]">
               <p className="flex flex-wrap items-baseline gap-x-2">
-                <span className="min-w-0 font-medium">{hop.kind === "relay" ? "中继" : hop.name}</span>
+                <span className="min-w-0 font-medium">{hop.kind === "relay" ? nodeConnectionCopy.hopRelay : hop.name}</span>
                 {hop.kind === "gateway" ? <span className="text-sm text-secondary">网关</span> : null}
                 {hop.via ? <span className="min-w-0 text-sm text-secondary">{hop.via}</span> : null}
               </p>
@@ -77,8 +77,8 @@ export function NodeConnection({ name, diagnostics, checks, canRefresh }: {
     </div> : null}
 
     {returnPath ? <div className="grid min-w-0 gap-1 border-t border-subtle pt-3 [overflow-wrap:anywhere]">
-      <h3 className="text-sm font-medium">回程路径</h3>
-      <p className="text-sm">{returnPath.from} → {returnPath.to} · {returnPath.path.kind === "relay" ? "经中继" : "直连"}</p>
+      <h3 className="text-sm font-medium">{nodeConnectionCopy.returnPath}</h3>
+      <p className="text-sm">{returnPath.from} → {returnPath.to} · {returnPath.path.kind === "relay" ? nodeConnectionCopy.viaRelay : nodeConnectionCopy.direct}</p>
       {returnPath.path.kind === "relay" ? <p className="font-mono text-sm text-secondary">{returnPath.path.url}</p> : null}
       {returnPath.checkedAt !== checkedAt ? <p className="text-sm text-secondary">回程检查 <time dateTime={new Date(returnPath.checkedAt).toISOString()}>{nodeDiagnosticTime(returnPath.checkedAt)}</time></p> : null}
     </div> : null}
@@ -86,13 +86,13 @@ export function NodeConnection({ name, diagnostics, checks, canRefresh }: {
     {checkedAt !== null || lastSyncedAt !== null || hasDeviceInfo || transport.length ? <div className="grid gap-2 border-t border-subtle pt-3">
       <dl className="grid min-w-0 gap-x-6 gap-y-2 sm:grid-cols-2">
         {transport.map(([label, value]) => <div key={label}><dt className="text-sm text-secondary">{label}</dt><dd className="tabular-nums">{value}</dd></div>)}
-        {checkedAt !== null ? <div><dt className="text-sm text-secondary">最近检查</dt><dd><time dateTime={new Date(checkedAt).toISOString()}>{nodeDiagnosticTime(checkedAt)}</time></dd></div> : null}
+        {checkedAt !== null ? <div><dt className="text-sm text-secondary">{nodeConnectionCopy.lastCheck}</dt><dd><time dateTime={new Date(checkedAt).toISOString()}>{nodeDiagnosticTime(checkedAt)}</time></dd></div> : null}
         {lastSyncedAt !== null ? <div><dt className="text-sm text-secondary">最近成功同步</dt><dd><time dateTime={new Date(lastSyncedAt).toISOString()}>{nodeDiagnosticTime(lastSyncedAt)}</time></dd></div> : null}
-        {version ? <div><dt className="text-sm text-secondary">Core 版本</dt><dd className="[overflow-wrap:anywhere]">{version}</dd></div> : null}
+        {version ? <div><dt className="text-sm text-secondary">{nodeConnectionCopy.coreVersion}</dt><dd className="[overflow-wrap:anywhere]">{version}</dd></div> : null}
         {system ? <div><dt className="text-sm text-secondary">系统</dt><dd className="[overflow-wrap:anywhere]">{system}</dd></div> : null}
-        {relay !== null ? <div><dt className="text-sm text-secondary">中继服务</dt><dd>{relay ? "已启用" : "未启用"}</dd></div> : null}
+        {relay !== null ? <div><dt className="text-sm text-secondary">中继服务</dt><dd>{relay ? nodeConnectionCopy.enabled : nodeConnectionCopy.disabled}</dd></div> : null}
       </dl>
-      {hasDeviceInfo && capabilitiesStale ? <p className="text-sm text-secondary">设备信息来自上次报告。</p> : null}
+      {hasDeviceInfo && capabilitiesStale ? <p className="text-sm text-secondary">{nodeConnectionCopy.staleNote}</p> : null}
     </div> : null}
   </SettingsDisclosure></SettingsGroup>
 }

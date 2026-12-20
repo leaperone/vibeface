@@ -1,6 +1,7 @@
 import { FolderOpen, Plus, X } from 'lucide-react-native'
 import { useState, type ReactNode } from 'react'
 import { View } from 'react-native'
+import { deviceCopy } from '@vibeface/client/identity/copy.ts'
 import { ErrorText } from '@/components/action'
 import { Button } from '@/components/arc/button'
 import { Icon } from '@/components/arc/icon'
@@ -27,7 +28,7 @@ export function PathList({ label, description, items, shown = {}, suggested = []
       <Icon as={Plus} /><Text className="font-mono text-sm">{folder.label}</Text>
     </Button>)}</View> : null}
     <View className="flex-row gap-2">
-      <Input accessibilityLabel="文件夹路径" placeholder={items.length || suggested.length ? '其他文件夹' : '~/projects'} autoCapitalize="none" autoCorrect={false} className="min-w-0 flex-1 font-mono" value={path} editable={!busy}
+      <Input accessibilityLabel={deviceCopy.folderPath} placeholder={items.length || suggested.length ? deviceCopy.otherFolder : '~/projects'} autoCapitalize="none" autoCorrect={false} className="min-w-0 flex-1 font-mono" value={path} editable={!busy}
         returnKeyType="done" onChangeText={setPath} onSubmitEditing={add} />
       <Button variant="secondary" disabled={busy || !path.trim()} onPress={add}><Icon as={Plus} /><Text>添加</Text></Button>
     </View>

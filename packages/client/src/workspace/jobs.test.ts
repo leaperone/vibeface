@@ -6,10 +6,14 @@ import { fileURLToPath } from 'node:url'
 import { mergeOwnerJobs, parseHistoryPage } from './model.ts'
 import { inJobGroup, jobGroups, isJobState } from './types.ts'
 import { addDeviceCopy, deviceCopy, joinCopy, nodeJoinCopy, passwordCopy, recoveryCopy, waitingCopy } from '../identity/copy.ts'
+import { avatarPickerCopy } from '../avatar/pick.ts'
+import { connectionCapsuleLabels } from '../lib/link.ts'
 import { contactCopy } from '../chat/contact.ts'
 import { transferCopy } from '../delivery/model.ts'
 import { botCopy } from './bot-settings.ts'
 import { activityCopy, collaborationCopy, contextCopy, conversationCopy, memoryControlCopy, reportProblemCopy, workCopy, workStopLabel } from './labels.ts'
+import { nodeConnectionCopy } from './node-diagnostics.ts'
+import { questionCardCopy } from './questions.ts'
 
 function managerJob(value: unknown) {
   const page = parseHistoryPage({ conversation_id: 'chat', history_authority: 'owner', section: 'jobs',
@@ -241,6 +245,45 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.equal(waitingCopy.revokeNamed(''), '撤销 授权码')
   assert.notEqual(waitingCopy.revokeNamed(''), waitingCopy.unnamedToken)
   assert.equal(deviceCopy.originalDevice, '原来的设备')
+  assert.equal(deviceCopy.folderPath, '文件夹路径')
+  assert.notEqual(deviceCopy.folderPath, deviceCopy.folders)
+  assert.equal(deviceCopy.otherFolder, '其他文件夹')
+  assert.equal(deviceCopy.ai.savedNamed('OPENAI_API_KEY'), '已保存「OPENAI_API_KEY」')
+  assert.equal(deviceCopy.ai.deletedNamed('OPENAI_API_KEY'), '已删除「OPENAI_API_KEY」')
+  assert.equal(deviceCopy.ai.backupOff, '未开启')
+  assert.equal(deviceCopy.ai.pickModel, '选择模型')
+  assert.notEqual(deviceCopy.ai.pickModel, deviceCopy.botModel.default)
+  assert.equal(deviceCopy.ai.modelName, '模型名称')
+  assert.equal(activityCopy.unfinished, '没做完')
+  assert.notEqual(activityCopy.unfinished, '已记为没做完')
+  assert.equal(activityCopy.finished, '做完了')
+  assert.notEqual(activityCopy.finished, '已记为做完')
+  assert.equal(activityCopy.theyFinishedAsk, '它们做完了吗？')
+  assert.notEqual(activityCopy.theyFinishedAsk, activityCopy.itFinishedAsk)
+  assert.equal(activityCopy.itFinishedAsk, '它做完了吗？')
+  assert.equal(activityCopy.resultFallback, '任务结果')
+  assert.equal(questionCardCopy.recommended, '推荐')
+  assert.equal(questionCardCopy.highRisk, '高风险')
+  assert.equal(questionCardCopy.mediumRisk, '中风险')
+  assert.equal(avatarPickerCopy.restoreDefault, '恢复默认')
+  assert.equal(avatarPickerCopy.changing, '正在换')
+  assert.equal(avatarPickerCopy.outline, '轮廓')
+  assert.equal(avatarPickerCopy.eyes, '眼睛')
+  assert.equal(avatarPickerCopy.color, '颜色')
+  assert.equal(nodeConnectionCopy.recheck, '重新检查')
+  assert.equal(nodeConnectionCopy.viaRelay, '经中继')
+  assert.notEqual(nodeConnectionCopy.viaRelay, connectionCapsuleLabels.relay)
+  assert.equal(nodeConnectionCopy.direct, '直连')
+  assert.notEqual(nodeConnectionCopy.direct, connectionCapsuleLabels.direct)
+  assert.notEqual(nodeConnectionCopy.direct, connectionCapsuleLabels.lan)
+  assert.equal(nodeConnectionCopy.returnPath, '回程路径')
+  assert.equal(nodeConnectionCopy.hopsTitle, '连接路径')
+  assert.equal(nodeConnectionCopy.hopRelay, '中继')
+  assert.equal(nodeConnectionCopy.coreVersion, 'Core 版本')
+  assert.equal(nodeConnectionCopy.lastCheck, '最近检查')
+  assert.equal(nodeConnectionCopy.enabled, '已启用')
+  assert.equal(nodeConnectionCopy.disabled, '未启用')
+  assert.equal(nodeConnectionCopy.staleNote, '设备信息来自上次报告。')
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -385,6 +428,16 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/app/external-chat.tsx'], rule: 'revoke-token copy comes from waitingCopy.revokeNamed', pattern: /撤销 \$\{/ },
     { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'original-device copy comes from deviceCopy.originalDevice', pattern: /原来的设备/ },
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'waiting-answer copy comes from contextCopy.waitingAnswer', pattern: /['"]等待回答['"]/ },
+    { files: ['apps/app/src/features/workspace/question-card.tsx', 'apps/mobile/src/features/chat/question-card.tsx'], rule: 'choice risk copy comes from questionCardCopy', pattern: /['"]高风险['"]|['"]中风险['"]|['"]推荐['"]|>高风险<|>中风险<|>推荐</ },
+    { files: ['apps/app/src/features/workspace/task-activity.tsx', 'apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'work confirm buttons come from activityCopy', pattern: />没做完<|>做完了<|['"]没做完['"]|['"]做完了['"]/ },
+    { files: ['apps/app/src/features/workspace/task-activity.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'finished-ask copy comes from activityCopy', pattern: /它们做完了吗|它做完了吗/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'env save toast comes from deviceCopy.ai.savedNamed', pattern: /已保存「\$\{/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'backup-off copy comes from deviceCopy.ai.backupOff', pattern: /['"]未开启['"]/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'pick-model copy comes from deviceCopy.ai.pickModel', pattern: /['"]选择模型['"]/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'model-name copy comes from deviceCopy.ai.modelName', pattern: /['"]模型名称['"]/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/src/features/devices/remote-settings.tsx'], rule: 'folder-path copy comes from deviceCopy.folderPath', pattern: /['"]文件夹路径['"]|['"]其他文件夹['"]/ },
+    { files: ['apps/app/src/features/workspace/avatar-picker.tsx', 'apps/mobile/src/components/avatar-picker.tsx'], rule: 'avatar picker copy comes from avatarPickerCopy', pattern: /['"]恢复默认['"]|>恢复默认<|>正在换<|['"]正在换['"]|['"]轮廓['"]/ },
+    { files: ['apps/app/src/features/devices/node-connection.tsx', 'apps/mobile/src/features/devices/node-connection.tsx'], rule: 'node connection leftover copy comes from nodeConnectionCopy', pattern: /['"]重新检查['"]|>重新检查<|>经中继<|>直连<|['"]回程路径['"]|['"]连接路径['"]|设备信息来自上次报告/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

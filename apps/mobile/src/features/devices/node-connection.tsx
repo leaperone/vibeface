@@ -2,7 +2,7 @@ import { useIsFocused } from 'expo-router'
 import { Check, Copy, Globe, Laptop, RadioTower, RefreshCw, Signal, Smartphone, WifiOff } from 'lucide-react-native'
 import { View } from 'react-native'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { describeNode, nodeDiagnosticText, nodeDiagnosticTime, nodeStatusLabels, transportFacts, type NodeDiagnostics } from '@vibeface/client/workspace/node-diagnostics.ts'
+import { describeNode, nodeConnectionCopy, nodeDiagnosticText, nodeDiagnosticTime, nodeStatusLabels, transportFacts, type NodeDiagnostics } from '@vibeface/client/workspace/node-diagnostics.ts'
 import { useNodeChecks } from '@vibeface/client/workspace/use-node-checks.ts'
 import { ErrorText } from '@/components/action'
 import { Button } from '@/components/arc/button'
@@ -65,7 +65,7 @@ export function NodeConnection({ member, diagnostics, checks, connected, reconne
   const copy = useClipboardAction(diagnostics.deviceId)
   return <>
     <Card>
-      <Details label="连接路径" open>
+      <Details label={nodeConnectionCopy.hopsTitle} open>
         {pathLabel ? <Text className="font-medium">{pathLabel}</Text> : null}
         {hops.map((hop, index) => <View key={`${hop.kind}-${index}`} className="min-w-0 flex-row items-stretch gap-3">
           <View className="w-5 items-center" accessible={false}>
@@ -74,27 +74,27 @@ export function NodeConnection({ member, diagnostics, checks, connected, reconne
           </View>
           <View className="min-w-0 flex-1 gap-0.5">
             {hop.via ? <Text className="text-sm text-muted">{hop.via}</Text> : null}
-            <Text className="font-medium">{hop.kind === 'relay' ? '中继' : hop.name}</Text>
+            <Text className="font-medium">{hop.kind === 'relay' ? nodeConnectionCopy.hopRelay : hop.name}</Text>
             {hop.address ? <Text selectable className="font-mono text-sm text-secondary">{hop.address}</Text> : null}
             {hop.kind === 'gateway' && hop.deviceId ? <Text className="text-sm text-muted">网关 · {hop.deviceId.slice(0, 12)}</Text> : null}
           </View>
         </View>)}
         {routeNotice ? <Text className="text-sm text-secondary">{routeNotice}</Text> : null}
         {returnPath ? <View className="gap-1 border-t border-subtle pt-3">
-          <Text className="text-sm font-medium">回程路径</Text>
-          <Text className="text-sm">{returnPath.from} → {returnPath.to} · {returnPath.path.kind === 'relay' ? '经中继' : '直连'}</Text>
+          <Text className="text-sm font-medium">{nodeConnectionCopy.returnPath}</Text>
+          <Text className="text-sm">{returnPath.from} → {returnPath.to} · {returnPath.path.kind === 'relay' ? nodeConnectionCopy.viaRelay : nodeConnectionCopy.direct}</Text>
           {returnPath.path.kind === 'relay' ? <Text selectable className="font-mono text-sm text-secondary">{returnPath.path.url}</Text> : null}
           {!member.entry ? <Text className="text-sm text-muted">回程检查 {nodeDiagnosticTime(returnPath.checkedAt)}</Text> : null}
         </View> : null}
         {transportFacts(diagnostics.transport).map(([label, value]) => <Text key={label} className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{label} {value}</Text>)}
-        {checkedAt !== null ? <Text className="text-sm text-muted">最近检查 {nodeDiagnosticTime(checkedAt)}</Text> : null}
+        {checkedAt !== null ? <Text className="text-sm text-muted">{nodeConnectionCopy.lastCheck} {nodeDiagnosticTime(checkedAt)}</Text> : null}
         {!member.entry && (checkedAt !== null || lastSyncedAt !== null) ? <Text className="text-sm text-muted">
           {lastSyncedAt === null ? '暂无成功同步记录' : `最近成功同步 ${nodeDiagnosticTime(lastSyncedAt)}`}
         </Text> : null}
       </Details>
       <View className="flex-row flex-wrap gap-2">
         {connected ? <Button variant="secondary" disabled={checks.checking} accessibilityState={{ busy: checks.checking }} onPress={checks.refresh}>
-          <Icon as={RefreshCw} /><Text>{checks.checking ? '检查中…' : '重新检查'}</Text>
+          <Icon as={RefreshCw} /><Text>{checks.checking ? '检查中…' : nodeConnectionCopy.recheck}</Text>
         </Button> : reconnect ? <Button variant="secondary" onPress={reconnect}><Icon as={RefreshCw} /><Text>重新连接</Text></Button> : null}
         <Button variant="ghost" disabled={copy.busy} onPress={() => void copy.copy(nodeDiagnosticText(member.name, diagnostics))}>
           <Icon as={copy.copied ? Check : Copy} /><Text>{copy.copied ? '已复制' : '复制诊断'}</Text>
@@ -104,10 +104,10 @@ export function NodeConnection({ member, diagnostics, checks, connected, reconne
       <ErrorText error={copy.error} />
     </Card>
     <SettingsGroup title="节点信息">
-      <NodeFact label="Core 版本" value={version ?? '待节点上报'} />
+      <NodeFact label={nodeConnectionCopy.coreVersion} value={version ?? '待节点上报'} />
       <NodeFact label="系统" value={system ?? '待节点上报'} />
-      <NodeFact label="转发服务" value={relay === null ? '状态未知' : relay ? '已启用' : '未启用'} />
-      {capabilitiesStale ? <Text className="py-2 text-sm text-muted">设备信息来自上次报告。</Text> : null}
+      <NodeFact label="转发服务" value={relay === null ? '状态未知' : relay ? nodeConnectionCopy.enabled : nodeConnectionCopy.disabled} />
+      {capabilitiesStale ? <Text className="py-2 text-sm text-muted">{nodeConnectionCopy.staleNote}</Text> : null}
       <View className="gap-2 pt-3">
         <Text className="text-sm text-secondary">节点编号</Text>
         <CopyableId value={member.device_id} label="节点编号" />

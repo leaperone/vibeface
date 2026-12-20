@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { ConnectionEntry } from "../lib/node.ts"
 import { parseNodeReport } from "./model.ts"
-import { describeNode, nodeDiagnosticText } from "./node-diagnostics.ts"
+import { describeNode, nodeConnectionCopy, nodeDiagnosticText } from "./node-diagnostics.ts"
 
 const entryId = "a".repeat(64)
 const targetId = "b".repeat(64)
@@ -108,6 +108,22 @@ test("offline and expired status never pass for a current path", () => {
   assert.equal(disconnected.status, "unknown")
   assert.equal(disconnected.capabilitiesStale, true)
   assert.deepEqual(disconnected.hops, [])
+})
+
+test("node connection leftover copy stays on nodeConnectionCopy", () => {
+  assert.equal(nodeConnectionCopy.recheck, "重新检查")
+  assert.equal(nodeConnectionCopy.viaRelay, "经中继")
+  assert.equal(nodeConnectionCopy.direct, "直连")
+  assert.equal(nodeConnectionCopy.staleNote, "设备信息来自上次报告。")
+  const disconnected = inspect({
+    response: {
+      nodes: [{ ...peer, observation: { checked_at_ms: checkedAt, last_synced_at_ms: lastSyncedAt, path: { kind: "direct" } } }],
+      session_path: { kind: "websocket", checked_at_ms: checkedAt },
+    },
+    connected: false,
+  })
+  assert.equal(disconnected.capabilitiesStale, true)
+  assert.match(nodeDiagnosticText(target.name, disconnected), /设备信息来自上次报告。/)
 })
 
 test("transport measurements show the round trip and only counts above zero", () => {

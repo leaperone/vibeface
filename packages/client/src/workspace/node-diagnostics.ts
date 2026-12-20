@@ -11,6 +11,21 @@ export const nodeStatusLabels = {
   stale: "状态已过期",
 }
 
+/** Node connection card copy. Do not merge `viaRelay` into capsule `经转发`, or `direct` into `外网连接` / `局域网直连`. */
+export const nodeConnectionCopy = {
+  recheck: "重新检查",
+  viaRelay: "经中继",
+  direct: "直连",
+  returnPath: "回程路径",
+  hopsTitle: "连接路径",
+  hopRelay: "中继",
+  coreVersion: "Core 版本",
+  lastCheck: "最近检查",
+  enabled: "已启用",
+  disabled: "未启用",
+  staleNote: "设备信息来自上次报告。",
+} as const
+
 type NodeStatus = keyof typeof nodeStatusLabels
 
 type ConnectionHop = {
@@ -178,10 +193,10 @@ export function nodeDiagnosticText(name: string, diagnostics: NodeDiagnostics): 
     ...transportFacts(transport).map(([label, value]) => `${label} ${value}`),
     checkedAt !== null ? `检查时间 ${nodeDiagnosticTime(checkedAt)}` : null,
     lastSyncedAt !== null ? `最近成功同步 ${nodeDiagnosticTime(lastSyncedAt)}` : null,
-    version ? `Core 版本 ${version}` : null,
+    version ? `${nodeConnectionCopy.coreVersion} ${version}` : null,
     system ? `系统 ${system}` : null,
-    relay === null ? null : `转发服务 ${relay ? "已启用" : "未启用"}`,
-    capabilitiesStale ? "设备信息来自上次报告。" : null,
+    relay === null ? null : `转发服务 ${relay ? nodeConnectionCopy.enabled : nodeConnectionCopy.disabled}`,
+    capabilitiesStale ? nodeConnectionCopy.staleNote : null,
   ].filter(Boolean).join("\n")
 }
 

@@ -14,7 +14,7 @@ import { outcomeUnknown,rawError,taskFailureFallback,workFailure } from "@vibefa
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { botCopy,folderLabels } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
-import { agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpRequest,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,workComposerCopy,workCopy,workFollowUpActionLabel,workStopLabel,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
+import { activityCopy,agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpRequest,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,workComposerCopy,workCopy,workFollowUpActionLabel,workStopLabel,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
 import { workChecks,type WorkCheck } from "@vibeface/client/workspace/model.ts"
 import { projectName,questionFocusGoneInWork,questionFocusSyncPending,workApproval } from "@vibeface/client/workspace/questions.ts"
 import type { WorkDetail } from '@vibeface/client/workspace/types.ts'
@@ -185,8 +185,8 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
         <Details label="我已自行核对">
           <p className="text-sm text-secondary">只记录你的核对结论，不会重新执行任务。</p>
           <div className="flex flex-wrap justify-end gap-2">
-            <ActionButton disabled={!workspace.writable} action={settle("interrupted")}>没做完</ActionButton>
-            <ActionButton variant="primary" disabled={!workspace.writable} action={settle("completed")}>做完了</ActionButton>
+            <ActionButton disabled={!workspace.writable} action={settle("interrupted")}>{activityCopy.unfinished}</ActionButton>
+            <ActionButton variant="primary" disabled={!workspace.writable} action={settle("completed")}>{activityCopy.finished}</ActionButton>
           </div>
         </Details>
       </section> : null}

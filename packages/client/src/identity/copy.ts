@@ -261,6 +261,10 @@ export const deviceCopy = {
   switchToIt: '切换到它',
   /** 可用文件夹: what it is. */
   folders: '允许 AI 读写的项目目录',
+  /** Path field a11y. Do not merge into `folders`. */
+  folderPath: '文件夹路径',
+  /** Placeholder once some folders already exist. */
+  otherFolder: '其他文件夹',
   /** A computer's bot as `botReadiness` reports it; `null`: it has none set up. */
   botStatus: { ready: 'Bot 就绪', unverified: 'Bot 可用', starting: 'Bot 启动中', needs_setup: 'Bot 需配置', none: '未配 AI', unknown: '设备离线' },
   /** An offline computer reports nothing, so no bot there is unknown rather than none. */
@@ -356,6 +360,13 @@ export const deviceCopy = {
     conversationAi: '对话 AI',
     /** Picker heading in single-tool mode. Do not merge into `simpleTitle`. */
     currentPrimary: '当前主力',
+    /** Env-var toast. Do not merge into Bot-delete `已删除「${bot.name}」`. */
+    savedNamed: (name: string) => `已保存「${name}」`,
+    deletedNamed: (name: string) => `已删除「${name}」`,
+    /** Backup slot empty. Do not merge into notification `尚未开启`. */
+    backupOff: '未开启',
+    pickModel: '选择模型',
+    modelName: '模型名称',
   },
 }
 

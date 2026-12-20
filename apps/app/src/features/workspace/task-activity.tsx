@@ -62,8 +62,8 @@ export function ConfirmCard({ check, inbox = false }: { check: PendingCheck; inb
   const viewTask = (work: WorkCheck) => { const bot = botOf(work) ?? chatBot; return bot ? <RoutedAction variant="secondary" to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work.work_id }} search={inbox ? { from: "home" } : {}}>查看任务</RoutedAction> : null }
   const settleActions = (work: WorkCheck, text = "") => <Details label="我已自行核对">
     <div className="flex flex-wrap justify-end gap-2">
-      <ActionButton variant="ghost" disabled={disabled} action={settle(work, "interrupted", text)}>没做完</ActionButton>
-      <ActionButton disabled={disabled} action={settle(work, "completed", text)}>做完了</ActionButton>
+      <ActionButton variant="ghost" disabled={disabled} action={settle(work, "interrupted", text)}>{activityCopy.unfinished}</ActionButton>
+      <ActionButton disabled={disabled} action={settle(work, "completed", text)}>{activityCopy.finished}</ActionButton>
     </div>
   </Details>
   if (check.kind === "device") return <ActionCard
@@ -71,14 +71,14 @@ export function ConfirmCard({ check, inbox = false }: { check: PendingCheck; inb
     title={`待确认 · ${check.works.length} 个任务`}
     meta={device}
   >
-    <p className="text-secondary">{confirmText(check, device)} · 它们做完了吗？</p>
+    <p className="text-secondary">{confirmText(check, device)} · {activityCopy.theyFinishedAsk}</p>
     <ul className="divide-y overflow-hidden rounded-control border bg-surface">
       {check.works.map((work) => {
         const bot = botOf(work)
         return <li key={work.work_id} className="grid min-h-13 min-w-0 gap-2 p-3">
           <div className="flex min-w-0 items-center gap-3">
           <span className="grid min-w-0 flex-1">
-            <span className="font-medium [overflow-wrap:anywhere]" title={work.title}>{taskLink(work, <span className="line-clamp-2">{work.title || "任务结果"}</span>, "max-md:block max-md:py-2.5")}</span>
+            <span className="font-medium [overflow-wrap:anywhere]" title={work.title}>{taskLink(work, <span className="line-clamp-2">{work.title || activityCopy.resultFallback}</span>, "max-md:block max-md:py-2.5")}</span>
             {bot ? <Link to="/b/$botId" params={{ botId: bot.bot_id }} className="inline-flex w-fit max-w-full min-w-0 items-center gap-1 text-sm text-secondary underline-offset-4 hover:text-foreground hover:underline max-md:min-h-11">
               <BotFace bot={bot} mood="idle" size={16} /><span className="sr-only">去对话 </span><span className="truncate">{bot.name}</span></Link> : null}
           </span>
@@ -93,11 +93,11 @@ export function ConfirmCard({ check, inbox = false }: { check: PendingCheck; inb
   const bot = botOf(check)
   return <ActionCard
     icon={confirmIcons[check.reason]}
-    title={<>待确认 · {taskLink(check, check.title || "任务结果", "max-md:py-3")}</>}
+    title={<>待确认 · {taskLink(check, check.title || activityCopy.resultFallback, "max-md:py-3")}</>}
     meta={device}
     actions={viewTask(check)}
   >
-    <p>{reason} · 它做完了吗？</p>
+    <p>{reason} · {activityCopy.itFinishedAsk}</p>
     {bot ? <Link to="/b/$botId" params={{ botId: bot.bot_id }} className="inline-flex w-fit max-w-full min-w-0 items-center gap-1.5 rounded-control text-sm font-medium underline-offset-4 hover:underline max-md:min-h-11">
       <BotFace bot={bot} mood="idle" size={16} /><span className="sr-only">去对话 </span><span className="truncate">{bot.name}</span><ChevronRight aria-hidden="true" className="size-4 shrink-0 text-secondary" /></Link> : null}
     <Details label={activityCopy.supplementNote}><Textarea label="补充说明" id={`${id}-note`} aria-label="补充说明" rows={2} maxLength={2000} value={note} disabled={disabled} onChange={(event) => setNote(event.target.value)} /></Details>

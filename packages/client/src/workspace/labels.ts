@@ -366,6 +366,12 @@ export const activityCopy = {
   cancelDeferred: "取消稍后输入",
   supplementNote: "补充说明（可选）",
   confirmStopped: "确认已停止",
+  /** Confirm-card unfinished button. Do not merge into the web toast `已记为没做完`. */
+  unfinished: "没做完",
+  finished: "做完了",
+  theyFinishedAsk: "它们做完了吗？",
+  itFinishedAsk: "它做完了吗？",
+  resultFallback: "任务结果",
 } as const
 
 export const memoryMissingCopy = "当前记忆已删除或这台设备尚无记录。"
