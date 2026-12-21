@@ -895,7 +895,7 @@ export function AiSettings({
                       if (target) selectCoordinator(target)
                     }}
                     options={[
-                      ...(!manager ? [{ value: "arc:", label: "未选择" }] : []),
+                      ...(!manager ? [{ value: "arc:", label: deviceCopy.ai.unset }] : []),
                       ...agentOptions.map((item) => ({ value: "arc:" + item.provider, label: providerNames[item.provider] })),
                       ...(manager ? [{ value: "arc:" + disablePrimaryValue, label: deviceCopy.ai.disableAi }] : []),
                     ]}
@@ -1131,7 +1131,7 @@ export function AiSettings({
           {/* Uninstalled tools folded cleanly at bottom (Orca Available to install / OpenBot Other) */}
           {folded.length ? (
             <div className="px-4 py-1">
-              <Details label={`未安装 · ${folded.map((item) => providerNames[item.provider]).join("、")}`} open={!shown.length || undefined}>
+              <Details label={deviceCopy.ai.missingInstalled(folded.map((item) => providerNames[item.provider]))} open={!shown.length || undefined}>
                 <ul className="divide-y pb-2">
                   {folded.map((item) => {
                     const Icon = providerIcons[item.provider]
@@ -1512,10 +1512,10 @@ function ProviderDrawerBody({
             <span className="min-w-0 flex-1 truncate font-mono text-sm" title={row.name}>{row.name}</span>
           )}
           <span className={cn("shrink-0 text-sm", missing ? "text-warning" : "text-secondary")}>
-            {row.set ? "已保存" : row.inherited ? deviceCopy.ai.inheritLocal : "未填"}
+            {row.set ? "已保存" : row.inherited ? deviceCopy.ai.inheritLocal : deviceCopy.ai.unfilled}
           </span>
           {deleting === row.name && row.set ? null : (
-            <Button type="button" variant="ghost" size="sm" aria-label={`${row.set ? "替换" : "填写"} ${row.name}`} disabled={working} onClick={() => { setEditing(row.name); setValue("") }}>
+            <Button type="button" variant="ghost" size="sm" aria-label={`${row.set ? deviceCopy.ai.replace : deviceCopy.ai.fill} ${row.name}`} disabled={working} onClick={() => { setEditing(row.name); setValue("") }}>
               <Pencil aria-hidden="true" />
             </Button>
           )}
@@ -1865,7 +1865,7 @@ function AppServerSettings({
             {deviceCopy.ai.socketHint(draft.mode === "system")}
           </p>
         </div>
-        {testDirty ? <p role="status" className="text-sm text-secondary">{deviceCopy.ai.saveBeforeTest}</p> : blocked ? null : <LinkLine link={shown} prefix={tested ? "测试：" : ""} />}
+        {testDirty ? <p role="status" className="text-sm text-secondary">{deviceCopy.ai.saveBeforeTest}</p> : blocked ? null : <LinkLine link={shown} prefix={tested ? deviceCopy.ai.testPrefix : ""} />}
         {!testDirty && (shown.state === "handshake_failed" || shown.state === "launch_failed") ? (
           <code className="break-all font-mono text-xs text-warning">{shown.reason}</code>
         ) : null}
@@ -2027,7 +2027,7 @@ function EndpointDetails({
     >
       <div className="grid gap-1 text-sm">
         <Select
-          label="协议"
+          label={deviceCopy.ai.protocol}
           className="w-full"
           disabled={working}
           value={"arc:" + protocol}

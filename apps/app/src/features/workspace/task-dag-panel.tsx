@@ -1,7 +1,7 @@
 import { Progress } from '@vibeface/uiarc/progress/progress.tsx'
 import { Link } from '@tanstack/react-router'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { buildTaskDag, taskDagDefaultTitle, taskDagNodeSubtitle, taskDagProgressSummary, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
+import { buildTaskDag, taskDagDefaultTitle, taskDagDependencyLine, taskDagNodeSubtitle, taskDagProgressSummary, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
 import type { WorkspaceTask } from '@vibeface/client/workspace/types.ts'
 import { ChevronRight } from 'lucide-react'
 import { WorkspaceTaskPill } from './workspace-tasks.tsx'
@@ -29,7 +29,7 @@ function DagNodeRow({ node, activeTaskId }: { node: WorkspaceTaskDagNode; active
       {taskDagNodeSubtitle({ botName: bot?.name, deviceName: device?.name, provider: node.task.provider })}
     </span>
     {node.dependencyTitles.length > 0 ? (
-      <span className="text-xs text-muted">依赖：{node.dependencyTitles.join('、')}</span>
+      <span className="text-xs text-muted">{taskDagDependencyLine(node.dependencyTitles)}</span>
     ) : null}
     {node.task.waiting_reason ? (
       <span className="text-xs text-warning">{node.task.waiting_reason}</span>

@@ -157,6 +157,11 @@ export function taskDagProgressSummary(dag: Pick<WorkspaceTaskDagSummary, "compl
   ].filter((part): part is string => part !== null).join(" · ")
 }
 
+/** Dependency titles under a DAG node. Do not merge into `workspaceTaskStateDescriptor.waiting_dependencies`. */
+export function taskDagDependencyLine(titles: readonly string[]): string {
+  return `依赖：${titles.join("、")}`
+}
+
 /** Owner, device and provider under a DAG node title. Missing bot stays named, so a stale assignment still reads. */
 export function taskDagNodeSubtitle(input: { botName?: string; deviceName?: string; provider?: string }): string {
   const parts = [input.botName ?? "所属 Bot 未加载"]

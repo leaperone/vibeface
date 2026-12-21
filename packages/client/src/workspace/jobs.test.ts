@@ -5,13 +5,13 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mergeOwnerJobs, parseHistoryPage } from './model.ts'
 import { inJobGroup, jobGroups, isJobState } from './types.ts'
-import { addDeviceCopy, deviceCopy, joinCopy, nodeJoinCopy, passwordCopy, recoveryCopy, waitingCopy } from '../identity/copy.ts'
+import { addDeviceCopy, appearanceCopy, deviceCopy, joinCopy, nodeJoinCopy, passwordCopy, recoveryCopy, waitingCopy } from '../identity/copy.ts'
 import { avatarPickerCopy } from '../avatar/pick.ts'
 import { connectionCapsuleLabels } from '../lib/link.ts'
 import { contactCopy } from '../chat/contact.ts'
 import { transferCopy } from '../delivery/model.ts'
 import { botCopy } from './bot-settings.ts'
-import { activityCopy, collaborationCopy, contextCopy, conversationCopy, memoryControlCopy, reportProblemCopy, workCopy, workStopLabel } from './labels.ts'
+import { activityCopy, channelCopy, collaborationCopy, contextCopy, conversationCopy, memoryControlCopy, reportProblemCopy, workCopy, workStopLabel } from './labels.ts'
 import { nodeConnectionCopy } from './node-diagnostics.ts'
 import { questionCardCopy } from './questions.ts'
 
@@ -284,6 +284,30 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.equal(nodeConnectionCopy.enabled, '已启用')
   assert.equal(nodeConnectionCopy.disabled, '未启用')
   assert.equal(nodeConnectionCopy.staleNote, '设备信息来自上次报告。')
+  assert.equal(appearanceCopy.system, '跟随系统')
+  assert.equal(appearanceCopy.light, '浅色')
+  assert.equal(appearanceCopy.dark, '深色')
+  assert.equal(appearanceCopy.title, '外观')
+  assert.equal(appearanceCopy.theme, '主题')
+  assert.notEqual(appearanceCopy.theme, deviceCopy.ai.modelName)
+  assert.equal(deviceCopy.ai.missingInstalled(['Codex', 'Claude']), '未安装 · Codex、Claude')
+  assert.notEqual(deviceCopy.ai.missingInstalled(['Codex']), '未安装')
+  assert.equal(deviceCopy.ai.unset, '未选择')
+  assert.equal(deviceCopy.ai.unfilled, '未填')
+  assert.equal(deviceCopy.ai.replace, '替换')
+  assert.notEqual(deviceCopy.ai.replace, recoveryCopy.replaced)
+  assert.equal(deviceCopy.ai.fill, '填写')
+  assert.equal(deviceCopy.ai.protocol, '协议')
+  assert.equal(deviceCopy.ai.testPrefix, '测试：')
+  assert.notEqual(deviceCopy.ai.testPrefix, deviceCopy.ai.detectLabel)
+  assert.equal(recoveryCopy.oldPassword, '旧密码')
+  assert.equal(recoveryCopy.newPassword, '新密码')
+  assert.notEqual(recoveryCopy.oldPassword, passwordCopy.again)
+  assert.equal(collaborationCopy.muted, '已静音')
+  assert.equal(collaborationCopy.watching, '关注中')
+  assert.notEqual(collaborationCopy.muted, botCopy.quietContact)
+  assert.equal(channelCopy.manage, '管理频道')
+  assert.equal(channelCopy.view, '查看频道')
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -438,6 +462,13 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/src/features/devices/remote-settings.tsx'], rule: 'folder-path copy comes from deviceCopy.folderPath', pattern: /['"]文件夹路径['"]|['"]其他文件夹['"]/ },
     { files: ['apps/app/src/features/workspace/avatar-picker.tsx', 'apps/mobile/src/components/avatar-picker.tsx'], rule: 'avatar picker copy comes from avatarPickerCopy', pattern: /['"]恢复默认['"]|>恢复默认<|>正在换<|['"]正在换['"]|['"]轮廓['"]/ },
     { files: ['apps/app/src/features/devices/node-connection.tsx', 'apps/mobile/src/features/devices/node-connection.tsx'], rule: 'node connection leftover copy comes from nodeConnectionCopy', pattern: /['"]重新检查['"]|>重新检查<|>经中继<|>直连<|['"]回程路径['"]|['"]连接路径['"]|设备信息来自上次报告/ },
+    { files: ['apps/app/src/routes/_app/settings.tsx', 'apps/mobile/app/settings.tsx'], rule: 'appearance leftover copy comes from appearanceCopy', pattern: /['"]跟随系统['"]|['"]浅色['"]|['"]深色['"]|title=["']外观["']|label=["']主题["']/ },
+    { files: ['apps/app/src/features/workspace/task-dag-panel.tsx', 'apps/mobile/src/features/workspace/task-dag.tsx'], rule: 'DAG dependency line comes from taskDagDependencyLine', pattern: /依赖：\{/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'AI leftover field copy comes from deviceCopy.ai', pattern: /未安装 · \$\{folded|['"]未选择['"]|['"]未填['"]|['"]测试：['"]|label=["']协议["']|<Field label="协议">/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'AI env action copy comes from deviceCopy.ai', pattern: /row\.set \? ['"]替换['"] : ['"]填写['"]/ },
+    { files: ['apps/app/src/features/workspace/collaboration-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'session mute copy comes from collaborationCopy', pattern: /['"]已静音['"]|['"]关注中['"]/ },
+    { files: ['apps/app/src/features/identity/recovery-controls.tsx', 'apps/mobile/src/features/recovery/recovery.tsx'], rule: 'password field copy comes from recoveryCopy', pattern: /label=["']旧密码["']|accessibilityLabel=["']旧密码["']|>旧密码<|>新密码</ },
+    { files: ['apps/app/src/features/workspace/workspace-shell.tsx', 'apps/app/src/features/workspace/conversation-list.tsx', 'apps/mobile/src/features/home/list.tsx'], rule: 'channel nav copy comes from channelCopy', pattern: /['"]管理频道['"]|>管理频道<|>查看频道<|label=["']查看频道["']/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

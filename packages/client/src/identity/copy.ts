@@ -225,6 +225,9 @@ export const recoveryCopy = {
   restoreTitle: '用恢复文件找回',
   /** Pending-recovery row after the wait ends. Do not merge into `autoEnter`. */
   removeAfterEffective: '生效后移出',
+  /** Rotate-password field. Do not merge into `passwordCopy.again` or the thrown `还没输入旧密码。`. */
+  oldPassword: '旧密码',
+  newPassword: '新密码',
   codeLabel: '识别码',
   day: (at: number) => new Date(at).toLocaleDateString('zh-CN'),
 }
@@ -367,7 +370,29 @@ export const deviceCopy = {
     backupOff: '未开启',
     pickModel: '选择模型',
     modelName: '模型名称',
+    /** Folded uninstalled tools. Do not merge into the per-tool `未安装` state label. */
+    missingInstalled: (names: readonly string[]) => `未安装 · ${names.join('、')}`,
+    /** Primary picker empty option. Do not merge into the file-picker `未选择`. */
+    unset: '未选择',
+    /** Env-var row with neither a saved nor inherited value. */
+    unfilled: '未填',
+    /** Env-var replace action. Do not merge into `recoveryCopy.replaced`. */
+    replace: '替换',
+    fill: '填写',
+    /** Endpoint field. Do not merge into `endpointProtocolLabels`. */
+    protocol: '协议',
+    /** LinkLine prefix after a probe. Do not merge into `detectLabel` or the `测试` button. */
+    testPrefix: '测试：',
   },
+}
+
+/** Settings → 外观: theme labels the web and the phone show word for word. Do not share the icon arrays. */
+export const appearanceCopy = {
+  title: '外观',
+  theme: '主题',
+  system: '跟随系统',
+  light: '浅色',
+  dark: '深色',
 }
 
 /** Settings → 会话等你时: how a session that needs the person reaches them. `outlets`: where it shows by default. */

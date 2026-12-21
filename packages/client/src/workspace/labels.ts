@@ -139,6 +139,14 @@ export const collaborationCopy = {
   /** Status-order disclaimer. Do not merge into `backgroundWorkUnprovided`. */
   recentStatusNote: '显示最近状态，不代表实际执行顺序。其他设备可能只显示近期部分记录。',
   otherBotOmitted: (count: number) => `另有 ${count} 条发往其他 Bot 的消息未列出：较早的，或不确定由当前主聊天发出。`,
+  /** External-session pill. Do not merge into `botCopy.quietContact`. */
+  muted: '已静音',
+  watching: '关注中',
+} as const
+/** Channel list chrome. Do not merge into `新频道` / `频道设置` in mobile `workspace.tsx`. */
+export const channelCopy = {
+  manage: '管理频道',
+  view: '查看频道',
 } as const
 export const memoryConflictLabel = (reason: string) => reason === 'user_controlled' ? '受用户保护，未自动覆盖' : reason === 'epoch_changed' ? '数据版本已变化，未覆盖现有记忆' : reason === 'revision_changed' ? '记忆已被更新，未覆盖新值' : reason === 'capacity_exceeded' ? '记忆数量已达上限，未提交这条新增记忆' : '提交冲突，未覆盖现有记忆'
 export function memoryConflictRevisionLine(conflict: { expected_revision?: string | null; actual_revision?: string | null }): string {

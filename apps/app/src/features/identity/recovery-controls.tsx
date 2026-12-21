@@ -333,9 +333,9 @@ export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) 
         }, recoveryCopy.replaced)
       }}><fieldset disabled={busy || !!device.review} className="grid gap-4">
         <div className="grid gap-1.5 text-sm font-medium">恢复文件<FilePicker name="bundle" accept="application/json,.json" required /></div>
-        <div ><PasswordInput label="旧密码" name="old_password" autoComplete="off" required /></div>
+        <div ><PasswordInput label={recoveryCopy.oldPassword} name="old_password" autoComplete="off" required /></div>
         <div className="grid gap-1.5">
-          <div ><PasswordInput label="新密码" name="password" autoComplete="new-password" required aria-describedby="new-password-strength" onChange={(event) => setPassword(event.target.value)} /></div>
+          <div ><PasswordInput label={recoveryCopy.newPassword} name="password" autoComplete="new-password" required aria-describedby="new-password-strength" onChange={(event) => setPassword(event.target.value)} /></div>
           <PasswordStrength id="new-password-strength" password={password} tried={tried} />
         </div>
         <PasswordInput label={passwordCopy.again} name="confirm_password" autoComplete="new-password" required error={mismatch ? passwordCopy.mismatch : undefined} />

@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils"
 import { Link } from "@tanstack/react-router"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { byRecent,listTime,mainConversationAttention } from "@vibeface/client/workspace/home.ts"
-import { conversationCopy, unreadCountLabel } from "@vibeface/client/workspace/labels.ts"
+import { channelCopy, conversationCopy, unreadCountLabel } from "@vibeface/client/workspace/labels.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { Bot,MessagesSquare,Plus,WifiOff } from "lucide-react"
 import type { ReactNode } from "react"
@@ -41,7 +41,7 @@ export function ConversationList() {
     <PendingSection />
     <div className={listStyles.listHeader}>
       <h2 className="text-sm font-medium text-secondary">频道</h2>
-      <RoutedAction variant="ghost" size="sm" to="/channels">管理频道</RoutedAction>
+      <RoutedAction variant="ghost" size="sm" to="/channels">{channelCopy.manage}</RoutedAction>
     </div>
     {(workspace.workspaceState?.channels ?? []).map((channel) => <Link key={channel.channel_id} to="/channels/$channelId" params={{ channelId: channel.channel_id }} className={listStyles.conversationRow}><MessagesSquare aria-hidden="true" className="size-5 text-secondary" /><span className="min-w-0 truncate font-medium">{channel.title}</span></Link>)}
     <h2 className="mt-2 px-3 text-sm font-medium text-secondary">Bot</h2>

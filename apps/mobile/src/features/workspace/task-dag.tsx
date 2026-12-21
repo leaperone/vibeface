@@ -1,7 +1,7 @@
 import { Link } from 'expo-router'
 import { memo, useMemo } from 'react'
 import { Pressable, View } from 'react-native'
-import { buildTaskDag, taskDagDefaultTitle, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
+import { buildTaskDag, taskDagDefaultTitle, taskDagDependencyLine, taskDagNodeSubtitle, taskDagProgressSummary, workspaceTaskStateDescriptor, type WorkspaceTaskDagNode } from '@vibeface/client/workspace/presentation.ts'
 import type { WorkspaceTask } from '@vibeface/client/workspace/types.ts'
 import { Progress } from '@/components/arc/progress'
 import { Card } from '@/components/arc/surface'
@@ -25,7 +25,7 @@ const DagItemRow = memo(function DagItemRow({ node, activeTaskId, botName, devic
         {taskDagNodeSubtitle({ botName, deviceName, provider: node.task.provider })}
       </Text>
       {node.dependencyTitles.length > 0 ? (
-        <Text className="text-xs text-muted">依赖：{node.dependencyTitles.join('、')}</Text>
+        <Text className="text-xs text-muted">{taskDagDependencyLine(node.dependencyTitles)}</Text>
       ) : null}
       {node.task.waiting_reason ? (
         <Text className="text-xs text-warning">{node.task.waiting_reason}</Text>
