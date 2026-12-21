@@ -20,7 +20,7 @@ import { unreachableText } from "@vibeface/client/lib/transport.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { backTo,tabs } from "@vibeface/client/workspace/home.ts"
 import { waitingItems, waitingLabel } from "@vibeface/client/workspace/inbox.ts"
-import { addressName,entryLabel,hostOf,isLoopback,nodeName } from "@vibeface/client/workspace/labels.ts"
+import { addressName,channelCopy,entryLabel,hostOf,isLoopback,nodeName } from "@vibeface/client/workspace/labels.ts"
 import { Button } from "@vibeface/uiarc/button/button.tsx"
 import { Drawer,DrawerContent } from "@vibeface/uiarc/drawer/drawer.tsx"
 import { Popover,PopoverContent,PopoverTrigger } from "@vibeface/uiarc/popover/popover.tsx"
@@ -137,8 +137,8 @@ export function WorkspaceShell({ children, landing = false, conversation: Conver
     <div className={layout.brand}><Link to="/"><Wordmark /></Link></div>
     <div className={layout.navBody}>
       <ul className={layout.list}><NavItem to="/" icon={MessageSquare} label="消息" active={pathname === "/"} badge={waiting || undefined} alert={recovering} /></ul>
-      <section className={layout.section}><div className={layout.sectionHeader}><h2>频道</h2><Button type="button" variant="ghost" aria-label="管理频道" title="管理频道" onClick={() => void navigate({ to: "/channels" })}><Plus aria-hidden="true" /></Button></div>
-        <ul className={layout.list}>{(workspace.workspaceState?.channels ?? []).map(channel => <li key={channel.channel_id}><Link to="/channels/$channelId" params={{ channelId: channel.channel_id }} className={layout.item} aria-current={pathname === `/channels/${channel.channel_id}` ? "page" : undefined}><MessagesSquare aria-hidden="true" /><span title={channel.title}>{channel.title}</span></Link></li>)}{!workspace.workspaceState?.channels.length ? <NavItem to="/channels" icon={MessagesSquare} label="查看频道" active={pathname === "/channels"} /> : null}</ul>
+      <section className={layout.section}><div className={layout.sectionHeader}><h2>频道</h2><Button type="button" variant="ghost" aria-label={channelCopy.manage} title={channelCopy.manage} onClick={() => void navigate({ to: "/channels" })}><Plus aria-hidden="true" /></Button></div>
+        <ul className={layout.list}>{(workspace.workspaceState?.channels ?? []).map(channel => <li key={channel.channel_id}><Link to="/channels/$channelId" params={{ channelId: channel.channel_id }} className={layout.item} aria-current={pathname === `/channels/${channel.channel_id}` ? "page" : undefined}><MessagesSquare aria-hidden="true" /><span title={channel.title}>{channel.title}</span></Link></li>)}{!workspace.workspaceState?.channels.length ? <NavItem to="/channels" icon={MessagesSquare} label={channelCopy.view} active={pathname === "/channels"} /> : null}</ul>
       </section>
       <section className={layout.section}><div className={layout.sectionHeader}><h2>Bot</h2><Button type="button" variant="ghost" aria-label="新 Bot" title="新 Bot" disabled={!workspace.writable && !workspace.pendingBot} onClick={openCreator}><Plus aria-hidden="true" /></Button></div>
         <ul className={layout.list}>

@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Appearance, Platform, ScrollView, useWindowDimensions, View, type ScrollViewInstance } from 'react-native'
 import { Uniwind, useUniwind } from 'uniwind'
 import { useDevice, useRecoveryCode } from '@vibeface/client/identity/context.tsx'
-import { addOnManager, eraseSoleManagerText, exitCopy, onlyManagerText, recoveryCopy, securityCopy, soleManager, waitingCopy } from '@vibeface/client/identity/copy.ts'
+import { addOnManager, appearanceCopy, eraseSoleManagerText, exitCopy, onlyManagerText, recoveryCopy, securityCopy, soleManager, waitingCopy } from '@vibeface/client/identity/copy.ts'
 import { nodeStatusLabels, type NodeDiagnostics } from '@vibeface/client/workspace/node-diagnostics.ts'
 import { ChatStorage } from '@/features/settings/chat-storage'
 import { NotificationSettings } from '@/features/settings/notifications'
@@ -26,7 +26,7 @@ import { self } from '@/platform'
 import { factoryReset } from '@/lib/factory-reset'
 import { useRun } from '@/lib/use-run'
 
-const themes = [{ value: 'system', label: '跟随系统', icon: Monitor }, { value: 'light', label: '浅色', icon: Sun }, { value: 'dark', label: '深色', icon: Moon }] as const
+const themes = [{ value: 'system', label: appearanceCopy.system, icon: Monitor }, { value: 'light', label: appearanceCopy.light, icon: Sun }, { value: 'dark', label: appearanceCopy.dark, icon: Moon }] as const
 
 export default function Settings() {
   const workspace = useWorkspace()
@@ -64,8 +64,8 @@ export default function Settings() {
       <NotificationSettings />
       {manager ? <SettingsRow href="/external-chat" icon={MessageSquareShare} label={waitingCopy.forward} /> : null}
     </SettingsGroup> : null}
-    <SettingsGroup title="外观">
-      <SettingsRow icon={Palette} label="主题">
+    <SettingsGroup title={appearanceCopy.title}>
+      <SettingsRow icon={Palette} label={appearanceCopy.theme}>
         {/* A theme change repaints the whole app, which stalls any slide under it; like iOS's own appearance picker, it applies at once.
             UIKit gets the same style, so native glass like the back button turns with the page instead of re-sampling it later. */}
         <View className="basis-full ps-11">

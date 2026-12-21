@@ -122,7 +122,7 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
     </SettingsGroup>
     <SettingsGroup title={collaborationCopy.externalSessions}>
       {data.sessions.length ? data.sessions.map((session) => <View key={`${session.node}:${session.session_id}`} className="gap-2 p-4">
-        <SettingsRow icon={providerIcons[session.agent]} label={providerNames[session.agent]} description={`${session.muted ? '已静音' : '关注中'} · ${!connected ? '设备可达性未知' : externalSessionLabels[externalSessionStatus(session, nodes)]}`} />
+        <SettingsRow icon={providerIcons[session.agent]} label={providerNames[session.agent]} description={`${session.muted ? collaborationCopy.muted : collaborationCopy.watching} · ${!connected ? '设备可达性未知' : externalSessionLabels[externalSessionStatus(session, nodes)]}`} />
         <Text className="text-sm text-muted">{nodeName(session.node, { nodes })} · {session.cwd || collaborationCopy.unrecordedProject} · {formatWhen(session.created_at_ms)}</Text>
         {session.summary ? <Text selectable>{session.summary}</Text> : null}
         <Details label="归属记录详情"><Text selectable className="font-mono text-sm">{session.session_id}</Text><Text className="text-sm text-muted">这是外部会话的归属记录。设备可达不代表会话仍在运行，也不提供 Bot 自身会话的恢复状态。</Text></Details>

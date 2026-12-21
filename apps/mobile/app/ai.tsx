@@ -484,7 +484,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
   const primaryError = selectedPrimary && error?.at === selectedPrimary.provider ? error.text : ''
 
   const primaryChoices: [string, string][] = [
-    ...(!manager ? [['', '未选择'] as [string, string]] : []),
+    ...(!manager ? [['', deviceCopy.ai.unset] as [string, string]] : []),
     ...agentOptions.map((item): [string, string] => [item.provider, providerNames[item.provider]]),
     ...(manager ? [[disablePrimaryValue, deviceCopy.ai.disableAi] as [string, string]] : []),
   ]
@@ -708,7 +708,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
 
           {folded.length ? (
             <View className="border-t border-border px-2 py-1">
-              <Details label={`未安装 · ${folded.map((item) => providerNames[item.provider]).join('、')}`} open={!shown.length}>
+              <Details label={deviceCopy.ai.missingInstalled(folded.map((item) => providerNames[item.provider]))} open={!shown.length}>
                 <View className="gap-1 pb-2">
                   {folded.map((item) => (
                     <View key={item.provider} className="min-h-12 flex-row items-center gap-3 px-2">
@@ -1290,7 +1290,7 @@ function AppServerSettings({
         ) : blocked ? null : (
           <View className="flex-row items-center gap-2">
             <Icon as={icon} className={cn('size-4', tone)} />
-            <Text className={cn('shrink text-sm', tone)}>{tested ? '测试：' : ''}{label}</Text>
+            <Text className={cn('shrink text-sm', tone)}>{tested ? deviceCopy.ai.testPrefix : ''}{label}</Text>
           </View>
         )}
         {!testDirty && !blocked && (shown.state === 'handshake_failed' || shown.state === 'launch_failed') ? (
@@ -1334,7 +1334,7 @@ function EndpointDetails({
 
   return (
     <View className="gap-3">
-      <Field label="协议">
+      <Field label={deviceCopy.ai.protocol}>
         <Segmented options={protocolOptions} value={protocol} disabled={working} onChange={setProtocol} />
       </Field>
       <Field label="Base URL">
@@ -1658,9 +1658,9 @@ function Variables({
             {required ? providerKeyName(row.name) : row.name}
           </Text>
           <Text className={cn('text-sm', missing ? 'text-warning' : 'text-muted')}>
-            {row.set ? '已保存' : row.inherited ? deviceCopy.ai.inheritLocal : '未填'}
+            {row.set ? '已保存' : row.inherited ? deviceCopy.ai.inheritLocal : deviceCopy.ai.unfilled}
           </Text>
-          <Button variant="ghost" iconOnly accessibilityLabel={`${row.set ? '替换' : '填写'} ${row.name}`} disabled={working} onPress={() => { setEditing(row.name); setValue('') }}>
+          <Button variant="ghost" iconOnly accessibilityLabel={`${row.set ? deviceCopy.ai.replace : deviceCopy.ai.fill} ${row.name}`} disabled={working} onPress={() => { setEditing(row.name); setValue('') }}>
             <Icon as={Pencil} className="size-4" />
           </Button>
           {row.set ? (

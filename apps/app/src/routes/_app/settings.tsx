@@ -10,7 +10,7 @@ import { readTheme,setTheme,type Theme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { Link,createFileRoute } from '@tanstack/react-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { onlyManagerText,securityCopy,soleManager,waitingCopy } from '@vibeface/client/identity/copy.ts'
+import { appearanceCopy,onlyManagerText,securityCopy,soleManager,waitingCopy } from '@vibeface/client/identity/copy.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Drawer,DrawerContent } from "@vibeface/uiarc/drawer/drawer.tsx"
@@ -22,7 +22,7 @@ export const Route = createFileRoute('/_app/settings')({ component: SettingsPage
 
 const ranges: Array<[number, string]> = [[3_600_000, '近 1 小时'], [86_400_000, '近 1 天'], [7 * 86_400_000, '近 7 天']]
 
-const themes: Array<{ value: Theme; label: string; icon: LucideIcon }> = [{ value: 'system', label: '跟随系统', icon: Monitor }, { value: 'light', label: '浅色', icon: Sun }, { value: 'dark', label: '深色', icon: Moon }]
+const themes: Array<{ value: Theme; label: string; icon: LucideIcon }> = [{ value: 'system', label: appearanceCopy.system, icon: Monitor }, { value: 'light', label: appearanceCopy.light, icon: Sun }, { value: 'dark', label: appearanceCopy.dark, icon: Moon }]
 
 function SettingsPage() {
   const workspace = useWorkspace()
@@ -59,9 +59,9 @@ function SettingsPage() {
       </SettingsRow>
       {operator ? <TriageSettings /> : null}
     </SettingsGroup>
-    <SettingsGroup title="外观">
-      <SettingsRow icon={Palette} label="主题" description={<SegmentedValue value={theme} options={themes} />}>
-        <Segmented label="外观" value={theme} options={themes} onChange={(value) => { setTheme(value); setThemeState(value) }} />
+    <SettingsGroup title={appearanceCopy.title}>
+      <SettingsRow icon={Palette} label={appearanceCopy.theme} description={<SegmentedValue value={theme} options={themes} />}>
+        <Segmented label={appearanceCopy.title} value={theme} options={themes} onChange={(value) => { setTheme(value); setThemeState(value) }} />
       </SettingsRow>
     </SettingsGroup>
     {principal?.can_manage ? <SecurityStatus>
