@@ -316,6 +316,8 @@ export const deviceCopy = {
     unsavedRead: '上次修改结果未确认，重新读取后再试。',
     enableAsCoordinator: '开启后同步设为对话 AI',
     loginCommand: (cursor: boolean) => cursor ? '在节点终端运行命令登录 Cursor' : '在节点终端运行登录命令',
+    /** Fold label around a login command. Do not merge into `loginCommandTitle`. */
+    loginFold: '登录命令',
     loginRefresh: '完成后刷新状态',
     loginSwitch: '在节点终端运行命令切换或重新登录：',
     roleBadge: (multi: boolean) => multi ? '对话' : '主力',
@@ -349,6 +351,16 @@ export const deviceCopy = {
     deleteNamed: (name: string) => `删除 ${name}`,
     namedValue: (name: string) => `${name} 的值`,
     loginCommandTitle: (name: string) => `${name} 登录命令`,
+    /** Binary path field. */
+    binPath: '程序路径',
+    /** Custom endpoint key field. Do not merge into glossary `密钥`. */
+    apiKey: 'API 密钥',
+    envVars: '环境变量',
+    envName: '变量名',
+    /** Placeholder for a new env value. Do not merge into the `值` field label. */
+    envPlaceholder: '变量值',
+    /** Backup slot count. Do not merge into change-card `skillCount`. */
+    backupCount: (n: number) => `${n} 个`,
     inheritLocal: '沿用本机',
     /** Shown when effort is provider-controlled. Do not merge into `effortLabel`. */
     effortAuto: '思考深度：自动',
@@ -415,6 +427,11 @@ export const waitingCopy = {
   howToConnect: '怎么接',
   clearSecret: '清除密钥',
   triageStatus: '分诊状态',
+  /** Triage send counts. Do not merge into delivery `recoverable` or presence `已送达，等待处理`. */
+  delivered: '已送达',
+  retrying: '待重试',
+  /** Triage dead-letter count. Do not merge into other failure labels. */
+  failed: '失败',
   defaultOutlet: '默认去向',
   copyToken: '复制授权码',
   copiedToken: '已复制授权码',

@@ -105,7 +105,7 @@ export function TriageSettings() {
       }}><BusyIcon busy={busy === "test"} icon={Zap} />测试</Button>
       {test ? <span role="status" className={cn("flex items-center gap-1 text-sm", test.ok ? "text-success" : "text-danger")}>{test.ok ? <CircleCheck aria-hidden="true" className="size-4" /> : <CircleX aria-hidden="true" className="size-4" />}{test.text}</span> : null}
       {pending + delivered + dead ? <ul aria-label="发送记录" className="ms-auto flex items-center gap-3 text-sm tabular-nums text-secondary">
-        {([[delivered, "已送达", CircleCheck, "text-success"], [pending, "待重试", Clock, ""], [dead, "失败", CircleX, "text-danger"]] as const).map(([count, label, Icon, tone]) =>
+        {([[delivered, waitingCopy.delivered, CircleCheck, "text-success"], [pending, waitingCopy.retrying, Clock, ""], [dead, waitingCopy.failed, CircleX, "text-danger"]] as const).map(([count, label, Icon, tone]) =>
           count ? <li key={label} className="flex items-center gap-1" title={label}><Icon aria-hidden="true" className={cn("size-4", tone)} /><span className="sr-only">{label} </span>{count}</li> : null)}
       </ul> : null}
     </div>

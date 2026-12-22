@@ -78,6 +78,7 @@
 | leftover control copy | 共享省略协作消息、同时接收、发送给 Bot、确认已停止、链接过期、记忆增删、上下文搜索等 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover confirm/AI/avatar/node copy | 共享问题卡风险、工作确认、AI 保存提示、头像选择、节点连接短标签 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover appearance/DAG/AI/channel copy | 共享外观主题、DAG 依赖行、AI 未安装折叠、协作静音、频道入口、恢复密码字段 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
+| leftover AI field/change/triage/setup copy | 共享 AI 字段、变更卡片标签、分诊发送计数、去添加/去设置 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 
 ### 不适用
 

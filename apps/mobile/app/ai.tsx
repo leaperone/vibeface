@@ -590,7 +590,7 @@ function AiSettings({ nodeName }: { nodeName: string }) {
           {showMultiTool && selectedPrimary && manager ? (
             <View className="border-t border-border px-3 py-1">
               <Details
-                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? `${manager.backup.candidates.length} 个` : deviceCopy.ai.backupOff}`}
+                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? deviceCopy.ai.backupCount(manager.backup.candidates.length) : deviceCopy.ai.backupOff}`}
                 open={manager.backup.candidates.length > 0}
               >
                 <BackupPolicyForm
@@ -1068,7 +1068,7 @@ function ProviderConfigModal({
                   </View>
                 </View>
               ) : (
-                <Details label="登录命令">
+                <Details label={deviceCopy.ai.loginFold}>
                   <Text className="text-sm text-muted">{deviceCopy.ai.loginSwitch}</Text>
                   {item.setup.directory ? <Text selectable className="font-mono text-sm text-muted">{display[item.setup.directory] ?? item.setup.directory}</Text> : null}
                   <CopyableId value={item.setup.command} label={deviceCopy.ai.loginCommandTitle(name)} />
@@ -1131,9 +1131,9 @@ function ProviderConfigModal({
                     />
                   ) : null}
 
-                  <Field label="程序路径">
+                  <Field label={deviceCopy.ai.binPath}>
                     <SaveRow
-                      label="程序路径"
+                      label={deviceCopy.ai.binPath}
                       value={bin}
                       saved={item.bin}
                       placeholder={item.bin.split(/[\\/]/).pop() ?? ''}
@@ -1349,10 +1349,10 @@ function EndpointDetails({
           onChangeText={setBaseUrl}
         />
       </Field>
-      <Field label="API 密钥">
+      <Field label={deviceCopy.ai.apiKey}>
         <Input
           secureTextEntry
-          accessibilityLabel="API 密钥"
+          accessibilityLabel={deviceCopy.ai.apiKey}
           placeholder={endpoint?.has_api_key ? deviceCopy.ai.savedKeyPlaceholder : deviceCopy.ai.emptyKeyPlaceholder}
           autoCapitalize="none"
           autoCorrect={false}
@@ -1697,11 +1697,11 @@ function Variables({
   }
 
   return (
-    <Field label="环境变量">
+    <Field label={deviceCopy.ai.envVars}>
       {list}
-      <Input accessibilityLabel="变量名" placeholder="HTTPS_PROXY" className="font-mono" autoCapitalize="characters" autoCorrect={false} maxLength={256} value={newName} editable={!working} onChangeText={setNewName} />
+      <Input accessibilityLabel={deviceCopy.ai.envName} placeholder="HTTPS_PROXY" className="font-mono" autoCapitalize="characters" autoCorrect={false} maxLength={256} value={newName} editable={!working} onChangeText={setNewName} />
       <View className="flex-row gap-2">
-        <Input secureTextEntry accessibilityLabel="值" placeholder="变量值" className="min-w-0 flex-1" maxLength={4096} value={newValue} editable={!working} onChangeText={setNewValue} />
+        <Input secureTextEntry accessibilityLabel="值" placeholder={deviceCopy.ai.envPlaceholder} className="min-w-0 flex-1" maxLength={4096} value={newValue} editable={!working} onChangeText={setNewValue} />
         <Button
           variant="secondary"
           disabled={working || !addName || !newValue || !canSetProviderEnvironment(item.provider, addName)}

@@ -78,7 +78,7 @@ function Triage() {
       {test ? <View className="flex-row items-center gap-1"><Icon as={test.ok ? CircleCheck : CircleX} className={cn('size-4', test.ok ? 'text-success' : 'text-danger')} /><Text className={cn('text-sm', test.ok ? 'text-success' : 'text-danger')}>{test.text}</Text></View> : null}
     </View>
     {pending + delivered + dead ? <View className="flex-row items-center gap-3">
-      {([[delivered, '已送达', CircleCheck, 'text-success'], [pending, '待重试', LoaderCircle, 'text-muted'], [dead, '失败', CircleX, 'text-danger']] as const).map(([count, text, icon, tone]) =>
+      {([[delivered, waitingCopy.delivered, CircleCheck, 'text-success'], [pending, waitingCopy.retrying, LoaderCircle, 'text-muted'], [dead, waitingCopy.failed, CircleX, 'text-danger']] as const).map(([count, text, icon, tone]) =>
         count ? <View key={text} accessible accessibilityLabel={`${text} ${count}`} className="flex-row items-center gap-1"><Icon as={icon} className={cn('size-4', tone)} /><Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{count}</Text></View> : null)}
     </View> : null}
   </>

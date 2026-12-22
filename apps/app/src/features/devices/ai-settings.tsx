@@ -983,7 +983,7 @@ export function AiSettings({
           {showMultiTool && selectedPrimary && manager ? (
             <div className="px-4 py-1.5">
               <Details
-                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? `${manager.backup.candidates.length} 个` : deviceCopy.ai.backupOff}`}
+                label={`${deviceCopy.ai.backupTitle} · ${manager.backup.candidates.length ? deviceCopy.ai.backupCount(manager.backup.candidates.length) : deviceCopy.ai.backupOff}`}
                 open={manager.backup.candidates.length > 0 || undefined}
               >
                 <BackupPolicyForm
@@ -1621,7 +1621,7 @@ function ProviderDrawerBody({
             </ol>
           </section>
         ) : (
-          <Details label="登录命令">
+          <Details label={deviceCopy.ai.loginFold}>
             <p className="text-sm text-secondary">{deviceCopy.ai.loginSwitch}</p>
             {item.setup.directory ? <FolderPath path={item.setup.directory} shown={display[item.setup.directory]} /> : null}
             <div className="flex min-w-0 items-end gap-2">
@@ -1700,7 +1700,7 @@ function ProviderDrawerBody({
               <div className="flex min-w-0 items-end gap-2">
                 <div className="min-w-0 flex-1">
                   <PathInput
-                    label="程序路径"
+                    label={deviceCopy.ai.binPath}
                     id={`${item.provider}-bin`}
                     saved={item.bin}
                     display={display}
@@ -1733,7 +1733,7 @@ function ProviderDrawerBody({
             ) : null}
 
             <div className="grid gap-2">
-              <p className="text-sm font-medium text-secondary">环境变量</p>
+              <p className="text-sm font-medium text-secondary">{deviceCopy.ai.envVars}</p>
               {others.length ? <ul className="grid gap-1.5">{others.map((row) => envRow(row, false))}</ul> : null}
               <form
                 className="grid min-w-0 gap-2"
@@ -1748,10 +1748,10 @@ function ProviderDrawerBody({
                   })
                 }}
               >
-                <Input label="变量名" aria-label="变量名" className="min-w-0 font-mono" placeholder="HTTPS_PROXY" autoCapitalize="characters" spellCheck={false} maxLength={256} value={newName} disabled={working} onChange={(event) => setNewName(event.target.value)} />
+                <Input label={deviceCopy.ai.envName} aria-label={deviceCopy.ai.envName} className="min-w-0 font-mono" placeholder="HTTPS_PROXY" autoCapitalize="characters" spellCheck={false} maxLength={256} value={newName} disabled={working} onChange={(event) => setNewName(event.target.value)} />
                 <div className="flex min-w-0 items-end gap-2">
                   <div className="min-w-0 flex-1">
-                    <Input label="值" type="password" autoComplete="off" aria-label="值" className="min-w-0" placeholder="变量值" maxLength={4096} value={newValue} disabled={working} onChange={(event) => setNewValue(event.target.value)} />
+                    <Input label="值" type="password" autoComplete="off" aria-label="值" className="min-w-0" placeholder={deviceCopy.ai.envPlaceholder} maxLength={4096} value={newValue} disabled={working} onChange={(event) => setNewValue(event.target.value)} />
                   </div>
                   <Button type="submit" variant="secondary" disabled={working || !addName || !newValue || !canSetProviderEnvironment(item.provider, addName)}>
                     <BusyIcon busy={busy === `${item.provider}:add`} icon={Plus} />添加
@@ -2037,7 +2037,7 @@ function EndpointDetails({
       </div>
       <Input label="Base URL" type="url" required spellCheck={false} maxLength={2048} value={baseUrl} disabled={working} onChange={(event) => setBaseUrl(event.target.value)} />
       <Input
-        label="API 密钥"
+        label={deviceCopy.ai.apiKey}
         type="password"
         autoComplete="new-password"
         data-1p-ignore=""
