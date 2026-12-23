@@ -10,7 +10,7 @@ import { avatarPickerCopy } from '../avatar/pick.ts'
 import { connectionCapsuleLabels } from '../lib/link.ts'
 import { contactCopy } from '../chat/contact.ts'
 import { transferCopy } from '../delivery/model.ts'
-import { botCopy } from './bot-settings.ts'
+import { botCopy, changeCopy } from './bot-settings.ts'
 import { activityCopy, channelCopy, collaborationCopy, contextCopy, conversationCopy, memoryControlCopy, reportProblemCopy, workCopy, workStopLabel } from './labels.ts'
 import { nodeConnectionCopy } from './node-diagnostics.ts'
 import { questionCardCopy } from './questions.ts'
@@ -308,6 +308,32 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.notEqual(collaborationCopy.muted, botCopy.quietContact)
   assert.equal(channelCopy.manage, '管理频道')
   assert.equal(channelCopy.view, '查看频道')
+  assert.equal(deviceCopy.ai.loginFold, '登录命令')
+  assert.notEqual(deviceCopy.ai.loginFold, deviceCopy.ai.loginCommandTitle('Codex'))
+  assert.equal(deviceCopy.ai.binPath, '程序路径')
+  assert.equal(deviceCopy.ai.apiKey, 'API 密钥')
+  assert.equal(deviceCopy.ai.envVars, '环境变量')
+  assert.equal(deviceCopy.ai.envName, '变量名')
+  assert.equal(deviceCopy.ai.envPlaceholder, '变量值')
+  assert.equal(deviceCopy.ai.backupCount(3), '3 个')
+  assert.equal(waitingCopy.delivered, '已送达')
+  assert.notEqual(waitingCopy.delivered, '已送达，等待处理')
+  assert.equal(waitingCopy.retrying, '待重试')
+  assert.equal(waitingCopy.failed, '失败')
+  assert.equal(botCopy.goAdd, '去添加')
+  assert.equal(botCopy.goSetup, '去设置')
+  assert.equal(changeCopy.reasoningEffort, '推理强度')
+  assert.notEqual(changeCopy.reasoningEffort, 'Claude Code 推理强度')
+  assert.equal(changeCopy.newSkill, '新 Skill')
+  assert.equal(changeCopy.newNote, '新笔记')
+  assert.equal(changeCopy.newSchedule, '新定时任务')
+  assert.equal(changeCopy.restored, '已恢复')
+  assert.equal(changeCopy.paused, '已暂停')
+  assert.equal(changeCopy.updated, '已更新')
+  assert.equal(changeCopy.deleted, '已删除')
+  assert.notEqual(changeCopy.deleted, deviceCopy.ai.deletedNamed('OPENAI_API_KEY'))
+  assert.equal(changeCopy.forgotten, '已忘记')
+  assert.equal(changeCopy.deviceDefault, '设备默认')
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -469,6 +495,12 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/workspace/collaboration-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'session mute copy comes from collaborationCopy', pattern: /['"]已静音['"]|['"]关注中['"]/ },
     { files: ['apps/app/src/features/identity/recovery-controls.tsx', 'apps/mobile/src/features/recovery/recovery.tsx'], rule: 'password field copy comes from recoveryCopy', pattern: /label=["']旧密码["']|accessibilityLabel=["']旧密码["']|>旧密码<|>新密码</ },
     { files: ['apps/app/src/features/workspace/workspace-shell.tsx', 'apps/app/src/features/workspace/conversation-list.tsx', 'apps/mobile/src/features/home/list.tsx'], rule: 'channel nav copy comes from channelCopy', pattern: /['"]管理频道['"]|>管理频道<|>查看频道<|label=["']查看频道["']/ },
+    { files: ['apps/app/src/features/devices/ai-settings.tsx', 'apps/mobile/app/ai.tsx'], rule: 'AI field leftover copy comes from deviceCopy.ai', pattern: /['"]登录命令['"]|label=["']程序路径["']|['"]API 密钥['"]|['"]环境变量['"]|['"]变量名['"]|['"]变量值['"]|candidates\.length\} 个/ },
+    { files: ['apps/app/src/features/chat/change-card.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'change leftover copy comes from changeCopy', pattern: /['"]新 Skill['"]|['"]新笔记['"]|['"]推理强度['"]|['"]已恢复['"]|['"]设备默认['"]/ },
+    { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'setup leftover copy comes from botCopy', pattern: /['"]去添加['"]|>去添加</ },
+    { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'go-setup copy comes from botCopy.goSetup', pattern: />去设置<|['"]去设置['"]/ },
+    { files: ['apps/mobile/app/b/[botId].tsx'], rule: 'view-device copy comes from botReachCopy.viewDevice', pattern: /offline['"] \? ['"]查看设备['"]/ },
+    { files: ['apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/app/external-chat.tsx'], rule: 'triage send-count copy comes from waitingCopy', pattern: /['"]待重试['"]|['"]已送达['"]/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

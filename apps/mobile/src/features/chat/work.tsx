@@ -12,7 +12,7 @@ import { useNow } from '@vibeface/client/workspace/elapsed.ts'
 import { requestRuns, runOutcome, taskOpen } from '@vibeface/client/chat/runs.ts'
 import { unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
 import { messageOf, providerNames, type ProviderId } from '@vibeface/client/lib/node.ts'
-import { changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
+import { changeCopy, changeTitle, firedAt, formatWhen, lineDiff, overwriteCopy, placeChanges, restoreRequest, scheduleFrequency } from '@vibeface/client/workspace/bot-settings.ts'
 import { activityCopy, attachmentCountLabel, chatTaskState, confirmText, conversationCopy, interruptedCopy, nodeName, ownerAwayTitle, staleTaskLabel, taskActive, taskAgent, taskCopy, taskLabel, taskProgress, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { pendingChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
 import { assertDeferredInputControllable, inputReceiptLocksDeferredControl, taskNeedsPerson } from '@vibeface/client/workspace/presentation.ts'
@@ -363,35 +363,35 @@ function ChangeRows({ change, conversationId, schedules, overwritten }: { change
           <Text key={index} className={cn('text-sm', line.kind === 'added' ? 'text-foreground' : 'text-muted line-through')}>{line.kind === 'added' ? '+ ' : '- '}{line.text}</Text>)}
         {note('instructions')}
       </ChangeRow> : null}
-      {change.model ? <ChangeRow icon={Cpu} label="模型" tag={providerNames[change.model.provider]}><BeforeAfter before={change.model.before || '设备默认'} after={change.model.after || '设备默认'} />{note('model')}</ChangeRow> : null}
-      {change.reasoning_effort ? <ChangeRow icon={Cpu} label="推理强度" tag={providerNames[change.reasoning_effort.provider]}><BeforeAfter before={change.reasoning_effort.before || '设备默认'} after={change.reasoning_effort.after || '设备默认'} />{note('reasoning_effort')}</ChangeRow> : null}
+      {change.model ? <ChangeRow icon={Cpu} label="模型" tag={providerNames[change.model.provider]}><BeforeAfter before={change.model.before || changeCopy.deviceDefault} after={change.model.after || changeCopy.deviceDefault} />{note('model')}</ChangeRow> : null}
+      {change.reasoning_effort ? <ChangeRow icon={Cpu} label={changeCopy.reasoningEffort} tag={providerNames[change.reasoning_effort.provider]}><BeforeAfter before={change.reasoning_effort.before || changeCopy.deviceDefault} after={change.reasoning_effort.after || changeCopy.deviceDefault} />{note('reasoning_effort')}</ChangeRow> : null}
       {change.skills ? <ChangeRow icon={BookOpen} label="Skill"><BeforeAfter before={skillCount(change.skills.before)} after={skillCount(change.skills.after)} />{note('skills')}</ChangeRow> : null}
       {change.avatar ? <ChangeRow icon={Smile} label="长相"><AvatarChange edit={change.avatar} conversationId={conversationId} />{note('avatar')}</ChangeRow> : null}
     </>
   }
   if (change.kind === 'skill') {
     const skill = change.after ?? change.before!
-    return <ChangeRow icon={BookOpen} label={skill.name} tag={!change.before ? '新 Skill' : !change.after ? '已删除' : '已更新'} removed={!change.after}>
+    return <ChangeRow icon={BookOpen} label={skill.name} tag={!change.before ? changeCopy.newSkill : !change.after ? changeCopy.deleted : changeCopy.updated} removed={!change.after}>
       {change.after?.description ? <Text className="text-sm text-muted">{change.after.description}</Text> : null}
     </ChangeRow>
   }
   if (change.kind === 'memory') {
     const { before, after } = change
-    if (!after) return <ChangeRow icon={NotebookPen} label={before!} tag="已忘记" removed />
-    if (!before) return <ChangeRow icon={NotebookPen} label={after} tag="新笔记" />
-    return <ChangeRow icon={NotebookPen} label="笔记" tag="已更新"><BeforeAfter before={before} after={after} /></ChangeRow>
+    if (!after) return <ChangeRow icon={NotebookPen} label={before!} tag={changeCopy.forgotten} removed />
+    if (!before) return <ChangeRow icon={NotebookPen} label={after} tag={changeCopy.newNote} />
+    return <ChangeRow icon={NotebookPen} label="笔记" tag={changeCopy.updated}><BeforeAfter before={before} after={after} /></ChangeRow>
   }
   const { before, after: next } = change
   const once = (next ?? before!).every_minutes === undefined
   const icon = once ? AlarmClock : Repeat
-  const tag = !before ? (once ? '新提醒' : '新定时任务') : !next ? '已删除' : before.enabled !== next.enabled ? (next.enabled ? '已恢复' : '已暂停') : '已更新'
+  const tag = !before ? (once ? '新提醒' : changeCopy.newSchedule) : !next ? changeCopy.deleted : before.enabled !== next.enabled ? (next.enabled ? changeCopy.restored : changeCopy.paused) : changeCopy.updated
   if (!next) return <ChangeRow icon={icon} label={before!.name} tag={tag} removed />
   const current = schedules.find((schedule) => schedule.schedule_id === change.schedule_id)
   const at = once ? next.first_run_at_ms : current?.enabled ? current.next_run_at_ms : null
   const fired = once ? firedAt(messages, change.schedule_id, (next ?? before!).first_run_at_ms) : null
   const when = fired !== null ? `已提醒 ${formatWhen(fired)}` : at !== null ? `${once ? '' : '下次 '}${formatWhen(at)}` : ''
   return <ChangeRow icon={icon} label={next.name} tag={tag}>
-    <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{[scheduleFrequency(next), next.enabled ? when : '已暂停'].filter(Boolean).join(' · ')}</Text>
+    <Text className="text-sm text-muted" style={{ fontVariant: ['tabular-nums'] }}>{[scheduleFrequency(next), next.enabled ? when : changeCopy.paused].filter(Boolean).join(' · ')}</Text>
     <Text numberOfLines={2} className="text-sm text-muted">{next.prompt}</Text>
   </ChangeRow>
 }

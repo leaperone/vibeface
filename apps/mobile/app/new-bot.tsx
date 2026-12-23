@@ -6,7 +6,7 @@ import { Pressable, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { deviceCopy } from '@vibeface/client/identity/copy.ts'
-import { folderLabels, folderSetup, pendingBotCopy, projectChoices, projectKey } from '@vibeface/client/workspace/bot-settings.ts'
+import { botCopy, folderLabels, folderSetup, pendingBotCopy, projectChoices, projectKey } from '@vibeface/client/workspace/bot-settings.ts'
 import { nodeName } from '@vibeface/client/workspace/labels.ts'
 import { projectName } from '@vibeface/client/workspace/questions.ts'
 import type { BotProject } from '@vibeface/client/workspace/types.ts'
@@ -79,7 +79,7 @@ export default function NewBot() {
         <Text className="text-sm text-muted">{setup?.add ? pendingBotCopy.noFolders : pendingBotCopy.foldersAfterDevice}</Text>
         {/* This phone edits only the AI settings of the device it connects through. */}
         {pending || !setup ? null : setup.device === here ? <Link href={{ pathname: '/ai', params: { sheet: '1' } }} asChild><Pressable accessibilityRole="link" className="min-h-11 flex-row items-center gap-0.5">
-          <Text className="text-sm font-medium">{setup.add ? '去添加' : '去设置'}</Text><Icon as={ChevronRight} className="size-3.5" />
+          <Text className="text-sm font-medium">{setup.add ? botCopy.goAdd : botCopy.goSetup}</Text><Icon as={ChevronRight} className="size-3.5" />
         </Pressable></Link> : setup.device ? null : <Text className="text-sm text-muted">在管理设备上设置</Text>}
       </View>}
     </View>

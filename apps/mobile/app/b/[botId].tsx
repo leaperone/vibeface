@@ -519,7 +519,7 @@ export default function ChatScreen() {
           blocked={blocked} sending={sendingScope === draftScopeKey} onSend={send} onStop={live?.writable && (inputTarget.kind === 'bot_main' ? chat?.stoppable : targetBusy) ? () => void live.stopInputTarget({ target: targetOption.target }).catch((cause) => setSendError(messageOf(cause))) : undefined}
           targetBusy={targetBusy} placeholder={setupHint || undefined}
           above={quoting ? <QuoteBar message={quoting} botName={bot.name} onCancel={() => setQuoting(null)} /> : undefined} focusOn={quoting?.message_id ?? null}
-          target={setupHint && (reach === 'offline' || canSetUp) ? <Link href={setupHref} asChild><Button variant="ghost" size="sm"><Text>{reach === 'offline' ? '查看设备' : '去设置'}</Text></Button></Link> : undefined}
+          target={setupHint && (reach === 'offline' || canSetUp) ? <Link href={setupHref} asChild><Button variant="ghost" size="sm"><Text>{reach === 'offline' ? botReachCopy.viewDevice : botCopy.goSetup}</Text></Button></Link> : undefined}
         >
         {live?.conversationError ? <View className="gap-1"><ErrorText error={live.conversationError} /><Button variant="ghost" size="sm" onPress={() => void live.refreshConversation().catch((cause) => setSendError(messageOf(cause)))}><Text>重新读取聊天</Text></Button></View> : null}
         {offline || sendError || inputTarget.kind !== 'bot_main' ? <>

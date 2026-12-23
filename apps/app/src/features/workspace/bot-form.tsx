@@ -7,7 +7,7 @@ import { Link,useNavigate } from "@tanstack/react-router"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
 import { deviceCopy } from "@vibeface/client/identity/copy.ts"
 import { messageOf } from "@vibeface/client/lib/node.ts"
-import { folderLabels,folderSetup,pendingBotCopy,projectChoices,projectKey } from "@vibeface/client/workspace/bot-settings.ts"
+import { botCopy,folderLabels,folderSetup,pendingBotCopy,projectChoices,projectKey } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { cooperationExamples } from '@vibeface/client/chat/first-cooperation.ts'
 import { nodeName } from "@vibeface/client/workspace/labels.ts"
@@ -118,7 +118,7 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
             {projects.length || pending?.project ? null : <FieldNote id="bot-project-help" className="flex flex-wrap items-center gap-x-2">
               {botDevice ? pendingBotCopy.noFolders : pendingBotCopy.foldersAfterDevice}
               {setupDevice ? <span><Link to="/devices/$deviceId" params={{ deviceId: setupDevice }} className="hit-area relative inline-flex items-center gap-0.5 font-medium text-foreground underline-offset-4 hover:underline max-md:min-h-11" onClick={() => onOpenChange(false)}>
-                {botDevice ? "去添加" : "去设置"}<ChevronRight aria-hidden="true" className="size-3.5" />
+                {botDevice ? botCopy.goAdd : botCopy.goSetup}<ChevronRight aria-hidden="true" className="size-3.5" />
               </Link></span> : pending || !ready ? null : <span>在管理设备上设置</span>}
             </FieldNote>}
           </FormField>

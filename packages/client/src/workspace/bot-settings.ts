@@ -42,6 +42,10 @@ export const botCopy = {
   viewOriginal: "查看原约定",
   sendToBot: "发送给 Bot",
   savedScheduleTrigger: "按已保存的约定触发。",
+  /** Device/folder setup link on the create form. */
+  goAdd: "去添加",
+  /** Do not merge into `botReachCopy.setup`. */
+  goSetup: "去设置",
 }
 
 /** An unconfirmed create keeps its fields; retrying sends them unchanged under the same ids. */
@@ -58,10 +62,24 @@ export const pendingBotCopy = {
   responsibilityLabel: "它负责什么",
 } as const
 
+/** Tags and field labels on the web/mobile change card. Do not merge into `providerReasoningEffort` or `deletedNamed`. */
+export const changeCopy = {
+  reasoningEffort: "推理强度",
+  newSkill: "新 Skill",
+  newNote: "新笔记",
+  newSchedule: "新定时任务",
+  restored: "已恢复",
+  paused: "已暂停",
+  updated: "已更新",
+  deleted: "已删除",
+  forgotten: "已忘记",
+  deviceDefault: "设备默认",
+} as const
+
 /** The heading of the card that lists what one turn changed in the bot. */
 export function changeTitle(changes: readonly BotChange[]): string {
   const kind = changes[0]?.kind
-  if (changes.some((change) => change.kind !== kind)) return "已更新"
+  if (changes.some((change) => change.kind !== kind)) return changeCopy.updated
   if (kind === "profile") return "已更新 Bot"
   const items = changes as Extract<BotChange, { kind: "skill" | "schedule" | "memory" }>[]
   const added = items.every((item) => !item.before), removed = items.every((item) => !item.after)
@@ -80,8 +98,8 @@ function settingWords(item: Overwritten): string {
       const line = item.value.split("\n").map((text) => text.trim()).find(Boolean)
       return line ? `「${line.length > 24 ? `${line.slice(0, 24)}…` : line}」` : "空白"
     }
-    case "model": return item.value ? `「${item.value}」` : "设备默认"
-    case "reasoning_effort": return item.value ? `「${item.value}」` : "设备默认"
+    case "model": return item.value ? `「${item.value}」` : changeCopy.deviceDefault
+    case "reasoning_effort": return item.value ? `「${item.value}」` : changeCopy.deviceDefault
     case "skills": return item.value === null ? "全部可用" : `${item.value.length} 个`
     case "avatar": return item.value ? avatarWords(item.value) : "默认长相"
   }
@@ -105,8 +123,8 @@ export function restoreRequest(item: Overwritten, change: BotChange): { avatar: 
   switch (item.field) {
     case "name": return change.name ? { text: `把名称改回「${change.name.after}」` } : null
     case "instructions": return change.instructions ? { text: `把说明改回下面这段：\n\n${change.instructions.after}` } : null
-    case "model": return change.model ? { text: `把 ${providerNames[change.model.provider]} 模型改回${change.model.after ? `「${change.model.after}」` : "设备默认"}` } : null
-    case "reasoning_effort": return change.reasoning_effort ? { text: `把 ${providerNames[change.reasoning_effort.provider]} 推理强度改回${change.reasoning_effort.after ? `「${change.reasoning_effort.after}」` : "设备默认"}` } : null
+    case "model": return change.model ? { text: `把 ${providerNames[change.model.provider]} 模型改回${change.model.after ? `「${change.model.after}」` : changeCopy.deviceDefault}` } : null
+    case "reasoning_effort": return change.reasoning_effort ? { text: `把 ${providerNames[change.reasoning_effort.provider]} 推理强度改回${change.reasoning_effort.after ? `「${change.reasoning_effort.after}」` : changeCopy.deviceDefault}` } : null
     case "skills": return change.skills ? { text: change.skills.after === null ? "把 Skill 改回全部可用" : `把 Skill 改回这几个：${change.skills.after.join("、")}` } : null
     case "avatar": return change.avatar ? { avatar: change.avatar.after } : null
   }
