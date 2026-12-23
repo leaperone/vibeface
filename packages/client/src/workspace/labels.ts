@@ -299,6 +299,9 @@ export const workCopy = {
   existingOutput: "已有输出",
   originalError: "原始错误",
   taskId: "任务编号",
+  /** Work-detail subagent section. */
+  claudeSubagents: (count: number) => `Claude 子代理 · ${count}`,
+  parentCall: (parent: string, attempt: string) => `父调用 ${parent} · 工作尝试 ${attempt}`,
 } as const
 
 export function workStopLabel(sharingCount: number): string {
@@ -310,6 +313,11 @@ export function workComposerCopy(intent: string, title?: string | null): { label
     ? { label: `补充给 ${title || "这个工作"}`, send: "补充这个工作" }
     : { label: "发送为新任务", send: "发送为新任务" }
 }
+
+/** Streaming a11y fallback when ReplyPresence is not shown. Do not merge into `workCopy.reading`. */
+export const streamingFallbackLabel = "正在回复"
+/** Visible delivery badge for an unknown merged outcome. Do not merge into `deliveryMark` labels or `waitingCopy.delivered`. */
+export const deliveryUnknownMark = "未确认"
 
 export const conversationCopy = {
   unreadRoundResult: "尚未读取到本轮的结果正文或问题；执行记录不代表结果已验收。",
@@ -380,6 +388,9 @@ export const activityCopy = {
   theyFinishedAsk: "它们做完了吗？",
   itFinishedAsk: "它做完了吗？",
   resultFallback: "任务结果",
+  /** Deferred-input reorder. */
+  moveUp: "上移",
+  moveDown: "下移",
 } as const
 
 export const memoryMissingCopy = "当前记忆已删除或这台设备尚无记录。"
@@ -536,6 +547,8 @@ export function promptSummary(prompt: string, title: string): { summary: string;
 export const fixOnDeviceLabel = (device: string) => `去设置「${device}」`
 
 export type SummaryStep = { state: "done" | "current" | "pending"; text: string }
+/** Plan-step a11y labels. Do not merge `done` into scheduler `已完成` or `activityCopy.finished`. */
+export const summaryStepLabels: Record<SummaryStep["state"], string> = { done: "已完成", current: "进行中", pending: "待做" }
 
 /** Only a summary made entirely of marked lines is a step list. It is the latest summary, not execution history. */
 export function parseSummarySteps(summary: string): SummaryStep[] | null {

@@ -8,7 +8,7 @@ import { KeyboardAwareScrollView, type KeyboardAwareScrollViewRef } from 'react-
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { outcomeUnknown, rawError, taskFailureFallback, workFailure } from '@vibeface/client/lib/errors.ts'
 import { botCopy } from '@vibeface/client/workspace/bot-settings.ts'
-import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpRequest, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, taskActive, taskAgent, taskLabel, taskStale, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
+import { agentLaneLabels, fixOnDevice, fixOnDeviceLabel, followUp, followUpRequest, interruptedCopy, nodeName, parseSummarySteps, progressLabel, promptSummary, queueHoldLabels, recentRecordsNotice, schedulerStatus, shownState, staleTaskLabel, summaryStepLabels, taskActive, taskAgent, taskLabel, taskStale, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel, type FollowUp, type SummaryStep } from '@vibeface/client/workspace/labels.ts'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
 import { projectName, questionFocusGoneInWork, questionFocusSyncPending, workApproval } from '@vibeface/client/workspace/questions.ts'
 import { workChecks, type WorkCheck } from '@vibeface/client/workspace/model.ts'
@@ -148,9 +148,9 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
         <Text selectable className="font-mono text-sm">{progress.text}</Text>
       </ScrollView> : null}
     </View>
-    {detail?.value.subagents.length ? <Details label={`Claude 子代理 · ${detail.value.subagents.length}`}><View className="gap-4">{detail.value.subagents.map(({ attempt_id, progress }) => <View key={`${attempt_id}:${progress.parent_tool_use_id}`} className="gap-1">
+    {detail?.value.subagents.length ? <Details label={workCopy.claudeSubagents(detail.value.subagents.length)}><View className="gap-4">{detail.value.subagents.map(({ attempt_id, progress }) => <View key={`${attempt_id}:${progress.parent_tool_use_id}`} className="gap-1">
       <Text className="font-medium">{taskLabel(progress.status)}</Text>
-      <Text selectable className="text-sm text-muted">父调用 {progress.parent_tool_use_id} · 工作尝试 {attempt_id}</Text>
+      <Text selectable className="text-sm text-muted">{workCopy.parentCall(progress.parent_tool_use_id, attempt_id)}</Text>
       <Text className="text-sm">{subagentUsageLabel(progress.usage)}</Text>
       {progress.tools.map(tool => <Text key={tool.tool_use_id} className="text-sm">{subagentToolLabels[tool.kind]} · {taskLabel(tool.status)}</Text>)}
     </View>)}</View></Details> : null}
@@ -217,7 +217,7 @@ function TaskDetail({ botId, workId, focus }: { botId: string; workId: string; f
 const followUpIcons: Record<FollowUp, LucideIcon> = { check: SearchCheck, resume: Play, retry: RotateCw }
 
 const steps: Record<SummaryStep['state'], { icon: LucideIcon; label: string }> = {
-  done: { icon: CircleCheck, label: '已完成' }, current: { icon: CircleDot, label: '进行中' }, pending: { icon: Circle, label: '待做' },
+  done: { icon: CircleCheck, label: summaryStepLabels.done }, current: { icon: CircleDot, label: summaryStepLabels.current }, pending: { icon: Circle, label: summaryStepLabels.pending },
 }
 
 function SummarySteps({ steps: items }: { steps: SummaryStep[] }) {

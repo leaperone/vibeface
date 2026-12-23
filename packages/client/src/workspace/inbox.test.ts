@@ -3,7 +3,7 @@ import test from 'node:test'
 import { availability, canSetProviderEnvironment, parseNodeSettings, probeIssueText, summaryReadiness, type JoinRequest, type ProviderStatus } from '../lib/node.ts'
 import { inboxItems, waitingItems, type InboxSource } from './inbox.ts'
 import { questionInboxKey } from './questions.ts'
-import { chatTaskState, deviceForm, deviceOnline, entryLabel, externalSessionLabels, externalSessionStatus, fixOnDevice, formName, parseSummarySteps, promptSummary, schedulerStatus, shownState, staleTaskLabel, taskLabel, taskStale } from './labels.ts'
+import { chatTaskState, deviceForm, deviceOnline, entryLabel, externalSessionLabels, externalSessionStatus, fixOnDevice, formName, parseSummarySteps, promptSummary, schedulerStatus, shownState, staleTaskLabel, summaryStepLabels, taskLabel, taskStale } from './labels.ts'
 import { isMainNotification, type BotRecord, type NodeInfo, type NotificationRecord, type PendingMessage, type Question, type ResolvedModel, type WorkCard, type WorkRecord, type WorkspaceTask } from './types.ts'
 import { parseNotifications } from './model.ts'
 
@@ -279,6 +279,8 @@ test('only fully marked latest summaries become semantic steps', () => {
   ])
   assert.deepEqual(parseSummarySteps('✓ 完成\r\n·  后续'), [{ state: 'done', text: '完成' }, { state: 'pending', text: '后续' }])
   for (const text of ['', '普通摘要', '✓', '✓ ', '✓   ', '✓没有空格', '✓ 一步\n普通说明', '✓ 一步\n', '→\t一步']) assert.equal(parseSummarySteps(text), null, text)
+  assert.deepEqual(summaryStepLabels, { done: '已完成', current: '进行中', pending: '待做' })
+  assert.notEqual(summaryStepLabels.done, '做完了')
 })
 
 test('scheduler observations distinguish waiting, stopping, publishing, history and unknown states', () => {
