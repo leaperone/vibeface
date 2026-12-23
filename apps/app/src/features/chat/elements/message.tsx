@@ -6,6 +6,7 @@ import { deliveryMark as markOf,messageKey,replyStatusLabel } from '@vibeface/cl
 import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { failureText,replyFailure } from '@vibeface/client/lib/errors.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
+import { deliveryUnknownMark, streamingFallbackLabel } from '@vibeface/client/workspace/labels.ts'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
 import { Bot,CalendarClock,ChevronDown,ChevronUp,CirclePause,CircleQuestionMark,CircleX,Clock,LoaderCircle,Merge,RotateCcw } from 'lucide-react'
 import { useState,type ReactNode } from 'react'
@@ -22,7 +23,7 @@ function deliveryMark(message: ChatMessage) {
   const { label } = mark
   const unknown = mark.kind === 'unknown'
   const Icon = unknown ? CircleQuestionMark : mark.kind === 'merge' ? Merge : Clock
-  return <span className={`flex items-center gap-1 text-sm ${unknown ? 'text-warning' : 'text-secondary'}`}><span role="img" aria-label={label} title={label}><Icon aria-hidden="true" className="size-3.5" /></span>{unknown ? <span aria-hidden="true">未确认</span> : null}</span>
+  return <span className={`flex items-center gap-1 text-sm ${unknown ? 'text-warning' : 'text-secondary'}`}><span role="img" aria-label={label} title={label}><Icon aria-hidden="true" className="size-3.5" /></span>{unknown ? <span aria-hidden="true">{deliveryUnknownMark}</span> : null}</span>
 }
 
 /** A long message shows its first lines until expanded. */
@@ -96,7 +97,7 @@ export function Message({ message, conversationId, schedule, time: shown, retry,
       <span className="sr-only">Bot：</span>
       <Markdown text={message.text} streaming={message.state === 'streaming'} />
     </div>
-    {message.state === 'streaming' && presence ? <ReplyPresenceLine presence={presence} bot={selectedBot} /> : message.state === 'streaming' ? <span role="img" aria-label="正在回复" className="flex min-h-7 items-center">{selectedBot ? <BotFace bot={selectedBot} mood={connectionOnline ? 'replying' : 'asleep'} size={24} /> : <LoaderCircle aria-hidden="true" className={`size-4 text-secondary ${connectionOnline ? 'animate-spin' : ''}`} />}</span> : null}
+    {message.state === 'streaming' && presence ? <ReplyPresenceLine presence={presence} bot={selectedBot} /> : message.state === 'streaming' ? <span role="img" aria-label={streamingFallbackLabel} className="flex min-h-7 items-center">{selectedBot ? <BotFace bot={selectedBot} mood={connectionOnline ? 'replying' : 'asleep'} size={24} /> : <LoaderCircle aria-hidden="true" className={`size-4 text-secondary ${connectionOnline ? 'animate-spin' : ''}`} />}</span> : null}
     {failed ? <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
       <span className="flex items-center gap-1 text-danger"><CircleX aria-hidden="true" className="size-4" />{ended}</span>
       {cause ? <span className="text-secondary">{cause}</span> : null}

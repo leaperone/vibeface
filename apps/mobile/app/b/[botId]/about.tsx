@@ -53,7 +53,7 @@ function About({ bot, shared }: { bot: BotRecord; shared: NonNullable<ReturnType
   const running = asProvider(ownerNode?.capabilities?.manager)
   const models = botModelRows(bot, running)
   const place = bot.project ? projectPlace(bot.project, owner, (id) => nodeName(id, lookup)) : ''
-  const options: { key: string; project: BotProject | null; label: string }[] = [{ key: '', project: null, label: '不选' },
+  const options: { key: string; project: BotProject | null; label: string }[] = [{ key: '', project: null, label: folderLabels.none },
     ...(bot.project && !choices.some((item) => item.key === projectNow) ? [{ key: projectNow, project: bot.project, label: place }] : []), ...choices]
   return <KeyboardAwareScrollView bottomOffset={24} keyboardShouldPersistTaps="handled" contentInsetAdjustmentBehavior="automatic" contentContainerClassName="w-full max-w-3xl self-center gap-6 p-6 pb-12">
     <Stack.Screen options={{ title: bot.name }} />

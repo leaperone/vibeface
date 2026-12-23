@@ -1,7 +1,7 @@
 import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
-import { botCopy, botModelRows, changeCopy, firedAt, formatIn, formatWhen, lineDiff, overwriteCopy, pendingBotCopy, placeChanges, providerModelPreference, providerReasoningEffort, restoreRequest, routineTargetLabel, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleNextRunSuffix, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
+import { botCopy, botModelRows, changeCopy, firedAt, folderLabels, formatIn, formatWhen, lineDiff, overwriteCopy, pendingBotCopy, placeChanges, providerModelPreference, providerReasoningEffort, restoreRequest, routineTargetLabel, scheduleDetail, scheduleFrequency, scheduleName, scheduleNextRunCaption, scheduleNextRunPending, scheduleNextRunSuffix, scheduleTrigger, sortSchedules } from "./bot-settings.ts"
 import { parseBots, parseConversation } from "./model.ts"
 import type { BotChangeRecord, MemoryMetadata } from "./types.ts"
 import type { OutboxItem, OutboxStore } from "../lib/outbox.ts"
@@ -314,6 +314,8 @@ test("next runs read as a short time from now", () => {
   assert.equal(changeCopy.deviceDefault, "设备默认")
   assert.equal(botCopy.goAdd, "去添加")
   assert.equal(botCopy.goSetup, "去设置")
+  assert.equal(folderLabels.none, "不选")
+  assert.notEqual(folderLabels.none, folderLabels.project)
 })
 
 test("schedules sort by next run with paused ones last", () => {

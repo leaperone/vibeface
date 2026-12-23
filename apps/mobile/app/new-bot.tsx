@@ -34,7 +34,7 @@ export default function NewBot() {
   const lookup = { nodes: shared.nodes, directory }
   const projects = projectChoices(shared.nodes, (node, index) => nodeName(node.device_id, lookup, deviceCopy.unnamed(index)))
   const same = (item?: BotProject) => item?.target_node === project?.target_node && item?.cwd === project?.cwd
-  const options: { project?: BotProject; label: string }[] = [{ project: undefined, label: '不选' }, ...projects]
+  const options: { project?: BotProject; label: string }[] = [{ project: undefined, label: folderLabels.none }, ...projects]
   const saved = pending?.project && projectKey(pending.project)
   if (pending?.project && !projects.some((item) => item.key === saved)) options.push({ project: pending.project, label: `${nodeName(pending.project.target_node, lookup, deviceCopy.originalDevice)} · ${projectName(pending.project.cwd)}` })
   const create = () => run('create', async () => {

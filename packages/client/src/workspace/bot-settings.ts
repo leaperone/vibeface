@@ -11,7 +11,7 @@ export function botModelRows(bot: Pick<BotRecord, "models" | "reasoning_efforts"
 }
 
 /** A bot's project folder and the folder a device runs its bots in are different places, so they never share a name. */
-export const folderLabels = { project: "项目文件夹", botRun: "Bot 运行目录" } as const
+export const folderLabels = { project: "项目文件夹", botRun: "Bot 运行目录", /** Empty project option. Do not merge into glossary “管理”. */ none: "不选" } as const
 
 /** What a bot's own page says, the same on the web and the phone. `skills`: a bot with no list of its own uses them all. */
 export const botCopy = {

@@ -99,7 +99,7 @@ export function BotPanelButton() {
   const lookup = { nodes: workspace.nodes, directory }
   const choices = projectChoices(workspace.nodes, (node, index) => nodeName(node.device_id, lookup, node.local ? "这台电脑" : deviceCopy.unnamed(index)))
   const projectNow = bot.project ? projectKey(bot.project) : ""
-  const projectLabel = bot.project ? projectPlace(bot.project, owner, (id) => nodeName(id, lookup)) : "不选"
+  const projectLabel = bot.project ? projectPlace(bot.project, owner, (id) => nodeName(id, lookup)) : folderLabels.none
   const moveProject = (key: string) => void workspace.setBotProject(bot.conversation_id, choices.find((item) => item.key === key)?.project ?? null)
     .catch((caught: unknown) => toast(messageOf(caught, "换文件夹"), { tone: "danger", cause: caught }))
   return <>
@@ -133,7 +133,7 @@ export function BotPanelButton() {
               <span className="max-w-48 truncate" title={deviceName}>{deviceName}</span>
             </SettingsRow> : null}
             {bot.project || choices.length ? <SettingsRow icon={FolderOpen} label={folderLabels.project}>
-              {workspace.writable && choices.length ? <Select label={folderLabels.project} className="max-w-48" value={"arc:" + projectNow} onValueChange={selected => { const value = selected.slice(4);  moveProject(value)  }} options={[{ value: "arc:", label: "不选" }, ...(bot.project && !choices.some((item) => item.key === projectNow) ? [{ value: "arc:" + projectNow, label: projectLabel }] : []), ...choices.map((item) => ({ value: "arc:" + item.key, label: item.label }))]} /> : <span className="max-w-48 truncate" title={bot.project?.cwd}>{projectLabel}</span>}
+              {workspace.writable && choices.length ? <Select label={folderLabels.project} className="max-w-48" value={"arc:" + projectNow} onValueChange={selected => { const value = selected.slice(4);  moveProject(value)  }} options={[{ value: "arc:", label: folderLabels.none }, ...(bot.project && !choices.some((item) => item.key === projectNow) ? [{ value: "arc:" + projectNow, label: projectLabel }] : []), ...choices.map((item) => ({ value: "arc:" + item.key, label: item.label }))]} /> : <span className="max-w-48 truncate" title={bot.project?.cwd}>{projectLabel}</span>}
             </SettingsRow> : null}
             {models.length ? models.map(([provider, model]) => <SettingsRow key={provider} icon={providerIcons[provider]} label={providerModelPreference(provider)}>
               {model ? <span className="max-w-48 truncate font-mono" title={model}>{model}</span> : <span>设备默认</span>}

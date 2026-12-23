@@ -10,8 +10,8 @@ import { avatarPickerCopy } from '../avatar/pick.ts'
 import { connectionCapsuleLabels } from '../lib/link.ts'
 import { contactCopy } from '../chat/contact.ts'
 import { transferCopy } from '../delivery/model.ts'
-import { botCopy, changeCopy } from './bot-settings.ts'
-import { activityCopy, channelCopy, collaborationCopy, contextCopy, conversationCopy, memoryControlCopy, reportProblemCopy, workCopy, workStopLabel } from './labels.ts'
+import { botCopy, changeCopy, folderLabels } from './bot-settings.ts'
+import { activityCopy, channelCopy, collaborationCopy, contextCopy, conversationCopy, deliveryUnknownMark, memoryControlCopy, reportProblemCopy, streamingFallbackLabel, summaryStepLabels, workCopy, workStopLabel } from './labels.ts'
 import { nodeConnectionCopy } from './node-diagnostics.ts'
 import { questionCardCopy } from './questions.ts'
 
@@ -334,6 +334,20 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.notEqual(changeCopy.deleted, deviceCopy.ai.deletedNamed('OPENAI_API_KEY'))
   assert.equal(changeCopy.forgotten, '已忘记')
   assert.equal(changeCopy.deviceDefault, '设备默认')
+  assert.equal(workCopy.claudeSubagents(2), 'Claude 子代理 · 2')
+  assert.equal(workCopy.parentCall('parent-a', 'attempt-a'), '父调用 parent-a · 工作尝试 attempt-a')
+  assert.equal(summaryStepLabels.done, '已完成')
+  assert.equal(summaryStepLabels.current, '进行中')
+  assert.equal(summaryStepLabels.pending, '待做')
+  assert.notEqual(summaryStepLabels.done, activityCopy.finished)
+  assert.equal(activityCopy.moveUp, '上移')
+  assert.equal(activityCopy.moveDown, '下移')
+  assert.equal(folderLabels.none, '不选')
+  assert.notEqual(folderLabels.none, folderLabels.project)
+  assert.equal(streamingFallbackLabel, '正在回复')
+  assert.notEqual(streamingFallbackLabel, workCopy.reading)
+  assert.equal(deliveryUnknownMark, '未确认')
+  assert.notEqual(deliveryUnknownMark, waitingCopy.delivered)
 })
 
 test('workspace screens use shared DAG, question-focus, triage, schedule and feedback copy', () => {
@@ -501,6 +515,13 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/chat/conversation-screen.tsx', 'apps/mobile/app/b/[botId].tsx'], rule: 'go-setup copy comes from botCopy.goSetup', pattern: />去设置<|['"]去设置['"]/ },
     { files: ['apps/mobile/app/b/[botId].tsx'], rule: 'view-device copy comes from botReachCopy.viewDevice', pattern: /offline['"] \? ['"]查看设备['"]/ },
     { files: ['apps/app/src/features/devices/triage-settings.tsx', 'apps/mobile/app/external-chat.tsx'], rule: 'triage send-count copy comes from waitingCopy', pattern: /['"]待重试['"]|['"]已送达['"]/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'subagent heading comes from workCopy.claudeSubagents', pattern: /Claude 子代理 · \$\{/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'subagent parent line comes from workCopy.parentCall', pattern: /父调用 \{|父调用 \$\{/ },
+    { files: ['apps/app/src/features/workspace/task-detail.tsx', 'apps/mobile/app/b/[botId]/work/[workId].tsx'], rule: 'summary step labels come from summaryStepLabels', pattern: /label: ['"]已完成['"]|label: ['"]进行中['"]|label: ['"]待做['"]/ },
+    { files: ['apps/app/src/features/workspace/workspace-chat.tsx', 'apps/mobile/src/features/chat/work.tsx'], rule: 'deferred move copy comes from activityCopy', pattern: />上移<|>下移<|['"]上移['"]|['"]下移['"]/ },
+    { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/new-bot.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'empty project copy comes from folderLabels.none', pattern: /label: ['"]不选['"]|label: ["']不选["']|: ["']不选["']/ },
+    { files: ['apps/app/src/features/chat/elements/message.tsx', 'apps/mobile/src/features/chat/message.tsx'], rule: 'streaming fallback comes from streamingFallbackLabel', pattern: /aria-label=["']正在回复["']|: ['"]正在回复['"]/ },
+    { files: ['apps/app/src/features/chat/elements/message.tsx', 'apps/mobile/src/features/chat/message.tsx'], rule: 'unknown delivery mark comes from deliveryUnknownMark', pattern: />未确认</ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

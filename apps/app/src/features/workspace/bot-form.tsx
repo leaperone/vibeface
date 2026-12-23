@@ -48,7 +48,7 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
   const savedProject = pending?.project
   const savedProjectLabel = savedProject
     ? projects.find((item) => item.key === projectKey(savedProject))?.label ?? `${nodeName(savedProject.target_node, { nodes: workspace.nodes, directory }, deviceCopy.originalDevice)} · ${savedProject.cwd}`
-    : "不选"
+    : folderLabels.none
 
   useEffect(() => {
     const previous = pendingId.current
@@ -113,7 +113,7 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
           </FormField>
           <FormField>
             {pending ? <Input label={folderLabels.project} description="可选" id="bot-project" readOnly value={savedProjectLabel} aria-describedby={pending.project ? undefined : "bot-project-help"} /> : (
-              <Select label={folderLabels.project} description="可选" id="bot-project" name="bot-project" className="w-full" disabled={busy} value={"arc:" + selectedProject} onValueChange={selected => { const value = selected.slice(4);  setSelectedProject(value)  }} options={[{ value: "arc:", label: "不选" }, ...(selectedProject && !projects.some((item) => item.key === selectedProject) ? [{ value: "arc:" + selectedProject, label: "原来的文件夹用不了", disabled: true }] : []), ...projects.map((item) => ({ value: "arc:" + item.key, label: item.label }))]} />
+              <Select label={folderLabels.project} description="可选" id="bot-project" name="bot-project" className="w-full" disabled={busy} value={"arc:" + selectedProject} onValueChange={selected => { const value = selected.slice(4);  setSelectedProject(value)  }} options={[{ value: "arc:", label: folderLabels.none }, ...(selectedProject && !projects.some((item) => item.key === selectedProject) ? [{ value: "arc:" + selectedProject, label: "原来的文件夹用不了", disabled: true }] : []), ...projects.map((item) => ({ value: "arc:" + item.key, label: item.label }))]} />
             )}
             {projects.length || pending?.project ? null : <FieldNote id="bot-project-help" className="flex flex-wrap items-center gap-x-2">
               {botDevice ? pendingBotCopy.noFolders : pendingBotCopy.foldersAfterDevice}

@@ -1,5 +1,6 @@
 import { Bot, CirclePause, CircleQuestionMark, CircleX, Clock, Merge, RotateCcw } from 'lucide-react-native'
 import { deliveryMark, replyStatusLabel } from '@vibeface/client/chat/protocol.ts'
+import { deliveryUnknownMark, streamingFallbackLabel } from '@vibeface/client/workspace/labels.ts'
 import { memo, useState, type ReactNode } from 'react'
 import { Pressable, View } from 'react-native'
 import Animated, { FadeInDown, ReduceMotion } from 'react-native-reanimated'
@@ -38,7 +39,7 @@ function Delivery({ mark }: { mark: NonNullable<ReturnType<typeof deliveryMark>>
   const unknown = mark.kind === 'unknown'
   return <View accessible accessibilityLabel={mark.label} className="flex-row items-center gap-1">
     <Icon as={unknown ? CircleQuestionMark : mark.kind === 'merge' ? Merge : Clock} className={unknown ? 'text-warning' : 'text-muted'} />
-    {unknown ? <Text className="text-sm text-warning">未确认</Text> : null}
+    {unknown ? <Text className="text-sm text-warning">{deliveryUnknownMark}</Text> : null}
   </View>
 }
 
@@ -101,7 +102,7 @@ export const Message = memo(function Message({ message, bot, time: shown, took, 
     {message.text ? <Hold choose={message.state !== 'streaming' ? choose : null}><View accessibilityLiveRegion={message.state === 'streaming' ? 'none' : 'polite'}><Markdown text={message.text} streaming={message.state === 'streaming'} /></View></Hold> : null}
     {attachments}
     {feedback}
-    {message.state === 'streaming' ? <View accessible accessibilityRole={activity ? 'text' : 'image'} accessibilityLiveRegion={activityLive} accessibilityLabel={activity ? (activity.hint ? `${activity.label}，${activity.hint}` : activity.label) : '正在回复'} className="min-h-7 flex-row items-start gap-2">
+    {message.state === 'streaming' ? <View accessible accessibilityRole={activity ? 'text' : 'image'} accessibilityLiveRegion={activityLive} accessibilityLabel={activity ? (activity.hint ? `${activity.label}，${activity.hint}` : activity.label) : streamingFallbackLabel} className="min-h-7 flex-row items-start gap-2">
       <View className="h-6 justify-center">
         <BotFace bot={bot} mood={offline || activity?.phase === 'unreachable' ? 'asleep' : 'replying'} size={24} />
       </View>

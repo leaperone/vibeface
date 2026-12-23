@@ -222,8 +222,8 @@ function DeferredQueue({ inputs }: { inputs: QueuedInput[] }) {
         <Button variant="ghost" disabled={lockedFor(item)} onPress={() => setEditing({ id: item.input.message_id, text: item.input.text })}><Text>{activityCopy.editInput}</Text></Button>
         {button(item, { kind: 'cancel' }, activityCopy.cancelDeferred)}
         {lane.length > 1 ? <>
-          {button(item, { kind: 'move', before_message_id: lane[index - 1]?.input.message_id }, '上移', { icon: ArrowUp, disabled: index <= 0 })}
-          {button(item, { kind: 'move', ...(lane[index + 2] ? { before_message_id: lane[index + 2].input.message_id } : {}) }, '下移', { icon: ArrowDown, disabled: index === lane.length - 1 })}
+          {button(item, { kind: 'move', before_message_id: lane[index - 1]?.input.message_id }, activityCopy.moveUp, { icon: ArrowUp, disabled: index <= 0 })}
+          {button(item, { kind: 'move', ...(lane[index + 2] ? { before_message_id: lane[index + 2].input.message_id } : {}) }, activityCopy.moveDown, { icon: ArrowDown, disabled: index === lane.length - 1 })}
         </> : null}
       </>}><Text numberOfLines={3}>{item.input.text || attachmentCountLabel(item.input.attachments?.length ?? 0)}</Text></ActionCard>
     })}

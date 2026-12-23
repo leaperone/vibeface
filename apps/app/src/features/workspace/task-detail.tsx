@@ -14,7 +14,7 @@ import { outcomeUnknown,rawError,taskFailureFallback,workFailure } from "@vibefa
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { botCopy,folderLabels } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
-import { activityCopy,agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpRequest,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,taskActive,taskAgent,taskLabel,taskProgress,taskStale,workComposerCopy,workCopy,workFollowUpActionLabel,workStopLabel,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
+import { activityCopy,agentLaneLabels,confirmText,fixOnDevice,fixOnDeviceLabel,followUp,followUpRequest,nodeName,parseSummarySteps,progressLabel,promptSummary,queueHoldLabels,recentRecordsNotice,schedulerStatus,shownState,staleTaskLabel,summaryStepLabels,taskActive,taskAgent,taskLabel,taskProgress,taskStale,workComposerCopy,workCopy,workFollowUpActionLabel,workStopLabel,type FollowUp,type SummaryStep } from "@vibeface/client/workspace/labels.ts"
 import { workChecks,type WorkCheck } from "@vibeface/client/workspace/model.ts"
 import { projectName,questionFocusGoneInWork,questionFocusSyncPending,workApproval } from "@vibeface/client/workspace/questions.ts"
 import type { WorkDetail } from '@vibeface/client/workspace/types.ts'
@@ -199,9 +199,9 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
       </Details> : null}
       {plan ? <Details label={workCopy.planSummary(plan.length)} open={taskActive(state)}><SummarySteps steps={plan} /></Details> : null}
       {taskActive(state) && (progressText || !plan && work.summary) ? <Details label="详细进展"><p className="max-h-[50dvh] overflow-auto whitespace-pre-wrap break-words text-sm">{progressText || work.summary || ""}</p></Details> : null}
-      {loaded?.subagents.length ? <Details label={`Claude 子代理 · ${loaded.subagents.length}`}><div className="grid gap-4">{loaded.subagents.map(({ attempt_id, progress }) => <section key={`${attempt_id}:${progress.parent_tool_use_id}`} className="grid gap-1 break-words text-sm">
+      {loaded?.subagents.length ? <Details label={workCopy.claudeSubagents(loaded.subagents.length)}><div className="grid gap-4">{loaded.subagents.map(({ attempt_id, progress }) => <section key={`${attempt_id}:${progress.parent_tool_use_id}`} className="grid gap-1 break-words text-sm">
         <h3 className="font-medium">{taskLabel(progress.status)}</h3>
-        <p className="text-secondary">父调用 {progress.parent_tool_use_id} · 工作尝试 {attempt_id}</p>
+        <p className="text-secondary">{workCopy.parentCall(progress.parent_tool_use_id, attempt_id)}</p>
         <p>{subagentUsageLabel(progress.usage)}</p>
         {progress.tools.map(tool => <p key={tool.tool_use_id}>{subagentToolLabels[tool.kind]} · {taskLabel(tool.status)}</p>)}
       </section>)}</div></Details> : null}
@@ -260,9 +260,9 @@ export function TaskDetail({ botId, workId, from, focus }: { botId: string; work
 const followUpIcons: Record<FollowUp, typeof Circle> = { check: SearchCheck, resume: Play, retry: RotateCw }
 
 const steps: Record<SummaryStep["state"], { icon: typeof Circle; className: string; label: string }> = {
-  done: { icon: CircleCheck, className: "text-success", label: "已完成" },
-  current: { icon: CircleDot, className: "text-info", label: "进行中" },
-  pending: { icon: Circle, className: "text-secondary", label: "待做" },
+  done: { icon: CircleCheck, className: "text-success", label: summaryStepLabels.done },
+  current: { icon: CircleDot, className: "text-info", label: summaryStepLabels.current },
+  pending: { icon: Circle, className: "text-secondary", label: summaryStepLabels.pending },
 }
 
 function SummarySteps({ steps: items }: { steps: SummaryStep[] }) {
