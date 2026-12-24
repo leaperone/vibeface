@@ -9,7 +9,7 @@ import { runtimeLabel } from "@vibeface/client/chat/protocol.ts"
 import { messageOf,providerNames } from "@vibeface/client/lib/node.ts"
 import { changeTitle,formatWhen,scheduleFrequency,scheduleNextRunSuffix } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { contextCopy,contextCoverageLabels,contextIndexLabels,contextInvalidation,contextStageMissing,contextStages,memoryConflictCountLabel,memoryConflictEpochLine,memoryConflictLabel,memoryConflictRecordLine,memoryConflictRevisionLine,memoryContinueFromCurrent,memoryControlCopy,memoryEntryMetaLine,memoryMissingCopy,memorySavedLabel,memorySyncConflictCountLabel,nativeSessionObservation,nodeName,openBackgroundWorkLabel,remoteMemoryConflictLabel,schedulerStatus,sessionConfigCarryoverCopy,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
+import { contextCopy,contextCoverageLabels,contextIndexLabels,contextInvalidation,contextStageMissing,contextStages,memoryConflictCountLabel,memoryConflictEpochLine,memoryConflictLabel,memoryConflictRecordLine,memoryConflictRevisionLine,memoryContinueFromCurrent,memoryControlCopy,memoryEntryMetaLine,memoryMissingCopy,memorySavedLabel,memorySourceEventLine,memorySyncConflictCountLabel,memoryVersionLine,nativeSessionObservation,nodeName,openBackgroundWorkLabel,remoteMemoryConflictLabel,schedulerStatus,sessionConfigCarryoverCopy,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
 import { memoryBase,memoryResultLabel,memorySaved,memorySyncConflictLabel,type MemoryControls } from "@vibeface/client/workspace/memory.ts"
 import { answerText,heldApproval } from "@vibeface/client/workspace/questions.ts"
 import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
@@ -264,23 +264,23 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
     <p className="text-sm text-secondary">{memoryControlCopy.ownerObservation}</p>
     <Button type="button" variant="secondary" className="justify-self-start" disabled={!memory?.writable || busy !== null || draft !== null} onClick={() => start()}>{memoryControlCopy.add}</Button>
     {draft ? <div className="grid gap-3 rounded-panel border p-3">
-      <div className="grid gap-2"><Textarea label="记忆内容" aria-label="记忆内容" rows={3} value={draft.text} disabled={busy !== null} onChange={(event) => setDraft({ ...draft, text: event.target.value })} /></div>
+      <div className="grid gap-2"><Textarea label={memoryControlCopy.field} aria-label={memoryControlCopy.field} rows={3} value={draft.text} disabled={busy !== null} onChange={(event) => setDraft({ ...draft, text: event.target.value })} /></div>
       <p className="text-sm text-secondary">{memoryControlCopy.editLimit}</p>
       {draft.result && !memorySaved(draft.result) ? <div className="grid gap-2 text-sm" role="status"><p>{draft.result.current?.text ?? memoryMissingCopy}</p><Button type="button" variant="secondary" className="justify-self-start" disabled={busy !== null} onClick={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); setConfirmDelete(false); clear(); setNotice("") }}>{memoryContinueFromCurrent}</Button></div> : null}
       <div className="flex flex-wrap gap-2">
         <Button type="button" disabled={!memory?.writable || busy !== null || !draft.text.trim()} onClick={() => save(draft.text)}>{busy ? memoryControlCopy.resolving : memoryControlCopy.save}</Button>
         {draft.base.version !== null ? <Button type="button" variant="secondary" disabled={!memory?.writable || busy !== null} onClick={() => setConfirmDelete(true)}>{memoryControlCopy.delete}</Button> : null}
-        <Button type="button" variant="ghost" disabled={busy !== null} onClick={() => { setDraft(null); setConfirmDelete(false); clear() }}>取消编辑</Button>
+        <Button type="button" variant="ghost" disabled={busy !== null} onClick={() => { setDraft(null); setConfirmDelete(false); clear() }}>{memoryControlCopy.cancel}</Button>
       </div>
       {confirmDelete ? <div className="flex flex-wrap items-center gap-2"><p className="text-sm">{memoryControlCopy.deleteWarning}</p><Button type="button" variant="danger" disabled={!memory?.writable || busy !== null} onClick={() => save(null)}>{memoryControlCopy.confirmDelete}</Button><Button type="button" variant="ghost" disabled={busy !== null} onClick={() => setConfirmDelete(false)}>{memoryControlCopy.keep}</Button></div> : null}
     </div> : null}
-    {error ? <p role="alert" className="text-sm text-danger">{messageOf(error)} 草稿已保留，重试会先查明原操作结果。</p> : null}
+    {error ? <p role="alert" className="text-sm text-danger">{messageOf(error)} {memoryControlCopy.draftKept}</p> : null}
     {notice ? <p role="status" className="text-sm">{notice}</p> : null}
     {settings.memory.length ? <Details label={memorySavedLabel(settings.memory.length)}>
       <ul className="grid gap-2">{settings.memory.map((entry) => <li key={entry.memory_id} className="grid gap-2 rounded-control border bg-surface px-3 py-2">
         <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{entry.text}</p>
         <p className="text-sm text-secondary">{memoryEntryMetaLine(entry.metadata)}</p>
-        <Details label={memoryControlCopy.versionLabel}><p className="break-all font-mono text-sm">数据版本 {entry.metadata.epoch} · 维护版本 {entry.metadata.control_revision} · {entry.metadata.revision}</p><p className="break-all font-mono text-sm">来源事件 {entry.metadata.source_event_hash}</p></Details>
+        <Details label={memoryControlCopy.versionLabel}><p className="break-all font-mono text-sm">{memoryVersionLine(entry.metadata)}</p><p className="break-all font-mono text-sm">{memorySourceEventLine(entry.metadata.source_event_hash)}</p></Details>
         <Button type="button" variant="secondary" className="justify-self-start" disabled={!memory?.writable || busy !== null || draft !== null} onClick={() => start(entry)}>{entry.metadata.user_controlled ? memoryControlCopy.edit : memoryControlCopy.takeOver}</Button>
       </li>)}</ul>
     </Details> : <p className="text-sm text-secondary">暂无已保存记忆</p>}

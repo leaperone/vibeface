@@ -68,6 +68,11 @@ export const memoryControlCopy = {
   delete: '删除记忆',
   confirmDelete: '确认删除记忆',
   keep: '保留记忆',
+  /** Memory editor cancel. Do not merge into `memoryPreferenceCopy.cancel`. */
+  cancel: '取消编辑',
+  field: '记忆内容',
+  /** Memory-editor unknown-result suffix. Do not merge into `memoryPreferenceCopy.draftKept` (查明 vs 查询). */
+  draftKept: '草稿已保留，重试会先查明原操作结果。',
   syncConflictNote: '同步冲突记录共享历史中的其他分支，不代表未保存草稿或本轮待办。',
   noSyncConflicts: '当前入口未发现同步冲突',
   syncConflictCap: '仅显示前 50 项同步冲突',
@@ -104,6 +109,12 @@ export function remoteMemoryConflictLabel(count: number): string {
 }
 export function memoryEntryMetaLine(entry: Pick<NonNullable<MemoryEntry['metadata']>, 'origin' | 'user_controlled' | 'essential'>): string {
   return `${memoryOrigins[entry.origin]} · ${entry.user_controlled ? memoryControlCopy.protected : memoryControlCopy.botUpdatable} · ${entry.essential ? memoryControlCopy.essential : memoryControlCopy.onDemand}`
+}
+export function memoryVersionLine(entry: Pick<NonNullable<MemoryEntry['metadata']>, 'epoch' | 'control_revision' | 'revision'>): string {
+  return `数据版本 ${entry.epoch} · 维护版本 ${entry.control_revision} · ${entry.revision}`
+}
+export function memorySourceEventLine(hash: string): string {
+  return `来源事件 ${hash}`
 }
 export const contextCopy = {
   nativeSession: 'Bot 自身会话',

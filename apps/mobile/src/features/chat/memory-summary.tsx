@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { View } from 'react-native'
 import { memoryBase, memoryResultLabel, memorySaved, memorySyncConflictLabel, type MemoryControls } from '@vibeface/client/workspace/memory.ts'
-import { memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictLabel, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memorySavedLabel, memorySyncConflictCountLabel } from '@vibeface/client/workspace/labels.ts'
+import { memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictLabel, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memorySavedLabel, memorySourceEventLine, memorySyncConflictCountLabel, memoryVersionLine } from '@vibeface/client/workspace/labels.ts'
 import { newId } from '@vibeface/client/workspace/storage.ts'
 import type { BotSettings, ContextProjection, MemoryBase, MemoryControlResult } from '@vibeface/client/workspace/types.ts'
 import { ErrorText, useAction } from '@/components/action'
@@ -33,24 +33,24 @@ export function MemorySummary({ settings, context, memory }: { settings: BotSett
     <Text className="text-sm text-muted">{memoryControlCopy.ownerObservation}</Text>
     <Button variant="secondary" className="self-start" disabled={!memory.writable || busy !== null || draft !== null} onPress={() => start()}><Text>{memoryControlCopy.add}</Text></Button>
     {draft ? <View className="gap-3 rounded-panel border border-border p-3">
-      <Text className="text-sm font-medium">记忆内容</Text>
-      <Input accessibilityLabel="记忆内容" multiline textAlignVertical="top" className="min-h-24" value={draft.text} editable={busy === null} onChangeText={(text) => setDraft({ ...draft, text })} />
+      <Text className="text-sm font-medium">{memoryControlCopy.field}</Text>
+      <Input accessibilityLabel={memoryControlCopy.field} multiline textAlignVertical="top" className="min-h-24" value={draft.text} editable={busy === null} onChangeText={(text) => setDraft({ ...draft, text })} />
       <Text className="text-sm text-muted">{memoryControlCopy.editLimit}</Text>
       {draft.result && !memorySaved(draft.result) ? <View className="gap-2"><Text accessibilityLiveRegion="polite" className="text-sm">{draft.result.current?.text ?? memoryMissingCopy}</Text><Button variant="secondary" className="self-start" disabled={busy !== null} onPress={() => { setDraft({ ...draft, base: memoryBase(draft.result?.current?.metadata ?? null), result: null }); setConfirmDelete(false); clear(); setNotice('') }}><Text>{memoryContinueFromCurrent}</Text></Button></View> : null}
       <View className="flex-row flex-wrap gap-2">
         <Button disabled={!memory.writable || busy !== null || !draft.text.trim()} onPress={() => save(draft.text)}><Text>{busy ? memoryControlCopy.resolving : memoryControlCopy.save}</Text></Button>
         {draft.base.version !== null ? <Button variant="secondary" disabled={!memory.writable || busy !== null} onPress={() => setConfirmDelete(true)}><Text>{memoryControlCopy.delete}</Text></Button> : null}
-        <Button variant="ghost" disabled={busy !== null} onPress={() => { setDraft(null); setConfirmDelete(false); clear() }}><Text>取消编辑</Text></Button>
+        <Button variant="ghost" disabled={busy !== null} onPress={() => { setDraft(null); setConfirmDelete(false); clear() }}><Text>{memoryControlCopy.cancel}</Text></Button>
       </View>
       {confirmDelete ? <View className="gap-2"><Text className="text-sm">{memoryControlCopy.deleteWarning}</Text><View className="flex-row flex-wrap gap-2"><Button variant="danger" disabled={!memory.writable || busy !== null} onPress={() => save(null)}><Text>{memoryControlCopy.confirmDelete}</Text></Button><Button variant="ghost" disabled={busy !== null} onPress={() => setConfirmDelete(false)}><Text>{memoryControlCopy.keep}</Text></Button></View></View> : null}
     </View> : null}
-    <ErrorText error={error ? `${error} 草稿已保留，重试会先查明原操作结果。` : ''} />
+    <ErrorText error={error ? `${error} ${memoryControlCopy.draftKept}` : ''} />
     {notice ? <Text accessibilityLiveRegion="polite" className="text-sm">{notice}</Text> : null}
     <Details label={memorySavedLabel(settings.memory.length)}>
       {settings.memory.length ? settings.memory.map((entry) => <View key={entry.memory_id} className="gap-2">
         <Text selectable>{entry.text}</Text>
         <Text className="text-sm text-muted">{memoryEntryMetaLine(entry.metadata)}</Text>
-        <Details label={memoryControlCopy.versionLabel}><Text selectable className="font-mono text-sm">数据版本 {entry.metadata.epoch} · 维护版本 {entry.metadata.control_revision} · {entry.metadata.revision}</Text><Text selectable className="font-mono text-sm">来源事件 {entry.metadata.source_event_hash}</Text></Details>
+        <Details label={memoryControlCopy.versionLabel}><Text selectable className="font-mono text-sm">{memoryVersionLine(entry.metadata)}</Text><Text selectable className="font-mono text-sm">{memorySourceEventLine(entry.metadata.source_event_hash)}</Text></Details>
         <Button variant="secondary" className="self-start" disabled={!memory.writable || busy !== null || draft !== null} onPress={() => start(entry)}><Text>{entry.metadata.user_controlled ? memoryControlCopy.edit : memoryControlCopy.takeOver}</Text></Button>
       </View>) : <Text className="text-muted">当前记录没有已保存记忆</Text>}
     </Details>

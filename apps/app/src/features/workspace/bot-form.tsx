@@ -5,7 +5,7 @@ import { FieldNote,FormField } from "@/components/arc/form-field"
 import { BusyIcon,InlineError } from "@/components/arc/product-kit"
 import { Link,useNavigate } from "@tanstack/react-router"
 import { useDevice } from "@vibeface/client/identity/context.tsx"
-import { deviceCopy } from "@vibeface/client/identity/copy.ts"
+import { deviceCopy, setUpOnManager } from "@vibeface/client/identity/copy.ts"
 import { messageOf } from "@vibeface/client/lib/node.ts"
 import { botCopy,folderLabels,folderSetup,pendingBotCopy,projectChoices,projectKey } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
@@ -119,7 +119,7 @@ export function BotForm({ open, onOpenChange, restoreFocus }: BotFormProps) {
               {botDevice ? pendingBotCopy.noFolders : pendingBotCopy.foldersAfterDevice}
               {setupDevice ? <span><Link to="/devices/$deviceId" params={{ deviceId: setupDevice }} className="hit-area relative inline-flex items-center gap-0.5 font-medium text-foreground underline-offset-4 hover:underline max-md:min-h-11" onClick={() => onOpenChange(false)}>
                 {botDevice ? botCopy.goAdd : botCopy.goSetup}<ChevronRight aria-hidden="true" className="size-3.5" />
-              </Link></span> : pending || !ready ? null : <span>在管理设备上设置</span>}
+              </Link></span> : pending || !ready ? null : <span>{setUpOnManager((directory?.members ?? []).filter((member) => member.manage).map((member) => member.name))}</span>}
             </FieldNote>}
           </FormField>
           <InlineError error={error} />
