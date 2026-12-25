@@ -2,7 +2,7 @@ import { BotFace } from '@/components/app/bot-face'
 import { Markdown,PlainText } from '@/components/app/markdown'
 import styles from "@/components/arc/conversation.module.css"
 import { ActionButton } from '@/features/workspace/present'
-import { deliveryMark as markOf,messageKey,replyStatusLabel } from '@vibeface/client/chat/protocol.ts'
+import { deliveryMark as markOf,messageKey,replyStatusLabel,speakerName } from '@vibeface/client/chat/protocol.ts'
 import type { ChatMessage } from '@vibeface/client/chat/types.ts'
 import { failureText,replyFailure } from '@vibeface/client/lib/errors.ts'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
@@ -76,11 +76,11 @@ export function Message({ message, conversationId, schedule, time: shown, retry,
   if (message.role === 'bot') return menu(<div className="flex min-w-0 flex-col items-start gap-1" data-message-id={messageKey(message)}>
     <span className="flex min-w-0 max-w-full items-center gap-1.5 text-sm text-secondary">
       <Bot aria-hidden="true" className="size-4 shrink-0" />
-      <span className="min-w-0 truncate">{message.sender?.name ?? '另一个 Bot'}</span>
+      <span className="min-w-0 truncate">{speakerName('bot', message.sender, undefined)}</span>
     </span>
     <div title={full} className={styles.bot}>
       {quoted}
-      <span className="sr-only">{message.sender?.name ?? '另一个 Bot'}：</span>
+      <span className="sr-only">{speakerName('bot', message.sender, undefined)}：</span>
       <Markdown text={message.text} streaming={message.state === 'streaming'} />
     </div>
     {time}

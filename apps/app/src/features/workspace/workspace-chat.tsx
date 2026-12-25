@@ -6,7 +6,7 @@ import { ResultFeedback } from '@/features/chat/elements/result-feedback'
 import '@/features/chat/chat.css'
 import { webPlatform } from '@/lib/platform'
 import { Link,useNavigate,useRouterState } from '@tanstack/react-router'
-import { inputTargetKey,promptIntent,sameTarget } from '@vibeface/client/chat/protocol.ts'
+import { inputIntentLabel,inputTargetKey,promptIntent,sameTarget } from '@vibeface/client/chat/protocol.ts'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
 import { activityCopy, attachmentCountLabel } from '@vibeface/client/workspace/labels.ts'
@@ -244,7 +244,7 @@ function ScopedConversation({ target, conversationId, label, task, channelId, ex
     <div className={`${styles.search} mx-auto grid w-full max-w-(--page-width) shrink-0 gap-1 px-4 pt-3 text-sm text-secondary sm:px-6`}><Input label={channelId ? '搜索当前频道已加载的记录' : '搜索当前任务已加载的记录'} type="search" value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder="输入关键词" /></div>
     {focus?.startsWith('question:') && (!workspace.synced || !workspace.connectionOnline) ? <p role="status" className="px-4 py-2 text-sm text-secondary">{questionFocusSyncPending}</p> : focus?.startsWith('question:') && !questions.some((question) => `question:${question.question_id}` === focus) ? <p role="status" className="px-4 py-2 text-sm text-secondary">{questionFocusGoneInScope(Boolean(channelId))}</p> : null}
     <div className={styles.history} data-conversation-history=""><Chat key={channelId ?? scopeTaskId} entries={entries} empty={empty} focus={focus} /></div>
-    <PromptInput value={text} onChange={setDraft} files={files} onFiles={setFiles} hint="" reason={workspace.readOnlyNotice || workspace.writeNotice} disabled={!workspace.canSaveMessages} label={`${busy ? '补充给' : '发给'} ${label}`} sendLabel={busy ? '补充当前工作' : '发送'} target={<div className={styles.targetControls}>
+    <PromptInput value={text} onChange={setDraft} files={files} onFiles={setFiles} hint="" reason={workspace.readOnlyNotice || workspace.writeNotice} disabled={!workspace.canSaveMessages} label={`${busy ? '补充给' : '发给'} ${label}`} sendLabel={inputIntentLabel('continue', busy)} target={<div className={styles.targetControls}>
         {targetControl}
         <InputQueue target={target} channelId={channelId} />
     </div>} onStop={workspace.writable && task && !['completed', 'cancelled', 'deferred'].includes(task.state) ? () => { void (onStop ? onStop() : workspace.stopInputTarget({ target, expected_revision: task.revision })).catch(setError) } : undefined} onSubmit={() => {

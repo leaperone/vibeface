@@ -20,6 +20,19 @@ export const contextStages = {
 } satisfies Record<ContextProjection['stage'], { label: string; detail: string; tone: 'info' | 'success' | 'danger' | 'neutral' | 'warning' }>
 
 export const contextInvalidation = (reason: string) => reason === 'conversation_owner_changed' ? '负责设备已变化' : reason === 'stable_prompt_changed' ? 'Bot 配置已变化' : reason === 'provider_changed' ? 'AI 产品已切换' : reason === 'runtime_configuration_changed' ? 'AI 运行环境已变化' : '原会话已失效'
+/** Round invalidation follow-up. Do not merge the session-generation line: web is stage then provider, mobile is provider then stage. */
+export function contextGenerationInvalidated(reason: string): string {
+  return `${contextInvalidation(reason)}，本代次使用新的上下文。`
+}
+export function contextBytesLine(stable: number, dynamic: number): string {
+  return `稳定内容 ${stable} 字节 · 本轮内容 ${dynamic} 字节`
+}
+export function contextStableFingerprintLine(fingerprint: string): string {
+  return `稳定指纹 ${fingerprint}`
+}
+export function contextDynamicFingerprintLine(fingerprint: string): string {
+  return `本轮指纹 ${fingerprint}`
+}
 export function nativeSessionObservation(status: ContextProjection['session_status']) {
   if (!status) return { label: '状态未知', detail: '当前续接状态未知。' }
   if (status.pending_generation) return { label: '下轮重建', detail: '配置从下一轮生效，当前回合继续使用原配置。' }

@@ -9,9 +9,11 @@ import { addDeviceCopy, appearanceCopy, deviceCopy, joinCopy, nodeJoinCopy, pass
 import { avatarPickerCopy } from '../avatar/pick.ts'
 import { connectionCapsuleLabels } from '../lib/link.ts'
 import { contactCopy } from '../chat/contact.ts'
+import { inputIntentLabel, speakerName, unnamedBot } from '../chat/protocol.ts'
+import { cancelHistoryLabel, loadMoreHistoryLabel } from './history.ts'
 import { transferCopy } from '../delivery/model.ts'
 import { botCopy, changeCopy, folderLabels } from './bot-settings.ts'
-import { activityCopy, channelCopy, collaborationCopy, contextCopy, conversationCopy, deliveryUnknownMark, memoryControlCopy, memoryPreferenceCopy, memorySourceEventLine, memoryVersionLine, reportProblemCopy, streamingFallbackLabel, summaryStepLabels, workCopy, workStopLabel } from './labels.ts'
+import { activityCopy, channelCopy, collaborationCopy, contextBytesLine, contextCopy, contextDynamicFingerprintLine, contextGenerationInvalidated, contextStableFingerprintLine, conversationCopy, deliveryUnknownMark, memoryControlCopy, memoryPreferenceCopy, memorySourceEventLine, memoryVersionLine, reportProblemCopy, streamingFallbackLabel, summaryStepLabels, workCopy, workStopLabel } from './labels.ts'
 import { nodeConnectionCopy } from './node-diagnostics.ts'
 import { questionCardCopy } from './questions.ts'
 
@@ -88,6 +90,7 @@ test('job state groups name real states, and chat screens use the shared chat he
     { rule: 'pending sends on the way come from pendingOnTheWay', pattern: /awaitsDelivery\(/ },
     { rule: 'activity rows come from presenceOwnRow', pattern: /\.phase === ['"]sending['"] \|\| .*\.phase === ['"]delivered['"] \|\| .*\.phase === ['"]held['"]/ },
     { rule: 'quote speakers come from speakerName', pattern: /role === ['"]user['"] \? ['"]你['"] : role === ['"]bot['"]/ },
+    { rule: 'bot speaker fallback comes from speakerName', pattern: /sender\?\.name \?\? ['"]另一个 Bot['"]/ },
     { rule: 'missing quote copy comes from quoteMissing', pattern: /原消息不在已加载的记录里/ },
     { rule: 'browser takeover copy comes from browserTakeoverHint', pattern: /请在运行设备的浏览器中完成操作/ },
     { rule: 'bulk ignore confirm delay comes from bulkIgnoreConfirmAfterMs', pattern: /CONFIRM_ARMS_AFTER_MS/ },
@@ -248,6 +251,16 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.equal(setUpOnManager(['客厅电脑']), '在管理设备「客厅电脑」上设置')
   assert.equal(memoryVersionLine({ epoch: 1, control_revision: 2, revision: 'abc' }), '数据版本 1 · 维护版本 2 · abc')
   assert.equal(memorySourceEventLine('hash'), '来源事件 hash')
+  assert.equal(unnamedBot, '另一个 Bot')
+  assert.equal(speakerName('bot', undefined, 'Guide'), unnamedBot)
+  assert.equal(inputIntentLabel('continue', false), '发送')
+  assert.equal(inputIntentLabel('continue', true), '补充当前工作')
+  assert.equal(contextGenerationInvalidated('provider_changed'), 'AI 产品已切换，本代次使用新的上下文。')
+  assert.equal(contextBytesLine(12, 34), '稳定内容 12 字节 · 本轮内容 34 字节')
+  assert.equal(contextStableFingerprintLine('abc'), '稳定指纹 abc')
+  assert.equal(contextDynamicFingerprintLine('def'), '本轮指纹 def')
+  assert.equal(cancelHistoryLabel('messages'), '取消读取聊天消息')
+  assert.equal(loadMoreHistoryLabel('messages'), '读取更多聊天消息')
   assert.equal(joinCopy.restart, '重新开始')
   assert.equal(waitingCopy.revokeNamed('办公'), '撤销 办公')
   assert.equal(waitingCopy.revokeNamed(''), '撤销 授权码')
@@ -535,6 +548,11 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory draft-kept copy comes from memoryControlCopy.draftKept', pattern: /草稿已保留，重试会先查明原操作结果/ },
     { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory version line comes from memoryVersionLine', pattern: /数据版本 \$\{entry\.metadata\.epoch\}|来源事件 \$\{entry\.metadata\.source_event_hash\}/ },
     { files: ['apps/app/src/features/identity/recovery-controls.tsx', 'apps/mobile/app/_layout.tsx'], rule: 'recovery rotate title comes from recoveryCopy.rotate', pattern: /['"]换恢复密码['"]/ },
+    { files: ['apps/app/src/features/chat/elements/message.tsx', 'apps/mobile/src/features/chat/message.tsx'], rule: 'bot speaker fallback comes from speakerName', pattern: /sender\?\.name \?\? ['"]另一个 Bot['"]/ },
+    { files: ['apps/app/src/features/workspace/collaboration-panel.tsx', 'apps/app/src/features/chat/conversation-screen.tsx', 'apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'unnamed bot copy comes from unnamedBot', pattern: /['"]另一个 Bot['"]/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/app/b/[botId]/context.tsx'], rule: 'context generation leftover comes from context helpers', pattern: /本代次使用新的上下文|稳定内容 \$\{.*\} 字节 · 本轮内容|稳定指纹 \$\{|本轮指纹 \$\{/ },
+    { files: ['apps/app/src/features/chat/history-controls.tsx', 'apps/mobile/src/features/chat/history-controls.tsx'], rule: 'history control copy comes from cancelHistoryLabel / loadMoreHistoryLabel', pattern: /取消读取\{historyLabels|读取更多\{historyLabels/ },
+    { files: ['apps/app/src/features/workspace/workspace-chat.tsx'], rule: 'continue send label comes from inputIntentLabel', pattern: /busy \? ['"]补充当前工作['"] : ['"]发送['"]/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

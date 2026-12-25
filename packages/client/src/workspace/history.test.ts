@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { completeHistory } from './history-fixture.ts'
-import { HistoryRequests, mergeConversationSnapshot, mergeHistoryPage, readConversationHistory } from './history.ts'
+import { cancelHistoryLabel, HistoryRequests, loadMoreHistoryLabel, mergeConversationSnapshot, mergeHistoryPage, readConversationHistory } from './history.ts'
 import { historySections, parseConversation, parseHistoryPage, parseRecords } from './model.ts'
 import { conversationSectionLimit, mergeConversation } from './records.ts'
 import type { HistoryPage, HistorySection } from './types.ts'
@@ -284,4 +284,9 @@ test('active conversation pushes, older history pages and snapshots stay bounded
   const overflowRefreshed = mergeConversationSnapshot(base, overflowIncoming, base)
   assert.deepEqual(overflowRefreshed.messages.map((item) => item.message_id), [`m-${conversationSectionLimit - 1}`, 'm-snap-new'])
   assert.deepEqual(overflowRefreshed.history.messages, { next_cursor: 'before-m-511', complete: false })
+})
+
+test('history control copy stays canonical', () => {
+  assert.equal(cancelHistoryLabel('messages'), '取消读取聊天消息')
+  assert.equal(loadMoreHistoryLabel('works'), '读取更多工作')
 })

@@ -5,11 +5,11 @@ import { Elapsed } from "@/features/workspace/elapsed.tsx"
 import { Details,SettingsGroup,SettingsRow,StatusPill,useAction,type Tone } from "@/components/arc/product-kit"
 import { cn } from "@/lib/utils"
 import { Link } from "@tanstack/react-router"
-import { runtimeLabel } from "@vibeface/client/chat/protocol.ts"
+import { runtimeLabel, unnamedBot } from "@vibeface/client/chat/protocol.ts"
 import { messageOf,providerNames } from "@vibeface/client/lib/node.ts"
 import { changeTitle,formatWhen,scheduleFrequency,scheduleNextRunSuffix } from "@vibeface/client/workspace/bot-settings.ts"
 import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { contextCopy,contextCoverageLabels,contextIndexLabels,contextInvalidation,contextStageMissing,contextStages,memoryConflictCountLabel,memoryConflictEpochLine,memoryConflictLabel,memoryConflictRecordLine,memoryConflictRevisionLine,memoryContinueFromCurrent,memoryControlCopy,memoryEntryMetaLine,memoryMissingCopy,memorySavedLabel,memorySourceEventLine,memorySyncConflictCountLabel,memoryVersionLine,nativeSessionObservation,nodeName,openBackgroundWorkLabel,remoteMemoryConflictLabel,schedulerStatus,sessionConfigCarryoverCopy,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
+import { contextBytesLine,contextCopy,contextCoverageLabels,contextDynamicFingerprintLine,contextGenerationInvalidated,contextIndexLabels,contextStableFingerprintLine,contextStageMissing,contextStages,memoryConflictCountLabel,memoryConflictEpochLine,memoryConflictLabel,memoryConflictRecordLine,memoryConflictRevisionLine,memoryContinueFromCurrent,memoryControlCopy,memoryEntryMetaLine,memoryMissingCopy,memorySavedLabel,memorySourceEventLine,memorySyncConflictCountLabel,memoryVersionLine,nativeSessionObservation,nodeName,openBackgroundWorkLabel,remoteMemoryConflictLabel,schedulerStatus,sessionConfigCarryoverCopy,shownState,taskLabel } from "@vibeface/client/workspace/labels.ts"
 import { memoryBase,memoryResultLabel,memorySaved,memorySyncConflictLabel,type MemoryControls } from "@vibeface/client/workspace/memory.ts"
 import { answerText,heldApproval } from "@vibeface/client/workspace/questions.ts"
 import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
@@ -226,13 +226,13 @@ function AgentContinuity({ data, nodes, connected, memory }: { data: Conversatio
 function ContextDetails({ context }: { context: ContextProjection }) {
   return <Details label={contextCopy.roundDetails}>
     <p>会话代次 {context.session_generation} · {contextStages[context.stage].label} · {providerLabel(context.provider)}</p>
-    {context.invalidation_reason ? <p>{contextInvalidation(context.invalidation_reason)}，本代次使用新的上下文。</p> : null}
+    {context.invalidation_reason ? <p>{contextGenerationInvalidated(context.invalidation_reason)}</p> : null}
     <p>{sessionConfigCarryoverCopy(Boolean(context.session_status?.pending_generation))}</p>
     <p>以下为本轮编译时因预算省略的数量。省略内容仍保存在共享记录，可按需读取。</p>
     <ul className="grid grid-cols-2 gap-x-3 gap-y-1">{Object.entries(context.coverage).map(([key, count]) => typeof count === 'number' ? <li key={key}>{contextCoverageLabels[key] ?? contextCopy.otherContent} · {count}</li> : null)}{Object.entries(context.coverage.bot_indexes_omitted).map(([key, count]) => <li key={`index:${key}`}>{contextIndexLabels[key] ?? contextCopy.otherIndex} · {count}</li>)}</ul>
-    <p className="text-sm">稳定内容 {context.stable_bytes} 字节 · 本轮内容 {context.dynamic_bytes} 字节</p>
-    <p className="break-all font-mono text-sm">稳定指纹 {context.stable_fingerprint}</p>
-    <p className="break-all font-mono text-sm">本轮指纹 {context.dynamic_fingerprint}</p>
+    <p className="text-sm">{contextBytesLine(context.stable_bytes, context.dynamic_bytes)}</p>
+    <p className="break-all font-mono text-sm">{contextStableFingerprintLine(context.stable_fingerprint)}</p>
+    <p className="break-all font-mono text-sm">{contextDynamicFingerprintLine(context.dynamic_fingerprint)}</p>
   </Details>
 }
 
@@ -316,7 +316,7 @@ function ContextStat({ label, value }: { label: string; value: number }) {
 
 function roleName(role: string) {
   if (role === "user") return "你"
-  if (role === "bot") return "另一个 Bot"
+  if (role === "bot") return unnamedBot
   return "Bot"
 }
 

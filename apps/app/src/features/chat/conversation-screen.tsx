@@ -13,7 +13,7 @@ import { ChatSkeleton,ConnectionNotice,useCreateBot } from '@/features/workspace
 import { terms } from '@/lib/glossary'
 import { webPlatform } from '@/lib/platform'
 import { Link,useNavigate,useRouterState } from '@tanstack/react-router'
-import { awaitsDevice,botCanSend,botReach,botReachCopy,canRetryJob,canSend,composerHint,inputIntentLabel,promptIntent,reachDevice,replyUnsettled,runtimeLabel,starterExamples } from '@vibeface/client/chat/protocol.ts'
+import { awaitsDevice,botCanSend,botReach,botReachCopy,canRetryJob,canSend,composerHint,inputIntentLabel,promptIntent,reachDevice,replyUnsettled,runtimeLabel,starterExamples,unnamedBot } from '@vibeface/client/chat/protocol.ts'
 import { useNotificationRecord } from '@vibeface/client/chat/use-notification-record.ts'
 import { useHistoryLocation } from '@vibeface/client/chat/use-history-location.ts'
 import { chatTimeline,firstUnread,heldMessages,mergedOutcomes,streamReplaced,unrepliedFailures } from '@vibeface/client/chat/timeline.ts'
@@ -144,7 +144,7 @@ export function ConversationScreen({ missing = false, active }: { missing?: bool
     const task = byId.get(work.work_id)
     return Boolean(task && taskActive(task.state) && !task.stale && !task.away)
   } })
-  const sentRow = (item: SentBotMessage) => <SentToBot key={item.message_id} sent={item} to={workspace.bots.find((bot) => bot.conversation_id === item.to) ?? { name: '另一个 Bot' }} />
+  const sentRow = (item: SentBotMessage) => <SentToBot key={item.message_id} sent={item} to={workspace.bots.find((bot) => bot.conversation_id === item.to) ?? { name: unnamedBot }} />
   const runs: RunGroup[] = grouped.runs.map((run) => {
     const runTasks = run.works.flatMap((work) => byId.get(work.work_id) ?? [])
     // A question still waiting is answered in the chat, so here it is one line leading there; a settled one shows its result.

@@ -4,7 +4,7 @@ import type { SessionScope } from './types.ts'
 import test from "node:test"
 import { parseChanged } from "../lib/progress.ts"
 import { parsePrincipal, text } from "../lib/node.ts"
-import { activityCopy, activityTriggerLabel, attachmentCountLabel, collaborationCopy, composerAttachLabel, composerCopy, confirmText, contextCopy, contextStageMissing, conversationCopy, followUp, followUpActionCopy, followUpCopy, followUpRequest, memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memoryPreferenceCopy, memorySavedLabel, memorySourceEventLine, memorySyncConflictCountLabel, memoryVersionLine, openBackgroundWorkLabel, ownerAwayTitle, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, remoteMemoryConflictLabel, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, unreadCountLabel, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel } from "./labels.ts"
+import { activityCopy, activityTriggerLabel, attachmentCountLabel, collaborationCopy, composerAttachLabel, composerCopy, confirmText, contextBytesLine, contextCopy, contextDynamicFingerprintLine, contextGenerationInvalidated, contextStableFingerprintLine, contextStageMissing, conversationCopy, followUp, followUpActionCopy, followUpCopy, followUpRequest, memoryConflictCountLabel, memoryConflictEpochLine, memoryConflictRecordLine, memoryConflictRevisionLine, memoryContinueFromCurrent, memoryControlCopy, memoryEntryMetaLine, memoryMissingCopy, memoryPreferenceCopy, memorySavedLabel, memorySourceEventLine, memorySyncConflictCountLabel, memoryVersionLine, openBackgroundWorkLabel, ownerAwayTitle, queueMainTextCopy, queueMainTextPlaceholder, queueMainTextRefusal, recentRecordsNotice, remoteMemoryConflictLabel, reportProblemCopy, sessionConfigCarryoverCopy, taskAgent, unreadCountLabel, workComposerCopy, workCopy, workFollowUpActionLabel, workStopLabel } from "./labels.ts"
 import { botReadiness, confirmReason, parseConversation, parseNodes, parseNotifications, parseOpenWorks, parseQuestions, parseRecords, parseScopeContext, parseWorkDetail, parseWorkspaceHistory, parseWorkspaceState, workChecks } from "./model.ts"
 import { answerBody } from './questions.ts'
 import { answeredLimit, knownWorksLimit, mergeConversation, mergeWorkspaceState, pruneAnswered, pruneDismissedQuestions, pruneSettledAnswered, recordAnswered, rememberBounded, workspaceStateLimits } from "./records.ts"
@@ -638,6 +638,10 @@ test('session carryover and memory conflict copy stay canonical', () => {
   assert.equal(contextCopy.waitingAnswer, '等待回答')
   assert.equal(contextCopy.statusUnknown, '当前状态未知')
   assert.notEqual(contextCopy.statusUnknown, workCopy.unknownRecent)
+  assert.equal(contextGenerationInvalidated('provider_changed'), 'AI 产品已切换，本代次使用新的上下文。')
+  assert.equal(contextBytesLine(12, 34), '稳定内容 12 字节 · 本轮内容 34 字节')
+  assert.equal(contextStableFingerprintLine('abc'), '稳定指纹 abc')
+  assert.equal(contextDynamicFingerprintLine('def'), '本轮指纹 def')
 })
 
 

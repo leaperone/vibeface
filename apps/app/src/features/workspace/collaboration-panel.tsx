@@ -6,6 +6,7 @@ import { Message } from "@/features/chat/elements/message"
 import { providerIcons } from "@/features/devices/ai-settings"
 import { cn } from "@/lib/utils"
 import { Link } from "@tanstack/react-router"
+import { unnamedBot } from "@vibeface/client/chat/protocol.ts"
 import { providerNames } from "@vibeface/client/lib/node.ts"
 import { useWorkspace } from "@vibeface/client/workspace/context.tsx"
 import { collaborationCopy,externalSessionLabels,externalSessionStatus,nodeName,schedulerStatus } from "@vibeface/client/workspace/labels.ts"
@@ -172,7 +173,7 @@ function CollaborationMessages({ data, botNames }: { data: ConversationPayload; 
       })}
       {sent.map((message) => {
         const target = botNames.get(message.to)
-        return <SentMessage key={`sent:${message.message_id}`} sent={message} botName={target?.name ?? "另一个 Bot"} botId={target?.bot_id} />
+        return <SentMessage key={`sent:${message.message_id}`} sent={message} botName={target?.name ?? unnamedBot} botId={target?.bot_id} />
       })}
     </div>
     <p className="px-1 text-sm text-secondary">协作消息与任务分别记录，执行情况在任务详情中查看。</p>

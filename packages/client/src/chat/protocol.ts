@@ -197,9 +197,11 @@ export const quoteLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 export const quoteMissing = '原消息不在已加载的记录里'
 /** Copy the network-held message id from the message menu. */
 export const copyMessageId = '复制消息 ID'
+/** Fallback name when another bot has no recorded name. Do not merge into `speakerName` for user rows that keep `sender?.name`. */
+export const unnamedBot = '另一个 Bot'
 /** Who a quote names: this person, another bot, or the conversation's bot. */
 export function speakerName(role: string | undefined, sender: TranscriptMessage['sender'] | undefined, botName: string | undefined) {
-  return role === 'user' ? '你' : role === 'bot' ? sender?.name ?? '另一个 Bot' : botName ?? 'Bot'
+  return role === 'user' ? '你' : role === 'bot' ? sender?.name ?? unnamedBot : botName ?? 'Bot'
 }
 /** Quote bar a11y: the message being quoted, the same on web and the phone. */
 export function quoteBarLabel(who: string): string {

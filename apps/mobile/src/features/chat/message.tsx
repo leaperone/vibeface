@@ -1,5 +1,5 @@
 import { Bot, CirclePause, CircleQuestionMark, CircleX, Clock, Merge, RotateCcw } from 'lucide-react-native'
-import { deliveryMark, replyStatusLabel } from '@vibeface/client/chat/protocol.ts'
+import { deliveryMark, replyStatusLabel, speakerName } from '@vibeface/client/chat/protocol.ts'
 import { deliveryUnknownMark, streamingFallbackLabel } from '@vibeface/client/workspace/labels.ts'
 import { memo, useState, type ReactNode } from 'react'
 import { Pressable, View } from 'react-native'
@@ -85,7 +85,7 @@ export const Message = memo(function Message({ message, bot, time: shown, took, 
     <MessageActionsButton choose={choose} />
     <View className="flex-row items-center gap-1.5">
       <Icon as={Bot} className="text-muted" />
-      <Text numberOfLines={1} className="shrink text-sm text-muted">{message.sender?.name ?? '另一个 Bot'}</Text>
+      <Text numberOfLines={1} className="shrink text-sm text-muted">{speakerName('bot', message.sender, undefined)}</Text>
     </View>
     <MessageBubble>
       {quoted}

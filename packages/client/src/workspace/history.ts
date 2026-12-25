@@ -181,6 +181,12 @@ export function mergeConversationSnapshot(shown: ConversationPayload | null, inc
 export const historyLabels: Record<HistorySection, string> = { messages: '聊天消息', works: '工作', changes: '设置变更', questions: '问题', sessions: '接手会话', jobs: '回复状态', scope_jobs: '任务状态', checks: '待确认记录', deliveries: '送达记录', unanswered: '未回复消息', owner_jobs: '负责设备的回复状态', owner_scope_jobs: '负责设备的任务状态', owner_memory_conflicts: '负责设备的记忆冲突', skills: '技能', schedules: '定时任务', memory: '记忆', memory_conflicts: '记忆冲突', memory_sync_conflicts: '记忆同步冲突', overwritten: '被覆盖的设置' }
 /** Accessibility name for the unread-history control cluster. */
 export const historyUnreadSectionsLabel = '尚未读取的记录'
+export function cancelHistoryLabel(section: HistorySection): string {
+  return `取消读取${historyLabels[section]}`
+}
+export function loadMoreHistoryLabel(section: HistorySection): string {
+  return `读取更多${historyLabels[section]}`
+}
 
 /** User cancellation and a new visit invalidate all results from an older request. */
 export class HistoryRequests {
