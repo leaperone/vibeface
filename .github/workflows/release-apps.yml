@@ -4,6 +4,7 @@ on:
   workflow_call:
     inputs:
       publish: {type: boolean, default: false}
+      android_signed: {type: boolean, default: false}
       version:
         required: true
         type: string
@@ -69,7 +70,7 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/build-mobile-gradle.sh" :lan-browser:testDebugUnitTest --tests one.leaper.vibeface.lanbrowser.DiscoveryLifetimeTest --build-cache
           bash "$GITHUB_WORKSPACE/scripts/build-mobile-gradle.sh" assembleRelease --build-cache -PreactNativeArchitectures=arm64-v8a,x86_64
       - name: Sign and verify the release APK
-        if: inputs.publish
+        if: inputs.publish && inputs.android_signed
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -82,8 +83,9 @@ jobs:
       - name: Package APK and checksum
         env:
           PUBLISH: ${{ inputs.publish }}
+          ANDROID_SIGNED: ${{ inputs.android_signed }}
         run: |
-          if [[ "$PUBLISH" == false ]]; then
+          if [[ "$PUBLISH" == false || "$ANDROID_SIGNED" == false ]]; then
             mkdir -p .artifacts/android
             cp apps/mobile/android/app/build/outputs/apk/release/app-release.apk ".artifacts/android/vibeface-${VERSION#v}-android.apk"
           fi
