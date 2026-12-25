@@ -80,6 +80,7 @@
 | leftover appearance/DAG/AI/channel copy | 共享外观主题、DAG 依赖行、AI 未安装折叠、协作静音、频道入口、恢复密码字段 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover AI field/change/triage/setup copy | 共享 AI 字段、变更卡片标签、分诊发送计数、去添加/去设置 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 | leftover work/queue/folder copy | 共享工作详情子代理与步骤、稍后输入上移下移、空项目选项、流式回复无障碍与送达未确认徽章 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
+| leftover memory editor / setup-on-manager copy | 共享记忆编辑取消、字段、查明回执、版本行，以及新建 Bot 在管理设备上设置 | 不适用：TS 客户端内部重构；桌面 GPUI 文案不抽 TS↔Rust 层 |
 
 ### 不适用
 

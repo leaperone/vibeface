@@ -314,7 +314,7 @@ export function RecoveryControls({ only }: { only?: 'restore' | 'passphrase' }) 
         <div className="flex flex-wrap justify-end gap-2"><Button type="submit" aria-busy={busy || undefined}><BusyIcon busy={busy} />下一步</Button></div>
       </fieldset></form>
     </>) : null
-  const passphraseForm = open === 'passphrase' ? frame(KeyRound, '换恢复密码', <>
+  const passphraseForm = open === 'passphrase' ? frame(KeyRound, recoveryCopy.rotate, <>
       <p className="text-sm text-secondary">{recoveryCopy.replaceHint}</p>
       {/* A failed try keeps what was typed; a change to any field takes the old error away. */}
       <form className="grid gap-4" noValidate onChange={() => { clear(); setMismatch(false) }} onSubmit={(event) => {

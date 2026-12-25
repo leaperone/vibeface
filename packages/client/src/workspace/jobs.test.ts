@@ -5,13 +5,13 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mergeOwnerJobs, parseHistoryPage } from './model.ts'
 import { inJobGroup, jobGroups, isJobState } from './types.ts'
-import { addDeviceCopy, appearanceCopy, deviceCopy, joinCopy, nodeJoinCopy, passwordCopy, recoveryCopy, waitingCopy } from '../identity/copy.ts'
+import { addDeviceCopy, appearanceCopy, deviceCopy, joinCopy, nodeJoinCopy, passwordCopy, recoveryCopy, setUpOnManager, waitingCopy } from '../identity/copy.ts'
 import { avatarPickerCopy } from '../avatar/pick.ts'
 import { connectionCapsuleLabels } from '../lib/link.ts'
 import { contactCopy } from '../chat/contact.ts'
 import { transferCopy } from '../delivery/model.ts'
 import { botCopy, changeCopy, folderLabels } from './bot-settings.ts'
-import { activityCopy, channelCopy, collaborationCopy, contextCopy, conversationCopy, deliveryUnknownMark, memoryControlCopy, reportProblemCopy, streamingFallbackLabel, summaryStepLabels, workCopy, workStopLabel } from './labels.ts'
+import { activityCopy, channelCopy, collaborationCopy, contextCopy, conversationCopy, deliveryUnknownMark, memoryControlCopy, memoryPreferenceCopy, memorySourceEventLine, memoryVersionLine, reportProblemCopy, streamingFallbackLabel, summaryStepLabels, workCopy, workStopLabel } from './labels.ts'
 import { nodeConnectionCopy } from './node-diagnostics.ts'
 import { questionCardCopy } from './questions.ts'
 
@@ -240,6 +240,14 @@ test('AI endpoint leftover copy stays on deviceCopy.ai', () => {
   assert.notEqual(memoryControlCopy.add, memoryControlCopy.edit)
   assert.equal(memoryControlCopy.delete, '删除记忆')
   assert.notEqual(memoryControlCopy.delete, memoryControlCopy.confirmDelete)
+  assert.equal(memoryControlCopy.cancel, '取消编辑')
+  assert.equal(memoryControlCopy.field, '记忆内容')
+  assert.equal(memoryControlCopy.draftKept, '草稿已保留，重试会先查明原操作结果。')
+  assert.notEqual(memoryControlCopy.draftKept, memoryPreferenceCopy.draftKept)
+  assert.equal(setUpOnManager([]), '在管理设备上设置')
+  assert.equal(setUpOnManager(['客厅电脑']), '在管理设备「客厅电脑」上设置')
+  assert.equal(memoryVersionLine({ epoch: 1, control_revision: 2, revision: 'abc' }), '数据版本 1 · 维护版本 2 · abc')
+  assert.equal(memorySourceEventLine('hash'), '来源事件 hash')
   assert.equal(joinCopy.restart, '重新开始')
   assert.equal(waitingCopy.revokeNamed('办公'), '撤销 办公')
   assert.equal(waitingCopy.revokeNamed(''), '撤销 授权码')
@@ -522,6 +530,11 @@ test('workspace screens use shared DAG, question-focus, triage, schedule and fee
     { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/app/src/features/workspace/bot-panel.tsx', 'apps/mobile/app/new-bot.tsx', 'apps/mobile/app/b/[botId]/about.tsx'], rule: 'empty project copy comes from folderLabels.none', pattern: /label: ['"]不选['"]|label: ["']不选["']|: ["']不选["']/ },
     { files: ['apps/app/src/features/chat/elements/message.tsx', 'apps/mobile/src/features/chat/message.tsx'], rule: 'streaming fallback comes from streamingFallbackLabel', pattern: /aria-label=["']正在回复["']|: ['"]正在回复['"]/ },
     { files: ['apps/app/src/features/chat/elements/message.tsx', 'apps/mobile/src/features/chat/message.tsx'], rule: 'unknown delivery mark comes from deliveryUnknownMark', pattern: />未确认</ },
+    { files: ['apps/app/src/features/workspace/bot-form.tsx', 'apps/mobile/app/new-bot.tsx'], rule: 'setup-on-manager copy comes from setUpOnManager', pattern: /['"]在管理设备上设置['"]/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory cancel copy comes from memoryControlCopy.cancel', pattern: />取消编辑<|>记忆内容<|['"]记忆内容['"]|['"]取消编辑['"]/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory draft-kept copy comes from memoryControlCopy.draftKept', pattern: /草稿已保留，重试会先查明原操作结果/ },
+    { files: ['apps/app/src/features/workspace/context-panel.tsx', 'apps/mobile/src/features/chat/memory-summary.tsx'], rule: 'memory version line comes from memoryVersionLine', pattern: /数据版本 \$\{entry\.metadata\.epoch\}|来源事件 \$\{entry\.metadata\.source_event_hash\}/ },
+    { files: ['apps/app/src/features/identity/recovery-controls.tsx', 'apps/mobile/app/_layout.tsx'], rule: 'recovery rotate title comes from recoveryCopy.rotate', pattern: /['"]换恢复密码['"]/ },
   ]
   const offenders = canonical.flatMap(({ files, rule, pattern }) =>
     files.filter((path) => pattern.test(readFileSync(join(root, path), 'utf8'))).map((path) => `${path}: ${rule}`))

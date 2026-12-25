@@ -5,7 +5,7 @@ import { useState } from 'react'
 import { Pressable, View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { deviceCopy } from '@vibeface/client/identity/copy.ts'
+import { deviceCopy, setUpOnManager } from '@vibeface/client/identity/copy.ts'
 import { botCopy, folderLabels, folderSetup, pendingBotCopy, projectChoices, projectKey } from '@vibeface/client/workspace/bot-settings.ts'
 import { nodeName } from '@vibeface/client/workspace/labels.ts'
 import { projectName } from '@vibeface/client/workspace/questions.ts'
@@ -80,7 +80,7 @@ export default function NewBot() {
         {/* This phone edits only the AI settings of the device it connects through. */}
         {pending || !setup ? null : setup.device === here ? <Link href={{ pathname: '/ai', params: { sheet: '1' } }} asChild><Pressable accessibilityRole="link" className="min-h-11 flex-row items-center gap-0.5">
           <Text className="text-sm font-medium">{setup.add ? botCopy.goAdd : botCopy.goSetup}</Text><Icon as={ChevronRight} className="size-3.5" />
-        </Pressable></Link> : setup.device ? null : <Text className="text-sm text-muted">在管理设备上设置</Text>}
+        </Pressable></Link> : setup.device ? null : <Text className="text-sm text-muted">{setUpOnManager(shared.members.filter((member) => member.admin).map((member) => member.name))}</Text>}
       </View>}
     </View>
     <ErrorText error={error} />

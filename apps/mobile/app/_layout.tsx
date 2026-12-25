@@ -128,7 +128,7 @@ function Screens() {
             <Stack.Screen name="transfers" options={{ title: '文件传输' }} />
             <Stack.Screen name="device/[deviceId]" options={{ title: '' }} />
             <Stack.Screen name="add-device" options={{ title: '添加设备', presentation: 'modal', headerLeft: () => <Close /> }} />
-            <Stack.Screen name="recovery" options={{ title: '换恢复密码' }} />
+            <Stack.Screen name="recovery" options={{ title: recoveryCopy.rotate }} />
             <Stack.Screen name="switch-network" options={{ headerShown: false, presentation: 'formSheet', sheetAllowedDetents: 'fitToContents', sheetGrabberVisible: true }} />
           </Stack.Protected>
         </Stack>
