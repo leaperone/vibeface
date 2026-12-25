@@ -6,9 +6,10 @@ import { Bot, CalendarClock, CircleHelp, Laptop, ListChecks, MessagesSquare, Sen
 import { useCallback, useRef, useState, type ReactNode } from 'react'
 import { View } from 'react-native'
 import { KeyboardAwareScrollView } from 'react-native-keyboard-controller'
+import { unnamedBot } from '@vibeface/client/chat/protocol.ts'
 import { messageOf, providerNames } from '@vibeface/client/lib/node.ts'
 import { botCopy, formatWhen, scheduleFrequency, scheduleNextRunSuffix } from '@vibeface/client/workspace/bot-settings.ts'
-import { collaborationCopy, contextCopy, contextCoverageLabels, contextIndexLabels, contextInvalidation, contextStageMissing, contextStages, memoryConflictLabel, memoryConflictRecordLine, externalSessionLabels, externalSessionStatus, nativeSessionObservation, nodeName, openBackgroundWorkLabel, queueHoldLabels, recentRecordsNotice, remoteMemoryConflictLabel, schedulerStatus, sessionConfigCarryoverCopy, shownState, staleTaskLabel, taskLabel, taskStale } from '@vibeface/client/workspace/labels.ts'
+import { collaborationCopy, contextBytesLine, contextCopy, contextCoverageLabels, contextDynamicFingerprintLine, contextGenerationInvalidated, contextIndexLabels, contextStableFingerprintLine, contextStageMissing, contextStages, memoryConflictLabel, memoryConflictRecordLine, externalSessionLabels, externalSessionStatus, nativeSessionObservation, nodeName, openBackgroundWorkLabel, queueHoldLabels, recentRecordsNotice, remoteMemoryConflictLabel, schedulerStatus, sessionConfigCarryoverCopy, shownState, staleTaskLabel, taskLabel, taskStale } from '@vibeface/client/workspace/labels.ts'
 import { steeringSupplementReceiptLine } from '@vibeface/client/workspace/presentation.ts'
 import { awaitsAnswer } from '@vibeface/client/workspace/questions.ts'
 import type { BotRecord, ConversationPayload, ManagerJob } from '@vibeface/client/workspace/types.ts'
@@ -91,13 +92,13 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
       <SettingsRow icon={ListChecks} label="共享事实已保存" description="聊天和工作来自共享记录，AI 会话缓存不替代聊天记录。" />
       {context ? <Fold label={contextCopy.roundDetails}>
         <Text>会话代次 {context.session_generation} · {providerNames[context.provider]} · {contextStages[context.stage].label}</Text>
-        {context.invalidation_reason ? <Text>{contextInvalidation(context.invalidation_reason)}，本代次使用新的上下文。</Text> : null}
+        {context.invalidation_reason ? <Text>{contextGenerationInvalidated(context.invalidation_reason)}</Text> : null}
         <Text>{sessionConfigCarryoverCopy(Boolean(context.session_status?.pending_generation))}</Text>
         <Text className="text-sm text-muted">本轮编译时因预算省略的数量。内容仍在共享记录，可按需读取。</Text>
         {Object.entries(context.coverage).map(([key, count]) => typeof count === 'number' ? <Text key={key} className="text-sm">{contextCoverageLabels[key] ?? contextCopy.otherContent} · {count}</Text> : null)}
         {Object.entries(context.coverage.bot_indexes_omitted).map(([key, count]) => <Text key={`index:${key}`} className="text-sm">{contextIndexLabels[key] ?? contextCopy.otherIndex} · {count}</Text>)}
-        <Text className="text-sm">稳定内容 {context.stable_bytes} 字节 · 本轮内容 {context.dynamic_bytes} 字节</Text>
-        <Text selectable className="font-mono text-sm">稳定指纹 {context.stable_fingerprint}</Text><Text selectable className="font-mono text-sm">本轮指纹 {context.dynamic_fingerprint}</Text>
+        <Text className="text-sm">{contextBytesLine(context.stable_bytes, context.dynamic_bytes)}</Text>
+        <Text selectable className="font-mono text-sm">{contextStableFingerprintLine(context.stable_fingerprint)}</Text><Text selectable className="font-mono text-sm">{contextDynamicFingerprintLine(context.dynamic_fingerprint)}</Text>
       </Fold> : null}
     </SettingsGroup>
     <SettingsGroup title="共享摘要"><View className="gap-2 p-4"><Text nativeID="bot-history-search" className="text-sm">{contextCopy.searchLoadedHistory}</Text><Input accessibilityLabel={contextCopy.searchLoadedHistory} accessibilityLabelledBy="bot-history-search" value={historyQuery} onChangeText={setHistoryQuery} placeholder={contextCopy.searchPlaceholder} /><Text className="text-sm text-muted">{contextCopy.loadedMainMessages(bot.name, data.messages.length)}</Text></View>
@@ -138,9 +139,9 @@ function ContextRecords({ bot, data, shared }: { bot: BotRecord; data: Conversat
       {incoming.map((message) => {
         const sender = message.sender
         const target = sender && botNames.get(sender.conversation_id)
-        return <MessageRecord key={`received:${message.message_id}`} icon={MessagesSquare} label={`收到 ${sender?.name ?? '另一个 Bot'} 的消息`} text={message.text} time={message.created_at_ms} bot={target} />
+        return <MessageRecord key={`received:${message.message_id}`} icon={MessagesSquare} label={`收到 ${sender?.name ?? unnamedBot} 的消息`} text={message.text} time={message.created_at_ms} bot={target} />
       })}
-      {data.sent.map((message) => <MessageRecord key={`sent:${message.message_id}`} icon={Send} label={`发给 ${botNames.get(message.to)?.name ?? '另一个 Bot'}`} text={message.text} time={message.created_at_ms} bot={botNames.get(message.to)} sent />)}
+      {data.sent.map((message) => <MessageRecord key={`sent:${message.message_id}`} icon={Send} label={`发给 ${botNames.get(message.to)?.name ?? unnamedBot}`} text={message.text} time={message.created_at_ms} bot={botNames.get(message.to)} sent />)}
       {data.sent_coverage.omitted ? <Text className="px-4 py-2 text-sm text-muted">{collaborationCopy.otherBotOmitted(data.sent_coverage.omitted)}</Text> : null}
       {!incoming.length && !data.sent.length ? <SettingsRow icon={MessagesSquare} label="当前记录没有 Bot 协作消息" /> : null}
     </SettingsGroup>
