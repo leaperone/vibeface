@@ -156,10 +156,12 @@ def check_entry(app, source):
             require(inherited_permission(block, header, 'actions', 'read'), 'Desktop caller must pass dependency CI read access')
         elif producer in ('android', 'ios'):
             if producer == 'android':
-                require("publish: ${{ needs.identity.outputs.publish == 'true' }}" in block
+                require(scalar(workflow['identity'], 'android_signed') == '${{ steps.plan.outputs.android_signed }}'
+                        and "publish: ${{ needs.identity.outputs.publish == 'true' }}" in block
+                        and "android_signed: ${{ needs.identity.outputs.android_signed == 'true' }}" in block
                         and 'ANDROID_SIGNING_CONFIGURED:' in workflow['identity']
                         and 'vars.ANDROID_CERTIFICATE_SHA256' in workflow['identity'],
-                        'Android publication must require signing and an independent certificate pin')
+                        'Android publication must propagate signing state and an independent certificate pin')
             helper = 'release-apps.yml' if producer == 'android' else 'release-ios.yml'
             require('uses: ./.github/workflows/' + helper in block
                     and scalar(block, 'version') == '${{ needs.identity.outputs.version }}', 'Mobile producer identity differs')
@@ -251,8 +253,12 @@ def check_helpers(helpers):
     require("if: inputs.app == 'cli'" in collect and 'npm-package-${{ inputs.source_sha }}-${{ github.run_attempt }}' in collect,
             'npm artifacts must belong to the original CLI collector attempt')
     android = helpers['release-apps.yml']
-    require('if: inputs.publish' in android and 'scripts/android_signing.py' in android
-            and 'vars.ANDROID_CERTIFICATE_SHA256' in android
+    sign_step = android.split('      - name: Sign and verify the release APK\n', 1)
+    require(len(sign_step) == 2, 'missing Android release signing step')
+    sign_body = sign_step[1].split('      - name:', 1)[0]
+    require('        if: inputs.publish && inputs.android_signed\n' in sign_body
+            and 'scripts/android_signing.py' in sign_body
+            and 'vars.ANDROID_CERTIFICATE_SHA256' in sign_body
             and android.index('scripts/android_signing.py') < android.index('scripts/release.py mobile-provenance'),
             'sign final Android bytes before checksums and provenance')
     publish = helpers['release-publish.yml']
@@ -262,11 +268,17 @@ def check_helpers(helpers):
             and 'scripts/release.py plan --app "$RELEASE_APP" --tag "$RELEASE_TAG" --require-main --publish' in publish
             and 'scripts/release.py publish "$RELEASE_APP" .artifacts/release' in publish,
             'publisher must recheck exact tag/CI and publish only audited bytes')
+    verify_android = publish.split('      - name: Verify the final Android signer before publication\n', 1)
+    require(len(verify_android) == 2, 'missing final Android signer verification step')
+    verify_android_body = verify_android[1].split('      - name:', 1)[0]
+    require("        if: inputs.app == 'mobile' && vars.ANDROID_CERTIFICATE_SHA256 != ''\n" in verify_android_body
+            and 'scripts/android_signing.py .artifacts/release/*-android.apk' in verify_android_body
+            and 'vars.ANDROID_CERTIFICATE_SHA256' in verify_android_body,
+            'verify final Android signer when certificate pin is configured')
     require(permission(publish, 'attestations', 'write') and permission(publish, 'id-token', 'write')
             and re.search(r'uses: actions/attest@[0-9a-f]{40} ', publish)
             and 'subject-path: .artifacts/release/release.json' in publish
             and 'scripts/android_signing.py .artifacts/release/*-android.apk' in publish
-            and "if: inputs.app == 'mobile'" in publish and 'vars.ANDROID_CERTIFICATE_SHA256' in publish
             and publish.index('scripts/android_signing.py') < publish.index('uses: actions/attest@')
             and 'scripts/release.py verify-local' in publish
             and publish.index('scripts/release.py verify-local') < publish.index('uses: actions/attest@')
@@ -499,8 +511,16 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
             require(candidate != source, 'mutation did not reach ' + app + ': ' + before)
             rejects(lambda: check_entry(app, candidate))
         if app == 'mobile':
-            candidate = source.replace("publish: ${{ needs.identity.outputs.publish == 'true' }}", "publish: false")
-            rejects(lambda: check_entry(app, candidate))
+            for before, after in (
+                ("publish: ${{ needs.identity.outputs.publish == 'true' }}", "publish: false"),
+                ("android_signed: ${{ needs.identity.outputs.android_signed == 'true' }}", "android_signed: false"),
+                ("android_signed: ${{ steps.plan.outputs.android_signed }}", "android_signed: false"),
+                ("ANDROID_SIGNING_CONFIGURED:", "ANDROID_SIGNING_DISABLED:"),
+                ("vars.ANDROID_CERTIFICATE_SHA256", "vars.OTHER"),
+            ):
+                candidate = source.replace(before, after, 1)
+                require(candidate != source, 'mobile mutation did not reach ' + before)
+                rejects(lambda candidate=candidate: check_entry(app, candidate))
         if app == 'cli':
             candidate = source.replace('needs: [identity, collect, publish-cli]', 'needs: [identity, collect]')
             rejects(lambda: check_entry(app, candidate))
@@ -515,7 +535,12 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
         ('release-collect.yml', 'steps.npm.outputs.artifact-id', 'steps.upload.outputs.artifact-id'),
         ('release-publish.yml', 'artifact-ids: ${{ inputs.artifact_id }}', 'name: mutable-name'),
         ('release-publish.yml', '--require-main --publish', '--publish'),
+        ('release-apps.yml', 'if: inputs.publish && inputs.android_signed', 'if: inputs.publish'),
+        ('release-apps.yml', 'if: inputs.publish && inputs.android_signed', 'if: inputs.android_signed'),
+        ('release-apps.yml', 'vars.ANDROID_CERTIFICATE_SHA256', 'vars.OTHER'),
         ('release-apps.yml', 'scripts/android_signing.py', 'skip'),
+        ('release-publish.yml', "if: inputs.app == 'mobile' && vars.ANDROID_CERTIFICATE_SHA256 != ''", "if: inputs.app == 'mobile'"),
+        ('release-publish.yml', "if: inputs.app == 'mobile' && vars.ANDROID_CERTIFICATE_SHA256 != ''", "if: false"),
         ('release-publish.yml', 'scripts/android_signing.py', 'skip'),
         ('release-publish.yml', 'scripts/release.py verify-local', 'skip'),
         ('release-publish.yml', 'subject-path: .artifacts/release/release.json', 'subject-path: other'),

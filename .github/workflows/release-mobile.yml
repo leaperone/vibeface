@@ -24,6 +24,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       source_sha: ${{ steps.plan.outputs.source_commit }}
       publish: ${{ steps.plan.outputs.publish }}
+      android_signed: ${{ steps.plan.outputs.android_signed }}
       runtime_tag: ${{ steps.plan.outputs.runtime_tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -44,6 +45,7 @@ jobs:
     uses: ./.github/workflows/release-apps.yml
     with:
       publish: ${{ needs.identity.outputs.publish == 'true' }}
+      android_signed: ${{ needs.identity.outputs.android_signed == 'true' }}
       source_sha: ${{ needs.identity.outputs.source_sha }}
       version: ${{ needs.identity.outputs.version }}
     secrets: inherit

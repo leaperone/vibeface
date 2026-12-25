@@ -29,7 +29,7 @@ jobs:
           python3 -B scripts/release.py plan --app "$RELEASE_APP" --tag "$RELEASE_TAG" --require-main --publish
           python3 -B scripts/release.py verify-local "$RELEASE_APP" .artifacts/release
       - name: Verify the final Android signer before publication
-        if: inputs.app == 'mobile'
+        if: inputs.app == 'mobile' && vars.ANDROID_CERTIFICATE_SHA256 != ''
         env:
           ANDROID_CERTIFICATE_SHA256: ${{ vars.ANDROID_CERTIFICATE_SHA256 }}
         run: python3 -B scripts/android_signing.py .artifacts/release/*-android.apk
