@@ -2501,7 +2501,11 @@ impl Runtime {
     }
 
     /// The `wait_work` answer: the agent, and for a Codex thread the App Server that has it.
-    pub(super) async fn ready(&self, network: &str, args: &Value) -> vibeface_control::agent::Ready {
+    pub(super) async fn ready(
+        &self,
+        network: &str,
+        args: &Value,
+    ) -> vibeface_control::agent::Ready {
         let agent = self.ready_for(network, args).await;
         let thread_at = match (agent, args["thread"].as_str()) {
             (Some(agent), Some(thread)) if agent.on_app_server() => {

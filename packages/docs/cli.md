@@ -164,3 +164,22 @@ vibeface client node-join-cancel
 先用 `client recover --review --recovery-file PATH` 读取已核验的候选成员。预览不创建替换备份或恢复计划，也不提交恢复。保存的身份操作可通过 `client identity-plan status` 查看、`resume` 续办原请求、`discard` 显式移除尚未发送或已经结清的日志。未知或等待中的请求不能丢弃。身份操作确认成功后自动清理已应用的日志，保留恢复备份。
 
 创建一次性决定令牌时，`client write create-decision-token` 必须指定 `--secret-output FILE`。普通 JSON 结果只包含操作状态与文件路径，令牌保存到私密文件。
+
+## 接入外部 MCP 客户端
+
+`vibeface mcp`（默认等同于 `vibeface mcp serve`）运行基于 stdio 的 JSON-RPC 2.0 MCP 服务，复用客户端身份（支持 `--profile`、`--url`、`--node`），暴露与 Node HTTP `/mcp` 一致的 14 个工具，包括直接多节点派发 `vibeface_dispatch_work`。所有日志仅输出到 stderr。
+
+```sh
+vibeface mcp --profile home
+```
+
+管理本机 Node 的 HTTP `/mcp` 凭证与 OAuth 2.1 一次性审批码：
+
+```sh
+vibeface mcp token list
+vibeface mcp token create --label 'My MCP client' --secret-output /absolute/path/mcp-token.json
+vibeface mcp token revoke <token-id>
+vibeface mcp approve-code
+```
+
+通过管理客户端也可使用 `client read mcp-tokens`、`client write create-mcp-token --secret-output FILE`、`client write revoke-mcp-token` 与 `client write dispatch-work`。令牌明文不会写入数据库或日志。

@@ -2849,7 +2849,7 @@ impl Runtime {
 
     /// Persists the answer before returning. A held request queues private control work,
     /// while an ordinary question keeps its original scheduling target.
-    async fn post_answer(
+    pub(crate) async fn post_answer(
         &self,
         network: &str,
         question: &str,

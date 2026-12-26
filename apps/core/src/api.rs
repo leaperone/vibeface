@@ -1,4 +1,5 @@
 use crate::{identity::local::BootstrapCapability, runtime::Runtime};
+mod mcp;
 mod static_assets;
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -45,10 +46,12 @@ struct App {
     node: Arc<Runtime>,
     sites: Vec<Site>,
     decisions: Arc<DecisionLimit>,
+    oauth: Arc<DecisionLimit>,
     /// The `/api/client` connections each browser address holds, counted on `listen` alone.
     addresses: Option<crate::net::Shares>,
     assets: Option<Arc<StaticAssets>>,
     local: bool,
+    external_mcp: bool,
 }
 
 impl App {
@@ -57,9 +60,11 @@ impl App {
             node,
             sites,
             decisions: Arc::new(DecisionLimit::default()),
+            oauth: Arc::new(DecisionLimit::default()),
             addresses: None,
             assets,
             local: false,
+            external_mcp: false,
         }
     }
 }
@@ -554,12 +559,37 @@ fn browser_router_with_assets(
     }
     let mut routes = Router::new();
     if app.node.config.web_enabled {
+        app.external_mcp = true;
         routes = routes
             .route("/api/info", get(info))
             .fallback(frontend)
             .route("/api/local/setup", post(local_setup))
             .route("/api/client", get(client_gateway))
-            .route("/api/decision", post(decision));
+            .route("/api/decision", post(decision))
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(mcp::protected_resource_metadata),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(mcp::protected_resource_metadata),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(mcp::authorization_server_metadata),
+            )
+            .route("/oauth/register", post(mcp::oauth_register))
+            .route(
+                "/oauth/authorize",
+                get(mcp::oauth_authorize_get).post(mcp::oauth_authorize_post),
+            )
+            .route("/oauth/token", post(mcp::oauth_token))
+            .route(
+                "/mcp",
+                post(mcp::mcp_post)
+                    .get(mcp::mcp_get)
+                    .delete(mcp::mcp_delete),
+            );
         if local {
             routes = routes
                 .route("/api/local/info", get(local_info))
@@ -596,8 +626,22 @@ async fn boundary(State(app): State<App>, request: Request, next: Next) -> Respo
     .await
     .and_then(|()| {
         // Admission comes before maintenance or any discovery and dial work.
-        if request.uri().path() == "/api/decision" && *request.method() == Method::POST {
+        let path = request.uri().path();
+        if path == "/api/decision" && *request.method() == Method::POST {
             app.decisions
+                .enter(
+                    client_ip(
+                        ip,
+                        request.headers(),
+                        &app.node.config.forwarding.trusted_proxies,
+                    ),
+                    crate::clock::now_ms(),
+                )
+                .map(Some)
+        } else if matches!(path, "/oauth/register" | "/oauth/token")
+            && *request.method() == Method::POST
+        {
+            app.oauth
                 .enter(
                     client_ip(
                         ip,
@@ -698,20 +742,39 @@ async fn check_boundary(
     }
     let unsafe_method = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     if unsafe_method {
-        let content_type = one_header(headers, header::CONTENT_TYPE.as_str())
-            .and_then(|value| value.split(';').next())
-            .map(str::trim);
-        if content_type != Some("application/json") {
-            return Err(ApiError(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "application/json required".into(),
-            ));
+        let is_mcp_delete = path == "/mcp" && *method == Method::DELETE;
+        if !is_mcp_delete {
+            let content_type = one_header(headers, header::CONTENT_TYPE.as_str())
+                .and_then(|value| value.split(';').next())
+                .map(str::trim);
+            let allowed_ct = match path {
+                "/oauth/authorize" => content_type == Some("application/x-www-form-urlencoded"),
+                "/oauth/token" => matches!(
+                    content_type,
+                    Some("application/x-www-form-urlencoded" | "application/json")
+                ),
+                _ => content_type == Some("application/json"),
+            };
+            if !allowed_ct {
+                let message = match path {
+                    "/oauth/authorize" => "application/x-www-form-urlencoded required",
+                    "/oauth/token" => {
+                        "application/x-www-form-urlencoded or application/json required"
+                    }
+                    _ => "application/json required",
+                };
+                return Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, message.into()));
+            }
         }
         let is_tool = path == TOOL_PATH
             || path == "/mcp"
             || path == "/api/local/launch"
             || path == "/api/decision";
+        let is_external_mcp = path == "/mcp" && app.external_mcp;
+        let is_oauth_non_browser = matches!(path, "/oauth/register" | "/oauth/token");
         let bearer_call = (is_tool && bearer(headers).is_some())
+            || is_oauth_non_browser
+            || is_external_mcp
             || path == OBSERVATIONS_STATUS
             || path == TRIAGE
             || path == LOG;

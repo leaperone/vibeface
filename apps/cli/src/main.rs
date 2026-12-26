@@ -27,6 +27,7 @@ mod client_lifecycle;
 mod desktop_node;
 mod logs;
 mod manage;
+mod mcp;
 mod service;
 mod terminal;
 mod trace;
@@ -98,6 +99,8 @@ enum Action {
     Client(manage::ClientOptions),
     /// Talk to a Bot in its shared conversation.
     Chat(cli_client::chat::ChatOptions),
+    /// Run the stdio MCP server or manage MCP tokens and OAuth approval codes.
+    Mcp(mcp::McpOptions),
     /// Manage the installed user service.
     Service(crate::service::Service),
     /// Check releases and manage the automatic update policy.
@@ -875,6 +878,7 @@ async fn run_cli() -> Result<()> {
         Some(Action::Relay(options)) => manage::relay(options).await,
         Some(Action::Client(options)) => manage::client(options).await,
         Some(Action::Chat(options)) => cli_client::chat::run(options).await,
+        Some(Action::Mcp(options)) => mcp::run(options).await,
         Some(Action::Tool {
             name,
             json,

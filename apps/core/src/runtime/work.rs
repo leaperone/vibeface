@@ -830,7 +830,7 @@ impl Runtime {
                 DispatchState::Pending => ("pending", None, None),
                 DispatchState::Accepted => ("accepted", None, None),
                 DispatchState::Rejected { reason, failure } => {
-                    ("rejected", Some(reason.clone()), failure.clone())
+                    ("rejected", Some(reason.clone()), *failure)
                 }
                 DispatchState::Unverified { reason } => ("unverified", Some(reason.clone()), None),
             };
@@ -925,9 +925,7 @@ impl Runtime {
                     |work_id, report| {
                         let scope = request.conversation.clone();
                         async move {
-                            let outcome = self
-                                .bind_work(network, &scope, &work_id, report)
-                                .await?;
+                            let outcome = self.bind_work(network, &scope, &work_id, report).await?;
                             Ok(outcome.value)
                         }
                     },

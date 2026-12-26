@@ -168,7 +168,10 @@ impl McpAuthState {
             .lock()
             .map_err(|_| anyhow::anyhow!("mcp auth lock poisoned"))?;
         state.csrf_tokens.retain(|_, exp| *exp > now);
-        ensure!(state.csrf_tokens.len() < 256, "too many pending oauth flows");
+        ensure!(
+            state.csrf_tokens.len() < 256,
+            "too many pending oauth flows"
+        );
         state.csrf_tokens.insert(hash, now + CSRF_TTL_MS);
         Ok(token)
     }
