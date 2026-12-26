@@ -2,6 +2,9 @@
 use serde_json::{Value, json};
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
+pub const PARSE_ERROR: i64 = -32700;
+pub const INVALID_REQUEST: i64 = -32600;
+pub const METHOD_NOT_FOUND: i64 = -32601;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ToolDef {
@@ -271,6 +274,95 @@ pub fn tool_result_err(message: impl std::fmt::Display) -> Value {
     })
 }
 
+pub fn rpc_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+pub fn rpc_error(id: Value, code: i64, message: impl std::fmt::Display) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.to_string() }
+    })
+}
+
+pub fn parse_error(message: impl std::fmt::Display) -> Value {
+    rpc_error(Value::Null, PARSE_ERROR, message)
+}
+
+pub fn invalid_request(id: Value) -> Value {
+    rpc_error(id, INVALID_REQUEST, "Invalid Request")
+}
+
+pub fn method_not_found(id: Value, method: &str) -> Value {
+    rpc_error(id, METHOD_NOT_FOUND, format!("Method not found: {method}"))
+}
+
+pub fn initialize_result(version: &str) -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {
+            "tools": { "listChanged": false }
+        },
+        "serverInfo": {
+            "name": "vibeface",
+            "version": version,
+        }
+    })
+}
+
+pub fn ping_result() -> Value {
+    json!({})
+}
+
+pub fn tool_call_args(params: &Value) -> (String, Value) {
+    let name = params["name"].as_str().unwrap_or_default().to_owned();
+    let args = if params["arguments"].is_object() {
+        params["arguments"].clone()
+    } else {
+        json!({})
+    };
+    (name, args)
+}
+
+/// Streamable HTTP `/mcp` and CLI stdio classification. A missing `id` is a notification.
+/// The internal Cursor callback MCP is stricter and is not classified here.
+#[derive(Debug)]
+pub enum JsonRpc {
+    Notification,
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+}
+
+pub fn classify_jsonrpc(request: &Value) -> Result<JsonRpc, Value> {
+    let Some(obj) = request.as_object() else {
+        return Err(invalid_request(Value::Null));
+    };
+    let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    let method = obj.get("method").and_then(Value::as_str);
+    let raw_id = obj.get("id");
+    let valid_id = raw_id.is_none_or(|id| id.is_string() || id.is_number());
+    if !jsonrpc_ok || method.is_none() || !valid_id {
+        let reply_id = raw_id
+            .filter(|id| id.is_string() || id.is_number())
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Err(invalid_request(reply_id));
+    }
+    let method = method.unwrap_or_default();
+    if method.starts_with("notifications/") || raw_id.is_none() {
+        return Ok(JsonRpc::Notification);
+    }
+    Ok(JsonRpc::Request {
+        id: raw_id.cloned().unwrap_or(Value::Null),
+        method: method.to_owned(),
+        params: obj.get("params").cloned().unwrap_or(Value::Null),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +394,53 @@ mod tests {
             schema["required"],
             json!(["conversation_id", "call_ref", "title", "prompt"])
         );
+    }
+
+    #[test]
+    fn classify_rejects_invalid_jsonrpc_objects() {
+        let err = classify_jsonrpc(&json!({})).unwrap_err();
+        assert_eq!(err["error"]["code"], INVALID_REQUEST);
+        assert_eq!(err["id"], Value::Null);
+        let err =
+            classify_jsonrpc(&json!({"jsonrpc": "1.0", "id": 1, "method": "ping"})).unwrap_err();
+        assert_eq!(err["error"]["code"], INVALID_REQUEST);
+        assert_eq!(err["id"], 1);
+    }
+
+    #[test]
+    fn classify_treats_missing_id_as_notification() {
+        let kind = classify_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .unwrap();
+        assert!(matches!(kind, JsonRpc::Notification));
+        let kind = classify_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "method": "ping"
+        }))
+        .unwrap();
+        assert!(matches!(kind, JsonRpc::Notification));
+    }
+
+    #[test]
+    fn initialize_result_uses_shared_protocol_version() {
+        let result = initialize_result("0.0.1");
+        assert_eq!(result["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(result["serverInfo"]["name"], "vibeface");
+        assert_eq!(result["serverInfo"]["version"], "0.0.1");
+    }
+
+    #[test]
+    fn tool_call_args_default_to_empty_object() {
+        let (name, args) = tool_call_args(&json!({"name": "vibeface_nodes"}));
+        assert_eq!(name, "vibeface_nodes");
+        assert_eq!(args, json!({}));
+        let (name, args) = tool_call_args(&json!({
+            "name": "vibeface_read_logs",
+            "arguments": { "limit": 5 }
+        }));
+        assert_eq!(name, "vibeface_read_logs");
+        assert_eq!(args["limit"], 5);
     }
 }
