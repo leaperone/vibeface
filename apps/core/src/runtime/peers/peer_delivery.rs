@@ -481,6 +481,29 @@ impl Runtime {
                 }
                 PeerCommand::Dispatch { spec } => {
                     let admitted = self.accept_dispatch(network, spec.as_ref().clone(), &Value::Null).await?;
+                    if admitted.created
+                        && crate::scheduling::Trigger::tag_of(&admitted.spec.trigger)
+                            == Some(crate::scheduling::TriggerTag::Client)
+                        && matches!(admitted.record.kind, WorkKind::Agent(_))
+                    {
+                        let node = self.clone();
+                        let network = network.to_owned();
+                        let spec = admitted.spec.clone();
+                        let record = admitted.record.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = node
+                                .start_client_work(&network, &spec, record, None, &Value::Null)
+                                .await
+                            {
+                                tracing::warn!(
+                                    event = "work.client_start_failed",
+                                    %error,
+                                    work_id = spec.work_id,
+                                    "remote client work did not start"
+                                );
+                            }
+                        });
+                    }
                     Ok(Some(json!({"work_id":admitted.record.work_id,"state":admitted.record.state.name()})))
                 }
                 PeerCommand::Stop { conversation_id, work_id } => {

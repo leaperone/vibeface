@@ -1256,6 +1256,24 @@ async fn dispatch_inner(
             node_operator(node, session).await?;
             node.revoke_decision_token(text(&params, "token_id")?).await
         }
+        ClientCommand::McpTokens(_params) => {
+            node_operator(node, session).await?;
+            node.mcp_tokens()
+        }
+        ClientCommand::CreateMcpToken(params) => {
+            let params = params.into_value();
+            node_operator(node, session).await?;
+            node.create_mcp_token(text(&params, "label")?).await
+        }
+        ClientCommand::RevokeMcpToken(params) => {
+            let params = params.into_value();
+            node_operator(node, session).await?;
+            node.revoke_mcp_token(text(&params, "token_id")?).await
+        }
+        ClientCommand::CreateMcpApprovalCode(_params) => {
+            node_operator(node, session).await?;
+            node.create_mcp_approval_code()
+        }
         ClientCommand::Subscribe(params) => {
             let params = params.into_value();
             // The browser sends the vector it has already shown; a lagging entry asks its peers now.

@@ -10,6 +10,7 @@ use crate::work::{
     Dispatch, DispatchState, Probe, RequestedWorkKind, Signal, StopRequest, WorkAdmission,
     WorkRecord, WorkRequest, WorkSpec, WorkState,
 };
+use serde::Deserialize;
 use vibeface_bridge::{
     codex::{ExecEvent, StartReport},
     failure::{ExecFailure, FailureKind},
@@ -46,6 +47,31 @@ struct WorkDispatchSettings {
     roots: Vec<PathBuf>,
     manager: Option<config::ManagerSettings>,
     providers: crate::providers::Providers,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DispatchWorkParams {
+    pub conversation_id: String,
+    pub call_ref: String,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub target_node: Option<String>,
+    #[serde(default)]
+    pub agent: Option<Provider>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub continues: Option<String>,
+    #[serde(default)]
+    pub thread: Option<String>,
+    #[serde(default)]
+    pub isolation: Option<String>,
 }
 
 impl Runtime {
@@ -368,6 +394,12 @@ impl Runtime {
                     )
                 );
             }
+            Ok(crate::scheduling::Trigger::Client(_)) => {
+                ensure!(
+                    matches!(kind, WorkKind::Agent(_)),
+                    AdmissionRejected::new("a direct client dispatch runs an execution agent")
+                );
+            }
             Err(_) => bail!(AdmissionRejected::new("invalid work trigger")),
         }
         if let Some(original) = &spec.continues {
@@ -391,8 +423,12 @@ impl Runtime {
                 )),
             }
         }
+        let is_client_dispatch = crate::scheduling::Trigger::tag_of(&spec.trigger)
+            == Some(crate::scheduling::TriggerTag::Client);
         ensure!(
-            kind == WorkKind::Task || spec.dispatcher == spec.target,
+            kind == WorkKind::Task
+                || spec.dispatcher == spec.target
+                || (is_client_dispatch && matches!(kind, WorkKind::Agent(_))),
             AdmissionRejected::new("another device takes work only as a task for its bot")
         );
         if kind == WorkKind::Task {
@@ -708,6 +744,306 @@ impl Runtime {
             Err(error) => json!({"rejected":error.to_string(),
                 "failure":error.downcast_ref::<ExecFailure>().map(|failure| failure.kind)}),
         })
+    }
+
+    /// Directly dispatches work from an authenticated client or MCP caller to a local or remote
+    /// Node's execution agent. Local Codex turns are started by the Node itself via the direct
+    /// App Server client so callers never receive `may_send: true`.
+    pub(crate) async fn dispatch_client_work(
+        self: &Arc<Self>,
+        access: &Access,
+        input: &Value,
+    ) -> Result<Value> {
+        ensure!(
+            access.is_user(),
+            "only authenticated users dispatch work directly"
+        );
+        let params: DispatchWorkParams =
+            serde_json::from_value(input.clone()).context("invalid dispatch_work params")?;
+        vibeface_protocol::validate_id(&params.conversation_id).map_err(anyhow::Error::msg)?;
+        vibeface_protocol::validate_id(&params.call_ref).map_err(anyhow::Error::msg)?;
+        ensure!(!params.prompt.trim().is_empty(), "prompt is required");
+        self.require_scope(access, &params.conversation_id).await?;
+        let network = access.network_id();
+        let local = self.identity.device_id()?;
+        let target = params.target_node.clone().unwrap_or_else(|| local.clone());
+        let isolated = match params.isolation.as_deref() {
+            None => false,
+            Some("worktree") => true,
+            Some(_) => bail!("isolation takes only \"worktree\""),
+        };
+        if let Some(thread) = &params.thread {
+            vibeface_protocol::validate_id(thread).map_err(anyhow::Error::msg)?;
+            ensure!(
+                target == local,
+                "a thread is sent to on its own device; omit thread for remote dispatch"
+            );
+            ensure!(
+                params.continues.is_none(),
+                "thread and continues are exclusive"
+            );
+        }
+        if let Some(continues) = &params.continues {
+            vibeface_protocol::validate_id(continues).map_err(anyhow::Error::msg)?;
+        }
+        if let Some(cwd) = &params.cwd {
+            ensure!(Path::new(cwd).is_absolute(), "cwd must be an absolute path");
+        }
+        if isolated {
+            ensure!(
+                target == local,
+                "isolation makes a worktree on the local Node only"
+            );
+            ensure!(
+                params.thread.is_none() && params.continues.is_none(),
+                "isolation cannot be combined with thread or continues"
+            );
+            ensure!(params.cwd.is_some(), "isolation needs cwd");
+        }
+        let trigger = crate::scheduling::client_trigger(&params.call_ref);
+        let work_id = WorkSpec::id(&params.conversation_id, &trigger, &params.call_ref);
+        let model = params
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        let request = WorkRequest {
+            work_id: work_id.clone(),
+            conversation: params.conversation_id.clone(),
+            trigger,
+            target: target.clone(),
+            dispatcher: local.clone(),
+            call_ref: params.call_ref.clone(),
+            kind: RequestedWorkKind::Agent(params.agent),
+            model,
+            cwd: params.cwd.clone().unwrap_or_default(),
+            title: params.title.chars().take(120).collect(),
+            prompt: params.prompt.clone(),
+            continues: params.continues.clone(),
+            parent: None,
+            thread: params.thread.clone(),
+        };
+        if target != local {
+            let dispatch = self.send_dispatch(network, request, false).await?;
+            let (state, rejected, failure) = match &dispatch.state {
+                DispatchState::Pending => ("pending", None, None),
+                DispatchState::Accepted => ("accepted", None, None),
+                DispatchState::Rejected { reason, failure } => {
+                    ("rejected", Some(reason.clone()), failure.clone())
+                }
+                DispatchState::Unverified { reason } => ("unverified", Some(reason.clone()), None),
+            };
+            let mut result = json!({
+                "work_id": dispatch.spec.work_id,
+                "call_ref": dispatch.spec.call_ref,
+                "target_node": dispatch.spec.target,
+                "state": state,
+                "may_send": false,
+            });
+            if let Some(rejected) = rejected {
+                result["rejected"] = json!(rejected);
+            }
+            if let Some(failure) = failure {
+                result["failure"] = json!(failure);
+            }
+            return Ok(result);
+        }
+        let args = json!({
+            "prompt": request.prompt,
+            "call_ref": request.call_ref,
+            "title": request.title,
+            "agent": params.agent,
+            "cwd": request.cwd,
+            "model": request.model,
+            "effort": params.effort,
+            "continues": request.continues,
+            "thread": request.thread,
+            "isolation": params.isolation,
+        });
+        let existing_locally = {
+            let call_network = network.to_owned();
+            let call_work = work_id.clone();
+            self.store
+                .call("work.client_existing", move |store| {
+                    store.work(&call_network, &call_work)
+                })
+                .await?
+                .is_some()
+        };
+        if !existing_locally && !isolated && params.thread.is_some() {
+            let ready = self.ready(network, &args).await;
+            if ready.agent.as_deref() == Some("codex") {
+                let node = self.clone();
+                let network_owned = network.to_owned();
+                let request_for_track = request.clone();
+                let args_for_track = args.clone();
+                let scope = request.conversation.clone();
+                let socket = self.codex.socket();
+                let mut result = vibeface_control::agent::dispatch(
+                    &args,
+                    |_| async { Ok(json!({"found": false})) },
+                    |_| {
+                        let node = node.clone();
+                        let network_owned = network_owned.clone();
+                        let request_for_track = request_for_track.clone();
+                        let args_for_track = args_for_track.clone();
+                        let scope = scope.clone();
+                        async move {
+                            let admitted = node
+                                .accept_dispatch(&network_owned, request_for_track, &args_for_track)
+                                .await?;
+                            let thread = match &admitted.spec.continues {
+                                None => admitted.spec.thread.clone(),
+                                Some(orig) => {
+                                    let n = network_owned.clone();
+                                    let s = scope.clone();
+                                    let o = orig.clone();
+                                    node.store
+                                        .call("work.client_continues", move |store| {
+                                            Ok(store
+                                                .work(&n, &o)?
+                                                .filter(|w| w.conversation_id == s)
+                                                .and_then(|w| w.thread_id))
+                                        })
+                                        .await?
+                                }
+                            };
+                            let outcome = node
+                                .start_tracked(
+                                    &network_owned,
+                                    &admitted.spec,
+                                    admitted.record,
+                                    admitted.created,
+                                    thread,
+                                    &args_for_track,
+                                )
+                                .await?;
+                            Ok(outcome.value)
+                        }
+                    },
+                    |work_id, report| {
+                        let scope = request.conversation.clone();
+                        async move {
+                            let outcome = self
+                                .bind_work(network, &scope, &work_id, report)
+                                .await?;
+                            Ok(outcome.value)
+                        }
+                    },
+                    |_| {
+                        let ready = ready.clone();
+                        async move { Ok(ready) }
+                    },
+                    Some(&socket),
+                )
+                .await?;
+                result["may_send"] = json!(false);
+                return Ok(result);
+            }
+        }
+        let (admitted, isolation) = if isolated {
+            let (admitted, isolation) = self
+                .accept_isolated_dispatch(network, request, &args)
+                .await?;
+            (admitted, Some(isolation))
+        } else {
+            (self.accept_dispatch(network, request, &args).await?, None)
+        };
+        let thread = match &admitted.spec.continues {
+            None => admitted.spec.thread.clone(),
+            Some(original) => {
+                let call_network = network.to_owned();
+                let scope = admitted.spec.conversation.clone();
+                let original = original.to_owned();
+                self.store
+                    .call("work.client_continues", move |store| {
+                        Ok(store
+                            .work(&call_network, &original)?
+                            .filter(|work| work.conversation_id == scope)
+                            .and_then(|work| work.thread_id))
+                    })
+                    .await?
+            }
+        };
+        let mut result = if admitted.created {
+            self.start_client_work(network, &admitted.spec, admitted.record, thread, &args)
+                .await?
+        } else {
+            self.start_tracked(
+                network,
+                &admitted.spec,
+                admitted.record,
+                false,
+                thread,
+                &args,
+            )
+            .await?
+            .value
+        };
+        result["may_send"] = json!(false);
+        result["created"] = json!(admitted.created);
+        if let Some(isolation) = isolation {
+            result["isolation"] = json!(isolation);
+        }
+        Ok(result)
+    }
+
+    /// Starts an already-admitted direct client work locally. For Codex, the Node executes
+    /// the direct App Server turn itself so no external caller ever needs `may_send: true`.
+    pub(super) async fn start_client_work(
+        self: &Arc<Self>,
+        network: &str,
+        spec: &WorkSpec,
+        record: WorkRecord,
+        thread: Option<String>,
+        args: &Value,
+    ) -> Result<Value> {
+        let WorkKind::Agent(provider) = spec.kind else {
+            bail!("direct client work requires an execution agent");
+        };
+        if !provider.on_app_server() {
+            let mut value = self
+                .start_tracked(network, spec, record, true, thread, args)
+                .await?
+                .value;
+            value["may_send"] = json!(false);
+            return Ok(value);
+        }
+        let socket = self.codex.socket();
+        let send = json!({
+            "prompt": spec.prompt,
+            "call_ref": spec.call_ref,
+            "title": spec.title,
+            "agent": provider.name(),
+            "cwd": spec.cwd,
+            "effort": args["effort"],
+            "thread": thread,
+        });
+        let scope = spec.conversation.as_str();
+        let mut value = vibeface_control::agent::dispatch(
+            &send,
+            |_| async { Ok(json!({"found": false})) },
+            |_| {
+                let record = record.clone();
+                let thread = thread.clone();
+                async move {
+                    let outcome = self
+                        .start_tracked(network, spec, record, true, thread, args)
+                        .await?;
+                    Ok(outcome.value)
+                }
+            },
+            |work_id, report| async move {
+                let outcome = self.bind_work(network, scope, &work_id, report).await?;
+                Ok(outcome.value)
+            },
+            |send| async move { Ok(self.ready(network, &send).await) },
+            Some(&socket),
+        )
+        .await?;
+        value["may_send"] = json!(false);
+        Ok(value)
     }
 
     /// A dispatch to another Node waits in this Node's journal until the target answers; an

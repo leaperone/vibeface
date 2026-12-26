@@ -404,6 +404,7 @@ pub mod init;
 pub mod inspection;
 pub mod maintenance;
 pub mod managed_node;
+pub mod mcp;
 pub mod observation;
 pub mod osc7501;
 pub mod provider;
