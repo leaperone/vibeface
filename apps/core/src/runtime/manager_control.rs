@@ -830,7 +830,7 @@ impl Runtime {
             return Ok(false);
         };
         Ok(match kind {
-            WorkKind::Agent(provider) if provider.on_app_server() => {
+            WorkKind::Agent(crate::providers::Provider::Codex) if self.codex_uses_app_server() => {
                 self.codex.capability().await["connected"] == true
             }
             _ => true,

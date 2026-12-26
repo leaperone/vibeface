@@ -421,7 +421,7 @@ impl Config {
         self.providers.validate(
             self.manager
                 .as_ref()
-                .is_some_and(|manager| manager.provider.on_app_server()),
+                .is_some_and(|manager| manager.provider == crate::providers::Provider::Codex),
         )?;
         for (provider, bin) in &self.bins {
             crate::providers::validate_bin(*provider, bin)?;

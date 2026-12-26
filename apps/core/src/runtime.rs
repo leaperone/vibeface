@@ -31,6 +31,7 @@ mod bots;
 mod chat_controls;
 mod child_pipes;
 pub mod claude;
+pub(crate) mod codex_exec;
 pub(crate) mod codex_server;
 mod cursor;
 mod execution_directory;
@@ -453,6 +454,7 @@ pub struct Runtime {
     cursor_executor: cursor::CursorExecutor,
     pub maintenance: Arc<Gate>,
     pub(crate) codex: Arc<codex_server::CodexServer>,
+    pub(crate) codex_exec: Arc<codex_exec::CodexExec>,
     pub(crate) claude: claude::Claude,
     pub(crate) pi: Arc<pi::Pi>,
     pub(crate) opencode: Arc<opencode::Opencode>,
@@ -560,7 +562,7 @@ impl Runtime {
         let codex_agent = config
             .manager
             .as_ref()
-            .is_some_and(|manager| manager.provider.on_app_server());
+            .is_some_and(|manager| manager.provider == Provider::Codex);
         provider_roots.apply(&mut local)?;
         let mut codex_config = if config.codex_config.is_some() {
             config.codex_config.clone()
@@ -671,6 +673,7 @@ impl Runtime {
             tx,
         )?);
         codex.set_user_socket(local.user_codex_socket());
+        let codex_exec = Arc::new(codex_exec::CodexExec::open(dir)?);
         let opencode = Arc::new(opencode::Opencode::open(
             dir,
             local.bin(Provider::Opencode),
@@ -747,6 +750,7 @@ impl Runtime {
             cursor_executor,
             maintenance: Arc::new(Gate::new(dir.join("update-pending.json").try_exists()?)),
             codex,
+            codex_exec,
             claude,
             pi: Arc::new(pi::Pi::new(dir).await),
             opencode,
@@ -1155,6 +1159,7 @@ impl Runtime {
             net.close().await;
         }
         self.codex.stop().await;
+        self.codex_exec.stop().await;
         self.claude.stop().await;
         self.pi.stop().await;
         self.opencode.stop().await;

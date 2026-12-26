@@ -27,6 +27,10 @@ fn provider_setup(
     local: &providers::Local,
     roots: &ProviderRoots,
 ) -> Option<Value> {
+    if provider == Provider::Codex && local.switches.codex_app_server.mode == AppServerMode::System
+    {
+        return None;
+    }
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
     if provider == Provider::Cursor {
         let unset = vibeface_bridge::agent::CURSOR_AUTH_OVERRIDES
@@ -253,7 +257,7 @@ impl ProviderChange {
             }
         }
         if let Some(app_server) = self.app_server {
-            ensure!(provider.on_app_server(), "only Codex has an App Server");
+            ensure!(provider == Provider::Codex, "only Codex has an App Server");
             target.local.switches.codex_app_server = app_server;
         }
         let mut env = self.env;
@@ -365,7 +369,7 @@ impl Runtime {
             Provider::Codex => self.codex.configuration_pending(
                 &local.codex_target(
                     self.manager()
-                        .is_some_and(|manager| manager.provider.on_app_server()),
+                        .is_some_and(|manager| manager.provider == Provider::Codex),
                 ),
             ),
             Provider::Opencode => self
@@ -464,7 +468,7 @@ impl Runtime {
                 owner: None,
                 local_store_root: None,
             },
-            Provider::Codex => Sdk::Codex {
+            Provider::Codex if self.codex_uses_app_server() => Sdk::Codex {
                 socket: self.codex.socket(),
                 launch: Some(std::sync::Arc::new(std::sync::Mutex::new(
                     self.codex
@@ -474,6 +478,10 @@ impl Runtime {
                         )
                         .map_err(|error| self.launch_lease_error(Provider::Codex, local, error))?,
                 ))),
+            },
+            Provider::Codex => Sdk::CodexExec {
+                bin: local.bin(Provider::Codex),
+                exec: self.codex_exec.clone(),
             },
             Provider::Claude => Sdk::Claude {
                 bin: local.bin(Provider::Claude),
@@ -551,7 +559,7 @@ impl Runtime {
         ProviderRoots::new(&self.data_dir).prepare_login(provider, &local, &self.host)?;
         let desired = local.codex_target(
             self.manager()
-                .is_some_and(|manager| manager.provider.on_app_server()),
+                .is_some_and(|manager| manager.provider == Provider::Codex),
         );
         if self.codex.configuration_pending(&desired) {
             self.pending_provider_launches
@@ -561,8 +569,15 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn codex_uses_app_server(&self) -> bool {
+        matches!(
+            self.providers().codex_target(true),
+            crate::providers::CodexTarget::System(_)
+        )
+    }
+
     pub(crate) async fn manager_backend_ready(&self, provider: Provider) -> bool {
-        !provider.on_app_server() || self.codex.ready().await
+        provider != Provider::Codex || !self.codex_uses_app_server() || self.codex.ready().await
     }
 
     pub(crate) async fn provider_status(
@@ -611,7 +626,7 @@ impl Runtime {
                     "inherited":inherited(name),"required":required.contains(name)})
             })
             .collect();
-        let link = if provider.on_app_server() {
+        let link = if provider == Provider::Codex && self.codex_uses_app_server() {
             Some(self.codex.link().await.sanitized())
         } else {
             None
@@ -707,7 +722,7 @@ impl Runtime {
         } else {
             readiness.state()
         };
-        let codex = provider.on_app_server();
+        let codex = provider == Provider::Codex;
         let setup = provider_setup(provider, local, &roots);
         json!({
             "provider":provider, "roles":roles, "supports":provider.supports(),
@@ -893,7 +908,7 @@ impl Runtime {
         })?;
         let codex_agent = manager
             .as_ref()
-            .is_some_and(|manager| manager.provider.on_app_server());
+            .is_some_and(|manager| manager.provider == Provider::Codex);
         next.validate(codex_agent)?;
         let roots = ProviderRoots::new(&self.data_dir);
         roots.apply(&mut next)?;
@@ -1059,7 +1074,7 @@ impl Runtime {
         let local = self.providers();
         let codex_agent = self
             .manager()
-            .is_some_and(|manager| manager.provider.on_app_server());
+            .is_some_and(|manager| manager.provider == Provider::Codex);
         self.codex.retarget(local.codex_target(codex_agent));
         self.opencode.set_launch(
             local.bin(Provider::Opencode),
@@ -1368,7 +1383,7 @@ impl Runtime {
             || given
                 .execution
                 .iter()
-                .any(|provider| provider.on_app_server())
+                .any(|provider| *provider == Provider::Codex)
             || given.app_server_socket.is_some()
             || given.codex_sessions.is_some();
         let (mut local, mut manager, mut triage) = (

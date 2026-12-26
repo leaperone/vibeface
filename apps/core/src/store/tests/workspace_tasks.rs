@@ -316,9 +316,9 @@ fn workspace_signed_commands_inputs_and_task_history_are_scoped_and_idempotent()
             assert_eq!(
                 kinds,
                 if ended {
-                    vec!["work_dispatched", "work_finished", "work_progress"]
+                    vec!["work_dispatched", "work_finished"]
                 } else {
-                    vec!["work_dispatched", "work_progress"]
+                    vec!["work_dispatched"]
                 }
             );
         }

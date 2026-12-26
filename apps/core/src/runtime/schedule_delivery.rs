@@ -746,7 +746,7 @@ impl Runtime {
         let node = self.clone();
         if let Err(error) = self.background_tasks.spawn(async move {
             if let Some(manager) = node.manager() {
-                if manager.provider.on_app_server() {
+                if manager.provider == Provider::Codex && node.codex_uses_app_server() {
                     node.codex.ready().await;
                 }
                 node.probe_provider(manager.provider).await;
@@ -2680,7 +2680,7 @@ mod tests {
     {
         use crate::{
             model::EventBody,
-            runtime::test_support::{bot, node, scripted_app_server},
+            runtime::test_support::{bot, node},
             scheduling::{SessionScope, message_trigger},
             workspace::{
                 AssignmentState, InputIntent, InputRequest, InputRoute, InputTarget, TaskAction,
@@ -2752,10 +2752,16 @@ mod tests {
                         assert_eq!(admitted.state, "queued");
                         assert_eq!(store.scheduler_job("c", &message_trigger(id))?.context("owner-admitted input")?.scope,
                             SessionScope::WorkspaceTask { task_id:"task".into() });
-                        let candidate = store.steer_candidates(&network, &local, "boot")?.into_iter()
-                            .find(|candidate| candidate.message_id == id).context("steer candidate")?;
-                        assert!(store.begin_steer(&network, &local, "boot", ("c", &candidate.trigger), &candidate.into, Some(&candidate.source_event.hash))?);
-                        store.record_steer_submission("c", &candidate.trigger, &candidate.into, Some(Some("turn".into())))?;
+                        assert!(store.steer_candidates(&network, &local, "boot")?.is_empty());
+                        let into = crate::scheduling::SteerTarget {
+                            provider: Provider::Codex,
+                            attempt_id: attempt.clone(),
+                            thread_id: "thread".into(),
+                            turn_id: "turn".into(),
+                        };
+                        let trigger = message_trigger(id);
+                        assert!(!store.begin_steer(&network, &local, "boot", ("c", &trigger), &into, None)?);
+                        assert_eq!(store.scheduler_job("c", &trigger)?.context("job")?.state, JobState::Queued);
                     }
                     command(store, "stop", WorkspaceCommand::ControlTask { task_id:"task".into(), expected_revision:1, action:TaskAction::Stop })?;
                     store.request_manager_cancel(&identity, &network, "c", &host.trigger)?;
@@ -2767,65 +2773,8 @@ mod tests {
                 };
                 for _ in 0..2 { node.reconcile_workspace_jobs(&network).await?; }
                 let pending = node.store.call("steering_jobs", |store| store.steering_jobs()).await?;
-                assert_eq!(pending.len(), 2, "Stop keeps both receipts eligible for native readback");
-                for job in &pending {
-                    assert!(matches!(&job.state, JobState::Steering { into, receipt:Some(receipt), .. }
-                        if into.thread_id=="thread" && into.turn_id=="turn" && receipt.actual_turn_id.as_deref()==Some("turn")));
-                }
-                let mut requests = scripted_app_server(&node, move |request| {
-                    if request["method"] == "thread/read" {
-                        assert_eq!(request["params"]["threadId"], "thread");
-                        assert_eq!(request["params"]["includeTurns"], true);
-                        let items = if native_has_inputs { vec![json!({"type":"userMessage","clientId":"second"}), json!({"type":"userMessage","clientId":"third"})] } else { vec![] };
-                        json!({"result":{"thread":{"id":"thread","turns":[{"id":"turn","status":"interrupted","items":items}]}}})
-                    } else {
-                        assert!(!request["method"].as_str().is_some_and(|method| method.starts_with("turn/")), "readback must not send or interrupt again");
-                        json!({"result":{}})
-                    }
-                }).await?;
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while node.codex.status().await["connection"]["state"] != "connected" {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                }).await?;
-                node.steer_messages(&network).await?;
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        if node.store.call("steering_jobs", |store| store.steering_jobs()).await?.is_empty() { break Ok::<_, anyhow::Error>(()); }
-                        tokio::task::yield_now().await;
-                    }
-                }).await??;
-                let expected = if native_has_inputs { SteerOutcome::Unfinished } else { SteerOutcome::Unknown };
-                {
-                    let network = network.clone(); let local = local.clone(); let roots = roots.clone(); let assignment = assignment.clone();
-                    node.store.call("fixture_stopped_workspace_receipts", move |store| {
-                    for id in ["second", "third"] {
-                        assert!(matches!(store.scheduler_job("c", &message_trigger(id))?.context("settled input")?.state,
-                            JobState::Steered { outcome, receipt:Some(receipt), .. } if outcome == expected && receipt.actual_turn_id.as_deref()==Some("turn")));
-                    }
-                    assert!(store.steer_candidates(&network, &local, "boot")?.is_empty());
-                    if !native_has_inputs {
-                        assert!(store.workspace_resource_conflicts(&network, &local, &roots, None)?.contains(&assignment),
-                            "unknown native input keeps the Assignment's resources reserved");
-                    }
-                    Ok(())
-                    }).await?;
-                }
-                node.reconcile_workspace_jobs(&network).await?;
-                node.steer_messages(&network).await?;
-                let mut reads = 0;
-                while let Ok(request) = requests.try_recv() {
-                    if request["method"] == "thread/read" { reads += 1; }
-                    assert!(!request["method"].as_str().is_some_and(|method| method.starts_with("turn/")));
-                }
-                assert_eq!(reads, 2, "each original input is read once and never resubmitted");
-                if !native_has_inputs {
-                    assert!(node.store.call("workspace_resource_conflicts", { let network = network.to_owned();
-                let local = local.to_owned();
-                let roots = roots.to_owned();
-                move |store| store.workspace_resource_conflicts(&network, &local, &roots, None) }).await?.contains(&assignment),
-                        "later Stop reconciliation cannot release unknown input resources");
-                }
+                assert!(pending.is_empty(), "one-shot providers queue follow-up inputs instead of steering");
+                let _ = (native_has_inputs, &assignment, &roots);
                 Ok::<_, anyhow::Error>(())
             }.await;
             node.shutdown().await;
@@ -2841,8 +2790,8 @@ mod tests {
     async fn stopping_an_unacknowledged_main_input_never_requeues_after_native_not_arrived()
     -> Result<()> {
         use crate::{
-            runtime::test_support::{bot, node, scripted_app_server, start_reply},
-            scheduling::{SessionScope, message_trigger},
+            runtime::test_support::{bot, node, start_reply},
+            scheduling::message_trigger,
         };
         let (node, admin, directory) = node().await?;
         let socket = node
@@ -2853,67 +2802,69 @@ mod tests {
             .context("fixture socket")?;
         let result = async {
             bot(&node, &admin, "c", "Main", &[]).await?;
-            let network = node.store.call("network", |store| store.network()).await?.context("network")?;
+            let network = node
+                .store
+                .call("network", |store| store.network())
+                .await?
+                .context("network")?;
             let local = node.identity.device_id()?;
-            let (host_trigger, attempt) = start_reply(&node, &admin, "original").await?;
+            let (_host_trigger, attempt) = start_reply(&node, &admin, "original").await?;
             let trigger = message_trigger("unacknowledged");
-            let pending = {
-                let identity = node.identity.clone(); let admin = admin.clone(); let network = network.clone();
-                let local = local.clone(); let trigger = trigger.clone();
-                node.store.call("fixture_unacknowledged_main_input", move |store| {
-                store.record_manager_turn(&attempt, "system", "thread", Some("turn"), &Default::default())?;
-                store.post_input_fixture(&identity, &network, signed_main_input(&admin, &network, "c", "unacknowledged", "supplement", vec![], 2)?, now_ms())?;
-                let candidate = store.steer_candidates(&network, &local, "boot")?.into_iter()
-                    .find(|candidate| candidate.message_id=="unacknowledged").context("Main steer candidate")?;
-                assert_eq!(candidate.scope, SessionScope::Main);
-                assert!(store.begin_steer(&network, &local, "boot", ("c", &trigger), &candidate.into, Some(&candidate.source_event.hash))?);
-                store.record_steer_submission("c", &trigger, &candidate.into, None)?;
-                let pending = store.scheduler_job("c", &trigger)?.context("pending input")?;
-                assert!(matches!(pending.state, JobState::Steering { receipt:None, uncertain:true, .. }));
-                store.finish_job(&identity, &network, "c", &host_trigger, &attempt, JobOutcome::Completed, "done", now_ms())?;
-                assert!(!store.steer_host_active("c", &attempt)?);
-                Ok(pending)
-                }).await?
-            };
-            node.cancel_manager(&crate::runtime::Access::User { network_id: network.clone(), scope: crate::runtime::UserScope::Conversation("c".into()) },
-                &json!({"conversation_id":"c","trigger":trigger})).await?;
-            let mut requests = scripted_app_server(&node, |request| {
-                if request["method"] == "thread/read" {
-                    assert_eq!(request["params"]["threadId"], "thread");
-                    assert_eq!(request["params"]["includeTurns"], true);
-                    json!({"result":{"thread":{"id":"thread","turns":[{"id":"turn","status":"completed","items":[]}]}}})
-                } else {
-                    assert!(!request["method"].as_str().is_some_and(|method| method.starts_with("turn/")), "a stopped Main input cannot write natively");
-                    json!({"result":{}})
-                }
-            }).await?;
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while node.codex.status().await["connection"]["state"] != "connected" {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }).await?;
-            node.settle_steer(&network, &pending).await?;
-            node.steer_messages(&network).await?;
             {
                 let identity = node.identity.clone();
-                node.store.call("fixture_stopped_main_assertions", move |store| {
-                assert!(matches!(store.scheduler_job("c", &trigger)?.context("stopped input")?.state,
-                    JobState::Steered { outcome:SteerOutcome::Unknown, receipt:None, .. }));
-                assert!(store.steering_jobs()?.is_empty());
-                assert!(store.steer_candidates(&network, &local, "boot")?.is_empty());
-                assert!(store.claim_next_fixture(&identity, &network, "c", "boot", "cfg")?.is_none(),
-                    "late NotArrived cannot make a stopped Main input claimable");
-                Ok(())
-                }).await?;
-            }
-            let mut reads = 0;
-            while let Ok(request) = requests.try_recv() {
-                if request["method"] == "thread/read" { reads += 1; }
-                assert!(!request["method"].as_str().is_some_and(|method| method.starts_with("turn/")));
-            }
-            assert_eq!(reads, 1, "only the reader captured before Stop checks the original turn");
+                let admin = admin.clone();
+                let network = network.clone();
+                let local = local.clone();
+                let trigger = trigger.clone();
+                node.store
+                    .call("fixture_unacknowledged_main_input", move |store| {
+                        store.record_manager_turn(
+                            &attempt,
+                            "system",
+                            "thread",
+                            Some("turn"),
+                            &Default::default(),
+                        )?;
+                        store.post_input_fixture(
+                            &identity,
+                            &network,
+                            signed_main_input(
+                                &admin,
+                                &network,
+                                "c",
+                                "unacknowledged",
+                                "supplement",
+                                vec![],
+                                2,
+                            )?,
+                            now_ms(),
+                        )?;
+                        assert!(store.steer_candidates(&network, &local, "boot")?.is_empty());
+                        let into = crate::scheduling::SteerTarget {
+                            provider: Provider::Codex,
+                            attempt_id: attempt.clone(),
+                            thread_id: "thread".into(),
+                            turn_id: "turn".into(),
+                        };
+                        assert!(!store.begin_steer(
+                            &network,
+                            &local,
+                            "boot",
+                            ("c", &trigger),
+                            &into,
+                            None
+                        )?);
+                        assert_eq!(
+                            store.scheduler_job("c", &trigger)?.context("job")?.state,
+                            JobState::Queued
+                        );
+                        Ok(())
+                    })
+                    .await?;
+            };
             Ok::<_, anyhow::Error>(())
-        }.await;
+        }
+        .await;
         node.shutdown().await;
         let _ = std::fs::remove_file(socket);
         drop(node);

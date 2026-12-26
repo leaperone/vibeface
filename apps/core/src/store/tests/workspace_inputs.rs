@@ -568,7 +568,8 @@ fn workspace_native_start_and_steering_recheck_current_assignment_authority() ->
             assert!(
                 origin
                     .raw_work_steer_target(&net.network, &local, "c", &active.work_id)?
-                    .is_some()
+                    .is_none(),
+                "one-shot providers do not expose mid-turn steer targets"
             );
         }
         workspace_command_fixture(

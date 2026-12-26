@@ -62,7 +62,7 @@ pub(super) fn generation_for(
 ) -> anyhow::Result<String> {
     let server = &local.switches.codex_app_server;
     let env = local.launch_env(provider);
-    let launch = if provider.on_app_server() && server.mode == AppServerMode::System {
+    let launch = if provider == Provider::Codex && server.mode == AppServerMode::System {
         LaunchIdentity::System {
             socket: server.socket.as_deref(),
         }
@@ -183,10 +183,8 @@ impl Runtime {
             authentication: (provider == Provider::Codex)
                 .then(|| local.codex_external_auth().map(|auth| auth.fingerprint()))
                 .flatten(),
-            server: provider
-                .on_app_server()
-                .then(|| local.switches.codex_app_server.clone()),
-            epoch: if provider.on_app_server() {
+            server: (provider == Provider::Codex).then(|| local.switches.codex_app_server.clone()),
+            epoch: if provider == Provider::Codex && local.launches_app_server(provider) {
                 self.codex.epoch()
             } else {
                 0
@@ -242,7 +240,7 @@ impl Runtime {
             }
             return probe;
         }
-        if provider.on_app_server() {
+        if provider == Provider::Codex && self.codex_uses_app_server() {
             probe.launch = match self.codex.link().await {
                 Link::Connected { .. } => LaunchCheck::Launchable,
                 Link::Starting => LaunchCheck::Starting,
@@ -300,7 +298,7 @@ impl Runtime {
         }
         probe.authentication = Authentication::Unverified;
         probe.catalog = ModelCatalog::default();
-        if !provider.on_app_server()
+        if !(provider == Provider::Codex && self.codex_uses_app_server())
             && prerequisites(provider, &local).is_none()
             && matches!(probe.launch, LaunchCheck::Failed { .. })
         {
@@ -308,10 +306,28 @@ impl Runtime {
         }
         if providers::ProviderRoots::new(&self.data_dir).imported_login_expired(provider, &local) {
             probe.authentication = Authentication::SignInRequired;
-        } else if provider.on_app_server() && matches!(probe.launch, LaunchCheck::Launchable) {
+        } else if provider == Provider::Codex
+            && self.codex_uses_app_server()
+            && matches!(probe.launch, LaunchCheck::Launchable)
+        {
             let (authentication, catalog) = self.codex.provider_observation().await;
             probe.authentication = authentication;
             probe.catalog = catalog;
+        } else if provider == Provider::Codex && !self.codex_uses_app_server() {
+            if prerequisites(provider, &local).is_none() {
+                probe.launch = LaunchCheck::Launchable;
+                let roots = providers::ProviderRoots::new(&self.data_dir);
+                let has_key = local
+                    .launch_env(Provider::Codex)
+                    .keys()
+                    .any(|key| key == "OPENAI_API_KEY" || key == "CODEX_API_KEY");
+                let has_auth_file = roots.codex_home.join("auth.json").is_file();
+                probe.authentication = if has_key || has_auth_file {
+                    Authentication::Authenticated
+                } else {
+                    Authentication::Unverified
+                };
+            }
         } else if matches!(
             probe.launch,
             LaunchCheck::Unchecked | LaunchCheck::Launchable

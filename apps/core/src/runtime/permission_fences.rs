@@ -494,7 +494,7 @@ mod tests {
                 running_work(&node, network, &directory, "running", Provider::Codex).await?;
             native_directories(&node, &[("thread-running", &directory)]).await?;
             let held_manager = node.manager_input_lease(&attempt, Provider::Codex).await?;
-            let held_work = node.work_input_lease(network, "c", &target).await?;
+            assert!(node.work_input_lease(network, "c", &target).await.is_err());
             let queued = WorkSpec {
                 work_id: "queued".into(),
                 call_ref: "queued".into(),
@@ -571,7 +571,6 @@ mod tests {
                     })
                     .await?;
             }
-            drop(held_work);
             drop(held_manager);
             if state == crate::store::WriteState::ReadOnly {
                 assert!(
@@ -1040,7 +1039,7 @@ mod tests {
         )
         .await?;
         let held = node.manager_input_lease(&attempt, Provider::Codex).await?;
-        let held_work = node.work_input_lease(network, "c", &target).await?;
+        assert!(node.work_input_lease(network, "c", &target).await.is_err());
         let mut settings = node.settings_snapshot();
         settings.roots = vec![retained];
         tokio::time::timeout(
@@ -1061,7 +1060,7 @@ mod tests {
                 .is_err()
         );
         assert!(node.work_input_lease(network, "c", &target).await.is_err());
-        drop(node.work_input_lease(network, "c", &kept).await?);
+        assert!(node.work_input_lease(network, "c", &kept).await.is_err());
         {
             let trigger = trigger.clone();
             node.store
@@ -1100,7 +1099,6 @@ mod tests {
             .await
             .expect_err("restoring a root cannot restore a revoked prepared attempt");
         assert!(stale.to_string().contains("permissions changed"));
-        drop(held_work);
         drop(held);
         drop(node);
         std::fs::remove_dir_all(directory)?;
@@ -1138,7 +1136,7 @@ mod tests {
         assert!(!*cancel.borrow());
         drop(node.manager_input_lease(&attempt, Provider::Codex).await?);
         assert!(node.work_input_lease(network, "c", &target).await.is_err());
-        drop(node.work_input_lease(network, "c", &other).await?);
+        assert!(node.work_input_lease(network, "c", &other).await.is_err());
         node.write_providers(
             |target| {
                 *target.manager = None;

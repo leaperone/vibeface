@@ -626,7 +626,7 @@ fn bot_contexts(bots: &[(crate::model::Bot, Vec<crate::model::MemoryEntry>, bool
 fn work_context(works: &[crate::model::WorkProjection], session: &str) -> Option<Value> {
     works
         .iter()
-        .filter(|work| work.thread_id.as_deref() == Some(session))
+        .filter(|work| work.thread_id.as_deref().or(work.thread.as_deref()) == Some(session))
         .max_by_key(|work| (work.outcome.is_none(), work.dispatched_at_ms))
         .map(|work| {
             json!({"work_id":work.work_id,"title":work.title,

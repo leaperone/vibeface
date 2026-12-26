@@ -213,7 +213,8 @@ impl Runtime {
     /// Where `provider`'s turns run on this device.
     pub(super) fn executor(&self, provider: Provider) -> Result<&dyn Executor> {
         match provider {
-            Provider::Codex => Ok(self.codex.as_ref()),
+            Provider::Codex if self.codex_uses_app_server() => Ok(self.codex.as_ref()),
+            Provider::Codex => Ok(self.codex_exec.as_ref()),
             Provider::Claude => Ok(&self.claude),
             Provider::Pi => Ok(self.pi.as_ref()),
             Provider::Opencode => Ok(self.opencode.as_ref()),

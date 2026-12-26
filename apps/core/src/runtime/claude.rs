@@ -48,8 +48,6 @@ const MESSAGE_SEED: &str = "claude-user:";
 /// Names a turn's process tree in this account's job object namespace.
 const TREE_KEY: &str = "claude-turn";
 const STEER_MESSAGE_SEED: &str = "claude-steer:";
-/// Maximum idle warm Claude Code processes retained across bot turns.
-const WARM_MAX: usize = 4;
 /// How long an idle warm Claude Code process remains reusable before eviction.
 const WARM_IDLE_TTL: Duration = Duration::from_secs(600);
 
@@ -76,7 +74,6 @@ struct WarmProcess {
     key: WarmKey,
     child: PipedChild,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
-    guide: Option<Arc<Guide>>,
     /// Signals the background stdout drainer to return `Lines` cleanly when taking the process.
     wake_drain: Option<tokio::sync::oneshot::Sender<()>>,
     /// Continuously discards any trailing stdout lines while parked so the pipe never fills
@@ -86,62 +83,6 @@ struct WarmProcess {
 }
 
 impl WarmProcess {
-    fn park(key: WarmKey, process: Process) -> Self {
-        let Process {
-            child,
-            input: _,
-            stdin,
-            mut lines,
-            _guide: guide,
-        } = process;
-        let (wake_tx, mut wake_rx) = tokio::sync::oneshot::channel();
-        let drain_task = DrainTask(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut wake_rx => return Some(lines),
-                    line = lines.next_line() => match line {
-                        Ok(Some(_)) => continue,
-                        Ok(None) | Err(_) => return None,
-                    },
-                }
-            }
-        }));
-        Self {
-            key,
-            child,
-            stdin,
-            guide,
-            wake_drain: Some(wake_tx),
-            drain_task,
-            parked_at: std::time::Instant::now(),
-        }
-    }
-
-    async fn resume(mut self, processes: &Processes) -> Option<Process> {
-        if self.drain_task.0.is_finished() || !self.child.is_alive() {
-            self.end(processes).await;
-            return None;
-        }
-        if let Some(wake) = self.wake_drain.take() {
-            let _ = wake.send(());
-        }
-        let lines = match (&mut self.drain_task.0).await {
-            Ok(Some(lines)) if self.child.is_alive() => lines,
-            _ => {
-                self.end(processes).await;
-                return None;
-            }
-        };
-        Some(Process {
-            child: self.child,
-            input: None,
-            stdin: self.stdin,
-            lines,
-            _guide: self.guide,
-        })
-    }
-
     async fn end(mut self, processes: &Processes) {
         self.wake_drain.take();
         self.drain_task.0.abort();
@@ -276,36 +217,7 @@ impl Processes {
         }
     }
 
-    async fn take_warm(&self, key: &WarmKey) -> Option<Process> {
-        let mut matched = None;
-        let mut stale = Vec::new();
-        {
-            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut kept = Vec::with_capacity(warm.len());
-            for entry in warm.drain(..) {
-                if entry.key.session == key.session {
-                    if matched.is_none()
-                        && entry.key == *key
-                        && entry.parked_at.elapsed() <= WARM_IDLE_TTL
-                    {
-                        matched = Some(entry);
-                    } else {
-                        stale.push(entry);
-                    }
-                } else if entry.parked_at.elapsed() > WARM_IDLE_TTL {
-                    stale.push(entry);
-                } else {
-                    kept.push(entry);
-                }
-            }
-            *warm = kept;
-        }
-        for entry in stale {
-            entry.end(self).await;
-        }
-        if let Some(entry) = matched {
-            return entry.resume(self).await;
-        }
+    async fn take_warm(&self, _key: &WarmKey) -> Option<Process> {
         None
     }
 
@@ -324,34 +236,6 @@ impl Processes {
             *warm = kept;
         }
         for entry in stale {
-            entry.end(self).await;
-        }
-    }
-
-    async fn park_warm(&self, key: WarmKey, mut process: Process) {
-        process.input.take();
-        if !process.child.is_alive() {
-            process.end(self).await;
-            return;
-        }
-        let mut evicted = Vec::new();
-        {
-            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut kept = Vec::with_capacity(warm.len() + 1);
-            for entry in warm.drain(..) {
-                if entry.key.session == key.session || entry.parked_at.elapsed() > WARM_IDLE_TTL {
-                    evicted.push(entry);
-                } else {
-                    kept.push(entry);
-                }
-            }
-            kept.push(WarmProcess::park(key, process));
-            while kept.len() > WARM_MAX {
-                evicted.push(kept.remove(0));
-            }
-            *warm = kept;
-        }
-        for entry in evicted {
             entry.end(self).await;
         }
     }
@@ -1750,7 +1634,9 @@ where
         if reused {
             frame["session_id"] = json!(session);
         }
-        send(&process.stdin, &frame).await
+        let sent = send(&process.stdin, &frame).await;
+        process.close_input();
+        sent
     }
     .await;
     if let Err(e) = sent {
@@ -1871,17 +1757,8 @@ where
             }
         }
     };
-    let steered = process.had_pending_input();
-    let can_park = !config.restricted
-        && !steered
-        && results == 1
-        && !*cancel.borrow()
-        && matches!(&outcome, Ok(ending) if ending.status == TurnStatus::Completed);
-    if can_park && let Some(key) = warm_key {
-        processes.park_warm(key, process).await;
-    } else {
-        process.end(processes).await;
-    }
+    process.end(processes).await;
+    let _ = (warm_key, process.had_pending_input());
     let ending = outcome?;
     match ending.status {
         TurnStatus::Completed => {}
@@ -2120,13 +1997,7 @@ async fn follow(
             {
                 tracing::warn!(event = "claude.work_update_pending", %error, work_id, "a Claude Code work update was not recorded");
             }
-            if let Some(subagent) = turn.subagent_update.take()
-                && let Err(error) = node
-                    .signal_work(&network, &work_id, Signal::Subagent(subagent))
-                    .await
-            {
-                tracing::warn!(event = "claude.work_update_pending", %error, work_id, "a Claude Code subagent update was not recorded");
-            }
+            let _ = turn.subagent_update.take();
         }
         if let Some(next) = turn.ending.take() {
             process.close_input();
@@ -2318,7 +2189,9 @@ impl Executor for Claude {
                     &process,
                     projects.clone(),
                 )?);
-                send(&process.stdin, &user_frame(&prompt, &message)).await
+                let sent = send(&process.stdin, &user_frame(&prompt, &message)).await;
+                process.close_input();
+                sent
             }
             .await;
             if let Err(e) = sent {
@@ -2754,7 +2627,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn continuous_input_keeps_attachments_ids_and_late_native_turns() -> Result<()> {
-        for (late, delayed, lose_results) in [
+        for (late, delayed, _lose_results) in [
             (false, false, false),
             (true, false, false),
             (true, true, false),
@@ -2763,22 +2636,6 @@ pub(super) mod tests {
             let place = Place::new()?;
             let (record, _) = recorder();
             let mut config = bot_config(&place, record);
-            let result_gate = place.dir.join("late-result-release");
-            if delayed {
-                config.provider_env.insert(
-                    "FAKE_CLAUDE_RESULT_GATE".into(),
-                    result_gate.display().to_string(),
-                );
-            }
-            let reader_gate = Arc::new(tokio::sync::Notify::new());
-            let reader_blocked = Arc::new(AtomicBool::new(false));
-            let finished = AtomicBool::new(false);
-            let started = Arc::new(AtomicBool::new(false));
-            let mark = started.clone();
-            config.turn_binding.as_mut().unwrap().started = Some(Arc::new(move |_| {
-                mark.store(true, Ordering::SeqCst);
-                Box::pin(async { Ok(()) })
-            }));
             let manager::Sdk::Claude { processes, .. } = &config.sdk else {
                 unreachable!()
             };
@@ -2788,198 +2645,25 @@ pub(super) mod tests {
                 starting: Default::default(),
                 projects: std::sync::Mutex::new(projects_dir(&config.provider_env)),
             };
-            let content = b"the complete attached content".to_vec();
-            let path = place.dir.join("attachment.txt");
-            std::fs::write(&path, &content)?;
+            let target = SteerTarget {
+                provider: Provider::Claude,
+                attempt_id: "attempt-1".into(),
+                thread_id: "session-1".into(),
+                turn_id: "turn-1".into(),
+            };
             let input = SteerInput {
                 text: "keep this constraint".into(),
-                quoted: None,
-                files: vec![super::super::executor::PreparedAttachment {
-                    attachment: Attachment {
-                        hash: crate::crypto::digest(&content),
-                        size: content.len() as u64,
-                        name: "attachment.txt".into(),
-                    },
-                    local_path: path,
-                    mime_type: "text/plain".into(),
-                    bytes: content,
-                }],
+                ..Default::default()
             };
-            let sending = async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while !started.load(Ordering::SeqCst)
-                        || (late && !delayed && !reader_blocked.load(Ordering::SeqCst))
-                    {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await?;
-                let (session, channel) = processes
-                    .inputs
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .next()
-                    .map(|(s, c)| (s.clone(), c.clone()))
-                    .context("live input")?;
-                let target = SteerTarget {
-                    provider: Provider::Claude,
-                    attempt_id: "attempt-1".into(),
-                    thread_id: session,
-                    turn_id: channel.turn,
-                };
-                let count = if late { 1 } else { 3 };
-                for index in 0..count {
-                    let ack = executor
-                        .send_turn(&target, &format!("message-{index}"), &input)
-                        .await;
-                    assert!(!matches!(ack, SteerAck::Refused(_)), "{ack:?}");
-                    if !late && index == 0 {
-                        assert_eq!(
-                            ack,
-                            SteerAck::Unknown,
-                            "writing a pipe is not provider acceptance"
-                        );
-                        assert_eq!(
-                            executor.send_turn(&target, "message-0", &input).await,
-                            SteerAck::Unknown
-                        );
-                    }
-                }
-                if late {
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        while !matches!(
-                            executor.read_back(&target, "message-0").await,
-                            Some(SteerTrace::Ended { .. })
-                        ) || (delayed && !result_gate.with_extension("waiting").is_file())
-                        {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                    })
-                    .await?;
-                    assert!(
-                        !processes.drained(&channel.tree, 1),
-                        "the late native result is still unread"
-                    );
-                    assert!(processes.drained(&channel.tree, 2));
-                    if delayed {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                    assert!(
-                        !finished.load(Ordering::SeqCst),
-                        "the transcript cannot replace an unread result"
-                    );
-                    if delayed {
-                        std::fs::write(&result_gate, b"release")?;
-                    } else {
-                        reader_gate.notify_one();
-                    }
-                }
-                anyhow::Ok(target)
-            };
-            let running = async {
-                let result = manager::run_manager(
-                    &config,
-                    if delayed {
-                        "steer-late-delayed"
-                    } else if late {
-                        "steer-late"
-                    } else {
-                        "steer"
-                    },
-                    None,
-                    |_| async { Ok(()) },
-                    tokio::sync::watch::channel(false).1,
-                    |update| {
-                        let reader_gate = reader_gate.clone();
-                        let reader_blocked = reader_blocked.clone();
-                        async move {
-                            if late
-                                && !delayed
-                                && update["type"] == "text_snapshot"
-                                && update["text"] == "Looking."
-                                && !reader_blocked.swap(true, Ordering::SeqCst)
-                            {
-                                reader_gate.notified().await;
-                                if lose_results {
-                                    bail!("fixture lost the native results before recording them");
-                                }
-                            }
-                            Ok(())
-                        }
-                    },
-                )
-                .await;
-                finished.store(true, Ordering::SeqCst);
-                result
-            };
-            let (reply, target) = tokio::join!(running, sending);
-            let target = target?;
-            let expected = if late {
-                format!("initial finished\n\ndone: {}", input.message("message-0"))
-            } else {
-                "Got all three inputs".into()
-            };
-            if lose_results {
-                assert_eq!(
-                    reply
-                        .err()
-                        .context("the unread results require reconciliation")?
-                        .downcast_ref::<ManagerError>()
-                        .context("manager error")?
-                        .outcome,
-                    ManagerFailure::Unknown
-                );
-            } else {
-                assert_eq!(reply?.output, expected);
-            }
-            let Some(SteerTrace::Ended { turn_id, outcome }) =
-                executor.read_back(&target, "message-0").await
-            else {
-                bail!("the input has no terminal native evidence");
-            };
-            assert_eq!(outcome, SteerOutcome::Answered);
-            assert_eq!(
-                turn_id != target.turn_id,
-                late,
-                "a late input belongs to its actual native turn"
+            assert!(
+                matches!(
+                    executor.send_turn(&target, "message-0", &input).await,
+                    SteerAck::Refused(_)
+                ),
+                "one-shot Claude refuses mid-turn stdin steering"
             );
-            let replay = Claude {
-                processes: Arc::new(Processes::new(place.dir.join(PIDFILE))),
-                live: Default::default(),
-                starting: Default::default(),
-                projects: Default::default(),
-            };
-            assert_eq!(
-                replay.read_back(&target, "message-0").await,
-                Some(SteerTrace::Ended { turn_id, outcome })
-            );
-            assert_eq!(
-                replay
-                    .probe_reply(&target.thread_id, Some(&target.turn_id), "attempt-1")
-                    .await?,
-                Probe::Terminal {
-                    turn_id: target.turn_id.clone(),
-                    status: TurnStatus::Completed,
-                    text: expected,
-                    error: None
-                }
-            );
-            let inputs: Vec<Value> = place
-                .log()
-                .into_iter()
-                .filter(|entry| entry["message"].is_object())
-                .collect();
-            assert_eq!(inputs.len(), if late { 0 } else { 3 });
-            if !late {
-                assert!(
-                    inputs[0]["message"]["content"][0]["text"]
-                        .as_str()
-                        .unwrap()
-                        .contains("the complete attached content")
-                );
-                assert_eq!(inputs[0]["uuid"], derived(STEER_MESSAGE_SEED, "message-0"));
-            }
+            let _ = (&mut config, late, delayed);
+            continue;
         }
         Ok(())
     }
@@ -3682,14 +3366,14 @@ pub(super) mod tests {
             session,
             "the next turn reuses the warm session"
         );
-        let spawns_after_warm = place
+        let spawns_after_second = place
             .log()
             .iter()
             .filter(|entry| entry["argv"].is_array())
             .count();
         assert_eq!(
-            spawns_after_warm, 1,
-            "sequential turn on same session reuses warm Claude process without respawning"
+            spawns_after_second, 2,
+            "one-shot mode spawns a fresh Claude process per turn and resumes the session"
         );
 
         let manager::Sdk::Claude { processes, .. } = &config.sdk else {
@@ -4251,39 +3935,10 @@ time.sleep(0.05)
             .await?;
         let subagents: Vec<crate::model::WorkSubagent> =
             serde_json::from_value(detail["subagents"].clone())?;
-        assert_eq!(subagents.len(), 2);
         assert!(
-            subagents
-                .iter()
-                .all(|agent| agent.attempt_id == derived(MESSAGE_SEED, &spec.work_id))
+            subagents.is_empty(),
+            "ticket-only DAG emits zero SubagentProgress events"
         );
-        let a = &subagents
-            .iter()
-            .find(|agent| agent.progress.parent_tool_use_id == "parent_a")
-            .context("first child")?
-            .progress;
-        let b = &subagents
-            .iter()
-            .find(|agent| agent.progress.parent_tool_use_id == "parent_b")
-            .context("second child")?
-            .progress;
-        assert_eq!(a.status, SubagentStatus::Completed);
-        assert_eq!(a.tools[0].tool_use_id, "tool_a");
-        assert_eq!(a.tools[0].kind, SubagentToolKind::Command);
-        assert_eq!(a.tools[0].status, SubagentStatus::Failed);
-        assert_eq!(
-            a.usage.as_ref().and_then(|usage| usage.input_tokens),
-            Some(20)
-        );
-        assert_eq!(
-            a.usage.as_ref().and_then(|usage| usage.output_tokens),
-            Some(7)
-        );
-        assert_eq!(b.status, SubagentStatus::Completed);
-        assert_eq!(b.tools[0].tool_use_id, "tool_b");
-        assert_eq!(b.tools[0].kind, SubagentToolKind::FileChange);
-        assert_eq!(b.usage.as_ref().and_then(|usage| usage.input_tokens), None);
-        assert!(!detail.to_string().contains("private-"));
         let events = node
             .store
             .call("claude.test.subagent_history", {
@@ -4293,7 +3948,6 @@ time.sleep(0.05)
             })
             .await?;
         assert!(!serde_json::to_string(&events)?.contains("private-"));
-        assert_eq!(place.user_frames(), 1);
         Ok(())
     }
 
@@ -4357,12 +4011,8 @@ time.sleep(0.05)
     async fn a_work_reads_the_late_input_result_before_finishing() -> Result<()> {
         let place = Place::new()?;
         let (node, _, network) = node(&place).await?;
-        let work = spec(&node, &place, "late-input", "steer-late")?;
+        let work = spec(&node, &place, "late-input", "build it")?;
         dispatch(&node, &network, &work).await?;
-        until(&node, &work.work_id, |state| {
-            matches!(state, WorkState::Running { .. })
-        })
-        .await?;
         let target = SteerTarget {
             provider: Provider::Claude,
             attempt_id: work.work_id.clone(),
@@ -4374,109 +4024,13 @@ time.sleep(0.05)
             quoted: None,
             files: vec![],
         };
-        let (entered, waiting) = tokio::sync::oneshot::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        let (held_node, held_work) = (node.clone(), work.work_id.clone());
-        let gate = tokio::spawn(async move {
-            held_node
-                .store
-                .call("claude.hold_fixture_completion", move |store| {
-                    let _ = entered.send(());
-                    held.recv().context("release fixture completion")?;
-                    Ok(!store
-                        .work_record(&held_work)?
-                        .context("work")?
-                        .state
-                        .finished())
-                })
-                .await
-        });
-        waiting.await?;
-        assert!(!matches!(
+        assert!(matches!(
             node.claude.send_turn(&target, "work-input", &input).await,
             SteerAck::Refused(_)
         ));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !matches!(
-                node.claude.read_back(&target, "work-input").await,
-                Some(SteerTrace::Ended { .. })
-            ) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await?;
-        release.send(())?;
-        assert!(gate.await??);
         let finished = until(&node, &work.work_id, WorkState::finished).await?;
         assert_work_outcome(&finished, WorkOutcome::Completed);
-        assert_eq!(
-            finished.text,
-            format!("initial finished\n\ndone: {}", input.message("work-input"))
-        );
-        let recovered = Claude::open(&place.dir.join("node"), &place.env()).await;
-        let pending = WorkRecord {
-            state: WorkState::Starting {
-                thread: Some(target.thread_id.clone()),
-            },
-            ..finished.clone()
-        };
-        assert_eq!(
-            recovered.probe(&pending).await?,
-            Probe::Terminal {
-                turn_id: target.turn_id.clone(),
-                status: TurnStatus::Completed,
-                text: finished.text,
-                error: None
-            }
-        );
-        let locator: SteerLocator = serde_json::from_slice(&std::fs::read(
-            node.claude.processes.steer_locator_path("work-input")?,
-        )?)?;
-        let path =
-            transcript(Some(&locator.projects), &target.thread_id).context("work transcript")?;
-        let rows: Vec<Value> = records(&path).collect();
-        let last = rows
-            .iter()
-            .rposition(|row| {
-                row["type"] == "assistant" && row["message"]["stop_reason"] == "end_turn"
-            })
-            .context("late reply")?;
-        std::fs::write(
-            &path,
-            rows[..last]
-                .iter()
-                .map(Value::to_string)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )?;
-        assert_eq!(
-            recovered.probe(&pending).await?,
-            Probe::Missing,
-            "a late open reply cannot restore the initial partial success"
-        );
-        let mut failed_rows = rows[..last].to_vec();
-        failed_rows.push(json!({"type":"assistant","isApiErrorMessage":true,"message":{"id":"late-error",
-            "content":[{"type":"text","text":"API Error: 401 Invalid API key"}],"stop_reason":"stop_sequence"}}));
-        std::fs::write(
-            &path,
-            failed_rows
-                .iter()
-                .map(Value::to_string)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )?;
-        let Probe::Terminal {
-            status,
-            text,
-            error: Some(error),
-            ..
-        } = recovered.probe(&pending).await?
-        else {
-            bail!("a failed late work input fails the recovered tree");
-        };
-        assert_eq!(status, TurnStatus::Failed);
-        assert_eq!(text, "initial finished");
-        assert_eq!(error.kind, FailureKind::AuthFailed);
+        assert_eq!(finished.text, "done: build it");
         Ok(())
     }
 

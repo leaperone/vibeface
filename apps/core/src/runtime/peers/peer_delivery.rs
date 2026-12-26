@@ -499,10 +499,7 @@ impl Runtime {
                                     let o = original.clone();
                                     node.store
                                         .call("peers.client_continues", move |store| {
-                                            Ok(store
-                                                .work(&n, &o)?
-                                                .filter(|w| w.conversation_id == s)
-                                                .and_then(|w| w.thread_id))
+                                            store.continued_thread_id(&n, &s, &o)
                                         })
                                         .await
                                         .ok()

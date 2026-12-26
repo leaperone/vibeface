@@ -4,9 +4,7 @@ use super::super::test_support::{
 };
 use super::super::*;
 use crate::providers::Provider;
-use crate::scheduling::{
-    JobOutcome, JobState, SchedulerJob, SteerOutcome, TriggerKind, message_trigger,
-};
+use crate::scheduling::{JobOutcome, JobState, SchedulerJob, TriggerKind, message_trigger};
 use vibeface_bridge::failure::{ExecFailure, FailureKind};
 
 #[test]
@@ -831,13 +829,22 @@ fn a_new_owner_replies_to_what_the_old_one_left_unanswered_once() -> Result<()> 
     a_side.mark_started("c", &t1, &a1)?;
     a_side.record_manager_turn(&a1, "system", "thread", Some("turn"), &Default::default())?;
     say(&mut a_side, &net, "m2", true)?;
-    let into = a_side
-        .steer_candidates(&net.network, &local, "boot")?
-        .pop()
-        .context("steer candidate")?
-        .into;
+    assert!(
+        a_side
+            .steer_candidates(&net.network, &local, "boot")?
+            .is_empty()
+    );
+    let into = crate::scheduling::SteerTarget {
+        provider: Provider::Codex,
+        attempt_id: a1.clone(),
+        thread_id: "thread".into(),
+        turn_id: "turn".into(),
+    };
     let m2 = message_trigger("m2");
-    assert!(a_side.begin_steer(&net.network, &local, "boot", ("c", &m2), &into, None)?);
+    assert!(
+        !a_side.begin_steer(&net.network, &local, "boot", ("c", &m2), &into, None)?,
+        "one-shot providers refuse begin_steer"
+    );
     a_side.finish_job(
         &net.a,
         &net.network,
@@ -848,19 +855,28 @@ fn a_new_owner_replies_to_what_the_old_one_left_unanswered_once() -> Result<()> 
         "both",
         3,
     )?;
-    let answered = JobState::Steered {
-        into,
-        receipt: None,
-        outcome: SteerOutcome::Answered,
-    };
-    a_side.settle_steer(&net.a, &net.network, "c", &m2, answered.clone())?;
-    a_side.settle_steer(&net.a, &net.network, "c", &m2, answered)?;
-    let markers: i64 = a_side.connection.query_row(
-        "SELECT count(*) FROM events WHERE instr(envelope,'message_steered')>0",
-        [],
-        |r| r.get(0),
+    assert_eq!(
+        a_side.scheduler_job("c", &m2)?.context("m2")?.state,
+        JobState::Queued
+    );
+    let second = a_side
+        .claim_next_fixture(&net.a, &net.network, "c", "boot", "cfg")?
+        .context("m2 job")?;
+    let (t2, a2) = (
+        second.job.trigger.clone(),
+        second.job.state.attempt().context("m2 attempt")?.id.clone(),
+    );
+    a_side.mark_started("c", &t2, &a2)?;
+    a_side.finish_job(
+        &net.a,
+        &net.network,
+        "c",
+        &t2,
+        &a2,
+        JobOutcome::Completed,
+        "second",
+        3,
     )?;
-    assert_eq!(markers, 1, "a settled steer is recorded once");
     say(&mut a_side, &net, "m3", true)?;
     let third = a_side
         .claim_next_fixture(&net.a, &net.network, "c", "boot", "cfg")?

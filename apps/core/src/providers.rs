@@ -602,7 +602,7 @@ impl ProviderDescriptor {
             } else {
                 SandboxMode::ProviderControlled
             },
-            steer: !matches!(provider, Provider::Cursor | Provider::Antigravity),
+            steer: false,
             concurrency: if matches!(
                 provider,
                 Provider::Codex | Provider::Claude | Provider::Antigravity
@@ -634,13 +634,7 @@ impl ProviderDescriptor {
             } else {
                 TextStreamMode::DeltaAndSnapshot
             },
-            cancel_confirmation_evidence: match provider {
-                Provider::Codex => CancelEvidence::AppServerTurnEnd,
-                Provider::Cursor => CancelEvidence::ProviderTerminal,
-                Provider::Claude | Provider::Pi | Provider::Opencode | Provider::Antigravity => {
-                    CancelEvidence::ProviderTerminalOrManagedProcessExit
-                }
-            },
+            cancel_confirmation_evidence: CancelEvidence::ProviderTerminalOrManagedProcessExit,
         }
     }
 
@@ -747,11 +741,9 @@ impl Provider {
         Ok(())
     }
 
-    /// Each bot on the provider runs in a resident instance of its own, with a private store under
-    /// the data directory (see `CursorInstance`), and each of its turns takes a new tool token
-    /// rather than the one its previous turn had.
+    /// One-shot execution disables per-Bot resident instances across all providers.
     pub fn instance_per_bot(self) -> bool {
-        self == Provider::Cursor
+        false
     }
 
     /// A Codex bot runs its turns on this Node's App Server, which must be up first.
@@ -760,13 +752,7 @@ impl Provider {
     }
 
     pub fn sessions(self) -> Sessions {
-        match self {
-            Provider::Codex => Sessions::AppServer,
-            Provider::Opencode => Sessions::Store(crate::runtime::opencode::SERVER),
-            Provider::Cursor | Provider::Claude | Provider::Pi | Provider::Antigravity => {
-                Sessions::Process
-            }
-        }
+        Sessions::Process
     }
 
     /// What a work on the provider can ask for.
@@ -780,7 +766,7 @@ impl Provider {
                 self,
                 Provider::Codex | Provider::Claude | Provider::Pi | Provider::Antigravity
             ),
-            any_thread: self == Provider::Codex,
+            any_thread: false,
         }
     }
 
@@ -1075,7 +1061,7 @@ impl Providers {
             || self
                 .execution
                 .iter()
-                .any(|provider| provider.on_app_server())
+                .any(|provider| *provider == Provider::Codex)
     }
 
     pub fn validate(&self, codex_agent: bool) -> Result<()> {
@@ -1549,7 +1535,7 @@ impl Local {
     /// Whether the Node starts the provider's program itself: Codex on the system App Server
     /// runs the program and variables of that server.
     pub fn launches(&self, provider: Provider) -> bool {
-        !provider.on_app_server() || self.switches.codex_app_server.mode == AppServerMode::Spawn
+        provider != Provider::Codex || self.switches.codex_app_server.mode == AppServerMode::Spawn
     }
 
     pub fn validate(&self, codex_agent: bool) -> Result<()> {
@@ -1564,21 +1550,21 @@ impl Local {
             .flatten()
     }
 
-    /// The variables reach only an App Server the Node starts; the system one keeps its own.
-    pub fn codex_target(&self, codex_agent: bool) -> CodexTarget {
+    /// Default Codex runs one-shot `codex exec` and never spawns `codex app-server`.
+    /// App Server is used only when `AppServerMode::System` is explicitly configured with a socket.
+    pub fn codex_target(&self, _codex_agent: bool) -> CodexTarget {
         let app_server = &self.switches.codex_app_server;
-        match (self.switches.app_server_used(codex_agent), app_server.mode) {
-            (false, _) => CodexTarget::Off,
-            (true, AppServerMode::System) => match &app_server.socket {
+        match app_server.mode {
+            AppServerMode::System => match &app_server.socket {
                 Some(socket) => CodexTarget::System(socket.clone()),
                 None => CodexTarget::Off,
             },
-            (true, AppServerMode::Spawn) => CodexTarget::Spawn(CodexLaunch {
-                bin: self.bin(Provider::Codex),
-                env: self.launch_env(Provider::Codex),
-                external_auth: self.codex_external_auth(),
-            }),
+            AppServerMode::Spawn => CodexTarget::Off,
         }
+    }
+
+    pub fn launches_app_server(&self, provider: Provider) -> bool {
+        provider == Provider::Codex && matches!(self.codex_target(true), CodexTarget::System(_))
     }
 }
 
@@ -1890,10 +1876,10 @@ mod tests {
     }
 
     #[test]
-    fn cursor_cancel_confirmation_requires_the_provider_terminal() {
+    fn cursor_cancel_confirmation_requires_the_provider_terminal_or_process_exit() {
         assert_eq!(
             Provider::Cursor.capabilities()["cancel_confirmation_evidence"],
-            "provider_terminal"
+            "provider_terminal_or_managed_process_exit"
         );
     }
 
@@ -1909,10 +1895,13 @@ mod tests {
         assert!(local.validate(true).is_ok());
         local.switches.execution.insert(Provider::Codex);
         assert!(local.validate(false).is_ok());
-        assert!(matches!(local.codex_target(false), CodexTarget::Spawn(_)));
+        assert!(
+            local.codex_target(false) == CodexTarget::Off,
+            "default Codex uses one-shot codex exec"
+        );
         local.switches.execution.clear();
         assert!(local.validate(true).is_ok());
-        assert!(matches!(local.codex_target(true), CodexTarget::Spawn(_)));
+        assert!(local.codex_target(true) == CodexTarget::Off);
         assert!(local.codex_target(false) == CodexTarget::Off);
         local.switches.execution.insert(Provider::Cursor);
         assert!(
@@ -1945,15 +1934,16 @@ mod tests {
             env,
         };
         assert!(local.switches.validate(false).is_ok());
-        assert!(matches!(local.codex_target(false), CodexTarget::Spawn(_)));
+        assert!(local.codex_target(false) == CodexTarget::Off);
         local.switches.codex_app_server = AppServer {
             mode: AppServerMode::Spawn,
             socket: Some("/tmp/kept.sock".into()),
         };
-        let CodexTarget::Spawn(launch) = local.codex_target(false) else {
-            panic!("spawn mode starts the Node's own App Server");
-        };
-        assert_eq!(launch.env["CPA_API_KEY"], "fixture-value");
+        assert!(local.codex_target(false) == CodexTarget::Off);
+        assert_eq!(
+            local.launch_env(Provider::Codex)["CPA_API_KEY"],
+            "fixture-value"
+        );
         local.switches.codex_app_server.mode = AppServerMode::System;
         assert!(local.codex_target(false) == CodexTarget::System("/tmp/kept.sock".into()));
         local.switches.codex_app_server.socket = Some("relative.sock".into());
@@ -2051,13 +2041,13 @@ mod tests {
                 ("FIXTURE_API_KEY".into(), Some("fixture-auth".into())),
             ]),
         )?;
-        let CodexTarget::Spawn(launch) = local.codex_target(false) else {
-            panic!("the selected Codex executes work");
-        };
-        let output = std::process::Command::new(&launch.bin)
+        let launch_bin = local.bin(Provider::Codex);
+        let launch_env = local.launch_env(Provider::Codex);
+        assert!(local.codex_target(false) == CodexTarget::Off);
+        let output = std::process::Command::new(&launch_bin)
             .arg("--version")
             .env_clear()
-            .envs(&launch.env)
+            .envs(&launch_env)
             .output()?;
         assert!(
             output.status.success(),
@@ -2068,12 +2058,12 @@ mod tests {
             String::from_utf8(output.stdout)?,
             format!("fixture-node:{}\n", bin.join("codex").display())
         );
-        assert_eq!(launch.env["FIXTURE_API_KEY"], "fixture-auth");
+        assert_eq!(launch_env["FIXTURE_API_KEY"], "fixture-auth");
         assert_eq!(
             local.env.get(Provider::Codex)["PATH"],
             dir.join("empty").to_string_lossy()
         );
-        assert_eq!(local.launch_env(Provider::Codex), launch.env);
+        assert_eq!(local.launch_env(Provider::Codex), launch_env);
         assert!(local.launch_env(Provider::Cursor).is_empty());
         for provider in Provider::ALL.into_iter().filter(|p| *p != Provider::Codex) {
             let program = bin.join(provider.default_bin());
@@ -2222,16 +2212,16 @@ requires_openai_auth = false
         };
         local.switches.execution.insert(Provider::Codex);
         roots.apply(&mut local)?;
-        let CodexTarget::Spawn(launch) = local.codex_target(false) else {
-            unreachable!()
-        };
+        assert!(local.codex_target(false) == CodexTarget::Off);
+        let launch_bin = local.bin(Provider::Codex);
+        let launch_env = local.launch_env(Provider::Codex);
         assert_eq!(
-            Provider::Codex.key_variables(&launch.env)?,
+            Provider::Codex.key_variables(&launch_env)?,
             vec!["FIXTURE_API_KEY", "FIXTURE_HEADER_TOKEN"]
         );
-        let output = std::process::Command::new(launch.bin)
+        let output = std::process::Command::new(launch_bin)
             .env_clear()
-            .envs(launch.env)
+            .envs(launch_env)
             .output()?;
         assert!(output.status.success());
         assert_eq!(output.stdout, bytes);

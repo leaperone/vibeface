@@ -1158,7 +1158,8 @@ fn workspace_assignment_waits_for_native_work_and_the_last_real_summary() -> Res
             assert!(
                 origin
                     .raw_work_steer_target(&net.network, &local, "c", &work.work_id)?
-                    .is_some()
+                    .is_none(),
+                "one-shot providers do not expose mid-turn steer targets"
             );
             workspace_input_fixture(
                 &net,
@@ -1258,9 +1259,13 @@ fn workspace_assignment_waits_for_native_work_and_the_last_real_summary() -> Res
                 task_state(&origin, &net, "task")?,
                 TaskState::Running
             );
+            assert!(matches!(
+                origin.work_record(&work.work_id)?.unwrap().state,
+                crate::work::WorkState::Running { .. }
+            ));
             assert_eq!(
                 origin.work(&net.network, &work.work_id)?.unwrap().state,
-                WorkStatus::Running
+                WorkStatus::Accepted
             );
             assert!(matches!(
                 origin.scheduler_job("c", &followup.trigger)?.unwrap().state,

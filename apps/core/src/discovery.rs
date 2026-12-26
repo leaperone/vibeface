@@ -503,7 +503,7 @@ pub fn missing(target: &Target, requested: Option<Provider>, host: &Host) -> Res
             target
                 .manager
                 .as_ref()
-                .is_some_and(|m| m.provider.on_app_server()),
+                .is_some_and(|m| m.provider == Provider::Codex),
         );
     let mut paths = Paths::default();
     let server = &local.switches.codex_app_server;
@@ -515,7 +515,7 @@ pub fn missing(target: &Target, requested: Option<Provider>, host: &Host) -> Res
     }
     let bot = target.manager.as_ref().map(|manager| manager.provider);
     for provider in Provider::ALL {
-        let launches = match provider.on_app_server() {
+        let launches = match provider == Provider::Codex {
             true => codex && spawn,
             false => {
                 requested == Some(provider)
