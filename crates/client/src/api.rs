@@ -105,6 +105,8 @@ pub enum ReadRequest {
     RelaySettings,
     #[serde(deserialize_with = "empty_operation")]
     TriageSettings,
+    #[serde(deserialize_with = "empty_operation")]
+    McpTokens,
     ProviderModels {
         provider: Provider,
     },
@@ -659,6 +661,34 @@ pub enum Action {
     RevokeDecisionToken {
         token_id: String,
     },
+    CreateMcpToken {
+        label: String,
+    },
+    RevokeMcpToken {
+        token_id: String,
+    },
+    DispatchWork {
+        conversation_id: String,
+        call_ref: String,
+        title: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_node: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<Provider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continues: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation: Option<String>,
+    },
     #[serde(deserialize_with = "empty_operation")]
     TestWebhook,
     #[serde(deserialize_with = "empty_operation")]
@@ -868,6 +898,7 @@ pub struct Client {
     generation: String,
     writes: Arc<Semaphore>,
     decision_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
+    mcp_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
     active: Arc<AtomicBool>,
     revoked: Arc<AtomicBool>,
     write_gate: Arc<AtomicWriteGate>,
@@ -901,6 +932,7 @@ impl Client {
             session,
             Arc::new(Mutex::new(outbox)),
             Arc::new(Semaphore::new(8)),
+            Arc::new(Mutex::new(BTreeMap::new())),
             Arc::new(Mutex::new(BTreeMap::new())),
             Arc::new(ClientGenerations::default()),
             Arc::new(ReplayState::default()),
@@ -967,9 +999,11 @@ impl Client {
             Arc::new(Mutex::new(outbox)),
             Arc::new(Semaphore::new(8)),
             Arc::new(Mutex::new(BTreeMap::new())),
+            Arc::new(Mutex::new(BTreeMap::new())),
             Arc::new(ClientGenerations::default()),
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn offline_generation(
         key: Arc<ClientKey>,
         endpoint: Endpoint,
@@ -977,6 +1011,7 @@ impl Client {
         outbox: Arc<Mutex<Outbox>>,
         writes: Arc<Semaphore>,
         decision_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
+        mcp_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
         generations: Arc<ClientGenerations>,
     ) -> Result<Self> {
         let target = endpoint.node_id().to_owned();
@@ -1016,6 +1051,7 @@ impl Client {
             generation: uuid::Uuid::new_v4().to_string(),
             writes,
             decision_tokens,
+            mcp_tokens,
             active: Arc::new(AtomicBool::new(false)),
             revoked: Arc::new(AtomicBool::new(false)),
             write_gate,
@@ -1032,6 +1068,7 @@ impl Client {
             self.outbox.clone(),
             self.writes.clone(),
             self.decision_tokens.clone(),
+            self.mcp_tokens.clone(),
             self.generations.clone(),
         )?;
         self.close();
@@ -1158,6 +1195,7 @@ impl Client {
         outbox: Arc<Mutex<Outbox>>,
         writes: Arc<Semaphore>,
         decision_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
+        mcp_tokens: Arc<Mutex<BTreeMap<String, DecisionToken>>>,
         generations: Arc<ClientGenerations>,
         replay_state: Arc<ReplayState>,
     ) -> Result<Self> {
@@ -1200,6 +1238,7 @@ impl Client {
             generation,
             writes,
             decision_tokens,
+            mcp_tokens,
             active: Arc::new(AtomicBool::new(true)),
             revoked: Arc::new(AtomicBool::new(false)),
             write_gate,
@@ -1242,6 +1281,7 @@ impl Client {
             self.outbox.clone(),
             self.writes.clone(),
             self.decision_tokens.clone(),
+            self.mcp_tokens.clone(),
             self.generations.clone(),
             replay_state,
         )
@@ -1264,6 +1304,13 @@ impl Client {
     pub fn take_decision_token(&self, operation_id: &str) -> Result<Option<DecisionToken>> {
         Ok(self
             .decision_tokens
+            .lock()
+            .map_err(|_| anyhow::anyhow!("token lock poisoned"))?
+            .remove(operation_id))
+    }
+    pub fn take_mcp_token(&self, operation_id: &str) -> Result<Option<DecisionToken>> {
+        Ok(self
+            .mcp_tokens
             .lock()
             .map_err(|_| anyhow::anyhow!("token lock poisoned"))?
             .remove(operation_id))
@@ -2093,7 +2140,10 @@ impl Client {
         match sent {
             Ok(mut result) => {
                 let request: Value = serde_json::from_slice(&operation.bytes)?;
-                if request["method"] == "create_decision_token" {
+                if matches!(
+                    request["method"].as_str(),
+                    Some("create_decision_token" | "create_mcp_token")
+                ) {
                     let token = result
                         .as_object_mut()
                         .and_then(|o| o.remove("token"))
@@ -2105,8 +2155,12 @@ impl Client {
                         .as_str()
                         .context("token ID missing")?
                         .to_owned();
-                    let mut secrets = self
-                        .decision_tokens
+                    let target = if request["method"] == "create_mcp_token" {
+                        &self.mcp_tokens
+                    } else {
+                        &self.decision_tokens
+                    };
+                    let mut secrets = target
                         .lock()
                         .map_err(|_| anyhow::anyhow!("token lock poisoned"))?;
                     ensure!(
@@ -2888,6 +2942,72 @@ impl Client {
                 "decision-token".into(),
                 None,
             ),
+            Action::CreateMcpToken { label } => (
+                false,
+                "create_mcp_token",
+                json!({"label":label}),
+                "mcp-token".into(),
+                None,
+            ),
+            Action::RevokeMcpToken { token_id } => (
+                false,
+                "revoke_mcp_token",
+                json!({"token_id":token_id}),
+                "mcp-token".into(),
+                None,
+            ),
+            Action::DispatchWork {
+                conversation_id,
+                call_ref,
+                title,
+                prompt,
+                target_node,
+                agent,
+                cwd,
+                model,
+                effort,
+                continues,
+                thread,
+                isolation,
+            } => {
+                let mut payload = json!({
+                    "conversation_id": conversation_id,
+                    "call_ref": call_ref,
+                    "title": title,
+                    "prompt": prompt,
+                });
+                if let Some(v) = target_node {
+                    payload["target_node"] = json!(v);
+                }
+                if let Some(v) = agent {
+                    payload["agent"] = json!(v);
+                }
+                if let Some(v) = cwd {
+                    payload["cwd"] = json!(v);
+                }
+                if let Some(v) = model {
+                    payload["model"] = json!(v);
+                }
+                if let Some(v) = effort {
+                    payload["effort"] = json!(v);
+                }
+                if let Some(v) = continues {
+                    payload["continues"] = json!(v);
+                }
+                if let Some(v) = thread {
+                    payload["thread"] = json!(v);
+                }
+                if let Some(v) = isolation {
+                    payload["isolation"] = json!(v);
+                }
+                (
+                    true,
+                    "dispatch_work",
+                    payload,
+                    format!("dispatch:{conversation_id}:{call_ref}"),
+                    None,
+                )
+            }
             Action::ConfirmWritable => (
                 false,
                 "confirm_writable",
@@ -3349,6 +3469,7 @@ impl ReadRequest {
             ),
             Self::RelaySettings => (false, "relay_settings", json!({})),
             Self::TriageSettings => (false, "triage_settings", json!({})),
+            Self::McpTokens => (false, "mcp_tokens", json!({})),
             Self::ProviderModels { provider } => {
                 (false, "provider_models", json!({"provider":provider}))
             }

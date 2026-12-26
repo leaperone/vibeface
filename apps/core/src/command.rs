@@ -176,6 +176,10 @@ client_commands! {
     TestWebhook("test_webhook", Params, |params| params) => (Long, Enter, false, false, Allowed, Captured, None);
     CreateDecisionToken("create_decision_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
     RevokeDecisionToken("revoke_decision_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
+    McpTokens("mcp_tokens", Params, |params| params) => (Read, Enter, false, false, Allowed, Captured, None);
+    CreateMcpToken("create_mcp_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
+    RevokeMcpToken("revoke_mcp_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
+    CreateMcpApprovalCode("create_mcp_approval_code", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
     Subscribe("subscribe", Params, |params| params) => (Ordered, Exempt, false, false, Unavailable, Captured, Subscribe);
     Rpc("rpc", BusinessInput, decode_business) => (Ordered, Enter, false, false, Allowed, Captured, None);
     LocalAccess("local_access", Params, |params| params) => (Ordered, Enter, false, false, Unavailable, Captured, None);
@@ -266,6 +270,7 @@ business_commands! {
     ReadArtifact("read_artifact") => (Read, AuthoritativeWriter, None);
     UploadAttachment("upload_attachment") => (Ordered, AuthoritativeWriter, None);
     InterruptWork("interrupt_work") => (Control, AuthoritativeWriter, None);
+    DispatchWork("dispatch_work") => (Ordered, AuthoritativeWriter, None);
     CodexState("codex_state") => (Ordered, AuthoritativeWriter, None);
     Bots("bots") => (Read, CommittedDisplay, None);
     Questions("questions") => (Read, CommittedDisplay, None);

@@ -163,10 +163,11 @@ pub(crate) enum TriggerTag {
     BotMessage,
     Schedule,
     WorkQuestion,
+    Client,
 }
 
 impl TriggerTag {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Message,
         Self::Work,
         Self::Task,
@@ -174,6 +175,7 @@ impl TriggerTag {
         Self::BotMessage,
         Self::Schedule,
         Self::WorkQuestion,
+        Self::Client,
     ];
 
     fn name(self) -> &'static str {
@@ -185,6 +187,7 @@ impl TriggerTag {
             Self::BotMessage => "bot_message",
             Self::Schedule => "schedule",
             Self::WorkQuestion => "work_question",
+            Self::Client => "client",
         }
     }
 
@@ -195,7 +198,12 @@ impl TriggerTag {
     pub(crate) fn allows_peer_delivery(self) -> bool {
         matches!(
             self,
-            Self::Message | Self::Work | Self::Assignment | Self::BotMessage | Self::WorkQuestion
+            Self::Message
+                | Self::Work
+                | Self::Assignment
+                | Self::BotMessage
+                | Self::WorkQuestion
+                | Self::Client
         )
     }
 }
@@ -213,6 +221,8 @@ pub(crate) enum Trigger<'a> {
     },
     /// The ID of a question a dispatched work asked; see `WorkQuestion::id`.
     WorkQuestion(&'a str),
+    /// A direct client/MCP dispatch keyed by its `call_ref`.
+    Client(&'a str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -243,6 +253,7 @@ impl<'a> Trigger<'a> {
             TriggerTag::Assignment => Self::Assignment(id()?),
             TriggerTag::BotMessage => Self::BotMessage(id()?),
             TriggerTag::WorkQuestion => Self::WorkQuestion(id()?),
+            TriggerTag::Client => Self::Client(id()?),
             TriggerTag::Schedule => {
                 let (id, slot) = value.split_once(':').ok_or(TriggerError::InvalidSchedule)?;
                 vibeface_protocol::validate_id(id).map_err(|_| TriggerError::InvalidSchedule)?;
@@ -264,6 +275,7 @@ impl<'a> Trigger<'a> {
             Self::BotMessage(id) => (TriggerTag::BotMessage, id),
             Self::Schedule { id, .. } => (TriggerTag::Schedule, id),
             Self::WorkQuestion(id) => (TriggerTag::WorkQuestion, id),
+            Self::Client(id) => (TriggerTag::Client, id),
         }
     }
 
@@ -298,6 +310,11 @@ pub fn task_trigger(work_id: &str) -> String {
 /// The trigger for a workspace assignment.
 pub fn assignment_trigger(assignment_id: &str) -> String {
     Trigger::Assignment(assignment_id).to_string()
+}
+
+/// The trigger for a direct client or MCP dispatch.
+pub fn client_trigger(call_ref: &str) -> String {
+    Trigger::Client(call_ref).to_string()
 }
 
 /// What an agent task's coordination job did that its work must follow.

@@ -2797,7 +2797,7 @@ impl Runtime {
 
     /// 忽略 on a card about a request this Node asked for and does not hold closes the card instead of failing, so a
     /// request the person settled elsewhere stops waiting on them. True when the card is closed, now or already.
-    async fn close_lost_question(&self, network: &str, question: &str) -> Result<bool> {
+    pub(crate) async fn close_lost_question(&self, network: &str, question: &str) -> Result<bool> {
         let bound = |requests: &HashMap<String, HeldRequest>| {
             requests
                 .values()
@@ -2849,7 +2849,7 @@ impl Runtime {
 
     /// Persists the answer before returning. A held request queues private control work,
     /// while an ordinary question keeps its original scheduling target.
-    async fn post_answer(
+    pub(crate) async fn post_answer(
         &self,
         network: &str,
         question: &str,

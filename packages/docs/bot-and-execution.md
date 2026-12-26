@@ -15,7 +15,9 @@ Bot 的名称、职责、项目偏好和聊天是共享记录。创建 Bot 不�
 
 本人消息可以引用同一聊天里的另一条消息。协调 Agent 看到的这条消息带 `quotes`，内含被引用消息的 `author`、`seq`、`role` 和前 1000 字节正文；需要更多内容时按 `author` 和 `seq` 用 `context` 读取。本机还没有被引用的消息时，`quotes` 为 `{"unavailable":true}`。
 
-当前接入 Codex、Claude Code、pi、opencode 与 Cursor。它们的图片、补充输入和续接会话能力有差异，接入列表不代表全部产品与模型组合都已实测。操作步骤见 [配置管理 Agent](node.md#配置管理-agent)。
+当前接入 Codex、Claude Code、pi、opencode、Cursor 与 Antigravity。它们的图片、补充输入和续接会话能力有差异，接入列表不代表全部产品与模型组合都已实测。操作步骤见 [配置管理 Agent](node.md#配置管理-agent)。
+
+外部客户端还可以通过统一的 Vibeface MCP（Node HTTP `/mcp` 或 CLI stdio `vibeface mcp`）读取状态、回答问题或直接向本机/远端 Node 的已启用执行 Agent 派发工作；MCP 派发同样受 `roots`、`providers.execution` 与 `call_ref` 幂等检查约束，并写入共享 DAG。
 
 ## 复用本机 Codex 与 Claude Code
 

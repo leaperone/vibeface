@@ -2353,7 +2353,7 @@ impl Runtime {
     /// Has the provider start a registered work when `start` says this call may, and reports
     /// the work as `track_work` answers: `may_send` when the caller sends the Codex turn itself,
     /// `waiting` while another writer uses its directory.
-    async fn start_tracked(
+    pub(super) async fn start_tracked(
         self: &Arc<Self>,
         network: &str,
         spec: &WorkSpec,
@@ -2501,7 +2501,11 @@ impl Runtime {
     }
 
     /// The `wait_work` answer: the agent, and for a Codex thread the App Server that has it.
-    async fn ready(&self, network: &str, args: &Value) -> vibeface_control::agent::Ready {
+    pub(super) async fn ready(
+        &self,
+        network: &str,
+        args: &Value,
+    ) -> vibeface_control::agent::Ready {
         let agent = self.ready_for(network, args).await;
         let thread_at = match (agent, args["thread"].as_str()) {
             (Some(agent), Some(thread)) if agent.on_app_server() => {

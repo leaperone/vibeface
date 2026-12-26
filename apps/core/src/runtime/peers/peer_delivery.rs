@@ -481,6 +481,47 @@ impl Runtime {
                 }
                 PeerCommand::Dispatch { spec } => {
                     let admitted = self.accept_dispatch(network, spec.as_ref().clone(), &Value::Null).await?;
+                    if admitted.created
+                        && crate::scheduling::Trigger::tag_of(&admitted.spec.trigger)
+                            == Some(crate::scheduling::TriggerTag::Client)
+                        && matches!(admitted.record.kind, WorkKind::Agent(_))
+                    {
+                        let node = self.clone();
+                        let network = network.to_owned();
+                        let spec = admitted.spec.clone();
+                        let record = admitted.record.clone();
+                        tokio::spawn(async move {
+                            let thread = match &spec.continues {
+                                None => spec.thread.clone(),
+                                Some(original) => {
+                                    let n = network.clone();
+                                    let s = spec.conversation.clone();
+                                    let o = original.clone();
+                                    node.store
+                                        .call("peers.client_continues", move |store| {
+                                            Ok(store
+                                                .work(&n, &o)?
+                                                .filter(|w| w.conversation_id == s)
+                                                .and_then(|w| w.thread_id))
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                }
+                            };
+                            if let Err(error) = node
+                                .start_client_work(&network, &spec, record, thread, &Value::Null)
+                                .await
+                            {
+                                tracing::warn!(
+                                    event = "work.client_start_failed",
+                                    %error,
+                                    work_id = spec.work_id,
+                                    "remote client work did not start"
+                                );
+                            }
+                        });
+                    }
                     Ok(Some(json!({"work_id":admitted.record.work_id,"state":admitted.record.state.name()})))
                 }
                 PeerCommand::Stop { conversation_id, work_id } => {
@@ -507,7 +548,11 @@ impl Runtime {
                     || error
                         .downcast_ref::<vibeface_bridge::failure::ExecFailure>()
                         .is_some_and(|failure| {
-                            failure.kind == vibeface_bridge::failure::FailureKind::NoBot
+                            matches!(
+                                failure.kind,
+                                vibeface_bridge::failure::FailureKind::NoBot
+                                    | vibeface_bridge::failure::FailureKind::ExecutionDisabled
+                            )
                         }) =>
             {
                 (

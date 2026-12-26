@@ -125,7 +125,11 @@ impl Runtime {
         // does not reach, so such a work gets no access.
         if matches!(
             crate::scheduling::Trigger::tag_of(&work.trigger),
-            Some(crate::scheduling::TriggerTag::Task | crate::scheduling::TriggerTag::Assignment)
+            Some(
+                crate::scheduling::TriggerTag::Task
+                    | crate::scheduling::TriggerTag::Assignment
+                    | crate::scheduling::TriggerTag::Client
+            )
         ) {
             return;
         }

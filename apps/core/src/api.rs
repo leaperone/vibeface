@@ -1,4 +1,5 @@
 use crate::{identity::local::BootstrapCapability, runtime::Runtime};
+mod mcp;
 mod static_assets;
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -31,6 +32,7 @@ pub(crate) const MAX_CLIENT_SOCKETS: usize = 256;
 pub const TOOL_PATH: &str = "/sdk.v1.SdkCustomToolCallbackService/CallCustomTool";
 const MAX_DECISIONS: usize = 16;
 const DECISIONS_PER_MINUTE: u32 = 12;
+const OAUTH_REQUESTS_PER_MINUTE: u32 = 30;
 const MAX_DECISION_SOURCES: usize = 256;
 /// Non-blocking OSC 7501 terminal status observations from `vibeface watch` or `vibeface report`.
 const OBSERVATIONS_STATUS: &str = "/api/observations/status";
@@ -45,10 +47,12 @@ struct App {
     node: Arc<Runtime>,
     sites: Vec<Site>,
     decisions: Arc<DecisionLimit>,
+    oauth: Arc<DecisionLimit>,
     /// The `/api/client` connections each browser address holds, counted on `listen` alone.
     addresses: Option<crate::net::Shares>,
     assets: Option<Arc<StaticAssets>>,
     local: bool,
+    external_mcp: bool,
 }
 
 impl App {
@@ -57,9 +61,11 @@ impl App {
             node,
             sites,
             decisions: Arc::new(DecisionLimit::default()),
+            oauth: Arc::new(DecisionLimit::with_rate(OAUTH_REQUESTS_PER_MINUTE)),
             addresses: None,
             assets,
             local: false,
+            external_mcp: false,
         }
     }
 }
@@ -67,18 +73,24 @@ impl App {
 struct DecisionLimit {
     active: Arc<tokio::sync::Semaphore>,
     sources: Mutex<HashMap<IpAddr, (i64, u32)>>,
+    per_minute: u32,
 }
 
 impl Default for DecisionLimit {
     fn default() -> Self {
-        Self {
-            active: Arc::new(tokio::sync::Semaphore::new(MAX_DECISIONS)),
-            sources: Mutex::new(HashMap::new()),
-        }
+        Self::with_rate(DECISIONS_PER_MINUTE)
     }
 }
 
 impl DecisionLimit {
+    fn with_rate(per_minute: u32) -> Self {
+        Self {
+            active: Arc::new(tokio::sync::Semaphore::new(MAX_DECISIONS)),
+            sources: Mutex::new(HashMap::new()),
+            per_minute,
+        }
+    }
+
     fn enter(&self, source: IpAddr, now_ms: i64) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
         // Per client address as the relay and `listen` count them: an IPv6 /56, not each host.
         let source = crate::net::client_address(source);
@@ -99,7 +111,7 @@ impl DecisionLimit {
             return Err(denied());
         }
         let (_, used) = sources.entry(source).or_insert((now_ms, 0));
-        if *used >= DECISIONS_PER_MINUTE {
+        if *used >= self.per_minute {
             return Err(denied());
         }
         *used += 1;
@@ -554,12 +566,37 @@ fn browser_router_with_assets(
     }
     let mut routes = Router::new();
     if app.node.config.web_enabled {
+        app.external_mcp = true;
         routes = routes
             .route("/api/info", get(info))
             .fallback(frontend)
             .route("/api/local/setup", post(local_setup))
             .route("/api/client", get(client_gateway))
-            .route("/api/decision", post(decision));
+            .route("/api/decision", post(decision))
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(mcp::protected_resource_metadata),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(mcp::protected_resource_metadata),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(mcp::authorization_server_metadata),
+            )
+            .route("/oauth/register", post(mcp::oauth_register))
+            .route(
+                "/oauth/authorize",
+                get(mcp::oauth_authorize_get).post(mcp::oauth_authorize_post),
+            )
+            .route("/oauth/token", post(mcp::oauth_token))
+            .route(
+                "/mcp",
+                post(mcp::mcp_post)
+                    .get(mcp::mcp_get)
+                    .delete(mcp::mcp_delete),
+            );
         if local {
             routes = routes
                 .route("/api/local/info", get(local_info))
@@ -596,8 +633,24 @@ async fn boundary(State(app): State<App>, request: Request, next: Next) -> Respo
     .await
     .and_then(|()| {
         // Admission comes before maintenance or any discovery and dial work.
-        if request.uri().path() == "/api/decision" && *request.method() == Method::POST {
+        let path = request.uri().path();
+        if path == "/api/decision" && *request.method() == Method::POST {
             app.decisions
+                .enter(
+                    client_ip(
+                        ip,
+                        request.headers(),
+                        &app.node.config.forwarding.trusted_proxies,
+                    ),
+                    crate::clock::now_ms(),
+                )
+                .map(Some)
+        } else if matches!(
+            path,
+            "/oauth/register" | "/oauth/token" | "/oauth/authorize"
+        ) && matches!(*request.method(), Method::GET | Method::POST)
+        {
+            app.oauth
                 .enter(
                     client_ip(
                         ip,
@@ -644,13 +697,15 @@ async fn boundary(State(app): State<App>, request: Request, next: Next) -> Respo
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        app.assets.as_ref().map_or_else(
-            || HeaderValue::from_static(DEFAULT_CONTENT_SECURITY_POLICY),
-            |assets| assets.content_security_policy.clone(),
-        ),
-    );
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            app.assets.as_ref().map_or_else(
+                || HeaderValue::from_static(DEFAULT_CONTENT_SECURITY_POLICY),
+                |assets| assets.content_security_policy.clone(),
+            ),
+        );
+    }
     response
 }
 
@@ -698,20 +753,39 @@ async fn check_boundary(
     }
     let unsafe_method = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     if unsafe_method {
-        let content_type = one_header(headers, header::CONTENT_TYPE.as_str())
-            .and_then(|value| value.split(';').next())
-            .map(str::trim);
-        if content_type != Some("application/json") {
-            return Err(ApiError(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "application/json required".into(),
-            ));
+        let is_mcp_delete = path == "/mcp" && *method == Method::DELETE;
+        if !is_mcp_delete {
+            let content_type = one_header(headers, header::CONTENT_TYPE.as_str())
+                .and_then(|value| value.split(';').next())
+                .map(str::trim);
+            let allowed_ct = match path {
+                "/oauth/authorize" => content_type == Some("application/x-www-form-urlencoded"),
+                "/oauth/token" => matches!(
+                    content_type,
+                    Some("application/x-www-form-urlencoded" | "application/json")
+                ),
+                _ => content_type == Some("application/json"),
+            };
+            if !allowed_ct {
+                let message = match path {
+                    "/oauth/authorize" => "application/x-www-form-urlencoded required",
+                    "/oauth/token" => {
+                        "application/x-www-form-urlencoded or application/json required"
+                    }
+                    _ => "application/json required",
+                };
+                return Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, message.into()));
+            }
         }
         let is_tool = path == TOOL_PATH
             || path == "/mcp"
             || path == "/api/local/launch"
             || path == "/api/decision";
+        let is_external_mcp = path == "/mcp" && app.external_mcp;
+        let is_oauth_non_browser = matches!(path, "/oauth/register" | "/oauth/token");
         let bearer_call = (is_tool && bearer(headers).is_some())
+            || is_oauth_non_browser
+            || is_external_mcp
             || path == OBSERVATIONS_STATUS
             || path == TRIAGE
             || path == LOG;

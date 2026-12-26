@@ -36,9 +36,10 @@ mod cursor;
 mod execution_directory;
 mod executor;
 mod followup;
-mod health;
+pub(crate) mod health;
 mod input_receipts;
 mod manager_control;
+pub(crate) mod mcp_auth;
 mod observation;
 pub mod opencode;
 mod peers;
@@ -471,6 +472,7 @@ pub struct Runtime {
     client_authority: tokio::sync::watch::Sender<ClientMembership>,
     codex_rx: Mutex<Option<vibeface_bridge::codex::EventReceiver>>,
     pub(crate) triage: triage::TriageState,
+    pub(crate) mcp_auth: mcp_auth::McpAuthState,
     pub(crate) node_join: std::sync::Mutex<Option<crate::client::NodeJoinTask>>,
     rejoin: tokio::sync::Notify,
     /// Budget of records browsers and local processes may add to the log.
@@ -759,6 +761,7 @@ impl Runtime {
             client_authority,
             codex_rx: Mutex::new(Some(rx)),
             triage,
+            mcp_auth: mcp_auth::McpAuthState::default(),
             node_join: std::sync::Mutex::new(None),
             rejoin: tokio::sync::Notify::new(),
             log_intake: Default::default(),
@@ -1341,6 +1344,19 @@ impl Runtime {
         };
         self.rpc_inner(access, input).await
     }
+    pub(crate) async fn rpc_mcp(
+        self: &Arc<Self>,
+        access: Access,
+        method: &str,
+        mut params: Value,
+    ) -> Result<Value> {
+        if !params.is_object() {
+            params = json!({});
+        }
+        params["method"] = json!(method);
+        let command = crate::command::decode_business(crate::command::Params::new(params)?);
+        self.rpc_inner(access, command).await
+    }
     async fn rpc_inner(self: &Arc<Self>, access: Access, command: BusinessInput) -> Result<Value> {
         let _work = self.maintenance.enter()?;
         let command = match command {
@@ -1715,6 +1731,7 @@ impl Runtime {
                 self.stop_work(network, &scope, &id(input, "work_id")?)
                     .await
             }
+            Ok(BusinessCommand::DispatchWork(_)) => self.dispatch_client_work(&access, input).await,
             Ok(BusinessCommand::CodexState(_)) => {
                 ensure!(access.is_user(), "only the user reaches the App Server");
                 self.codex_state(network, input).await

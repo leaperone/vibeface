@@ -157,8 +157,12 @@ impl PeerEnvelope {
                     spec.dispatcher == origin && spec.target == local,
                     "a dispatch names its sender and this Node"
                 );
+                let is_client =
+                    Trigger::tag_of(&spec.trigger) == Some(crate::scheduling::TriggerTag::Client);
                 ensure!(
-                    spec.kind == crate::work::RequestedWorkKind::Task,
+                    spec.kind == crate::work::RequestedWorkKind::Task
+                        || (is_client
+                            && matches!(spec.kind, crate::work::RequestedWorkKind::Agent(_))),
                     "another Node takes only Bot tasks"
                 );
                 ensure!(
@@ -600,6 +604,7 @@ impl Store {
                 Ok(Trigger::Schedule { .. }) => return Ok(format!("routine:{trigger}")),
                 Err(TriggerError::InvalidSchedule) => anyhow::bail!("invalid schedule trigger"),
                 Err(TriggerError::InvalidId(..)) => anyhow::bail!("invalid delivery trigger"),
+                Ok(Trigger::Client(_)) => anyhow::bail!("client trigger is dispatch-only"),
                 Ok(Trigger::BotMessage(_)) | Err(TriggerError::UnknownTag) => {
                     return Ok("main".into());
                 }
@@ -683,7 +688,7 @@ impl Store {
                     vec![event.hash],
                 ))
             }
-            Ok(Trigger::Schedule { .. }) => Ok((None, 0, vec![])),
+            Ok(Trigger::Schedule { .. } | Trigger::Client(_)) => Ok((None, 0, vec![])),
             _ => anyhow::bail!("invalid command source"),
         }
     }

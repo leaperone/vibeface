@@ -67,11 +67,15 @@ pub async fn business(access: &ClientAccess, command: BusinessCommand) -> Result
     match request {
         Request::Read(request) => profile.print(&profile.read(request).await?),
         Request::Write(action) => {
-            if matches!(action, Action::CreateDecisionToken { .. }) {
-                let path = access
-                    .secret_output
-                    .as_ref()
-                    .context("creating a decision token requires --secret-output FILE")?;
+            if matches!(
+                action,
+                Action::CreateDecisionToken { .. } | Action::CreateMcpToken { .. }
+            ) {
+                let is_mcp = matches!(action, Action::CreateMcpToken { .. });
+                let kind = if is_mcp { "MCP" } else { "decision" };
+                let path = access.secret_output.as_ref().with_context(|| {
+                    format!("creating a {kind} token requires --secret-output FILE")
+                })?;
                 let writer = profile.writer().await?;
                 let mut file = privatefs::create_new(path)
                     .context("cannot create private token output file")?;
@@ -81,7 +85,12 @@ pub async fn business(access: &ClientAccess, command: BusinessCommand) -> Result
                         profile.print(&json!({"operation":operation}))?;
                     }
                     require_accepted(&operation)?;
-                    let token = writer.take_decision_token(&operation.id)?.context("the one-time token was not returned; inspect the operation before creating another")?;
+                    let token = if is_mcp {
+                        writer.take_mcp_token(&operation.id)?
+                    } else {
+                        writer.take_decision_token(&operation.id)?
+                    }
+                    .context("the one-time token was not returned; inspect the operation before creating another")?;
                     serde_json::to_writer(&mut file, &json!({"token_id":token.token_id,"token":token.expose()}))?;
                     writeln!(file)?;
                     file.sync_all()?;

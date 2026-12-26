@@ -30,7 +30,8 @@ impl Action {
             | Self::SetBotProject { .. }
             | Self::SetBotAvatar { .. }
             | Self::AckNotification { .. }
-            | Self::ResolveCheck { .. } => ActionPolicy::MemberWrite,
+            | Self::ResolveCheck { .. }
+            | Self::DispatchWork { .. } => ActionPolicy::MemberWrite,
             Self::Delivery(_) => ActionPolicy::ManagingMemberWrite,
             Self::NodeSettings(_)
             | Self::ProviderSettings(_)
@@ -38,6 +39,8 @@ impl Action {
             | Self::Relay { .. }
             | Self::CreateDecisionToken { .. }
             | Self::RevokeDecisionToken { .. }
+            | Self::CreateMcpToken { .. }
+            | Self::RevokeMcpToken { .. }
             | Self::ConfirmWritable
             | Self::TestWebhook
             | Self::LocalAccess { enabled: false } => ActionPolicy::NodeControl,
@@ -66,6 +69,8 @@ enum Method {
     ConfigureRelay,
     CreateDecisionToken,
     RevokeDecisionToken,
+    CreateMcpToken,
+    RevokeMcpToken,
     ConfirmWritable,
     TestWebhook,
 }
@@ -90,6 +95,7 @@ enum RpcPolicy {
     SetBotAvatar {},
     Ack {},
     Resolve {},
+    DispatchWork {},
     CancelManager {
         conversation_id: String,
         trigger: String,
@@ -145,7 +151,8 @@ pub(super) fn stored_policy(operation: &Operation) -> Result<ActionPolicy> {
                     | RpcPolicy::SetBotProject {}
                     | RpcPolicy::SetBotAvatar {}
                     | RpcPolicy::Ack {}
-                    | RpcPolicy::Resolve {} => ActionPolicy::MemberWrite,
+                    | RpcPolicy::Resolve {}
+                    | RpcPolicy::DispatchWork {} => ActionPolicy::MemberWrite,
                     RpcPolicy::CancelManager {
                         conversation_id,
                         trigger,
@@ -191,6 +198,8 @@ pub(super) fn stored_policy(operation: &Operation) -> Result<ActionPolicy> {
             | Method::ConfigureRelay
             | Method::CreateDecisionToken
             | Method::RevokeDecisionToken
+            | Method::CreateMcpToken
+            | Method::RevokeMcpToken
             | Method::ConfirmWritable
             | Method::TestWebhook => ActionPolicy::NodeControl,
         })

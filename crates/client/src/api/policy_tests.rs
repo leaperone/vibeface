@@ -189,6 +189,21 @@ fn samples(node: &str) -> Result<Vec<(Action, ActionPolicy, &'static str)>> {
             NodeControl,
             "revoke_decision_token",
         ),
+        (
+            json!({"type":"create_mcp_token","label":"fixture"}),
+            NodeControl,
+            "create_mcp_token",
+        ),
+        (
+            json!({"type":"revoke_mcp_token","token_id":"token"}),
+            NodeControl,
+            "revoke_mcp_token",
+        ),
+        (
+            json!({"type":"dispatch_work","conversation_id":"chat","call_ref":"c1","title":"Run","prompt":"hi"}),
+            MemberWrite,
+            "dispatch_work",
+        ),
         (json!({"type":"test_webhook"}), NodeControl, "test_webhook"),
         (
             json!({"type":"confirm_writable"}),
@@ -277,7 +292,7 @@ fn samples(node: &str) -> Result<Vec<(Action, ActionPolicy, &'static str)>> {
 async fn every_action_stages_original_wire_with_its_explicit_policy() -> Result<()> {
     let setup = Setup::open(true).await?;
     let cases = samples(setup.client.target_node())?;
-    assert_eq!(cases.len(), 37);
+    assert_eq!(cases.len(), 40);
     for (action, expected, method) in cases {
         assert_eq!(action.policy(), expected, "{method}");
         let staged = setup.client.stage(action).await?;
