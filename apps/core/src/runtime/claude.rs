@@ -3939,6 +3939,15 @@ time.sleep(0.05)
             subagents.is_empty(),
             "ticket-only DAG emits zero SubagentProgress events"
         );
+        let events = node
+            .store
+            .call("claude.test.subagent_history", {
+                let network = network.clone();
+                let author = node.identity.device_id()?;
+                move |store| store.events_from(&network, &author, 1, 256)
+            })
+            .await?;
+        assert!(!serde_json::to_string(&events)?.contains("private-"));
         Ok(())
     }
 

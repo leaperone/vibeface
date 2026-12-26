@@ -1159,6 +1159,7 @@ impl Runtime {
             net.close().await;
         }
         self.codex.stop().await;
+        self.codex_exec.stop().await;
         self.claude.stop().await;
         self.pi.stop().await;
         self.opencode.stop().await;

@@ -67,11 +67,39 @@ pub struct Opencode {
     run_pidfile: PathBuf,
     run_tokens: std::sync::Mutex<BTreeSet<String>>,
     live_runs: std::sync::Mutex<HashMap<String, LiveRun>>,
+    live_bot_sessions: std::sync::Mutex<BTreeSet<String>>,
 }
 
 struct LiveRun {
     turn_id: String,
     cancel: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct LiveBotSession<'a> {
+    set: &'a std::sync::Mutex<BTreeSet<String>>,
+    session: String,
+}
+
+impl LiveBotSession<'_> {
+    fn replace(&mut self, next: String) {
+        let mut set = self
+            .set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.remove(&self.session);
+        set.insert(next.clone());
+        self.session = next;
+    }
+}
+
+impl Drop for LiveBotSession<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.session);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -377,6 +405,7 @@ enum Sent {
 }
 
 impl Opencode {
+    #[allow(dead_code)]
     pub(super) async fn native_directory(&self, session: &str) -> Result<PathBuf> {
         vibeface_protocol::validate_id(session).map_err(anyhow::Error::msg)?;
         let Some(conn) = self.running().await else {
@@ -428,6 +457,7 @@ impl Opencode {
             run_pidfile,
             run_tokens: Default::default(),
             live_runs: Default::default(),
+            live_bot_sessions: Default::default(),
         })
     }
 
@@ -505,17 +535,27 @@ impl Opencode {
             .remove(&format!("session:{session}"));
     }
 
-    /// Stops any active one-shot runs or legacy serve; the Node calls this when it shuts down.
+    /// Stops any active one-shot runs or legacy serve and awaits termination.
     pub(crate) async fn stop(&self) {
-        let cancels: Vec<_> = self
-            .live_runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .map(|run| run.cancel.clone())
-            .collect();
-        for cancel in cancels {
+        let active: Vec<(
+            tokio::sync::watch::Sender<bool>,
+            Option<tokio::task::JoinHandle<()>>,
+        )> = {
+            let mut runs = self
+                .live_runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            runs.drain()
+                .map(|(_, run)| (run.cancel, run.task))
+                .collect()
+        };
+        for (cancel, _) in &active {
             let _ = cancel.send(true);
+        }
+        for (_, task) in active {
+            if let Some(handle) = task {
+                let _ = tokio::time::timeout(RUN_STOP_WAIT, handle).await;
+            }
         }
         if let Some(serve) = self.serve.lock().await.take() {
             serve.stop().await;
@@ -588,8 +628,8 @@ impl Opencode {
         let mut command = std::process::Command::new(bin);
         command
             .envs(launch_env)
-            .envs(self.roots.env(Provider::Opencode))
             .envs(extra_env)
+            .envs(self.roots.env(Provider::Opencode))
             .env_remove("OPENCODE_CONFIG")
             .env_remove("OPENCODE_CLI_CONFIG_CONTENT")
             .env_remove("OPENCODE_TEST_HOME")
@@ -1267,6 +1307,14 @@ impl Opencode {
     }
 
     pub(crate) async fn manager_running(&self, session: &str) -> Option<bool> {
+        if self
+            .live_bot_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(session)
+        {
+            return Some(true);
+        }
         let conn = {
             let mut serve = self.serve.lock().await;
             let Some(serve) = serve.as_mut() else {
@@ -1336,6 +1384,7 @@ impl Opencode {
         let env = context.provider_env();
         let extra_env = context.child_env();
         report.enter(ProviderStage::Launch);
+        report.set_start(manager::StartEvidence::Unknown);
         let (mut tree, mut child) = self
             .spawn_oneshot_run(
                 &bin,
@@ -1347,8 +1396,22 @@ impl Opencode {
                 &[],
                 &prompt,
             )
-            .map_err(|err| failed(previous, launch_failure(&err)))?;
+            .map_err(|err| {
+                report.set_start(manager::StartEvidence::NotStarted);
+                failed(previous, launch_failure(&err))
+            })?;
+        report.set_start(manager::StartEvidence::Started);
         let token = tree.token().to_owned();
+        let mut live_session = previous.map(|id| {
+            self.live_bot_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.to_owned());
+            LiveBotSession {
+                set: &self.live_bot_sessions,
+                session: id.to_owned(),
+            }
+        });
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
@@ -1416,6 +1479,19 @@ impl Opencode {
                         if let Some(id) = parsed.session_id.clone()
                             && let Some(persist) = persist_opt.take()
                         {
+                            match &mut live_session {
+                                Some(guard) => guard.replace(id.clone()),
+                                None => {
+                                    self.live_bot_sessions
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .insert(id.clone());
+                                    live_session = Some(LiveBotSession {
+                                        set: &self.live_bot_sessions,
+                                        session: id.clone(),
+                                    });
+                                }
+                            }
                             let _ = persist(id.clone()).await;
                             let _ = context.record_native_session(&id, None).await;
                             let _ = context.record_started(&id, &turn_id).await;
@@ -2129,27 +2205,28 @@ impl Executor for Opencode {
             let token = tree.token().to_owned();
             let turn_id = work_message(&work.work_id);
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-            self.live_runs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    work.work_id.clone(),
-                    LiveRun {
-                        turn_id: turn_id.clone(),
-                        cancel: cancel_tx,
-                    },
-                );
-            tokio::spawn(run_work_oneshot(
+            let handle = tokio::spawn(run_work_oneshot(
                 Arc::downgrade(node),
                 network.to_owned(),
                 work.work_id.clone(),
-                turn_id,
+                turn_id.clone(),
                 thread.map(str::to_owned),
                 tree,
                 child,
                 token,
                 cancel_rx,
             ));
+            self.live_runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    work.work_id.clone(),
+                    LiveRun {
+                        turn_id,
+                        cancel: cancel_tx,
+                        task: Some(handle),
+                    },
+                );
             Ok(false)
         })
     }
@@ -2384,6 +2461,174 @@ esac
         assert!(recorded.contains("--file "));
         assert!(recorded.contains("--session ses_fake_1"));
         assert!(!recorded.contains(" serve "));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oneshot_env_precedence_start_evidence_running_state_and_stop() -> Result<()> {
+        use crate::manager::{ManagerConfig, ManagerError, StartEvidence, TurnExecutionContext};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("vibeface-opencode-reg-{}", uuid::Uuid::new_v4()));
+        config::private_dir(&dir)?;
+        let bin = dir.join("fake-opencode-reg");
+        let env_file = dir.join("env.log");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf 'XDG_DATA_HOME=%s\nXDG_CONFIG_HOME=%s\nOPENCODE_DB=%s\n' \
+  "${{XDG_DATA_HOME:-}}" "${{XDG_CONFIG_HOME:-}}" "${{OPENCODE_DB:-}}" > "{env}"
+case "$*" in
+  *TIMEOUT*)
+    sleep 30
+    ;;
+  *ACTIVE*)
+    printf '{{"type":"step_start","sessionID":"ses_active"}}\n'
+    sleep 1
+    printf '{{"type":"text","sessionID":"ses_active","part":{{"text":"done"}}}}\n'
+    ;;
+esac
+"#,
+            env = env_file.display(),
+        );
+        std::fs::write(&bin, script)?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+
+        let opencode = Arc::new(Opencode::open(&dir, bin.clone(), BTreeMap::new())?);
+
+        // 1. Node-owned XDG/DB roots override extra_env.
+        let mut override_attempt = BTreeMap::new();
+        override_attempt.insert("XDG_DATA_HOME".into(), "/bad/data".into());
+        override_attempt.insert("XDG_CONFIG_HOME".into(), "/bad/config".into());
+        override_attempt.insert("OPENCODE_DB".into(), "/bad/opencode.db".into());
+        let (tree, child) = opencode.spawn_oneshot_run(
+            &bin,
+            &dir,
+            &BTreeMap::new(),
+            &override_attempt,
+            None,
+            None,
+            &[],
+            "ENVCHECK",
+        )?;
+        let token = tree.token().to_owned();
+        let _ = child.wait_with_output().await?;
+        opencode.release_run_token(&token);
+        let env_recorded = std::fs::read_to_string(&env_file)?;
+        assert!(!env_recorded.contains("/bad/data"));
+        assert!(!env_recorded.contains("/bad/config"));
+        assert!(!env_recorded.contains("/bad/opencode.db"));
+        assert!(env_recorded.contains("providers/opencode/data"));
+
+        // 2. Timeout before sessionID sets StartEvidence != NotStarted.
+        let cfg_timeout = ManagerConfig {
+            sdk: Sdk::Opencode {
+                server: opencode.clone(),
+                bin: bin.clone(),
+                launch: None,
+            },
+            workspace: dir.clone(),
+            model: String::new(),
+            reasoning_effort: None,
+            timeout_secs: 1,
+            custom_tools: BTreeMap::new(),
+            tool_cli: None,
+            instructions: String::new(),
+            tool_env: BTreeMap::new(),
+            tool_token: None,
+            provider_env: override_attempt.clone(),
+            process_started: None,
+            turn_binding: None,
+            restricted: false,
+        };
+        let ctx_timeout = TurnExecutionContext {
+            config: &cfg_timeout,
+            prompt: "TIMEOUT",
+            previous: None,
+        };
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let err = opencode
+            .run_turn(
+                &ctx_timeout,
+                |_| async { Ok(()) },
+                cancel_rx,
+                |_| async { Ok(()) },
+            )
+            .await
+            .err()
+            .expect("timeout must fail");
+        let manager_err = err.downcast_ref::<ManagerError>().unwrap();
+        assert_ne!(manager_err.start, StartEvidence::NotStarted);
+
+        // 3. manager_running tracks active one-shot bot session and clears on exit.
+        let cfg_active = ManagerConfig {
+            timeout_secs: 10,
+            ..cfg_timeout.clone()
+        };
+        let oc_task = opencode.clone();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let turn_handle = tokio::spawn(async move {
+            let ctx = TurnExecutionContext {
+                config: &cfg_active,
+                prompt: "ACTIVE",
+                previous: Some("ses_active"),
+            };
+            oc_task
+                .run_turn(&ctx, |_| async { Ok(()) }, cancel_rx, |_| async { Ok(()) })
+                .await
+        });
+        let seen_running = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if opencode.manager_running("ses_active").await == Some(true) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            seen_running,
+            "manager_running must report active one-shot turn"
+        );
+        let _ = turn_handle.await??;
+        assert_ne!(opencode.manager_running("ses_active").await, Some(true));
+
+        // 4. Opencode::stop() cancels & awaits active live_runs task and cleans pidfile.
+        let (mut tree2, mut child2) = opencode.spawn_oneshot_run(
+            &bin,
+            &dir,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            None,
+            &[],
+            "TIMEOUT",
+        )?;
+        let token2 = tree2.token().to_owned();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let _ = agent::wait_for_cancel(&mut stop_rx).await;
+            let _ = agent::terminate_process_tree(&mut child2, &mut tree2).await;
+        });
+        opencode.live_runs.lock().unwrap().insert(
+            "w-stop".into(),
+            LiveRun {
+                turn_id: "t-stop".into(),
+                cancel: stop_tx,
+                task: Some(handle),
+            },
+        );
+        opencode.stop().await;
+        opencode.release_run_token(&token2);
+        assert!(opencode.live_runs.lock().unwrap().is_empty());
+        assert!(
+            !opencode.run_pidfile.exists(),
+            "run pidfile removed after stop()"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

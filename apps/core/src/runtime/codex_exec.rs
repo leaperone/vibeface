@@ -4,7 +4,7 @@
 //! final assistant message and errors, and exits cleanly without spawning `codex app-server`.
 use super::executor::{Executor, SteerAck, SteerInput, SteerTrace};
 use super::*;
-use crate::manager::{ManagerFailure, TurnExecutionContext};
+use crate::manager::{ManagerFailure, StartEvidence, TurnExecutionContext};
 use crate::scheduling::SteerTarget;
 use crate::work::{Probe, Signal, WorkRecord, WorkSpec, WorkState};
 use futures_util::future::BoxFuture;
@@ -26,6 +26,7 @@ const STOP_WAIT: Duration = Duration::from_secs(6);
 struct LiveExec {
     turn_id: String,
     cancel: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Manages one-shot `codex exec` subprocess trees and active cancellations.
@@ -96,6 +97,8 @@ pub(crate) fn build_args(spec: &ExecCommandArgs) -> Vec<String> {
             args.push("-s".into());
             args.push("read-only".into());
         }
+        args.push("-c".into());
+        args.push("web_search=\"disabled\"".into());
     } else {
         args.push("--dangerously-bypass-approvals-and-sandbox".into());
     }
@@ -214,7 +217,7 @@ fn parse_images(args: &Value) -> Result<Vec<PathBuf>, ExecFailure> {
 fn codex_env(roots: &ProviderRoots, base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = base.clone();
     for (k, v) in roots.env(Provider::Codex) {
-        env.entry(k).or_insert(v);
+        env.insert(k, v);
     }
     env
 }
@@ -233,6 +236,30 @@ impl CodexExec {
             tracked_tokens: std::sync::Mutex::new(BTreeSet::new()),
             live: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Stops all active one-shot `codex exec` tasks and awaits process-tree termination.
+    pub(crate) async fn stop(&self) {
+        let active: Vec<(
+            tokio::sync::watch::Sender<bool>,
+            Option<tokio::task::JoinHandle<()>>,
+        )> = {
+            let mut live = self
+                .live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            live.drain()
+                .map(|(_, entry)| (entry.cancel, entry.task))
+                .collect()
+        };
+        for (cancel, _) in &active {
+            let _ = cancel.send(true);
+        }
+        for (_, task) in active {
+            if let Some(handle) = task {
+                let _ = tokio::time::timeout(STOP_WAIT, handle).await;
+            }
+        }
     }
 
     fn record_token(&self, token: &str) {
@@ -322,25 +349,42 @@ impl CodexExec {
         if *cancel.borrow() {
             return Err(report.stopped(context.previous, "stopped before codex exec started"));
         }
+        if let Err(err) =
+            Provider::Codex.validate_reasoning_effort(config.reasoning_effort.as_deref())
+        {
+            return Err(error(
+                ManagerFailure::Failed,
+                context.previous,
+                ExecFailure::new(FailureKind::Rejected, err.to_string()),
+            ));
+        }
+        let resume = if config.restricted {
+            None
+        } else {
+            context.previous.map(str::to_owned)
+        };
         let spec = ExecCommandArgs {
             cwd: config.workspace.clone(),
-            resume: context.previous.map(str::to_owned),
+            resume: resume.clone(),
             model: (!config.model.is_empty()).then(|| config.model.clone()),
             effort: config.reasoning_effort.clone(),
             images: vec![],
             restricted: config.restricted,
         };
         let env = context.child_env();
+        report.set_start(StartEvidence::Unknown);
         let (mut tree, mut child) = self.spawn_command(bin, &spec, &env).map_err(|err| {
+            report.set_start(StartEvidence::NotStarted);
             error(
                 ManagerFailure::Failed,
-                context.previous,
+                resume.as_deref(),
                 ExecFailure::new(
                     FailureKind::Rejected,
                     format!("codex exec spawn failed: {err:#}"),
                 ),
             )
         })?;
+        report.set_start(StartEvidence::Started);
         let token = tree.token().to_owned();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -365,7 +409,7 @@ impl CodexExec {
                 )
             }));
         }
-        let prompt = if context.previous.is_none() {
+        let prompt = if resume.is_none() {
             let instructions = context.instructions();
             if instructions.trim().is_empty() {
                 context.prompt.to_owned()
@@ -375,15 +419,9 @@ impl CodexExec {
         } else {
             context.prompt.to_owned()
         };
-        if let Err(err) = Self::write_prompt_and_close(stdin, &prompt).await {
-            let _ = agent::terminate_process_tree(&mut child, &mut tree).await;
-            self.release_token(&token);
-            return Err(error(
-                ManagerFailure::Failed,
-                context.previous,
-                own(format!("codex exec stdin failed: {err:#}")),
-            ));
-        }
+        let mut stdin_writer = Some(tokio::spawn(async move {
+            Self::write_prompt_and_close(stdin, &prompt).await
+        }));
 
         let turn_id = context
             .config
@@ -392,7 +430,7 @@ impl CodexExec {
             .map(|b| b.client_id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut parsed = ParsedOutput {
-            thread_id: context.previous.map(str::to_owned),
+            thread_id: resume,
             ..Default::default()
         };
         let mut persist_opt = Some(persist_session);
@@ -409,6 +447,7 @@ impl CodexExec {
             tokio::time::Instant::now() + Duration::from_secs(config.timeout_secs.max(1));
         let mut cancelled = false;
         let mut timed_out = false;
+        let mut stdin_error: Option<String> = None;
         let exit_status = loop {
             tokio::select! {
                 biased;
@@ -419,6 +458,20 @@ impl CodexExec {
                 _ = tokio::time::sleep_until(deadline) => {
                     timed_out = true;
                     break None;
+                }
+                res = async {
+                    stdin_writer.as_mut().expect("active").await
+                }, if stdin_writer.is_some() => {
+                    stdin_writer.take();
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            stdin_error = Some(format!("codex exec stdin failed: {err:#}"));
+                        }
+                        Err(err) => {
+                            stdin_error = Some(format!("codex exec stdin task failed: {err}"));
+                        }
+                    }
                 }
                 next = async {
                     match lines.as_mut() {
@@ -448,6 +501,9 @@ impl CodexExec {
                 }
             }
         };
+        if let Some(writer) = stdin_writer.take() {
+            writer.abort();
+        }
         if cancelled || timed_out {
             let _ = tokio::time::timeout(
                 STOP_WAIT,
@@ -466,6 +522,15 @@ impl CodexExec {
         }
         let _ = agent::terminate_process_tree(&mut child, &mut tree).await;
         self.release_token(&token);
+        if let Some(err) = stdin_error
+            && exit_status.is_none_or(|s| !s.success())
+        {
+            return Err(error(
+                ManagerFailure::Failed,
+                parsed.thread_id.as_deref(),
+                own(err),
+            ));
+        }
         let session = parsed
             .thread_id
             .clone()
@@ -486,15 +551,17 @@ impl CodexExec {
             return Err(error(
                 ManagerFailure::Failed,
                 Some(&session),
-                ExecFailure::new(FailureKind::Unknown, detail),
+                ExecFailure::new(FailureKind::Unknown, report.redact_text(detail)),
             ));
         }
-        if !parsed.text.is_empty() {
-            let _ = progress(json!({"type":"text_snapshot","text":parsed.text})).await;
+        let output = report.redact_text(parsed.text);
+        if !output.is_empty() {
+            let _ = progress(report.redact_progress(json!({"type":"text_snapshot","text":output})))
+                .await;
         }
         Ok(AgentResult {
             session_id: Some(session),
-            output: parsed.text,
+            output,
             usage: None,
         })
     }
@@ -549,28 +616,9 @@ async fn run_work_task(task: WorkTask) {
             )
         }));
     }
-    if let Err(err) = CodexExec::write_prompt_and_close(stdin, &prompt).await {
-        let _ = agent::terminate_process_tree(&mut child, &mut tree).await;
-        if let Some(node) = node.upgrade() {
-            node.codex_exec
-                .live
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&work_id);
-            node.codex_exec.release_token(&token);
-            let _ = node
-                .signal_work(
-                    &network,
-                    &work_id,
-                    Signal::StartRejected(ExecFailure::new(
-                        FailureKind::Rejected,
-                        format!("codex exec stdin failed: {err:#}"),
-                    )),
-                )
-                .await;
-        }
-        return;
-    }
+    let mut stdin_writer = Some(tokio::spawn(async move {
+        CodexExec::write_prompt_and_close(stdin, &prompt).await
+    }));
 
     let mut parsed = ParsedOutput {
         thread_id: initial_thread.clone(),
@@ -596,12 +644,27 @@ async fn run_work_task(task: WorkTask) {
     let mut lines =
         stdout.map(|s| transport::Lines::new(tokio::io::BufReader::new(s), transport::FRAME_BYTES));
     let mut cancelled = false;
+    let mut stdin_error: Option<String> = None;
     let exit_status = loop {
         tokio::select! {
             biased;
             _ = agent::wait_for_cancel(&mut cancel) => {
                 cancelled = true;
                 break None;
+            }
+            res = async {
+                stdin_writer.as_mut().expect("active").await
+            }, if stdin_writer.is_some() => {
+                stdin_writer.take();
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        stdin_error = Some(format!("codex exec stdin failed: {err:#}"));
+                    }
+                    Err(err) => {
+                        stdin_error = Some(format!("codex exec stdin task failed: {err}"));
+                    }
+                }
             }
             next = async {
                 match lines.as_mut() {
@@ -640,6 +703,9 @@ async fn run_work_task(task: WorkTask) {
             }
         }
     };
+    if let Some(writer) = stdin_writer.take() {
+        writer.abort();
+    }
     let _ = agent::terminate_process_tree(&mut child, &mut tree).await;
     let Some(node) = node.upgrade() else {
         return;
@@ -677,6 +743,7 @@ async fn run_work_task(task: WorkTask) {
         let detail = parsed
             .error
             .filter(|m| !m.is_empty())
+            .or(stdin_error)
             .or_else(|| (!stderr_tail.is_empty()).then_some(stderr_tail))
             .unwrap_or_else(|| "codex exec exited unsuccessfully".into());
         (
@@ -735,6 +802,9 @@ impl Executor for CodexExec {
                 work.prompt.clone()
             };
             let effort = args["effort"].as_str().map(str::to_owned);
+            if let Err(err) = Provider::Codex.validate_reasoning_effort(effort.as_deref()) {
+                return Err(ExecFailure::new(FailureKind::Rejected, err.to_string()).into());
+            }
             let spec = ExecCommandArgs {
                 cwd,
                 resume: thread.map(str::to_owned),
@@ -752,25 +822,15 @@ impl Executor for CodexExec {
             let token = tree.token().to_owned();
             let turn_id = format!("exec-{}", work.work_id);
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-            self.live
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    work.work_id.clone(),
-                    LiveExec {
-                        turn_id: turn_id.clone(),
-                        cancel: cancel_tx,
-                    },
-                );
             let weak = Arc::downgrade(node);
             let network = network.to_owned();
             let work_id = work.work_id.clone();
             let initial_thread = thread.map(str::to_owned);
-            tokio::spawn(run_work_task(WorkTask {
+            let handle = tokio::spawn(run_work_task(WorkTask {
                 node: weak,
                 network,
-                work_id,
-                turn_id,
+                work_id: work_id.clone(),
+                turn_id: turn_id.clone(),
                 initial_thread,
                 prompt,
                 tree,
@@ -778,6 +838,17 @@ impl Executor for CodexExec {
                 token,
                 cancel: cancel_rx,
             }));
+            self.live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    work_id,
+                    LiveExec {
+                        turn_id,
+                        cancel: cancel_tx,
+                        task: Some(handle),
+                    },
+                );
             Ok(false)
         })
     }
@@ -884,6 +955,7 @@ mod tests {
         });
         assert!(readonly.contains(&"-s".to_owned()));
         assert!(readonly.contains(&"read-only".to_owned()));
+        assert!(readonly.contains(&"web_search=\"disabled\"".to_owned()));
         assert!(!readonly.contains(&"--dangerously-bypass-approvals-and-sandbox".to_owned()));
 
         let resume = build_args(&ExecCommandArgs {
@@ -972,7 +1044,7 @@ esac
         std::fs::write(&bin, script)?;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
 
-        let exec = CodexExec::open(&dir)?;
+        let exec = Arc::new(CodexExec::open(&dir)?);
         let (tree, mut child) = exec.spawn_command(
             &bin,
             &ExecCommandArgs {
@@ -1030,6 +1102,224 @@ esac
         assert!(recorded.contains("-i "));
         assert!(recorded.contains("model_reasoning_effort=medium"));
         assert!(recorded.contains("exec resume th-fake-1 --json"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bot_redacts_secrets_restricts_health_sets_start_evidence_and_stops() -> Result<()>
+    {
+        use crate::manager::{
+            ManagerConfig, ManagerError, Sdk, StartEvidence, TurnExecutionContext,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("vibeface-codex-bot-{}", uuid::Uuid::new_v4()));
+        config::private_dir(&dir)?;
+        let bin = dir.join("fake-codex-bot");
+        let log_file = dir.join("args.log");
+        let env_file = dir.join("env.log");
+        let secret = "tok-super-secret-xyz";
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+PROMPT=$(cat)
+printf '%s\n' "$*" >> "{log}"
+printf 'CODEX_HOME=%s\n' "${{CODEX_HOME:-}}" > "{env}"
+case "$PROMPT" in
+  *TIMEOUT*)
+    sleep 30
+    ;;
+  *ECHO_SECRET*)
+    printf '{{"type":"thread.started","thread_id":"th-sec"}}\n'
+    printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"echo {secret}"}}}}\n'
+    printf '{{"type":"turn.completed"}}\n'
+    ;;
+  *HEALTH*)
+    printf '{{"type":"thread.started","thread_id":"th-health"}}\n'
+    printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"healthy"}}}}\n'
+    printf '{{"type":"turn.completed"}}\n'
+    ;;
+esac
+"#,
+            log = log_file.display(),
+            env = env_file.display(),
+            secret = secret,
+        );
+        std::fs::write(&bin, script)?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+
+        let exec = Arc::new(CodexExec::open(&dir)?);
+
+        // Node-owned CODEX_HOME overrides caller env.
+        let mut caller_env = BTreeMap::new();
+        caller_env.insert("CODEX_HOME".into(), "/should/be/overridden".into());
+        let resolved_env = codex_env(&exec.roots, &caller_env);
+        assert_ne!(
+            resolved_env.get("CODEX_HOME").map(String::as_str),
+            Some("/should/be/overridden")
+        );
+
+        let base_config =
+            |restricted: bool, timeout_secs: u64, effort: Option<&str>| ManagerConfig {
+                sdk: Sdk::CodexExec {
+                    bin: bin.clone(),
+                    exec: exec.clone(),
+                },
+                workspace: dir.clone(),
+                model: "gpt-5".into(),
+                reasoning_effort: effort.map(str::to_owned),
+                timeout_secs,
+                custom_tools: BTreeMap::new(),
+                tool_cli: None,
+                instructions: String::new(),
+                tool_env: BTreeMap::new(),
+                tool_token: Some(secret.into()),
+                provider_env: caller_env.clone(),
+                process_started: None,
+                turn_binding: None,
+                restricted,
+            };
+
+        // 1. Invalid reasoning effort is rejected before spawn.
+        let cfg_bad_effort = base_config(false, 5, Some("bogus-effort"));
+        let ctx_bad = TurnExecutionContext {
+            config: &cfg_bad_effort,
+            prompt: "ECHO_SECRET",
+            previous: None,
+        };
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let err = exec
+            .run_bot(
+                &ctx_bad,
+                &bin,
+                |_| async { Ok(()) },
+                cancel_rx,
+                |_| async { Ok(()) },
+            )
+            .await
+            .err()
+            .expect("invalid effort must fail");
+        assert!(
+            err.to_string().to_lowercase().contains("effort"),
+            "unexpected error: {err}"
+        );
+        assert!(!log_file.exists(), "invalid effort must not spawn binary");
+
+        // 2. Output & progress redact tool_token.
+        let cfg_secret = base_config(false, 10, Some("low"));
+        let ctx_secret = TurnExecutionContext {
+            config: &cfg_secret,
+            prompt: "ECHO_SECRET",
+            previous: None,
+        };
+        let progress_seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let progress_capture = progress_seen.clone();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let res = exec
+            .run_bot(
+                &ctx_secret,
+                &bin,
+                |_| async { Ok(()) },
+                cancel_rx,
+                |v| {
+                    let cap = progress_capture.clone();
+                    async move {
+                        cap.lock().unwrap().push(v);
+                        Ok(())
+                    }
+                },
+            )
+            .await?;
+        assert!(!res.output.contains(secret), "output must redact secret");
+        assert!(
+            !serde_json::to_string(&*progress_seen.lock().unwrap())?.contains(secret),
+            "progress snapshot must redact secret"
+        );
+        let env_recorded = std::fs::read_to_string(&env_file)?;
+        assert!(!env_recorded.contains("/should/be/overridden"));
+
+        // 3. Restricted health turn forces resume: None with -s read-only + web_search="disabled".
+        let cfg_health = base_config(true, 10, None);
+        let ctx_health = TurnExecutionContext {
+            config: &cfg_health,
+            prompt: "HEALTH",
+            previous: Some("old-session-should-be-ignored"),
+        };
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let _ = exec
+            .run_bot(
+                &ctx_health,
+                &bin,
+                |_| async { Ok(()) },
+                cancel_rx,
+                |_| async { Ok(()) },
+            )
+            .await?;
+        let args_log = std::fs::read_to_string(&log_file)?;
+        let health_line = args_log.lines().last().unwrap();
+        assert!(
+            !health_line.contains("resume"),
+            "restricted turn must not resume"
+        );
+        assert!(health_line.contains("-s read-only"));
+        assert!(health_line.contains("web_search=\"disabled\""));
+
+        // 4. Timeout before thread_id sets StartEvidence != NotStarted.
+        let cfg_timeout = base_config(false, 1, None);
+        let ctx_timeout = TurnExecutionContext {
+            config: &cfg_timeout,
+            prompt: "TIMEOUT",
+            previous: None,
+        };
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let timeout_err = exec
+            .run_bot(
+                &ctx_timeout,
+                &bin,
+                |_| async { Ok(()) },
+                cancel_rx,
+                |_| async { Ok(()) },
+            )
+            .await
+            .err()
+            .expect("timeout must fail");
+        let manager_err = timeout_err.downcast_ref::<ManagerError>().unwrap();
+        assert_ne!(manager_err.start, StartEvidence::NotStarted);
+
+        // 5. CodexExec::stop() cancels & awaits active live task and removes pidfile.
+        let (mut tree, mut child) = exec.spawn_command(
+            &bin,
+            &ExecCommandArgs {
+                cwd: dir.clone(),
+                resume: None,
+                model: None,
+                effort: None,
+                images: vec![],
+                restricted: false,
+            },
+            &BTreeMap::new(),
+        )?;
+        let token = tree.token().to_owned();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let _ = agent::wait_for_cancel(&mut stop_rx).await;
+            let _ = agent::terminate_process_tree(&mut child, &mut tree).await;
+        });
+        exec.live.lock().unwrap().insert(
+            "w-stop".into(),
+            LiveExec {
+                turn_id: "t-stop".into(),
+                cancel: stop_tx,
+                task: Some(handle),
+            },
+        );
+        exec.stop().await;
+        exec.release_token(&token);
+        assert!(exec.live.lock().unwrap().is_empty());
+        assert!(!exec.pidfile.exists(), "pidfile removed after stop()");
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

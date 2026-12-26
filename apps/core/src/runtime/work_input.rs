@@ -48,7 +48,7 @@ impl Runtime {
     ) -> Result<PathBuf> {
         let actual = if let Some(thread) = thread {
             match provider {
-                Provider::Codex => {
+                Provider::Codex if self.codex_uses_app_server() => {
                     let reply = tokio::time::timeout(
                         codex_server::READ_WAIT,
                         self.codex
@@ -63,9 +63,24 @@ impl Runtime {
                             .context("native session has no verified directory")?,
                     ))
                 }
+                Provider::Codex | Provider::Opencode => {
+                    if !cwd.is_empty() {
+                        Ok(PathBuf::from(cwd))
+                    } else {
+                        let thread = thread.to_owned();
+                        let found = self
+                            .store
+                            .call("work_input.local_cwd_on_thread", move |store| {
+                                store.work_cwd_on_thread(&thread)
+                            })
+                            .await?;
+                        found
+                            .map(PathBuf::from)
+                            .context("one-shot session has no recorded local directory")
+                    }
+                }
                 Provider::Claude => self.claude.native_directory(thread).await,
                 Provider::Pi => self.pi.native_directory(thread).await,
-                Provider::Opencode => self.opencode.native_directory(thread).await,
                 Provider::Cursor => self.cursor_executor.native_directory(thread).await,
                 Provider::Antigravity => self.antigravity.native_directory(thread).await,
             }
@@ -284,7 +299,8 @@ impl Runtime {
                 &work.cwd,
             )
             .await?;
-        let execution = if work.resolved.provider == Provider::Codex {
+        let execution = if work.resolved.provider == Provider::Codex && self.codex_uses_app_server()
+        {
             match work.thread.as_deref() {
                 Some(thread) => {
                     self.codex_native_execution(network, thread, &actual_cwd)
@@ -677,6 +693,95 @@ mod directory_tests {
                 .await?,
             allowed
         );
+        node.shutdown().await;
+        drop(node);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oneshot_codex_and_opencode_verify_local_cwd_without_daemon() -> Result<()> {
+        let identity = LocalIdentity::generate();
+        let (node, directory) =
+            crate::runtime::test_support::node_with(identity.clone(), Default::default(), |cfg| {
+                cfg.providers.codex_app_server.mode = crate::providers::AppServerMode::Spawn;
+                cfg.providers.codex_app_server.socket = None;
+                cfg.providers.execution = [Provider::Codex, Provider::Opencode].into();
+            })
+            .await?;
+        let allowed = directory.join("allowed");
+        std::fs::create_dir(&allowed)?;
+        let allowed = allowed.canonicalize()?;
+        node.settings.lock().unwrap().roots = vec![allowed.clone()];
+        assert!(
+            !node.codex_uses_app_server(),
+            "default Codex must be one-shot"
+        );
+
+        let (admin, network) = crate::runtime::test_support::join_network(&node).await?;
+        let local_id = identity.device_id()?;
+        let allowed_str = allowed.to_str().context("allowed")?.to_owned();
+        let conv = "conv-oneshot";
+        crate::runtime::test_support::bot(&node, &admin, conv, "Bot", &[]).await?;
+        let work_spec = |work_id: &str, provider: Provider, thread: &str| crate::work::WorkSpec {
+            work_id: work_id.into(),
+            conversation: conv.into(),
+            trigger: crate::scheduling::message_trigger(&format!("msg-{work_id}")),
+            target: local_id.clone(),
+            dispatcher: local_id.clone(),
+            call_ref: format!("call-{work_id}"),
+            kind: crate::model::WorkKind::Task,
+            model: None,
+            resolved: crate::model::ResolvedModel {
+                provider,
+                model: Some("test-model".into()),
+            },
+            cwd: allowed_str.clone(),
+            title: "test".into(),
+            prompt: "hello".into(),
+            continues: None,
+            parent: None,
+            thread: Some(thread.into()),
+        };
+        let codex_spec = work_spec("w-codex", Provider::Codex, "th-codex-1");
+        let oc_spec = work_spec("w-oc", Provider::Opencode, "ses-oc-1");
+        node.store
+            .call("work_input.test.seed_oneshot", move |store| {
+                store.accept_work_fixture(&identity, &network, codex_spec, 1)?;
+                store.accept_work_fixture(&identity, &network, oc_spec, 2)?;
+                Ok(())
+            })
+            .await?;
+
+        // Explicit cwd and empty cwd (resolved from local work_runs) both succeed without any daemon.
+        for (provider, thread) in [
+            (Provider::Codex, "th-codex-1"),
+            (Provider::Opencode, "ses-oc-1"),
+        ] {
+            assert_eq!(
+                node.work_native_directory(provider, Some(thread), &allowed_str)
+                    .await?,
+                allowed
+            );
+            assert_eq!(
+                node.work_native_directory(provider, Some(thread), "")
+                    .await?,
+                allowed
+            );
+        }
+
+        // Missing thread with empty cwd fails cleanly.
+        assert!(
+            node.work_native_directory(Provider::Codex, Some("missing"), "")
+                .await
+                .is_err()
+        );
+        assert!(
+            node.work_native_directory(Provider::Opencode, Some("missing"), "")
+                .await
+                .is_err()
+        );
+
         node.shutdown().await;
         drop(node);
         std::fs::remove_dir_all(directory)?;

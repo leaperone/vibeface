@@ -859,6 +859,106 @@ fn a_new_owner_replies_to_what_the_old_one_left_unanswered_once() -> Result<()> 
         a_side.scheduler_job("c", &m2)?.context("m2")?.state,
         JobState::Queued
     );
+    let second = a_side
+        .claim_next_fixture(&net.a, &net.network, "c", "boot", "cfg")?
+        .context("m2 job")?;
+    let (t2, a2) = (
+        second.job.trigger.clone(),
+        second.job.state.attempt().context("m2 attempt")?.id.clone(),
+    );
+    a_side.mark_started("c", &t2, &a2)?;
+    a_side.finish_job(
+        &net.a,
+        &net.network,
+        "c",
+        &t2,
+        &a2,
+        JobOutcome::Completed,
+        "second",
+        3,
+    )?;
+    say(&mut a_side, &net, "m3", true)?;
+    let third = a_side
+        .claim_next_fixture(&net.a, &net.network, "c", "boot", "cfg")?
+        .context("job")?;
+    let (t3, a3) = (
+        third.job.trigger.clone(),
+        third.job.state.attempt().context("attempt")?.id.clone(),
+    );
+    a_side.mark_started("c", &t3, &a3)?;
+    a_side.finish_job(
+        &net.a,
+        &net.network,
+        "c",
+        &t3,
+        &a3,
+        JobOutcome::Cancelled("stopped".into()),
+        "",
+        4,
+    )?;
+    say(&mut a_side, &net, "m4", true)?;
+    assert!(
+        a_side
+            .unanswered_messages(&net.network, &local, "c")?
+            .is_empty()
+    );
+
+    let mut b_side = store(&net)?;
+    sync(&a_side, &mut b_side, &net)?;
+    b_side.append_event(
+        &net.b,
+        &net.network,
+        "c",
+        owner(&net, &net.b, 2)?,
+        vec![],
+        5,
+    )?;
+    let b = net.b.device_id()?;
+    assert_eq!(
+        b_side.unanswered_messages(&net.network, &b, "c")?,
+        ["m3", "m4"]
+    );
+    sync(&b_side, &mut a_side, &net)?;
+    assert!(
+        a_side
+            .unanswered_messages(&net.network, &local, "c")?
+            .is_empty()
+    );
+
+    let asked: Vec<String> = ["m1", "m2", "m3", "m4"].map(String::from).into();
+    let receipts = b_side.reply_unanswered(&net.network, &b, "c", &asked)?;
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|r| (r.trigger.as_str(), r.state.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (message_trigger("m3").as_str(), "queued"),
+            (message_trigger("m4").as_str(), "queued"),
+        ]
+    );
+    let stopped = a_side
+        .scheduler_job("c", &t3)?
+        .context("old job")?
+        .message_id;
+    assert!(b_side.message(&net.network, "c", &stopped)?.is_some());
+    let retried = b_side.scheduler_job("c", &t3)?.context("new job")?;
+    assert_ne!(retried.message_id, stopped);
+    assert!(
+        b_side
+            .message(&net.network, "c", &retried.message_id)?
+            .is_none()
+    );
+    assert!(
+        b_side
+            .reply_unanswered(&net.network, &b, "c", &asked)?
+            .is_empty()
+    );
+    assert!(
+        b_side
+            .unanswered_messages(&net.network, &b, "c")?
+            .is_empty()
+    );
     Ok(())
 }
 
