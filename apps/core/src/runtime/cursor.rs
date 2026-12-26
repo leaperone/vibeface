@@ -1,5 +1,4 @@
 use super::*;
-use crate::clock::now_ms;
 use crate::manager::CursorInstance;
 use crate::runtime::executor::{Executor, SteerAck, SteerInput, SteerTrace};
 use crate::work::{Probe, Signal, WorkRecord, WorkSpec, WorkState};
@@ -664,22 +663,6 @@ impl CursorExecutor {
                     };
                     node.signal_work(&network, &work_id, Signal::Text(answer))
                         .await?;
-                }
-                let summary = update["text"]
-                    .as_str()
-                    .or_else(|| update["status"].as_str())
-                    .or_else(|| update["name"].as_str())
-                    .unwrap_or("Cursor 正在执行");
-                if !summary.trim().is_empty() {
-                    node.signal_work(
-                        &network,
-                        &work_id,
-                        Signal::Progress {
-                            summary: summary.into(),
-                            at_ms: now_ms(),
-                        },
-                    )
-                    .await?;
                 }
                 let target_node = node.identity.device_id()?;
                 node.publish_progress(

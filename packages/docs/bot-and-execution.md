@@ -25,9 +25,13 @@ Vibeface 使用你已经安装的程序，以及为该 Node 配置的登录或�
 
 ### Codex
 
-Node 可以连接已有 Codex App Server 的指定 socket，也可以用本机 `codex` 启动自己的 App Server。连接已有服务时沿用该服务的环境；由 Node 启动时，使用 Node-owned 的 `CODEX_HOME`、sessions 和 hooks 根，不复用用户的交互目录。后台服务需要能找到相应程序，并在 Node-owned 根中完成登录或配置。
+默认模式下，Node 为每个回合或派发工作启动一次性 `codex exec --json`（续接时使用 `codex exec resume <session_id> --json`）子进程，写入提示词后立即关闭 stdin，结束即退出，不常驻 `codex app-server`。启动时使用 Node-owned 的 `CODEX_HOME`、sessions 和 hooks 根，不复用用户的交互目录。只有显式配置 `AppServerMode::System` 与 socket 时，才连接已有 Codex App Server 并沿用该服务的环境。
 
 这不意味着 Node 能接管任意已打开的 Codex 会话。连接方式、路径和工作条件见 [使用 Codex SDK](node.md#使用-codex-sdk) 与 [配置 SDK 与 App Server](deployment.md#配置-sdk-与-app-server)。
+
+### 其他执行器
+
+Claude Code、pi、opencode、Cursor 与 Antigravity 在默认模式下也统一采用一次性托管子进程：每次回合或工作单独启动并在完成后退出，不常驻守护进程、常驻 RPC、每 Bot 常驻实例或空闲热池。Claude Code 写入提示词后立即关闭 stdin 并保留 `--resume <session_id>`；opencode 通过 `opencode run --format json --standalone --auto` 使用私有 XDG 根并保留 `--session`；pi 与 Antigravity 同样在回合结束后退出并保留本地会话续接。
 
 ### Claude Code
 
@@ -39,7 +43,7 @@ Node 启动本机 `claude` CLI，直接使用宿主机的 Claude 配置目录（
 
 协调 Bot 登记一项工作后，Node 才交给执行器。派到另一台设备时，目标设备自己的协调 Agent 选择本机执行产品。发起方不能指定远端使用哪一种 Provider。
 
-任务阶段、摘要和持久结果写回共享历史，协调 Agent 再向原聊天汇报。逐字流式进度属于来源 Node 上的临时观察数据，重连后不能依靠它还原全部输出。
+共享 DAG 采用 ticket-only 模型，只写入并同步工单派发（`WorkDispatched`）、最终结果（`WorkFinished`）以及需要派工方处理的显式阻塞提问（`WorkQuestion`）。中间阶段、计划、工具调用与子代理进度不再写入 `WorkProgress` 事件，也不跨设备同步；本地执行状态与用于 `continues` 的 `last_thread_id` 仅保留在执行 Node 本机的 `work_runs` 记录中。逐字流式进度属于来源 Node 上的临时观察数据，重连后不能依靠它还原全部输出。
 
 排队、开始执行和执行完成是不同状态。回执丢失或原会话不可达时，Node 先核对已登记的工作；无法确认就保留为待核对，不通过换设备重发来猜测结果。详见 [待核对](node.md#待核对) 与 [历史同步](history-sync.md)。
 

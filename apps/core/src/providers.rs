@@ -602,10 +602,7 @@ impl ProviderDescriptor {
             } else {
                 SandboxMode::ProviderControlled
             },
-            steer: !matches!(
-                provider,
-                Provider::Codex | Provider::Cursor | Provider::Antigravity
-            ),
+            steer: false,
             concurrency: if matches!(
                 provider,
                 Provider::Codex | Provider::Claude | Provider::Antigravity
@@ -637,14 +634,7 @@ impl ProviderDescriptor {
             } else {
                 TextStreamMode::DeltaAndSnapshot
             },
-            cancel_confirmation_evidence: match provider {
-                Provider::Cursor => CancelEvidence::ProviderTerminal,
-                Provider::Codex
-                | Provider::Claude
-                | Provider::Pi
-                | Provider::Opencode
-                | Provider::Antigravity => CancelEvidence::ProviderTerminalOrManagedProcessExit,
-            },
+            cancel_confirmation_evidence: CancelEvidence::ProviderTerminalOrManagedProcessExit,
         }
     }
 
@@ -751,11 +741,9 @@ impl Provider {
         Ok(())
     }
 
-    /// Each bot on the provider runs in a resident instance of its own, with a private store under
-    /// the data directory (see `CursorInstance`), and each of its turns takes a new tool token
-    /// rather than the one its previous turn had.
+    /// One-shot execution disables per-Bot resident instances across all providers.
     pub fn instance_per_bot(self) -> bool {
-        self == Provider::Cursor
+        false
     }
 
     /// A Codex bot runs its turns on this Node's App Server, which must be up first.
@@ -764,14 +752,7 @@ impl Provider {
     }
 
     pub fn sessions(self) -> Sessions {
-        match self {
-            Provider::Opencode => Sessions::Store(crate::runtime::opencode::SERVER),
-            Provider::Codex
-            | Provider::Cursor
-            | Provider::Claude
-            | Provider::Pi
-            | Provider::Antigravity => Sessions::Process,
-        }
+        Sessions::Process
     }
 
     /// What a work on the provider can ask for.
@@ -1080,7 +1061,7 @@ impl Providers {
             || self
                 .execution
                 .iter()
-                .any(|provider| provider.on_app_server())
+                .any(|provider| *provider == Provider::Codex)
     }
 
     pub fn validate(&self, codex_agent: bool) -> Result<()> {
@@ -1554,7 +1535,7 @@ impl Local {
     /// Whether the Node starts the provider's program itself: Codex on the system App Server
     /// runs the program and variables of that server.
     pub fn launches(&self, provider: Provider) -> bool {
-        !provider.on_app_server() || self.switches.codex_app_server.mode == AppServerMode::Spawn
+        provider != Provider::Codex || self.switches.codex_app_server.mode == AppServerMode::Spawn
     }
 
     pub fn validate(&self, codex_agent: bool) -> Result<()> {
@@ -1580,6 +1561,10 @@ impl Local {
             },
             AppServerMode::Spawn => CodexTarget::Off,
         }
+    }
+
+    pub fn launches_app_server(&self, provider: Provider) -> bool {
+        provider == Provider::Codex && matches!(self.codex_target(true), CodexTarget::System(_))
     }
 }
 
@@ -1891,10 +1876,10 @@ mod tests {
     }
 
     #[test]
-    fn cursor_cancel_confirmation_requires_the_provider_terminal() {
+    fn cursor_cancel_confirmation_requires_the_provider_terminal_or_process_exit() {
         assert_eq!(
             Provider::Cursor.capabilities()["cancel_confirmation_evidence"],
-            "provider_terminal"
+            "provider_terminal_or_managed_process_exit"
         );
     }
 
@@ -1910,7 +1895,10 @@ mod tests {
         assert!(local.validate(true).is_ok());
         local.switches.execution.insert(Provider::Codex);
         assert!(local.validate(false).is_ok());
-        assert!(local.codex_target(false) == CodexTarget::Off, "default Codex uses one-shot codex exec");
+        assert!(
+            local.codex_target(false) == CodexTarget::Off,
+            "default Codex uses one-shot codex exec"
+        );
         local.switches.execution.clear();
         assert!(local.validate(true).is_ok());
         assert!(local.codex_target(true) == CodexTarget::Off);
@@ -1952,7 +1940,10 @@ mod tests {
             socket: Some("/tmp/kept.sock".into()),
         };
         assert!(local.codex_target(false) == CodexTarget::Off);
-        assert_eq!(local.launch_env(Provider::Codex)["CPA_API_KEY"], "fixture-value");
+        assert_eq!(
+            local.launch_env(Provider::Codex)["CPA_API_KEY"],
+            "fixture-value"
+        );
         local.switches.codex_app_server.mode = AppServerMode::System;
         assert!(local.codex_target(false) == CodexTarget::System("/tmp/kept.sock".into()));
         local.switches.codex_app_server.socket = Some("relative.sock".into());

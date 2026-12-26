@@ -746,7 +746,7 @@ impl Runtime {
         let node = self.clone();
         if let Err(error) = self.background_tasks.spawn(async move {
             if let Some(manager) = node.manager() {
-                if manager.provider.on_app_server() {
+                if manager.provider == Provider::Codex && node.codex_uses_app_server() {
                     node.codex.ready().await;
                 }
                 node.probe_provider(manager.provider).await;

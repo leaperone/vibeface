@@ -8,7 +8,6 @@ use super::claude::{Guide, Processes};
 use super::executor::{Executor, SteerAck, SteerInput, SteerTrace};
 use super::provider_adapter::bounded;
 use super::*;
-use crate::clock::now_ms;
 #[cfg(test)]
 use crate::manager::ManagerConfig;
 use crate::manager::{ManagerError, ManagerFailure, StartEvidence, TurnExecutionContext};
@@ -40,8 +39,7 @@ const PREFLIGHT: Duration = Duration::from_secs(600);
 const SETTLE: Duration = Duration::from_secs(6);
 /// A dispatched image larger than this is refused.
 const MAX_IMAGE: u64 = 10 << 20;
-/// Bounds resident Bot processes when many routine sessions create unique native IDs.
-const RESIDENT_MAX: usize = 32;
+/// How long a resident Pi process can stay idle before eviction.
 /// The first words of a message steered into a running reply.
 const STEER_LEAD: &str =
     "The user sent another message in this conversation while you were replying.";
@@ -63,9 +61,6 @@ pub struct Pi {
 
 struct Resident {
     process: Process,
-    key: ResidentKey,
-    token: Option<ResidentToken>,
-    last_used: std::time::Instant,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1009,63 +1004,10 @@ impl Pi {
 
     async fn take_resident(
         &self,
-        session: &str,
-        key: &ResidentKey,
+        _session: &str,
+        _key: &ResidentKey,
     ) -> Option<(Process, Option<ResidentToken>)> {
-        let resident = self.resident.lock().await.remove(session)?;
-        let Resident {
-            mut process,
-            key: resident_key,
-            token,
-            last_used,
-        } = resident;
-        if resident_key == *key
-            && last_used.elapsed() <= Duration::from_secs(15 * 60)
-            && process.child.is_alive()
-        {
-            Some((process, token))
-        } else {
-            let _ = process.end().await;
-            None
-        }
-    }
-
-    async fn retain_resident(
-        &self,
-        session: &str,
-        key: ResidentKey,
-        process: Process,
-        token: Option<ResidentToken>,
-    ) {
-        let evicted = {
-            let mut residents = self.resident.lock().await;
-            residents.insert(
-                session.to_owned(),
-                Resident {
-                    process,
-                    key,
-                    token,
-                    last_used: std::time::Instant::now(),
-                },
-            );
-            let mut evicted = Vec::new();
-            while residents.len() > RESIDENT_MAX {
-                let Some(oldest) = residents
-                    .iter()
-                    .min_by_key(|(_, resident)| resident.last_used)
-                    .map(|(session, _)| session.clone())
-                else {
-                    break;
-                };
-                if let Some(resident) = residents.remove(&oldest) {
-                    evicted.push(resident);
-                }
-            }
-            evicted
-        };
-        for resident in evicted {
-            let _ = resident.process.end().await;
-        }
+        None
     }
 
     async fn resident_idle(&self, session: &str) -> bool {
@@ -1634,29 +1576,8 @@ impl Pi {
                 return Err(error);
             }
         };
-        if process.child.is_alive() && process.events.failure().is_none() {
-            let pointer = match self.pointer(&session) {
-                Ok(Some(pointer)) => pointer,
-                Ok(None) => {
-                    let _ = process.end().await;
-                    return Err(anyhow::anyhow!("resident Pi session pointer disappeared"));
-                }
-                Err(error) => {
-                    let _ = process.end().await;
-                    return Err(error);
-                }
-            };
-            if let Err(error) =
-                self.keep(&session, &pointer.file, &pointer.cwd, process.child.token())
-            {
-                let _ = process.end().await;
-                return Err(anyhow::anyhow!("keep resident Pi session: {error:#}"));
-            }
-            self.retain_resident(&session, resident_key, process, resident_token)
-                .await;
-        } else {
-            let _ = process.end().await;
-        }
+        let _ = (resident_key, resident_token);
+        let _ = process.end().await;
         Ok(AgentResult {
             session_id: Some(session),
             output: report.redact_text(output),
@@ -1764,15 +1685,8 @@ impl Pi {
             let message = &event["message"];
             if event["type"] == "message_end" && message["role"] == "assistant" {
                 let text = text(message);
-                if !text.is_empty() {
-                    let signal = Report::Signal(match message["stopReason"].as_str() {
-                        // Text before tool calls is the turn's commentary.
-                        Some("toolUse") => Signal::Progress {
-                            summary: text,
-                            at_ms: now_ms(),
-                        },
-                        _ => Signal::Text(text),
-                    });
+                if !text.is_empty() && message["stopReason"].as_str() != Some("toolUse") {
+                    let signal = Report::Signal(Signal::Text(text));
                     let delivered = tokio::select! {
                         biased;
                         _ = agent::wait_for_cancel(&mut cancel) => false,

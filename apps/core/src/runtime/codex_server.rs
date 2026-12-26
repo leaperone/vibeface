@@ -353,7 +353,7 @@ impl Executor for CodexServer {
             }
             let expected = node.providers().codex_target(
                 node.manager()
-                    .is_some_and(|manager| manager.provider.on_app_server()),
+                    .is_some_and(|manager| manager.provider == Provider::Codex),
             );
             self.inner
                 .hold(format!("work:{}", work.work_id), &expected)?;

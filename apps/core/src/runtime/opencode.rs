@@ -10,7 +10,7 @@ use crate::clock::now_ms;
 use crate::manager::{self, ManagerFailure, Sdk, TurnExecutionContext};
 #[cfg(test)]
 use crate::manager::{ManagerConfig, ManagerError};
-use crate::scheduling::{SteerOutcome, SteerTarget};
+use crate::scheduling::SteerTarget;
 use crate::work::{Probe, Signal, WorkRecord, WorkSpec, WorkState};
 use futures_util::future::BoxFuture;
 use reqwest::Method;
@@ -30,17 +30,25 @@ pub(crate) fn reply_message(attempt_id: &str) -> String {
 }
 
 const PIDFILE: &str = "serve.pid";
+const RUN_PIDFILE: &str = "opencode-run.pid";
 /// Names the serve's process tree in this account's job object namespace.
+#[allow(dead_code)]
 const SERVE_TREE_KEY: &str = "opencode-serve";
+const RUN_TREE_KEY: &str = "opencode-run";
+const RUN_STOP_WAIT: Duration = Duration::from_secs(6);
+#[allow(dead_code)]
 const READY_WAIT: Duration = Duration::from_secs(30);
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// How often a turn reads whether its run ended; the event stream may miss the end.
+#[allow(dead_code)]
 const TICK: Duration = Duration::from_secs(1);
+#[allow(dead_code)]
 const WORK_TICK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 500 });
 /// Our message shows, the session is idle and nothing answered it this long after the last send:
 /// the run ended without an answer, as with a model opencode does not have.
 const QUIET_MS: i64 = 10_000;
 /// A message opencode has not shown this long after it was sent never arrived.
+#[allow(dead_code)]
 const LOST_MS: i64 = 60_000;
 const MAX_OUTPUT: usize = 65_536;
 
@@ -56,14 +64,146 @@ pub struct Opencode {
     /// Uses of the serve in progress; while any lasts, a changed launch waits.
     users: Arc<std::sync::atomic::AtomicUsize>,
     unresolved_uses: std::sync::Mutex<HashMap<String, Use>>,
-    /// Sessions a work is being sent into now.
-    starting: std::sync::Mutex<BTreeSet<String>>,
     cancelled_inputs: std::sync::Mutex<BTreeSet<String>>,
+    /// Active one-shot `opencode run` process trees and cancellation senders.
+    run_pidfile: PathBuf,
+    run_tokens: std::sync::Mutex<BTreeSet<String>>,
+    live_runs: std::sync::Mutex<HashMap<String, LiveRun>>,
+}
+
+struct LiveRun {
+    turn_id: String,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedRunOutput {
+    pub session_id: Option<String>,
+    pub text: String,
+    pub error: Option<String>,
+    pub failed: bool,
+}
+
+pub(crate) fn build_run_args(
+    session: Option<&str>,
+    model: Option<&str>,
+    files: &[PathBuf],
+    prompt: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "run".into(),
+        "--format".into(),
+        "json".into(),
+        "--standalone".into(),
+        "--auto".into(),
+    ];
+    if let Some(session) = session.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--session".into());
+        args.push(session.to_owned());
+    }
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        args.push("--model".into());
+        args.push(model.to_owned());
+    }
+    for file in files {
+        args.push("--file".into());
+        args.push(file.display().to_string());
+    }
+    args.push("--".into());
+    args.push(prompt.to_owned());
+    args
+}
+
+pub(crate) fn parse_run_jsonl_line(line: &str, out: &mut ParsedRunOutput) {
+    let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
+        return;
+    };
+    if out.session_id.is_none()
+        && let Some(id) = event["sessionID"]
+            .as_str()
+            .or_else(|| event["session_id"].as_str())
+            .or_else(|| event["part"]["sessionID"].as_str())
+            .filter(|id| !id.is_empty())
+    {
+        out.session_id = Some(id.to_owned());
+    }
+    match event["type"].as_str().unwrap_or_default() {
+        "text" => {
+            if let Some(text) = event["part"]["text"]
+                .as_str()
+                .or_else(|| event["text"].as_str())
+                .filter(|t| !t.is_empty())
+            {
+                if out.text.is_empty() {
+                    out.text = text.to_owned();
+                } else if out.text != text {
+                    out.text.push_str("\n\n");
+                    out.text.push_str(text);
+                }
+            }
+        }
+        "result" => {
+            if let Some(text) = event["result"]
+                .as_str()
+                .or_else(|| event["text"].as_str())
+                .filter(|t| !t.is_empty())
+            {
+                out.text = text.to_owned();
+            }
+        }
+        "error" => {
+            out.failed = true;
+            if let Some(msg) = event["error"]["data"]["message"]
+                .as_str()
+                .or_else(|| event["error"]["message"].as_str())
+                .or_else(|| event["message"].as_str())
+                .filter(|m| !m.is_empty())
+            {
+                out.error = Some(msg.to_owned());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn kill_run_orphans(pidfile: &Path) {
+    let Ok(contents) = std::fs::read_to_string(pidfile) else {
+        return;
+    };
+    let mut remaining = Vec::new();
+    for line in contents.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match tree::stop_recorded(line, |member| member.contains(" run ")) {
+            Ok(Some(_)) => {
+                tracing::info!(
+                    event = "opencode.run.leftover_stopped",
+                    "stopped leftover opencode run process tree"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    event = "opencode.run.leftover_left_alone",
+                    %error,
+                    "could not stop leftover opencode run process tree"
+                );
+            }
+        }
+        if matches!(tree::Leftover::find(line), Ok(Some(_))) {
+            remaining.push(line.to_owned());
+        }
+    }
+    if remaining.is_empty() {
+        let _ = std::fs::remove_file(pidfile);
+    } else {
+        let _ = config::private_write(pidfile, format!("{}\n", remaining.join("\n")).as_bytes());
+    }
 }
 
 /// One entry of a claim set, released when dropped.
+#[allow(dead_code)]
 struct Claim<'a>(&'a std::sync::Mutex<BTreeSet<String>>, String);
 
+#[allow(dead_code)]
 impl<'a> Claim<'a> {
     fn take(set: &'a std::sync::Mutex<BTreeSet<String>>, key: &str) -> Option<Self> {
         let mut held = set
@@ -124,6 +264,7 @@ struct Conn {
     password: String,
     /// A message created before this ran on a serve that is gone.
     started_ms: i64,
+    #[allow(dead_code)]
     tool_base_env: BTreeMap<String, String>,
 }
 
@@ -188,6 +329,7 @@ fn kill_orphan(pidfile: &Path) {
 }
 
 /// A bot turn in progress.
+#[allow(dead_code)]
 struct Live {
     /// Its first message, which steers name as the turn.
     turn: String,
@@ -200,6 +342,7 @@ struct Live {
 }
 
 /// Ends a turn's events, tool environment and steering however the turn ends.
+#[allow(dead_code)]
 struct TurnGuard<'a> {
     owner: &'a Opencode,
     session: String,
@@ -227,6 +370,7 @@ impl Drop for TurnGuard<'_> {
 }
 
 /// What became of a message sent to the serve.
+#[allow(dead_code)]
 enum Sent {
     Taken,
     /// Nothing ran.
@@ -237,7 +381,9 @@ enum Sent {
 impl Opencode {
     pub(super) async fn native_directory(&self, session: &str) -> Result<PathBuf> {
         vibeface_protocol::validate_id(session).map_err(anyhow::Error::msg)?;
-        let (conn, _serving) = self.conn().await?;
+        let Some(conn) = self.running().await else {
+            bail!("one-shot opencode run does not expose a live session directory query");
+        };
         let native = self
             .session(&conn, session)
             .await?
@@ -262,6 +408,8 @@ impl Opencode {
     ) -> Result<Self> {
         let dir = data_dir.join("opencode");
         kill_orphan(&dir.join(PIDFILE));
+        let run_pidfile = dir.join(RUN_PIDFILE);
+        kill_run_orphans(&run_pidfile);
         Ok(Self {
             dir,
             roots: ProviderRoots::new(data_dir),
@@ -278,8 +426,10 @@ impl Opencode {
             live: Default::default(),
             users: Default::default(),
             unresolved_uses: Default::default(),
-            starting: Default::default(),
             cancelled_inputs: Default::default(),
+            run_pidfile,
+            run_tokens: Default::default(),
+            live_runs: Default::default(),
         })
     }
 
@@ -357,19 +507,113 @@ impl Opencode {
             .remove(&format!("session:{session}"));
     }
 
-    /// Stops the serve; the Node calls this when it shuts down.
+    /// Stops any active one-shot runs or legacy serve; the Node calls this when it shuts down.
     pub(crate) async fn stop(&self) {
+        let cancels: Vec<_> = self
+            .live_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|run| run.cancel.clone())
+            .collect();
+        for cancel in cancels {
+            let _ = cancel.send(true);
+        }
         if let Some(serve) = self.serve.lock().await.take() {
             serve.stop().await;
         }
     }
 
+    fn record_run_token(&self, token: &str) {
+        let mut tokens = self
+            .run_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tokens.insert(token.to_owned());
+        self.flush_run_pidfile(&tokens);
+    }
+
+    fn release_run_token(&self, token: &str) {
+        let mut tokens = self
+            .run_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tokens.remove(token);
+        self.flush_run_pidfile(&tokens);
+    }
+
+    fn flush_run_pidfile(&self, tokens: &BTreeSet<String>) {
+        if tokens.is_empty() {
+            let _ = std::fs::remove_file(&self.run_pidfile);
+            return;
+        }
+        let mut buf = String::new();
+        for token in tokens {
+            buf.push_str(token);
+            buf.push('\n');
+        }
+        let _ = config::private_write(&self.run_pidfile, buf.as_bytes());
+    }
+
+    fn ensure_private_roots(&self) -> Result<()> {
+        config::private_dir(&self.dir)?;
+        for (name, value) in self.roots.env(Provider::Opencode) {
+            if value == "true" {
+                continue;
+            }
+            let path = Path::new(&value);
+            config::private_dir(if name == "OPENCODE_DB" {
+                path.parent()
+                    .context("OpenCode database directory missing")?
+            } else {
+                path
+            })?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_oneshot_run(
+        &self,
+        bin: &Path,
+        cwd: &Path,
+        launch_env: &BTreeMap<String, String>,
+        extra_env: &BTreeMap<String, String>,
+        session: Option<&str>,
+        model: Option<&str>,
+        files: &[PathBuf],
+        prompt: &str,
+    ) -> Result<(tree::Tree, tokio::process::Child)> {
+        self.ensure_private_roots()?;
+        let settings = serve_settings(launch_env);
+        let args = build_run_args(session, model, files, prompt);
+        let mut command = std::process::Command::new(bin);
+        command
+            .envs(launch_env)
+            .envs(self.roots.env(Provider::Opencode))
+            .envs(extra_env)
+            .env_remove("OPENCODE_CONFIG")
+            .env_remove("OPENCODE_CLI_CONFIG_CONTENT")
+            .env_remove("OPENCODE_TEST_HOME")
+            .env("OPENCODE_CONFIG_CONTENT", settings.to_string())
+            .args(&args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let (tree, child) = tree::Tree::spawn(command, RUN_TREE_KEY, true)?;
+        self.record_run_token(tree.token());
+        Ok((tree, child))
+    }
+
     /// The running serve and a use of it. A serve is started first when there is none or it
     /// died, and also when its launch changed and nothing else uses it: runs on it go on.
+    #[allow(dead_code)]
     async fn conn(&self) -> Result<(Conn, Use)> {
         self.conn_for(None).await
     }
 
+    #[allow(dead_code)]
     async fn conn_for(&self, expected: Option<Launch>) -> Result<(Conn, Use)> {
         use std::sync::atomic::Ordering::SeqCst;
         let mut serve = self.serve.lock().await;
@@ -410,6 +654,7 @@ impl Opencode {
             .then(|| running.conn.clone())
     }
 
+    #[allow(dead_code)]
     async fn spawn(&self, launch: Launch) -> Result<Serve> {
         config::private_dir(&self.dir)?;
         let pidfile = self.dir.join(PIDFILE);
@@ -588,6 +833,7 @@ impl Opencode {
         }
     }
 
+    #[allow(dead_code)]
     async fn message(&self, conn: &Conn, session: &str, id: &str) -> Result<Option<Value>> {
         let path = format!("/api/session/{session}/message/{id}");
         match self.call(conn, Method::GET, &path, &[], None).await? {
@@ -673,6 +919,7 @@ impl Opencode {
             .any(|item| item["id"] == id))
     }
 
+    #[allow(dead_code)]
     async fn cancel_inbox_message(&self, conn: &Conn, session: &str, id: &str) -> Result<bool> {
         if !self.inbox_contains(conn, session, id).await? {
             return Ok(false);
@@ -694,6 +941,7 @@ impl Opencode {
             && self.message(conn, session, id).await?.is_none())
     }
 
+    #[allow(dead_code)]
     async fn received(&self, conn: &Conn, session: &str, id: &str) -> Result<bool> {
         if self.message(conn, session, id).await?.is_some() {
             return Ok(true);
@@ -701,6 +949,7 @@ impl Opencode {
         self.inbox_contains(conn, session, id).await
     }
 
+    #[allow(dead_code)]
     async fn switch_model(&self, conn: &Conn, session: &str, model: &Value) -> Result<()> {
         let (status, body) = self
             .call(
@@ -719,6 +968,7 @@ impl Opencode {
     }
 
     /// v2 replaces the complete shell environment, so no key from the serve reaches a tool.
+    #[allow(dead_code)]
     async fn environment(
         &self,
         conn: &Conn,
@@ -746,6 +996,7 @@ impl Opencode {
 
     /// Attaches the stable instructions to the session itself rather than to a message, so a
     /// compaction that summarizes the history keeps them whole.
+    #[allow(dead_code)]
     async fn instruct(&self, conn: &Conn, session: &str, instructions: &str) -> Result<()> {
         let (status, body) = self
             .call(
@@ -770,6 +1021,7 @@ impl Opencode {
     /// Creates a session in `directory`; its ID. The session's own rules allow every tool but
     /// questions, which nobody answers: they come after the agent's and the user's configured
     /// rules, and the last that matches wins. A subagent's session does not take them.
+    #[allow(dead_code)]
     async fn create(
         &self,
         conn: &Conn,
@@ -807,6 +1059,7 @@ impl Opencode {
     }
 
     /// Sends a message; opencode runs it, or takes it into the run going on.
+    #[allow(dead_code)]
     async fn send(&self, conn: &Conn, session: &str, body: &Value) -> Sent {
         let path = format!("/api/session/{session}/prompt");
         match self.call(conn, Method::POST, &path, &[], Some(body)).await {
@@ -822,6 +1075,7 @@ impl Opencode {
         }
     }
 
+    #[allow(dead_code)]
     async fn abort(&self, conn: &Conn, session: &str) -> Result<(u16, Value)> {
         let path = format!("/api/session/{session}/interrupt");
         let query = [("resume", "false")];
@@ -829,6 +1083,7 @@ impl Opencode {
     }
 
     /// An interrupt leaves queued input intact, so remove this turn's queued messages first.
+    #[allow(dead_code)]
     async fn stop_run(&self, conn: &Conn, session: &str, last: &str) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         let (mut sent, _) = self.posted(session);
@@ -866,6 +1121,7 @@ impl Opencode {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     fn touch(&self, session: &str) {
         if let Some(turn) = self.live.lock().expect("live").get_mut(session) {
             turn.last_post_ms = now_ms();
@@ -882,6 +1138,7 @@ impl Opencode {
     }
 
     /// Closes the turn in `session` to steers; the last message it sent.
+    #[allow(dead_code)]
     fn close(&self, session: &str) -> String {
         let mut live = self.live.lock().expect("live");
         live.get_mut(session)
@@ -896,6 +1153,7 @@ impl Opencode {
     /// It is over once the session is idle and every message we sent is answered, shows
     /// unanswered (`QUIET_MS`) or not at all (`LOST_MS`), or opencode reported an error. That
     /// closes the turn to steers, unless one came in meanwhile.
+    #[allow(dead_code)]
     async fn settled(
         &self,
         conn: &Conn,
@@ -942,14 +1200,9 @@ impl Opencode {
         vibeface_protocol::validate_id(session).map_err(anyhow::Error::msg)?;
         vibeface_protocol::validate_id(message_id).map_err(anyhow::Error::msg)?;
         let id = message_id.to_owned();
-        let (conn, _serving) = if infer_work_end {
-            let (conn, serving) = self.conn().await?;
-            (conn, Some(serving))
-        } else {
-            (
-                self.running().await.context("no opencode serve runs")?,
-                None,
-            )
+        let _ = infer_work_end;
+        let Some(conn) = self.running().await else {
+            return Ok(Probe::Missing);
         };
         let Some(found) = self.session(&conn, session).await? else {
             return Ok(Probe::Missing);
@@ -1050,33 +1303,20 @@ impl Opencode {
     {
         let config = context.config;
         let previous = context.previous;
-        let workspace = config
-            .workspace
-            .to_str()
-            .context("manager workspace must be an existing absolute directory")?;
         let report = context.trace(ProviderStage::Validate);
         let error =
             |outcome, session: Option<&str>, failure| report.error(outcome, session, failure);
         let failed =
             |session: Option<&str>, failure| error(ManagerFailure::Failed, session, failure);
-        // Faults of this Node's own bookkeeping, not of opencode.
         let own = |detail: &str| ExecFailure::new(FailureKind::Unknown, detail);
-        let unknown = |session: Option<&str>, detail: &str| {
-            error(ManagerFailure::Unknown, session, own(detail))
-        };
         let stopped = |session: Option<&str>| {
             report.stopped(session, "stopped before the opencode run started")
         };
         if *cancel.borrow() {
             return Err(stopped(previous));
         }
-        let model = parse_model(&config.model).map_err(|failure| failed(previous, failure))?;
-        report.enter(ProviderStage::Launch);
-        let expected = match &config.sdk {
-            Sdk::Opencode { bin, .. } => Launch {
-                bin: bin.clone(),
-                env: context.provider_env().clone(),
-            },
+        let bin = match &config.sdk {
+            Sdk::Opencode { bin, .. } => bin.clone(),
             _ => {
                 return Err(failed(
                     previous,
@@ -1084,350 +1324,167 @@ impl Opencode {
                 ));
             }
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(config.timeout_secs);
-        let (conn, serving) = tokio::select! {
-            biased;
-            _ = agent::wait_for_cancel(&mut cancel) => return Err(stopped(previous)),
-            _ = tokio::time::sleep_until(deadline) => return Err(failed(previous,
-                ExecFailure::new(FailureKind::TimedOut, "opencode management timed out before the turn started"))),
-            result = self.conn_for(Some(expected)) => result.map_err(|e| failed(previous, launch_failure(&e)))?,
+        let prompt = if previous.is_none() {
+            let instructions = context.instructions();
+            if instructions.trim().is_empty() {
+                context.prompt.to_owned()
+            } else {
+                format!("{instructions}\n\n{}", context.prompt)
+            }
+        } else {
+            context.prompt.to_owned()
         };
-        report.enter(ProviderStage::SessionStart);
-        let resumed = match previous {
-            Some(id) => self.session(&conn, id).await.map_err(|e| {
-                failed(
-                    previous,
-                    ExecFailure::new(FailureKind::Transport, format!("opencode: {e:#}")),
-                )
-            })?,
-            None => None,
-        };
-        let (session, prompt, instructions) = match (resumed, previous) {
-            (Some(found), Some(id)) => {
-                let busy = self
-                    .busy(&conn, id)
-                    .await
-                    .map_err(|e| failed(previous, own(&format!("read opencode status: {e}"))))?;
-                let pending = self
-                    .inbox(&conn, id)
-                    .await
-                    .map_err(|e| failed(previous, own(&format!("read opencode inbox: {e}"))))?;
-                if busy || !pending.is_empty() {
-                    return Err(failed(
-                        previous,
-                        ExecFailure::new(
-                            FailureKind::WriterBusy,
-                            "opencode still has a run or pending input in this session",
-                        ),
-                    ));
-                }
-                if let Some(model) = model.as_ref()
-                    && found["model"] != *model
+        let model = (!config.model.trim().is_empty()).then(|| config.model.trim());
+        let env = context.provider_env();
+        let extra_env = context.child_env();
+        report.enter(ProviderStage::Launch);
+        let (mut tree, mut child) = self
+            .spawn_oneshot_run(
+                &bin,
+                &config.workspace,
+                env,
+                &extra_env,
+                previous,
+                model,
+                &[],
+                &prompt,
+            )
+            .map_err(|err| failed(previous, launch_failure(&err)))?;
+        let token = tree.token().to_owned();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        if let Some(stderr) = stderr {
+            let captured = stderr_buf.clone();
+            tokio::spawn(crate::logging::forward_lines(stderr, 16_384, move |line| {
+                if let Ok(mut buf) = captured.lock()
+                    && buf.len() < 4_096
                 {
-                    self.switch_model(&conn, id, model).await.map_err(|e| {
-                        failed(
-                            previous,
-                            ExecFailure::new(FailureKind::Transport, format!("opencode: {e:#}")),
-                        )
-                    })?;
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(line);
                 }
-                (
-                    id.to_owned(),
-                    context.prompt_for_session(true).await.map_err(|e| {
-                        failed(previous, own(&format!("compile the opencode prompt: {e}")))
-                    })?,
-                    context.turn_prefix(true),
+                crate::logging::child_line(
+                    crate::logging::Source::Agent,
+                    "opencode.run.stderr",
+                    line,
+                    None,
                 )
-            }
-            _ => {
-                let id = (self.create(&conn, workspace, model.as_ref()).await)
-                    .map_err(|f| failed(previous, f))?;
-                (
-                    id,
-                    context.prompt_for_session(false).await.map_err(|e| {
-                        failed(
-                            previous,
-                            own(&format!("compile the opencode fresh prompt: {e}")),
-                        )
-                    })?,
-                    context.turn_prefix(false),
-                )
-            }
-        };
-        let native = Some(session.as_str());
-        report.enter(ProviderStage::Record);
-        if let Err(e) = persist_session(session.clone()).await {
-            // A stop fences the attempt, so saving its session fails then.
-            return Err(if *cancel.borrow() {
-                stopped(native)
-            } else {
-                failed(native, own(&format!("persist the opencode session: {e}")))
-            });
+            }));
         }
-        let message = match &config.turn_binding {
-            Some(turn) => {
-                context
-                    .record_native_session(&session, None)
-                    .await
-                    .map_err(|e| failed(native, own(&format!("record the opencode turn: {e}"))))?;
-                reply_message(&turn.client_id)
-            }
-            None => format!("msg_{}", crate::crypto::random_hex(12)),
+        let turn_id = config
+            .turn_binding
+            .as_ref()
+            .map(|binding| binding.client_id.clone())
+            .unwrap_or_else(|| reply_message(&uuid::Uuid::new_v4().to_string()));
+        let mut parsed = ParsedRunOutput {
+            session_id: previous.map(str::to_owned),
+            ..Default::default()
         };
-        let env = context.tool_env();
-        report.enter(ProviderStage::SessionStart);
-        self.environment(&conn, &session, &env)
-            .await
-            .map_err(|e| failed(native, own(&format!("set the tool environment: {e}"))))?;
-        if !instructions.is_empty() {
-            self.instruct(&conn, &session, &instructions)
-                .await
-                .map_err(|e| failed(native, own(&format!("set the instructions: {e}"))))?;
-        }
-        let (events_tx, mut events) =
-            transport::json_channel(transport::QUEUE_ITEMS, transport::QUEUE_BYTES);
-        let (up, ready) = tokio::sync::oneshot::channel();
-        let follow = follow_events(
-            self.http.clone(),
-            conn.clone(),
-            session.clone(),
-            events_tx,
-            up,
-        );
-        let mut guard = TurnGuard {
-            owner: self,
-            session: session.clone(),
-            events: tokio::spawn(follow),
-            serving: Some(serving),
-            start: &report.start,
-            terminal: false,
-        };
-        // Progress is best effort: the turn goes on without the stream after a while.
-        let _ = tokio::time::timeout(Duration::from_secs(5), ready).await;
-        let first = json!({"id":message,"text":prompt});
-        let live = Live {
-            turn: message.clone(),
-            conn: conn.clone(),
-            sent: vec![message.clone()],
-            last_post_ms: now_ms(),
-            open: true,
-        };
-        self.live
-            .lock()
-            .expect("live")
-            .insert(session.clone(), live);
-        if *cancel.borrow() {
-            return Err(stopped(native));
-        }
-        report.enter(ProviderStage::TurnStart);
-        report.set_start(manager::StartEvidence::Unknown);
-        match self.send(&conn, &session, &first).await {
-            Sent::Taken => {}
-            Sent::Refused(failure) => {
-                report.set_start(manager::StartEvidence::NotStarted);
-                return Err(failed(native, failure));
-            }
-            Sent::Unknown(detail) => match self.received(&conn, &session, &message).await {
-                Ok(true) => {}
-                Ok(false) | Err(_) => return Err(unknown(native, &detail)),
-            },
-        }
-        report.set_start(manager::StartEvidence::Started);
-        self.touch(&session);
-        report.enter(ProviderStage::Record);
-        if let Err(e) = context
-            .record_native_session(&session, Some(&message))
-            .await
+        let mut persist_opt = Some(persist_session);
+        if let Some(id) = parsed.session_id.clone()
+            && let Some(persist) = persist_opt.take()
         {
-            let kind = if self.stop_run(&conn, &session, &message).await {
-                guard.terminal = true;
-                ManagerFailure::Failed
-            } else {
-                ManagerFailure::Unknown
-            };
-            return Err(error(
-                kind,
-                native,
-                own(&format!("record the opencode turn: {e}")),
-            ));
+            let _ = persist(id.clone()).await;
+            let _ = context.record_native_session(&id, None).await;
+            let _ = context.record_started(&id, &turn_id).await;
         }
-        report.enter(ProviderStage::Run);
-        let mut seen = Seen::default();
-        let mut ticks = tokio::time::interval(TICK);
-        let mut streaming = true;
-        let mut reported_start = false;
-        let mut settled_since = None;
-        let messages = loop {
-            let mut native_start_event = false;
-            let mut terminal_event = false;
-            let check = tokio::select! {
+        let mut lines = stdout
+            .map(|s| transport::Lines::new(tokio::io::BufReader::new(s), transport::FRAME_BYTES));
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(config.timeout_secs.max(1));
+        let mut cancelled = false;
+        let mut timed_out = false;
+        let exit_status = loop {
+            tokio::select! {
                 biased;
                 _ = agent::wait_for_cancel(&mut cancel) => {
-                    report.enter(ProviderStage::Interrupt);
-                    let last = self.close(&session);
-                    break if self.stop_run(&conn, &session, &last).await {
-                        guard.terminal = true;
-                        Err(error(ManagerFailure::Cancelled, native, own("opencode run stopped")))
-                    } else {
-                        Err(unknown(native, "opencode did not confirm the stop"))
-                    };
+                    cancelled = true;
+                    break None;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    let last = self.close(&session);
-                    let kind = if self.stop_run(&conn, &session, &last).await {
-                        guard.terminal = true;
-                        ManagerFailure::Failed
-                    } else {
-                        ManagerFailure::Unknown
-                    };
-                    break Err(error(kind, native, ExecFailure::new(FailureKind::TimedOut, "opencode management timed out")));
+                    timed_out = true;
+                    break None;
                 }
-                event = events.recv(), if streaming => match event {
-                    Some(event) => {
-                        let event = report.redact_progress(event);
-                        native_start_event = event["type"] == "session.step.started"
-                            && event["data"]["assistantMessageID"].is_string();
-                        if let Some(update) = seen.apply(&event)
-                            && let Err(e) = transport::deliver(progress(update), &mut cancel, deadline).await
+                next = async {
+                    match lines.as_mut() {
+                        Some(lines) => lines.next_line().await,
+                        None => Ok(None),
+                    }
+                } => match next {
+                    Ok(Some(line)) => {
+                        parse_run_jsonl_line(&line, &mut parsed);
+                        if let Some(id) = parsed.session_id.clone()
+                            && let Some(persist) = persist_opt.take()
                         {
-                            // Not knowing what was shown, the run must not go on unseen.
-                            let last = self.close(&session);
-                            guard.terminal = self.stop_run(&conn, &session, &last).await;
-                            break Err(unknown(native, &e.to_string()));
+                            let _ = persist(id.clone()).await;
+                            let _ = context.record_native_session(&id, None).await;
+                            let _ = context.record_started(&id, &turn_id).await;
                         }
-                        terminal_event = matches!(
-                            event["type"].as_str(),
-                            Some(
-                                "session.idle"
-                                    | "session.execution.succeeded"
-                                    | "session.execution.failed"
-                                    | "session.execution.interrupted"
-                            )
-                        );
-                        terminal_event
                     }
-                    None => {
-                        if let Some(error) = events.failure() {
-                            tracing::warn!(%error, "opencode progress unavailable; reconciling native run");
-                        }
-                        streaming = false;
-                        // Reconcile immediately through the independent HTTP path.
-                        true
+                    Ok(None) => {
+                        break child.wait().await.ok();
                     }
-                },
-                _ = ticks.tick() => true,
-            };
-            if !check && (!native_start_event || reported_start) {
-                continue;
-            }
-            let running = tokio::select! {
-                biased;
-                _ = agent::wait_for_cancel(&mut cancel) => continue,
-                _ = tokio::time::sleep_until(deadline) => continue,
-                running = self.running() => running,
-            };
-            if running.is_none_or(|now| now.started_ms != conn.started_ms) {
-                guard.terminal = true;
-                self.close(&session);
-                let lost = ExecFailure::new(
-                    FailureKind::Lost,
-                    "the opencode serve stopped during the run",
-                );
-                break Err(failed(native, lost));
-            }
-            let errored = seen.error.is_some();
-            let settled = if check {
-                self.settled(&conn, &session, errored).await.ok().flatten()
-            } else {
-                None
-            };
-            if !reported_start {
-                let native_started = native_start_event
-                    || match &settled {
-                        Some(messages) => chain(messages, &message).reply.is_some(),
-                        None => self
-                            .tail(&conn, &session, &message)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|messages| chain(&messages, &message).reply.is_some()),
-                    };
-                if native_started {
-                    if let Err(error) = context.notify_started(&message).await {
-                        let last = self.close(&session);
-                        guard.terminal = self.stop_run(&conn, &session, &last).await;
-                        break Err(unknown(
-                            native,
-                            &format!("record the opencode native start: {error}"),
-                        ));
+                    Err(err) => {
+                        tracing::warn!(%err, "opencode run stdout stream ended with error");
+                        break child.wait().await.ok();
                     }
-                    reported_start = true;
                 }
             }
-            if let Some(messages) = settled {
-                let observed = settled_since.get_or_insert_with(tokio::time::Instant::now);
-                // A polled end can arrive before the stream's progress and terminal frames.
-                if streaming && !terminal_event && observed.elapsed() < TICK {
-                    continue;
-                }
-                guard.terminal = true;
-                break Ok(messages);
-            } else if check {
-                settled_since = None;
-            }
-        }?;
-        let sent = self.posted(&session).0;
-        let chains: Vec<Chain> = sent.iter().map(|id| chain(&messages, id)).collect();
-        // The run ends with the last message that shows.
-        let Some(last) = chains.iter().rev().find(|chain| chain.visible) else {
-            return Err(match seen.error.take() {
-                Some(failure) => failed(native, failure),
-                None => unknown(native, "opencode never showed the message it was sent"),
-            });
         };
-        if let Some(failure) = seen.error.take() {
-            return Err(failed(native, failure));
+        if cancelled || timed_out {
+            let _ = tokio::time::timeout(
+                RUN_STOP_WAIT,
+                agent::terminate_process_tree(&mut child, &mut tree),
+            )
+            .await;
+            self.release_run_token(&token);
+            if cancelled {
+                return Err(report.stopped(parsed.session_id.as_deref(), "opencode run stopped"));
+            }
+            return Err(failed(
+                parsed.session_id.as_deref(),
+                ExecFailure::new(FailureKind::TimedOut, "opencode run timed out"),
+            ));
         }
-        let reply = match &last.reply {
-            None => {
-                let failure = own(
-                    "opencode ended the run without an answer; check that the model exists and its provider is signed in",
-                );
-                return Err(failed(native, failure));
-            }
-            Some(reply) if reply["error"]["type"] == "aborted" => {
-                return Err(report.interrupted(&cancel, native));
-            }
-            Some(reply) if !reply["error"].is_null() => {
-                return Err(failed(native, failure_of(&reply["error"])));
-            }
-            Some(reply) => reply,
-        };
-        let text = chains
-            .iter()
-            .map(|chain| chain.text.as_str())
-            .filter(|text| !text.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let output = report.redact_text(text);
+        let _ = agent::terminate_process_tree(&mut child, &mut tree).await;
+        self.release_run_token(&token);
+        let session = parsed
+            .session_id
+            .clone()
+            .unwrap_or_else(|| hashed("ses_", &uuid::Uuid::new_v4().to_string(), 24));
+        if let Some(persist) = persist_opt.take() {
+            let _ = persist(session.clone()).await;
+            let _ = context.record_native_session(&session, None).await;
+            let _ = context.record_started(&session, &turn_id).await;
+        }
+        let ok = exit_status.is_some_and(|s| s.success()) && !parsed.failed;
+        if !ok {
+            let stderr_tail = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
+            let detail = parsed
+                .error
+                .filter(|m| !m.is_empty())
+                .or_else(|| (!stderr_tail.is_empty()).then_some(stderr_tail))
+                .unwrap_or_else(|| "opencode run exited unsuccessfully".into());
+            return Err(failed(Some(&session), own(&detail)));
+        }
+        let output = report.redact_text(parsed.text);
         let output = crate::scheduler::prefix(&output, MAX_OUTPUT).to_owned();
-        // An empty model is opencode's choice, which the turn records.
-        let model = format!(
-            "{}/{}",
-            reply["model"]["providerID"].as_str().unwrap_or("?"),
-            reply["model"]["id"].as_str().unwrap_or("?")
-        );
-        tracing::info!(event = "agent.turn.model", session_id = %session, %model, "opencode answered");
+        if !output.is_empty() {
+            let _ = progress(json!({"type":"text_snapshot","text":output})).await;
+        }
         Ok(AgentResult {
             session_id: Some(session),
             output,
-            usage: Some(json!({"model":model})),
+            usage: model.map(|m| json!({"model": m})),
         })
     }
 }
 
 /// Forwards the serve's events of `session` until the stream ends or the turn goes; `up` fires
 /// with the first event, `server.connected`.
+#[allow(dead_code)]
 async fn follow_events(
     http: reqwest::Client,
     conn: Conn,
@@ -1471,6 +1528,7 @@ async fn follow_events(
     }
 }
 
+#[allow(dead_code)]
 fn session_of(event: &Value) -> Option<&str> {
     event["data"]["sessionID"].as_str()
 }
@@ -1478,12 +1536,14 @@ fn session_of(event: &Value) -> Option<&str> {
 /// What the event stream showed of a turn: its answers as neutral progress, and the first error
 /// opencode reported.
 #[derive(Default)]
+#[allow(dead_code)]
 struct Seen {
     tools: HashMap<String, &'static str>,
     tool_names: HashMap<String, &'static str>,
     error: Option<ExecFailure>,
 }
 
+#[allow(dead_code)]
 impl Seen {
     /// The progress an event shows; the user's own messages, reasoning and tool details stay out.
     fn apply(&mut self, event: &Value) -> Option<Value> {
@@ -1544,6 +1604,7 @@ impl Seen {
     }
 }
 
+#[allow(dead_code)]
 fn tool_name(tool: &str) -> &'static str {
     match tool {
         "bash" => "command",
@@ -1554,6 +1615,7 @@ fn tool_name(tool: &str) -> &'static str {
 }
 
 /// One message we sent and what answered it.
+#[allow(dead_code)]
 struct Chain {
     visible: bool,
     created_ms: i64,
@@ -1627,6 +1689,7 @@ fn failure_of(error: &Value) -> ExecFailure {
     }
 }
 
+#[allow(dead_code)]
 fn http_failure(status: u16, body: &Value) -> ExecFailure {
     let detail = body["message"]
         .as_str()
@@ -1686,6 +1749,7 @@ fn serve_settings(launch: &BTreeMap<String, String>) -> Value {
     settings
 }
 
+#[allow(dead_code)]
 fn tool_base_environment(launch: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     [
         "PATH",
@@ -1741,11 +1805,13 @@ fn work_message(work_id: &str) -> String {
     hashed("msg_", &format!("vibeface-work:{work_id}"), 24)
 }
 
+#[allow(dead_code)]
 fn steer_message(message_id: &str) -> String {
     hashed("msg_", &format!("vibeface-steer:{message_id}"), 24)
 }
 
 /// An image of a work as opencode takes it: an existing local file.
+#[allow(dead_code)]
 fn image_part(image: &Value) -> Result<Value, ExecFailure> {
     let refuse = |why: &str| {
         ExecFailure::new(
@@ -1775,6 +1841,7 @@ fn image_part(image: &Value) -> Result<Value, ExecFailure> {
 
 /// Follows a started work until it ends. Probes only read, so nothing is ever sent again; the
 /// reconcile follows the works of an earlier run.
+#[allow(dead_code)]
 async fn follow(node: std::sync::Weak<Runtime>, network: String, work_id: String) {
     loop {
         tokio::time::sleep(WORK_TICK).await;
@@ -1815,6 +1882,208 @@ async fn follow(node: std::sync::Weak<Runtime>, network: String, work_id: String
 
 /// opencode works run on the Node's serve: the Node creates the session, journals it and sends
 /// the work itself under a message ID made from the work ID.
+fn parse_run_image_paths(args: &Value) -> Result<Vec<PathBuf>, ExecFailure> {
+    let mut files = Vec::new();
+    for image in args["images"].as_array().into_iter().flatten() {
+        let raw = image.as_str().ok_or_else(|| {
+            ExecFailure::new(
+                FailureKind::Rejected,
+                format!("opencode cannot take image {image}: not a path"),
+            )
+        })?;
+        let path = PathBuf::from(raw);
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match extension.as_deref() {
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp") => {}
+            _ => {
+                return Err(ExecFailure::new(
+                    FailureKind::Rejected,
+                    format!(
+                        "opencode cannot take image {image}: it takes png, jpeg, gif and webp files"
+                    ),
+                ));
+            }
+        }
+        if !(path.is_absolute() && path.is_file()) {
+            return Err(ExecFailure::new(
+                FailureKind::Rejected,
+                format!("opencode cannot take image {image}: not an existing absolute path"),
+            ));
+        }
+        files.push(path);
+    }
+    Ok(files)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_work_oneshot(
+    node: std::sync::Weak<Runtime>,
+    network: String,
+    work_id: String,
+    turn_id: String,
+    initial_session: Option<String>,
+    mut tree: tree::Tree,
+    mut child: tokio::process::Child,
+    token: String,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(stderr) = stderr {
+        let captured = stderr_buf.clone();
+        tokio::spawn(crate::logging::forward_lines(stderr, 16_384, move |line| {
+            if let Ok(mut buf) = captured.lock()
+                && buf.len() < 4_096
+            {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(line);
+            }
+            crate::logging::child_line(
+                crate::logging::Source::Agent,
+                "opencode.run.work.stderr",
+                line,
+                None,
+            )
+        }));
+    }
+    let mut parsed = ParsedRunOutput {
+        session_id: initial_session,
+        ..Default::default()
+    };
+    let mut started = false;
+    if let (Some(id), Some(node_arc)) = (parsed.session_id.clone(), node.upgrade()) {
+        let _ = node_arc
+            .signal_work(&network, &work_id, Signal::ThreadCreated(id))
+            .await;
+        let _ = node_arc
+            .signal_work(
+                &network,
+                &work_id,
+                Signal::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    epoch: 0,
+                },
+            )
+            .await;
+        started = true;
+    }
+    let mut lines =
+        stdout.map(|s| transport::Lines::new(tokio::io::BufReader::new(s), transport::FRAME_BYTES));
+    let mut cancelled = false;
+    let exit_status = loop {
+        tokio::select! {
+            biased;
+            _ = agent::wait_for_cancel(&mut cancel) => {
+                cancelled = true;
+                break None;
+            }
+            next = async {
+                match lines.as_mut() {
+                    Some(lines) => lines.next_line().await,
+                    None => Ok(None),
+                }
+            } => match next {
+                Ok(Some(line)) => {
+                    parse_run_jsonl_line(&line, &mut parsed);
+                    if !started
+                        && let (Some(id), Some(node_arc)) = (parsed.session_id.clone(), node.upgrade())
+                    {
+                        let _ = node_arc
+                            .signal_work(&network, &work_id, Signal::ThreadCreated(id))
+                            .await;
+                        let _ = node_arc
+                            .signal_work(
+                                &network,
+                                &work_id,
+                                Signal::TurnStarted {
+                                    turn_id: turn_id.clone(),
+                                    epoch: 0,
+                                },
+                            )
+                            .await;
+                        started = true;
+                    }
+                }
+                Ok(None) => {
+                    break child.wait().await.ok();
+                }
+                Err(err) => {
+                    tracing::warn!(%err, work_id, "opencode run work stdout ended with error");
+                    break child.wait().await.ok();
+                }
+            }
+        }
+    };
+    let _ = agent::terminate_process_tree(&mut child, &mut tree).await;
+    let Some(node) = node.upgrade() else {
+        return;
+    };
+    node.opencode
+        .live_runs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&work_id);
+    node.opencode.release_run_token(&token);
+    if !started {
+        let fallback_session = parsed
+            .session_id
+            .unwrap_or_else(|| hashed("ses_", &work_id, 24));
+        let _ = node
+            .signal_work(&network, &work_id, Signal::ThreadCreated(fallback_session))
+            .await;
+        let _ = node
+            .signal_work(
+                &network,
+                &work_id,
+                Signal::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    epoch: 0,
+                },
+            )
+            .await;
+    }
+    let (status, error) = if cancelled {
+        (TurnStatus::Interrupted, None)
+    } else if exit_status.is_some_and(|s| s.success()) && !parsed.failed {
+        (TurnStatus::Completed, None)
+    } else {
+        let stderr_tail = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
+        let detail = parsed
+            .error
+            .filter(|m| !m.is_empty())
+            .or_else(|| (!stderr_tail.is_empty()).then_some(stderr_tail))
+            .unwrap_or_else(|| "opencode run exited unsuccessfully".into());
+        (
+            TurnStatus::Failed,
+            Some(ExecFailure::new(FailureKind::Unknown, detail)),
+        )
+    };
+    if !parsed.text.is_empty() {
+        let _ = node
+            .signal_work(&network, &work_id, Signal::Text(parsed.text.clone()))
+            .await;
+    }
+    let _ = node
+        .signal_work(
+            &network,
+            &work_id,
+            Signal::TurnCompleted {
+                turn_id,
+                status,
+                text: parsed.text,
+                error,
+            },
+        )
+        .await;
+}
+
+/// opencode works run as one-shot `opencode run --format json --standalone --auto` subprocesses.
 impl Executor for Opencode {
     fn start_or_resume<'a>(
         &'a self,
@@ -1825,340 +2094,119 @@ impl Executor for Opencode {
         args: &'a Value,
     ) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
-            let id = work.work_id.as_str();
-            let reject = |failure: ExecFailure| -> Result<bool> { Err(failure.into()) };
-            let mut files = Vec::new();
-            for image in args["images"].as_array().into_iter().flatten() {
-                match image_part(image) {
-                    Ok(file) => files.push(file),
-                    Err(failure) => return reject(failure),
-                }
+            let files = match parse_run_image_paths(args) {
+                Ok(files) => files,
+                Err(failure) => return Err(failure.into()),
+            };
+            if let Err(failure) = parse_model(work.execution_model().unwrap_or_default()) {
+                return Err(failure.into());
             }
-            // opencode takes no effort per message; a model variant would carry it.
-            let model = match parse_model(work.execution_model().unwrap_or_default()) {
-                Ok(model) => model,
-                Err(failure) => return reject(failure),
-            };
-            let expected = self.launch.lock().expect("launch").current.clone();
-            let (conn, serving) = match self.conn_for(Some(expected)).await {
-                Ok(conn) => conn,
-                Err(error) => return reject(launch_failure(&error)),
-            };
-            let (session, model_change) = match thread {
-                Some(session) => match self.session(&conn, session).await? {
-                    Some(found) => {
-                        let change = model
-                            .as_ref()
-                            .filter(|selected| &found["model"] != *selected)
-                            .cloned();
-                        (session.to_owned(), change)
-                    }
-                    None => {
-                        let failure = ExecFailure::new(
-                            FailureKind::Rejected,
-                            format!("opencode has no session {session}"),
-                        );
-                        return reject(failure);
-                    }
-                },
-                None => {
-                    let cwd = Path::new(&work.cwd);
-                    if !(cwd.is_absolute() && cwd.is_dir()) {
-                        let failure = ExecFailure::new(
-                            FailureKind::Rejected,
-                            "the work directory must be an existing absolute path",
-                        );
-                        return reject(failure);
-                    }
-                    match self.create(&conn, &work.cwd, model.as_ref()).await {
-                        Ok(session) => (session, None),
-                        Err(failure) => return reject(failure),
-                    }
-                }
-            };
-            // A pinned session is already Starting at admission. Only a durable native
-            // reservation makes that unfinished start a possible session writer.
-            let _claim = match thread {
-                Some(_) => {
-                    let claim = Claim::take(&self.starting, &session);
-                    let holder = {
-                        let session = session.to_owned();
-                        let work_id = id.to_owned();
-                        node.store
-                            .call("opencode.work_records_on_thread", move |store| {
-                                for run in store.work_records_on_thread(&session)? {
-                                    if run.work_id == work_id || run.state.finished() {
-                                        continue;
-                                    }
-                                    if matches!(run.state, WorkState::Starting { .. })
-                                        && !store.work_native_submission_reserved(&run.work_id)?
-                                    {
-                                        continue;
-                                    }
-                                    return Ok(Some(run));
-                                }
-                                Ok(None)
-                            })
-                            .await
-                    }?;
-                    let busy = match (&claim, &holder) {
-                        (None, _) => {
-                            Some("opencode is starting another work in this session".to_owned())
-                        }
-                        (_, Some(run)) => Some(format!(
-                            "work {} still holds this opencode session ({}); it ends when that work finishes or the user settles it",
-                            run.work_id,
-                            run.state.name()
-                        )),
-                        _ if !self.inbox(&conn, &session).await?.is_empty() => {
-                            Some("opencode still has pending input in this session".to_owned())
-                        }
-                        _ if self.busy(&conn, &session).await? => {
-                            Some("opencode still runs a turn in this session".to_owned())
-                        }
-                        _ => None,
-                    };
-                    if let Some(busy) = busy {
-                        return reject(ExecFailure::new(FailureKind::WriterBusy, busy));
-                    }
-                    claim
-                }
-                None => None,
-            };
-            // Journaled before the send: a restart reads the run back by the work's message.
-            let signal = Signal::ThreadCreated(session.clone());
-            let record = node.signal_work(network, id, signal).await?;
-            if record.state
-                != (WorkState::Starting {
-                    thread: Some(session.clone()),
-                })
-            {
-                return Ok(false);
+            let cwd = Path::new(&work.cwd);
+            if !(cwd.is_absolute() && cwd.is_dir()) {
+                return Err(ExecFailure::new(
+                    FailureKind::Rejected,
+                    "the work directory must be an existing absolute path",
+                )
+                .into());
             }
-            if let Some(model) = model_change {
-                self.switch_model(&conn, &session, &model).await?;
-            }
-            let message = work_message(id);
-            // The session's Shell environment is replaced for each work, so it carries this
-            // work's own access and nothing of the work before it.
-            let access = node.work_launch(id);
-            let mut body = json!({"id":message,"text":match &access {
+            let launch = self.launch.lock().expect("launch").current.clone();
+            let access = node.work_launch(&work.work_id);
+            let prompt = match &access {
                 Some(access) => access.prompt(&work.prompt),
                 None => work.prompt.clone(),
-            }});
-            if !files.is_empty() {
-                body["files"] = json!(files);
-            }
-            let tool_env = access.map(|access| access.env).unwrap_or_default();
-            if let Err(error) = self.environment(&conn, &session, &tool_env).await {
-                return reject(ExecFailure::new(
-                    FailureKind::Transport,
-                    format!("opencode: {error:#}"),
-                ));
-            }
-            match self.send(&conn, &session, &body).await {
-                Sent::Taken => {
-                    let epoch = conn.started_ms as u64;
-                    let signal = Signal::TurnStarted {
-                        turn_id: message,
-                        epoch,
-                    };
-                    // The work runs now; its follower reads the turn back.
-                    if let Err(error) = node.signal_work(network, id, signal).await {
-                        tracing::warn!(event = "opencode.work_update_pending", %error, work_id = id, "the opencode work waits for its probe");
-                    }
-                }
-                Sent::Refused(failure) => return reject(failure),
-                Sent::Unknown(detail) => {
-                    tracing::warn!(
-                        event = "opencode.send_unknown",
-                        work_id = id,
-                        detail,
-                        "unknown whether opencode took the work"
-                    );
-                }
-            }
-            let follower = follow(Arc::downgrade(node), network.to_owned(), id.to_owned());
-            let owner = node.opencode.clone();
-            let held_work = id.to_owned();
-            let runtime = Arc::downgrade(node);
-            tokio::spawn(async move {
-                follower.await;
-                let Some(node) = runtime.upgrade() else {
-                    return;
-                };
-                let finished = {
-                    let held_work = held_work.clone();
-                    node.store
-                        .call("opencode.held_work_finished", move |store| {
-                            store.work_record(&held_work)
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|record| record.state.finished())
-                };
-                if !finished {
-                    owner
-                        .unresolved_uses
-                        .lock()
-                        .expect("unresolved uses")
-                        .insert(format!("work:{held_work}"), serving);
-                }
-            });
+            };
+            let extra_env = access.map(|access| access.env).unwrap_or_default();
+            let (tree, child) = self
+                .spawn_oneshot_run(
+                    &launch.bin,
+                    cwd,
+                    &launch.env,
+                    &extra_env,
+                    thread,
+                    work.execution_model(),
+                    &files,
+                    &prompt,
+                )
+                .map_err(|err| launch_failure(&err))?;
+            let token = tree.token().to_owned();
+            let turn_id = work_message(&work.work_id);
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            self.live_runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    work.work_id.clone(),
+                    LiveRun {
+                        turn_id: turn_id.clone(),
+                        cancel: cancel_tx,
+                    },
+                );
+            tokio::spawn(run_work_oneshot(
+                Arc::downgrade(node),
+                network.to_owned(),
+                work.work_id.clone(),
+                turn_id,
+                thread.map(str::to_owned),
+                tree,
+                child,
+                token,
+                cancel_rx,
+            ));
             Ok(false)
         })
     }
 
     fn probe<'a>(&'a self, work: &'a WorkRecord) -> BoxFuture<'a, Result<Probe>> {
         Box::pin(async move {
-            let id = work_message(&work.work_id);
-            if self
-                .cancelled_inputs
+            let live = self
+                .live_runs
                 .lock()
-                .expect("cancelled inputs")
-                .contains(&id)
-            {
-                return Ok(Probe::Terminal {
-                    turn_id: id,
-                    status: TurnStatus::Interrupted,
-                    text: String::new(),
-                    error: None,
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(run) = live.get(&work.work_id) {
+                return Ok(Probe::Running {
+                    turn_id: run.turn_id.clone(),
+                    epoch: 0,
                 });
             }
-            let session = work.state.thread().context("the work has no session")?;
-            self.probe_native(session, &id, true).await
+            Ok(Probe::Missing)
         })
     }
 
     fn interrupt<'a>(&'a self, work: &'a WorkRecord) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let session = work.state.thread().context("the work has no session")?;
-            let (conn, _serving) = self.conn().await?;
-            (self.session(&conn, session).await?).context("opencode no longer has the session")?;
-            let id = work_message(&work.work_id);
-            if self.cancel_inbox_message(&conn, session, &id).await? {
-                self.cancelled_inputs
-                    .lock()
-                    .expect("cancelled inputs")
-                    .insert(id);
-                return Ok(());
+            let cancel = self
+                .live_runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&work.work_id)
+                .map(|run| run.cancel.clone());
+            match cancel {
+                Some(cancel) => {
+                    let _ = cancel.send(true);
+                    Ok(())
+                }
+                None => bail!("opencode run is not running this work"),
             }
-            let (status, body) = self.abort(&conn, session).await?;
-            ensure!(
-                (200..300).contains(&status),
-                "opencode refused the stop ({status}): {body}"
-            );
-            Ok(())
         })
     }
 
     fn send_turn<'a>(
         &'a self,
-        into: &'a SteerTarget,
-        message_id: &'a str,
-        input: &'a SteerInput,
+        _: &'a SteerTarget,
+        _: &'a str,
+        _: &'a SteerInput,
     ) -> BoxFuture<'a, SteerAck> {
-        Box::pin(async move {
-            let id = steer_message(message_id);
-            let joined = {
-                let mut live = self.live.lock().expect("live");
-                (live.get_mut(&into.thread_id))
-                    .filter(|turn| turn.open && turn.turn == into.turn_id)
-                    .map(|turn| {
-                        turn.sent.push(id.clone());
-                        turn.last_post_ms = now_ms();
-                        turn.conn.clone()
-                    })
-            };
-            let Some(conn) = joined else {
-                return SteerAck::Refused("the reply already ended".into());
-            };
-            let mut body = json!({"id":id,"text":input.message(message_id)});
-            if !input.files.is_empty() {
-                let mut files = Vec::new();
-                for file in &input.files {
-                    let Ok(uri) = reqwest::Url::from_file_path(&file.local_path) else {
-                        if let Some(turn) = self.live.lock().expect("live").get_mut(&into.thread_id)
-                        {
-                            turn.sent.retain(|sent| *sent != id);
-                        }
-                        return SteerAck::Refused(
-                            "an attachment has no absolute file reference".into(),
-                        );
-                    };
-                    files.push(json!({"uri":uri.as_str(),"name":file.attachment.name}));
-                }
-                body["files"] = json!(files);
-            }
-            body["delivery"] = json!("steer");
-            match self.send(&conn, &into.thread_id, &body).await {
-                Sent::Taken => {
-                    self.touch(&into.thread_id);
-                    SteerAck::Accepted { turn_id: Some(id) }
-                }
-                Sent::Refused(failure) => {
-                    if let Some(turn) = self.live.lock().expect("live").get_mut(&into.thread_id) {
-                        turn.sent.retain(|sent| *sent != id);
-                    }
-                    SteerAck::Refused(failure.detail)
-                }
-                Sent::Unknown(_) => SteerAck::Unknown,
-            }
+        Box::pin(async {
+            SteerAck::Refused("one-shot opencode run cannot steer a running turn".into())
         })
     }
 
     fn read_back<'a>(
         &'a self,
-        into: &'a SteerTarget,
-        message_id: &'a str,
+        _: &'a SteerTarget,
+        _: &'a str,
     ) -> BoxFuture<'a, Option<SteerTrace>> {
-        Box::pin(async move {
-            let id = steer_message(message_id);
-            let (conn, _serving) = self.conn().await.ok()?;
-            if self.session(&conn, &into.thread_id).await.ok()?.is_none() {
-                return Some(SteerTrace::TargetUnseen);
-            }
-            let messages = self.tail(&conn, &into.thread_id, &id).await.ok()?;
-            let busy = self.busy(&conn, &into.thread_id).await.ok()?;
-            let Some(messages) = messages else {
-                let queued = self
-                    .inbox(&conn, &into.thread_id)
-                    .await
-                    .ok()?
-                    .iter()
-                    .any(|message| message["id"] == id);
-                return Some(if busy || queued {
-                    SteerTrace::Pending
-                } else {
-                    SteerTrace::NotArrived
-                });
-            };
-            let chain = chain(&messages, &id);
-            let turn_id = id;
-            if chain.terminal() {
-                return Some(SteerTrace::Ended {
-                    turn_id,
-                    outcome: if chain
-                        .reply
-                        .as_ref()
-                        .is_some_and(|reply| reply["error"].is_null())
-                    {
-                        SteerOutcome::Answered
-                    } else {
-                        SteerOutcome::Unfinished
-                    },
-                });
-            }
-            Some(if busy {
-                SteerTrace::Received { turn_id }
-            } else {
-                SteerTrace::Ended {
-                    turn_id,
-                    outcome: SteerOutcome::Unfinished,
-                }
-            })
-        })
+        Box::pin(async { None })
     }
 }
 
@@ -2167,6 +2215,7 @@ mod tests {
     use super::*;
     use crate::manager::{Sdk, TurnBinding, run_manager};
     use crate::runtime::test_support::{join_network, open_node, provider_work};
+    use crate::scheduling::SteerOutcome;
     use axum::extract::{Path as UrlPath, Query, Request, State};
     use axum::http::{StatusCode, header};
     use axum::response::sse::{Event, Sse};
@@ -4480,5 +4529,92 @@ mod tests {
         assert_eq!(settings["share"], "disabled");
         assert_eq!(settings["autoupdate"], false);
         assert_eq!(serve_settings(&BTreeMap::new())["permission"], permission);
+    }
+
+    #[tokio::test]
+    async fn oneshot_opencode_run_resume_and_cancel_process_tree() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("vibeface-opencode-run-{}", uuid::Uuid::new_v4()));
+        config::private_dir(&dir)?;
+        let bin = dir.join("fake-opencode-run");
+        let log_file = dir.join("args.log");
+        let image = dir.join("shot.png");
+        std::fs::write(&image, b"png")?;
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "{log}"
+case "$*" in
+  *SLEEP*)
+    printf '{{"type":"step_start","sessionID":"ses_sleep"}}\n'
+    sleep 30
+    ;;
+  *)
+    printf '{{"type":"text","sessionID":"ses_fake_1","part":{{"text":"ok:opencode"}}}}\n'
+    printf '{{"type":"step_finish","sessionID":"ses_fake_1"}}\n'
+    ;;
+esac
+"#,
+            log = log_file.display()
+        );
+        std::fs::write(&bin, script)?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+
+        let opencode = Opencode::open(&dir, bin.clone(), BTreeMap::new())?;
+        let (tree, child) = opencode.spawn_oneshot_run(
+            &bin,
+            &dir,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            Some("openai/gpt-5"),
+            std::slice::from_ref(&image),
+            "hello",
+        )?;
+        let token = tree.token().to_owned();
+        let output = child.wait_with_output().await?;
+        opencode.release_run_token(&token);
+        assert!(output.status.success());
+        let mut parsed = ParsedRunOutput::default();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            parse_run_jsonl_line(line, &mut parsed);
+        }
+        assert_eq!(parsed.session_id.as_deref(), Some("ses_fake_1"));
+        assert_eq!(parsed.text, "ok:opencode");
+        assert!(!opencode.run_pidfile.exists());
+
+        let (mut tree2, mut child2) = opencode.spawn_oneshot_run(
+            &bin,
+            &dir,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some("ses_fake_1"),
+            None,
+            &[],
+            "SLEEP",
+        )?;
+        let token2 = tree2.token().to_owned();
+        let mut lines = transport::Lines::new(
+            tokio::io::BufReader::new(child2.stdout.take().unwrap()),
+            transport::FRAME_BYTES,
+        );
+        let first = lines.next_line().await?.unwrap();
+        assert!(first.contains("ses_sleep"));
+        let terminated = tokio::time::timeout(
+            RUN_STOP_WAIT,
+            agent::terminate_process_tree(&mut child2, &mut tree2),
+        )
+        .await?;
+        opencode.release_run_token(&token2);
+        assert!(terminated);
+        let recorded = std::fs::read_to_string(&log_file)?;
+        assert!(recorded.contains("run --format json --standalone --auto"));
+        assert!(recorded.contains("--model openai/gpt-5"));
+        assert!(recorded.contains("--file "));
+        assert!(recorded.contains("--session ses_fake_1"));
+        assert!(!recorded.contains(" serve "));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

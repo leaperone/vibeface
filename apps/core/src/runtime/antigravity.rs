@@ -6,7 +6,6 @@ use super::claude::Processes;
 use super::executor::{Executor, SteerAck, SteerInput, SteerTrace};
 use super::provider_adapter::bounded;
 use super::*;
-use crate::clock::now_ms;
 use crate::manager::{ManagerError, ManagerFailure, StartEvidence, TurnExecutionContext};
 use crate::scheduling::SteerTarget;
 use crate::work::{Probe, Signal, WorkRecord, WorkSpec};
@@ -36,8 +35,6 @@ const INTERNAL_RETRY_LINE: &str = "⚠ Model produced invalid output.";
 /// Effort suffixes that may appear on Antigravity model IDs when the server exposes base families.
 const MODEL_EFFORT_SUFFIXES: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-/// Maximum idle warm Antigravity ACP processes retained across bot turns.
-const WARM_MAX: usize = 4;
 /// How long an idle warm Antigravity ACP process remains reusable before eviction.
 const WARM_IDLE_TTL: Duration = Duration::from_secs(600);
 
@@ -54,7 +51,6 @@ struct WarmKey {
 
 struct WarmProcess {
     key: WarmKey,
-    caps: Capabilities,
     process: Process,
     parked_at: std::time::Instant,
 }
@@ -994,16 +990,6 @@ impl Process {
         while self.events.try_recv().is_ok() {}
     }
 
-    fn pause_turn_events(&mut self) {
-        self.accept_events
-            .store(false, std::sync::atomic::Ordering::Release);
-        while self.events.try_recv().is_ok() {}
-    }
-
-    fn is_warm_healthy(&mut self) -> bool {
-        self.child.is_alive() && !self.output.is_finished() && self.events.failure().is_none()
-    }
-
     async fn finish_and_end(mut self) -> (bool, String) {
         self.rpc.stdin.lock().await.take();
         let exited = self.child.finish(Duration::from_secs(5)).await;
@@ -1404,39 +1390,7 @@ impl Antigravity {
         }
     }
 
-    async fn take_warm(&self, key: &WarmKey) -> Option<(Process, Capabilities)> {
-        let mut matched = None;
-        let mut stale = Vec::new();
-        {
-            let mut warm = lock(&self.warm);
-            let mut kept = Vec::with_capacity(warm.len());
-            for entry in warm.drain(..) {
-                if entry.key.session == key.session {
-                    if matched.is_none()
-                        && entry.key == *key
-                        && entry.parked_at.elapsed() <= WARM_IDLE_TTL
-                    {
-                        matched = Some(entry);
-                    } else {
-                        stale.push(entry);
-                    }
-                } else if entry.parked_at.elapsed() > WARM_IDLE_TTL {
-                    stale.push(entry);
-                } else {
-                    kept.push(entry);
-                }
-            }
-            *warm = kept;
-        }
-        for entry in stale {
-            entry.process.finish_and_end().await;
-        }
-        if let Some(mut entry) = matched {
-            if entry.process.is_warm_healthy() {
-                return Some((entry.process, entry.caps));
-            }
-            entry.process.finish_and_end().await;
-        }
+    async fn take_warm(&self, _key: &WarmKey) -> Option<(Process, Capabilities)> {
         None
     }
 
@@ -1455,39 +1409,6 @@ impl Antigravity {
             *warm = kept;
         }
         for entry in stale {
-            entry.process.finish_and_end().await;
-        }
-    }
-
-    async fn park_warm(&self, key: WarmKey, caps: Capabilities, mut process: Process) {
-        process.pause_turn_events();
-        if !process.is_warm_healthy() {
-            process.finish_and_end().await;
-            return;
-        }
-        let mut evicted = Vec::new();
-        {
-            let mut warm = lock(&self.warm);
-            let mut kept = Vec::with_capacity(warm.len() + 1);
-            for entry in warm.drain(..) {
-                if entry.key.session == key.session || entry.parked_at.elapsed() > WARM_IDLE_TTL {
-                    evicted.push(entry);
-                } else {
-                    kept.push(entry);
-                }
-            }
-            kept.push(WarmProcess {
-                key,
-                caps,
-                process,
-                parked_at: std::time::Instant::now(),
-            });
-            while kept.len() > WARM_MAX {
-                evicted.push(kept.remove(0));
-            }
-            *warm = kept;
-        }
-        for entry in evicted {
             entry.process.finish_and_end().await;
         }
     }
@@ -2123,24 +2044,8 @@ impl Antigravity {
                     };
                     let _ = self.write_receipt(key, &receipt);
                 }
-                if !config.restricted && !*cancel.borrow() && process.is_warm_healthy() {
-                    self.park_warm(
-                        WarmKey {
-                            bin: bin.to_owned(),
-                            cwd: config.workspace.clone(),
-                            session: session.clone(),
-                            model: config.model.clone(),
-                            effort: config.reasoning_effort.clone(),
-                            instructions_digest,
-                            env,
-                        },
-                        caps,
-                        process,
-                    )
-                    .await;
-                } else {
-                    let _ = process.finish_and_end().await;
-                }
+                let _ = (caps, instructions_digest, env);
+                let _ = process.finish_and_end().await;
             }
             Err(err) => {
                 let (exited, _tail) = process.finish_and_end().await;
@@ -2422,19 +2327,7 @@ impl Antigravity {
                             break 'events None;
                         }
                     }
-                    if let Some(commentary) = applied.commentary {
-                        let delivered = tokio::select! {
-                            biased;
-                            _ = agent::wait_for_cancel(&mut cancel) => false,
-                            result = report.send(Report::Signal(Signal::Progress {
-                                summary: commentary,
-                                at_ms: now_ms(),
-                            })) => result.is_ok(),
-                        };
-                        if !delivered {
-                            break 'events None;
-                        }
-                    }
+                    let _ = applied.commentary;
                 }
                 answer = &mut prompt_answer => {
                     while let Ok(event) = process.events.try_recv() {

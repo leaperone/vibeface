@@ -36,7 +36,9 @@ Bot 的协调角色与任务执行角色可以选择不同产品，各自的原�
 
 ## 共享历史带来什么
 
-同一个人网络的授权 Node 通过签名 DAG 同步 Bot 聊天、设置、任务阶段和结果。DAG 是记录事件及其因果依赖的有向无环图，能让重新连接的设备补齐缺失历史。
+同一个人网络的授权 Node 通过签名 DAG 同步 Bot 聊天、设置、工单派发（`WorkDispatched`）、最终结果（`WorkFinished`）和显式阻塞提问。中间阶段、计划、工具与子代理 `WorkProgress` 不再写入 DAG 或跨设备同步；各执行 Node 仅在本机保留运行状态和用于 `continues` 的原生会话 ID。DAG 是记录事件及其因果依赖的有向无环图，能让重新连接的设备补齐缺失历史。
+
+所有 6 个执行器（Codex、Claude Code、pi、opencode、Cursor、Antigravity）默认均以一次性托管 CLI 子进程运行，完成即退出，不常驻 `codex app-server`、`opencode serve` 或空闲进程池；仅在显式配置 `AppServerMode::System` socket 时连接外部 Codex App Server。
 
 共享历史不包含项目文件、依赖、登录或原生 SDK 会话，也不保存完整逐字流式进度。另一台 Node 要先同步历史，再由你切换负责人，才能用共享记录建立自己的 Agent 上下文。历史回放不会启动旧工作。范围和条件见 [历史同步与换设备](history-sync.md)。
 

@@ -62,7 +62,7 @@ pub(super) fn generation_for(
 ) -> anyhow::Result<String> {
     let server = &local.switches.codex_app_server;
     let env = local.launch_env(provider);
-    let launch = if provider.on_app_server() && server.mode == AppServerMode::System {
+    let launch = if provider == Provider::Codex && server.mode == AppServerMode::System {
         LaunchIdentity::System {
             socket: server.socket.as_deref(),
         }
@@ -183,10 +183,8 @@ impl Runtime {
             authentication: (provider == Provider::Codex)
                 .then(|| local.codex_external_auth().map(|auth| auth.fingerprint()))
                 .flatten(),
-            server: provider
-                .on_app_server()
-                .then(|| local.switches.codex_app_server.clone()),
-            epoch: if provider.on_app_server() {
+            server: (provider == Provider::Codex).then(|| local.switches.codex_app_server.clone()),
+            epoch: if provider == Provider::Codex && local.launches_app_server(provider) {
                 self.codex.epoch()
             } else {
                 0
@@ -300,7 +298,7 @@ impl Runtime {
         }
         probe.authentication = Authentication::Unverified;
         probe.catalog = ModelCatalog::default();
-        if !provider.on_app_server()
+        if !(provider == Provider::Codex && self.codex_uses_app_server())
             && prerequisites(provider, &local).is_none()
             && matches!(probe.launch, LaunchCheck::Failed { .. })
         {

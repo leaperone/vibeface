@@ -29,9 +29,9 @@ Provider 能原生压缩时记录压缩状态，否则通过有界上下文交�
 
 Main、稳定业务 Task、已登记 Work 和 Routine 分别解析到真实执行 scope。业务 Task 的 `task_id` 跨多轮保持不变，本机原生会话按 scope 隔离。共享 Task 历史、checkpoint、持久 Memory 与 Provider 私有 transcript 是不同的数据。Context 展示实际选入的来源、省略数量和逐条输入证据，不展示私密提示或完整原生 transcript。
 
-活动补充使用完整 `SteerInput`，包含正文和已验证的附件。Codex 使用 `turn/steer`，Claude 使用持续 stdin，pi 使用原生 steer，OpenCode 使用 steer delivery。Provider 接受与原生回合归属分别保存；缺少逐条消费证据时不显示已读。同目标保持顺序，不同目标的投递与旧输入回读分别推进。发送结果未知时只核对原消息编号。
+所有 6 个 Provider（Codex、Claude Code、pi、opencode、Cursor、Antigravity）默认统一采用一次性托管子进程（`sessions: process`、`steer: false`、`cancel_confirmation_evidence: provider_terminal_or_managed_process_exit`），不保留常驻守护进程、常驻 RPC、每 Bot 常驻实例或空闲热池。显式配置 `AppServerMode::System` 与 socket 时，Codex 仍可连接已有外部 App Server。发送结果未知时只核对原记录或原消息编号，不重放副作用。
 
-当前 Cursor ACP 适配器未提供原生 steer，活动补充明确拒绝。不用第二次普通 prompt、停止重开或强制覆盖冒充原生 steer。此能力仍未满足，不能将其他 Provider 的验收推广到 Cursor。
+共享 DAG 采用 ticket-only 同步策略：仅写入 `WorkDispatched`、`WorkFinished` 和阻塞式 `WorkQuestion`，不再同步阶段、计划、工具或子代理 `WorkProgress` 事件。执行 Node 在本地 `work_runs.thread_id` 保留 `last_thread_id` 供 `continues` 续接。
 
 ## 工具和重试
 
@@ -54,7 +54,7 @@ Bot 模型和执行任务默认模型是两个独立设置。执行任务在 Nod
 
 已接纳的远端 Task 只有在当前 Bot 仍使用同一 Provider 时才可启动。Bot 关闭或换用其他 Provider 时，尚未启动的 Task 记为明确失败，执行证据为 `NotStarted`，保留原 Provider 和模型。此收尾不启动 SDK、不改变其他活跃回合，也不将已启动或结果未知的工作降为未启动。已有接纳请求仍回读原记录，启动中继续等待，配置失败不保留 claimed job。
 
-Codex 默认使用 Node-owned `<data-dir>/providers/codex`、sessions 和 hook 根，并由 Node 启动独立 App Server。Claude 直接使用宿主机配置目录（默认 `~/.claude`）及其中 transcript 与登录状态。Codex system 只有通过显式 socket 才接入外部服务，并共享该服务的会话。pi 只固定 `<data-dir>/providers/pi/sessions`，保留本机认证配置。OpenCode 使用 `<data-dir>/providers/opencode` 中的私有 XDG 数据、配置、状态和缓存，强制数据库与配置目录；外部 config override 和项目配置不参与该服务。启动和 session Shell 环境使用相同根。
+Codex 默认使用 Node-owned `<data-dir>/providers/codex` 并运行一次性 `codex exec --json` / `codex exec resume`，不默认启动独立 `codex app-server`。Claude 直接使用宿主机配置目录（默认 `~/.claude`）并在写入提示词后立即关闭 stdin。Codex system 只有通过显式 socket 才接入外部服务，并共享该服务的会话。pi 固定 `<data-dir>/providers/pi/sessions`，每回合退出不常驻 `pi --mode rpc`。OpenCode 使用 `<data-dir>/providers/opencode` 中的私有 XDG 数据、配置、状态和缓存，运行一次性 `opencode run --format json --standalone --auto`，不再启动常驻 `opencode serve`。Cursor 关闭每 Bot 常驻实例，Antigravity 关闭空闲热池（`WARM_MAX`）。启动和 session Shell 环境使用相同根。
 
 Codex 通过只读账户和模型接口检查，Claude Code 通过无 prompt 的登录状态命令检查，pi 通过无会话、无工具的 RPC 提供模型建议。Cursor 通过官方 CLI 的 `status` 检查登录，再用 ACP `initialize` 和 `session/new` 读取模型目录，不发送 prompt。OpenCode 缺少已核实的账户查询时显示未确认。目录不完整时保留手填模型，不因某个模型未出现在列表中而阻止发送。
 

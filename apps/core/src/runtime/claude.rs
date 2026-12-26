@@ -48,8 +48,6 @@ const MESSAGE_SEED: &str = "claude-user:";
 /// Names a turn's process tree in this account's job object namespace.
 const TREE_KEY: &str = "claude-turn";
 const STEER_MESSAGE_SEED: &str = "claude-steer:";
-/// Maximum idle warm Claude Code processes retained across bot turns.
-const WARM_MAX: usize = 4;
 /// How long an idle warm Claude Code process remains reusable before eviction.
 const WARM_IDLE_TTL: Duration = Duration::from_secs(600);
 
@@ -76,7 +74,6 @@ struct WarmProcess {
     key: WarmKey,
     child: PipedChild,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
-    guide: Option<Arc<Guide>>,
     /// Signals the background stdout drainer to return `Lines` cleanly when taking the process.
     wake_drain: Option<tokio::sync::oneshot::Sender<()>>,
     /// Continuously discards any trailing stdout lines while parked so the pipe never fills
@@ -86,62 +83,6 @@ struct WarmProcess {
 }
 
 impl WarmProcess {
-    fn park(key: WarmKey, process: Process) -> Self {
-        let Process {
-            child,
-            input: _,
-            stdin,
-            mut lines,
-            _guide: guide,
-        } = process;
-        let (wake_tx, mut wake_rx) = tokio::sync::oneshot::channel();
-        let drain_task = DrainTask(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut wake_rx => return Some(lines),
-                    line = lines.next_line() => match line {
-                        Ok(Some(_)) => continue,
-                        Ok(None) | Err(_) => return None,
-                    },
-                }
-            }
-        }));
-        Self {
-            key,
-            child,
-            stdin,
-            guide,
-            wake_drain: Some(wake_tx),
-            drain_task,
-            parked_at: std::time::Instant::now(),
-        }
-    }
-
-    async fn resume(mut self, processes: &Processes) -> Option<Process> {
-        if self.drain_task.0.is_finished() || !self.child.is_alive() {
-            self.end(processes).await;
-            return None;
-        }
-        if let Some(wake) = self.wake_drain.take() {
-            let _ = wake.send(());
-        }
-        let lines = match (&mut self.drain_task.0).await {
-            Ok(Some(lines)) if self.child.is_alive() => lines,
-            _ => {
-                self.end(processes).await;
-                return None;
-            }
-        };
-        Some(Process {
-            child: self.child,
-            input: None,
-            stdin: self.stdin,
-            lines,
-            _guide: self.guide,
-        })
-    }
-
     async fn end(mut self, processes: &Processes) {
         self.wake_drain.take();
         self.drain_task.0.abort();
@@ -276,36 +217,7 @@ impl Processes {
         }
     }
 
-    async fn take_warm(&self, key: &WarmKey) -> Option<Process> {
-        let mut matched = None;
-        let mut stale = Vec::new();
-        {
-            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut kept = Vec::with_capacity(warm.len());
-            for entry in warm.drain(..) {
-                if entry.key.session == key.session {
-                    if matched.is_none()
-                        && entry.key == *key
-                        && entry.parked_at.elapsed() <= WARM_IDLE_TTL
-                    {
-                        matched = Some(entry);
-                    } else {
-                        stale.push(entry);
-                    }
-                } else if entry.parked_at.elapsed() > WARM_IDLE_TTL {
-                    stale.push(entry);
-                } else {
-                    kept.push(entry);
-                }
-            }
-            *warm = kept;
-        }
-        for entry in stale {
-            entry.end(self).await;
-        }
-        if let Some(entry) = matched {
-            return entry.resume(self).await;
-        }
+    async fn take_warm(&self, _key: &WarmKey) -> Option<Process> {
         None
     }
 
@@ -324,34 +236,6 @@ impl Processes {
             *warm = kept;
         }
         for entry in stale {
-            entry.end(self).await;
-        }
-    }
-
-    async fn park_warm(&self, key: WarmKey, mut process: Process) {
-        process.input.take();
-        if !process.child.is_alive() {
-            process.end(self).await;
-            return;
-        }
-        let mut evicted = Vec::new();
-        {
-            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut kept = Vec::with_capacity(warm.len() + 1);
-            for entry in warm.drain(..) {
-                if entry.key.session == key.session || entry.parked_at.elapsed() > WARM_IDLE_TTL {
-                    evicted.push(entry);
-                } else {
-                    kept.push(entry);
-                }
-            }
-            kept.push(WarmProcess::park(key, process));
-            while kept.len() > WARM_MAX {
-                evicted.push(kept.remove(0));
-            }
-            *warm = kept;
-        }
-        for entry in evicted {
             entry.end(self).await;
         }
     }
@@ -1750,7 +1634,9 @@ where
         if reused {
             frame["session_id"] = json!(session);
         }
-        send(&process.stdin, &frame).await
+        let sent = send(&process.stdin, &frame).await;
+        process.close_input();
+        sent
     }
     .await;
     if let Err(e) = sent {
@@ -1871,17 +1757,8 @@ where
             }
         }
     };
-    let steered = process.had_pending_input();
-    let can_park = !config.restricted
-        && !steered
-        && results == 1
-        && !*cancel.borrow()
-        && matches!(&outcome, Ok(ending) if ending.status == TurnStatus::Completed);
-    if can_park && let Some(key) = warm_key {
-        processes.park_warm(key, process).await;
-    } else {
-        process.end(processes).await;
-    }
+    process.end(processes).await;
+    let _ = (warm_key, process.had_pending_input());
     let ending = outcome?;
     match ending.status {
         TurnStatus::Completed => {}
@@ -2120,13 +1997,7 @@ async fn follow(
             {
                 tracing::warn!(event = "claude.work_update_pending", %error, work_id, "a Claude Code work update was not recorded");
             }
-            if let Some(subagent) = turn.subagent_update.take()
-                && let Err(error) = node
-                    .signal_work(&network, &work_id, Signal::Subagent(subagent))
-                    .await
-            {
-                tracing::warn!(event = "claude.work_update_pending", %error, work_id, "a Claude Code subagent update was not recorded");
-            }
+            let _ = turn.subagent_update.take();
         }
         if let Some(next) = turn.ending.take() {
             process.close_input();
@@ -2318,7 +2189,9 @@ impl Executor for Claude {
                     &process,
                     projects.clone(),
                 )?);
-                send(&process.stdin, &user_frame(&prompt, &message)).await
+                let sent = send(&process.stdin, &user_frame(&prompt, &message)).await;
+                process.close_input();
+                sent
             }
             .await;
             if let Err(e) = sent {

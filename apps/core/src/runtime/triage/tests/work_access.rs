@@ -134,6 +134,12 @@ async fn a_work_token_authorizes_its_two_tools_only_while_that_work_runs() -> Re
             .await?;
         assert_eq!(noted["recorded"], true);
         assert_eq!(noted["call_record"]["execution"], "applied");
+        let local_own = node
+            .store
+            .call("test.work_record", |store| store.work_record("w-own"))
+            .await?
+            .context("work record")?;
+        assert_eq!(local_own.progress, "读完了调度代码");
         let progress = {
             let network = network.clone();
             node.store
@@ -144,7 +150,7 @@ async fn a_work_token_authorizes_its_two_tools_only_while_that_work_runs() -> Re
             .iter()
             .find(|work| work.work_id == "w-own")
             .context("work")?;
-        assert_eq!(own.summary, "读完了调度代码");
+        assert_eq!(own.summary, "");
         let limited = node
             .tool(access.clone(), "work_note", json!({"text":"第二条"}))
             .await

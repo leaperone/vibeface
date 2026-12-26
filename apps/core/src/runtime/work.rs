@@ -36,9 +36,9 @@ pub(super) fn live(record: &WorkRecord) -> bool {
     )
 }
 
-/// Whether the work's turn runs on the App Server, whose connection and events the Node follows.
-fn on_app_server(record: &WorkRecord) -> bool {
-    matches!(record.kind, WorkKind::Agent(provider) if provider.on_app_server())
+/// Whether the work's turn runs on an explicitly configured System App Server.
+fn on_app_server(node: &Runtime, record: &WorkRecord) -> bool {
+    node.codex_uses_app_server() && record.kind == WorkKind::Agent(Provider::Codex)
 }
 
 struct WorkDispatchSettings {
@@ -143,7 +143,7 @@ impl Runtime {
                 ),
             }
         }
-        if !quiet && record.state.finished() && on_app_server(&record) {
+        if !quiet && record.state.finished() && on_app_server(self, &record) {
             self.codex.release_work(work_id);
         }
         if !quiet && record.state.finished() && record.kind == WorkKind::Agent(Provider::Opencode) {
@@ -242,7 +242,7 @@ impl Runtime {
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|record| live(record) && on_app_server(record))
+            .filter(|record| live(record) && on_app_server(self, record))
             .filter_map(|record| record.state.thread().map(str::to_owned))
             .filter(|thread| self.codex.user_thread(thread).is_none())
             .collect();
@@ -673,10 +673,17 @@ impl Runtime {
                             ran.label(),
                             ran.name()
                         ),
-                        None if !provider.work().any_thread => bail!(
-                            "{} takes work only in sessions this device's works ran in; leave agent out for a Codex thread, and dispatch without thread for a session the user opened",
-                            provider.label()
-                        ),
+                        None if !provider.work().any_thread
+                            && !(provider == Provider::Codex
+                                && settings.providers.codex_app_server.mode
+                                    == crate::providers::AppServerMode::System
+                                && settings.providers.codex_app_server.socket.is_some()) =>
+                        {
+                            bail!(
+                                "{} takes work only in sessions this device's works ran in; leave agent out for a Codex thread, and dispatch without thread for a session the user opened",
+                                provider.label()
+                            )
+                        }
                         _ => {}
                     }
                     ensure!(
@@ -875,7 +882,8 @@ impl Runtime {
                 .await?
                 .is_some()
         };
-        if !existing_locally && !isolated && params.thread.is_some() && self.codex_uses_app_server() {
+        if !existing_locally && !isolated && params.thread.is_some() && self.codex_uses_app_server()
+        {
             let ready = self.ready(network, &args).await;
             if ready.agent.as_deref() == Some("codex") {
                 let node = self.clone();
@@ -1206,7 +1214,7 @@ impl Runtime {
         }?
         .context("work not found on this device")?;
         ensure!(
-            record.conversation == scope && on_app_server(&record),
+            record.conversation == scope && on_app_server(self, &record),
             "work belongs to another conversation"
         );
         let execution = {
@@ -2091,7 +2099,7 @@ impl Runtime {
             .await?;
         for record in records
             .into_iter()
-            .filter(|record| live(record) && on_app_server(record))
+            .filter(|record| live(record) && on_app_server(self, record))
         {
             if connected {
                 if let Err(error) = self.probe_work(&network, &record.work_id, false).await {

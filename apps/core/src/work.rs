@@ -881,7 +881,10 @@ mod tests {
         assert!(matches!(dispatched, EventBody::WorkDispatched { .. }));
         let mut events = vec![dispatched];
         events.extend(transition(&mut work, Signal::Waiting));
-        events.extend(transition(&mut work, Signal::ThreadCreated("th-local".into())));
+        events.extend(transition(
+            &mut work,
+            Signal::ThreadCreated("th-local".into()),
+        ));
         events.extend(transition(
             &mut work,
             Signal::TurnStarted {
@@ -930,8 +933,19 @@ mod tests {
             0,
             "ticket-only DAG must emit zero WorkProgress events"
         );
-        assert!(matches!(events.last(), Some(EventBody::WorkFinished { outcome: WorkOutcome::Completed, .. })));
-        assert_eq!(work.state, WorkState::Finished { outcome: WorkOutcome::Completed });
+        assert!(matches!(
+            events.last(),
+            Some(EventBody::WorkFinished {
+                outcome: WorkOutcome::Completed,
+                ..
+            })
+        ));
+        assert_eq!(
+            work.state,
+            WorkState::Finished {
+                outcome: WorkOutcome::Completed
+            }
+        );
         assert_eq!(work.last_thread_id.as_deref(), Some("th-local"));
     }
 

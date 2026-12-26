@@ -2578,6 +2578,7 @@ impl Runtime {
                     Provider::ALL
                         .into_iter()
                         .find(|provider| provider.work().any_thread)
+                        .or(Some(Provider::Codex))
                 })
             }
             (None, None, Some(original)) => {

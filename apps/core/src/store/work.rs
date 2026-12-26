@@ -561,9 +561,12 @@ impl Store {
                 continue;
             };
             let thread = match &work.continues {
-                Some(original) => {
-                    continued_thread_id_from(&self.connection, network, &work.conversation_id, original)?
-                }
+                Some(original) => continued_thread_id_from(
+                    &self.connection,
+                    network,
+                    &work.conversation_id,
+                    original,
+                )?,
                 None => None,
             };
             let mut held: serde_json::Value = serde_json::from_str(&held)?;
@@ -743,9 +746,13 @@ impl Store {
         )
     }
 
-    /// The runs on one App Server thread, by index: a streamed event reads only these.
+    /// The unfinished runs on one App Server thread, by index: a streamed event reads only these.
     pub fn work_records_on_thread(&self, thread: &str) -> Result<Vec<WorkRecord>> {
-        query_runs(&self.connection, "thread_id=?", [thread])
+        query_runs(
+            &self.connection,
+            "thread_id=? AND state<>'finished'",
+            [thread],
+        )
     }
 
     pub(crate) fn local_work_provider_on_thread(

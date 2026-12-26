@@ -4771,10 +4771,7 @@ mod tests {
         .await?;
         assert_eq!(off["providers"][0]["roles"], json!(["agent"]));
         assert!(node.providers().switches.execution.is_empty());
-        assert!(matches!(
-            node.providers().codex_target(true),
-            crate::providers::CodexTarget::Spawn(_)
-        ));
+        assert!(node.providers().codex_target(true) == crate::providers::CodexTarget::Off);
         assert!(
             off["providers"][0]["env"]
                 .as_array()

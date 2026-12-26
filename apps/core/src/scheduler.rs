@@ -706,7 +706,7 @@ fn session_identity(
     // Only a Codex thread keeps the Shell environment it was created with. Every other provider
     // is given the tool address again with each turn: in the process started for it, in the
     // opencode session environment, or in Cursor's MCP server list.
-    let tool_url = config.sdk.provider().on_app_server().then_some(tool_url);
+    let tool_url = matches!(config.sdk, manager::Sdk::Codex { .. }).then_some(tool_url);
     let runtime_fingerprint = digest(&serde_json::to_vec(&(
         config.runtime_fingerprint(local)?,
         tool_url,

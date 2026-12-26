@@ -562,7 +562,7 @@ impl Runtime {
         let codex_agent = config
             .manager
             .as_ref()
-            .is_some_and(|manager| manager.provider.on_app_server());
+            .is_some_and(|manager| manager.provider == Provider::Codex);
         provider_roots.apply(&mut local)?;
         let mut codex_config = if config.codex_config.is_some() {
             config.codex_config.clone()
