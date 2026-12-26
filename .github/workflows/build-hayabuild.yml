@@ -120,6 +120,8 @@ jobs:
       - uses: ./.github/actions/native-desktop
       - name: Build vibeface-desktop
         run: |
+          CARGO_ENCODED_RUSTFLAGS="$(python3 -B scripts/release-rustflags.py)"
+          export CARGO_ENCODED_RUSTFLAGS
           cargo build --release --locked -p vibeface-desktop --target aarch64-apple-darwin
       - name: Stage desktop artifact
         run: |
