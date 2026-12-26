@@ -1,12 +1,14 @@
 //! External Streamable HTTP MCP endpoint (`/mcp`) with Bearer token and OAuth 2.1 PKCE support.
 //!
 //! Internal Cursor callbacks stay on `tool_router`'s `/mcp` listener and never touch this module.
-use super::{ApiError, ApiResult, App, bearer, local_cookie, one_header};
+use super::{ApiError, ApiResult, App, bearer, one_header};
 use crate::{
     clock::now_ms,
     runtime::{
         Access, UserScope,
-        mcp_auth::{PendingAuthCode, validate_redirect_uri, verify_pkce_s256},
+        mcp_auth::{
+            PendingAuthCode, TokenCapacityExceeded, validate_redirect_uri, verify_pkce_s256,
+        },
     },
     triage::AnswerAuthority,
 };
@@ -259,22 +261,14 @@ pub(super) async fn oauth_authorize_get(
         .mcp_auth
         .issue_csrf(now_ms())
         .map_err(ApiError::bad)?;
-    let device_id = app.node.identity.device_id().map_err(ApiError::bad)?;
-    let has_local_session = if let Some(cookie) = local_cookie(&headers, &device_id) {
-        app.node.membership_state().await.ok().is_some_and(|state| {
-            app.node
-                .local_access
-                .session(cookie, &device_id, &state.genesis.network_id)
-                .is_ok()
-        })
-    } else {
-        false
-    };
-    let approval_field = if has_local_session {
-        String::new()
-    } else {
-        "<label>Operator approval code (<code>vibeface mcp approve-code</code>)<br><input type=\"password\" name=\"approval_code\" autocomplete=\"off\" required></label><br>".to_owned()
-    };
+    let redirect_origin = reqwest::Url::parse(&query.redirect_uri)
+        .map_err(ApiError::bad)?
+        .origin()
+        .ascii_serialization();
+    if redirect_origin == "null" {
+        return Err(ApiError::bad("redirect_uri requires an explicit origin"));
+    }
+    let approval_field = "<label>Operator approval code (<code>vibeface mcp approve-code</code>)<br><input type=\"password\" name=\"approval_code\" autocomplete=\"off\" required></label><br>";
     let state_field = query
         .state
         .as_deref()
@@ -327,6 +321,13 @@ pub(super) async fn oauth_authorize_get(
     } else {
         format!("{CSRF_COOKIE}={csrf}; HttpOnly; SameSite=Lax; Path=/oauth/authorize; Max-Age=600")
     };
+    let response_csp = format!(
+        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' {redirect_origin}"
+    );
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&response_csp).map_err(ApiError::bad)?,
+    );
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&cookie).map_err(ApiError::bad)?,
@@ -368,6 +369,13 @@ pub(super) async fn oauth_authorize_post(
         ));
     }
 
+    let secure = request_origin(&app, &headers).starts_with("https://");
+    let clear_csrf = if secure {
+        "vibeface_mcp_csrf=; HttpOnly; SameSite=Lax; Secure; Path=/oauth/authorize; Max-Age=0"
+    } else {
+        "vibeface_mcp_csrf=; HttpOnly; SameSite=Lax; Path=/oauth/authorize; Max-Age=0"
+    };
+
     if get("decision") != "approve" {
         let mut target = reqwest::Url::parse(redirect_uri).map_err(ApiError::bad)?;
         target
@@ -376,28 +384,19 @@ pub(super) async fn oauth_authorize_post(
         if let Some(state) = form.get("state").filter(|s| !s.is_empty()) {
             target.query_pairs_mut().append_pair("state", state);
         }
-        return Ok(Redirect::to(target.as_str()).into_response());
+        let mut response = Redirect::to(target.as_str()).into_response();
+        response
+            .headers_mut()
+            .insert(header::SET_COOKIE, HeaderValue::from_static(clear_csrf));
+        return Ok(response);
     }
 
-    let device_id = app.node.identity.device_id().map_err(ApiError::bad)?;
-    let session_ok = if let Some(cookie) = local_cookie(&headers, &device_id) {
-        app.node.membership_state().await.ok().is_some_and(|state| {
-            app.node
-                .local_access
-                .session(cookie, &device_id, &state.genesis.network_id)
-                .is_ok()
-        })
-    } else {
-        false
-    };
-    let approval_ok = !session_ok && {
-        let code = get("approval_code").trim();
-        !code.is_empty() && app.node.mcp_auth.consume_approval_code(code, now)
-    };
-    if !session_ok && !approval_ok {
+    let approval_code = get("approval_code").trim();
+    if approval_code.is_empty() || !app.node.mcp_auth.consume_approval_code(approval_code, now) {
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
-            "valid local browser session or operator approval code required".into(),
+            "valid single-use operator approval code required (run: vibeface mcp approve-code)"
+                .into(),
         ));
     }
 
@@ -422,12 +421,9 @@ pub(super) async fn oauth_authorize_post(
         target.query_pairs_mut().append_pair("state", state);
     }
     let mut response = Redirect::to(target.as_str()).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static(
-            "vibeface_mcp_csrf=; HttpOnly; SameSite=Lax; Path=/oauth/authorize; Max-Age=0",
-        ),
-    );
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, HeaderValue::from_static(clear_csrf));
     Ok(response)
 }
 
@@ -478,7 +474,8 @@ pub(super) async fn oauth_token(
                 );
             };
             if pending.redirect_uri != redirect_uri
-                || (!client_id.is_empty() && pending.client_id != client_id)
+                || client_id.is_empty()
+                || pending.client_id != client_id
                 || !verify_pkce_s256(verifier, &pending.code_challenge)
             {
                 return oauth_error(
@@ -509,9 +506,14 @@ pub(super) async fn oauth_token(
                     })),
                 )
                     .into_response(),
-                Err(error) => oauth_error(
+                Err(error) if error.is::<TokenCapacityExceeded>() => oauth_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     "temporarily_unavailable",
+                    &error.to_string(),
+                ),
+                Err(error) => oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
                     &error.to_string(),
                 ),
             }
@@ -588,12 +590,41 @@ pub(super) async fn mcp_post(State(app): State<App>, headers: HeaderMap, body: B
                 .into_response();
         }
     };
-    let id = request.get("id").cloned();
-    let method = request["method"].as_str().unwrap_or_default();
-    if method.starts_with("notifications/") || id.is_none() {
+    let Some(obj) = request.as_object() else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            })),
+        )
+            .into_response();
+    };
+    let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    let method = obj.get("method").and_then(Value::as_str);
+    let raw_id = obj.get("id");
+    let valid_id = raw_id.is_none_or(|id| id.is_string() || id.is_number());
+    if !jsonrpc_ok || method.is_none() || !valid_id {
+        let reply_id = raw_id
+            .filter(|id| id.is_string() || id.is_number())
+            .cloned()
+            .unwrap_or(Value::Null);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": reply_id,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            })),
+        )
+            .into_response();
+    }
+    let method = method.unwrap_or_default();
+    if method.starts_with("notifications/") || raw_id.is_none() {
         return StatusCode::ACCEPTED.into_response();
     }
-    let id = id.unwrap_or(Value::Null);
+    let id = raw_id.cloned().unwrap_or(Value::Null);
     let params = &request["params"];
     let response = match method {
         "initialize" => json!({
@@ -614,7 +645,7 @@ pub(super) async fn mcp_post(State(app): State<App>, headers: HeaderMap, body: B
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": mcp::tools_list_value(),
+            "result": mcp::http_tools_list_value(),
         }),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
@@ -659,50 +690,38 @@ async fn call_tool(app: &App, name: &str, args: Value) -> anyhow::Result<Value> 
         }
         "vibeface_questions" => app.node.rpc_mcp(access, "questions", json!({})).await,
         "vibeface_read_logs" => {
+            let mut query = json!({});
+            if let Some(obj) = args.as_object() {
+                for key in [
+                    "since_ms",
+                    "until_ms",
+                    "level",
+                    "source",
+                    "event",
+                    "conversation_id",
+                    "trigger",
+                    "grep",
+                    "cursor",
+                    "limit",
+                ] {
+                    if let Some(val) = obj.get(key) {
+                        query[key] = val.clone();
+                    }
+                }
+                if query.get("grep").is_none()
+                    && let Some(contains) = obj.get("contains")
+                {
+                    query["grep"] = contains.clone();
+                }
+            }
             let dir = app.node.data_dir.clone();
-            tokio::task::spawn_blocking(move || crate::runtime::health::read_logs(&dir, &args))
+            tokio::task::spawn_blocking(move || crate::runtime::health::read_logs(&dir, &query))
                 .await?
         }
-        "vibeface_send_input" => {
-            if args.get("attestation").is_some() {
-                app.node.rpc_mcp(access, "message", args).await
-            } else {
-                anyhow::bail!(
-                    "sending signed user messages requires the CLI stdio MCP server (`vibeface mcp`) or a client attestation"
-                );
-            }
-        }
-        "vibeface_workspace_command" => {
-            let command_id = args["command_id"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("mcp-{}", uuid::Uuid::new_v4().simple()));
-            let command: crate::workspace::WorkspaceCommand =
-                serde_json::from_value(args["command"].clone())?;
-            let identity = app.node.identity.clone();
-            let network = network_id.clone();
-            let receipt = app
-                .node
-                .store
-                .call("mcp.workspace_command", move |store| {
-                    store.apply_workspace_command(
-                        &identity,
-                        &network,
-                        &command_id,
-                        command,
-                        None,
-                        None,
-                        None,
-                        now_ms(),
-                    )
-                })
-                .await?;
-            app.node.publish_changed(
-                &network_id,
-                crate::workspace::WORKSPACE_SCOPE,
-                crate::runtime::Changed::Event(&receipt.event_hash),
+        "vibeface_send_input" | "vibeface_workspace_command" => {
+            anyhow::bail!(
+                "{name} requires a client-signed Ed25519 attestation; use the CLI stdio MCP server (`vibeface mcp`)"
             );
-            Ok(serde_json::to_value(receipt)?)
         }
         "vibeface_answer_question" => {
             let question_id = args["question_id"]
@@ -711,6 +730,16 @@ async fn call_tool(app: &App, name: &str, args: Value) -> anyhow::Result<Value> 
             let text = args["text"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("text is required"))?;
+            if text.trim() == crate::store::triage::IGNORED_ANSWER {
+                let _work = app.node.maintenance.enter()?;
+                if app
+                    .node
+                    .close_lost_question(&network_id, question_id)
+                    .await?
+                {
+                    return Ok(json!({"status":"closed","question_id":question_id}));
+                }
+            }
             let answered = app
                 .node
                 .post_answer(
@@ -924,6 +953,12 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
+        let auth_csp = auth_get
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
         let html = auth_get.text().await?;
         assert!(html.contains("Test Client"));
 
@@ -1123,7 +1158,48 @@ mod tests {
             .await?
             .json()
             .await?;
-        assert_eq!(list_res["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(list_res["result"]["tools"].as_array().unwrap().len(), 12);
+
+        // Consent GET response carries per-response CSP allowing redirect origin in form-action.
+        assert!(
+            auth_csp.contains("form-action 'self' http://127.0.0.1:45678"),
+            "unexpected CSP: {auth_csp}"
+        );
+
+        // Invalid JSON-RPC object returns -32600 instead of 202.
+        let bad_rpc: Value = client
+            .post(format!("{origin}/mcp"))
+            .bearer_auth(&access_token)
+            .json(&json!({}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(bad_rpc["error"]["code"], -32600);
+
+        // read_logs maps `contains` -> `grep` cleanly.
+        let logs_res: Value = client
+            .post(format!("{origin}/mcp"))
+            .bearer_auth(&access_token)
+            .json(&json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"vibeface_read_logs","arguments":{"contains":"nonexistent","limit":5}}}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(logs_res["result"]["isError"], false, "{logs_res}");
+
+        // Client-signed-only tools fail clearly on HTTP /mcp.
+        for signed_tool in ["vibeface_send_input", "vibeface_workspace_command"] {
+            let err_res: Value = client
+                .post(format!("{origin}/mcp"))
+                .bearer_auth(&access_token)
+                .json(&json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":signed_tool,"arguments":{}}}))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(err_res["result"]["isError"], true, "{signed_tool}");
+        }
 
         let nodes_res: Value = client
             .post(format!("{origin}/mcp"))
@@ -1264,6 +1340,95 @@ mod tests {
             )
             .await;
         assert!(disabled.is_err());
+
+        // Remote dispatch rejects unsupported `effort` explicitly rather than dropping it.
+        let other_node = LocalIdentity::generate().device_id()?;
+        let remote_effort = node
+            .dispatch_client_work(
+                &access,
+                &json!({
+                    "conversation_id": conv,
+                    "call_ref": "c-effort",
+                    "title": "Remote effort",
+                    "prompt": "do work",
+                    "target_node": other_node,
+                    "agent": "pi",
+                    "effort": "high",
+                }),
+            )
+            .await;
+        assert!(remote_effort.is_err());
+
+        // Mismatched call_ref reuse is rejected by idempotency checks.
+        let first_admit = node
+            .accept_dispatch(
+                &network_id,
+                WorkRequest {
+                    work_id: WorkSpec::id(conv, &client_trigger("idem-1"), "idem-1"),
+                    conversation: conv.into(),
+                    trigger: client_trigger("idem-1"),
+                    target: node.identity.device_id()?,
+                    dispatcher: node.identity.device_id()?,
+                    call_ref: "idem-1".into(),
+                    kind: RequestedWorkKind::Agent(Some(Provider::Pi)),
+                    model: None,
+                    cwd: allowed_root.to_string_lossy().into_owned(),
+                    title: "First".into(),
+                    prompt: "hello".into(),
+                    continues: None,
+                    parent: None,
+                    thread: None,
+                },
+                &Value::Null,
+            )
+            .await?;
+        assert!(first_admit.created);
+        let retry_same = node
+            .accept_dispatch(
+                &network_id,
+                WorkRequest {
+                    work_id: WorkSpec::id(conv, &client_trigger("idem-1"), "idem-1"),
+                    conversation: conv.into(),
+                    trigger: client_trigger("idem-1"),
+                    target: node.identity.device_id()?,
+                    dispatcher: node.identity.device_id()?,
+                    call_ref: "idem-1".into(),
+                    kind: RequestedWorkKind::Agent(Some(Provider::Pi)),
+                    model: None,
+                    cwd: allowed_root.to_string_lossy().into_owned(),
+                    title: "First".into(),
+                    prompt: "hello".into(),
+                    continues: None,
+                    parent: None,
+                    thread: None,
+                },
+                &Value::Null,
+            )
+            .await?;
+        assert!(!retry_same.created);
+        let retry_diff = node
+            .accept_dispatch(
+                &network_id,
+                WorkRequest {
+                    work_id: WorkSpec::id(conv, &client_trigger("idem-1"), "idem-1"),
+                    conversation: conv.into(),
+                    trigger: client_trigger("idem-1"),
+                    target: node.identity.device_id()?,
+                    dispatcher: node.identity.device_id()?,
+                    call_ref: "idem-1".into(),
+                    kind: RequestedWorkKind::Agent(Some(Provider::Pi)),
+                    model: None,
+                    cwd: allowed_root.to_string_lossy().into_owned(),
+                    title: "First".into(),
+                    prompt: "changed prompt".into(),
+                    continues: None,
+                    parent: None,
+                    thread: None,
+                },
+                &Value::Null,
+            )
+            .await;
+        assert!(retry_diff.is_err());
 
         // Remote PeerEnvelope validation allows Trigger::Client + RequestedWorkKind::Agent(_).
         let peer = LocalIdentity::generate().device_id()?;

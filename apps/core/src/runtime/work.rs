@@ -450,7 +450,7 @@ impl Runtime {
     /// Records the dispatch. Its provider then starts it (see `Executor::start_or_resume`); an agent task
     /// is queued for this device's bot. A retry of the same `work_id` returns the existing
     /// record and `false`, so it never starts a second turn.
-    pub(super) async fn accept_dispatch(
+    pub(crate) async fn accept_dispatch(
         self: &Arc<Self>,
         network: &str,
         request: WorkRequest,
@@ -825,6 +825,10 @@ impl Runtime {
             thread: params.thread.clone(),
         };
         if target != local {
+            ensure!(
+                params.effort.is_none(),
+                "effort is not yet supported for remote client dispatch; omit effort or dispatch locally"
+            );
             let dispatch = self.send_dispatch(network, request, false).await?;
             let (state, rejected, failure) = match &dispatch.state {
                 DispatchState::Pending => ("pending", None, None),
@@ -1019,7 +1023,7 @@ impl Runtime {
             "thread": thread,
         });
         let scope = spec.conversation.as_str();
-        let mut value = vibeface_control::agent::dispatch(
+        let mut value = match vibeface_control::agent::dispatch(
             &send,
             |_| async { Ok(json!({"found": false})) },
             |_| {
@@ -1039,7 +1043,30 @@ impl Runtime {
             |send| async move { Ok(self.ready(network, &send).await) },
             Some(&socket),
         )
-        .await?;
+        .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                let work_id = spec.work_id.clone();
+                let still_accepted = self
+                    .store
+                    .call("work.client_still_accepted", move |store| {
+                        Ok(matches!(
+                            store.work_record(&work_id)?.map(|r| r.state),
+                            Some(WorkState::Accepted)
+                        ))
+                    })
+                    .await
+                    .unwrap_or(false);
+                if still_accepted {
+                    let failure = ExecFailure::new(FailureKind::Rejected, format!("{error:#}"));
+                    let _ = self
+                        .signal_work(network, &spec.work_id, Signal::StartRejected(failure))
+                        .await;
+                }
+                return Err(error);
+            }
+        };
         value["may_send"] = json!(false);
         Ok(value)
     }

@@ -32,6 +32,7 @@ pub(crate) const MAX_CLIENT_SOCKETS: usize = 256;
 pub const TOOL_PATH: &str = "/sdk.v1.SdkCustomToolCallbackService/CallCustomTool";
 const MAX_DECISIONS: usize = 16;
 const DECISIONS_PER_MINUTE: u32 = 12;
+const OAUTH_REQUESTS_PER_MINUTE: u32 = 30;
 const MAX_DECISION_SOURCES: usize = 256;
 /// Non-blocking OSC 7501 terminal status observations from `vibeface watch` or `vibeface report`.
 const OBSERVATIONS_STATUS: &str = "/api/observations/status";
@@ -60,7 +61,7 @@ impl App {
             node,
             sites,
             decisions: Arc::new(DecisionLimit::default()),
-            oauth: Arc::new(DecisionLimit::default()),
+            oauth: Arc::new(DecisionLimit::with_rate(OAUTH_REQUESTS_PER_MINUTE)),
             addresses: None,
             assets,
             local: false,
@@ -72,18 +73,24 @@ impl App {
 struct DecisionLimit {
     active: Arc<tokio::sync::Semaphore>,
     sources: Mutex<HashMap<IpAddr, (i64, u32)>>,
+    per_minute: u32,
 }
 
 impl Default for DecisionLimit {
     fn default() -> Self {
-        Self {
-            active: Arc::new(tokio::sync::Semaphore::new(MAX_DECISIONS)),
-            sources: Mutex::new(HashMap::new()),
-        }
+        Self::with_rate(DECISIONS_PER_MINUTE)
     }
 }
 
 impl DecisionLimit {
+    fn with_rate(per_minute: u32) -> Self {
+        Self {
+            active: Arc::new(tokio::sync::Semaphore::new(MAX_DECISIONS)),
+            sources: Mutex::new(HashMap::new()),
+            per_minute,
+        }
+    }
+
     fn enter(&self, source: IpAddr, now_ms: i64) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
         // Per client address as the relay and `listen` count them: an IPv6 /56, not each host.
         let source = crate::net::client_address(source);
@@ -104,7 +111,7 @@ impl DecisionLimit {
             return Err(denied());
         }
         let (_, used) = sources.entry(source).or_insert((now_ms, 0));
-        if *used >= DECISIONS_PER_MINUTE {
+        if *used >= self.per_minute {
             return Err(denied());
         }
         *used += 1;
@@ -638,8 +645,10 @@ async fn boundary(State(app): State<App>, request: Request, next: Next) -> Respo
                     crate::clock::now_ms(),
                 )
                 .map(Some)
-        } else if matches!(path, "/oauth/register" | "/oauth/token")
-            && *request.method() == Method::POST
+        } else if matches!(
+            path,
+            "/oauth/register" | "/oauth/token" | "/oauth/authorize"
+        ) && matches!(*request.method(), Method::GET | Method::POST)
         {
             app.oauth
                 .enter(
@@ -688,13 +697,15 @@ async fn boundary(State(app): State<App>, request: Request, next: Next) -> Respo
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        app.assets.as_ref().map_or_else(
-            || HeaderValue::from_static(DEFAULT_CONTENT_SECURITY_POLICY),
-            |assets| assets.content_security_policy.clone(),
-        ),
-    );
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            app.assets.as_ref().map_or_else(
+                || HeaderValue::from_static(DEFAULT_CONTENT_SECURITY_POLICY),
+                |assets| assets.content_security_policy.clone(),
+            ),
+        );
+    }
     response
 }
 

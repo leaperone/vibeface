@@ -21,6 +21,19 @@ pub(crate) const MAX_OAUTH_CLIENTS: usize = 64;
 pub(crate) const AUTH_CODE_TTL_MS: i64 = 60_000;
 pub(crate) const CSRF_TTL_MS: i64 = 10 * 60_000;
 pub(crate) const APPROVAL_CODE_TTL_MS: i64 = 5 * 60_000;
+pub(crate) const REFRESH_TOKEN_MAX_AGE_MS: i64 = 7 * OAUTH_TOKEN_TTL_MS;
+
+#[derive(Debug)]
+pub(crate) struct TokenCapacityExceeded;
+
+impl std::fmt::Display for TokenCapacityExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "at most {MAX_MCP_TOKENS} active MCP tokens")
+    }
+}
+
+impl std::error::Error for TokenCapacityExceeded {}
+
 pub(crate) const OAUTH_TOKEN_TTL_MS: i64 = 24 * 60 * 60_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,10 +181,15 @@ impl McpAuthState {
             .lock()
             .map_err(|_| anyhow::anyhow!("mcp auth lock poisoned"))?;
         state.csrf_tokens.retain(|_, exp| *exp > now);
-        ensure!(
-            state.csrf_tokens.len() < 256,
-            "too many pending oauth flows"
-        );
+        if state.csrf_tokens.len() >= 256
+            && let Some(oldest) = state
+                .csrf_tokens
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+        {
+            state.csrf_tokens.remove(&oldest);
+        }
         state.csrf_tokens.insert(hash, now + CSRF_TTL_MS);
         Ok(token)
     }
@@ -343,10 +361,21 @@ impl super::Runtime {
         let name = if name.is_empty() { "MCP Client" } else { name };
         ensure!(name.len() <= 128, "client_name too long");
         let mut clients = load_clients(&self.data_dir)?;
-        ensure!(
-            clients.len() < MAX_OAUTH_CLIENTS,
-            "maximum registered OAuth clients reached"
-        );
+        if clients.len() >= MAX_OAUTH_CLIENTS {
+            let now = now_ms();
+            let active_client_ids: std::collections::BTreeSet<String> = load_tokens(&self.data_dir)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.active(now))
+                .filter_map(|t| match t.source {
+                    McpTokenSource::OAuth { client_id, .. } => Some(client_id),
+                    McpTokenSource::Manual => None,
+                })
+                .collect();
+            clients.sort_by_key(|c| (active_client_ids.contains(&c.client_id), c.created_ms));
+            let remove_count = clients.len() - MAX_OAUTH_CLIENTS + 1;
+            clients.drain(..remove_count);
+        }
         let record = OAuthClientRecord {
             client_id: format!("vfmc_{}", crypto::random_hex(12)),
             client_name: name.to_owned(),
@@ -371,12 +400,14 @@ impl super::Runtime {
         let _save = self.config_save.lock().await;
         let now = now_ms();
         let mut tokens = load_tokens(&self.data_dir)?;
-        tokens.retain(|t| t.active(now) || t.refresh_hash.is_some());
+        tokens.retain(|t| {
+            t.active(now)
+                || (t.refresh_hash.is_some()
+                    && now.saturating_sub(t.expires_at_ms.unwrap_or(t.created_ms))
+                        < REFRESH_TOKEN_MAX_AGE_MS)
+        });
         let active_count = tokens.iter().filter(|t| t.active(now)).count();
-        ensure!(
-            active_count < MAX_MCP_TOKENS,
-            "at most {MAX_MCP_TOKENS} active MCP tokens"
-        );
+        ensure!(active_count < MAX_MCP_TOKENS, TokenCapacityExceeded);
         let access_token = format!("vfmo_{}", crypto::random_hex(32));
         let refresh_token = format!("vfmr_{}", crypto::random_hex(32));
         let expires_at_ms = now + OAUTH_TOKEN_TTL_MS;

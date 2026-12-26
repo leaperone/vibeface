@@ -491,8 +491,26 @@ impl Runtime {
                         let spec = admitted.spec.clone();
                         let record = admitted.record.clone();
                         tokio::spawn(async move {
+                            let thread = match &spec.continues {
+                                None => spec.thread.clone(),
+                                Some(original) => {
+                                    let n = network.clone();
+                                    let s = spec.conversation.clone();
+                                    let o = original.clone();
+                                    node.store
+                                        .call("peers.client_continues", move |store| {
+                                            Ok(store
+                                                .work(&n, &o)?
+                                                .filter(|w| w.conversation_id == s)
+                                                .and_then(|w| w.thread_id))
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                }
+                            };
                             if let Err(error) = node
-                                .start_client_work(&network, &spec, record, None, &Value::Null)
+                                .start_client_work(&network, &spec, record, thread, &Value::Null)
                                 .await
                             {
                                 tracing::warn!(
@@ -530,7 +548,11 @@ impl Runtime {
                     || error
                         .downcast_ref::<vibeface_bridge::failure::ExecFailure>()
                         .is_some_and(|failure| {
-                            failure.kind == vibeface_bridge::failure::FailureKind::NoBot
+                            matches!(
+                                failure.kind,
+                                vibeface_bridge::failure::FailureKind::NoBot
+                                    | vibeface_bridge::failure::FailureKind::ExecutionDisabled
+                            )
                         }) =>
             {
                 (

@@ -6,10 +6,8 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead as _, Write as _},
-    path::PathBuf,
-};
+use std::{io::Write as _, path::PathBuf};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use vibeface_bridge::platform::privatefs;
 use vibeface_client::{
     Action, LogFilter, ReadRequest,
@@ -129,45 +127,65 @@ pub async fn run(options: McpOptions) -> Result<()> {
 }
 
 async fn serve_stdio(access: &ClientAccess) -> Result<()> {
-    let profile = Profile::open(access)?;
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let profile = Profile::open_non_interactive(access)?;
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
         }
         let request: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(error) => {
-                writeln!(
-                    stdout,
-                    "{}",
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": Value::Null,
-                        "error": { "code": -32700, "message": format!("Parse error: {error}") }
-                    })
-                )?;
-                stdout.flush()?;
+                let mut frame = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {error}") }
+                }))?;
+                frame.push(b'\n');
+                stdout.write_all(&frame).await?;
+                stdout.flush().await?;
                 continue;
             }
         };
         if let Some(response) = handle_jsonrpc(&profile, request).await {
-            writeln!(stdout, "{response}")?;
-            stdout.flush()?;
+            let mut frame = serde_json::to_vec(&response)?;
+            frame.push(b'\n');
+            stdout.write_all(&frame).await?;
+            stdout.flush().await?;
         }
     }
     Ok(())
 }
 
 pub async fn handle_jsonrpc(profile: &Profile, request: Value) -> Option<Value> {
-    let id = request.get("id").cloned();
-    let method = request["method"].as_str().unwrap_or_default();
-    if method.starts_with("notifications/") || id.is_none() {
+    let Some(obj) = request.as_object() else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Invalid Request" }
+        }));
+    };
+    let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    let method = obj.get("method").and_then(Value::as_str);
+    let raw_id = obj.get("id");
+    let valid_id = raw_id.is_none_or(|id| id.is_string() || id.is_number());
+    if !jsonrpc_ok || method.is_none() || !valid_id {
+        let reply_id = raw_id
+            .filter(|id| id.is_string() || id.is_number())
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": reply_id,
+            "error": { "code": -32600, "message": "Invalid Request" }
+        }));
+    }
+    let method = method.unwrap_or_default();
+    if method.starts_with("notifications/") || raw_id.is_none() {
         return None;
     }
-    let id = id.unwrap_or(Value::Null);
+    let id = raw_id.cloned().unwrap_or(Value::Null);
     let params = &request["params"];
     let response = match method {
         "initialize" => json!({

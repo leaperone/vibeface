@@ -368,6 +368,10 @@ pub struct ClientAccess {
     /// handle value on Windows.
     #[arg(long, global = true)]
     pub passphrase_fd: Option<i64>,
+    /// Owner-private file holding the client key passphrase on one line (for non-interactive
+    /// hosts such as `vibeface mcp`).
+    #[arg(long, global = true, env = "VIBEFACE_CLIENT_PASSPHRASE_FILE")]
+    pub passphrase_file: Option<PathBuf>,
     /// Gateway the client connects through; the local Node's by default.
     #[arg(long, global = true)]
     pub url: Option<String>,
@@ -415,12 +419,60 @@ impl ClientAccess {
     }
 
     pub(crate) fn unlock(&self) -> Result<ClientKey> {
+        self.unlock_mode(true)
+    }
+
+    pub(crate) fn unlock_non_interactive(&self) -> Result<ClientKey> {
+        self.unlock_mode(false)
+    }
+
+    fn unlock_mode(&self, allow_tty: bool) -> Result<ClientKey> {
         let dir = self.resolved_client_dir()?;
         ensure!(
             ClientKey::exists(&dir),
             "no client key yet; run vibeface client enroll or vibeface client create-network"
         );
-        let passphrase = read_passphrase(self.passphrase_fd, "client key passphrase", false)?;
+        let passphrase = match (self.passphrase_file.as_deref(), self.passphrase_fd) {
+            (Some(_), Some(_)) => {
+                bail!("use either --passphrase-fd or --passphrase-file, not both")
+            }
+            (Some(path), None) => {
+                let bytes = zeroize::Zeroizing::new(
+                    vibeface_bridge::platform::privatefs::read_private_bounded(
+                        path,
+                        1024,
+                        "client key passphrase file",
+                    )?,
+                );
+                let trimmed = std::str::from_utf8(&bytes)
+                    .context("client key passphrase file must be UTF-8")?
+                    .trim_end_matches(['\r', '\n']);
+                ensure!(
+                    (12..=1024).contains(&trimmed.len())
+                        && !trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)),
+                    "client key passphrase file must contain 12 to 1024 bytes on one line"
+                );
+                vibeface_control::maintenance::SecretString::new(trimmed.to_owned())
+            }
+            (None, Some(fd)) => read_passphrase(Some(fd), "client key passphrase", false)?,
+            (None, None) => {
+                if let Ok(env_value) = std::env::var("VIBEFACE_CLIENT_PASSPHRASE") {
+                    let trimmed = env_value.trim_end_matches(['\r', '\n']);
+                    ensure!(
+                        (12..=1024).contains(&trimmed.len())
+                            && !trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)),
+                        "VIBEFACE_CLIENT_PASSPHRASE must contain 12 to 1024 bytes on one line"
+                    );
+                    vibeface_control::maintenance::SecretString::new(trimmed.to_owned())
+                } else if allow_tty {
+                    read_passphrase(None, "client key passphrase", false)?
+                } else {
+                    bail!(
+                        "non-interactive `vibeface mcp` requires --passphrase-file, VIBEFACE_CLIENT_PASSPHRASE_FILE, VIBEFACE_CLIENT_PASSPHRASE, or --passphrase-fd"
+                    );
+                }
+            }
+        };
         ClientKey::open(&dir, passphrase.as_str())
     }
 

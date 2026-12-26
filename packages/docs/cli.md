@@ -167,10 +167,37 @@ vibeface client node-join-cancel
 
 ## 接入外部 MCP 客户端
 
-`vibeface mcp`（默认等同于 `vibeface mcp serve`）运行基于 stdio 的 JSON-RPC 2.0 MCP 服务，复用客户端身份（支持 `--profile`、`--url`、`--node`），暴露与 Node HTTP `/mcp` 一致的 14 个工具，包括直接多节点派发 `vibeface_dispatch_work`。所有日志仅输出到 stderr。
+`vibeface mcp`（默认等同于 `vibeface mcp serve`）运行基于 stdio 的 JSON-RPC 2.0 MCP 服务，复用客户端身份（支持 `--profile`、`--url`、`--node`），暴露完整 14 个工具，包括需要客户端签名的 `vibeface_send_input` / `vibeface_workspace_command` 以及直接多节点派发 `vibeface_dispatch_work`。Node HTTP `/mcp` 暴露其中无需客户端 Ed25519 签名的 12 个工具。所有日志仅输出到 stderr。
+
+非交互式 MCP 宿主（如 Claude Code、Codex、Antigravity、Cursor）可通过 `--passphrase-file FILE`、环境变量 `VIBEFACE_CLIENT_PASSPHRASE_FILE`（推荐，仅本人可读文件）或 `VIBEFACE_CLIENT_PASSPHRASE` 传入客户端口令，不会阻塞在 `/dev/tty`：
 
 ```sh
-vibeface mcp --profile home
+VIBEFACE_CLIENT_PASSPHRASE_FILE=/absolute/path/client-passphrase vibeface mcp --profile home
+```
+
+Claude Code / Cursor / Antigravity `mcpServers` 配置示例：
+
+```json
+{
+  "mcpServers": {
+    "vibeface": {
+      "command": "vibeface",
+      "args": ["mcp", "--profile", "home"],
+      "env": {
+        "VIBEFACE_CLIENT_PASSPHRASE_FILE": "/absolute/path/client-passphrase"
+      }
+    }
+  }
+}
+```
+
+Codex `~/.codex/config.toml` 示例：
+
+```toml
+[mcp_servers.vibeface]
+command = "vibeface"
+args = ["mcp", "--profile", "home"]
+env = { VIBEFACE_CLIENT_PASSPHRASE_FILE = "/absolute/path/client-passphrase" }
 ```
 
 管理本机 Node 的 HTTP `/mcp` 凭证与 OAuth 2.1 一次性审批码：

@@ -83,6 +83,10 @@ pub const TOOLS: &[ToolDef] = &[
     },
 ];
 
+pub fn is_http_supported(name: &str) -> bool {
+    !matches!(name, "vibeface_send_input" | "vibeface_workspace_command")
+}
+
 pub fn input_schema(name: &str) -> Value {
     match name {
         "vibeface_nodes" => json!({
@@ -132,7 +136,7 @@ pub fn input_schema(name: &str) -> Value {
                     ]
                 },
                 "cursor": { "type": "string" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
             },
             "additionalProperties": false
         }),
@@ -175,6 +179,7 @@ pub fn input_schema(name: &str) -> Value {
             "type": "object",
             "required": ["question_id", "text"],
             "properties": {
+                "conversation_id": { "type": "string", "description": "Optional conversation ID for direct routing." },
                 "question_id": { "type": "string" },
                 "text": { "type": "string" }
             },
@@ -225,8 +230,17 @@ pub fn input_schema(name: &str) -> Value {
 }
 
 pub fn tools_list_value() -> Value {
+    tools_list_filtered(|_| true)
+}
+
+pub fn http_tools_list_value() -> Value {
+    tools_list_filtered(is_http_supported)
+}
+
+fn tools_list_filtered(include: impl Fn(&str) -> bool) -> Value {
     let tools: Vec<Value> = TOOLS
         .iter()
+        .filter(|tool| include(tool.name))
         .map(|tool| {
             json!({
                 "name": tool.name,
@@ -273,6 +287,8 @@ mod tests {
         }
         let listed = tools_list_value();
         assert_eq!(listed["tools"].as_array().unwrap().len(), 14);
+        let http_listed = http_tools_list_value();
+        assert_eq!(http_listed["tools"].as_array().unwrap().len(), 12);
     }
 
     #[test]
