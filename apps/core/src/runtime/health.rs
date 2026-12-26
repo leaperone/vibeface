@@ -1541,6 +1541,7 @@ mod tests {
             },
             text: String::new(),
             send_by_ms: 0,
+            last_thread_id: Some("thread".into()),
             progress: String::new(),
             progress_at_ms: 0,
         }

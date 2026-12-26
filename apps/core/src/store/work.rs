@@ -94,7 +94,9 @@ impl TryFrom<DbRunRow> for WorkRecord {
         };
         let state = match state.as_str() {
             "accepted" => WorkState::Accepted,
-            "starting" => WorkState::Starting { thread },
+            "starting" => WorkState::Starting {
+                thread: thread.clone(),
+            },
             "running" => WorkState::Running {
                 handle: handle.context("work run handle missing")?,
             },
@@ -105,12 +107,23 @@ impl TryFrom<DbRunRow> for WorkRecord {
                 outcome: enum_from(&outcome.context("work run outcome missing")?)?,
             },
             "unverified" => WorkState::Unverified {
-                thread: thread.filter(|_| handle.is_none()),
+                thread: thread.clone().filter(|_| handle.is_none()),
                 handle,
                 evidence: evidence.unwrap_or_default(),
                 probe: probe.unwrap_or(false),
             },
             other => bail!("unknown work run state {other}"),
+        };
+        let last_thread_id = match &state {
+            WorkState::Running { handle } | WorkState::Interrupting { handle } => {
+                Some(handle.thread_id.clone())
+            }
+            WorkState::Finished { .. } => thread,
+            WorkState::Unverified {
+                handle: Some(handle),
+                ..
+            } => Some(handle.thread_id.clone()),
+            WorkState::Accepted | WorkState::Starting { .. } | WorkState::Unverified { .. } => None,
         };
         Ok(WorkRecord {
             work_id,
@@ -119,6 +132,7 @@ impl TryFrom<DbRunRow> for WorkRecord {
             state,
             text,
             send_by_ms,
+            last_thread_id,
             progress,
             progress_at_ms,
         })
@@ -149,6 +163,25 @@ fn query_runs_sql(
     rows.into_iter().map(WorkRecord::try_from).collect()
 }
 
+fn continued_thread_id_from(
+    connection: &Connection,
+    network: &str,
+    conversation: &str,
+    original: &str,
+) -> Result<Option<String>> {
+    if let Some(record) = load_run(connection, original)?
+        && record.conversation == conversation
+        && let Some(thread) = record
+            .last_thread_id
+            .or_else(|| record.state.handle().map(|handle| handle.thread_id.clone()))
+    {
+        return Ok(Some(thread));
+    }
+    Ok(reduce::work_from(connection, network, original)?
+        .filter(|work| work.conversation_id == conversation)
+        .and_then(|work| work.thread_id))
+}
+
 pub(super) fn load_run(connection: &Connection, work_id: &str) -> Result<Option<WorkRecord>> {
     Ok(query_runs(connection, "work_id=?", [work_id])?.pop())
 }
@@ -159,7 +192,7 @@ pub(super) fn run_finished(connection: &Connection, work_id: &str) -> Result<boo
 
 fn save_run(connection: &Connection, record: &WorkRecord) -> Result<()> {
     let handle = record.state.handle();
-    let thread = record.state.thread();
+    let thread = record.state.thread().or(record.last_thread_id.as_deref());
     let (outcome, evidence, probe) = match &record.state {
         WorkState::Finished { outcome } => (Some(enum_text(outcome)), None, None),
         WorkState::Unverified {
@@ -528,8 +561,9 @@ impl Store {
                 continue;
             };
             let thread = match &work.continues {
-                Some(original) => reduce::work_from(&self.connection, network, original)?
-                    .and_then(|original| original.thread_id),
+                Some(original) => {
+                    continued_thread_id_from(&self.connection, network, &work.conversation_id, original)?
+                }
                 None => None,
             };
             let mut held: serde_json::Value = serde_json::from_str(&held)?;
@@ -648,6 +682,17 @@ impl Store {
 
     pub fn work_record(&self, work_id: &str) -> Result<Option<WorkRecord>> {
         load_run(&self.connection, work_id)
+    }
+
+    /// Resolves the thread/session ID for a `continues` reference, preferring this Node's local
+    /// `work_runs` record (`last_thread_id` / active handle) over the ticket-only DAG.
+    pub(crate) fn continued_thread_id(
+        &self,
+        network: &str,
+        conversation: &str,
+        original: &str,
+    ) -> Result<Option<String>> {
+        continued_thread_id_from(&self.connection, network, conversation, original)
     }
 
     /// A local journal can vouch only for the same work accepted by this target in this scope.
@@ -1470,6 +1515,7 @@ mod db_row_codec_tests {
     use super::*;
 
     fn record(state: WorkState) -> WorkRecord {
+        let last_thread_id = state.handle().map(|handle| handle.thread_id.clone());
         WorkRecord {
             work_id: "work".into(),
             conversation: "conversation".into(),
@@ -1477,6 +1523,7 @@ mod db_row_codec_tests {
             state,
             text: "final answer".into(),
             send_by_ms: 123,
+            last_thread_id,
             progress: "latest progress".into(),
             progress_at_ms: 97,
         }
@@ -1542,6 +1589,9 @@ mod db_row_codec_tests {
         let mut expected = Vec::new();
         for (index, state) in states.into_iter().enumerate() {
             let mut value = record(state);
+            if index == 5 {
+                value.last_thread_id = Some("finished-thread".into());
+            }
             value.work_id = format!("work-{index:02}");
             if index % 2 == 0 {
                 value.kind = WorkKind::Task;

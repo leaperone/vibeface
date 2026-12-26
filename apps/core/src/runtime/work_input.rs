@@ -254,7 +254,9 @@ impl Runtime {
                         && original.kind == work.kind,
                     "the continued work belongs to another execution scope"
                 );
-                original.thread_id
+                store
+                    .continued_thread_id(network, &work.conversation, &original.work_id)?
+                    .or(original.thread_id)
             }
             (None, None) => None,
             (Some(_), Some(_)) => bail!("thread and continues are exclusive"),

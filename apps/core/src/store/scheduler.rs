@@ -1841,10 +1841,7 @@ pub(super) fn work_shares_native_execution_from(
      -> Result<bool> {
         match reserved {
             Some(reserved) => Ok(reserved.thread_id == execution.thread_id && reserved.turn_id == execution.turn_id),
-            None => Ok(work.state == WorkStatus::Running
-                && work.thread_id.as_ref() == Some(&execution.thread_id)
-                && work.turn_id.as_ref() == Some(&execution.turn_id)
-                && execution.work_ids.contains(&work.work_id)
+            None => Ok(execution.work_ids.contains(&work.work_id)
                 && connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs WHERE work_id=?1 AND conversation_id=?2 AND state='running' AND thread_id=?3 AND turn_id=?4)",
                     params![work.work_id, work.conversation_id, execution.thread_id, execution.turn_id], |row| row.get::<_, bool>(0))?),

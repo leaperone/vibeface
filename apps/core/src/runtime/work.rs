@@ -905,10 +905,7 @@ impl Runtime {
                                     let o = orig.clone();
                                     node.store
                                         .call("work.client_continues", move |store| {
-                                            Ok(store
-                                                .work(&n, &o)?
-                                                .filter(|w| w.conversation_id == s)
-                                                .and_then(|w| w.thread_id))
+                                            store.continued_thread_id(&n, &s, &o)
                                         })
                                         .await?
                                 }
@@ -960,10 +957,7 @@ impl Runtime {
                 let original = original.to_owned();
                 self.store
                     .call("work.client_continues", move |store| {
-                        Ok(store
-                            .work(&call_network, &original)?
-                            .filter(|work| work.conversation_id == scope)
-                            .and_then(|work| work.thread_id))
+                        store.continued_thread_id(&call_network, &scope, &original)
                     })
                     .await?
             }

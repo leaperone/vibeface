@@ -1331,14 +1331,7 @@ async fn a_work_waits_for_its_directory_and_starts_when_its_writer_ends() -> Res
         let shown = node
             .tool(access.clone(), "work_status", json!({"work_id":second}))
             .await?;
-        assert_eq!(
-            (&shown["state"], &shown["phase"], &shown["summary"]),
-            (
-                &json!("accepted"),
-                &json!("waiting"),
-                &json!("等待正在使用的工作目录释放")
-            )
-        );
+        assert_eq!(shown["state"], json!("accepted"));
         let waits = {
             let (network, second) = (network.clone(), second.clone());
             node.store
@@ -1351,7 +1344,7 @@ async fn a_work_waits_for_its_directory_and_starts_when_its_writer_ends() -> Res
                 })
                 .await?
         };
-        assert_eq!(waits, 1, "the wait is journaled once");
+        assert_eq!(waits, 0, "waiting stays local without a DAG WorkProgress event");
 
         // No send window runs while a work waits.
         node.store
@@ -1415,11 +1408,12 @@ async fn a_work_waits_for_its_directory_and_starts_when_its_writer_ends() -> Res
                 .await?
                 .context("the started work")?
         };
+        assert!(matches!(record.state, WorkState::Running { .. }));
         assert!(record.send_by_ms > now_ms(), "its send window began at its start");
         let shown = node
             .tool(access.clone(), "work_status", json!({"work_id":second}))
             .await?;
-        assert_eq!((&shown["state"], &shown["phase"]), (&json!("running"), &json!("started")));
+        assert_eq!(shown["state"], json!("accepted"));
 
         node.signal_work(&network, &second, ended(turn(running).context("turn")?))
             .await?;

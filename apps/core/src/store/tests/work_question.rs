@@ -45,7 +45,8 @@ fn a_running_works_question_wakes_its_dispatcher_once_and_its_note_is_its_progre
 
     assert!(store.work_note(&net.a, &net.network, "c", &id, "读完了", 7)?);
     assert!(!store.work_note(&net.a, &net.network, "c", &id, "读完了", 8)?);
-    assert_eq!(store.works(&net.network, "c")?[0].summary, "读完了");
+    assert_eq!(store.work_record(&id)?.unwrap().progress, "读完了");
+    assert_eq!(store.works(&net.network, "c")?[0].summary, "");
     // Another conversation's name reaches neither tool.
     assert!(
         store

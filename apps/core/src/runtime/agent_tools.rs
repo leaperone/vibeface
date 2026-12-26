@@ -2330,10 +2330,7 @@ impl Runtime {
                     let original = original.to_owned();
                     self.store
                         .call("agent_tools.work", move |store| {
-                            Ok(store
-                                .work(&network, &original)?
-                                .filter(|work| work.conversation_id == scope)
-                                .and_then(|work| work.thread_id))
+                            store.continued_thread_id(&network, &scope, &original)
                         })
                         .await?
                 }

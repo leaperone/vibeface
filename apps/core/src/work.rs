@@ -274,6 +274,8 @@ pub struct WorkRecord {
     pub text: String,
     /// The Agent may send `turn/start` only before this time.
     pub send_by_ms: i64,
+    /// Last thread/session ID bound to a started turn, kept locally after `Finished` for `continues`.
+    pub last_thread_id: Option<String>,
     /// The last persisted progress summary and when it was written.
     pub progress: String,
     pub progress_at_ms: i64,
@@ -402,6 +404,7 @@ pub fn accept(spec: WorkSpec, at: i64) -> (WorkRecord, EventBody) {
             state,
             text: String::new(),
             send_by_ms: at + SEND_WINDOW_MS,
+            last_thread_id: None,
             progress: String::new(),
             progress_at_ms: 0,
         },
@@ -441,7 +444,6 @@ fn finish_failed(
 }
 
 const DISCONNECTED: &str = "AI 工具断开了。重连后再确认结果。";
-const RESOURCE_WAIT: &str = "等待正在使用的工作目录释放";
 /// The Agent bound a thread, then no turn showed up by the window's end. Its `turn/start` may
 /// still be in flight, so the work is neither started nor refused.
 const SEND_UNSEEN: &str = "发送时限过了还没看到这次回合，不知道是否已开始";
@@ -507,7 +509,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
         (state, Signal::SubmissionUnverified(reason)) if !state.finished() => {
             unverified(record, state.handle().cloned(), &reason, true)
         }
-        (Accepted, Signal::Waiting) => progress(record, WorkPhase::Waiting, RESOURCE_WAIT),
+        (Accepted, Signal::Waiting) => None,
         (Accepted | Starting { thread: None }, Signal::ThreadCreated(thread)) => {
             record.state = Starting {
                 thread: Some(thread),
@@ -520,6 +522,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
             },
             Signal::TurnStarted { turn_id, epoch },
         ) => {
+            record.last_thread_id = Some(thread_id.clone());
             record.state = Running {
                 handle: Handle {
                     thread_id,
@@ -527,7 +530,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
                     epoch,
                 },
             };
-            progress(record, WorkPhase::Started, "执行已开始")
+            None
         }
         (
             Accepted
@@ -544,16 +547,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
             record.text = bounded(&text);
             None
         }
-        (Running { .. } | Interrupting { .. }, Signal::Subagent(subagent)) => {
-            let mut event = progress(record, WorkPhase::Running, &record.progress)?;
-            if let EventBody::WorkProgress {
-                subagent: snapshot, ..
-            } = &mut event
-            {
-                *snapshot = Some(subagent);
-            }
-            Some(event)
-        }
+        (Running { .. } | Interrupting { .. }, Signal::Subagent(_)) => None,
         (Running { .. }, Signal::Progress { summary, at_ms }) => {
             let summary: String = summary.chars().take(500).collect();
             if summary.trim().is_empty()
@@ -564,7 +558,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
             }
             record.progress = summary;
             record.progress_at_ms = at_ms;
-            progress(record, WorkPhase::Running, &record.progress.clone())
+            None
         }
         (Running { .. }, Signal::Note { summary, at_ms }) => {
             let summary: String = summary.chars().take(MAX_WORK_NOTE_CHARS).collect();
@@ -573,7 +567,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
             }
             record.progress = summary;
             record.progress_at_ms = at_ms;
-            progress(record, WorkPhase::Running, &record.progress.clone())
+            None
         }
         (Running { .. }, Signal::Asked(asked, at_ms)) => {
             let shown: String = asked.text.chars().take(200).collect();
@@ -587,7 +581,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
         }
         (Running { handle }, Signal::InterruptRequested) => {
             record.state = Interrupting { handle };
-            progress(record, WorkPhase::Interrupting, "正在停止")
+            None
         }
         (
             Running { handle } | Interrupting { handle },
@@ -636,6 +630,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
             },
             Signal::TurnStarted { turn_id, epoch },
         ) => {
+            record.last_thread_id = Some(thread.clone());
             record.state = Running {
                 handle: Handle {
                     thread_id: thread,
@@ -643,7 +638,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
                     epoch,
                 },
             };
-            progress(record, WorkPhase::Started, "执行已开始")
+            None
         }
         (
             Starting {
@@ -661,10 +656,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
             Probe::NotStarted | Probe::Missing if matches!(record.state, Unverified { .. }) => None,
             Probe::NotStarted | Probe::Missing => unverified(record, None, SEND_UNSEEN, true),
             Probe::Running { turn_id, epoch } => {
-                let summary = match record.state {
-                    Unverified { .. } => "找到了这次回合，继续跟进",
-                    _ => "设备重启后已继续跟进",
-                };
+                record.last_thread_id = Some(thread.clone());
                 record.state = Running {
                     handle: Handle {
                         thread_id: thread,
@@ -672,7 +664,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
                         epoch,
                     },
                 };
-                progress(record, WorkPhase::Running, summary)
+                None
             }
             Probe::Terminal {
                 turn_id,
@@ -680,6 +672,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
                 text,
                 error,
             } => {
+                record.last_thread_id = Some(thread.clone());
                 record.state = Running {
                     handle: Handle {
                         thread_id: thread,
@@ -709,12 +702,11 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
             Signal::Probed(probe),
         ) => match probe {
             Probe::Running { turn_id, epoch } if turn_id == handle.turn_id => {
-                let was_unverified = matches!(record.state, Unverified { .. });
+                record.last_thread_id = Some(handle.thread_id.clone());
                 record.state = Running {
                     handle: Handle { epoch, ..handle },
                 };
-                was_unverified
-                    .then(|| progress(record, WorkPhase::Running, "设备重启后已继续跟进"))?
+                None
             }
             Probe::Terminal {
                 turn_id,
@@ -722,6 +714,7 @@ pub fn transition(record: &mut WorkRecord, signal: Signal) -> Option<EventBody> 
                 text,
                 error,
             } if turn_id == handle.turn_id => {
+                record.last_thread_id = Some(handle.thread_id.clone());
                 record.state = Running { handle };
                 transition(
                     record,
@@ -854,34 +847,113 @@ mod tests {
                 epoch: 1,
             },
         );
-        assert!(matches!(
-            started,
-            Some(EventBody::WorkProgress {
-                phase: WorkPhase::Started,
-                ..
-            })
-        ));
+        assert!(started.is_none());
+        assert_eq!(work.last_thread_id.as_deref(), Some("th"));
+        assert!(matches!(work.state, WorkState::Running { .. }));
         work
     }
 
     #[test]
-    fn progress_is_persisted_only_when_new_and_spaced() {
+    fn ticket_only_dag_emits_zero_work_progress_and_retains_last_thread_id() {
+        let (mut work, dispatched) = accept(
+            WorkSpec {
+                work_id: "w".into(),
+                conversation: "c".into(),
+                trigger: "message:m".into(),
+                target: "t".into(),
+                dispatcher: "t".into(),
+                call_ref: "r".into(),
+                kind: WorkKind::Agent(crate::providers::Provider::Codex),
+                model: None,
+                resolved: crate::model::ResolvedModel {
+                    provider: crate::providers::Provider::Codex,
+                    model: None,
+                },
+                cwd: "/tmp".into(),
+                title: "do".into(),
+                prompt: "do".into(),
+                continues: None,
+                parent: None,
+                thread: None,
+            },
+            0,
+        );
+        assert!(matches!(dispatched, EventBody::WorkDispatched { .. }));
+        let mut events = vec![dispatched];
+        events.extend(transition(&mut work, Signal::Waiting));
+        events.extend(transition(&mut work, Signal::ThreadCreated("th-local".into())));
+        events.extend(transition(
+            &mut work,
+            Signal::TurnStarted {
+                turn_id: "tu-1".into(),
+                epoch: 1,
+            },
+        ));
+        events.extend(transition(
+            &mut work,
+            Signal::Progress {
+                summary: "reading files".into(),
+                at_ms: 10_000,
+            },
+        ));
+        events.extend(transition(
+            &mut work,
+            Signal::Subagent(crate::model::SubagentProgress {
+                parent_tool_use_id: "sub-1".into(),
+                status: vibeface_protocol::workspace::SubagentStatus::Running,
+                tools: vec![],
+                usage: None,
+            }),
+        ));
+        events.extend(transition(
+            &mut work,
+            Signal::Note {
+                summary: "halfway".into(),
+                at_ms: 11_000,
+            },
+        ));
+        events.extend(transition(&mut work, Signal::InterruptRequested));
+        events.extend(transition(
+            &mut work,
+            Signal::TurnCompleted {
+                turn_id: "tu-1".into(),
+                status: TurnStatus::Completed,
+                text: "done".into(),
+                error: None,
+            },
+        ));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, EventBody::WorkProgress { .. }))
+                .count(),
+            0,
+            "ticket-only DAG must emit zero WorkProgress events"
+        );
+        assert!(matches!(events.last(), Some(EventBody::WorkFinished { outcome: WorkOutcome::Completed, .. })));
+        assert_eq!(work.state, WorkState::Finished { outcome: WorkOutcome::Completed });
+        assert_eq!(work.last_thread_id.as_deref(), Some("th-local"));
+    }
+
+    #[test]
+    fn progress_is_tracked_locally_without_dag_events() {
         let mut work = running();
         let update = |summary: &str, at_ms| Signal::Progress {
             summary: summary.into(),
             at_ms,
         };
-        assert!(transition(&mut work, update("读代码", 10_000)).is_some());
+        assert!(transition(&mut work, update("读代码", 10_000)).is_none());
+        assert_eq!(work.progress, "读代码");
         assert!(transition(&mut work, update("读代码", 20_000)).is_none());
+        assert_eq!(work.progress_at_ms, 10_000);
         assert!(transition(&mut work, update("改代码", 12_000)).is_none());
-        assert!(matches!(
-            transition(&mut work, update("改代码", 15_000)),
-            Some(EventBody::WorkProgress { ref summary, .. }) if summary == "改代码"
-        ));
+        assert_eq!(work.progress, "读代码");
+        assert!(transition(&mut work, update("改代码", 15_000)).is_none());
+        assert_eq!(work.progress, "改代码");
     }
 
     #[test]
-    fn a_work_note_and_question_land_on_the_progress_of_a_running_work_only() {
+    fn a_work_note_stays_local_and_a_question_lands_on_the_dag_for_a_running_work_only() {
         let note = |summary: &str, at_ms| Signal::Note {
             summary: summary.into(),
             at_ms,
@@ -895,18 +967,18 @@ mod tests {
         assert!(transition(&mut idle, Signal::Asked(asked(), 1)).is_none());
         let mut work = running();
         // The provider's own progress does not hold a note back, and a note bounds its text.
-        transition(
-            &mut work,
-            Signal::Progress {
-                summary: "读代码".into(),
-                at_ms: 10_000,
-            },
+        assert!(
+            transition(
+                &mut work,
+                Signal::Progress {
+                    summary: "读代码".into(),
+                    at_ms: 10_000,
+                },
+            )
+            .is_none()
         );
-        assert!(matches!(
-            transition(&mut work, note(&"字".repeat(600), 10_001)),
-            Some(EventBody::WorkProgress { ref summary, question: None, turn_id: Some(_), .. })
-                if summary.chars().count() == MAX_WORK_NOTE_CHARS
-        ));
+        assert!(transition(&mut work, note(&"字".repeat(600), 10_001)).is_none());
+        assert_eq!(work.progress.chars().count(), MAX_WORK_NOTE_CHARS);
         assert!(transition(&mut work, note(&"字".repeat(600), 10_002)).is_none());
         assert!(transition(&mut work, note("  ", 10_003)).is_none());
         let event = transition(&mut work, Signal::Asked(asked(), 10_004)).expect("question");
@@ -1017,16 +1089,16 @@ mod tests {
         ));
         let mut work = running();
         transition(&mut work, Signal::Disconnected);
-        assert!(matches!(
+        assert!(
             transition(
                 &mut work,
                 Signal::Probed(Probe::Running {
                     turn_id: "tu".into(),
                     epoch: 2
                 })
-            ),
-            Some(EventBody::WorkProgress { .. })
-        ));
+            )
+            .is_none()
+        );
         assert_eq!(work.state.handle().map(|handle| handle.epoch), Some(2));
         let mut work = running();
         transition(&mut work, Signal::Disconnected);
@@ -1083,19 +1155,17 @@ mod tests {
             "an unseen send is reported once"
         );
         let mut late = work.clone();
-        assert!(matches!(
+        assert!(
             transition(
                 &mut late,
                 Signal::TurnStarted {
                     turn_id: "tu".into(),
                     epoch: 1
                 }
-            ),
-            Some(EventBody::WorkProgress {
-                phase: WorkPhase::Started,
-                ..
-            })
-        ));
+            )
+            .is_none()
+        );
+        assert_eq!(late.last_thread_id.as_deref(), Some("th"));
         assert!(matches!(
             transition(
                 &mut late,
@@ -1111,16 +1181,16 @@ mod tests {
                 ..
             })
         ));
-        assert!(matches!(
+        assert!(
             transition(
                 &mut work,
                 Signal::Probed(Probe::Running {
                     turn_id: "tu".into(),
                     epoch: 2
                 })
-            ),
-            Some(EventBody::WorkProgress { .. })
-        ));
+            )
+            .is_none()
+        );
         assert_eq!(work.state.handle().map(|handle| handle.epoch), Some(2));
 
         let mut refused = work.clone();
