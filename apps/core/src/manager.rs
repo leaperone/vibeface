@@ -128,6 +128,11 @@ pub enum Sdk {
         socket: PathBuf,
         launch: Option<Arc<std::sync::Mutex<crate::runtime::codex_server::CodexLease>>>,
     },
+    /// Default Codex mode: each turn spawns a one-shot `codex exec --json` process.
+    CodexExec {
+        bin: PathBuf,
+        exec: Arc<crate::runtime::codex_exec::CodexExec>,
+    },
     /// Each turn is one `claude -p` process; `processes` records its group.
     Claude {
         bin: PathBuf,
@@ -158,7 +163,7 @@ impl Sdk {
     pub fn provider(&self) -> crate::providers::Provider {
         match self {
             Sdk::Cursor { .. } => crate::providers::Provider::Cursor,
-            Sdk::Codex { .. } => crate::providers::Provider::Codex,
+            Sdk::Codex { .. } | Sdk::CodexExec { .. } => crate::providers::Provider::Codex,
             Sdk::Claude { .. } => crate::providers::Provider::Claude,
             Sdk::Pi { .. } => crate::providers::Provider::Pi,
             Sdk::Opencode { .. } => crate::providers::Provider::Opencode,
@@ -256,7 +261,10 @@ impl ManagerConfig {
                     _ => json!({"mode":"direct","socket":socket}),
                 }
             }
-            Sdk::Claude { bin, .. } | Sdk::Pi { bin, .. } | Sdk::Antigravity { bin, .. } => {
+            Sdk::CodexExec { bin, .. }
+            | Sdk::Claude { bin, .. }
+            | Sdk::Pi { bin, .. }
+            | Sdk::Antigravity { bin, .. } => {
                 json!({"bin":bin})
             }
             Sdk::Opencode { bin, .. } => json!({"bin":bin}),
@@ -469,6 +477,10 @@ where
                 lease.lock().expect("Codex lease").retain_until_read_back();
             }
             result
+        }
+        Sdk::CodexExec { bin, exec } => {
+            exec.run_bot(&context, bin, persist_session, cancel, progress)
+                .await
         }
         Sdk::Claude { bin, processes } => {
             crate::runtime::claude::run_bot(

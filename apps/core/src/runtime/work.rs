@@ -875,7 +875,7 @@ impl Runtime {
                 .await?
                 .is_some()
         };
-        if !existing_locally && !isolated && params.thread.is_some() {
+        if !existing_locally && !isolated && params.thread.is_some() && self.codex_uses_app_server() {
             let ready = self.ready(network, &args).await;
             if ready.agent.as_deref() == Some("codex") {
                 let node = self.clone();
@@ -998,7 +998,7 @@ impl Runtime {
         let WorkKind::Agent(provider) = spec.kind else {
             bail!("direct client work requires an execution agent");
         };
-        if !provider.on_app_server() {
+        if provider != Provider::Codex || !self.codex_uses_app_server() {
             let mut value = self
                 .start_tracked(network, spec, record, true, thread, args)
                 .await?

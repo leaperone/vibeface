@@ -464,7 +464,7 @@ impl Runtime {
                 owner: None,
                 local_store_root: None,
             },
-            Provider::Codex => Sdk::Codex {
+            Provider::Codex if self.codex_uses_app_server() => Sdk::Codex {
                 socket: self.codex.socket(),
                 launch: Some(std::sync::Arc::new(std::sync::Mutex::new(
                     self.codex
@@ -474,6 +474,10 @@ impl Runtime {
                         )
                         .map_err(|error| self.launch_lease_error(Provider::Codex, local, error))?,
                 ))),
+            },
+            Provider::Codex => Sdk::CodexExec {
+                bin: local.bin(Provider::Codex),
+                exec: self.codex_exec.clone(),
             },
             Provider::Claude => Sdk::Claude {
                 bin: local.bin(Provider::Claude),
@@ -561,8 +565,15 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn codex_uses_app_server(&self) -> bool {
+        matches!(
+            self.providers().codex_target(true),
+            crate::providers::CodexTarget::System(_)
+        )
+    }
+
     pub(crate) async fn manager_backend_ready(&self, provider: Provider) -> bool {
-        !provider.on_app_server() || self.codex.ready().await
+        provider != Provider::Codex || !self.codex_uses_app_server() || self.codex.ready().await
     }
 
     pub(crate) async fn provider_status(

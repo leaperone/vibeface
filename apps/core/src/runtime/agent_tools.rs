@@ -2505,7 +2505,7 @@ impl Runtime {
     ) -> vibeface_control::agent::Ready {
         let agent = self.ready_for(network, args).await;
         let thread_at = match (agent, args["thread"].as_str()) {
-            (Some(agent), Some(thread)) if agent.on_app_server() => {
+            (Some(Provider::Codex), Some(thread)) if self.codex_uses_app_server() => {
                 Some(self.codex.locate(thread).await)
             }
             _ => None,
@@ -2520,7 +2520,7 @@ impl Runtime {
     /// connection is up when that is Codex; `None` when none would, as `track_work` then says.
     async fn ready_for(&self, network: &str, args: &Value) -> Option<Provider> {
         let provider = self.executing(network, args).await.ok()?;
-        if provider.on_app_server() {
+        if provider == Provider::Codex && self.codex_uses_app_server() {
             self.codex.ready().await;
         }
         Some(provider)
