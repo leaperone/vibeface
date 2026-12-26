@@ -1189,10 +1189,8 @@ async fn mcp(State(app): State<App>, headers: HeaderMap, Json(input): Json<Value
         };
     }
     let result = match method {
-        "initialize" => {
-            json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"vibeface","version":env!("CARGO_PKG_VERSION")}})
-        }
-        "ping" => json!({}),
+        "initialize" => vibeface_control::mcp::initialize_result(env!("CARGO_PKG_VERSION")),
+        "ping" => vibeface_control::mcp::ping_result(),
         "tools/list" => {
             let tools: Vec<Value> = crate::providers::Provider::Cursor.tools_for(crate::scheduling::TriggerKind::Human)
                 .into_iter().filter(|_| access.work_id().is_none()).map(|(name,tool)| json!({"name":name,"description":tool.description,"inputSchema":tool.input_schema})).collect();
@@ -1686,7 +1684,8 @@ mod tests {
         let url = format!("{origin}/mcp");
         let result=async {
             let call=|input:Value|client.post(&url).bearer_auth("mcp-current-attempt").json(&input).send();
-            let initialize:Value=call(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})).await?.json().await?;
+            let initialize:Value=call(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":vibeface_control::mcp::PROTOCOL_VERSION}})).await?.json().await?;
+            assert_eq!(initialize["result"]["protocolVersion"], vibeface_control::mcp::PROTOCOL_VERSION);
             assert_eq!(initialize["result"]["capabilities"]["tools"]["listChanged"],false);
             let request=json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tool_call","arguments":{"tool":"create_bot","arguments":{"name":"Docs"},"call_ref":"one-intent"}}});
             let first:Value=call(request.clone()).await?.json().await?;

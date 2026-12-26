@@ -579,96 +579,27 @@ pub(super) async fn mcp_post(State(app): State<App>, headers: HeaderMap, body: B
     let request: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => {
-            return (
-                StatusCode::OK,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": "Parse error" }
-                })),
-            )
-                .into_response();
+            return (StatusCode::OK, Json(mcp::parse_error("Parse error"))).into_response();
         }
     };
-    let Some(obj) = request.as_object() else {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32600, "message": "Invalid Request" }
-            })),
-        )
-            .into_response();
+    let (id, method, params) = match mcp::classify_jsonrpc(&request) {
+        Err(error) => return (StatusCode::OK, Json(error)).into_response(),
+        Ok(mcp::JsonRpc::Notification) => return StatusCode::ACCEPTED.into_response(),
+        Ok(mcp::JsonRpc::Request { id, method, params }) => (id, method, params),
     };
-    let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
-    let method = obj.get("method").and_then(Value::as_str);
-    let raw_id = obj.get("id");
-    let valid_id = raw_id.is_none_or(|id| id.is_string() || id.is_number());
-    if !jsonrpc_ok || method.is_none() || !valid_id {
-        let reply_id = raw_id
-            .filter(|id| id.is_string() || id.is_number())
-            .cloned()
-            .unwrap_or(Value::Null);
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": reply_id,
-                "error": { "code": -32600, "message": "Invalid Request" }
-            })),
-        )
-            .into_response();
-    }
-    let method = method.unwrap_or_default();
-    if method.starts_with("notifications/") || raw_id.is_none() {
-        return StatusCode::ACCEPTED.into_response();
-    }
-    let id = raw_id.cloned().unwrap_or(Value::Null);
-    let params = &request["params"];
-    let response = match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": mcp::PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "vibeface",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }
-        }),
-        "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": mcp::http_tools_list_value(),
-        }),
+    let response = match method.as_str() {
+        "initialize" => mcp::rpc_result(id, mcp::initialize_result(env!("CARGO_PKG_VERSION"))),
+        "ping" => mcp::rpc_result(id, mcp::ping_result()),
+        "tools/list" => mcp::rpc_result(id, mcp::http_tools_list_value()),
         "tools/call" => {
-            let name = params["name"].as_str().unwrap_or_default();
-            let args = if params["arguments"].is_object() {
-                params["arguments"].clone()
-            } else {
-                json!({})
-            };
-            let result = match call_tool(&app, name, args).await {
+            let (name, args) = mcp::tool_call_args(&params);
+            let result = match call_tool(&app, &name, args).await {
                 Ok(value) => mcp::tool_result_ok(&value),
                 Err(error) => mcp::tool_result_err(crate::logging::scrub(&error.to_string())),
             };
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result,
-            })
+            mcp::rpc_result(id, result)
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        }),
+        _ => mcp::method_not_found(id, &method),
     };
     (StatusCode::OK, Json(response)).into_response()
 }
