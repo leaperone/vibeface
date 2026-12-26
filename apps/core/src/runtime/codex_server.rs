@@ -2192,7 +2192,12 @@ raise SystemExit(7)
             [("FIXTURE_OUT".into(), Some(out.display().to_string()))].into(),
         )?;
         local.switches.execution.insert(Provider::Codex);
-        let target = local.codex_target(false);
+        assert!(local.codex_target(false) == CodexTarget::Off);
+        let target = CodexTarget::Spawn(CodexLaunch {
+            bin: local.bin(Provider::Codex),
+            env: local.launch_env(Provider::Codex),
+            external_auth: local.codex_external_auth(),
+        });
         let (events, _events) = vibeface_bridge::codex::event_channel();
         let server = CodexServer::open(target.clone(), &LocalIdentity::generate(), &dir, events)?;
         server.start();
@@ -2267,9 +2272,17 @@ raise SystemExit(7)
         };
         local.switches.execution.insert(Provider::Codex);
         local.switches.codex_app_server.mode = AppServerMode::Spawn;
+        assert!(local.codex_target(false) == CodexTarget::Off);
+        let explicit_spawn = |local: &Local| {
+            CodexTarget::Spawn(CodexLaunch {
+                bin: local.bin(Provider::Codex),
+                env: local.launch_env(Provider::Codex),
+                external_auth: local.codex_external_auth(),
+            })
+        };
         let identity = LocalIdentity::generate();
         let (events, _events) = vibeface_bridge::codex::event_channel();
-        let server = CodexServer::open(local.codex_target(false), &identity, &dir, events)?;
+        let server = CodexServer::open(explicit_spawn(&local), &identity, &dir, events)?;
         server.start();
         let first = lines(&out, 1).await;
         let (pid, rest) = first[0].split_once(' ').unwrap();
@@ -2278,7 +2291,7 @@ raise SystemExit(7)
             "only Codex variables reach it"
         );
 
-        let expected = local.codex_target(false);
+        let expected = explicit_spawn(&local);
         let mut bot = server.lease("manager:capture-fixture".into(), &expected)?;
         server.inner.hold("work:fixture-work".into(), &expected)?;
 
@@ -2286,7 +2299,7 @@ raise SystemExit(7)
             Provider::Codex,
             BTreeMap::from([("CPA_API_KEY".into(), Some("fixture-replaced-key".into()))]),
         )?;
-        server.retarget(local.codex_target(false));
+        server.retarget(explicit_spawn(&local));
         bot.bind_turn("fixture-bot")?;
         assert!(bot.target() == &expected);
         assert_eq!(bot.client_id(), "fixture-bot");

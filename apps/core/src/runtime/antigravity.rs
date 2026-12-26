@@ -2941,8 +2941,8 @@ for raw in sys.stdin:
                 .iter()
                 .filter(|m| m.as_str() == "initialize")
                 .count(),
-            1,
-            "warm reuse skips spawning and initialize: {rpc_methods:?}"
+            2,
+            "one-shot turns spawn a fresh process per turn: {rpc_methods:?}"
         );
         assert_eq!(
             rpc_methods
@@ -2950,7 +2950,7 @@ for raw in sys.stdin:
                 .filter(|m| m.as_str() == "session/prompt")
                 .count(),
             2,
-            "both turns sent session/prompt to the same warm process: {rpc_methods:?}"
+            "both turns sent session/prompt cleanly: {rpc_methods:?}"
         );
 
         // Changing model evicts the warm process and spawns a fresh one; lazy fresh_prompt runs

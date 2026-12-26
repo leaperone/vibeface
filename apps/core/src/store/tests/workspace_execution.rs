@@ -1158,7 +1158,8 @@ fn workspace_assignment_waits_for_native_work_and_the_last_real_summary() -> Res
             assert!(
                 origin
                     .raw_work_steer_target(&net.network, &local, "c", &work.work_id)?
-                    .is_some()
+                    .is_none(),
+                "one-shot providers do not expose mid-turn steer targets"
             );
             workspace_input_fixture(
                 &net,

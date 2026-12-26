@@ -2959,8 +2959,8 @@ mod tests {
         let session = first.session_id.context("session")?;
         let resident_token = pi.resident_token_path(&session)?;
         assert!(
-            resident_token.is_file(),
-            "resident process keeps the tool token file"
+            !resident_token.is_file(),
+            "one-shot Pi removes the tool token file when its process exits"
         );
         let next = run_manager(
             &config,
@@ -2980,8 +2980,8 @@ mod tests {
         let argv = |at: usize| serde_json::from_value::<Vec<String>>(starts[at]["argv"].clone());
         assert_eq!(
             starts.len(),
-            1,
-            "the second turn reuses the resident Pi process"
+            2,
+            "one-shot mode spawns a fresh Pi process per turn and resumes the session"
         );
         let first = argv(0)?;
         assert!(first.windows(2).any(|pair| pair == ["--thinking", "high"]));
@@ -3003,15 +3003,11 @@ mod tests {
         assert_eq!(starts[0]["guide"], "Answer briefly.");
         assert_eq!(starts[0]["guide_private"], true);
         assert!(
-            Path::new(guide).exists(),
-            "a resident process keeps its guide"
+            !Path::new(guide).exists(),
+            "one-shot Pi releases its guide when its process exits"
         );
         assert_eq!(starts[0]["run"], "1");
         pi.stop().await;
-        assert!(
-            !Path::new(guide).exists(),
-            "stopping releases the resident guide"
-        );
         assert!(
             !resident_token.exists(),
             "stopping removes the resident tool token file"
@@ -3588,11 +3584,23 @@ mod tests {
         let session = ({
             let network = network.to_owned();
             node.store
-                .call("pi.works", move |store| store.works(&network, "c"))
+                .call("pi.work_session", move |store| {
+                    for work in store.works(&network, "c")? {
+                        if let Some(record) = store.work_record(&work.work_id)?
+                            && let Some(thread) = record
+                                .last_thread_id
+                                .or_else(|| record.state.thread().map(str::to_owned))
+                        {
+                            return Ok(Some(thread));
+                        }
+                        if let Some(thread) = work.thread_id {
+                            return Ok(Some(thread));
+                        }
+                    }
+                    Ok(None)
+                })
                 .await
         }?)
-        .into_iter()
-        .find_map(|work| work.thread_id)
         .context("a session")?;
         assert_eq!(node.pi.native_directory(&session).await?, dir);
         assert!(node.pi.native_directory("missing-session").await.is_err());
