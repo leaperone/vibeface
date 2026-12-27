@@ -1453,8 +1453,8 @@ function useWorkspaceState(platform: Platform, connection: ReadyConnection, open
     const queueBot = queueBotId ? bots.find((bot) => bot.bot_id === queueBotId) : undefined
     const queueConversationId = options?.conversation_id ?? queueBot?.conversation_id ?? (!options?.target ? selectedForQueue?.conversation_id : undefined)
     const queueTargetMatches = Boolean(queueBot && (!options?.conversation_id || queueBot.conversation_id === options.conversation_id))
-    const queueMain = Boolean(queueBotId && queueTargetMatches && queueConversationId && !files.length && !sent.length && canQueueLocalMainMessages)
     const intent = options?.intent ?? 'continue'
+    const queueMain = Boolean(options && intent !== 'new_task' && queueBotId && queueTargetMatches && queueConversationId && !files.length && !sent.length && canQueueLocalMainMessages)
     if (!canSaveMessages && !queueMain || !alive.current) {
       await outbox.all(); ledgerGuard()
       throw new Error(writeState.state === 'writable' ? '先读取已授权的工作区，再保存输入。' : writeNotices[writeState.state])
