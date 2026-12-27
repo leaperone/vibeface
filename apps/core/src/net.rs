@@ -37,6 +37,7 @@ pub fn http_origin(value: &str) -> Result<reqwest::Url> {
     );
     Ok(url)
 }
+pub mod gateway;
 mod lan;
 pub mod mesh;
 pub mod relay;
@@ -122,8 +123,34 @@ pub struct NetworkConfig {
     /// Device IDs the relay refuses.
     #[serde(default)]
     pub relay_blocked: Vec<String>,
+    /// Outbound gateway URL for persistent NAT-friendly attach (`Some("")` disables; `None` uses
+    /// the official public gateway when the public mesh is enabled and this Node is not itself a
+    /// public forwarding gateway).
+    #[serde(default)]
+    pub gateway: Option<String>,
     #[serde(default)]
     pub mesh: mesh::MeshConfig,
+}
+
+impl NetworkConfig {
+    /// Returns the effective outbound gateway origin, or `None` when disabled.
+    pub fn effective_gateway(&self, forwarding_any: bool) -> Option<String> {
+        match self.gateway.as_deref() {
+            Some(url) => {
+                let trimmed = url.trim().trim_end_matches('/');
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            None if self.mesh.enabled
+                && self.mesh.network == mesh::DEFAULT_NETWORK
+                && !forwarding_any =>
+            {
+                mesh::default_gateway()
+                    .ok()
+                    .map(|url| url.trim_end_matches('/').to_owned())
+            }
+            None => None,
+        }
+    }
 }
 
 /// A relay this Node uses, with the token it requires of devices outside its personal network.
@@ -542,6 +569,18 @@ impl NetworkConfig {
         }
         if let Some(url) = &self.relay_url {
             relay_url(url)?;
+        }
+        if let Some(url) = self
+            .gateway
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            let parsed = http_origin(url).context("network.gateway must be an HTTP(S) origin")?;
+            ensure!(
+                parsed.scheme() == "https" || self.mesh.allow_private,
+                "network.gateway must use HTTPS unless network.mesh.allow_private is true"
+            );
         }
         ensure!(
             self.relay_listen.is_some()

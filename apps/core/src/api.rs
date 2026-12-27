@@ -1,5 +1,5 @@
 use crate::{identity::local::BootstrapCapability, runtime::Runtime};
-mod mcp;
+pub(crate) mod mcp;
 mod static_assets;
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -133,7 +133,7 @@ impl DecisionLimit {
 }
 
 #[derive(Clone)]
-struct Site {
+pub(crate) struct Site {
     origin: String,
     authority: String,
     secure: bool,
@@ -141,7 +141,7 @@ struct Site {
 }
 
 impl Site {
-    fn parse(public_url: &str) -> Result<Self> {
+    pub(crate) fn parse(public_url: &str) -> Result<Self> {
         let url = reqwest::Url::parse(public_url).context("invalid public_url")?;
         ensure!(
             matches!(url.scheme(), "http" | "https"),
@@ -561,7 +561,7 @@ fn tool_router(node: Arc<Runtime>, site: Site) -> Router {
 }
 
 #[cfg(test)]
-fn browser_router(node: Arc<Runtime>, sites: Vec<Site>, local: bool) -> Router {
+pub(crate) fn browser_router(node: Arc<Runtime>, sites: Vec<Site>, local: bool) -> Router {
     browser_router_with_assets(node, sites, local, None)
 }
 
@@ -585,6 +585,7 @@ fn browser_router_with_assets(
             .fallback(frontend)
             .route("/api/local/setup", post(local_setup))
             .route("/api/client", get(client_gateway))
+            .route("/api/gateway/attach", get(gateway_attach))
             .route("/api/decision", post(decision))
             .route(
                 "/.well-known/oauth-protected-resource",
@@ -1318,6 +1319,35 @@ async fn decision(
             } else {
                 ApiError::bad(text)
             }
+        })
+}
+
+async fn gateway_attach(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    websocket: WebSocketUpgrade,
+) -> Response {
+    if !app.node.config.forwarding.any {
+        return (
+            StatusCode::FORBIDDEN,
+            "this Node does not accept outbound gateway attaches",
+        )
+            .into_response();
+    }
+    let ip = client_ip(
+        peer.ip(),
+        &headers,
+        &app.node.config.forwarding.trusted_proxies,
+    );
+    let node = app.node.clone();
+    websocket
+        .max_message_size(crate::net::gateway::MAX_FRAME_BYTES + 16)
+        .max_frame_size(crate::net::gateway::MAX_FRAME_BYTES + 16)
+        .on_upgrade(move |socket| async move {
+            node.gateway_hub
+                .serve_attach(node.clone(), socket, ip)
+                .await;
         })
 }
 

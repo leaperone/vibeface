@@ -502,6 +502,16 @@ impl Runtime {
         let node = self.clone();
         self.background_tasks
             .spawn(async move { node.network_loop().await })?;
+        if let Some(gateway_url) = self
+            .config
+            .network
+            .effective_gateway(self.config.forwarding.any)
+        {
+            let client = self.gateway_client.clone();
+            let node = self.clone();
+            self.background_tasks
+                .spawn(async move { client.run_loop(node, gateway_url).await })?;
+        }
         Ok(())
     }
 
@@ -807,6 +817,103 @@ impl Runtime {
         }
     }
 
+    /// Handles one decrypted Noise peer request (`SYNC` or `RPC`) relayed through an attached
+    /// gateway, applying the same membership and authorization checks as direct QUIC streams.
+    pub(crate) async fn handle_gateway_peer_request(
+        self: &Arc<Self>,
+        alpn: &'static [u8],
+        remote: &str,
+        request: &Value,
+    ) -> Result<Value> {
+        let network = match self.member_node(remote).await {
+            Ok(network) => network,
+            Err(_) if alpn == net::SYNC && self.removed_here(remote).await => {
+                let network = self.membership_state().await?.genesis.network_id;
+                ensure!(
+                    request["network_id"].as_str() == Some(network.as_str()),
+                    "wrong personal network"
+                );
+                ensure!(
+                    matches!(request["type"].as_str(), Some("hello" | "membership")),
+                    "removed Nodes only exchange membership"
+                );
+                let known = if request["type"] == "membership" {
+                    let incoming: NetworkState = serde_json::from_value(request["state"].clone())
+                        .context("invalid membership")?;
+                    let known = incoming.project().ok().map(|_| incoming.clone());
+                    let local = self.membership_state().await?;
+                    let state = NetworkState {
+                        events: incoming.events,
+                        ..local
+                    };
+                    if let Err(error) = self.install_membership(state).await {
+                        tracing::debug!(%error, "ignored a removed Node's history");
+                    }
+                    known
+                } else {
+                    None
+                };
+                let state = self.membership_state().await?;
+                let state = if state.project()?.node(remote).is_ok() {
+                    state
+                } else {
+                    state.removal_state(remote, known.as_ref())?
+                };
+                ensure!(
+                    serde_json::to_vec(&state)?.len() <= REMOVED_SYNC_BYTES,
+                    "removal evidence exceeds the recovery sync limit"
+                );
+                return Ok(json!({"type":"revoked","network_id":network,"state":state}));
+            }
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            request["network_id"].as_str() == Some(network.as_str()),
+            "wrong personal network"
+        );
+        {
+            let arg0 = network.clone();
+            let arg1 = remote.to_owned();
+            self.store
+                .call("peers.authorize_node", move |store| {
+                    store.authorize_node(&arg0, &arg1)
+                })
+                .await
+        }?;
+        if alpn == net::SYNC {
+            self.handle_sync(&network, remote, request).await
+        } else {
+            self.handle_rpc(&network, remote, request).await
+        }
+    }
+
+    async fn peer_transport_request(
+        &self,
+        target: &str,
+        alpn: &'static [u8],
+        request: &Value,
+        timeout: Duration,
+        after_send: fn(anyhow::Error) -> anyhow::Error,
+    ) -> Result<(Value, Option<Connection>)> {
+        let net = self.net()?;
+        let direct = matches!(net.link(target).0, Some(crate::net::PathKind::Direct));
+        if !direct && self.gateway_client.is_connected() {
+            let (result, sent) = self
+                .gateway_client
+                .peer_request(&self.identity, target, alpn, request, timeout)
+                .await;
+            match result {
+                Ok(value) => return Ok((value, None)),
+                Err(error) if sent => return Err(after_send(error)),
+                Err(_) => {}
+            }
+        }
+        let (value, conn) = net
+            .request_with_connection(target, alpn, request, timeout, after_send)
+            .await?;
+        Ok((value, Some(conn)))
+    }
+
     /// A request to another member Node over `vibeface/rpc/1`.
     pub(super) async fn peer_request(
         &self,
@@ -826,18 +933,18 @@ impl Runtime {
         after_send: fn(anyhow::Error) -> anyhow::Error,
     ) -> Result<Value> {
         let (answer, _) = self
-            .peer_request_with_connection(network, target, payload, after_send)
+            .peer_request_with_link(network, target, payload, after_send)
             .await?;
         Ok(answer)
     }
 
-    pub(super) async fn peer_request_with_connection(
+    pub(super) async fn peer_request_with_link(
         &self,
         network: &str,
         target: &str,
         mut payload: Value,
         after_send: fn(anyhow::Error) -> anyhow::Error,
-    ) -> Result<(Value, Connection)> {
+    ) -> Result<(Value, Option<(crate::net::SelectedPath, u32)>)> {
         let local = self.identity.device_id()?;
         ensure!(
             target != local,
@@ -857,9 +964,11 @@ impl Runtime {
                 .await?
         }
         payload["network_id"] = json!(network);
-        self.net()?
-            .request_with_connection(target, net::RPC, &payload, PEER_TIMEOUT, after_send)
-            .await
+        let (answer, conn) = self
+            .peer_transport_request(target, net::RPC, &payload, PEER_TIMEOUT, after_send)
+            .await?;
+        let link = conn.as_ref().and_then(crate::net::selected_link);
+        Ok((answer, link))
     }
 
     async fn handle_rpc(
@@ -1036,14 +1145,14 @@ impl Runtime {
         from_seq: u64,
         limit: usize,
     ) -> Result<Vec<SignedEvent>> {
-        let reply = self
-            .net()?
-            .request(
+        let (reply, _) = self
+            .peer_transport_request(
                 peer,
                 net::SYNC,
                 &json!({"type":"pull","network_id":network,"author":author,
                     "from_seq":from_seq,"limit":limit}),
                 PEER_TIMEOUT,
+                std::convert::identity,
             )
             .await?;
         Ok(serde_json::from_value(reply["events"].clone())?)
@@ -1157,7 +1266,7 @@ impl Runtime {
     }
 
     /// Asks the sync loop to run with `peer` now, or again right after a run in progress.
-    pub(super) fn wake_sync(&self, peer: &str) {
+    pub(crate) fn wake_sync(&self, peer: &str) {
         let mut peers = self.sync_peers.lock().expect("sync peers");
         let entry = peers.entry(peer.to_owned()).or_default();
         entry.due = Some(Instant::now());
@@ -1363,7 +1472,17 @@ impl Runtime {
     ) -> Result<bool> {
         let net = self.net()?.clone();
         let ours = self.hello(network).await?;
-        let theirs = match net.request(peer, net::SYNC, &ours, PROBE_TIMEOUT).await {
+        let theirs = match self
+            .peer_transport_request(
+                peer,
+                net::SYNC,
+                &ours,
+                PROBE_TIMEOUT,
+                std::convert::identity,
+            )
+            .await
+            .map(|(v, _)| v)
+        {
             Ok(reply) => reply,
             Err(error) => {
                 if self
@@ -1374,12 +1493,13 @@ impl Runtime {
                     // A private removal proof may be unavailable. A currently authorized peer
                     // can still receive our signed history and learn a late veto.
                     let state = self.sync_membership(network, peer).await?;
-                    let reply = net
-                        .request(
+                    let (reply, _) = self
+                        .peer_transport_request(
                             peer,
                             net::SYNC,
                             &json!({"type":"membership","network_id":network,"state":state}),
                             PEER_TIMEOUT,
+                            std::convert::identity,
                         )
                         .await?;
                     let incoming: NetworkState = serde_json::from_value(reply["state"].clone())
@@ -1402,11 +1522,12 @@ impl Runtime {
                 // Still a member here: a late veto may have put back a directory the peer has
                 // not seen, so it gets this history to roll back too.
                 let state = self.sync_membership(network, peer).await?;
-                net.request(
+                self.peer_transport_request(
                     peer,
                     net::SYNC,
                     &json!({"type":"membership","network_id":network,"state":state}),
                     PEER_TIMEOUT,
+                    std::convert::identity,
                 )
                 .await?;
                 // The peer decided how to serve this connection when it took it; the next
@@ -1421,12 +1542,13 @@ impl Runtime {
         );
         if theirs["membership"] != ours["membership"] {
             let state = self.sync_membership(network, peer).await?;
-            let reply = net
-                .request(
+            let (reply, _) = self
+                .peer_transport_request(
                     peer,
                     net::SYNC,
                     &json!({"type":"membership","network_id":network,"state":state}),
                     PEER_TIMEOUT,
+                    std::convert::identity,
                 )
                 .await?;
             let incoming: NetworkState = serde_json::from_value(reply["state"].clone())?;
@@ -1542,13 +1664,13 @@ impl Runtime {
             .get(peer)
             .and_then(|state| state.fork_after.clone());
         for _ in 0..MAX_FORK_PAGES {
-            let reply = self
-                .net()?
-                .request(
+            let (reply, _) = self
+                .peer_transport_request(
                     peer,
                     net::SYNC,
                     &json!({"type":"forks","network_id":network,"after":after}),
                     PEER_TIMEOUT,
+                    std::convert::identity,
                 )
                 .await?;
             let events: Vec<SignedEvent> = serde_json::from_value(reply["events"].clone())?;
@@ -2137,7 +2259,6 @@ impl Runtime {
                 continue;
             }
             announced = seq;
-            let Ok(net) = self.net() else { continue };
             let have = json!({"type":"have","network_id":view.network_id,"author":local,"seq":seq,
                 "hash":hash,"boot":self.boot});
             for member in view.members.iter().filter(|member| {
@@ -2145,11 +2266,17 @@ impl Runtime {
                     && member.device_id != local
                     && view.cutoff(&member.device_id).is_none()
             }) {
-                let (net, peer, have) = (net.clone(), member.device_id.clone(), have.clone());
+                let (node, peer, have) = (self.clone(), member.device_id.clone(), have.clone());
                 let tracked_peer = peer.clone();
                 if let Err(error) = self.background_tasks.spawn(async move {
-                    if let Err(error) = net
-                        .request(&peer, net::SYNC, &have, Duration::from_secs(10))
+                    if let Err(error) = node
+                        .peer_transport_request(
+                            &peer,
+                            net::SYNC,
+                            &have,
+                            Duration::from_secs(10),
+                            std::convert::identity,
+                        )
                         .await
                     {
                         tracing::debug!(%peer, %error, "have notice not delivered; Hello covers it");
@@ -2162,7 +2289,7 @@ impl Runtime {
     }
 
     /// Other member Nodes this one can ask right now.
-    pub(super) async fn member_peers(&self) -> Result<(String, Vec<String>)> {
+    pub(crate) async fn member_peers(&self) -> Result<(String, Vec<String>)> {
         let view = self.membership_state().await?.project()?;
         let local = self.identity.device_id()?;
         let peers = view
@@ -2444,13 +2571,13 @@ impl Runtime {
             .store
             .call("peers.address_book", move |store| store.address_book())
             .await?;
-        let reply = self
-            .net()?
-            .request(
+        let (reply, _) = self
+            .peer_transport_request(
                 peer,
                 net::RPC,
                 &AddressExchange { records }.into_request(network)?,
                 PEER_TIMEOUT,
+                std::convert::identity,
             )
             .await?;
         let exchange = AddressExchange::decode(&reply)?;

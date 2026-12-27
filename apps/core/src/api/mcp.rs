@@ -522,11 +522,7 @@ pub(super) async fn oauth_authorize_post(
             "code_challenge_method": code_challenge_method,
             "scope": form.get("scope").cloned().filter(|s| !s.is_empty()),
         });
-        let reply = app
-            .node
-            .net()
-            .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "node network unavailable".into()))?
-            .request(target, net::MCP, &forward_req, MCP_FORWARD_OAUTH_TIMEOUT)
+        let reply = forward_mcp_rpc(&app.node, target, &forward_req, MCP_FORWARD_OAUTH_TIMEOUT)
             .await
             .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "target node is unreachable".into()))?;
         match reply["status"].as_u64() {
@@ -817,16 +813,7 @@ async fn handle_oauth_token_request(
             "target node is not allowed for this gateway",
         );
     }
-    let Ok(network) = node.net() else {
-        return err(
-            StatusCode::BAD_GATEWAY,
-            "temporarily_unavailable",
-            "node network unavailable",
-        );
-    };
-    let Ok(reply) = network
-        .request(target, net::MCP, &forward_req, MCP_FORWARD_OAUTH_TIMEOUT)
-        .await
+    let Ok(reply) = forward_mcp_rpc(node, target, &forward_req, MCP_FORWARD_OAUTH_TIMEOUT).await
     else {
         return err(
             StatusCode::BAD_GATEWAY,
@@ -930,21 +917,12 @@ pub(super) async fn mcp_post(State(app): State<App>, headers: HeaderMap, body: B
             None => status.into_response(),
         };
     }
-    let Ok(network) = app.node.net() else {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"error": "target node is unreachable"})),
-        )
-            .into_response();
-    };
     let forward_req = json!({
         "op": "mcp_post",
         "token": token,
         "request": request,
     });
-    let Ok(reply) = network
-        .request(target, net::MCP, &forward_req, MCP_FORWARD_RPC_TIMEOUT)
-        .await
+    let Ok(reply) = forward_mcp_rpc(&app.node, target, &forward_req, MCP_FORWARD_RPC_TIMEOUT).await
     else {
         return (
             StatusCode::BAD_GATEWAY,
@@ -1080,7 +1058,24 @@ impl Runtime {
     }
 }
 
-async fn handle_forwarded_mcp_request(
+async fn forward_mcp_rpc(
+    node: &Runtime,
+    target: &str,
+    request: &Value,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    if node.gateway_hub.is_attached(target) {
+        let (result, sent) = node.gateway_hub.forward_mcp(target, request, timeout).await;
+        if result.is_ok() || sent {
+            return result;
+        }
+    }
+    node.net()?
+        .request(target, net::MCP, request, timeout)
+        .await
+}
+
+pub(crate) async fn handle_forwarded_mcp_request(
     node: &Arc<Runtime>,
     request: Value,
 ) -> anyhow::Result<Value> {
