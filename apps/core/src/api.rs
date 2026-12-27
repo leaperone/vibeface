@@ -64,10 +64,15 @@ impl App {
             node,
             sites,
             decisions: Arc::new(DecisionLimit::default()),
-            oauth: Arc::new(DecisionLimit::with_rate(OAUTH_REQUESTS_PER_MINUTE)),
+            oauth: Arc::new(DecisionLimit::with_limits(
+                MAX_DECISIONS,
+                OAUTH_REQUESTS_PER_MINUTE,
+                "too many oauth requests",
+            )),
             mcp: Arc::new(DecisionLimit::with_limits(
                 MAX_MCP_ACTIVE,
                 MCP_REQUESTS_PER_MINUTE,
+                "too many mcp requests",
             )),
             addresses: None,
             assets,
@@ -81,36 +86,33 @@ struct DecisionLimit {
     active: Arc<tokio::sync::Semaphore>,
     sources: Mutex<HashMap<IpAddr, (i64, u32)>>,
     per_minute: u32,
+    message: &'static str,
 }
 
 impl Default for DecisionLimit {
     fn default() -> Self {
-        Self::with_rate(DECISIONS_PER_MINUTE)
+        Self::with_limits(
+            MAX_DECISIONS,
+            DECISIONS_PER_MINUTE,
+            "too many decision requests",
+        )
     }
 }
 
 impl DecisionLimit {
-    fn with_rate(per_minute: u32) -> Self {
-        Self::with_limits(MAX_DECISIONS, per_minute)
-    }
-
-    fn with_limits(max_active: usize, per_minute: u32) -> Self {
+    fn with_limits(max_active: usize, per_minute: u32, message: &'static str) -> Self {
         Self {
             active: Arc::new(tokio::sync::Semaphore::new(max_active)),
             sources: Mutex::new(HashMap::new()),
             per_minute,
+            message,
         }
     }
 
     fn enter(&self, source: IpAddr, now_ms: i64) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
         // Per client address as the relay and `listen` count them: an IPv6 /56, not each host.
         let source = crate::net::client_address(source);
-        let denied = || {
-            ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many decision requests".into(),
-            )
-        };
+        let denied = || ApiError(StatusCode::TOO_MANY_REQUESTS, self.message.into());
         let permit = self
             .active
             .clone()

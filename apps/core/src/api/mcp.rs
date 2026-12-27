@@ -29,6 +29,8 @@ use vibeface_control::mcp;
 const CSRF_COOKIE: &str = "vibeface_mcp_csrf";
 const MCP_FORWARD_OAUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const MCP_FORWARD_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+const MCP_FORWARD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_FORWARD_MAX_FRAME: usize = super::MAX_BODY_BYTES + 4096;
 
 fn request_origin(app: &App, headers: &HeaderMap) -> String {
     if let Some(host) = one_header(headers, header::HOST.as_str())
@@ -460,13 +462,13 @@ pub(super) async fn oauth_authorize_post(
                 })?
                 .to_owned(),
             Some(401) => {
-                let message = reply["error"]
+                let message = reply["message"]
                     .as_str()
                     .unwrap_or("valid single-use operator approval code required (run: vibeface mcp approve-code)");
                 return Err(ApiError(StatusCode::UNAUTHORIZED, message.into()));
             }
             Some(400) => {
-                let message = reply["error"].as_str().unwrap_or("authorization failed");
+                let message = reply["message"].as_str().unwrap_or("authorization failed");
                 return Err(ApiError::bad(message));
             }
             _ => {
@@ -985,10 +987,11 @@ impl Runtime {
             peer.slots.clone(),
             MCP_FORWARD_RPC_TIMEOUT,
         );
-        net::serve_streams_within(
+        net::serve_streams_within_read_timeout(
             connection,
             Some(limit),
-            super::MAX_BODY_BYTES,
+            Some(MCP_FORWARD_READ_TIMEOUT),
+            MCP_FORWARD_MAX_FRAME,
             move |request: Value| {
                 let node = self.clone();
                 async move { handle_forwarded_mcp_request(&node, request).await }
@@ -1012,7 +1015,7 @@ async fn handle_forwarded_mcp_request(
             {
                 return Ok(json!({
                     "status": 401,
-                    "error": "valid single-use operator approval code required (run: vibeface mcp approve-code)"
+                    "message": "valid single-use operator approval code required (run: vibeface mcp approve-code)"
                 }));
             }
             let client_id = request["client_id"].as_str().unwrap_or_default();
@@ -1020,7 +1023,9 @@ async fn handle_forwarded_mcp_request(
             let redirect_uris: Vec<String> =
                 match serde_json::from_value(request["redirect_uris"].clone()) {
                     Ok(uris) => uris,
-                    Err(_) => return Ok(json!({"status": 400, "error": "invalid redirect_uris"})),
+                    Err(_) => {
+                        return Ok(json!({"status": 400, "message": "invalid redirect_uris"}));
+                    }
                 };
             let redirect_uri = request["redirect_uri"].as_str().unwrap_or_default();
             let code_challenge = request["code_challenge"].as_str().unwrap_or_default();
@@ -1030,13 +1035,13 @@ async fn handle_forwarded_mcp_request(
             if code_challenge_method != "S256" || code_challenge.trim().is_empty() {
                 return Ok(json!({
                     "status": 400,
-                    "error": "PKCE code_challenge with S256 is required"
+                    "message": "PKCE code_challenge with S256 is required"
                 }));
             }
             if !redirect_uris.iter().any(|u| u == redirect_uri) {
                 return Ok(json!({
                     "status": 400,
-                    "error": "redirect_uri is not registered for this client"
+                    "message": "redirect_uri is not registered for this client"
                 }));
             }
             let client = match node
@@ -1045,7 +1050,7 @@ async fn handle_forwarded_mcp_request(
             {
                 Ok(client) => client,
                 Err(error) => {
-                    return Ok(json!({"status": 400, "error": error.to_string()}));
+                    return Ok(json!({"status": 400, "message": error.to_string()}));
                 }
             };
             let scope = request["scope"]
@@ -1095,7 +1100,7 @@ async fn handle_forwarded_mcp_request(
                 None => json!({"status": status.as_u16()}),
             })
         }
-        _ => Ok(json!({"status": 400, "error": "unsupported forwarded MCP operation"})),
+        _ => Ok(json!({"status": 400, "message": "unsupported forwarded MCP operation"})),
     }
 }
 
@@ -2019,6 +2024,10 @@ mod tests {
             token_device_id_for(&format!("vfm_{device}_zz"), &["vfm"]),
             None
         );
+        assert_eq!(
+            token_device_id_for(&format!("vfm_{device}_{}", "a".repeat(129)), &["vfm"]),
+            None
+        );
         Ok(())
     }
 
@@ -2150,19 +2159,97 @@ mod tests {
             let approval_code = approval["approval_code"].as_str().unwrap();
             assert!(approval_code.starts_with(&format!("vfap_{p_device}_")));
 
-            let approved = client
+            // Wrong approval code targeting personal node returns 401 (not 502).
+            let bad_approval_res = client
                 .post(format!("{g_origin}/oauth/authorize"))
                 .header(header::HOST, "vibeface.dev")
                 .header(header::ORIGIN, "https://vibeface.dev")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .header(header::COOKIE, &csrf_cookie)
                 .body(format!(
-                    "client_id={client_id}&redirect_uri={}&response_type=code&code_challenge={challenge}&code_challenge_method=S256&csrf={csrf}&approval_code={approval_code}&state=gwstate&decision=approve",
+                    "client_id={client_id}&redirect_uri={}&response_type=code&code_challenge={challenge}&code_challenge_method=S256&csrf={csrf}&approval_code=vfap_{p_device}_{}&state=gwstate&decision=approve",
+                    redirect_uri.replace(':', "%3A").replace('/', "%2F"),
+                    "0".repeat(32),
+                ))
+                .send()
+                .await?;
+            assert_eq!(bad_approval_res.status(), StatusCode::UNAUTHORIZED);
+
+            // Re-fetch CSRF cookie after failed attempt.
+            let auth_get_ok = client
+                .get(format!("{g_origin}/oauth/authorize"))
+                .header(header::HOST, "vibeface.dev")
+                .query(&[
+                    ("client_id", client_id.as_str()),
+                    ("redirect_uri", redirect_uri),
+                    ("response_type", "code"),
+                    ("code_challenge", challenge.as_str()),
+                    ("code_challenge_method", "S256"),
+                    ("state", "gwstate"),
+                ])
+                .send()
+                .await?;
+            let csrf_cookie_ok = auth_get_ok
+                .headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()?
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let csrf_ok = csrf_cookie_ok.split_once('=').unwrap().1.to_owned();
+
+            let approved = client
+                .post(format!("{g_origin}/oauth/authorize"))
+                .header(header::HOST, "vibeface.dev")
+                .header(header::ORIGIN, "https://vibeface.dev")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &csrf_cookie_ok)
+                .body(format!(
+                    "client_id={client_id}&redirect_uri={}&response_type=code&code_challenge={challenge}&code_challenge_method=S256&csrf={csrf_ok}&approval_code={approval_code}&state=gwstate&decision=approve",
                     redirect_uri.replace(':', "%3A").replace('/', "%2F"),
                 ))
                 .send()
                 .await?;
             assert_eq!(approved.status(), StatusCode::SEE_OTHER);
+
+            // Reusing the consumed approval code returns 401 (not 502).
+            let auth_get_replay = client
+                .get(format!("{g_origin}/oauth/authorize"))
+                .header(header::HOST, "vibeface.dev")
+                .query(&[
+                    ("client_id", client_id.as_str()),
+                    ("redirect_uri", redirect_uri),
+                    ("response_type", "code"),
+                    ("code_challenge", challenge.as_str()),
+                    ("code_challenge_method", "S256"),
+                ])
+                .send()
+                .await?;
+            let csrf_cookie_replay = auth_get_replay
+                .headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()?
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let csrf_replay = csrf_cookie_replay.split_once('=').unwrap().1.to_owned();
+            let replayed = client
+                .post(format!("{g_origin}/oauth/authorize"))
+                .header(header::HOST, "vibeface.dev")
+                .header(header::ORIGIN, "https://vibeface.dev")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &csrf_cookie_replay)
+                .body(format!(
+                    "client_id={client_id}&redirect_uri={}&response_type=code&code_challenge={challenge}&code_challenge_method=S256&csrf={csrf_replay}&approval_code={approval_code}&decision=approve",
+                    redirect_uri.replace(':', "%3A").replace('/', "%2F"),
+                ))
+                .send()
+                .await?;
+            assert_eq!(replayed.status(), StatusCode::UNAUTHORIZED);
             let location = approved.headers().get(header::LOCATION).unwrap().to_str()?;
             let code = reqwest::Url::parse(location)?
                 .query_pairs()

@@ -1702,6 +1702,22 @@ pub async fn serve_streams_within<T, F, Fut>(
     F: Fn(T) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = Result<Value>> + Send,
 {
+    serve_streams_within_read_timeout(connection, limit, None, max_request, handle).await
+}
+
+/// Like [`serve_streams_within`], but bounds reading the request frame separately so an
+/// unauthenticated slow sender cannot hold a slot for the full handler timeout.
+pub(crate) async fn serve_streams_within_read_timeout<T, F, Fut>(
+    connection: Connection,
+    limit: Option<StreamLimit>,
+    read_timeout: Option<Duration>,
+    max_request: usize,
+    handle: F,
+) where
+    T: serde::de::DeserializeOwned + Send + 'static,
+    F: Fn(T) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Result<Value>> + Send,
+{
     let mut replies = FuturesUnordered::new();
     loop {
         tokio::select! {
@@ -1721,7 +1737,14 @@ pub async fn serve_streams_within<T, F, Fut>(
                 replies.push(std::panic::AssertUnwindSafe(async move {
                     let _permit = permit;
                     let reply = async move {
-                    let response = match read_frame_within::<T>(&mut recv, max_request).await {
+                    let read = match read_timeout {
+                        Some(timeout) => match tokio::time::timeout(timeout, read_frame_within::<T>(&mut recv, max_request)).await {
+                            Ok(result) => result,
+                            Err(_) => return,
+                        },
+                        None => read_frame_within::<T>(&mut recv, max_request).await,
+                    };
+                    let response = match read {
                         Ok(Some(request)) => handle(request)
                             .await
                             .unwrap_or_else(|error| serde_json::json!({"error":format!("{error:#}")})),

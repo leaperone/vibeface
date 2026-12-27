@@ -422,8 +422,10 @@ MCP_PROXY_SELECTORS = {
 MCP_PROXY_UPSTREAM = 'https://node.vibeface.dev:4792'
 MCP_PROXY_DIRECTIVES = {
     'proxy_pass', 'proxy_http_version', 'proxy_set_header', 'proxy_ssl_server_name',
-    'proxy_ssl_name', 'proxy_buffering', 'proxy_intercept_errors', 'proxy_cache',
-    'proxy_read_timeout', 'proxy_connect_timeout', 'proxy_send_timeout', 'limit_req',
+    'proxy_ssl_name', 'proxy_ssl_verify', 'proxy_ssl_trusted_certificate',
+    'proxy_ssl_verify_depth', 'proxy_ssl_protocols', 'proxy_buffering',
+    'proxy_intercept_errors', 'proxy_cache', 'proxy_read_timeout',
+    'proxy_connect_timeout', 'proxy_send_timeout', 'limit_req', 'limit_conn',
 }
 
 
@@ -466,7 +468,7 @@ def transform_nginx(text, config):
             selector_key = tuple(words[1:])
             if config.get('role') == 'www' and selector_key in MCP_PROXY_SELECTORS:
                 children = node['children'] or []
-                require(bool(children) and all(n['words'][0] in MCP_PROXY_DIRECTIVES for n in children),
+                require(bool(children) and all(n['children'] is None and n['words'][0] in MCP_PROXY_DIRECTIVES for n in children),
                         'unsupported MCP proxy nginx directives')
                 upstreams = [n['words'][1:] for n in children if n['words'][0] == 'proxy_pass']
                 require(upstreams == [[MCP_PROXY_UPSTREAM]],
@@ -1001,20 +1003,25 @@ server {
                      'location ~ ^/(relay|ping|generate_204)$ { proxy_pass http://127.0.0.1:3340; }'):
         with TestCase().assertRaises(ValueError, msg='unknown static route accepted'):
             transform_nginx(nginx.replace('location / {', selector + '\n    location / {', 1), app)
+    mcp_common = (
+        'proxy_pass https://node.vibeface.dev:4792; proxy_http_version 1.1; '
+        'proxy_ssl_server_name on; proxy_ssl_name node.vibeface.dev; proxy_ssl_verify on; '
+        'proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt; '
+        'proxy_ssl_verify_depth 3; proxy_ssl_protocols TLSv1.2 TLSv1.3; '
+        'proxy_set_header Host vibeface.dev; proxy_set_header Connection ""; '
+        'proxy_buffering off; proxy_intercept_errors off; proxy_cache off;'
+    )
     mcp_proxy = (
-        'location = /mcp { proxy_pass https://node.vibeface.dev:4792; proxy_http_version 1.1; '
-        'proxy_ssl_server_name on; proxy_ssl_name node.vibeface.dev; proxy_set_header Host vibeface.dev; '
-        'proxy_set_header Connection ""; proxy_buffering off; proxy_read_timeout 120s; '
-        'proxy_intercept_errors off; proxy_cache off; }\n    '
-        'location ^~ /oauth/ { proxy_pass https://node.vibeface.dev:4792; }\n    '
-        'location = /.well-known/oauth-protected-resource { proxy_pass https://node.vibeface.dev:4792; }\n    '
-        'location = /.well-known/oauth-protected-resource/mcp { proxy_pass https://node.vibeface.dev:4792; }\n    '
-        'location = /.well-known/oauth-authorization-server { proxy_pass https://node.vibeface.dev:4792; }\n    '
+        f'location = /mcp {{ {mcp_common} proxy_read_timeout 120s; }}\n    '
+        f'location ^~ /oauth/ {{ {mcp_common} }}\n    '
+        f'location = /.well-known/oauth-protected-resource {{ {mcp_common} }}\n    '
+        f'location = /.well-known/oauth-protected-resource/mcp {{ {mcp_common} }}\n    '
+        f'location = /.well-known/oauth-authorization-server {{ {mcp_common} }}\n    '
     )
     www_with_mcp = nginx.replace('location / {', mcp_proxy + 'location / {', 1)
     www_updated = transform_nginx(www_with_mcp, dict(app, role='www'))
     assert 'location = /mcp { proxy_pass https://node.vibeface.dev:4792;' in www_updated
-    assert 'location ^~ /oauth/ { proxy_pass https://node.vibeface.dev:4792; }' in www_updated
+    assert 'location ^~ /oauth/ { proxy_pass https://node.vibeface.dev:4792;' in www_updated
     with TestCase().assertRaises(ValueError, msg='app role accepted MCP proxy location'):
         transform_nginx(www_with_mcp, app)
     with TestCase().assertRaises(ValueError, msg='www role accepted unexpected MCP upstream'):

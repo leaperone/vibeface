@@ -179,6 +179,7 @@ pub(crate) fn token_device_id_for<'a>(value: &'a str, prefixes: &[&str]) -> Opti
         return None;
     }
     if secret.is_empty()
+        || secret.len() > 128
         || !secret
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
