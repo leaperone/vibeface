@@ -18,9 +18,11 @@ pub(crate) const MCP_TOKENS_FILE: &str = "mcp-tokens.json";
 pub(crate) const MCP_OAUTH_CLIENTS_FILE: &str = "mcp-oauth.json";
 pub(crate) const MAX_MCP_TOKENS: usize = 32;
 pub(crate) const MAX_OAUTH_CLIENTS: usize = 64;
+pub(crate) const MAX_PENDING_CLIENTS: usize = 512;
 pub(crate) const AUTH_CODE_TTL_MS: i64 = 60_000;
 pub(crate) const CSRF_TTL_MS: i64 = 10 * 60_000;
 pub(crate) const APPROVAL_CODE_TTL_MS: i64 = 5 * 60_000;
+pub(crate) const PENDING_CLIENT_TTL_MS: i64 = 30 * 60_000;
 pub(crate) const REFRESH_TOKEN_MAX_AGE_MS: i64 = 7 * OAUTH_TOKEN_TTL_MS;
 
 #[derive(Debug)]
@@ -98,6 +100,7 @@ struct EphemeralState {
     auth_codes: HashMap<String, PendingAuthCode>,
     csrf_tokens: HashMap<String, i64>,
     approval_codes: HashMap<String, i64>,
+    pending_clients: HashMap<String, (OAuthClientRecord, i64)>,
 }
 
 #[derive(Default)]
@@ -157,6 +160,84 @@ pub(crate) fn validate_redirect_uri(raw: &str) -> Result<String> {
     Ok(raw.to_owned())
 }
 
+pub(crate) fn token_device_id(value: &str) -> Option<&str> {
+    token_device_id_for(value, &["vfm", "vfmo", "vfmr", "vfac", "vfap"])
+}
+
+pub(crate) fn token_device_id_for<'a>(value: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    let (prefix, rest) = value.split_once('_')?;
+    if !prefixes.contains(&prefix) {
+        return None;
+    }
+    let (device_id, secret) = rest.split_once('_')?;
+    if device_id.len() != 64
+        || !device_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || net::endpoint_id(device_id).is_err()
+    {
+        return None;
+    }
+    if secret.is_empty()
+        || secret.len() > 128
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some(device_id)
+}
+
+fn validate_client_metadata(
+    client_name: &str,
+    redirect_uris: Vec<String>,
+) -> Result<(String, Vec<String>)> {
+    ensure!(!redirect_uris.is_empty(), "redirect_uris is required");
+    ensure!(redirect_uris.len() <= 8, "too many redirect_uris");
+    let validated = redirect_uris
+        .into_iter()
+        .map(|uri| validate_redirect_uri(&uri))
+        .collect::<Result<Vec<_>>>()?;
+    let name = client_name.trim();
+    let name = if name.is_empty() { "MCP Client" } else { name };
+    ensure!(name.len() <= 128, "client_name too long");
+    Ok((name.to_owned(), validated))
+}
+
+fn validate_client_id(client_id: &str) -> Result<()> {
+    let Some(suffix) = client_id.strip_prefix("vfmc_") else {
+        anyhow::bail!("invalid client_id prefix");
+    };
+    ensure!(
+        !suffix.is_empty()
+            && client_id.len() <= 64
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "invalid client_id"
+    );
+    Ok(())
+}
+
+fn evict_oauth_clients(data_dir: &Path, clients: &mut Vec<OAuthClientRecord>) {
+    if clients.len() >= MAX_OAUTH_CLIENTS {
+        let now = now_ms();
+        let active_client_ids: std::collections::BTreeSet<String> = load_tokens(data_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.active(now))
+            .filter_map(|t| match t.source {
+                McpTokenSource::OAuth { client_id, .. } => Some(client_id),
+                McpTokenSource::Manual => None,
+            })
+            .collect();
+        clients.sort_by_key(|c| (active_client_ids.contains(&c.client_id), c.created_ms));
+        let remove_count = clients.len() - MAX_OAUTH_CLIENTS + 1;
+        clients.drain(..remove_count);
+    }
+}
+
 pub(crate) fn verify_pkce_s256(verifier: &str, challenge: &str) -> bool {
     if verifier.len() < 43 || verifier.len() > 128 {
         return false;
@@ -213,8 +294,8 @@ impl McpAuthState {
         }
     }
 
-    pub(crate) fn issue_approval_code(&self, now: i64) -> Result<(String, i64)> {
-        let code = crypto::random_hex(16);
+    pub(crate) fn issue_approval_code(&self, device_id: &str, now: i64) -> Result<(String, i64)> {
+        let code = format!("vfap_{device_id}_{}", crypto::random_hex(16));
         let hash = crypto::digest(code.as_bytes());
         let expires_at_ms = now + APPROVAL_CODE_TTL_MS;
         let mut state = self
@@ -249,8 +330,60 @@ impl McpAuthState {
         }
     }
 
-    pub(crate) fn issue_auth_code(&self, mut entry: PendingAuthCode, now: i64) -> Result<String> {
-        let code = format!("vfac_{}", crypto::random_hex(24));
+    pub(crate) fn register_pending_oauth_client(
+        &self,
+        client_name: &str,
+        redirect_uris: Vec<String>,
+        now: i64,
+    ) -> Result<OAuthClientRecord> {
+        let (name, validated) = validate_client_metadata(client_name, redirect_uris)?;
+        let record = OAuthClientRecord {
+            client_id: format!("vfmc_{}", crypto::random_hex(12)),
+            client_name: name,
+            redirect_uris: validated,
+            created_ms: now,
+        };
+        let mut state = self
+            .ephemeral
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mcp auth lock poisoned"))?;
+        state.pending_clients.retain(|_, (_, exp)| *exp > now);
+        if state.pending_clients.len() >= MAX_PENDING_CLIENTS
+            && let Some(oldest) = state
+                .pending_clients
+                .iter()
+                .min_by_key(|(_, (_, exp))| *exp)
+                .map(|(k, _)| k.clone())
+        {
+            state.pending_clients.remove(&oldest);
+        }
+        state.pending_clients.insert(
+            record.client_id.clone(),
+            (record.clone(), now + PENDING_CLIENT_TTL_MS),
+        );
+        Ok(record)
+    }
+
+    pub(crate) fn find_pending_oauth_client(
+        &self,
+        client_id: &str,
+        now: i64,
+    ) -> Option<OAuthClientRecord> {
+        let mut state = self.ephemeral.lock().ok()?;
+        state.pending_clients.retain(|_, (_, exp)| *exp > now);
+        state
+            .pending_clients
+            .get(client_id)
+            .map(|(record, _)| record.clone())
+    }
+
+    pub(crate) fn issue_auth_code(
+        &self,
+        device_id: &str,
+        mut entry: PendingAuthCode,
+        now: i64,
+    ) -> Result<String> {
+        let code = format!("vfac_{device_id}_{}", crypto::random_hex(24));
         let hash = crypto::digest(code.as_bytes());
         entry.expires_at_ms = now + AUTH_CODE_TTL_MS;
         let mut state = self
@@ -297,7 +430,8 @@ impl super::Runtime {
             active_count < MAX_MCP_TOKENS,
             "at most {MAX_MCP_TOKENS} active MCP tokens"
         );
-        let token = format!("vfm_{}", crypto::random_hex(32));
+        let device_id = self.identity.device_id()?;
+        let token = format!("vfm_{device_id}_{}", crypto::random_hex(32));
         let entry = McpTokenRecord {
             token_id: crypto::random_hex(8),
             hash: crypto::digest(token.as_bytes()),
@@ -327,7 +461,8 @@ impl super::Runtime {
     }
 
     pub(crate) fn create_mcp_approval_code(&self) -> Result<Value> {
-        let (code, expires_at_ms) = self.mcp_auth.issue_approval_code(now_ms())?;
+        let device_id = self.identity.device_id()?;
+        let (code, expires_at_ms) = self.mcp_auth.issue_approval_code(&device_id, now_ms())?;
         Ok(json!({
             "approval_code": code,
             "expires_at_ms": expires_at_ms,
@@ -351,34 +486,41 @@ impl super::Runtime {
         redirect_uris: Vec<String>,
     ) -> Result<OAuthClientRecord> {
         let _save = self.config_save.lock().await;
-        ensure!(!redirect_uris.is_empty(), "redirect_uris is required");
-        ensure!(redirect_uris.len() <= 8, "too many redirect_uris");
-        let validated = redirect_uris
-            .into_iter()
-            .map(|uri| validate_redirect_uri(&uri))
-            .collect::<Result<Vec<_>>>()?;
-        let name = client_name.trim();
-        let name = if name.is_empty() { "MCP Client" } else { name };
-        ensure!(name.len() <= 128, "client_name too long");
+        let (name, validated) = validate_client_metadata(client_name, redirect_uris)?;
         let mut clients = load_clients(&self.data_dir)?;
-        if clients.len() >= MAX_OAUTH_CLIENTS {
-            let now = now_ms();
-            let active_client_ids: std::collections::BTreeSet<String> = load_tokens(&self.data_dir)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| t.active(now))
-                .filter_map(|t| match t.source {
-                    McpTokenSource::OAuth { client_id, .. } => Some(client_id),
-                    McpTokenSource::Manual => None,
-                })
-                .collect();
-            clients.sort_by_key(|c| (active_client_ids.contains(&c.client_id), c.created_ms));
-            let remove_count = clients.len() - MAX_OAUTH_CLIENTS + 1;
-            clients.drain(..remove_count);
-        }
+        evict_oauth_clients(&self.data_dir, &mut clients);
         let record = OAuthClientRecord {
             client_id: format!("vfmc_{}", crypto::random_hex(12)),
-            client_name: name.to_owned(),
+            client_name: name,
+            redirect_uris: validated,
+            created_ms: now_ms(),
+        };
+        clients.push(record.clone());
+        save_clients(&self.data_dir, &clients)?;
+        Ok(record)
+    }
+
+    pub(crate) async fn register_forwarded_oauth_client(
+        &self,
+        client_id: &str,
+        client_name: &str,
+        redirect_uris: Vec<String>,
+    ) -> Result<OAuthClientRecord> {
+        let _save = self.config_save.lock().await;
+        validate_client_id(client_id)?;
+        let (name, validated) = validate_client_metadata(client_name, redirect_uris)?;
+        let mut clients = load_clients(&self.data_dir)?;
+        if let Some(existing) = clients.iter().find(|c| c.client_id == client_id) {
+            ensure!(
+                existing.redirect_uris == validated,
+                "client_id is already registered with different redirect_uris"
+            );
+            return Ok(existing.clone());
+        }
+        evict_oauth_clients(&self.data_dir, &mut clients);
+        let record = OAuthClientRecord {
+            client_id: client_id.to_owned(),
+            client_name: name,
             redirect_uris: validated,
             created_ms: now_ms(),
         };
@@ -408,8 +550,9 @@ impl super::Runtime {
         });
         let active_count = tokens.iter().filter(|t| t.active(now)).count();
         ensure!(active_count < MAX_MCP_TOKENS, TokenCapacityExceeded);
-        let access_token = format!("vfmo_{}", crypto::random_hex(32));
-        let refresh_token = format!("vfmr_{}", crypto::random_hex(32));
+        let device_id = self.identity.device_id()?;
+        let access_token = format!("vfmo_{device_id}_{}", crypto::random_hex(32));
+        let refresh_token = format!("vfmr_{device_id}_{}", crypto::random_hex(32));
         let expires_at_ms = now + OAUTH_TOKEN_TTL_MS;
         let record = McpTokenRecord {
             token_id: crypto::random_hex(8),
@@ -450,8 +593,9 @@ impl super::Runtime {
                 _ => return Ok(None),
             }
         }
-        let access_token = format!("vfmo_{}", crypto::random_hex(32));
-        let next_refresh = format!("vfmr_{}", crypto::random_hex(32));
+        let device_id = self.identity.device_id()?;
+        let access_token = format!("vfmo_{device_id}_{}", crypto::random_hex(32));
+        let next_refresh = format!("vfmr_{device_id}_{}", crypto::random_hex(32));
         tokens[index].hash = crypto::digest(access_token.as_bytes());
         tokens[index].refresh_hash = Some(crypto::digest(next_refresh.as_bytes()));
         tokens[index].expires_at_ms = Some(now + OAUTH_TOKEN_TTL_MS);

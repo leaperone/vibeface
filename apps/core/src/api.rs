@@ -26,13 +26,15 @@ use tokio::net::TcpListener;
 
 use static_assets::{DEFAULT_CONTENT_SECURITY_POLICY, StaticAssets};
 
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_CLIENT_SOCKETS: usize = 256;
 /// The scoped CLI posts tool calls to this private path.
 pub const TOOL_PATH: &str = "/sdk.v1.SdkCustomToolCallbackService/CallCustomTool";
 const MAX_DECISIONS: usize = 16;
 const DECISIONS_PER_MINUTE: u32 = 12;
-const OAUTH_REQUESTS_PER_MINUTE: u32 = 30;
+const OAUTH_REQUESTS_PER_MINUTE: u32 = 60;
+const MAX_MCP_ACTIVE: usize = 64;
+const MCP_REQUESTS_PER_MINUTE: u32 = 600;
 const MAX_DECISION_SOURCES: usize = 256;
 /// Non-blocking OSC 7501 terminal status observations from `vibeface watch` or `vibeface report`.
 const OBSERVATIONS_STATUS: &str = "/api/observations/status";
@@ -48,6 +50,7 @@ struct App {
     sites: Vec<Site>,
     decisions: Arc<DecisionLimit>,
     oauth: Arc<DecisionLimit>,
+    mcp: Arc<DecisionLimit>,
     /// The `/api/client` connections each browser address holds, counted on `listen` alone.
     addresses: Option<crate::net::Shares>,
     assets: Option<Arc<StaticAssets>>,
@@ -61,7 +64,16 @@ impl App {
             node,
             sites,
             decisions: Arc::new(DecisionLimit::default()),
-            oauth: Arc::new(DecisionLimit::with_rate(OAUTH_REQUESTS_PER_MINUTE)),
+            oauth: Arc::new(DecisionLimit::with_limits(
+                MAX_DECISIONS,
+                OAUTH_REQUESTS_PER_MINUTE,
+                "too many oauth requests",
+            )),
+            mcp: Arc::new(DecisionLimit::with_limits(
+                MAX_MCP_ACTIVE,
+                MCP_REQUESTS_PER_MINUTE,
+                "too many mcp requests",
+            )),
             addresses: None,
             assets,
             local: false,
@@ -74,32 +86,33 @@ struct DecisionLimit {
     active: Arc<tokio::sync::Semaphore>,
     sources: Mutex<HashMap<IpAddr, (i64, u32)>>,
     per_minute: u32,
+    message: &'static str,
 }
 
 impl Default for DecisionLimit {
     fn default() -> Self {
-        Self::with_rate(DECISIONS_PER_MINUTE)
+        Self::with_limits(
+            MAX_DECISIONS,
+            DECISIONS_PER_MINUTE,
+            "too many decision requests",
+        )
     }
 }
 
 impl DecisionLimit {
-    fn with_rate(per_minute: u32) -> Self {
+    fn with_limits(max_active: usize, per_minute: u32, message: &'static str) -> Self {
         Self {
-            active: Arc::new(tokio::sync::Semaphore::new(MAX_DECISIONS)),
+            active: Arc::new(tokio::sync::Semaphore::new(max_active)),
             sources: Mutex::new(HashMap::new()),
             per_minute,
+            message,
         }
     }
 
     fn enter(&self, source: IpAddr, now_ms: i64) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
         // Per client address as the relay and `listen` count them: an IPv6 /56, not each host.
         let source = crate::net::client_address(source);
-        let denied = || {
-            ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many decision requests".into(),
-            )
-        };
+        let denied = || ApiError(StatusCode::TOO_MANY_REQUESTS, self.message.into());
         let permit = self
             .active
             .clone()
@@ -651,6 +664,21 @@ async fn boundary(State(app): State<App>, request: Request, next: Next) -> Respo
         ) && matches!(*request.method(), Method::GET | Method::POST)
         {
             app.oauth
+                .enter(
+                    client_ip(
+                        ip,
+                        request.headers(),
+                        &app.node.config.forwarding.trusted_proxies,
+                    ),
+                    crate::clock::now_ms(),
+                )
+                .map(Some)
+        } else if path == "/mcp"
+            && app.external_mcp
+            && !app.local
+            && *request.method() == Method::POST
+        {
+            app.mcp
                 .enter(
                     client_ip(
                         ip,
