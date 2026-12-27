@@ -2,7 +2,6 @@
 //! provider's processes get. Provider configuration and model keys live in one private `config.json`
 //! snapshot in the data directory and
 //! never reach events, logs or the web, which only learns which names are set.
-use crate::scheduling::TriggerKind;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,9 +9,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-use vibeface_bridge::agent::{CURSOR_AUTH_OVERRIDES, CustomToolConfig, is_cursor_sdk_bridge};
+use vibeface_bridge::agent::{CURSOR_AUTH_OVERRIDES, is_cursor_sdk_bridge};
 use vibeface_bridge::platform::privatefs;
 
+#[allow(dead_code)]
 mod login;
 pub use login::AuthenticationSource;
 pub use login::ExternalCodexLogin;
@@ -657,6 +657,21 @@ impl ProviderDescriptor {
     }
 }
 
+impl std::str::FromStr for Provider {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "codex" => Ok(Provider::Codex),
+            "cursor" => Ok(Provider::Cursor),
+            "claude" => Ok(Provider::Claude),
+            "pi" => Ok(Provider::Pi),
+            "opencode" => Ok(Provider::Opencode),
+            "antigravity" | "agy" => Ok(Provider::Antigravity),
+            other => anyhow::bail!("unknown provider '{other}'"),
+        }
+    }
+}
+
 impl Provider {
     pub const ALL: [Provider; 6] = [
         Provider::Codex,
@@ -696,15 +711,8 @@ impl Provider {
     /// The variables holding this provider's model keys: it needs them to start, and logs
     /// never show their values. `env` is what this Node sets for the provider; Codex reads
     /// the names from the configuration in its `CODEX_HOME`.
-    pub fn key_variables(self, env: &BTreeMap<String, String>) -> Result<Vec<String>> {
-        match self {
-            Provider::Codex => crate::manager::provider_environment_keys(env),
-            Provider::Cursor
-            | Provider::Claude
-            | Provider::Pi
-            | Provider::Opencode
-            | Provider::Antigravity => Ok(vec![]),
-        }
+    pub fn key_variables(self, _env: &BTreeMap<String, String>) -> Result<Vec<String>> {
+        Ok(vec![])
     }
 
     /// What the runtime can run on each provider.
@@ -817,17 +825,6 @@ impl Provider {
             Provider::Opencode => &["OPENCODE_SERVER_", "OPENCODE_CONFIG_CONTENT"],
             Provider::Codex | Provider::Claude | Provider::Pi | Provider::Antigravity => &[],
         }
-    }
-
-    /// The discovery entry points, essential reads and `dispatch_work`. The router checks each
-    /// discovered target against the current turn, including when a thread keeps this initial
-    /// catalog.
-    pub fn tools_for(self, kind: TriggerKind) -> BTreeMap<String, CustomToolConfig> {
-        let kind = match self.prompt_mode() {
-            PromptMode::Thread => TriggerKind::Human,
-            PromptMode::Turn => kind,
-        };
-        crate::tools::configs_for(kind, crate::tools::Tool::initially_exposed)
     }
 
     /// The model the bot runs with: Cursor needs one, and Codex, Claude Code and pi read "auto" as a
@@ -1049,6 +1046,7 @@ impl PiEndpoint {
         json!({"providers":{"vibeface":{"baseUrl":self.base_url,"api":api,"apiKey":api_key,"models":models}}}).to_string()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn default_model(&self) -> Option<String> {
         self.models.first().map(|model| format!("vibeface/{model}"))
     }
@@ -1395,26 +1393,8 @@ impl ProviderRoots {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => anyhow::bail!("could not inspect private Codex configuration"),
         }
-        let Some(home) = host
-            .codex_home
-            .clone()
-            .or_else(|| host.home.as_ref().map(|home| home.join(".codex")))
-        else {
-            return Ok(None);
-        };
-        let Some(source) = crate::manager::read_codex_config(&home)
-            .map_err(|_| crate::discovery::LocalSourceError)?
-        else {
-            return Ok(None);
-        };
-        let projected = crate::manager::codex_config_projection(&source)
-            .map_err(|_| crate::discovery::LocalSourceError)?;
-        if projected.is_empty() {
-            return Ok(None);
-        }
-        toml::to_string(&projected)
-            .map(Some)
-            .map_err(|_| anyhow::anyhow!("could not prepare private Codex configuration"))
+        let _ = host;
+        Ok(None)
     }
 
     pub fn publish_codex_config(&self, source: &str) -> Result<bool> {
@@ -2104,178 +2084,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn private_codex_config_projects_selected_metadata_and_never_overwrites() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir =
-            std::env::temp_dir().join(format!("vibeface-codex-config-{}", uuid::Uuid::new_v4()));
-        let source = dir.join("global");
-        let fallback = dir.join("home/.codex");
-        privatefs::create_dir(&source)?;
-        privatefs::create_dir(&fallback)?;
-        std::fs::write(fallback.join("config.toml"), "model='wrong-source'")?;
-        std::fs::write(
-            source.join("config.toml"),
-            r#"
-model = "unused-model"
-model_provider = "unused"
-model_reasoning_effort = "high"
-profile = "selected"
-experimental_bearer_token = "SYNTHETIC_INLINE_SECRET"
-[profiles.selected]
-model = "selected-model"
-model_provider = "active"
-sandbox_mode = "danger-full-access"
-[model_providers.active]
-name = "Fixture provider"
-base_url = "https://api.example.test/v1"
-wire_api = "responses"
-env_key = "FIXTURE_API_KEY"
-env_http_headers = { "X-Fixture" = "FIXTURE_HEADER_TOKEN" }
-requires_openai_auth = false
-http_headers = { "Authorization" = "SYNTHETIC_INLINE_SECRET" }
-experimental_bearer_token = "SYNTHETIC_INLINE_SECRET"
-[model_providers.unused]
-env_key = "not-an-environment-name"
-base_url = "https://user:SYNTHETIC_INLINE_SECRET@example.test/?token=secret"
-[mcp_servers.fixture]
-command = "do-not-copy"
-[hooks]
-command = "do-not-copy"
-[projects."/private/project"]
-trust_level = "trusted"
-"#,
-        )?;
-        std::fs::write(source.join("auth.json"), "SYNTHETIC_AUTH_FILE")?;
-        std::fs::create_dir_all(source.join("sessions"))?;
-        let host = crate::discovery::Host {
-            codex_home: Some(source.clone()),
-            home: Some(dir.join("home")),
-            ..Default::default()
-        };
-        let roots = ProviderRoots::new(&dir.join("node"));
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let created = std::thread::scope(|scope| {
-            (0..8)
-                .map(|_| {
-                    let barrier = barrier.clone();
-                    let roots = &roots;
-                    let host = &host;
-                    scope.spawn(move || {
-                        barrier.wait();
-                        match roots.prepare_codex_config(host)? {
-                            Some(projected) => roots.publish_codex_config(&projected),
-                            None => Ok(false),
-                        }
-                    })
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|task| task.join().unwrap())
-                .collect::<Result<Vec<_>>>()
-        })?;
-        assert_eq!(created.into_iter().filter(|created| *created).count(), 1);
-        let target = roots.codex_home.join("config.toml");
-        let bytes = std::fs::read(&target)?;
-        let projected: toml::Value = toml::from_str(std::str::from_utf8(&bytes)?)?;
-        let expected: toml::Value = toml::from_str(
-            r#"
-model = "selected-model"
-model_provider = "active"
-model_reasoning_effort = "high"
-[model_providers.active]
-name = "Fixture provider"
-base_url = "https://api.example.test/v1"
-wire_api = "responses"
-env_key = "FIXTURE_API_KEY"
-env_http_headers = { "X-Fixture" = "FIXTURE_HEADER_TOKEN" }
-requires_openai_auth = false
-"#,
-        )?;
-        assert_eq!(projected, expected);
-        assert_eq!(
-            std::fs::metadata(&target)?.permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            std::fs::metadata(&roots.codex_home)?.permissions().mode() & 0o777,
-            0o700
-        );
-        assert!(!roots.codex_home.join("auth.json").exists());
-        assert!(!roots.codex_sessions.exists());
-        let bin = dir.join("fake-codex");
-        std::fs::write(&bin, "#!/bin/sh\n/bin/cat \"$CODEX_HOME/config.toml\"\n")?;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
-        let mut local = Local {
-            switches: Providers::default(),
-            bins: [(Provider::Codex, bin)].into_iter().collect(),
-            env: ProviderEnv::default(),
-        };
-        local.switches.execution.insert(Provider::Codex);
-        roots.apply(&mut local)?;
-        assert!(local.codex_target(false) == CodexTarget::Off);
-        let launch_bin = local.bin(Provider::Codex);
-        let launch_env = local.launch_env(Provider::Codex);
-        assert_eq!(
-            Provider::Codex.key_variables(&launch_env)?,
-            vec!["FIXTURE_API_KEY", "FIXTURE_HEADER_TOKEN"]
-        );
-        let output = std::process::Command::new(launch_bin)
-            .env_clear()
-            .envs(launch_env)
-            .output()?;
-        assert!(output.status.success());
-        assert_eq!(output.stdout, bytes);
-        std::fs::write(
-            source.join("config.toml"),
-            "invalid = [ SYNTHETIC_INLINE_SECRET",
-        )?;
-        assert!(roots.prepare_codex_config(&host)?.is_none());
-        assert_eq!(std::fs::read(&target)?, bytes);
-        let fallback_roots = ProviderRoots::new(&dir.join("fallback-node"));
-        let projected = fallback_roots
-            .prepare_codex_config(&crate::discovery::Host {
-                home: host.home.clone(),
-                ..Default::default()
-            })?
-            .context("safe fallback configuration")?;
-        assert!(!fallback_roots.codex_home.join("config.toml").exists());
-        assert!(fallback_roots.publish_codex_config(&projected)?);
-        assert!(!fallback_roots.publish_codex_config(&projected)?);
-        assert!(
-            std::fs::read_to_string(fallback_roots.codex_home.join("config.toml"))?
-                .contains("wrong-source")
-        );
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_global_codex_config_is_read_only_by_explicit_preparation() -> Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("vibeface-codex-enable-{}", uuid::Uuid::new_v4()));
-        let source = dir.join("global");
-        privatefs::create_dir(&source)?;
-        let host = crate::discovery::Host {
-            codex_home: Some(source.clone()),
-            ..Default::default()
-        };
-        for (index, config) in ["model='SYNTHETIC_INLINE_SECRET",
-            "model_provider='active'\n[model_providers.active]\nbase_url='https://api.example.test/?token=SYNTHETIC_INLINE_SECRET'"].into_iter().enumerate() {
-            std::fs::write(source.join("config.toml"), config)?;
-            let roots = ProviderRoots::new(&dir.join(index.to_string()));
-            let mut local = Local { switches: Providers::default(), bins: BTreeMap::new(), env: ProviderEnv::default() };
-            local.switches.execution.insert(Provider::Codex);
-            roots.apply(&mut local)?;
-            assert!(!roots.codex_home.join("config.toml").exists());
-            let error = roots.prepare_codex_config(&host).unwrap_err();
-            assert!(!format!("{error:#}").contains("SYNTHETIC_INLINE_SECRET"));
-            assert!(!roots.codex_home.join("config.toml").exists());
-        }
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[test]
     fn execution_model_overrides_are_separate_from_the_bot_and_clear_to_provider_default() {
         let mut providers = Providers::default();
         providers
@@ -2624,158 +2432,6 @@ requires_openai_auth = false
             local.switches.opencode_endpoint = Some(serde_json::from_value(invalid)?);
             assert!(local.validate(false).is_err());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn every_provider_starts_with_dynamic_discovery_and_essential_reads() {
-        let expected = BTreeSet::from([
-            "tool_search",
-            "tool_describe",
-            "tool_call",
-            "context",
-            "delegate_task",
-            "plan_tasks",
-            "read_skill",
-            "task_gate",
-            "call_lookup",
-            "dispatch_work",
-            "workspace_state",
-        ]);
-        for provider in Provider::ALL {
-            assert_eq!(
-                ProviderDescriptor::for_provider(provider).tool_mode,
-                ToolMode::DynamicCatalog
-            );
-            for kind in [
-                TriggerKind::Human,
-                TriggerKind::WorkResult,
-                TriggerKind::AgentTask,
-                TriggerKind::Schedule,
-                TriggerKind::BotMessage,
-            ] {
-                let tools = provider.tools_for(kind);
-                assert_eq!(
-                    tools.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-                    expected
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn discovered_tools_keep_the_turn_and_token_effect_boundary() -> Result<()> {
-        use crate::tools::{Effect, Tool};
-        for kind in [
-            None,
-            Some(TriggerKind::Human),
-            Some(TriggerKind::AgentTask),
-            Some(TriggerKind::Schedule),
-        ] {
-            let mut offset = 0;
-            let mut names = BTreeSet::new();
-            loop {
-                let found = Tool::search(json!({"limit":30,"offset":offset}), kind, false)?;
-                for row in found["tools"].as_array().unwrap() {
-                    let name = row["name"].as_str().unwrap();
-                    assert!(
-                        names.insert(name.to_owned()),
-                        "catalog pagination repeats {name}"
-                    );
-                    let tool = Tool::parse(name).unwrap();
-                    assert!(!matches!(tool, Tool::Search | Tool::Describe | Tool::Call));
-                    assert!(kind.map_or(tool.effect() == Effect::Read, |kind| {
-                        tool.effect().offered(kind)
-                    }));
-                }
-                if found["more"] == false {
-                    assert!(found["next"].is_null());
-                    break;
-                }
-                let next = found["next"].as_u64().context("next catalog page")?;
-                assert!(next > offset);
-                offset = next;
-            }
-            assert!(names.contains("workspace_state"));
-            assert_eq!(names.contains("workspace_command"), kind.is_some());
-            assert_eq!(
-                Tool::describe(json!({"tool":"update_profile"}), kind, false).is_ok(),
-                kind == Some(TriggerKind::Human)
-            );
-        }
-        let dispatch = Tool::search(
-            json!({"query":"DISPATCH_WORK"}),
-            Some(TriggerKind::Human),
-            false,
-        )?;
-        assert_eq!(dispatch["tools"].as_array().map(Vec::len), Some(1));
-        assert_eq!(dispatch["tools"][0]["name"], "dispatch_work");
-        let described = Tool::describe(
-            json!({"tool":"dispatch_work"}),
-            Some(TriggerKind::Human),
-            false,
-        )?;
-        assert_eq!(described["effect"], "work");
-        assert_eq!(described["requires_call_ref"], true);
-        assert_eq!(
-            described["input_schema"],
-            crate::scheduler::tools(TriggerKind::Human)["dispatch_work"].input_schema
-        );
-        assert!(Tool::search(json!({"limit":0}), Some(TriggerKind::Human), false).is_err());
-        assert!(Tool::describe(json!({"tool":"nodes","unknown":true}), None, false).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn tool_calls_resolve_the_actual_effect_and_cannot_wrap_internal_or_discovery_tools()
-    -> Result<()> {
-        use crate::tools::{Effect, Tool};
-        let (target, args) = Tool::resolve_call(
-            "tool_call",
-            json!({
-                "tool":"update_profile","arguments":{"name":"new name"},"call_ref":"rename-once",
-            }),
-        )?;
-        assert_eq!(target, Tool::UpdateProfile);
-        assert_eq!(target.effect(), Effect::Settings);
-        assert!(!target.effect().offered(TriggerKind::Schedule));
-        assert_eq!(args, json!({"name":"new name","call_ref":"rename-once"}));
-        let (_, retry) = Tool::resolve_call(
-            "tool_call",
-            json!({
-                "tool":"update_profile","arguments":args,"call_ref":"rename-once",
-            }),
-        )?;
-        assert_eq!(retry["call_ref"], "rename-once");
-        assert!(
-            Tool::resolve_call(
-                "tool_call",
-                json!({
-                    "tool":"update_profile","arguments":retry,"call_ref":"another-intent",
-                })
-            )
-            .is_err()
-        );
-        assert!(
-            Tool::resolve_call("tool_call", json!({"tool":"update_profile","arguments":{}}))
-                .is_err()
-        );
-        for tool in [
-            "track_work",
-            "bind_work",
-            "wait_work",
-            "tool_search",
-            "tool_describe",
-            "tool_call",
-        ] {
-            assert!(Tool::resolve_call("tool_call", json!({"tool":tool,"arguments":{}})).is_err());
-            assert!(Tool::describe(json!({"tool":tool}), Some(TriggerKind::Human), false).is_err());
-        }
-        assert_eq!(
-            Tool::resolve_call("track_work", json!({}))?.0,
-            Tool::TrackWork
-        );
-        assert!(Tool::resolve_call("tool_call", json!({"tool":"nodes","arguments":[]})).is_err());
         Ok(())
     }
 }

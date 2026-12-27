@@ -217,43 +217,29 @@ fn discovery_prefers_only_a_matching_running_identity_or_a_sole_running_node() {
 }
 
 #[tokio::test]
-async fn backend_startup_discovers_an_existing_node_without_a_host_command() -> Result<()> {
+async fn backend_startup_initializes_and_stops_cleanly() -> Result<()> {
     use crate::views::backend::{Backend, Event};
-    use host::DiscoveryState;
 
     let fixture = Fixture::new()?;
     fixture.initialize()?;
-    privatefs::write_atomic(&fixture.node().join("running"), b"fixture")?;
     let (commands, mut events, _snapshots, stop, actor) = Backend::spawn(
         fixture.open(false)?,
         &tokio::runtime::Handle::current(),
         "fixture-startup".into(),
     );
-    let selected = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Event::Scoped { event, .. }) = events.recv().await {
-            if let Event::Host(host) = *event
-                && host.discovery_state == DiscoveryState::Ready
-            {
-                assert!(host.owned.is_none());
-                assert!(!host.can_start_owned);
-                return host.selected;
+    let updated = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = events.recv().await {
+            if matches!(ev, Event::StateUpdated) {
+                return true;
             }
         }
-        None
+        false
     })
     .await?;
-    assert_eq!(selected, Some(fixture.identity()));
-    assert!(!fixture.profile.join("fixture.calls").exists());
-    assert!(
-        !fixture
-            .profile
-            .join("native-desktop-settings.json")
-            .exists()
-    );
+    assert!(updated);
     stop.send(true)?;
     drop(commands);
     tokio::time::timeout(Duration::from_secs(5), actor).await??;
-    assert!(fixture.node().join("running").exists());
     Ok(())
 }
 

@@ -13,17 +13,12 @@ import { Route as AppRouteImport } from './routes/_app'
 import { Route as ConnectRouteImport } from './routes/connect'
 import { Route as JoinRouteImport } from './routes/join'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
+import { Route as AppChatRouteImport } from './routes/_app/chat'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
-import { Route as AppBBotIdRouteImport } from './routes/_app/b.$botId'
-import { Route as AppChannelsIndexRouteImport } from './routes/_app/channels.index'
-import { Route as AppChannelsChannelIdRouteImport } from './routes/_app/channels.$channelId'
 import { Route as AppDevicesIndexRouteImport } from './routes/_app/devices.index'
 import { Route as AppDevicesDeviceIdRouteImport } from './routes/_app/devices.$deviceId'
-import { Route as AppSettingsLabRouteImport } from './routes/_app/settings_.lab'
 import { Route as AppSettingsLogsRouteImport } from './routes/_app/settings_.logs'
-import { Route as AppTasksTaskIdRouteImport } from './routes/_app/tasks_.$taskId'
-import { Route as AppSettingsLabTransfersRouteImport } from './routes/_app/settings_.lab_.transfers'
-import { Route as AppBBotIdWorkWorkIdRouteImport } from './routes/_app/b.$botId.work.$workId'
+import { Route as AppTicketsTicketIdRouteImport } from './routes/_app/tickets.$ticketId'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -44,24 +39,14 @@ const AppIndexRoute = AppIndexRouteImport.update({
   path: '/',
   getParentRoute: () => AppRoute,
 } as any)
+const AppChatRoute = AppChatRouteImport.update({
+  id: '/chat',
+  path: '/chat',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppSettingsRoute = AppSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppBBotIdRoute = AppBBotIdRouteImport.update({
-  id: '/b/$botId',
-  path: '/b/$botId',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppChannelsIndexRoute = AppChannelsIndexRouteImport.update({
-  id: '/channels/',
-  path: '/channels/',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppChannelsChannelIdRoute = AppChannelsChannelIdRouteImport.update({
-  id: '/channels/$channelId',
-  path: '/channels/$channelId',
   getParentRoute: () => AppRoute,
 } as any)
 const AppDevicesIndexRoute = AppDevicesIndexRouteImport.update({
@@ -74,81 +59,51 @@ const AppDevicesDeviceIdRoute = AppDevicesDeviceIdRouteImport.update({
   path: '/devices/$deviceId',
   getParentRoute: () => AppRoute,
 } as any)
-const AppSettingsLabRoute = AppSettingsLabRouteImport.update({
-  id: '/settings_/lab',
-  path: '/settings/lab',
-  getParentRoute: () => AppRoute,
-} as any)
 const AppSettingsLogsRoute = AppSettingsLogsRouteImport.update({
   id: '/settings_/logs',
   path: '/settings/logs',
   getParentRoute: () => AppRoute,
 } as any)
-const AppTasksTaskIdRoute = AppTasksTaskIdRouteImport.update({
-  id: '/tasks_/$taskId',
-  path: '/tasks/$taskId',
+const AppTicketsTicketIdRoute = AppTicketsTicketIdRouteImport.update({
+  id: '/tickets/$ticketId',
+  path: '/tickets/$ticketId',
   getParentRoute: () => AppRoute,
-} as any)
-const AppSettingsLabTransfersRoute = AppSettingsLabTransfersRouteImport.update({
-  id: '/settings_/lab_/transfers',
-  path: '/settings/lab/transfers',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppBBotIdWorkWorkIdRoute = AppBBotIdWorkWorkIdRouteImport.update({
-  id: '/work/$workId',
-  path: '/work/$workId',
-  getParentRoute: () => AppBBotIdRoute,
 } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/connect': typeof ConnectRoute
   '/join': typeof JoinRoute
+  '/chat': typeof AppChatRoute
   '/settings': typeof AppSettingsRoute
-  '/b/$botId': typeof AppBBotIdRouteWithChildren
-  '/channels/$channelId': typeof AppChannelsChannelIdRoute
   '/devices/$deviceId': typeof AppDevicesDeviceIdRoute
-  '/settings/lab': typeof AppSettingsLabRoute
   '/settings/logs': typeof AppSettingsLogsRoute
-  '/tasks/$taskId': typeof AppTasksTaskIdRoute
-  '/channels/': typeof AppChannelsIndexRoute
+  '/tickets/$ticketId': typeof AppTicketsTicketIdRoute
   '/devices/': typeof AppDevicesIndexRoute
-  '/settings/lab/transfers': typeof AppSettingsLabTransfersRoute
-  '/b/$botId/work/$workId': typeof AppBBotIdWorkWorkIdRoute
 }
 export interface FileRoutesByTo {
   '/connect': typeof ConnectRoute
   '/join': typeof JoinRoute
+  '/chat': typeof AppChatRoute
   '/settings': typeof AppSettingsRoute
   '/': typeof AppIndexRoute
-  '/b/$botId': typeof AppBBotIdRouteWithChildren
-  '/channels/$channelId': typeof AppChannelsChannelIdRoute
   '/devices/$deviceId': typeof AppDevicesDeviceIdRoute
-  '/settings/lab': typeof AppSettingsLabRoute
   '/settings/logs': typeof AppSettingsLogsRoute
-  '/tasks/$taskId': typeof AppTasksTaskIdRoute
-  '/channels': typeof AppChannelsIndexRoute
+  '/tickets/$ticketId': typeof AppTicketsTicketIdRoute
   '/devices': typeof AppDevicesIndexRoute
-  '/settings/lab/transfers': typeof AppSettingsLabTransfersRoute
-  '/b/$botId/work/$workId': typeof AppBBotIdWorkWorkIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_app': typeof AppRouteWithChildren
   '/connect': typeof ConnectRoute
   '/join': typeof JoinRoute
+  '/_app/chat': typeof AppChatRoute
   '/_app/settings': typeof AppSettingsRoute
   '/_app/': typeof AppIndexRoute
-  '/_app/b/$botId': typeof AppBBotIdRouteWithChildren
-  '/_app/channels/$channelId': typeof AppChannelsChannelIdRoute
   '/_app/devices/$deviceId': typeof AppDevicesDeviceIdRoute
-  '/_app/settings_/lab': typeof AppSettingsLabRoute
   '/_app/settings_/logs': typeof AppSettingsLogsRoute
-  '/_app/tasks_/$taskId': typeof AppTasksTaskIdRoute
-  '/_app/channels/': typeof AppChannelsIndexRoute
+  '/_app/tickets/$ticketId': typeof AppTicketsTicketIdRoute
   '/_app/devices/': typeof AppDevicesIndexRoute
-  '/_app/settings_/lab_/transfers': typeof AppSettingsLabTransfersRoute
-  '/_app/b/$botId/work/$workId': typeof AppBBotIdWorkWorkIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -156,50 +111,35 @@ export interface FileRouteTypes {
     | '/'
     | '/connect'
     | '/join'
+    | '/chat'
     | '/settings'
-    | '/b/$botId'
-    | '/channels/$channelId'
     | '/devices/$deviceId'
-    | '/settings/lab'
     | '/settings/logs'
-    | '/tasks/$taskId'
-    | '/channels/'
+    | '/tickets/$ticketId'
     | '/devices/'
-    | '/settings/lab/transfers'
-    | '/b/$botId/work/$workId'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/connect'
     | '/join'
+    | '/chat'
     | '/settings'
     | '/'
-    | '/b/$botId'
-    | '/channels/$channelId'
     | '/devices/$deviceId'
-    | '/settings/lab'
     | '/settings/logs'
-    | '/tasks/$taskId'
-    | '/channels'
+    | '/tickets/$ticketId'
     | '/devices'
-    | '/settings/lab/transfers'
-    | '/b/$botId/work/$workId'
   id:
     | '__root__'
     | '/_app'
     | '/connect'
     | '/join'
+    | '/_app/chat'
     | '/_app/settings'
     | '/_app/'
-    | '/_app/b/$botId'
-    | '/_app/channels/$channelId'
     | '/_app/devices/$deviceId'
-    | '/_app/settings_/lab'
     | '/_app/settings_/logs'
-    | '/_app/tasks_/$taskId'
-    | '/_app/channels/'
+    | '/_app/tickets/$ticketId'
     | '/_app/devices/'
-    | '/_app/settings_/lab_/transfers'
-    | '/_app/b/$botId/work/$workId'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -238,32 +178,18 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppIndexRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/chat': {
+      id: '/_app/chat'
+      path: '/chat'
+      fullPath: '/chat'
+      preLoaderRoute: typeof AppChatRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/settings': {
       id: '/_app/settings'
       path: '/settings'
       fullPath: '/settings'
       preLoaderRoute: typeof AppSettingsRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/b/$botId': {
-      id: '/_app/b/$botId'
-      path: '/b/$botId'
-      fullPath: '/b/$botId'
-      preLoaderRoute: typeof AppBBotIdRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/channels/': {
-      id: '/_app/channels/'
-      path: '/channels'
-      fullPath: '/channels/'
-      preLoaderRoute: typeof AppChannelsIndexRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/channels/$channelId': {
-      id: '/_app/channels/$channelId'
-      path: '/channels/$channelId'
-      fullPath: '/channels/$channelId'
-      preLoaderRoute: typeof AppChannelsChannelIdRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/devices/': {
@@ -280,13 +206,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppDevicesDeviceIdRouteImport
       parentRoute: typeof AppRoute
     }
-    '/_app/settings_/lab': {
-      id: '/_app/settings_/lab'
-      path: '/settings/lab'
-      fullPath: '/settings/lab'
-      preLoaderRoute: typeof AppSettingsLabRouteImport
-      parentRoute: typeof AppRoute
-    }
     '/_app/settings_/logs': {
       id: '/_app/settings_/logs'
       path: '/settings/logs'
@@ -294,68 +213,34 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsLogsRouteImport
       parentRoute: typeof AppRoute
     }
-    '/_app/tasks_/$taskId': {
-      id: '/_app/tasks_/$taskId'
-      path: '/tasks/$taskId'
-      fullPath: '/tasks/$taskId'
-      preLoaderRoute: typeof AppTasksTaskIdRouteImport
+    '/_app/tickets/$ticketId': {
+      id: '/_app/tickets/$ticketId'
+      path: '/tickets/$ticketId'
+      fullPath: '/tickets/$ticketId'
+      preLoaderRoute: typeof AppTicketsTicketIdRouteImport
       parentRoute: typeof AppRoute
-    }
-    '/_app/settings_/lab_/transfers': {
-      id: '/_app/settings_/lab_/transfers'
-      path: '/settings/lab/transfers'
-      fullPath: '/settings/lab/transfers'
-      preLoaderRoute: typeof AppSettingsLabTransfersRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/b/$botId/work/$workId': {
-      id: '/_app/b/$botId/work/$workId'
-      path: '/work/$workId'
-      fullPath: '/b/$botId/work/$workId'
-      preLoaderRoute: typeof AppBBotIdWorkWorkIdRouteImport
-      parentRoute: typeof AppBBotIdRoute
     }
   }
 }
 
-interface AppBBotIdRouteChildren {
-  AppBBotIdWorkWorkIdRoute: typeof AppBBotIdWorkWorkIdRoute
-}
-
-const AppBBotIdRouteChildren: AppBBotIdRouteChildren = {
-  AppBBotIdWorkWorkIdRoute: AppBBotIdWorkWorkIdRoute,
-}
-
-const AppBBotIdRouteWithChildren = AppBBotIdRoute._addFileChildren(
-  AppBBotIdRouteChildren,
-)
-
 interface AppRouteChildren {
+  AppChatRoute: typeof AppChatRoute
   AppSettingsRoute: typeof AppSettingsRoute
   AppIndexRoute: typeof AppIndexRoute
-  AppBBotIdRoute: typeof AppBBotIdRouteWithChildren
-  AppChannelsChannelIdRoute: typeof AppChannelsChannelIdRoute
   AppDevicesDeviceIdRoute: typeof AppDevicesDeviceIdRoute
-  AppSettingsLabRoute: typeof AppSettingsLabRoute
   AppSettingsLogsRoute: typeof AppSettingsLogsRoute
-  AppTasksTaskIdRoute: typeof AppTasksTaskIdRoute
-  AppChannelsIndexRoute: typeof AppChannelsIndexRoute
+  AppTicketsTicketIdRoute: typeof AppTicketsTicketIdRoute
   AppDevicesIndexRoute: typeof AppDevicesIndexRoute
-  AppSettingsLabTransfersRoute: typeof AppSettingsLabTransfersRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
+  AppChatRoute: AppChatRoute,
   AppSettingsRoute: AppSettingsRoute,
   AppIndexRoute: AppIndexRoute,
-  AppBBotIdRoute: AppBBotIdRouteWithChildren,
-  AppChannelsChannelIdRoute: AppChannelsChannelIdRoute,
   AppDevicesDeviceIdRoute: AppDevicesDeviceIdRoute,
-  AppSettingsLabRoute: AppSettingsLabRoute,
   AppSettingsLogsRoute: AppSettingsLogsRoute,
-  AppTasksTaskIdRoute: AppTasksTaskIdRoute,
-  AppChannelsIndexRoute: AppChannelsIndexRoute,
+  AppTicketsTicketIdRoute: AppTicketsTicketIdRoute,
   AppDevicesIndexRoute: AppDevicesIndexRoute,
-  AppSettingsLabTransfersRoute: AppSettingsLabTransfersRoute,
 }
 
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
@@ -368,3 +253,12 @@ const rootRouteChildren: RootRouteChildren = {
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
   ._addFileTypes<FileRouteTypes>()
+
+import type { getRouter } from './router.tsx'
+import type { createStart } from '@tanstack/react-start'
+declare module '@tanstack/react-start' {
+  interface Register {
+    ssr: true
+    router: Awaited<ReturnType<typeof getRouter>>
+  }
+}

@@ -710,12 +710,14 @@ pub fn scrub(text: &str) -> String {
 
 /// Sends this test process's log records to `dir` without a `tracing` subscriber.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn capture(dir: &Path) -> Result<()> {
     SINK.set(Arc::new(Sink::open(dir, MAX_FILE_BYTES, KEEP_FILES)?))
         .map_err(|_| anyhow::anyhow!("the test log is already captured"))
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn close_capture(dir: &Path) -> Result<()> {
     if let Some(sink) = SINK.get() {
         sink.close(dir)?;

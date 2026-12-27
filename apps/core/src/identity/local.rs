@@ -222,6 +222,7 @@ impl Store {
     }
 
     /// Only reuse a verified projection when the read transaction sees the same signed history.
+    #[allow(dead_code)]
     pub(crate) fn authorize_display(
         &self,
         authority: &std::sync::Arc<NetworkState>,
@@ -236,7 +237,7 @@ impl Store {
             authority.genesis.network_id == network,
             "wrong personal network"
         );
-        crate::store::project_arc_cached(authority)?.node(local)?;
+        authority.project()?.node(local)?;
         Ok(())
     }
 

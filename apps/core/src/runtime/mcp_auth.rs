@@ -165,6 +165,7 @@ pub(crate) fn validate_redirect_uri(raw: &str) -> Result<String> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn token_device_id(value: &str) -> Option<&str> {
     token_device_id_for(value, &["vfm", "vfmo", "vfmr", "vfac", "vfap"])
 }

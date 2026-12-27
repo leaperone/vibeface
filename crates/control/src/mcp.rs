@@ -17,84 +17,74 @@ pub const TOOLS: &[ToolDef] = &[
         read_only: true,
     },
     ToolDef {
-        name: "vibeface_list_bots",
-        description: "List Bots and the primary Bot in the personal network.",
+        name: "vibeface_node_settings",
+        description: "Read non-secret settings, allowed roots, and provider status for this or a remote Node.",
         read_only: true,
     },
     ToolDef {
-        name: "vibeface_workspace_state",
-        description: "Read workspace tasks, channels, and deferred inputs.",
+        name: "vibeface_configure_node",
+        description: "Update allowed workspace roots on this or a remote Node.",
+        read_only: false,
+    },
+    ToolDef {
+        name: "vibeface_configure_provider",
+        description: "Configure execution toggle, default model, binary path, or write-only env vars for a provider on this or a remote Node.",
+        read_only: false,
+    },
+    ToolDef {
+        name: "vibeface_probe_providers",
+        description: "Probe one or all AI providers (availability, login status, models) on this or a remote Node.",
         read_only: true,
     },
     ToolDef {
-        name: "vibeface_open_works",
-        description: "List open works across conversations.",
+        name: "vibeface_ticket_create",
+        description: "Create and dispatch a standalone ticket to a local or remote Node's execution agent. Recorded in the linear per-author signed log; process output stays local on the executing Node.",
+        read_only: false,
+    },
+    ToolDef {
+        name: "vibeface_ticket_list",
+        description: "List tickets synced across the personal network.",
         read_only: true,
     },
     ToolDef {
-        name: "vibeface_work_status",
-        description: "Read details, progress, and result of one work.",
+        name: "vibeface_ticket_get",
+        description: "Read full details and final result of one ticket.",
         read_only: true,
     },
     ToolDef {
-        name: "vibeface_conversation_history",
-        description: "Read paged conversation history (messages, works, or schedules).",
+        name: "vibeface_ticket_cancel",
+        description: "Cancel a running or open ticket on its executing Node.",
+        read_only: false,
+    },
+    ToolDef {
+        name: "vibeface_ticket_logs",
+        description: "Pull redacted execution output logs on demand from the Node executing the ticket.",
         read_only: true,
     },
     ToolDef {
-        name: "vibeface_questions",
-        description: "List unanswered questions waiting for input.",
-        read_only: true,
+        name: "vibeface_node_chat",
+        description: "Send a stateless single-turn chat request to a Node's logged-in agent without persisting chat history in the shared log.",
+        read_only: false,
     },
     ToolDef {
         name: "vibeface_read_logs",
-        description: "Read filtered Node logs.",
+        description: "Read filtered Node operational logs.",
         read_only: true,
     },
     ToolDef {
-        name: "vibeface_send_input",
-        description: "Send a message or instruction to a Bot or workspace task scope.",
-        read_only: false,
-    },
-    ToolDef {
-        name: "vibeface_workspace_command",
-        description: "Create, revise, assign, or control workspace tasks and channels.",
-        read_only: false,
-    },
-    ToolDef {
-        name: "vibeface_answer_question",
-        description: "Answer a pending question.",
-        read_only: false,
-    },
-    ToolDef {
-        name: "vibeface_stop_reply",
-        description: "Cancel an active Bot reply.",
-        read_only: false,
-    },
-    ToolDef {
-        name: "vibeface_dispatch_work",
-        description: "Directly dispatch work to a local or remote Node's enabled local execution agent (codex, claude, cursor, pi, opencode, antigravity) with call_ref idempotency, roots enforcement, and shared DAG recording.",
-        read_only: false,
-    },
-    ToolDef {
-        name: "vibeface_stop_work",
-        description: "Interrupt a running work.",
-        read_only: false,
-    },
-    ToolDef {
         name: "vibeface_create_invite",
-        description: "Create a single-use, 10-minute invite link for a new device to request joining the personal network (still requires human 6-digit manager approval). Uses the Node's own bounded invite quota on HTTP /mcp and the manager client key on CLI stdio.",
+        description: "Create a single-use, 10-minute invite link for a new device to request joining the personal network (still requires human 6-digit approval).",
         read_only: false,
     },
     ToolDef {
         name: "vibeface_join_requests",
-        description: "List metadata-only pending device join requests waiting for human 6-digit manager approval (omits SAS nonces, commitments, and short codes). HTTP /mcp lists requests held by this Node; CLI stdio lists requests visible through the manager client.",
+        description: "List metadata-only pending device join requests waiting for human 6-digit approval.",
         read_only: true,
     },
 ];
 
-pub fn is_http_supported(name: &str) -> bool {
-    !matches!(name, "vibeface_send_input" | "vibeface_workspace_command")
+pub fn is_http_supported(_name: &str) -> bool {
+    true
 }
 
 pub fn input_schema(name: &str) -> Value {
@@ -106,51 +96,141 @@ pub fn input_schema(name: &str) -> Value {
             },
             "additionalProperties": false
         }),
-        "vibeface_list_bots"
-        | "vibeface_open_works"
-        | "vibeface_questions"
-        | "vibeface_create_invite"
-        | "vibeface_join_requests" => json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-        }),
-        "vibeface_workspace_state" => json!({
+        "vibeface_node_settings" => json!({
             "type": "object",
             "properties": {
-                "channel_id": { "type": "string" },
-                "task_id": { "type": "string" },
+                "target_node": { "type": "string", "description": "Target Node device ID. Defaults to this Node." }
+            },
+            "additionalProperties": false
+        }),
+        "vibeface_configure_node" => json!({
+            "type": "object",
+            "required": ["roots"],
+            "properties": {
+                "target_node": { "type": "string", "description": "Target Node device ID. Defaults to this Node." },
+                "roots": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Allowed absolute project root directories."
+                }
+            },
+            "additionalProperties": false
+        }),
+        "vibeface_configure_provider" => json!({
+            "type": "object",
+            "required": ["provider"],
+            "properties": {
+                "target_node": { "type": "string", "description": "Target Node device ID. Defaults to this Node." },
+                "provider": {
+                    "type": "string",
+                    "enum": ["codex", "claude", "cursor", "pi", "opencode", "antigravity"]
+                },
+                "execution": { "type": "boolean", "description": "Enable or disable ticket execution on this provider." },
+                "execution_model": { "type": ["string", "null"], "description": "Default model for ticket execution." },
+                "bin": { "type": ["string", "null"], "description": "Explicit executable path." },
+                "connect_local": { "type": "boolean", "description": "Auto-discover local CLI login and binary." },
+                "env": {
+                    "type": "object",
+                    "description": "Write-only environment variables (string to set, null to delete; values are never read back).",
+                    "additionalProperties": { "type": ["string", "null"] }
+                }
+            },
+            "additionalProperties": false
+        }),
+        "vibeface_probe_providers" => json!({
+            "type": "object",
+            "properties": {
+                "target_node": { "type": "string", "description": "Target Node device ID. Defaults to this Node." },
+                "provider": {
+                    "type": "string",
+                    "enum": ["codex", "claude", "cursor", "pi", "opencode", "antigravity"]
+                }
+            },
+            "additionalProperties": false
+        }),
+        "vibeface_ticket_create" => json!({
+            "type": "object",
+            "required": ["title", "prompt", "cwd"],
+            "properties": {
+                "title": { "type": "string", "maxLength": 160 },
+                "prompt": { "type": "string" },
+                "cwd": { "type": "string", "description": "Absolute directory inside the target Node's allowed roots." },
+                "target_node": { "type": "string", "description": "Target Node device ID. Defaults to this Node." },
+                "agent": {
+                    "type": "string",
+                    "enum": ["codex", "claude", "cursor", "pi", "opencode", "antigravity"]
+                },
+                "model": { "type": "string" },
+                "effort": { "type": "string" },
+                "isolation": { "type": "string", "enum": ["worktree"] },
+                "call_ref": { "type": "string", "description": "Optional idempotency key unique per target Node." }
+            },
+            "additionalProperties": false
+        }),
+        "vibeface_ticket_list" => json!({
+            "type": "object",
+            "properties": {
+                "state": { "type": "string", "enum": ["open", "finished", "cancelled"] },
+                "target_node": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
             },
             "additionalProperties": false
         }),
-        "vibeface_work_status" => json!({
+        "vibeface_ticket_get" => json!({
             "type": "object",
-            "required": ["conversation_id", "work_id"],
+            "required": ["ticket_id"],
             "properties": {
-                "conversation_id": { "type": "string" },
-                "work_id": { "type": "string" }
+                "ticket_id": { "type": "string" }
             },
             "additionalProperties": false
         }),
-        "vibeface_conversation_history" => json!({
+        "vibeface_ticket_cancel" => json!({
             "type": "object",
-            "required": ["conversation_id", "section"],
+            "required": ["ticket_id"],
             "properties": {
-                "conversation_id": { "type": "string" },
-                "section": {
+                "ticket_id": { "type": "string" },
+                "reason": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        "vibeface_ticket_logs" => json!({
+            "type": "object",
+            "required": ["ticket_id"],
+            "properties": {
+                "ticket_id": { "type": "string" },
+                "offset": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 262144 },
+                "tail": { "type": "boolean" }
+            },
+            "additionalProperties": false
+        }),
+        "vibeface_node_chat" => json!({
+            "type": "object",
+            "required": ["messages"],
+            "properties": {
+                "target_node": { "type": "string", "description": "Target Node device ID. Defaults to this Node." },
+                "agent": {
                     "type": "string",
-                    "enum": [
-                        "messages",
-                        "works",
-                        "schedules",
-                        "owner_jobs",
-                        "owner_scope_jobs",
-                        "owner_memory_conflicts"
-                    ]
+                    "enum": ["codex", "claude", "cursor", "pi", "opencode", "antigravity"]
                 },
-                "cursor": { "type": "string" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                "model": { "type": "string" },
+                "cwd": { "type": "string" },
+                "system_prompt": { "type": "string" },
+                "include_recent_tickets": { "type": "boolean" },
+                "messages": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                        "type": "object",
+                        "required": ["role", "content"],
+                        "properties": {
+                            "role": { "type": "string", "enum": ["system", "user", "assistant"] },
+                            "content": { "type": "string" }
+                        },
+                        "additionalProperties": false
+                    }
+                }
             },
             "additionalProperties": false
         }),
@@ -163,80 +243,9 @@ pub fn input_schema(name: &str) -> Value {
             },
             "additionalProperties": false
         }),
-        "vibeface_send_input" => json!({
+        "vibeface_create_invite" | "vibeface_join_requests" => json!({
             "type": "object",
-            "required": ["conversation_id", "text"],
-            "properties": {
-                "conversation_id": { "type": "string" },
-                "text": { "type": "string" },
-                "message_id": { "type": "string", "description": "Optional idempotency ID." },
-                "target": {
-                    "type": "object",
-                    "description": "Optional workspace input target (e.g. task, channel, or work)."
-                }
-            },
-            "additionalProperties": false
-        }),
-        "vibeface_workspace_command" => json!({
-            "type": "object",
-            "required": ["command"],
-            "properties": {
-                "command_id": { "type": "string", "description": "Optional idempotency ID." },
-                "command": {
-                    "type": "object",
-                    "description": "WorkspaceCommand payload tagged with kind."
-                }
-            },
-            "additionalProperties": false
-        }),
-        "vibeface_answer_question" => json!({
-            "type": "object",
-            "required": ["question_id", "text"],
-            "properties": {
-                "conversation_id": { "type": "string", "description": "Optional conversation ID for direct routing." },
-                "question_id": { "type": "string" },
-                "text": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        "vibeface_stop_reply" => json!({
-            "type": "object",
-            "required": ["conversation_id", "trigger"],
-            "properties": {
-                "conversation_id": { "type": "string" },
-                "trigger": { "type": "string" }
-            },
-            "additionalProperties": false
-        }),
-        "vibeface_dispatch_work" => json!({
-            "type": "object",
-            "required": ["conversation_id", "call_ref", "title", "prompt"],
-            "properties": {
-                "conversation_id": { "type": "string" },
-                "call_ref": { "type": "string", "description": "Idempotency reference unique within this conversation." },
-                "title": { "type": "string", "maxLength": 120 },
-                "prompt": { "type": "string" },
-                "target_node": { "type": "string", "description": "Target Node device ID. Defaults to this Node." },
-                "agent": {
-                    "type": "string",
-                    "enum": ["codex", "claude", "cursor", "pi", "opencode", "antigravity"]
-                },
-                "cwd": { "type": "string", "description": "Absolute directory inside the target Node's allowed roots." },
-                "model": { "type": "string" },
-                "effort": { "type": "string" },
-                "continues": { "type": "string", "description": "Existing work ID to continue." },
-                "thread": { "type": "string", "description": "Existing provider session/thread ID." },
-                "isolation": { "type": "string", "enum": ["worktree"] }
-            },
-            "additionalProperties": false
-        }),
-        "vibeface_stop_work" => json!({
-            "type": "object",
-            "required": ["conversation_id", "work_id"],
-            "properties": {
-                "conversation_id": { "type": "string" },
-                "work_id": { "type": "string" }
-            },
+            "properties": {},
             "additionalProperties": false
         }),
         _ => json!({"type": "object", "properties": {}, "additionalProperties": false}),
@@ -290,8 +299,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_sixteen_unique_tools() {
-        assert_eq!(TOOLS.len(), 16);
+    fn catalog_contains_all_fourteen_unique_tools() {
+        assert_eq!(TOOLS.len(), 14);
         let mut names = std::collections::BTreeSet::new();
         for tool in TOOLS {
             assert!(names.insert(tool.name), "duplicate tool {}", tool.name);
@@ -299,22 +308,21 @@ mod tests {
             assert_eq!(schema["type"], "object", "{}", tool.name);
             assert_eq!(schema["additionalProperties"], false, "{}", tool.name);
         }
-        let listed = tools_list_value();
-        assert_eq!(listed["tools"].as_array().unwrap().len(), 16);
-        let http_listed = http_tools_list_value();
-        assert_eq!(http_listed["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(tools_list_value()["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(
+            http_tools_list_value()["tools"].as_array().unwrap().len(),
+            14
+        );
     }
 
     #[test]
-    fn dispatch_work_schema_lists_all_six_providers() {
-        let schema = input_schema("vibeface_dispatch_work");
+    fn ticket_create_schema_requires_no_conversation_id() {
+        let schema = input_schema("vibeface_ticket_create");
+        assert_eq!(schema["required"], json!(["title", "prompt", "cwd"]));
+        assert!(schema["properties"].get("conversation_id").is_none());
         assert_eq!(
             schema["properties"]["agent"]["enum"],
             json!(["codex", "claude", "cursor", "pi", "opencode", "antigravity"])
-        );
-        assert_eq!(
-            schema["required"],
-            json!(["conversation_id", "call_ref", "title", "prompt"])
         );
     }
 }

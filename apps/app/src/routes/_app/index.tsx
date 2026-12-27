@@ -1,33 +1,193 @@
-import { EmptyState } from '@/components/arc/product-kit'
-import { ConversationList } from '@/features/workspace/conversation-list'
-import { useInbox } from '@/features/workspace/inbox'
-import { PendingSection } from '@/features/workspace/pending-section'
-import { useIsMobile } from '@/lib/hooks/use-mobile'
-import { createFileRoute,Navigate } from '@tanstack/react-router'
-import { useWorkspace } from '@vibeface/client/workspace/context.tsx'
-import { homeBot, homeEmptyCopy } from '@vibeface/client/workspace/home.ts'
-import { waitingItems } from '@vibeface/client/workspace/inbox.ts'
-import { MessageSquare } from 'lucide-react'
-import { useState } from 'react'
+import { Link, createFileRoute } from '@tanstack/react-router'
+import { useDevice } from '@vibeface/client/identity/context.tsx'
+import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
+import { createTicket, listTickets, type TicketState, type TicketSummary } from '@vibeface/client/tickets.ts'
+import { Alert } from '@vibeface/uiarc/alert/alert.tsx'
+import { Badge } from '@vibeface/uiarc/badge/badge.tsx'
+import { Button } from '@vibeface/uiarc/button/button.tsx'
+import { Card } from '@vibeface/uiarc/card/card.tsx'
+import { EmptyState } from '@vibeface/uiarc/empty-state/empty-state.tsx'
+import { Input } from '@vibeface/uiarc/input/input.tsx'
+import SegmentedControl from '@vibeface/uiarc/segmented-control/segmented-control.tsx'
+import { Textarea } from '@vibeface/uiarc/textarea/textarea.tsx'
+import { ListChecks, Plus, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
 
-export const Route = createFileRoute('/_app/')({
-  validateSearch: (search: Record<string, unknown>): { conversation?: string; work?: string; routine?: string; message?: string; notification?: string } => ({ ...(typeof search.notification === 'string' ? { notification: search.notification } : {}), ...(typeof search.message === 'string' ? { message: search.message } : {}), ...(typeof search.conversation === 'string' ? { conversation: search.conversation } : {}), ...(typeof search.work === 'string' ? { work: search.work } : {}), ...(typeof search.routine === 'string' ? { routine: search.routine } : {}) }),
-  component: Home,
-})
+export const Route = createFileRoute('/_app/')({ component: TicketsPage })
 
-/**
- * A phone shows the list with 待处理 on top. A wide screen, whose sidebar is the list, decides once per visit after the
- * first sync: something waiting keeps 待处理 in the pane, even after the last item is handled; else the last chat opens.
- */
-function Home() {
-  const workspace = useWorkspace()
-  const { conversation, work, routine, message, notification } = Route.useSearch()
-  const narrow = useIsMobile()
-  const items = useInbox()
-  const [stay, setStay] = useState<boolean | null>(null)
-  if (stay === null && workspace.synced) setStay(waitingItems(items).length > 0)
-  const bot = homeBot({ narrow: narrow || stay !== false, conversation, bots: workspace.bots, current: workspace.conversationId })
-  if (bot) return work ? <Navigate to="/b/$botId/work/$workId" params={{ botId: bot.bot_id, workId: work }} search={message ? { message } : {}} replace /> : <Navigate to="/b/$botId" params={{ botId: bot.bot_id }} search={{ ...(routine ? { routine } : {}), ...(message ? { message } : {}), ...(notification ? { notification } : {}) }} replace />
-  if (narrow || stay === false) return <ConversationList />
-  return <div className="mx-auto grid w-full max-w-(--page-width) gap-6">{items.length ? <PendingSection /> : stay ? <EmptyState icon={MessageSquare} title={homeEmptyCopy.pickBot} /> : null}</div>
+const FILTER_OPTIONS = [
+  { value: 'all', label: '全部' },
+  { value: 'open', label: '进行中' },
+  { value: 'finished', label: '已完成' },
+  { value: 'cancelled', label: '已取消' },
+]
+
+function TicketsPage() {
+  const { ready } = useDevice()
+  const [filter, setFilter] = useState<'all' | TicketState>('all')
+  const [tickets, setTickets] = useState<TicketSummary[]>([])
+  const [nodes, setNodes] = useState<NodeInfo[]>([])
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [showCreate, setShowCreate] = useState(false)
+
+  const [title, setTitle] = useState('')
+  const [prompt, setPrompt] = useState('')
+  const [cwd, setCwd] = useState('')
+  const [targetNode, setTargetNode] = useState('')
+  const [agent, setAgent] = useState('codex')
+  const [creating, setCreating] = useState(false)
+
+  const rpc = useCallback(
+    (method: string, params: Record<string, unknown>) => ready!.rpc(method, params),
+    [ready],
+  )
+
+  const refresh = useCallback(async () => {
+    if (!ready) return
+    setLoading(true)
+    setError(null)
+    try {
+      const [list, nodeList] = await Promise.all([
+        listTickets(rpc, { state: filter === 'all' ? undefined : filter, limit: 100 }),
+        listNodes(rpc),
+      ])
+      setTickets(list)
+      setNodes(nodeList)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setLoading(false)
+    }
+  }, [ready, rpc, filter])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+
+  async function onCreate(event: React.FormEvent) {
+    event.preventDefault()
+    if (!title.trim() || !prompt.trim() || !cwd.trim()) return
+    setCreating(true)
+    setError(null)
+    try {
+      await createTicket(rpc, {
+        title: title.trim(),
+        prompt: prompt.trim(),
+        cwd: cwd.trim(),
+        target_node: targetNode.trim() || undefined,
+        agent: agent.trim() || undefined,
+      })
+      setTitle('')
+      setPrompt('')
+      setShowCreate(false)
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-5">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-medium">工单台</h1>
+          <p className="text-sm opacity-70">线性签名工单，执行日志仅保存在执行节点本地按需拉取。</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" size="sm" onClick={() => void refresh()} disabled={loading}>
+            <RefreshCw className="h-4 w-4" />
+            刷新
+          </Button>
+          <Button size="sm" onClick={() => setShowCreate((v) => !v)}>
+            <Plus className="h-4 w-4" />
+            新建工单
+          </Button>
+        </div>
+      </header>
+
+      {error ? (
+        <Alert tone="danger" title="操作失败" onDismiss={() => setError(null)}>
+          {error}
+        </Alert>
+      ) : null}
+
+      <SegmentedControl
+        label="工单筛选"
+        options={FILTER_OPTIONS}
+        value={filter}
+        onValueChange={(v) => setFilter(v as 'all' | TicketState)}
+      />
+
+      {showCreate ? (
+        <Card title="派发新工单" description="指定目标节点、工作目录与执行代理。">
+          <form className="flex flex-col gap-3" onSubmit={(e) => void onCreate(e)}>
+            <Input label="标题" value={title} onChange={(e) => setTitle(e.target.value)} required />
+            <div className="grid gap-3 md:grid-cols-3">
+              <Input
+                label="目标节点 ID（留空默认本机）"
+                value={targetNode}
+                onChange={(e) => setTargetNode(e.target.value)}
+                list="vibeface-nodes"
+              />
+              <datalist id="vibeface-nodes">
+                {nodes.map((n) => (
+                  <option key={n.device_id} value={n.device_id}>
+                    {n.name || n.device_id}
+                  </option>
+                ))}
+              </datalist>
+              <Input label="代理（codex / antigravity / claude）" value={agent} onChange={(e) => setAgent(e.target.value)} />
+              <Input label="工作目录（绝对路径）" value={cwd} onChange={(e) => setCwd(e.target.value)} required />
+            </div>
+            <Textarea label="任务提示词" value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} required />
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="secondary" onClick={() => setShowCreate(false)}>
+                取消
+              </Button>
+              <Button type="submit" disabled={creating}>
+                {creating ? '派发中…' : '创建并派发'}
+              </Button>
+            </div>
+          </form>
+        </Card>
+      ) : null}
+
+      {tickets.length === 0 ? (
+        <EmptyState
+          title="暂无工单"
+          description="点击右上角新建工单，或通过 MCP / CLI 派发任务。"
+          icon={<ListChecks className="h-5 w-5" />}
+        />
+      ) : (
+        <div className="flex flex-col gap-3">
+          {tickets.map((ticket) => {
+            const tone =
+              ticket.state === 'open'
+                ? 'info'
+                : ticket.outcome === 'completed'
+                  ? 'success'
+                  : 'danger'
+            const label = ticket.state === 'finished' ? (ticket.outcome ?? 'finished') : ticket.state
+            return (
+              <Link
+                key={ticket.ticket_id}
+                to="/tickets/$ticketId"
+                params={{ ticketId: ticket.ticket_id }}
+                className="block"
+              >
+                <Card
+                  title={ticket.title}
+                  description={`${ticket.agent} · 节点 ${ticket.target_node.slice(0, 10)} · ${ticket.cwd}`}
+                  action={<Badge tone={tone}>{label}</Badge>}
+                />
+              </Link>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
 }

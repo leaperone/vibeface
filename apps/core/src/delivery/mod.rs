@@ -259,6 +259,7 @@ impl Delivery {
         }
         Ok(())
     }
+    #[allow(dead_code)]
     pub(crate) fn attach(&self, runtime: Weak<Runtime>) -> Result<()> {
         ensure!(
             self.runtime.set(runtime).is_ok(),
@@ -453,6 +454,7 @@ impl Delivery {
         }
         Ok(())
     }
+    #[allow(dead_code)]
     pub(crate) async fn shutdown(&self) {
         let publisher = self
             .publication_executor
@@ -717,6 +719,7 @@ impl Delivery {
     }
     /// The service this Node offers on the mesh: the paid terms its `Announce` gives when it can
     /// quote, else charity without an offer.
+    #[allow(dead_code)]
     pub(crate) fn mesh_role(&self) -> Option<crate::net::mesh::record::Role> {
         use crate::net::mesh::record::{Offer, Role, ServiceKind};
         let config = self.config();

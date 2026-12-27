@@ -1,6 +1,7 @@
 //! CLI stdio MCP server (`vibeface mcp`) and local operator token/approval helpers.
+//! Shares the exact 14-tool catalog from `vibeface_control::mcp` with Core HTTP `/mcp`.
 use crate::{
-    cli_client::session::{Profile, require_accepted},
+    cli_client::session::Profile,
     manage::{self, ClientAccess},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -9,11 +10,6 @@ use serde_json::{Value, json};
 use std::{io::Write as _, path::PathBuf};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use vibeface_bridge::platform::privatefs;
-use vibeface_client::{
-    Action, LogFilter, ReadRequest,
-    history::{HistoryRequest, HistorySection},
-    wire::{InputIntent, InputRequest, InputRoute, InputTarget, WorkspaceCommand},
-};
 use vibeface_control::mcp;
 
 #[derive(Args)]
@@ -101,10 +97,9 @@ pub async fn run(options: McpOptions) -> Result<()> {
                         "{}",
                         serde_json::to_string_pretty(&json!({
                             "token_id": result["token_id"],
-                            "label": result["label"],
-                            "created_ms": result["created_ms"],
+                            "label": label,
                             "secret_output": path,
-                            "secret_saved": true,
+                            "secret_saved": true
                         }))?
                     );
                 } else {
@@ -235,256 +230,22 @@ pub async fn handle_jsonrpc(profile: &Profile, request: Value) -> Option<Value> 
 }
 
 async fn call_tool(profile: &Profile, name: &str, args: Value) -> Result<Value> {
+    let client = profile.client().await?;
     match name {
-        "vibeface_nodes" => profile.read(ReadRequest::Nodes).await,
-        "vibeface_list_bots" => profile.read(ReadRequest::Home).await,
-        "vibeface_workspace_state" => profile.read(ReadRequest::Workspace).await,
-        "vibeface_open_works" => profile.read(ReadRequest::OpenWorks).await,
-        "vibeface_work_status" => {
-            profile
-                .read(ReadRequest::Work {
-                    conversation_id: required_str(&args, "conversation_id")?,
-                    work_id: required_str(&args, "work_id")?,
-                })
-                .await
-        }
-        "vibeface_conversation_history" => {
-            let section: HistorySection = serde_json::from_value(args["section"].clone())
-                .context("invalid conversation history section")?;
-            let req = HistoryRequest {
-                conversation_id: required_str(&args, "conversation_id")?,
-                section,
-                cursor: opt_str(&args, "cursor"),
-                limit: args["limit"].as_u64().map(|v| v as usize).unwrap_or(50),
-            };
-            profile.read(ReadRequest::ConversationHistory(req)).await
-        }
-        "vibeface_questions" => profile.read(ReadRequest::Questions).await,
-        "vibeface_read_logs" => {
-            let level = match args.get("level") {
-                Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone())?),
-                _ => None,
-            };
-            let sources = match args.get("sources") {
-                Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
-                _ => Vec::new(),
-            };
-            let filter = LogFilter {
-                since_ms: args["since_ms"].as_i64(),
-                until_ms: args["until_ms"].as_i64(),
-                level,
-                sources,
-                conversation_id: opt_str(&args, "conversation_id"),
-                work_id: opt_str(&args, "work_id"),
-                text: opt_str(&args, "contains").or_else(|| opt_str(&args, "text")),
-                limit: args["limit"].as_u64().map(|v| v as usize),
-            };
-            profile.read(ReadRequest::LogsFiltered(filter)).await
-        }
-        "vibeface_send_input" => {
-            let conversation_id = required_str(&args, "conversation_id")?;
-            let text = required_str(&args, "text")?;
-            let message_id = opt_str(&args, "message_id")
-                .unwrap_or_else(|| format!("mcp-{}", uuid::Uuid::new_v4().simple()));
-            let target: InputTarget = match args.get("target") {
-                Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
-                _ => {
-                    let home = profile.read(ReadRequest::Home).await?;
-                    let bot_id = home["bots"]
-                        .as_array()
-                        .and_then(|bots| {
-                            bots.iter()
-                                .find(|b| b["conversation_id"] == conversation_id)
-                                .and_then(|b| b["bot_id"].as_str())
-                        })
-                        .context("bot not found for conversation_id; pass explicit target")?
-                        .to_owned();
-                    InputTarget::BotMain { bot_id }
-                }
-            };
-            let input = InputRequest {
-                message_id,
-                route: InputRoute {
-                    target,
-                    intent: InputIntent::Continue,
-                    expected_revision: None,
-                    sequence: 0,
-                },
-                text,
-                attachments: Vec::new(),
-                report_results: true,
-                quotes: None,
-            };
-            let op = profile
-                .submit(Action::Input {
-                    conversation_id,
-                    input,
-                })
-                .await?;
-            require_accepted(&op)?;
-            Ok(serde_json::to_value(op)?)
-        }
-        "vibeface_workspace_command" => {
-            let command: WorkspaceCommand =
-                serde_json::from_value(args["command"].clone()).context("invalid command")?;
-            let op = profile.submit(Action::Workspace { command }).await?;
-            require_accepted(&op)?;
-            Ok(serde_json::to_value(op)?)
-        }
-        "vibeface_answer_question" => {
-            let question_id = required_str(&args, "question_id")?;
-            let text = required_str(&args, "text")?;
-            let conversation_id = match opt_str(&args, "conversation_id") {
-                Some(c) => c,
-                None => {
-                    let questions = profile.read(ReadRequest::Questions).await?;
-                    questions["questions"]
-                        .as_array()
-                        .and_then(|list| {
-                            list.iter()
-                                .find(|q| q["question_id"] == question_id)
-                                .and_then(|q| q["conversation_id"].as_str())
-                        })
-                        .context("question not found; pass conversation_id")?
-                        .to_owned()
-                }
-            };
-            let op = profile
-                .submit(Action::Answer {
-                    conversation_id,
-                    question_id,
-                    text,
-                })
-                .await?;
-            require_accepted(&op)?;
-            Ok(serde_json::to_value(op)?)
-        }
-        "vibeface_stop_reply" => {
-            let op = profile
-                .submit(Action::StopReply {
-                    conversation_id: required_str(&args, "conversation_id")?,
-                    trigger: required_str(&args, "trigger")?,
-                })
-                .await?;
-            require_accepted(&op)?;
-            Ok(serde_json::to_value(op)?)
-        }
-        "vibeface_dispatch_work" => {
-            let agent = match args.get("agent") {
-                Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone())?),
-                _ => None,
-            };
-            let op = profile
-                .submit(Action::DispatchWork {
-                    conversation_id: required_str(&args, "conversation_id")?,
-                    call_ref: required_str(&args, "call_ref")?,
-                    title: required_str(&args, "title")?,
-                    prompt: required_str(&args, "prompt")?,
-                    target_node: opt_str(&args, "target_node"),
-                    agent,
-                    cwd: opt_str(&args, "cwd"),
-                    model: opt_str(&args, "model"),
-                    effort: opt_str(&args, "effort"),
-                    continues: opt_str(&args, "continues"),
-                    thread: opt_str(&args, "thread"),
-                    isolation: opt_str(&args, "isolation"),
-                })
-                .await?;
-            require_accepted(&op)?;
-            Ok(serde_json::to_value(op)?)
-        }
-        "vibeface_stop_work" => {
-            let op = profile
-                .submit(Action::StopWork {
-                    conversation_id: required_str(&args, "conversation_id")?,
-                    work_id: required_str(&args, "work_id")?,
-                })
-                .await?;
-            require_accepted(&op)?;
-            Ok(serde_json::to_value(op)?)
-        }
-        "vibeface_create_invite" => {
-            let mut session = profile.key.connect_endpoint(&profile.endpoint).await?;
-            let link = session.invite().await?;
-            Ok(json!({
-                "link": link,
-                "single_use": true,
-                "expires_in_seconds": 600,
-            }))
-        }
-        "vibeface_join_requests" => {
-            let mut session = profile.key.connect_endpoint(&profile.endpoint).await?;
-            let requests: Vec<Value> = session
-                .requests()
-                .await?
-                .into_iter()
-                .map(strip_join_secrets)
-                .collect();
-            Ok(json!({ "requests": requests }))
-        }
-        _ => anyhow::bail!("unknown tool: {name}"),
-    }
-}
-
-fn strip_join_secrets(mut request: Value) -> Value {
-    if let Some(obj) = request.as_object_mut() {
-        for sensitive in ["commit", "admin_nonce", "joiner_nonce", "code"] {
-            obj.remove(sensitive);
-        }
-    }
-    request
-}
-
-fn required_str(args: &Value, key: &str) -> Result<String> {
-    let value = args[key]
-        .as_str()
-        .with_context(|| format!("{key} is required"))?;
-    ensure!(!value.trim().is_empty(), "{key} must not be empty");
-    Ok(value.to_owned())
-}
-
-fn opt_str(args: &Value, key: &str) -> Option<String> {
-    args[key].as_str().map(str::to_owned)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mcp_catalog_parity_matches_shared_control_definitions() {
-        let listed = mcp::tools_list_value();
-        let names: Vec<&str> = listed["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names.len(), 16);
-        assert!(names.contains(&"vibeface_dispatch_work"));
-        assert!(names.contains(&"vibeface_nodes"));
-        assert!(names.contains(&"vibeface_create_invite"));
-        assert!(names.contains(&"vibeface_join_requests"));
-    }
-
-    #[test]
-    fn strip_join_secrets_removes_sas_and_commit_fields() {
-        let cleaned = strip_join_secrets(json!({
-            "join_id": "abc",
-            "status": "confirming",
-            "commit": "secret-commit",
-            "admin_nonce": "n1",
-            "joiner_nonce": "n2",
-            "code": "123456",
-            "name": "t3os-1",
-        }));
-        assert_eq!(cleaned["join_id"], "abc");
-        assert_eq!(cleaned["name"], "t3os-1");
-        for sensitive in ["commit", "admin_nonce", "joiner_nonce", "code"] {
-            assert!(
-                cleaned.get(sensitive).is_none(),
-                "{sensitive} must be stripped"
-            );
-        }
+        "vibeface_nodes" => client.rpc("nodes", json!({})).await,
+        "vibeface_node_settings" => client.rpc("node_settings", args).await,
+        "vibeface_configure_node" => client.rpc("configure_node", args).await,
+        "vibeface_configure_provider" => client.rpc("configure_provider", args).await,
+        "vibeface_probe_providers" => client.rpc("probe_providers", args).await,
+        "vibeface_ticket_create" => client.rpc("ticket_create", args).await,
+        "vibeface_ticket_list" => client.rpc("ticket_list", args).await,
+        "vibeface_ticket_get" => client.rpc("ticket_get", args).await,
+        "vibeface_ticket_cancel" => client.rpc("ticket_cancel", args).await,
+        "vibeface_ticket_logs" => client.rpc("ticket_logs", args).await,
+        "vibeface_node_chat" => client.rpc("node_chat", args).await,
+        "vibeface_read_logs" => client.logs(args).await,
+        "vibeface_create_invite" => client.node_invite().await,
+        "vibeface_join_requests" => client.pending_joins().await,
+        _ => anyhow::bail!("unknown MCP tool '{name}'"),
     }
 }

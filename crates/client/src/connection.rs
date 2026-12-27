@@ -170,6 +170,7 @@ pub struct Connection {
     shutdown: watch::Sender<bool>,
 }
 impl Connection {
+    #[allow(dead_code)]
     pub(crate) fn disconnected() -> Self {
         let (requests, receiver) = mpsc::channel(LIMIT);
         let (probe_requests, probe_receiver) = mpsc::channel(1);
@@ -399,6 +400,7 @@ impl Connection {
     pub async fn call_bytes(&self, bytes: Vec<u8>) -> Result<Value> {
         self.enqueue(bytes, None).await
     }
+    #[allow(dead_code)]
     pub(crate) async fn call_staged(
         &self,
         bytes: Vec<u8>,

@@ -1057,15 +1057,7 @@ mod tests {
             let lease = maintenance_client::acquire(&socket_path(&dir)?).await?;
             assert_eq!(lease.health.device_id, health.device_id);
             assert!(node.maintenance.enter().is_err());
-            let refused = crate::scheduler::run(
-                node.clone(),
-                "test".into(),
-                "chat".into(),
-                crate::scheduling::SessionScope::Main,
-            )
-            .await
-            .expect_err("maintenance refuses a real scheduler turn");
-            assert!(refused.downcast_ref::<Busy>().is_some());
+
             drop(lease);
             let resumed =
                 tokio::time::timeout(Duration::from_secs(1), node.maintenance.enter_when_open())

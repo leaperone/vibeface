@@ -177,25 +177,38 @@ pub struct ProviderOptions {
     pub command: ProviderAction,
 }
 
+pub fn parse_provider(value: &str) -> Result<vibeface_control::provider::Provider, String> {
+    use vibeface_control::provider::Provider;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(Provider::Codex),
+        "cursor" => Ok(Provider::Cursor),
+        "claude" => Ok(Provider::Claude),
+        "pi" => Ok(Provider::Pi),
+        "opencode" => Ok(Provider::Opencode),
+        "antigravity" | "agy" => Ok(Provider::Antigravity),
+        _ => Err(format!("unknown provider '{value}'")),
+    }
+}
+
 #[derive(Subcommand)]
 pub enum ProviderAction {
-    /// Change a provider: {"bot","execution","execution_model","bin","app_server","connect_local","env","opencode_endpoint"}.
+    /// Change a provider: {"execution","execution_model","bin","connect_local","env"}.
     Configure {
-        #[arg(value_enum)]
-        provider: crate::triage::Provider,
+        #[arg(value_parser = parse_provider)]
+        provider: vibeface_control::provider::Provider,
         /// The change as a JSON object; absent fields keep their value. `-` reads it from
         /// standard input, for one holding API keys.
         change: String,
     },
     /// Check whether a provider is ready.
     Probe {
-        #[arg(value_enum)]
-        provider: crate::triage::Provider,
+        #[arg(value_parser = parse_provider)]
+        provider: vibeface_control::provider::Provider,
     },
     /// List a provider's models.
     Models {
-        #[arg(value_enum)]
-        provider: crate::triage::Provider,
+        #[arg(value_parser = parse_provider)]
+        provider: vibeface_control::provider::Provider,
     },
     /// Test the Codex App Server connection.
     TestCodex,
@@ -576,8 +589,6 @@ pub enum ClientAction {
     #[command(flatten)]
     Lifecycle(crate::client_lifecycle::LifecycleCommand),
     #[command(flatten)]
-    Business(crate::client_commands::BusinessCommand),
-    #[command(flatten)]
     Access(crate::cli_client::ClientCommand),
     /// Create a personal network on this empty Node, with this client as its first manager.
     CreateNetwork {
@@ -667,7 +678,6 @@ pub async fn client(options: ClientOptions) -> Result<()> {
     let access = options.access;
     match options.command {
         ClientAction::Lifecycle(command) => crate::client_lifecycle::run(&access, command).await,
-        ClientAction::Business(command) => crate::cli_client::business(&access, command).await,
         ClientAction::Access(command) => crate::cli_client::run(&access, command).await,
         ClientAction::CreateNetwork {
             recovery_file,
@@ -788,7 +798,17 @@ pub async fn client(options: ClientOptions) -> Result<()> {
             let members: Option<Vec<_>> = members
                 .as_deref()
                 .map(|source| {
-                    serde_json::from_value(crate::client_commands::json_document(source)?)
+                    let raw = if source == "-" {
+                        let mut s = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut s)?;
+                        s
+                    } else if let Some(path) = source.strip_prefix('@') {
+                        std::fs::read_to_string(path)?
+                    } else {
+                        source.to_owned()
+                    };
+                    let doc: Value = serde_json::from_str(&raw)?;
+                    serde_json::from_value(doc)
                         .context("--members must be a JSON array of Member objects")
                 })
                 .transpose()?;
@@ -952,7 +972,6 @@ async fn signed(
         ClientAction::CreateNetwork { .. }
         | ClientAction::Enroll { .. }
         | ClientAction::Recover { .. }
-        | ClientAction::Business(_)
         | ClientAction::Lifecycle(_)
         | ClientAction::Access(_) => unreachable!("handled before connecting"),
     };
@@ -998,456 +1017,4 @@ async fn approve(
         }
     }
     session.grant_join(join_id, manage).await
-}
-
-#[derive(Args)]
-pub struct BotsOptions {
-    #[command(flatten)]
-    pub access: ClientAccess,
-    #[command(subcommand)]
-    pub command: BotsAction,
-}
-
-#[derive(Subcommand)]
-pub enum BotsAction {
-    /// List bots and which one is primary.
-    List,
-    /// Create a bot.
-    Create {
-        #[arg(long)]
-        name: String,
-        #[arg(long, default_value = "")]
-        instructions: String,
-        /// Node whose folder the bot works in; needs --cwd.
-        #[arg(long, requires = "cwd")]
-        project_node: Option<String>,
-        #[arg(long, requires = "project_node")]
-        cwd: Option<String>,
-    },
-    /// Delete a bot by its conversation ID.
-    Delete { conversation_id: String },
-    /// Make a bot the primary one.
-    SetPrimary { conversation_id: String },
-    /// Move a bot's project folder, or clear it.
-    SetProject {
-        conversation_id: String,
-        #[arg(long, requires = "cwd", conflicts_with = "clear")]
-        project_node: Option<String>,
-        #[arg(long, requires = "project_node")]
-        cwd: Option<String>,
-        #[arg(long, required_unless_present = "project_node")]
-        clear: bool,
-    },
-    /// Pause, resume or delete one of a bot's schedules.
-    Schedule {
-        conversation_id: String,
-        schedule_id: String,
-        #[arg(value_enum)]
-        action: ScheduleAction,
-    },
-    /// Show one of a bot's memories.
-    Memory {
-        conversation_id: String,
-        memory_id: String,
-    },
-    /// Write or replace one memory.
-    Remember {
-        conversation_id: String,
-        memory_id: String,
-        text: String,
-    },
-    /// Delete one memory.
-    Forget {
-        conversation_id: String,
-        memory_id: String,
-    },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub enum ScheduleAction {
-    Pause,
-    Resume,
-    Delete,
-}
-
-fn project(node: Option<String>, cwd: Option<String>) -> Value {
-    match (node, cwd) {
-        (Some(node), Some(cwd)) => json!({"target_node":node,"cwd":cwd}),
-        _ => Value::Null,
-    }
-}
-
-pub async fn bots(options: BotsOptions) -> Result<()> {
-    let access = options.access;
-    let dir = &access.data_dir;
-    match &options.command {
-        BotsAction::List => return print(&operator(dir, "rpc", json!({"method":"bots"})).await?),
-        BotsAction::Memory {
-            conversation_id,
-            memory_id,
-        } => {
-            return print(&operator(dir, "rpc", json!({"method":"memory_state","conversation_id":conversation_id,"memory_id":memory_id})).await?);
-        }
-        _ => {}
-    }
-    let profile = crate::cli_client::session::Profile::open(&access)?;
-    let mut identifiers = json!({});
-    let action = match options.command {
-        BotsAction::Create {
-            name,
-            instructions,
-            project_node,
-            cwd,
-        } => {
-            let bot_id = uuid::Uuid::new_v4().simple().to_string();
-            let conversation_id = uuid::Uuid::new_v4().simple().to_string();
-            identifiers = json!({"bot_id":bot_id,"conversation_id":conversation_id});
-            client::Action::CreateBot {
-                bot_id,
-                conversation_id,
-                name,
-                instructions,
-                scheduler_node: profile.endpoint.node_id().to_owned(),
-                project: serde_json::from_value(project(project_node, cwd))?,
-            }
-        }
-        BotsAction::Delete { conversation_id } => client::Action::DeleteBot { conversation_id },
-        BotsAction::SetPrimary { conversation_id } => {
-            client::Action::SetPrimaryBot { conversation_id }
-        }
-        BotsAction::SetProject {
-            conversation_id,
-            project_node,
-            cwd,
-            clear: _,
-        } => client::Action::SetBotProject {
-            conversation_id,
-            project: serde_json::from_value(project(project_node, cwd))?,
-        },
-        BotsAction::Schedule {
-            conversation_id,
-            schedule_id,
-            action,
-        } => client::Action::Schedule {
-            conversation_id,
-            schedule_id,
-            action: match action {
-                ScheduleAction::Pause => client::wire::ScheduleAction::Pause,
-                ScheduleAction::Resume => client::wire::ScheduleAction::Resume,
-                ScheduleAction::Delete => client::wire::ScheduleAction::Delete,
-            },
-        },
-        BotsAction::Remember {
-            conversation_id,
-            memory_id,
-            text,
-        } => memory_action(&profile, conversation_id, memory_id, Some(text)).await?,
-        BotsAction::Forget {
-            conversation_id,
-            memory_id,
-        } => memory_action(&profile, conversation_id, memory_id, None).await?,
-        BotsAction::List | BotsAction::Memory { .. } => unreachable!("read as the local operator"),
-    };
-    let operation = profile.submit(action).await?;
-    identifiers["operation"] = serde_json::to_value(&operation)?;
-    if let Some(result) = &operation.result {
-        identifiers["result"] = result.clone();
-    }
-    profile.print(&identifiers)?;
-    crate::cli_client::session::require_accepted(&operation)
-}
-
-async fn memory_action(
-    profile: &crate::cli_client::session::Profile,
-    conversation_id: String,
-    memory_id: String,
-    after: Option<String>,
-) -> Result<client::Action> {
-    let state = profile
-        .read(client::ReadRequest::Memory {
-            conversation_id: conversation_id.clone(),
-            memory_id: memory_id.clone(),
-        })
-        .await?;
-    let base: client::MemoryBase = serde_json::from_value(memory_base(&state["current"])?)?;
-    ensure!(
-        after.is_some() || base.version.is_some(),
-        "there is no such memory to delete"
-    );
-    Ok(client::Action::Memory {
-        conversation_id,
-        memory_id,
-        base,
-        after,
-    })
-}
-
-/// The version a change stands on: none for a new memory.
-fn memory_base(current: &Value) -> Result<Value> {
-    if current.is_null() {
-        return Ok(json!({"epoch":vibeface_control::DATA_EPOCH,"version":null}));
-    }
-    let metadata = &current["metadata"];
-    Ok(json!({"epoch":metadata["epoch"],"version":{
-        "revision":metadata["revision"].as_str().context("memory revision is missing")?,
-        "control_revision":metadata["control_revision"].as_u64().context("memory control revision is missing")?,
-        "source_event_hash":metadata["source_event_hash"].as_str().context("memory source is missing")?,
-    }}))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-
-    #[derive(Parser)]
-    struct Cli {
-        #[command(subcommand)]
-        command: Command,
-    }
-
-    #[derive(Subcommand)]
-    enum Command {
-        Relay(RelayOptions),
-        Config(ConfigOptions),
-        Client(ClientOptions),
-        Bots(BotsOptions),
-        Call(Call),
-        Node(NodeOptions),
-    }
-
-    fn parse(args: &[&str]) -> Result<Command> {
-        Ok(Cli::try_parse_from(std::iter::once("vibeface").chain(args.iter().copied()))?.command)
-    }
-
-    #[test]
-    fn recovery_review_needs_no_replacement_file_and_keeps_selection_explicit() -> Result<()> {
-        let Command::Client(options) = parse(&[
-            "client",
-            "recover",
-            "--review",
-            "--recovery-file",
-            "/tmp/original.json",
-        ])?
-        else {
-            anyhow::bail!("expected client recovery")
-        };
-        let ClientAction::Recover {
-            review,
-            new_recovery_file,
-            members,
-            ..
-        } = options.command
-        else {
-            anyhow::bail!("expected recovery options")
-        };
-        assert!(review);
-        assert_eq!(new_recovery_file, None);
-        assert_eq!(members, None);
-        assert!(parse(&["client", "recover", "--recovery-file", "/tmp/original.json"]).is_err());
-        assert!(
-            parse(&[
-                "client",
-                "recover",
-                "--review",
-                "--recovery-file",
-                "/tmp/original.json",
-                "--members",
-                "[]"
-            ])
-            .is_err()
-        );
-        let Command::Client(options) = parse(&[
-            "client",
-            "recover",
-            "--recovery-file",
-            "/tmp/original.json",
-            "--new-recovery-file",
-            "/tmp/replacement.json",
-            "--members",
-            "[]",
-        ])?
-        else {
-            anyhow::bail!("expected client recovery")
-        };
-        let ClientAction::Recover {
-            review, members, ..
-        } = options.command
-        else {
-            anyhow::bail!("expected recovery options")
-        };
-        assert!(!review);
-        assert_eq!(members.as_deref(), Some("[]"));
-        Ok(())
-    }
-
-    #[test]
-    fn client_routing_overrides_pin_the_requested_node_and_keep_the_identity() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("cli-routing-{}", uuid::Uuid::new_v4()));
-        let mut key = ClientKey::create(&root, "synthetic routing password")?;
-        let network = "a".repeat(64);
-        key.remember(
-            &network,
-            Entry {
-                origin: "http://127.0.0.1:4790".into(),
-                node_id: "b".repeat(64),
-            },
-        )?;
-        let target = "c".repeat(64);
-        let Command::Client(options) = parse(&[
-            "client",
-            "read",
-            "nodes",
-            "--url",
-            "http://127.0.0.1:4795",
-            "--node",
-            &target,
-        ])?
-        else {
-            anyhow::bail!("expected client")
-        };
-        assert_eq!(
-            options.access.entry(&key)?,
-            Some(Entry {
-                origin: "http://127.0.0.1:4795".into(),
-                node_id: target
-            })
-        );
-        assert_eq!(key.network_id(), Some(network.as_str()));
-        assert_eq!(key.entry().unwrap().node_id, "b".repeat(64));
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    #[test]
-    fn relay_volunteering_sends_only_the_given_limits() -> Result<()> {
-        let Command::Relay(options) = parse(&[
-            "relay",
-            "volunteer",
-            "on",
-            "--rate",
-            "16384",
-            "--url",
-            "http://relay.example:3340",
-        ])?
-        else {
-            bail!("relay")
-        };
-        assert_eq!(
-            relay_change(options.command),
-            Some(json!({"volunteer":true,"rate":16384,"url":"http://relay.example:3340"}))
-        );
-        let Command::Relay(options) = parse(&["relay", "volunteer", "off"])? else {
-            bail!("relay")
-        };
-        assert_eq!(
-            relay_change(options.command),
-            Some(json!({"volunteer":false}))
-        );
-        let Command::Relay(options) = parse(&["relay", "status"])? else {
-            bail!("relay")
-        };
-        assert_eq!(relay_change(options.command), None);
-        assert!(parse(&["relay", "volunteer", "maybe"]).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn config_values_are_json_or_else_text() -> Result<()> {
-        assert_eq!(config_value("true"), json!(true));
-        assert_eq!(
-            config_value("[\"vibeface://a@b:1\"]"),
-            json!(["vibeface://a@b:1"])
-        );
-        assert_eq!(config_value("lab-1"), json!("lab-1"));
-        assert_eq!(config_value("null"), Value::Null);
-        let Command::Config(options) =
-            parse(&["config", "set", "network.mesh.allow_private", "true"])?
-        else {
-            bail!("config")
-        };
-        let ConfigAction::Set { key, value } = options.command;
-        assert_eq!(
-            (key.as_str(), value.as_str()),
-            ("network.mesh.allow_private", "true")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn calls_take_a_json_object_and_client_commands_parse() -> Result<()> {
-        assert_eq!(json_arg(None)?, json!({}));
-        assert_eq!(json_arg(Some(r#"{"op":"list"}"#))?, json!({"op":"list"}));
-        assert!(json_arg(Some("[1]")).is_err());
-        assert!(json_arg(Some("not json")).is_err());
-        let node = std::env::temp_dir().join("node");
-        let node = node.to_str().context("a UTF-8 temporary directory")?;
-        assert!(matches!(
-            parse(&["call", "node_settings", "--data-dir", node])?,
-            Command::Call(Call { method, .. }) if method == "node_settings"
-        ));
-        assert!(matches!(
-            parse(&["client", "approve", "abc", "--code", "123456", "--manage"])?,
-            Command::Client(ClientOptions {
-                command: ClientAction::Approve {
-                    manage: true,
-                    code: Some(_),
-                    reject: false,
-                    ..
-                },
-                ..
-            })
-        ));
-        assert!(parse(&["client", "approve", "abc", "--reject", "--manage"]).is_err());
-        assert!(
-            parse(&[
-                "client",
-                "create-network",
-                "--recovery-file",
-                "relative.json"
-            ])
-            .is_err()
-        );
-        assert!(
-            parse(&["bots", "set-project", "c1"]).is_err(),
-            "clear or a folder"
-        );
-        assert!(parse(&["bots", "set-project", "c1", "--clear"]).is_ok());
-        assert!(parse(&["bots", "create", "--name", "x", "--cwd", "/w"]).is_err());
-        assert!(matches!(
-            parse(&["node", "configure", "--no-manager"])?,
-            Command::Node(NodeOptions {
-                command: NodeAction::Configure {
-                    no_manager: true,
-                    ..
-                },
-                ..
-            })
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn a_memory_change_stands_on_the_current_version() -> Result<()> {
-        assert_eq!(
-            memory_base(&Value::Null)?,
-            json!({"epoch":1,"version":null})
-        );
-        let current = json!({"memory_id":"m","text":"t","metadata":{"epoch":1,"revision":"aa",
-            "control_revision":3,"source_event_hash":"bb","origin":"user"}});
-        assert_eq!(
-            memory_base(&current)?,
-            json!({"epoch":1,"version":{"revision":"aa","control_revision":3,"source_event_hash":"bb"}})
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn the_client_key_lives_beside_the_node_data_by_default() {
-        let dir = default_client_dir();
-        if !dir.as_os_str().is_empty() {
-            assert_eq!(dir.file_name().unwrap(), ".vibeface-client");
-            assert_eq!(dir.parent(), default_data_dir().parent());
-        }
-    }
 }

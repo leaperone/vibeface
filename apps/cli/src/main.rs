@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -9,20 +9,16 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 use vibeface_bridge::platform::privatefs;
-use vibeface_bridge::transport;
 use vibeface_control::{
     ControlRequest,
     init::{DEFAULT_LISTEN, DEFAULT_LOCAL_LISTEN, InitOptions},
     maintenance::{self, MaintenanceCommand, MaintenanceResponse, SecretString, WalletCommand},
-    osc7501::{ProgramState, ProgramStatus, TerminalStatusReport},
 };
 
 mod cli_client;
-mod client_commands;
 mod client_lifecycle;
 mod desktop_node;
 mod logs;
@@ -31,10 +27,8 @@ mod mcp;
 mod service;
 mod terminal;
 mod trace;
-mod triage;
 mod tui;
 mod update;
-mod watch;
 
 const NO_HOME: &str = "no absolute home directory: pass --data-dir or set VIBEFACE_DATA_DIR";
 #[derive(Parser)]
@@ -89,15 +83,15 @@ enum Action {
     Node(manage::NodeOptions),
     /// Configure and check the AI providers on this Node.
     Provider(manage::ProviderOptions),
-    /// List, create and manage bots, their schedules and memories.
-    Bots(manage::BotsOptions),
+    /// Manage linear tickets (`create`, `list`, `get`, `cancel`, `logs`).
+    Ticket(cli_client::ticket::TicketOptions),
     /// Inspect delivery orders and the Nodes that offer delivery.
     Delivery(manage::DeliveryOptions),
     /// Volunteer this Node's relay to the public mesh.
     Relay(manage::RelayOptions),
     /// Manage the personal network as an approved management client.
     Client(manage::ClientOptions),
-    /// Talk to a Bot in its shared conversation.
+    /// Stateless chat with a Node agent (writes zero DB rows).
     Chat(cli_client::chat::ChatOptions),
     /// Run the stdio MCP server or manage MCP tokens and OAuth approval codes.
     Mcp(mcp::McpOptions),
@@ -108,46 +102,6 @@ enum Action {
     /// Internal Desktop managed Node provisioning interface.
     #[command(hide = true)]
     DesktopNode(crate::desktop_node::DesktopNode),
-    /// Call a local tool with JSON arguments.
-    Tool {
-        /// Tool name.
-        name: String,
-        /// Tool arguments as JSON.
-        #[arg(long)]
-        json: String,
-        /// Stable reference for this tool call.
-        #[arg(long)]
-        call_ref: Option<String>,
-    },
-    /// Read from a Codex App Server or send a coordinated turn.
-    Codex {
-        /// Codex App Server socket path: the Node's own App Server. Give the user's own Codex
-        /// App Server socket to read their sessions; `send` finds that one through the Node.
-        #[arg(long, env = "VIBEFACE_CODEX_SOCKET")]
-        socket: Option<PathBuf>,
-        #[command(subcommand)]
-        command: CodexCommand,
-    },
-    /// Run a command under a transparent PTY that observes OSC 7501 status updates.
-    Watch(Watch),
-    /// Report one OSC 7501 terminal status update to the local Node.
-    Report(Report),
-    /// Inspect or update the coordination queue.
-    Triage(Triage),
-    /// List pending coordination requests.
-    Requests(LocalNode),
-    /// Answer a coordination request.
-    Respond {
-        /// Request to answer.
-        request_id: String,
-        /// Response as JSON.
-        result: String,
-        /// Target Node ID.
-        #[arg(long)]
-        node: Option<String>,
-        #[command(flatten)]
-        local: LocalNode,
-    },
     /// Append a structured log record.
     Log(logs::LogRecord),
     /// Read or follow structured Node logs.
@@ -191,8 +145,8 @@ struct Init {
     #[arg(long)]
     allow_insecure_lan: bool,
     /// Provider for the coordinating Agent.
-    #[arg(long, value_enum, requires = "workspace")]
-    manager: Option<triage::Provider>,
+    #[arg(long, requires = "workspace", value_parser = manage::parse_provider)]
+    manager: Option<vibeface_control::provider::Provider>,
     /// Workspace for the coordinating Agent.
     #[arg(long, requires = "manager")]
     workspace: Option<PathBuf>,
@@ -201,7 +155,7 @@ struct Init {
     model: Option<String>,
     /// Provider executable override.
     #[arg(long = "bin", value_name = "PROVIDER=PATH", value_parser = provider_bin)]
-    bins: Vec<(triage::Provider, PathBuf)>,
+    bins: Vec<(vibeface_control::provider::Provider, PathBuf)>,
     /// Codex App Server socket path.
     #[arg(long)]
     codex_socket: Option<PathBuf>,
@@ -277,11 +231,7 @@ impl From<Init> for InitOptions {
             roots: args.roots,
             no_local_auto_access: args.no_local_auto_access,
             allow_insecure_lan: args.allow_insecure_lan,
-            bins: args
-                .bins
-                .into_iter()
-                .map(|(provider, path)| (provider.into(), path))
-                .collect(),
+            bins: args.bins.into_iter().collect(),
             codex_socket: args.codex_socket,
             relays: args.relays,
             relay_tokens: args.relay_tokens,
@@ -301,7 +251,7 @@ impl From<Init> for InitOptions {
             no_mesh: args.no_mesh,
             mesh_network: args.mesh_network,
             bootstrap: args.bootstrap,
-            manager: args.manager.map(Into::into),
+            manager: args.manager,
             workspace: args.workspace,
             model: args.model,
         }
@@ -555,45 +505,6 @@ enum WalletBudgetAction {
     },
 }
 
-#[derive(Subcommand)]
-enum CodexCommand {
-    /// Call a read-only App Server method.
-    Call {
-        /// App Server method name.
-        method: String,
-        /// Method parameters as JSON, in the App Server's own camelCase names, as in
-        /// '{"threadId":"<thread>"}'.
-        params: Option<String>,
-    },
-    /// Send a turn through the coordinator into an existing thread. The Node says which App
-    /// Server has it: its own, or the user's own Codex set as the App Server socket, where the
-    /// session keeps its own approval, sandbox and model. A thread neither has is refused with
-    /// nothing registered or sent.
-    Send {
-        /// Thread ID.
-        thread: String,
-        /// Turn text.
-        text: String,
-        /// Stable turn ID.
-        #[arg(long)]
-        id: String,
-        /// Model name for this provider.
-        #[arg(long)]
-        model: Option<String>,
-        /// Provider reasoning effort.
-        #[arg(long)]
-        effort: Option<String>,
-        /// Image attachment. Repeat for multiple images.
-        #[arg(long)]
-        image: Vec<String>,
-    },
-    /// Stream events for a thread.
-    Watch {
-        /// Thread ID.
-        thread: String,
-    },
-}
-
 #[derive(Args)]
 struct LocalNode {
     /// Node data directory.
@@ -602,184 +513,6 @@ struct LocalNode {
     /// Local Node URL. Only loopback addresses are accepted.
     #[arg(long, env = "VIBEFACE_TRIAGE_URL")]
     node_url: Option<String>,
-}
-
-#[derive(Args)]
-struct Watch {
-    /// Application identifier fallback when OSC 7501 frames omit `app`.
-    #[arg(long)]
-    app: Option<String>,
-    /// Stable terminal session identifier.
-    #[arg(long)]
-    session_id: Option<String>,
-    /// Working directory for the child command and reported metadata.
-    #[arg(long)]
-    cwd: Option<PathBuf>,
-    #[command(flatten)]
-    local: LocalNode,
-    /// Command and arguments to run under the transparent PTY.
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-    command: Vec<String>,
-}
-
-#[derive(Args)]
-struct Report {
-    /// OSC 7501 state (`idle`, `working`, `blocked`, `done`, `error`, `clear`).
-    #[arg(long, value_enum, conflicts_with_all = ["osc", "stdin", "test"])]
-    state: Option<triage::ReportState>,
-    /// OSC 7501 block kind (only valid with `--state blocked`).
-    #[arg(long, value_enum, conflicts_with_all = ["osc", "stdin", "test"])]
-    kind: Option<triage::ReportBlockKind>,
-    /// OSC 7501 progress percentage (0..=100, only valid with `working` or `blocked`).
-    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
-    progress: Option<u8>,
-    /// OSC 7501 hierarchical subtask ID (e.g. `build/tests`).
-    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
-    id: Option<String>,
-    /// OSC 7501 application name (e.g. `claude`, `codex`, `pi`, `opencode`).
-    #[arg(long, conflicts_with = "test")]
-    app: Option<String>,
-    /// Short notification title (UTF-8, max 192 bytes).
-    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
-    title: Option<String>,
-    /// Detailed status message (UTF-8, max 2,048 bytes).
-    #[arg(long, conflicts_with_all = ["osc", "stdin", "test"])]
-    msg: Option<String>,
-    /// Raw OSC 7501 payload (`key=value:...`) or full escape sequence.
-    #[arg(long, conflicts_with_all = ["state", "stdin", "test"])]
-    osc: Option<String>,
-    /// Read either a JSON `TerminalStatusReport` or raw OSC 7501 payload from stdin.
-    #[arg(long, conflicts_with_all = ["state", "osc", "test"])]
-    stdin: bool,
-    /// Stable terminal session identifier.
-    #[arg(long)]
-    session_id: Option<String>,
-    /// Optional explicit turn identifier for cross-source deduplication.
-    #[arg(long)]
-    turn_id: Option<String>,
-    /// Working directory associated with the terminal session.
-    #[arg(long)]
-    cwd: Option<PathBuf>,
-    /// Optional PID of the reporting program.
-    #[arg(long)]
-    pid: Option<u32>,
-    #[command(flatten)]
-    local: LocalNode,
-    /// Send a synthetic connectivity test report.
-    #[arg(long, conflicts_with_all = ["state", "osc", "stdin"])]
-    test: bool,
-    /// Print the normalized JSON report without sending it.
-    #[arg(long)]
-    dry_run: bool,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, ValueEnum)]
-#[serde(rename_all = "snake_case")]
-enum AttentionKind {
-    Question,
-    Approval,
-    #[value(name = "browser-takeover")]
-    BrowserTakeover,
-}
-
-#[derive(Args)]
-struct Triage {
-    #[command(subcommand)]
-    action: TriageAction,
-    #[command(flatten)]
-    local: LocalNode,
-}
-
-fn parse_choice_json(raw: &str) -> Result<Value, String> {
-    let value: Value =
-        serde_json::from_str(raw).map_err(|error| format!("invalid --choice-json: {error}"))?;
-    if !value.is_object() {
-        return Err("--choice-json must be a JSON object with at least \"label\"".into());
-    }
-    Ok(value)
-}
-
-#[derive(Subcommand, Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum TriageAction {
-    /// List coordination events.
-    Events {
-        /// Return events after this Unix timestamp in milliseconds.
-        #[arg(long)]
-        since: Option<i64>,
-    },
-    /// Raise an event or request a decision.
-    Raise {
-        /// Stable coordination event ID.
-        #[arg(long)]
-        event_id: String,
-        /// Event severity.
-        #[arg(long, value_parser = ["info", "attention", "urgent"])]
-        severity: String,
-        /// Question shown to the user.
-        #[arg(long)]
-        question: String,
-        /// Stable decision request ID.
-        #[arg(long)]
-        request_id: Option<String>,
-        /// Kind of decision requested from the user.
-        #[arg(long, value_enum)]
-        attention_kind: Option<AttentionKind>,
-        /// Answer choice. A plain question without --request-id takes two or three distinct choices; held approvals use the Node's own actions.
-        #[arg(long = "choice")]
-        choices: Vec<String>,
-        /// Structured answer choice as JSON: {"label":"...","description":"...","recommended":true,"risk":"low|medium|high"}.
-        #[arg(long = "choice-json", value_parser = parse_choice_json)]
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        choice_json: Vec<Value>,
-        /// Explicitly mark one choice as recommended by exact label or 1-based index (forbidden on approvals).
-        #[arg(long)]
-        #[serde(skip_serializing_if = "Option::is_none")]
-        recommended: Option<String>,
-    },
-    /// Dismiss a coordination event.
-    Dismiss {
-        /// Stable coordination event ID.
-        #[arg(long)]
-        event_id: String,
-    },
-    /// Show the triage, webhook and decision token settings.
-    #[serde(skip)]
-    Settings,
-    /// Change triage settings with a JSON object; absent fields keep their value.
-    #[serde(skip)]
-    Configure { change: String },
-    /// Send a test message to the configured webhook.
-    #[serde(skip)]
-    TestWebhook,
-    /// Create a decision token; it is shown once.
-    #[serde(skip)]
-    CreateToken {
-        #[arg(long, default_value = "")]
-        label: String,
-    },
-    /// Revoke a decision token.
-    #[serde(skip)]
-    RevokeToken { token_id: String },
-}
-
-impl TriageAction {
-    /// The settings actions run as the local operator; the rest go to the local triage API.
-    fn operator(&self) -> Result<Option<(&'static str, Value)>> {
-        Ok(Some(match self {
-            Self::Settings => ("triage_settings", json!({})),
-            Self::Configure { change } => (
-                "configure_triage",
-                serde_json::from_str(change).context("the change must be JSON")?,
-            ),
-            Self::TestWebhook => ("test_webhook", json!({})),
-            Self::CreateToken { label } => ("create_decision_token", json!({"label":label})),
-            Self::RevokeToken { token_id } => {
-                ("revoke_decision_token", json!({"token_id":token_id}))
-            }
-            _ => return Ok(None),
-        }))
-    }
 }
 
 #[derive(Debug)]
@@ -801,11 +534,7 @@ async fn main() -> std::process::ExitCode {
             if let Some(exit) = error.downcast_ref::<CliExitCode>() {
                 return std::process::ExitCode::from(exit.0);
             }
-            if let Some(failure) = error.downcast_ref::<CliToolFailure>() {
-                eprintln!("{}", failure.0);
-            } else {
-                eprintln!("Error: {error:?}");
-            }
+            eprintln!("Error: {error:?}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -855,42 +584,12 @@ async fn run_cli() -> Result<()> {
         Some(Action::Config(options)) => manage::config(options).await,
         Some(Action::Node(options)) => manage::node(options).await,
         Some(Action::Provider(options)) => manage::provider(options).await,
-        Some(Action::Bots(options)) => manage::bots(options).await,
+        Some(Action::Ticket(options)) => cli_client::ticket::run(options).await,
         Some(Action::Delivery(options)) => manage::delivery(options).await,
         Some(Action::Relay(options)) => manage::relay(options).await,
         Some(Action::Client(options)) => manage::client(options).await,
         Some(Action::Chat(options)) => cli_client::chat::run(options).await,
         Some(Action::Mcp(options)) => mcp::run(options).await,
-        Some(Action::Tool {
-            name,
-            json,
-            call_ref,
-        }) => call_tool(name, json, call_ref).await,
-        Some(Action::Codex { socket, command }) => codex(socket, command).await,
-        Some(Action::Watch(options)) => watch_command(options).await,
-        Some(Action::Report(options)) => report_command(options).await,
-        Some(Action::Triage(options)) => match options.action.operator()? {
-            Some((method, params)) => {
-                let result = manage::operator(&options.local.data_dir, method, params).await?;
-                println!("{}", serde_json::to_string_pretty(&result)?);
-                Ok(())
-            }
-            None => triage_post(&options.local, serde_json::to_value(options.action)?).await,
-        },
-        Some(Action::Requests(local)) => triage_post(&local, json!({"action":"requests"})).await,
-        Some(Action::Respond {
-            request_id,
-            result,
-            node,
-            local,
-        }) => {
-            let result: Value = serde_json::from_str(&result).context("result must be JSON")?;
-            triage_post(
-                &local,
-                json!({"action":"respond","request_id":request_id,"result":result,"node":node}),
-            )
-            .await
-        }
         Some(Action::Log(options)) => logs::log_record(options).await,
         Some(Action::Logs(options)) => logs::logs(options).await,
         Some(Action::Trace(options)) => trace::trace(options).await,
@@ -1534,6 +1233,7 @@ fn read_bounded_local(path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 /// The value a caller would pass to `--passphrase-fd` to hand `file` over.
 #[cfg(test)]
+#[allow(dead_code)]
 fn handed_over_reference(file: &fs::File) -> i64 {
     #[cfg(unix)]
     {
@@ -1547,6 +1247,7 @@ fn handed_over_reference(file: &fs::File) -> i64 {
 
 /// A file holding the same bytes as `path` that accounts other than this one can read.
 #[cfg(test)]
+#[allow(dead_code)]
 fn widely_readable_file(path: &Path) -> Result<PathBuf> {
     #[cfg(unix)]
     {
@@ -1640,678 +1341,13 @@ fn read_secret(
     ))
 }
 
-async fn codex(socket: Option<PathBuf>, command: CodexCommand) -> Result<()> {
-    use vibeface_control::agent::{Command as AgentCommand, run};
-    let required_socket = || {
-        socket
-            .clone()
-            .context("--socket or VIBEFACE_CODEX_SOCKET is required")
-    };
-    match command {
-        CodexCommand::Call { method, params } => {
-            run(&required_socket()?, AgentCommand::Call { method, params }).await
-        }
-        CodexCommand::Watch { thread } => {
-            run(
-                &required_socket()?,
-                AgentCommand::Watch { thread_id: thread },
-            )
-            .await
-        }
-        CodexCommand::Send {
-            thread,
-            text,
-            id,
-            model,
-            effort,
-            image,
-        } => {
-            let args = json!({"thread":thread,"prompt":text,"call_ref":id,"agent":"codex","model":model,"effort":effort,"images":image});
-            let tools = ToolContext::from_env().map_err(|error| {
-                report_tool_failure("dispatch_work", &args, "authorization", false, &error)
-            })?;
-            let result = dispatch_work(&tools, &args, socket.as_deref())
-                .await
-                .map_err(|error| {
-                    report_tool_failure(
-                        "dispatch_work",
-                        &args,
-                        "execution",
-                        error.is::<vibeface_control::agent::UnconfirmedDispatch>(),
-                        &error,
-                    )
-                })?;
-            println!("{}", serde_json::to_string(&result)?);
-            Ok(())
-        }
-    }
-}
-
-async fn call_tool(name: String, raw: String, call_ref: Option<String>) -> Result<()> {
-    let mut arguments: Value = serde_json::from_str(&raw)
-        .context("invalid tool arguments JSON")
-        .map_err(|error| {
-            report_tool_failure(
-                &name,
-                &json!({"call_ref":call_ref}),
-                "validation",
-                false,
-                &error,
-            )
-        })?;
-    vibeface_control::tool_preflight::prepare_tool_arguments(
-        &name,
-        &mut arguments,
-        call_ref.as_deref(),
-    )
-    .map_err(|error| {
-        let reference = call_ref.as_deref().map(|id| json!(id)).or_else(|| {
-            vibeface_control::tool_receipt::ToolOutcome::reference(&arguments).cloned()
-        });
-        report_tool_failure(
-            &name,
-            &json!({"call_ref":reference}),
-            "validation",
-            false,
-            &error,
-        )
-    })?;
-    let tools = ToolContext::from_env()
-        .map_err(|error| report_tool_failure(&name, &arguments, "authorization", false, &error))?;
-    if name != "dispatch_work" {
-        let result = post_tool(&tools, &name, arguments.clone())
-            .await
-            .map_err(|error| report_tool_failure(&name, &arguments, "execution", true, &error))?;
-        // Core performs schema validation and annotation at the authenticated HTTP boundary.
-        println!("{}", serde_json::to_string(&result)?);
-        return Ok(());
-    }
-    let result = {
-        let socket = std::env::var_os("VIBEFACE_CODEX_SOCKET").map(PathBuf::from);
-        dispatch_work(&tools, &arguments, socket.as_deref()).await
-    };
-    let result = result.map_err(|error| {
-        report_tool_failure(
-            &name,
-            &arguments,
-            "execution",
-            error.is::<vibeface_control::agent::UnconfirmedDispatch>(),
-            &error,
-        )
-    })?;
-    println!("{}", serde_json::to_string(&result)?);
-    Ok(())
-}
-
-async fn dispatch_work(
-    tools: &ToolContext,
-    arguments: &Value,
-    socket: Option<&Path>,
-) -> Result<Value> {
-    let mut reply = vibeface_control::agent::dispatch(
-        arguments,
-        |ref_id| post_tool(tools, "call_lookup", json!({"call_ref":ref_id})),
-        |args| post_tool(tools, "track_work", args),
-        |work_id, report| post_tool(tools, "bind_work", json!({"work_id":work_id,"report":report})),
-        |args| async move {
-            let asked = json!({"agent":args["agent"],"thread":args["thread"],"continues":args["continues"]});
-            let ready = post_tool(tools, "wait_work", asked).await?;
-            serde_json::from_value(ready).context("the Node's wait_work answer is malformed")
-        },
-        socket,
-    ).await?;
-    let reference = arguments["call_ref"]
-        .as_str()
-        .context("dispatch requires call_ref")?;
-    let record = reply
-        .get_mut("call_record")
-        .and_then(Value::as_object_mut)
-        .context("dispatch response has no valid result record")
-        .map_err(|error| {
-            report_tool_failure("dispatch_work", arguments, "execution", true, &error)
-        })?;
-    dispatch_record(record, reference);
-    Ok(reply)
-}
-
-fn dispatch_record(record: &mut serde_json::Map<String, Value>, reference: &str) {
-    record.insert("tool".into(), json!("dispatch_work"));
-    record.insert("call_ref".into(), json!(reference));
-    if matches!(
-        record.get("confirmation").and_then(Value::as_str),
-        Some("unknown" | "pending")
-    ) {
-        record.insert("retry".into(), json!("lookup_same_ref"));
-    }
-}
-
-fn origin(value: &str) -> Result<Url> {
-    let url = Url::parse(value).context("invalid node URL")?;
-    ensure!(
-        matches!(url.scheme(), "http" | "https"),
-        "node URL must use http or https"
-    );
-    ensure!(
-        url.host_str().is_some() && url.username().is_empty() && url.password().is_none(),
-        "node URL must not contain credentials"
-    );
-    ensure!(
-        url.path() == "/" || url.path().is_empty(),
-        "node URL must not contain a path"
-    );
-    ensure!(
-        url.query().is_none() && url.fragment().is_none(),
-        "node URL must not contain query or fragment"
-    );
-    Ok(url)
-}
-
-fn is_loopback(url: &Url) -> bool {
-    url.host_str().is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
-}
-
-struct ToolContext {
-    url: Url,
-    token: String,
-    token_file: Option<PathBuf>,
-    client: reqwest::Client,
-}
-
-impl ToolContext {
-    fn from_env() -> Result<Self> {
-        let url = std::env::var("VIBEFACE_NODE_URL").ok();
-        let token = std::env::var("VIBEFACE_TOOL_TOKEN").ok();
-        let token_file = std::env::var_os("VIBEFACE_TOOL_TOKEN_FILE").map(PathBuf::from);
-        if token.as_deref().is_some_and(|token| !token.is_empty()) {
-            return Self::new(url.as_deref(), token.as_deref());
-        }
-        Self::new_with_token_file(url.as_deref(), token_file.as_deref())
-    }
-
-    fn new(node_url: Option<&str>, token: Option<&str>) -> Result<Self> {
-        let context = || {
-            let url = origin(node_url.context("VIBEFACE_NODE_URL is required")?)?;
-            ensure!(
-                is_loopback(&url),
-                "SDK tools must connect to a loopback node URL"
-            );
-            let token = token.context("VIBEFACE_TOOL_TOKEN is required")?;
-            ensure!(!token.is_empty(), "VIBEFACE_TOOL_TOKEN is empty");
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?;
-            Ok(Self {
-                url,
-                token: token.to_owned(),
-                token_file: None,
-                client,
-            })
-        };
-        context().context("tool authorization requires a live Bot turn; open an authenticated browser enrolled in your personal network and send a new task in the Bot chat for the Bot to dispatch; do not copy tool tokens from other sessions")
-    }
-
-    fn new_with_token_file(node_url: Option<&str>, token_file: Option<&Path>) -> Result<Self> {
-        let url = origin(node_url.context("VIBEFACE_NODE_URL is required")?)?;
-        ensure!(
-            is_loopback(&url),
-            "SDK tools must connect to a loopback node URL"
-        );
-        let token_file = token_file.context("VIBEFACE_TOOL_TOKEN is required")?;
-        ensure!(
-            !token_file.as_os_str().is_empty(),
-            "VIBEFACE_TOOL_TOKEN_FILE is empty"
-        );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        Ok(Self {
-            url,
-            token: String::new(),
-            token_file: Some(token_file.to_owned()),
-            client,
-        })
-    }
-
-    fn authorization_token(&self) -> Result<String> {
-        if let Some(path) = &self.token_file {
-            let bytes = privatefs::read_private_bounded(path, 4096, "VIBEFACE_TOOL_TOKEN_FILE")?;
-            let token =
-                String::from_utf8(bytes).context("VIBEFACE_TOOL_TOKEN_FILE is not valid UTF-8")?;
-            ensure!(!token.is_empty(), "VIBEFACE_TOOL_TOKEN_FILE is empty");
-            return Ok(token);
-        }
-        ensure!(!self.token.is_empty(), "VIBEFACE_TOOL_TOKEN is empty");
-        Ok(self.token.clone())
-    }
-}
-
-#[derive(Debug)]
-struct CliToolFailure(Value);
-impl std::fmt::Display for CliToolFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0["error"].as_str().unwrap_or("tool call failed"))
-    }
-}
-impl std::error::Error for CliToolFailure {}
-
-async fn post_tool(tools: &ToolContext, name: &str, arguments: Value) -> Result<Value> {
-    let token = tools.authorization_token()?;
-    let request = tools
-        .client
-        .post(
-            tools
-                .url
-                .join("sdk.v1.SdkCustomToolCallbackService/CallCustomTool")?,
-        )
-        .bearer_auth(token)
-        .json(&json!({"toolName":name,"args":arguments,"agentId":"cli"}))
-        .build()
-        .map_err(|error| {
-            report_tool_failure(name, &arguments, "execution", false, &error.into())
-        })?;
-    let response = tools.client.execute(request).await.map_err(|error| {
-        let unknown = !error.is_connect();
-        report_tool_failure(
-            name,
-            &arguments,
-            "execution",
-            unknown,
-            &anyhow::Error::from(error).context("reach local node tool API"),
-        )
-    })?;
-    let status = response.status();
-    let after_send = |error| report_tool_failure(name, &arguments, "execution", true, &error);
-    let body = bounded_body(response).await.map_err(after_send)?;
-    if !status.is_success() {
-        let failure = serde_json::from_slice::<Value>(&body).ok();
-        if let Some(response) = failure
-            .as_ref()
-            .filter(|response| response.get("call_record").is_some())
-        {
-            vibeface_control::tool_receipt::validate_response(name, &arguments, response, false)
-                .map_err(after_send)?;
-            return Err(CliToolFailure(response.clone()).into());
-        }
-        let reason = failure
-            .as_ref()
-            .and_then(|value| value["error"].as_str())
-            .unwrap_or_default();
-        let error = anyhow::anyhow!("node tool rejected with HTTP {status}: {reason}");
-        return Err(if status == reqwest::StatusCode::UNAUTHORIZED {
-            report_tool_failure(name, &arguments, "authorization", false, &error)
-        } else {
-            after_send(error)
-        });
-    }
-    let mut reply: Value = serde_json::from_slice(&body)
-        .context("invalid node tool response")
-        .map_err(after_send)?;
-    let result = reply
-        .get_mut("result")
-        .context("node tool response has no result")
-        .map_err(after_send)?;
-    vibeface_control::tool_receipt::validate_response(name, &arguments, result, true)
-        .map_err(after_send)?;
-    Ok(result.take())
-}
-
-async fn bounded_body(response: reqwest::Response) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    transport::body(response, 1024 * 1024, &mut body)
-        .await
-        .map_err(|error| match error {
-            transport::BodyError::TooLarge => anyhow::anyhow!("node response exceeds 1 MiB"),
-            transport::BodyError::Read(error) => error.into(),
-        })?;
-    Ok(body)
-}
-
-fn tool_failure(
-    name: &str,
-    args: &Value,
-    stage: &str,
-    unknown: bool,
-    error: &anyhow::Error,
-) -> Value {
-    let reference = args
-        .get("call_ref")
-        .or_else(|| args["arguments"].get("call_ref"));
-    use vibeface_control::tool_receipt::{Approval, EffectReceipt, Execution};
-    let evidence = EffectReceipt::from_error(error);
-    if evidence.is_none()
-        && let Some(failure) = error.downcast_ref::<CliToolFailure>()
-    {
-        let mut response = failure.0.clone();
-        // Direct calls retain the authenticated server's complete record. A local
-        // composite dispatch reports the sub-operation's evidence under its own reference.
-        if name == "dispatch_work"
-            && let Some(reference) = reference.and_then(Value::as_str)
-            && let Some(record) = response["call_record"].as_object_mut()
-        {
-            dispatch_record(record, reference);
-        }
-        return response;
-    }
-    let execution = if unknown {
-        Execution::Unknown
-    } else {
-        Execution::NotStarted
-    };
-    json!({"error":format!("{error:#}"),"code":match stage {
-        "validation" => "invalid_tool_arguments",
-        "authorization" => "tool_not_authorized",
-        _ => "tool_execution_failed",
-    }, "call_record":evidence.unwrap_or(execution.with(Approval::Unknown)).record(name,reference,stage)})
-}
-
-fn report_tool_failure(
-    name: &str,
-    args: &Value,
-    stage: &str,
-    unknown: bool,
-    error: &anyhow::Error,
-) -> anyhow::Error {
-    CliToolFailure(tool_failure(name, args, stage, unknown, error)).into()
-}
-
-fn enrich_git_context(report: &mut TerminalStatusReport) {
-    if report.cwd.is_empty() {
-        return;
-    }
-    if report.repo.is_none() {
-        report.repo = git(&report.cwd, &["rev-parse", "--show-toplevel"]).and_then(|top| {
-            Path::new(&top)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        });
-    }
-    if report.git_branch.is_none() {
-        report.git_branch = git(&report.cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    }
-    if report.git_head.is_none() {
-        report.git_head = git(&report.cwd, &["rev-parse", "HEAD"]);
-    }
-}
-
-fn build_report(options: &Report) -> Result<TerminalStatusReport> {
-    let cwd = match &options.cwd {
-        Some(path) => path.to_string_lossy().into_owned(),
-        None => std::env::current_dir()?.to_string_lossy().into_owned(),
-    };
-    let session_id = options
-        .session_id
-        .clone()
-        .unwrap_or_else(triage::default_session_id);
-    if options.test {
-        let mut report = TerminalStatusReport {
-            session_id: "test".into(),
-            turn_id: Some(uuid::Uuid::new_v4().to_string()),
-            cwd,
-            repo: None,
-            git_branch: None,
-            git_head: None,
-            pid: options.pid.or_else(|| Some(std::process::id())),
-            ts_ms: now_ms(),
-            test: true,
-            status: ProgramStatus {
-                state: ProgramState::Idle,
-                kind: None,
-                progress: None,
-                id: None,
-                app: options.app.clone(),
-                title: None,
-                msg: None,
-            },
-        };
-        enrich_git_context(&mut report);
-        report.validate()?;
-        return Ok(report);
-    }
-    let mut report = if options.stdin {
-        let mut bytes = Vec::new();
-        std::io::stdin().take(65_536).read_to_end(&mut bytes)?;
-        let mut parsed = triage::parse_stdin_report(&bytes, || session_id.clone(), || cwd.clone())?;
-        if let Some(id) = &options.session_id {
-            parsed.session_id = id.clone();
-        }
-        if let Some(turn) = &options.turn_id {
-            parsed.turn_id = Some(turn.clone());
-        }
-        if let Some(path) = &options.cwd {
-            parsed.cwd = path.to_string_lossy().into_owned();
-        }
-        if let Some(pid) = options.pid {
-            parsed.pid = Some(pid);
-        }
-        if parsed.status.app.is_none()
-            && let Some(app) = &options.app
-        {
-            parsed.status.app = Some(app.clone());
-        }
-        if parsed.ts_ms <= 0 {
-            parsed.ts_ms = now_ms();
-        }
-        parsed
-    } else if let Some(osc) = &options.osc {
-        let mut status = triage::parse_osc_input(osc)?;
-        if status.app.is_none() {
-            status.app = options.app.clone();
-        }
-        TerminalStatusReport {
-            session_id,
-            turn_id: options.turn_id.clone(),
-            cwd,
-            repo: None,
-            git_branch: None,
-            git_head: None,
-            pid: options.pid,
-            ts_ms: now_ms(),
-            test: false,
-            status,
-        }
-    } else {
-        let state = options
-            .state
-            .context("pass --state, --osc, --stdin, or --test")?;
-        TerminalStatusReport {
-            session_id,
-            turn_id: options.turn_id.clone(),
-            cwd,
-            repo: None,
-            git_branch: None,
-            git_head: None,
-            pid: options.pid,
-            ts_ms: now_ms(),
-            test: false,
-            status: ProgramStatus {
-                state: state.into(),
-                kind: options.kind.map(Into::into),
-                progress: options.progress,
-                id: options.id.clone(),
-                app: options.app.clone(),
-                title: options.title.clone(),
-                msg: options.msg.clone(),
-            },
-        }
-    };
-    enrich_git_context(&mut report);
-    report.validate()?;
-    Ok(report)
-}
-
-async fn report_command(options: Report) -> Result<()> {
-    let report = build_report(&options)?;
-    let body = serde_json::to_value(&report)?;
-    if options.dry_run {
-        println!("{}", serde_json::to_string_pretty(&body)?);
-        return Ok(());
-    }
-    let result = post_local(
-        &options.local,
-        triage::OBSERVATIONS_STATUS_PATH,
-        &body,
-        Duration::from_secs(5),
-    )
-    .await?;
-    println!("{}", serde_json::to_string(&result)?);
-    Ok(())
-}
-
-async fn watch_command(options: Watch) -> Result<()> {
-    let (program, args) = options
-        .command
-        .split_first()
-        .context("command is required")?;
-    let cwd = match options.cwd {
-        Some(path) => path,
-        None => std::env::current_dir()?,
-    };
-    let cwd_text = cwd.to_string_lossy().into_owned();
-    let session_id = options
-        .session_id
-        .unwrap_or_else(triage::default_session_id);
-    ensure!(
-        !session_id.trim().is_empty() && session_id.len() <= 256,
-        "session_id must be 1..=256 bytes"
-    );
-    let default_app = options
-        .app
-        .or_else(|| triage::infer_app_from_command(program));
-    if let Some(app) = default_app.as_deref() {
-        vibeface_control::osc7501::validate_app(app)?;
-    }
-    let repo = git(&cwd_text, &["rev-parse", "--show-toplevel"]).and_then(|top| {
-        Path::new(&top)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-    });
-    let git_branch = git(&cwd_text, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    let git_head = git(&cwd_text, &["rev-parse", "HEAD"]);
-    let local = options.local;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(2))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-
-    let code = watch::run_pty_watch(
-        program,
-        args,
-        &cwd,
-        default_app,
-        move |status, child_pid| {
-            let local = LocalNode {
-                data_dir: local.data_dir.clone(),
-                node_url: local.node_url.clone(),
-            };
-            let client = client.clone();
-            let report = TerminalStatusReport {
-                session_id: session_id.clone(),
-                turn_id: None,
-                cwd: cwd_text.clone(),
-                repo: repo.clone(),
-                git_branch: git_branch.clone(),
-                git_head: git_head.clone(),
-                pid: Some(child_pid),
-                ts_ms: now_ms(),
-                test: false,
-                status,
-            };
-            async move {
-                if let Ok(body) = serde_json::to_value(&report) {
-                    let _ = post_local_with_client(
-                        &client,
-                        &local,
-                        triage::OBSERVATIONS_STATUS_PATH,
-                        &body,
-                    )
-                    .await;
-                }
-            }
-        },
-    )
-    .await?;
-    if code != 0 {
-        return Err(CliExitCode(code).into());
-    }
-    Ok(())
-}
-
-async fn triage_post(local: &LocalNode, mut body: Value) -> Result<()> {
-    if let Ok(attempt) = std::env::var("VIBEFACE_TRIAGE_ATTEMPT") {
-        body["_attempt"] = json!(attempt);
-    }
-    let result = post_local(local, "/api/triage", &body, Duration::from_secs(30)).await?;
-    println!("{}", serde_json::to_string(&result)?);
-    Ok(())
-}
-
-async fn post_local(local: &LocalNode, path: &str, body: &Value, total: Duration) -> Result<Value> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(total)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    post_local_with_client(&client, local, path, body).await
-}
-
-async fn post_local_with_client(
-    client: &reqwest::Client,
-    local: &LocalNode,
-    path: &str,
-    body: &Value,
-) -> Result<Value> {
-    let credential = vibeface_control::LocalHttpCredential::read(&local.data_dir)?;
-    let url = origin(local.node_url.as_deref().unwrap_or(&credential.origin))?;
-    credential.require_origin(&url)?;
-    let response = client
-        .post(url.join(path.trim_start_matches('/'))?)
-        .bearer_auth(credential.capability)
-        .json(body)
-        .send()
-        .await
-        .context("the local Node is unreachable")?;
-    let status = response.status();
-    let value: Value =
-        serde_json::from_slice(&bounded_body(response).await?).unwrap_or(Value::Null);
-    ensure!(
-        status.is_success(),
-        "the Node refused it (HTTP {status}): {}",
-        value["error"].as_str().unwrap_or_default()
-    );
-    Ok(value)
-}
-
-fn git(cwd: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    (output.status.success() && !text.is_empty()).then_some(text)
-}
-
-#[cfg(test)]
+#[allow(dead_code)]
 fn private_dir(path: &Path) -> Result<()> {
     privatefs::create_dir(path)
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(path) {
         ensure!(
@@ -2327,12 +1363,38 @@ fn relay_token(value: &str) -> Result<(String, PathBuf), String> {
     Ok((url.into(), path.into()))
 }
 
-fn provider_bin(value: &str) -> Result<(triage::Provider, PathBuf), String> {
+async fn post_local(local: &LocalNode, path: &str, body: &Value, total: Duration) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(total)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let credential = vibeface_control::LocalHttpCredential::read(&local.data_dir)?;
+    let url = Url::parse(local.node_url.as_deref().unwrap_or(&credential.origin))?;
+    credential.require_origin(&url)?;
+    let response = client
+        .post(url.join(path.trim_start_matches('/'))?)
+        .bearer_auth(credential.capability)
+        .json(body)
+        .send()
+        .await
+        .context("the local Node is unreachable")?;
+    let status = response.status();
+    let bytes = response.bytes().await?;
+    ensure!(bytes.len() <= 4 * 1024 * 1024, "response too large");
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    ensure!(
+        status.is_success(),
+        "the Node refused it (HTTP {status}): {}",
+        value["error"].as_str().unwrap_or_default()
+    );
+    Ok(value)
+}
+
+fn provider_bin(value: &str) -> Result<(vibeface_control::provider::Provider, PathBuf), String> {
     let (provider, path) = value.split_once('=').ok_or("use PROVIDER=PATH")?;
-    Ok((
-        triage::Provider::from_str(provider, false).map_err(|_| "unknown provider")?,
-        path.into(),
-    ))
+    Ok((manage::parse_provider(provider)?, path.into()))
 }
 
 fn absolute_path(value: &str) -> Result<PathBuf, String> {
@@ -2375,204 +1437,8 @@ fn now_ms() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parsed_init(arguments: &[&str]) -> InitOptions {
-        let cli = Cli::try_parse_from(arguments).unwrap();
-        let Some(Action::Init(args)) = cli.command else {
-            panic!("expected init")
-        };
-        (*args).into()
-    }
-
-    #[test]
-    fn init_cli_defaults_match_the_shared_request_and_help() {
-        use clap::CommandFactory;
-        let options = parsed_init(&["vibeface", "init", "--data-dir", TEST_DATA_NODE]);
-        assert_eq!(options, InitOptions::new(PathBuf::from(TEST_DATA_NODE)));
-        let mut command = Cli::command();
-        let help = command
-            .find_subcommand_mut("init")
-            .unwrap()
-            .render_long_help()
-            .to_string();
-        assert!(help.contains("[default: 127.0.0.1:4790]"));
-        assert!(help.contains("[default: 127.0.0.1:4791]"));
-    }
-
-    #[test]
-    fn every_init_cli_option_reaches_the_typed_request() {
-        let bin = format!("claude={TEST_BIN_PATH}");
-        let token = format!("https://relay.example={TEST_ONE_DIR}");
-        let options = parsed_init(&[
-            "vibeface",
-            "init",
-            "--data-dir",
-            TEST_DATA_NODE,
-            "--listen",
-            "127.0.0.1:4800",
-            "--local-listen",
-            "127.0.0.1:4801",
-            "--public-url",
-            "https://app.example",
-            "--tls",
-            "--no-web",
-            "--allowed-origin",
-            "https://one.example",
-            "--allowed-origin",
-            "https://two.example",
-            "--root",
-            TEST_ONE_DIR,
-            "--root",
-            TEST_TWO_DIR,
-            "--no-local-auto-access",
-            "--allow-insecure-lan",
-            "--manager",
-            "cursor",
-            "--workspace",
-            TEST_APP_DIR,
-            "--model",
-            "custom-model",
-            "--bin",
-            &bin,
-            "--codex-socket",
-            TEST_PRIVATE_NODE,
-            "--relay",
-            "https://relay.example",
-            "--relay-token",
-            &token,
-            "--relay-listen",
-            "127.0.0.1:4802",
-            "--relay-url",
-            "https://relay.local",
-            "--relay-operator-token",
-            TEST_TWO_DIR,
-            "--relay-open",
-            "--relay-rate",
-            "65536",
-            "--relay-max-clients",
-            "512",
-            "--relay-max-clients-per-ip",
-            "16",
-            "--forward-any",
-            "--forward-sessions",
-            "32",
-            "--forward-queue",
-            "192",
-            "--forward-rate",
-            "262144",
-            "--forward-per-ip",
-            "8",
-            "--trusted-proxy",
-            "203.0.113.1",
-            "--no-mesh",
-            "--mesh-network",
-            "lab",
-            "--bootstrap",
-            "controlled-node-link",
-        ]);
-        assert_eq!(
-            serde_json::to_value(ControlRequest::Init {
-                options: Box::new(options),
-            })
-            .unwrap(),
-            json!({
-                "command": "init", "options": {
-                    "data_dir": TEST_DATA_NODE,
-                    "listen": "127.0.0.1:4800", "local_listen": "127.0.0.1:4801",
-                    "public_url": "https://app.example", "tls": true, "no_web": true,
-                    "allowed_origins": ["https://one.example", "https://two.example"],
-                    "roots": [TEST_ONE_DIR, TEST_TWO_DIR], "no_local_auto_access": true,
-                    "allow_insecure_lan": true,
-                    "manager": "cursor", "workspace": TEST_APP_DIR, "model": "custom-model",
-                    "bins": [["claude", TEST_BIN_PATH]], "codex_socket": TEST_PRIVATE_NODE,
-                    "relays": ["https://relay.example"], "relay_tokens": [["https://relay.example", TEST_ONE_DIR]],
-                    "relay_listen": "127.0.0.1:4802", "relay_url": "https://relay.local",
-                    "relay_operator_token": TEST_TWO_DIR, "relay_open": true, "relay_rate": 65536,
-                    "relay_max_clients": 512, "relay_max_clients_per_ip": 16,
-                    "forward_any": true, "forward_sessions": 32, "forward_queue": 192,
-                    "forward_rate": 262144, "forward_per_ip": 8, "trusted_proxies": ["203.0.113.1"],
-                    "no_mesh": true, "mesh_network": "lab", "bootstrap": ["controlled-node-link"]
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn init_cli_maps_every_provider_and_rejects_partial_manager_or_zero_limits() {
-        for provider in ["codex", "cursor", "claude", "pi", "opencode", "antigravity"] {
-            let bin = format!("{provider}={TEST_BIN_PATH}");
-            let options = parsed_init(&[
-                "vibeface",
-                "init",
-                "--data-dir",
-                TEST_DATA_NODE,
-                "--manager",
-                provider,
-                "--workspace",
-                TEST_APP_DIR,
-                "--bin",
-                &bin,
-            ]);
-            let wire = serde_json::to_value(options).unwrap();
-            assert_eq!(wire["manager"], json!(provider));
-            assert_eq!(wire["workspace"], json!(TEST_APP_DIR));
-            assert_eq!(wire["model"], json!(null));
-            assert_eq!(wire["bins"], json!([[provider, TEST_BIN_PATH]]));
-        }
-        for tail in [
-            vec!["--manager", "codex"],
-            vec!["--workspace", TEST_APP_DIR],
-            vec!["--model", "custom-model"],
-            vec!["--manager", "unknown", "--workspace", TEST_APP_DIR],
-            vec!["--relay-listen", "127.0.0.1:4802", "--relay-rate", "0"],
-            vec!["--forward-per-ip", "0"],
-        ] {
-            let mut args = vec!["vibeface", "init", "--data-dir", TEST_DATA_NODE];
-            args.extend(tail);
-            assert!(Cli::try_parse_from(args).is_err());
-        }
-    }
-
-    #[test]
-    fn plain_sync_description_clamps_future_timestamp() {
-        assert_eq!(plain_sync_description(Some(3001), 1000), "synced 0s ago");
-    }
-
-    #[test]
-    fn plain_sync_description_preserves_missing_and_seconds_format() {
-        assert_eq!(plain_sync_description(None, 1000), "never synced");
-        for (now_ms, expected) in [
-            (1000, "synced 0s ago"),
-            (1999, "synced 0s ago"),
-            (2000, "synced 1s ago"),
-            (2999, "synced 1s ago"),
-            (62000, "synced 61s ago"),
-        ] {
-            assert_eq!(plain_sync_description(Some(1000), now_ms), expected);
-        }
-    }
-
-    #[test]
-    fn plain_sync_description_saturates_timestamp_extremes() {
-        assert_eq!(
-            plain_sync_description(Some(i64::MIN), i64::MAX),
-            "synced 9223372036854775s ago"
-        );
-        assert_eq!(
-            plain_sync_description(Some(i64::MAX), i64::MIN),
-            "synced 0s ago"
-        );
-        assert_eq!(
-            plain_sync_description(Some(i64::MAX), i64::MAX),
-            "synced 0s ago"
-        );
-        assert_eq!(
-            plain_sync_description(Some(i64::MIN), i64::MIN),
-            "synced 0s ago"
-        );
-    }
+pub(crate) mod tests {
+    use std::path::Path;
 
     pub(crate) fn mark_runnable(path: &Path) {
         #[cfg(unix)]
@@ -2580,708 +1446,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // Windows carries the right to run in the name, which the fixtures already use.
         #[cfg(windows)]
         let _ = path;
         assert!(vibeface_bridge::platform::privatefs::is_executable(path));
-    }
-
-    const TEST_PRIVATE_NODE: &str = if cfg!(windows) {
-        r"C:\vibeface\private\node"
-    } else {
-        "/private/node"
-    };
-    const TEST_DATA_NODE: &str = if cfg!(windows) {
-        r"C:\vibeface\data\node"
-    } else {
-        "/data/node"
-    };
-    const TEST_PRIVATE_NODE_WITH_SPACE: &str = if cfg!(windows) {
-        r"C:\vibeface\private\node data"
-    } else {
-        "/private/node data"
-    };
-    const TEST_APP_DIR: &str = if cfg!(windows) {
-        r"C:\vibeface\app"
-    } else {
-        "/app"
-    };
-    const TEST_ONE_DIR: &str = if cfg!(windows) {
-        r"C:\vibeface\one"
-    } else {
-        "/one"
-    };
-    const TEST_TWO_DIR: &str = if cfg!(windows) {
-        r"C:\vibeface\two"
-    } else {
-        "/two"
-    };
-    const TEST_BIN_PATH: &str = if cfg!(windows) {
-        r"C:\vibeface\bin\claude"
-    } else {
-        "/opt/bin/claude"
-    };
-
-    #[test]
-    fn tui_is_explicit_read_only_and_help_describes_every_command() {
-        use clap::CommandFactory;
-        let options =
-            Cli::try_parse_from(["vibeface", "tui", "--data-dir", TEST_PRIVATE_NODE]).unwrap();
-        let Some(Action::Tui(options)) = options.command else {
-            panic!("expected tui")
-        };
-        assert_eq!(options.data_dir, Path::new(TEST_PRIVATE_NODE));
-        assert!(Cli::try_parse_from(["vibeface", "tui", "--json"]).is_err());
-        assert!(Cli::try_parse_from(["vibeface", "tui", "--data-dir", "relative"]).is_err());
-        let command = Cli::command();
-        for subcommand in command.get_subcommands() {
-            assert!(
-                subcommand.get_about().is_some(),
-                "{}",
-                subcommand.get_name()
-            );
-        }
-        let help = Cli::command().render_long_help().to_string();
-        assert!(help.contains("Run without a command to start this Node"));
-        assert!(help.contains("vibeface status --json"));
-    }
-
-    #[test]
-    fn triage_attention_kind_parses_and_serializes_for_the_existing_request_boundary() {
-        let base = [
-            "vibeface",
-            "triage",
-            "raise",
-            "--event-id",
-            "event",
-            "--severity",
-            "attention",
-            "--question",
-            "Continue in this browser",
-            "--request-id",
-            "request",
-            "--choice",
-            "Continue",
-        ];
-        for (flag, expected) in [
-            (None, Value::Null),
-            (Some("question"), json!("question")),
-            (Some("approval"), json!("approval")),
-            (Some("browser-takeover"), json!("browser_takeover")),
-        ] {
-            let mut args = base.to_vec();
-            if let Some(flag) = flag {
-                args.extend(["--attention-kind", flag]);
-            }
-            let Some(Action::Triage(options)) = Cli::try_parse_from(args).unwrap().command else {
-                panic!("expected triage")
-            };
-            let body = serde_json::to_value(options.action).unwrap();
-            assert_eq!(
-                body,
-                json!({"action":"raise","event_id":"event","severity":"attention","question":"Continue in this browser","request_id":"request","attention_kind":expected,"choices":["Continue"]})
-            );
-        }
-    }
-
-    #[test]
-    fn triage_structured_choices_and_recommended_serialize_cleanly() {
-        let args = [
-            "vibeface",
-            "triage",
-            "raise",
-            "--event-id",
-            "event",
-            "--severity",
-            "attention",
-            "--question",
-            "Pick rollout path",
-            "--choice-json",
-            r#"{"label":"Canary first","description":"Roll out to 10% traffic","recommended":true,"risk":"low"}"#,
-            "--choice-json",
-            r#"{"label":"Full rollout","description":"Immediate 100% cutover","risk":"high"}"#,
-            "--recommended",
-            "1",
-        ];
-        let Some(Action::Triage(options)) = Cli::try_parse_from(args).unwrap().command else {
-            panic!("expected triage")
-        };
-        let body = serde_json::to_value(options.action).unwrap();
-        assert_eq!(body["recommended"], json!("1"));
-        assert_eq!(body["choice_json"].as_array().unwrap().len(), 2);
-        assert_eq!(body["choice_json"][0]["recommended"], json!(true));
-        assert_eq!(body["choice_json"][1]["risk"], json!("high"));
-    }
-
-    #[test]
-    fn receiving_key_commands_require_an_explicit_stable_intent() {
-        let intent = uuid::Uuid::new_v4().to_string();
-        let data_dir = std::env::current_dir()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        for action in ["register-key", "rotate-key", "revoke-key"] {
-            assert!(
-                Cli::try_parse_from([
-                    "vibeface",
-                    "wallet",
-                    "--data-dir",
-                    &data_dir,
-                    action,
-                    "--gas-cap",
-                    "1000000"
-                ])
-                .is_err()
-            );
-            assert!(
-                Cli::try_parse_from([
-                    "vibeface",
-                    "wallet",
-                    "--data-dir",
-                    &data_dir,
-                    action,
-                    "--intent-id",
-                    &intent,
-                    "--gas-cap",
-                    "1000000"
-                ])
-                .is_ok()
-            );
-        }
-    }
-
-    #[test]
-    fn wallet_passphrase_requires_a_protected_channel_and_cli_never_accepts_it_as_text()
-    -> Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("vibeface-wallet-cli-{}", uuid::Uuid::new_v4()));
-        private_dir(&dir)?;
-        let path = dir.join("synthetic-passphrase");
-        private_write(&path, b"synthetic test passphrase\n")?;
-        read_wallet_passphrase(Some(handed_over_reference(&fs::File::open(&path)?)))?;
-        let readable_by_anyone = widely_readable_file(&path)?;
-        assert!(
-            read_wallet_passphrase(Some(handed_over_reference(&fs::File::open(
-                readable_by_anyone
-            )?)))
-            .is_err()
-        );
-        let data_dir = dir.to_string_lossy();
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "wallet",
-                "--data-dir",
-                &data_dir,
-                "unlock",
-                "--passphrase",
-                "text"
-            ])
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "wallet",
-                "--data-dir",
-                &data_dir,
-                "unlock",
-                "--passphrase-fd",
-                "3"
-            ])
-            .is_ok()
-        );
-        fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn codex_call_refuses_turn_writes_before_reaching_the_app_server() {
-        use vibeface_control::agent::{Command as AgentCommand, run};
-        let socket = Path::new("/nonexistent/vibeface-codex.sock");
-        for method in [
-            "turn/start",
-            "turn/steer",
-            "turn/interrupt",
-            "thread/start",
-            "review/start",
-        ] {
-            let refused = run(
-                socket,
-                AgentCommand::Call {
-                    method: method.into(),
-                    params: None,
-                },
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-            assert!(
-                refused.contains(method) && refused.contains("codex send"),
-                "{refused}"
-            );
-        }
-    }
-
-    #[test]
-    fn data_directory_defaults_to_home_unless_named() {
-        let named = std::env::temp_dir().join("named-node");
-        assert_eq!(data_dir_or_home(Some(named.clone())).unwrap(), named);
-        assert!(data_dir_or_home(Some(PathBuf::from("relative"))).is_err());
-        assert!(data_dir_or_home(Some(PathBuf::new())).is_err());
-    }
-
-    #[test]
-    fn cli_direct_start_keeps_data_directory_arguments_unambiguous() {
-        let default = Cli::try_parse_from(["vibeface"]).unwrap();
-        assert!(default.command.is_none() && default.data_dir.is_none());
-        let direct = Cli::try_parse_from(["vibeface", "--data-dir", TEST_PRIVATE_NODE]).unwrap();
-        assert!(direct.command.is_none());
-        assert_eq!(direct.data_dir.unwrap(), Path::new(TEST_PRIVATE_NODE));
-        let explicit =
-            Cli::try_parse_from(["vibeface", "serve", "--data-dir", TEST_PRIVATE_NODE]).unwrap();
-        let Some(Action::Serve(options)) = explicit.command else {
-            panic!("expected serve")
-        };
-        assert_eq!(options.data_dir, Path::new(TEST_PRIVATE_NODE));
-        assert!(
-            Cli::try_parse_from(["vibeface", "--data-dir", TEST_DATA_NODE, "--no-web"])
-                .unwrap()
-                .no_web
-        );
-        let explicit = Cli::try_parse_from([
-            "vibeface",
-            "serve",
-            "--data-dir",
-            TEST_DATA_NODE,
-            "--no-web",
-            "--app-dir",
-            TEST_APP_DIR,
-        ])
-        .unwrap();
-        let Some(Action::Serve(options)) = explicit.command else {
-            panic!("expected serve")
-        };
-        assert!(options.no_web && options.app_dir.as_deref() == Some(Path::new(TEST_APP_DIR)));
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "--data-dir",
-                TEST_ONE_DIR,
-                "serve",
-                "--data-dir",
-                TEST_TWO_DIR
-            ])
-            .is_err()
-        );
-        assert!(Cli::try_parse_from(["vibeface", "--data-dir", "relative"]).is_err());
-    }
-
-    #[test]
-    fn mesh_share_and_bootstrap_take_node_links() {
-        let cli = Cli::try_parse_from(["vibeface", "mesh", "--data-dir", TEST_DATA_NODE, "share"])
-            .unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Action::Mesh(MeshOptions {
-                command: MeshAction::Share,
-                ..
-            }))
-        ));
-        assert!(Cli::try_parse_from(["vibeface", "mesh", "share", "extra"]).is_err());
-        let link = "vibeface://node/82169062e48d543dc9af8e02340c5248d6fcbe43fceb7d593ab069e7e483c235?addr=203.0.113.5:4790";
-        let cli = Cli::try_parse_from(["vibeface", "mesh", "bootstrap", "add", link]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Action::Mesh(MeshOptions {
-                command: MeshAction::Bootstrap {
-                    command: BootstrapAction::Add { nodes }
-                },
-                ..
-            })) if nodes == [link]
-        ));
-    }
-
-    #[test]
-    fn cli_requires_one_invite_link_and_supports_accountless_flags() {
-        assert!(Cli::try_parse_from(["vibeface", "join"]).is_err());
-        assert!(Cli::try_parse_from(["vibeface", "pair", "--invite", "abc"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "join",
-                "vibeface://join/vibeface1abc",
-                "--name",
-                "Build Node",
-                "--data-dir",
-                TEST_DATA_NODE
-            ])
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "join",
-                "vibeface://join/vibeface1abc",
-                "--data-dir",
-                TEST_DATA_NODE
-            ])
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["vibeface", "access", "--json", "--data-dir", TEST_DATA_NODE])
-                .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "access",
-                "--enable",
-                "--data-dir",
-                TEST_DATA_NODE
-            ])
-            .is_ok()
-        );
-        assert!(Cli::try_parse_from(["vibeface", "access", "--enable", "--disable"]).is_err());
-        assert!(Cli::try_parse_from(["vibeface", "status", "--enable"]).is_err());
-        for action in [
-            "install",
-            "start",
-            "stop",
-            "restart",
-            "status",
-            "uninstall",
-            "install-updater",
-            "uninstall-updater",
-        ] {
-            assert!(
-                Cli::try_parse_from([
-                    "vibeface",
-                    "service",
-                    action,
-                    "--data-dir",
-                    TEST_PRIVATE_NODE_WITH_SPACE
-                ])
-                .is_ok()
-            );
-        }
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "init",
-                "--data-dir",
-                TEST_DATA_NODE,
-                "--relay",
-                "https://relay.test",
-                "--relay-listen",
-                "0.0.0.0:3340",
-                "--relay-url",
-                "https://relay.test"
-            ])
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "init",
-                "--data-dir",
-                TEST_DATA_NODE,
-                "--manager",
-                "cursor",
-                "--workspace",
-                ".",
-                "--bin",
-                "cursor=/opt/bin/agent"
-            ])
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "init",
-                "--data-dir",
-                TEST_DATA_NODE,
-                "--manager",
-                "cursor_sdk",
-                "--workspace",
-                "."
-            ])
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "init",
-                "--data-dir",
-                TEST_DATA_NODE,
-                "--bin",
-                TEST_BIN_PATH
-            ])
-            .is_err()
-        );
-        assert!(Cli::try_parse_from(["vibeface", "tool", "dispatch_work", "--json", "{}"]).is_ok());
-        assert!(
-            Cli::try_parse_from([
-                "vibeface",
-                "codex",
-                "--socket",
-                "/tmp/codex.sock",
-                "send",
-                "t",
-                "hi",
-                "--id",
-                "m",
-                "--image",
-                "a.png",
-                "--image",
-                "b.png"
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn node_url_rejects_paths_and_embedded_credentials() {
-        for value in [
-            "http://user:password@localhost:4790",
-            "http://localhost/api",
-            "http://localhost/?token=secret",
-            "file:///tmp/socket",
-        ] {
-            assert!(origin(value).is_err());
-        }
-        assert!(is_loopback(&origin("http://127.0.0.1:4790").unwrap()));
-        assert!(is_loopback(&origin("http://[::1]:4790").unwrap()));
-        assert!(!is_loopback(&origin("http://192.168.1.5:4790").unwrap()));
-    }
-
-    #[test]
-    fn tool_preflight_authorization_is_not_started_but_send_failures_remain_unknown() {
-        let args = json!({"call_ref":"dispatch-preflight"});
-        let error = anyhow::anyhow!("VIBEFACE_TOOL_TOKEN is required");
-        let rejected = tool_failure("dispatch_work", &args, "authorization", false, &error);
-        assert_eq!(rejected["code"], "tool_not_authorized");
-        assert_eq!(rejected["call_record"]["stage"], "authorization");
-        assert_eq!(rejected["call_record"]["execution"], "not_started");
-        assert_eq!(rejected["call_record"]["confirmation"], "confirmed");
-        assert_eq!(rejected["call_record"]["retry"], "none");
-
-        let unknown = tool_failure("dispatch_work", &args, "execution", true, &error);
-        assert_eq!(unknown["code"], "tool_execution_failed");
-        assert_eq!(unknown["call_record"]["execution"], "unknown");
-        assert_eq!(unknown["call_record"]["confirmation"], "unknown");
-        assert_eq!(unknown["call_record"]["retry"], "lookup_same_ref");
-    }
-
-    #[test]
-    fn tool_preflight_rejects_missing_or_invalid_context_without_exposing_credentials() {
-        let token = "fixture-tool-token-do-not-log";
-        for (url, token, reason) in [
-            (None, Some(token), "VIBEFACE_NODE_URL is required"),
-            (
-                Some("http://127.0.0.1:1"),
-                None,
-                "VIBEFACE_TOOL_TOKEN is required",
-            ),
-            (
-                Some("http://127.0.0.1:1"),
-                Some(""),
-                "VIBEFACE_TOOL_TOKEN is empty",
-            ),
-            (
-                Some("fixture-tool-token-do-not-log"),
-                Some(token),
-                "invalid node URL",
-            ),
-            (
-                Some("https://example.invalid"),
-                Some(token),
-                "SDK tools must connect to a loopback node URL",
-            ),
-            (
-                Some("http://user:fixture-tool-token-do-not-log@localhost"),
-                Some(token),
-                "node URL must not contain credentials",
-            ),
-            (
-                Some("http://localhost/?token=fixture-tool-token-do-not-log"),
-                Some(token),
-                "node URL must not contain query or fragment",
-            ),
-        ] {
-            let Err(error) = ToolContext::new(url, token) else {
-                panic!("invalid tool context was accepted")
-            };
-            let response = tool_failure(
-                "dispatch_work",
-                &json!({"call_ref":"dispatch-preflight"}),
-                "authorization",
-                false,
-                &error,
-            );
-            let message = response["error"].as_str().unwrap();
-            assert!(message.contains(reason));
-            assert!(message.contains("new task in the Bot chat"));
-            assert!(message.contains("do not copy tool tokens"));
-            assert!(!message.contains("fixture-tool-token-do-not-log"));
-            assert_eq!(response["call_record"]["execution"], "not_started");
-            assert_eq!(response["call_record"]["retry"], "none");
-        }
-    }
-
-    #[test]
-    fn tool_preflight_accepts_loopback_context_without_sending() {
-        for url in [
-            "http://127.0.0.1:1",
-            "http://[::1]:1",
-            "http://localhost:1",
-            "https://localhost:1",
-        ] {
-            let context = ToolContext::new(Some(url), Some("fixture-token")).unwrap();
-            assert_eq!(context.url.as_str().trim_end_matches('/'), url);
-            assert_eq!(context.token, "fixture-token");
-        }
-    }
-
-    #[test]
-    fn resident_tool_context_reads_the_current_token_file_for_each_call() {
-        let dir =
-            std::env::temp_dir().join(format!("vibeface-tool-token-{}", uuid::Uuid::new_v4()));
-        privatefs::create_dir(&dir).unwrap();
-        let path = dir.join("token");
-        privatefs::write_atomic(&path, b"first-token").unwrap();
-        let context =
-            ToolContext::new_with_token_file(Some("http://127.0.0.1:1"), Some(&path)).unwrap();
-        assert_eq!(context.authorization_token().unwrap(), "first-token");
-        privatefs::write_atomic(&path, b"second-token").unwrap();
-        assert_eq!(context.authorization_token().unwrap(), "second-token");
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resident_tool_context_rejects_token_file_links_and_oversized_files() {
-        let dir =
-            std::env::temp_dir().join(format!("vibeface-tool-token-{}", uuid::Uuid::new_v4()));
-        privatefs::create_dir(&dir).unwrap();
-        let target = dir.join("target");
-        let link = dir.join("link");
-        privatefs::write_atomic(&target, b"token").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let linked =
-            ToolContext::new_with_token_file(Some("http://127.0.0.1:1"), Some(&link)).unwrap();
-        assert!(linked.authorization_token().is_err());
-        privatefs::write_atomic(&target, &vec![b'x'; 4097]).unwrap();
-        let oversized =
-            ToolContext::new_with_token_file(Some("http://127.0.0.1:1"), Some(&target)).unwrap();
-        assert!(oversized.authorization_token().is_err());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn report_builds_valid_osc_7501_payloads_from_flags_and_raw_osc() -> Result<()> {
-        let cli = Cli::try_parse_from([
-            "vibeface",
-            "report",
-            "--state",
-            "blocked",
-            "--kind",
-            "permission",
-            "--app",
-            "claude",
-            "--session-id",
-            "term-42",
-            "--title",
-            "Need approval",
-            "--msg",
-            "Run cargo test?",
-            "--cwd",
-            "/tmp",
-            "--dry-run",
-        ])?;
-        let Some(Action::Report(options)) = cli.command else {
-            bail!("expected Report action");
-        };
-        let built = build_report(&options)?;
-        assert_eq!(built.session_id, "term-42");
-        assert_eq!(built.status.state, ProgramState::Blocked);
-        assert_eq!(
-            built.status.kind,
-            Some(vibeface_control::osc7501::BlockKind::Permission)
-        );
-        assert_eq!(built.status.app.as_deref(), Some("claude"));
-        assert_eq!(built.status.msg.as_deref(), Some("Run cargo test?"));
-
-        let osc_cli = Cli::try_parse_from([
-            "vibeface",
-            "report",
-            "--osc",
-            "state=done:app=codex:msg=ZG9uZQ==",
-            "--session-id",
-            "term-43",
-            "--cwd",
-            "/tmp",
-        ])?;
-        let Some(Action::Report(osc_options)) = osc_cli.command else {
-            bail!("expected Report action");
-        };
-        let osc_built = build_report(&osc_options)?;
-        assert_eq!(osc_built.status.state, ProgramState::Done);
-        assert_eq!(osc_built.status.app.as_deref(), Some("codex"));
-        assert_eq!(osc_built.status.msg.as_deref(), Some("done"));
-
-        assert!(Cli::try_parse_from(["vibeface", "hooks", "install"]).is_err());
-        assert!(Cli::try_parse_from(["vibeface", "hook", "claude"]).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn private_writes_replace_whole_files_and_preserve_failed_replacements() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("vibeface-write-{}", uuid::Uuid::new_v4()));
-        private_dir(&dir)?;
-        let path = dir.join("status.json");
-        private_write(&path, b"old complete content")?;
-        private_write(&path, b"new complete content")?;
-        assert_eq!(fs::read(&path)?, b"new complete content");
-        privatefs::ensure_private(&path, "the status fixture")?;
-        let linked = dir.join("linked");
-        privatefs::link_dir(&fs::canonicalize(&dir)?, &linked)?;
-        assert!(private_write(&linked, b"must not replace a link").is_err());
-        assert!(privatefs::is_dir_link(&linked)?);
-        privatefs::remove_dir_link(&linked)?;
-        #[cfg(unix)]
-        {
-            let linked = dir.join("linked-file");
-            std::os::unix::fs::symlink(&path, &linked)?;
-            assert!(private_write(&linked, b"must not touch the target").is_err());
-            assert_eq!(fs::read(&path)?, b"new complete content");
-            // The existing name fits NAME_MAX; the atomic temporary name cannot fit it.
-            let long = dir.join("a".repeat(240));
-            privatefs::create_durable(&long, b"old complete content")?;
-            assert!(private_write(&long, b"replacement must fail").is_err());
-            assert_eq!(fs::read(&long)?, b"old complete content");
-        }
-        fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[test]
-    fn choose_core_app_dir_respects_explicit_flags_and_service_web() {
-        let service_web = PathBuf::from("/managed/releases/v1/web");
-        let explicit = Path::new("/custom/web");
-        assert_eq!(
-            choose_core_app_dir(false, None, Some(service_web.clone())),
-            Some(service_web.clone())
-        );
-        assert_eq!(
-            choose_core_app_dir(false, Some(explicit), Some(service_web.clone())),
-            Some(explicit.to_path_buf())
-        );
-        assert_eq!(
-            choose_core_app_dir(true, Some(explicit), Some(service_web.clone())),
-            Some(explicit.to_path_buf())
-        );
-        assert_eq!(choose_core_app_dir(true, None, Some(service_web)), None);
-        assert_eq!(choose_core_app_dir(false, None, None), None);
     }
 }

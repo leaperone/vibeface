@@ -157,6 +157,7 @@ impl LocalAccess {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn issue_from_local_setup(&self, node_id: &str, network_id: &str) -> Result<String> {
         let mut state = self
             .state
