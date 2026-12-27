@@ -81,6 +81,16 @@ pub const TOOLS: &[ToolDef] = &[
         description: "Interrupt a running work.",
         read_only: false,
     },
+    ToolDef {
+        name: "vibeface_create_invite",
+        description: "Create a single-use, 10-minute invite link for a new device to request joining the personal network (still requires human 6-digit manager approval).",
+        read_only: false,
+    },
+    ToolDef {
+        name: "vibeface_join_requests",
+        description: "List pending device join requests waiting for human 6-digit manager approval.",
+        read_only: true,
+    },
 ];
 
 pub fn is_http_supported(name: &str) -> bool {
@@ -96,7 +106,11 @@ pub fn input_schema(name: &str) -> Value {
             },
             "additionalProperties": false
         }),
-        "vibeface_list_bots" | "vibeface_open_works" | "vibeface_questions" => json!({
+        "vibeface_list_bots"
+        | "vibeface_open_works"
+        | "vibeface_questions"
+        | "vibeface_create_invite"
+        | "vibeface_join_requests" => json!({
             "type": "object",
             "properties": {},
             "additionalProperties": false
@@ -276,8 +290,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_fourteen_unique_tools() {
-        assert_eq!(TOOLS.len(), 14);
+    fn catalog_contains_all_sixteen_unique_tools() {
+        assert_eq!(TOOLS.len(), 16);
         let mut names = std::collections::BTreeSet::new();
         for tool in TOOLS {
             assert!(names.insert(tool.name), "duplicate tool {}", tool.name);
@@ -286,9 +300,9 @@ mod tests {
             assert_eq!(schema["additionalProperties"], false, "{}", tool.name);
         }
         let listed = tools_list_value();
-        assert_eq!(listed["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(listed["tools"].as_array().unwrap().len(), 16);
         let http_listed = http_tools_list_value();
-        assert_eq!(http_listed["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(http_listed["tools"].as_array().unwrap().len(), 14);
     }
 
     #[test]

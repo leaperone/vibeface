@@ -403,6 +403,20 @@ async fn call_tool(profile: &Profile, name: &str, args: Value) -> Result<Value> 
             require_accepted(&op)?;
             Ok(serde_json::to_value(op)?)
         }
+        "vibeface_create_invite" => {
+            let mut session = profile.key.connect_endpoint(&profile.endpoint).await?;
+            let link = session.invite().await?;
+            Ok(json!({
+                "link": link,
+                "single_use": true,
+                "expires_in_seconds": 600,
+            }))
+        }
+        "vibeface_join_requests" => {
+            let mut session = profile.key.connect_endpoint(&profile.endpoint).await?;
+            let requests = session.requests().await?;
+            Ok(json!({ "requests": requests }))
+        }
         _ => anyhow::bail!("unknown tool: {name}"),
     }
 }
@@ -432,8 +446,10 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 16);
         assert!(names.contains(&"vibeface_dispatch_work"));
         assert!(names.contains(&"vibeface_nodes"));
+        assert!(names.contains(&"vibeface_create_invite"));
+        assert!(names.contains(&"vibeface_join_requests"));
     }
 }

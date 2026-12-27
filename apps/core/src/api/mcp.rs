@@ -760,6 +760,14 @@ async fn call_tool(app: &App, name: &str, args: Value) -> anyhow::Result<Value> 
         "vibeface_stop_reply" => app.node.rpc_mcp(access, "cancel_manager", args).await,
         "vibeface_dispatch_work" => app.node.dispatch_client_work(&access, &args).await,
         "vibeface_stop_work" => app.node.rpc_mcp(access, "interrupt_work", args).await,
+        "vibeface_create_invite" => {
+            let _work = app.node.maintenance.enter()?;
+            app.node.create_operator_invite().await
+        }
+        "vibeface_join_requests" => {
+            let _work = app.node.maintenance.enter()?;
+            app.node.operator_pending_joins().await
+        }
         _ => anyhow::bail!("unknown tool: {name}"),
     }
 }
@@ -1158,7 +1166,7 @@ mod tests {
             .await?
             .json()
             .await?;
-        assert_eq!(list_res["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(list_res["result"]["tools"].as_array().unwrap().len(), 14);
 
         // Consent GET response carries per-response CSP allowing redirect origin in form-action.
         assert!(
@@ -1210,6 +1218,55 @@ mod tests {
             .json()
             .await?;
         assert_eq!(nodes_res["result"]["isError"], false);
+
+        // Create invite over HTTP /mcp, submit a join using the ticket, and list it.
+        let invite_res: Value = client
+            .post(format!("{origin}/mcp"))
+            .bearer_auth(&access_token)
+            .json(&json!({"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"vibeface_create_invite","arguments":{}}}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(invite_res["result"]["isError"], false, "{invite_res}");
+        let created = &invite_res["result"]["structuredContent"];
+        let invite_link = created["link"].as_str().unwrap();
+        assert!(invite_link.starts_with("vibeface://join/vibeface1"));
+        assert_eq!(created["single_use"], true);
+        assert_eq!(created["expires_in_seconds"], 600);
+        let expected_join_id = created["join_id"].as_str().unwrap().to_owned();
+        let ticket = vibeface_secure::join::Ticket::from_link(invite_link).unwrap();
+        let joiner = LocalIdentity::generate();
+        let joiner_id = joiner.device_id()?;
+        let join_nonce = crate::crypto::random_hex(32);
+        let join = crate::identity::local::Join {
+            secret: hex::encode(ticket.secret),
+            public_key: joiner_id.clone(),
+            kind: crate::identity::IdentityKind::Node,
+            name: "mcp-joiner".into(),
+            commit: vibeface_secure::join::join_commit(&joiner_id, &join_nonce).unwrap(),
+        };
+        node.store
+            .call("test.mcp_join", move |store| store.join(&join, &joiner_id))
+            .await?;
+        let requests_res: Value = client
+            .post(format!("{origin}/mcp"))
+            .bearer_auth(&access_token)
+            .json(&json!({"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"vibeface_join_requests","arguments":{}}}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(requests_res["result"]["isError"], false, "{requests_res}");
+        let pending = requests_res["result"]["structuredContent"]["requests"]
+            .as_array()
+            .unwrap();
+        assert!(
+            pending
+                .iter()
+                .any(|r| r["join_id"] == expected_join_id && r["status"] == "pending"),
+            "pending requests: {pending:?}"
+        );
 
         // Rotate refresh token: old refresh fails, new access token works.
         let rotated: Value = client

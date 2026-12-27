@@ -112,6 +112,10 @@ pub enum NodeAction {
         #[arg(long)]
         until_ms: Option<i64>,
     },
+    /// Create a single-use, ten-minute invite link for a new device (requires manager 6-digit approval).
+    Invite,
+    /// List pending join requests waiting on this Node for manager approval.
+    JoinRequests,
     /// Start over after this Node was removed from the personal network.
     Rejoin,
 }
@@ -158,6 +162,8 @@ pub async fn node(options: NodeOptions) -> Result<()> {
             )
             .await?
         }
+        NodeAction::Invite => operator(dir, "node_invite", json!({})).await?,
+        NodeAction::JoinRequests => operator(dir, "node_join_requests", json!({})).await?,
         NodeAction::Rejoin => operator(dir, "rejoin", json!({})).await?,
     };
     print(&result)

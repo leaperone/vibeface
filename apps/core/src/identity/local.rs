@@ -230,6 +230,25 @@ impl Store {
 
     /// Registers a manager-signed invite; registering the same record again is a no-op.
     pub fn register_invite(&self, record: &InviteRecord, issuer: &str) -> Result<String> {
+        self.register_invite_checked(record, issuer, true)
+    }
+
+    /// Registers a Node-signed invite; registering the same record again is a no-op.
+    /// The joining device still requires manager approval via `approve_nonce` / `approve_grant`.
+    pub fn register_node_invite(
+        &self,
+        record: &InviteRecord,
+        node_device_id: &str,
+    ) -> Result<String> {
+        self.register_invite_checked(record, node_device_id, false)
+    }
+
+    fn register_invite_checked(
+        &self,
+        record: &InviteRecord,
+        issuer: &str,
+        require_manager: bool,
+    ) -> Result<String> {
         record.verify()?;
         ensure!(
             record.issuer == issuer,
@@ -245,7 +264,11 @@ impl Store {
         self.transaction(|tx| {
             let view = load_state(tx)?.project()?;
             ensure!(record.network_id == view.network_id, "invite belongs to another network");
-            view.manager(issuer)?;
+            if require_manager {
+                view.manager(issuer)?;
+            } else {
+                view.node(issuer)?;
+            }
             let encoded = serde_json::to_string(record)?;
             if let Some(existing) = tx
                 .query_row(
@@ -396,6 +419,17 @@ impl Store {
     pub fn pending_joins(&self, admin: &str) -> Result<Vec<JoinRequest>> {
         let view = load_state(&self.connection)?.project()?;
         view.manager(admin)?;
+        self.list_pending_joins(&view)
+    }
+
+    /// Pending join requests visible to an admitted Node's local operator (read-only metadata).
+    pub fn operator_pending_joins(&self, node_device_id: &str) -> Result<Vec<JoinRequest>> {
+        let view = load_state(&self.connection)?.project()?;
+        view.node(node_device_id)?;
+        self.list_pending_joins(&view)
+    }
+
+    fn list_pending_joins(&self, view: &AuthorizationView) -> Result<Vec<JoinRequest>> {
         let now = now_ms();
         let mut statement = self.connection.prepare(
             "SELECT join_id FROM invites WHERE status IN ('pending','confirming') AND expires_at_ms>? ORDER BY expires_at_ms",
@@ -406,7 +440,7 @@ impl Store {
         let mut open = Vec::new();
         for id in &ids {
             if let Some(row) = load_request(&self.connection, "join_id", id)? {
-                let request = row.view(&view, now)?;
+                let request = row.view(view, now)?;
                 if matches!(request.status, JoinStatus::Pending | JoinStatus::Confirming) {
                     open.push(request);
                 }
