@@ -347,6 +347,10 @@ pub(super) async fn oauth_authorize_get(
         HeaderValue::from_str(&response_csp).map_err(ApiError::bad)?,
     );
     response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&cookie).map_err(ApiError::bad)?,
     );
@@ -1303,6 +1307,12 @@ mod tests {
             .send()
             .await?;
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let unauth_referrer = unauth
+            .headers()
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(unauth_referrer, "no-referrer");
         let www = unauth
             .headers()
             .get(header::WWW_AUTHENTICATE)
@@ -1391,6 +1401,13 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned();
+        let auth_referrer = auth_get
+            .headers()
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(auth_referrer, "same-origin");
         let html = auth_get.text().await?;
         assert!(html.contains("Test Client"));
 
