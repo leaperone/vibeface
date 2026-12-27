@@ -8,15 +8,9 @@
 //! `[kind: u8][stream_id: u32 BE][payload...]`.
 //! Gateway-initiated streams use odd IDs (`1, 3, 5, ...`); Node-initiated streams use even IDs
 //! (`2, 4, 6, ...`).
-//!
-//! - MCP/OAuth requests travel as `OPEN_MCP` / `MCP_RESP` JSON payloads.
-//! - `/api/client` sessions travel as `OPEN_CLIENT` + `DATA` / `CLOSE` (Noise E2E ends at the
-//!   target Node).
-//! - Node-to-Node `SYNC`/`RPC` requests travel as `OPEN_PEER` + `DATA` / `CLOSE` wrapped in
-//!   `vibeface_secure` Noise XX (`Noise_XX_25519_ChaChaPoly_SHA256`), so the gateway only relays
-//!   ciphertext.
 
 use crate::{
+    api::mcp::{MCP_FORWARD_MAX_FRAME, MCP_FORWARD_RPC_TIMEOUT},
     clock::now_ms,
     net::{self, Unanswered},
     runtime::Runtime,
@@ -32,13 +26,13 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message as TungMessage;
+use tokio_tungstenite::tungstenite::{Message as TungMessage, protocol::WebSocketConfig};
 use vibeface_protocol::client_frame::{FrameKind, HEADER_BYTES, decode_header, encode_header};
 use vibeface_secure::{Channel, Handshake};
 
@@ -49,16 +43,19 @@ pub const MAX_ATTACHED_NODES: usize = 4096;
 pub const MAX_ATTACH_PER_IP: usize = 64;
 pub const MAX_STREAMS_PER_NODE: usize = 64;
 pub const MAX_GATEWAY_STREAMS: usize = 2048;
+pub const MAX_INBOUND_PEER_STREAMS_PER_SOURCE: usize = 16;
 pub const MAX_DISCOVER_IDS: usize = 64;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 + 4096;
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 const STREAM_QUEUE_DEPTH: usize = 64;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const INBOUND_PEER_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const DISCOVER_INTERVAL: Duration = Duration::from_secs(60);
-const CLOCK_SKEW_MS: i64 = 300_000;
+const DISCOVER_MIN_GAP: Duration = Duration::from_secs(2);
+const CLOCK_SKEW_MS: u64 = 300_000;
 const HEADER_LEN: usize = 5;
 
 const KIND_OPEN_MCP: u8 = 1;
@@ -178,6 +175,21 @@ fn peer_noise_prologue(alpn: &[u8]) -> Vec<u8> {
     out
 }
 
+fn build_ws_url(gateway_origin: &str) -> Result<String> {
+    let parsed = net::http_origin(gateway_origin)?;
+    let ws_scheme = match parsed.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        other => bail!("unsupported gateway scheme: {other}"),
+    };
+    let host = parsed.host_str().context("gateway URL has no host")?;
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    Ok(format!("{ws_scheme}://{authority}/api/gateway/attach"))
+}
+
 pub(crate) fn encode_client_ws_message(msg: &AxumMessage) -> Result<Option<Vec<u8>>> {
     let (kind, bytes): (_, &[u8]) = match msg {
         AxumMessage::Binary(bytes) => (FrameKind::Binary, bytes),
@@ -217,15 +229,31 @@ pub(crate) fn decode_client_ws_message(bytes: &[u8]) -> Result<AxumMessage> {
     })
 }
 
+/// Cleanup hook executed on stream close or drop so `streams` maps never leak.
+type StreamCleanup = Box<dyn FnOnce() + Send>;
+
 /// Bidirectional stream adapter used by `client::ClientSocket::Gateway`.
 pub struct GatewayClientStream {
     stream_id: u32,
     tx: mpsc::Sender<Vec<u8>>,
     rx: mpsc::Receiver<Option<Vec<u8>>>,
+    cleanup: Option<StreamCleanup>,
     closed: bool,
 }
 
 impl GatewayClientStream {
+    fn close_local(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            if let Some(cleanup) = self.cleanup.take() {
+                cleanup();
+            }
+            if let Ok(frame) = encode_frame(KIND_CLOSE, self.stream_id, b"") {
+                let _ = self.tx.try_send(frame);
+            }
+        }
+    }
+
     pub(crate) async fn next(&mut self) -> Option<Result<AxumMessage>> {
         if self.closed {
             return None;
@@ -234,6 +262,9 @@ impl GatewayClientStream {
             Some(Some(bytes)) => Some(decode_client_ws_message(&bytes)),
             Some(None) | None => {
                 self.closed = true;
+                if let Some(cleanup) = self.cleanup.take() {
+                    cleanup();
+                }
                 None
             }
         }
@@ -252,9 +283,7 @@ impl GatewayClientStream {
                     .map_err(|_| anyhow!("gateway connection closed"))
             }
             None => {
-                self.closed = true;
-                let frame = encode_frame(KIND_CLOSE, self.stream_id, b"")?;
-                let _ = self.tx.send(frame).await;
+                self.close_local();
                 Ok(())
             }
         }
@@ -263,20 +292,16 @@ impl GatewayClientStream {
 
 impl Drop for GatewayClientStream {
     fn drop(&mut self) {
-        if !self.closed {
-            if let Ok(frame) = encode_frame(KIND_CLOSE, self.stream_id, b"") {
-                let _ = self.tx.try_send(frame);
-            }
-        }
+        self.close_local();
     }
 }
 
 enum HubRoute {
     LocalClient(mpsc::Sender<Option<Vec<u8>>>),
     Peer {
+        peer: Weak<AttachedPeer>,
         peer_tx: mpsc::Sender<Vec<u8>>,
         peer_stream_id: u32,
-        peer_id: String,
         #[allow(dead_code)]
         permit: tokio::sync::OwnedSemaphorePermit,
     },
@@ -288,6 +313,7 @@ struct AttachedPeer {
     next_stream_id: AtomicU32,
     pending_mcp: Mutex<HashMap<u32, oneshot::Sender<Result<Value>>>>,
     streams: Mutex<HashMap<u32, HubRoute>>,
+    last_discover: Mutex<Option<Instant>>,
     shutdown: Mutex<Option<oneshot::Sender<()>>>,
 }
 
@@ -300,6 +326,7 @@ impl AttachedPeer {
             next_stream_id: AtomicU32::new(1),
             pending_mcp: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            last_discover: Mutex::new(None),
             shutdown: Mutex::new(Some(shutdown)),
         }
     }
@@ -326,10 +353,18 @@ impl AttachedPeer {
                     let _ = tx.try_send(None);
                 }
                 HubRoute::Peer {
+                    peer,
                     peer_tx,
                     peer_stream_id,
                     ..
                 } => {
+                    if let Some(other) = peer.upgrade() {
+                        other
+                            .streams
+                            .lock()
+                            .expect("streams")
+                            .remove(&peer_stream_id);
+                    }
                     if let Ok(frame) =
                         encode_frame(KIND_CLOSE, peer_stream_id, b"peer_disconnected")
                     {
@@ -385,15 +420,35 @@ struct PeerGuard<'a> {
 
 impl Drop for PeerGuard<'_> {
     fn drop(&mut self) {
-        let mut attached = self.hub.attached.write().expect("attached");
-        if attached
-            .get(&self.device_id)
-            .is_some_and(|peer| peer.conn_id == self.conn_id)
-        {
-            if let Some(removed) = attached.remove(&self.device_id) {
-                removed.fail_all();
+        let removed = {
+            let mut attached = self.hub.attached.write().expect("attached");
+            if attached
+                .get(&self.device_id)
+                .is_some_and(|peer| peer.conn_id == self.conn_id)
+            {
+                attached.remove(&self.device_id)
+            } else {
+                None
             }
+        };
+        if let Some(peer) = removed {
+            peer.fail_all();
         }
+    }
+}
+
+struct PendingMcpGuard<'a> {
+    peer: &'a AttachedPeer,
+    stream_id: u32,
+}
+
+impl Drop for PendingMcpGuard<'_> {
+    fn drop(&mut self) {
+        self.peer
+            .pending_mcp
+            .lock()
+            .expect("pending_mcp")
+            .remove(&self.stream_id);
     }
 }
 
@@ -407,6 +462,16 @@ impl GatewayHub {
 
     pub fn attached_count(&self) -> usize {
         self.attached.read().expect("attached").len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_stream_count(&self, device_id: &str) -> usize {
+        self.attached
+            .read()
+            .expect("attached")
+            .get(device_id)
+            .map(|peer| peer.streams.lock().expect("streams").len())
+            .unwrap_or(0)
     }
 
     /// Sends one MCP/OAuth RPC request to an attached Node and awaits its JSON response.
@@ -442,11 +507,11 @@ impl GatewayHub {
             }
             pending.insert(stream_id, tx);
         }
+        let _guard = PendingMcpGuard {
+            peer: &peer,
+            stream_id,
+        };
         if peer.tx.send(frame).await.is_err() {
-            peer.pending_mcp
-                .lock()
-                .expect("pending_mcp")
-                .remove(&stream_id);
             return (
                 Err(anyhow!("attached node disconnected before send")),
                 false,
@@ -460,10 +525,6 @@ impl GatewayHub {
             )),
             Err(_) => Err(Unanswered::error("forwarded MCP request timed out".into())),
         };
-        peer.pending_mcp
-            .lock()
-            .expect("pending_mcp")
-            .remove(&stream_id);
         (result, true)
     }
 
@@ -491,10 +552,17 @@ impl GatewayHub {
             peer.streams.lock().expect("streams").remove(&stream_id);
             bail!("attached node disconnected");
         }
+        let weak_peer = Arc::downgrade(&peer);
+        let cleanup: StreamCleanup = Box::new(move || {
+            if let Some(peer) = weak_peer.upgrade() {
+                peer.streams.lock().expect("streams").remove(&stream_id);
+            }
+        });
         Ok(GatewayClientStream {
             stream_id,
             tx: peer.tx.clone(),
             rx: in_rx,
+            cleanup: Some(cleanup),
             closed: false,
         })
     }
@@ -563,9 +631,8 @@ impl GatewayHub {
             reg.device_id != gateway_id,
             "gateway does not attach to itself"
         );
-        let skew = (now_ms() - reg.ts_ms).abs();
         ensure!(
-            skew <= CLOCK_SKEW_MS,
+            now_ms().abs_diff(reg.ts_ms) <= CLOCK_SKEW_MS,
             "attach timestamp outside allowed clock skew"
         );
         let msg = attach_signing_bytes(&gateway_id, &nonce, reg.ts_ms);
@@ -684,10 +751,11 @@ impl GatewayHub {
                     match streams.get(&stream_id) {
                         Some(HubRoute::LocalClient(tx)) => Some((Some(tx.clone()), None)),
                         Some(HubRoute::Peer {
+                            peer,
                             peer_tx,
                             peer_stream_id,
                             ..
-                        }) => Some((None, Some((peer_tx.clone(), *peer_stream_id)))),
+                        }) => Some((None, Some((peer.clone(), peer_tx.clone(), *peer_stream_id)))),
                         None => None,
                     }
                 };
@@ -695,10 +763,28 @@ impl GatewayHub {
                     if tx.try_send(Some(payload.to_vec())).is_err() {
                         source.streams.lock().expect("streams").remove(&stream_id);
                         let _ = tx.try_send(None);
+                        if let Ok(close) = encode_frame(KIND_CLOSE, stream_id, b"backpressure") {
+                            let _ = source.tx.try_send(close);
+                        }
                     }
-                } else if let Some((_, Some((peer_tx, peer_stream_id)))) = route {
-                    if let Ok(frame) = encode_frame(KIND_DATA, peer_stream_id, payload) {
-                        let _ = peer_tx.try_send(frame);
+                } else if let Some((_, Some((other_weak, peer_tx, peer_stream_id)))) = route {
+                    let frame = encode_frame(KIND_DATA, peer_stream_id, payload)?;
+                    if peer_tx.try_send(frame).is_err() {
+                        source.streams.lock().expect("streams").remove(&stream_id);
+                        if let Some(other) = other_weak.upgrade() {
+                            other
+                                .streams
+                                .lock()
+                                .expect("streams")
+                                .remove(&peer_stream_id);
+                        }
+                        if let Ok(close) = encode_frame(KIND_CLOSE, stream_id, b"backpressure") {
+                            let _ = source.tx.try_send(close);
+                        }
+                        if let Ok(close) = encode_frame(KIND_CLOSE, peer_stream_id, b"backpressure")
+                        {
+                            let _ = peer_tx.try_send(close);
+                        }
                     }
                 }
             }
@@ -710,18 +796,12 @@ impl GatewayHub {
                             let _ = tx.try_send(None);
                         }
                         HubRoute::Peer {
+                            peer,
                             peer_tx,
                             peer_stream_id,
-                            peer_id,
                             ..
                         } => {
-                            if let Some(other) = self
-                                .attached
-                                .read()
-                                .expect("attached")
-                                .get(&peer_id)
-                                .cloned()
-                            {
+                            if let Some(other) = peer.upgrade() {
                                 other
                                     .streams
                                     .lock()
@@ -736,6 +816,14 @@ impl GatewayHub {
                 }
             }
             KIND_OPEN_PEER => {
+                if stream_id == 0 || stream_id % 2 != 0 {
+                    let _ = source.tx.try_send(encode_frame(
+                        KIND_CLOSE,
+                        stream_id,
+                        b"invalid_stream_id",
+                    )?);
+                    return Ok(());
+                }
                 let (target_id, alpn) = match decode_open_peer(payload) {
                     Ok(parsed) => parsed,
                     Err(_) => {
@@ -778,49 +866,58 @@ impl GatewayHub {
                     return Ok(());
                 };
                 let target_stream_id = target.alloc_stream_id();
-                {
+                // Lock in ascending conn_id order to prevent AB/BA deadlock on concurrent A<->B opens.
+                let inserted = if source.conn_id < target.conn_id {
                     let mut src_streams = source.streams.lock().expect("streams");
                     let mut dst_streams = target.streams.lock().expect("streams");
-                    if src_streams.len() >= MAX_STREAMS_PER_NODE
-                        || dst_streams.len() >= MAX_STREAMS_PER_NODE
-                    {
-                        drop(dst_streams);
-                        drop(src_streams);
-                        let _ = source.tx.try_send(encode_frame(
-                            KIND_CLOSE,
-                            stream_id,
-                            b"stream_limit",
-                        )?);
-                        return Ok(());
-                    }
-                    src_streams.insert(
+                    insert_peer_pair(
+                        &mut src_streams,
+                        &mut dst_streams,
                         stream_id,
-                        HubRoute::Peer {
-                            peer_tx: target.tx.clone(),
-                            peer_stream_id: target_stream_id,
-                            peer_id: target_id.clone(),
-                            permit: permit_a,
-                        },
-                    );
-                    dst_streams.insert(
                         target_stream_id,
-                        HubRoute::Peer {
-                            peer_tx: source.tx.clone(),
-                            peer_stream_id: stream_id,
-                            peer_id: source_id.to_owned(),
-                            permit: permit_b,
-                        },
-                    );
+                        source,
+                        &target,
+                        permit_a,
+                        permit_b,
+                    )
+                } else {
+                    let mut dst_streams = target.streams.lock().expect("streams");
+                    let mut src_streams = source.streams.lock().expect("streams");
+                    insert_peer_pair(
+                        &mut src_streams,
+                        &mut dst_streams,
+                        stream_id,
+                        target_stream_id,
+                        source,
+                        &target,
+                        permit_a,
+                        permit_b,
+                    )
+                };
+                if let Err(reason) = inserted {
+                    let _ = source
+                        .tx
+                        .try_send(encode_frame(KIND_CLOSE, stream_id, reason)?);
+                    return Ok(());
                 }
                 let open_payload = encode_open_peer(source_id, alpn)?;
                 let open_frame = encode_frame(KIND_OPEN_PEER, target_stream_id, &open_payload)?;
                 if target.tx.try_send(open_frame).is_err() {
-                    source.streams.lock().expect("streams").remove(&stream_id);
-                    target
-                        .streams
-                        .lock()
-                        .expect("streams")
-                        .remove(&target_stream_id);
+                    if source.conn_id < target.conn_id {
+                        source.streams.lock().expect("streams").remove(&stream_id);
+                        target
+                            .streams
+                            .lock()
+                            .expect("streams")
+                            .remove(&target_stream_id);
+                    } else {
+                        target
+                            .streams
+                            .lock()
+                            .expect("streams")
+                            .remove(&target_stream_id);
+                        source.streams.lock().expect("streams").remove(&stream_id);
+                    }
                     let _ =
                         source
                             .tx
@@ -828,6 +925,19 @@ impl GatewayHub {
                 }
             }
             KIND_DISCOVER_REQ => {
+                {
+                    let mut last = source.last_discover.lock().expect("last_discover");
+                    let now = Instant::now();
+                    if last.is_some_and(|prev| now.duration_since(prev) < DISCOVER_MIN_GAP) {
+                        let resp = serde_json::to_vec(&DiscoverReply { online: vec![] })?;
+                        let _ =
+                            source
+                                .tx
+                                .try_send(encode_frame(KIND_DISCOVER_RESP, stream_id, &resp)?);
+                        return Ok(());
+                    }
+                    *last = Some(now);
+                }
                 let req: DiscoverReq = serde_json::from_slice(payload)?;
                 let attached = self.attached.read().expect("attached");
                 let online: Vec<String> = req
@@ -848,11 +958,50 @@ impl GatewayHub {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn insert_peer_pair(
+    src_streams: &mut HashMap<u32, HubRoute>,
+    dst_streams: &mut HashMap<u32, HubRoute>,
+    src_stream_id: u32,
+    dst_stream_id: u32,
+    source: &Arc<AttachedPeer>,
+    target: &Arc<AttachedPeer>,
+    permit_a: tokio::sync::OwnedSemaphorePermit,
+    permit_b: tokio::sync::OwnedSemaphorePermit,
+) -> std::result::Result<(), &'static [u8]> {
+    if src_streams.contains_key(&src_stream_id) || dst_streams.contains_key(&dst_stream_id) {
+        return Err(b"duplicate_stream_id");
+    }
+    if src_streams.len() >= MAX_STREAMS_PER_NODE || dst_streams.len() >= MAX_STREAMS_PER_NODE {
+        return Err(b"stream_limit");
+    }
+    src_streams.insert(
+        src_stream_id,
+        HubRoute::Peer {
+            peer: Arc::downgrade(target),
+            peer_tx: target.tx.clone(),
+            peer_stream_id: dst_stream_id,
+            permit: permit_a,
+        },
+    );
+    dst_streams.insert(
+        dst_stream_id,
+        HubRoute::Peer {
+            peer: Arc::downgrade(source),
+            peer_tx: source.tx.clone(),
+            peer_stream_id: src_stream_id,
+            permit: permit_b,
+        },
+    );
+    Ok(())
+}
+
 struct ClientConn {
     tx: mpsc::Sender<Vec<u8>>,
     next_stream_id: AtomicU32,
     pending_discover: Mutex<HashMap<u32, oneshot::Sender<Result<DiscoverReply>>>>,
     streams: Mutex<HashMap<u32, mpsc::Sender<Option<Vec<u8>>>>>,
+    inbound_peer_counts: Mutex<HashMap<String, usize>>,
 }
 
 impl ClientConn {
@@ -863,6 +1012,7 @@ impl ClientConn {
             next_stream_id: AtomicU32::new(2),
             pending_discover: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            inbound_peer_counts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -882,6 +1032,53 @@ impl ClientConn {
     }
 }
 
+struct ClientStreamGuard {
+    conn: Arc<ClientConn>,
+    stream_id: u32,
+    source_id: Option<String>,
+}
+
+impl Drop for ClientStreamGuard {
+    fn drop(&mut self) {
+        self.conn
+            .streams
+            .lock()
+            .expect("streams")
+            .remove(&self.stream_id);
+        if let Some(source_id) = &self.source_id {
+            let mut counts = self
+                .conn
+                .inbound_peer_counts
+                .lock()
+                .expect("inbound_peer_counts");
+            if let Some(count) = counts.get_mut(source_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(source_id);
+                }
+            }
+        }
+        if let Ok(close) = encode_frame(KIND_CLOSE, self.stream_id, b"") {
+            let _ = self.conn.tx.try_send(close);
+        }
+    }
+}
+
+struct PendingDiscoverGuard<'a> {
+    conn: &'a ClientConn,
+    stream_id: u32,
+}
+
+impl Drop for PendingDiscoverGuard<'_> {
+    fn drop(&mut self) {
+        self.conn
+            .pending_discover
+            .lock()
+            .expect("pending_discover")
+            .remove(&self.stream_id);
+    }
+}
+
 /// Outbound connection from a personal Node to its configured official or self-hosted gateway.
 #[derive(Default)]
 pub struct GatewayClient {
@@ -896,6 +1093,16 @@ impl GatewayClient {
 
     pub fn gateway_url(&self) -> Option<String> {
         self.gateway_url.read().expect("gateway_url").clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_count(&self) -> usize {
+        self.conn
+            .read()
+            .expect("conn")
+            .as_ref()
+            .map(|c| c.streams.lock().expect("streams").len())
+            .unwrap_or(0)
     }
 
     /// Queries which member device IDs are currently attached to the gateway.
@@ -915,22 +1122,17 @@ impl GatewayClient {
             .lock()
             .expect("pending_discover")
             .insert(stream_id, tx);
+        let _guard = PendingDiscoverGuard {
+            conn: &conn,
+            stream_id,
+        };
         if conn.tx.send(frame).await.is_err() {
-            conn.pending_discover
-                .lock()
-                .expect("pending_discover")
-                .remove(&stream_id);
             bail!("gateway disconnected");
         }
-        let result = tokio::time::timeout(Duration::from_secs(10), rx)
+        tokio::time::timeout(Duration::from_secs(10), rx)
             .await
             .context("gateway discover timed out")?
-            .context("gateway disconnected")?;
-        conn.pending_discover
-            .lock()
-            .expect("pending_discover")
-            .remove(&stream_id);
-        result
+            .context("gateway disconnected")?
     }
 
     /// Sends one end-to-end encrypted (`Noise_XX`) `SYNC` or `RPC` request through the gateway.
@@ -959,6 +1161,12 @@ impl GatewayClient {
             }
             streams.insert(stream_id, in_tx);
         }
+        // RAII guard ensures outer timeouts/cancellations always clean up `conn.streams` & send CLOSE.
+        let _guard = ClientStreamGuard {
+            conn: conn.clone(),
+            stream_id,
+            source_id: None,
+        };
         let mut sent = false;
         let result = tokio::time::timeout(timeout, async {
             let open_payload = encode_open_peer(target, alpn)?;
@@ -996,7 +1204,9 @@ impl GatewayClient {
                     .await
                     .map_err(|_| Unanswered::error("gateway disconnected after send".into()))?;
             }
-            let response_bytes = read_noise_message(&mut channel, &mut in_rx).await?;
+            let response_bytes = read_noise_message(&mut channel, &mut in_rx)
+                .await
+                .map_err(|e| Unanswered::error(format!("peer disconnected after send: {e}")))?;
             let reply: Value = serde_json::from_slice(&response_bytes)
                 .context("invalid peer JSON response over gateway")?;
             if let Some(error) = reply["error"].as_str() {
@@ -1006,10 +1216,6 @@ impl GatewayClient {
         })
         .await;
 
-        conn.streams.lock().expect("streams").remove(&stream_id);
-        if let Ok(close) = encode_frame(KIND_CLOSE, stream_id, b"") {
-            let _ = conn.tx.try_send(close);
-        }
         match result {
             Ok(Ok(value)) => (Ok(value), true),
             Ok(Err(error)) => (Err(error), sent),
@@ -1026,13 +1232,14 @@ impl GatewayClient {
 
     /// Runs the persistent outbound attach loop with exponential reconnect backoff.
     pub async fn run_loop(self: Arc<Self>, node: Arc<Runtime>, gateway_origin: String) {
-        *self.gateway_url.write().expect("gateway_url") = Some(gateway_origin.clone());
-        let ws_url = format!(
-            "{}/api/gateway/attach",
-            gateway_origin
-                .replacen("https://", "wss://", 1)
-                .replacen("http://", "ws://", 1)
-        );
+        let ws_url = match build_ws_url(&gateway_origin) {
+            Ok(url) => url,
+            Err(error) => {
+                tracing::warn!(event = "gateway.invalid_url", url = %gateway_origin, %error);
+                return;
+            }
+        };
+        *self.gateway_url.write().expect("gateway_url") = Some(gateway_origin);
         let mut backoff = Duration::from_secs(1);
         loop {
             match self.run_once(&node, &ws_url).await {
@@ -1050,10 +1257,15 @@ impl GatewayClient {
     }
 
     async fn run_once(&self, node: &Arc<Runtime>, ws_url: &str) -> Result<()> {
-        let (ws, _) =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(ws_url))
-                .await
-                .context("gateway connect timed out")??;
+        let ws_config = WebSocketConfig::default()
+            .max_frame_size(Some(MAX_FRAME_BYTES + 16))
+            .max_message_size(Some(MAX_FRAME_BYTES + 16));
+        let (ws, _) = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(ws_url, Some(ws_config), false),
+        )
+        .await
+        .context("gateway connect timed out")??;
         let (mut ws_tx, mut ws_rx) = ws.split();
 
         let challenge_msg = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws_rx.next())
@@ -1140,11 +1352,10 @@ impl GatewayClient {
                 tick.tick().await;
                 if let Ok((_, peers)) = discover_node.member_peers().await
                     && !peers.is_empty()
+                    && let Ok(reply) = discover_node.gateway_client.discover(&peers).await
                 {
-                    if let Ok(reply) = discover_node.gateway_client.discover(&peers).await {
-                        for online in reply.online {
-                            discover_node.wake_sync(&online);
-                        }
+                    for online in reply.online {
+                        discover_node.wake_sync(&online);
                     }
                 }
                 if discover_conn.tx.is_closed() {
@@ -1181,19 +1392,67 @@ fn handle_client_inbound(node: &Arc<Runtime>, conn: &Arc<ClientConn>, bytes: &[u
     let (kind, stream_id, payload) = decode_frame(bytes)?;
     match kind {
         KIND_OPEN_MCP => {
+            if stream_id % 2 == 0 {
+                bail!("gateway-initiated MCP stream must use odd stream_id");
+            }
+            if node.config.forwarding.any {
+                let frame = encode_frame(
+                    KIND_MCP_RESP,
+                    stream_id,
+                    &serde_json::to_vec(&json!({
+                        "status": 403,
+                        "message": "public gateway does not execute forwarded MCP requests"
+                    }))?,
+                )?;
+                let _ = conn.tx.try_send(frame);
+                return Ok(());
+            }
+            if payload.len() > MCP_FORWARD_MAX_FRAME {
+                let frame = encode_frame(
+                    KIND_MCP_RESP,
+                    stream_id,
+                    &serde_json::to_vec(&json!({
+                        "status": 413,
+                        "message": "forwarded MCP request too large"
+                    }))?,
+                )?;
+                let _ = conn.tx.try_send(frame);
+                return Ok(());
+            }
+            let Ok(permit) = node.mcp_forward_limits.open.clone().try_acquire_owned() else {
+                let frame = encode_frame(
+                    KIND_MCP_RESP,
+                    stream_id,
+                    &serde_json::to_vec(&json!({
+                        "status": 503,
+                        "message": "node MCP concurrency limit reached"
+                    }))?,
+                )?;
+                let _ = conn.tx.try_send(frame);
+                return Ok(());
+            };
             let request: Value =
                 serde_json::from_slice(payload).context("invalid forwarded MCP JSON")?;
             let node = node.clone();
             let tx = conn.tx.clone();
             tokio::spawn(async move {
-                let response =
-                    match crate::api::mcp::handle_forwarded_mcp_request(&node, request).await {
-                        Ok(value) => value,
-                        Err(error) => json!({
-                            "status": 500,
-                            "message": crate::logging::scrub(&error.to_string()),
-                        }),
-                    };
+                let _permit = permit;
+                let response = match tokio::time::timeout(
+                    MCP_FORWARD_RPC_TIMEOUT,
+                    crate::api::mcp::handle_forwarded_mcp_request(&node, request),
+                )
+                .await
+                {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(error)) => json!({
+                        "status": 500,
+                        "message": crate::logging::scrub(&error.to_string()),
+                    }),
+                    Err(_) => json!({
+                        "status": 504,
+                        "message": "forwarded MCP request timed out",
+                    }),
+                };
                 if let Ok(bytes) = serde_json::to_vec(&response)
                     && let Ok(frame) = encode_frame(KIND_MCP_RESP, stream_id, &bytes)
                 {
@@ -1202,9 +1461,23 @@ fn handle_client_inbound(node: &Arc<Runtime>, conn: &Arc<ClientConn>, bytes: &[u
             });
         }
         KIND_OPEN_CLIENT => {
+            if stream_id % 2 == 0 {
+                let _ =
+                    conn.tx
+                        .try_send(encode_frame(KIND_CLOSE, stream_id, b"invalid_stream_id")?);
+                return Ok(());
+            }
             let (in_tx, in_rx) = mpsc::channel(STREAM_QUEUE_DEPTH);
             {
                 let mut streams = conn.streams.lock().expect("streams");
+                if streams.contains_key(&stream_id) {
+                    let _ = conn.tx.try_send(encode_frame(
+                        KIND_CLOSE,
+                        stream_id,
+                        b"duplicate_stream_id",
+                    )?);
+                    return Ok(());
+                }
                 if streams.len() >= MAX_STREAMS_PER_NODE {
                     let _ = conn
                         .tx
@@ -1213,20 +1486,39 @@ fn handle_client_inbound(node: &Arc<Runtime>, conn: &Arc<ClientConn>, bytes: &[u
                 }
                 streams.insert(stream_id, in_tx);
             }
+            let weak_conn = Arc::downgrade(conn);
+            let cleanup: StreamCleanup = Box::new(move || {
+                if let Some(conn) = weak_conn.upgrade() {
+                    conn.streams.lock().expect("streams").remove(&stream_id);
+                }
+            });
             let stream = GatewayClientStream {
                 stream_id,
                 tx: conn.tx.clone(),
                 rx: in_rx,
+                cleanup: Some(cleanup),
                 closed: false,
             };
             let node = node.clone();
+            let guard = ClientStreamGuard {
+                conn: conn.clone(),
+                stream_id,
+                source_id: None,
+            };
             tokio::spawn(async move {
+                let _guard = guard;
                 if let Err(error) = crate::client::serve_gateway_socket(node, stream).await {
                     tracing::debug!(event = "gateway.client_closed", %error);
                 }
             });
         }
         KIND_OPEN_PEER => {
+            if stream_id % 2 == 0 {
+                let _ =
+                    conn.tx
+                        .try_send(encode_frame(KIND_CLOSE, stream_id, b"invalid_stream_id")?);
+                return Ok(());
+            }
             let (source_id, alpn) = match decode_open_peer(payload) {
                 Ok(parsed) => parsed,
                 Err(_) => {
@@ -1238,26 +1530,54 @@ fn handle_client_inbound(node: &Arc<Runtime>, conn: &Arc<ClientConn>, bytes: &[u
                     return Ok(());
                 }
             };
+            if node.identity.device_id().ok().as_deref() == Some(source_id.as_str()) {
+                let _ = conn
+                    .tx
+                    .try_send(encode_frame(KIND_CLOSE, stream_id, b"self_source")?);
+                return Ok(());
+            }
             let (in_tx, in_rx) = mpsc::channel(STREAM_QUEUE_DEPTH);
             {
                 let mut streams = conn.streams.lock().expect("streams");
+                if streams.contains_key(&stream_id) {
+                    let _ = conn.tx.try_send(encode_frame(
+                        KIND_CLOSE,
+                        stream_id,
+                        b"duplicate_stream_id",
+                    )?);
+                    return Ok(());
+                }
                 if streams.len() >= MAX_STREAMS_PER_NODE {
                     let _ = conn
                         .tx
                         .try_send(encode_frame(KIND_CLOSE, stream_id, b"node_busy")?);
                     return Ok(());
                 }
+                let mut counts = conn
+                    .inbound_peer_counts
+                    .lock()
+                    .expect("inbound_peer_counts");
+                let count = counts.entry(source_id.clone()).or_default();
+                if *count >= MAX_INBOUND_PEER_STREAMS_PER_SOURCE {
+                    let _ = conn
+                        .tx
+                        .try_send(encode_frame(KIND_CLOSE, stream_id, b"source_busy")?);
+                    return Ok(());
+                }
+                *count += 1;
                 streams.insert(stream_id, in_tx);
             }
             let node = node.clone();
             let conn = conn.clone();
+            let guard = ClientStreamGuard {
+                conn: conn.clone(),
+                stream_id,
+                source_id: Some(source_id.clone()),
+            };
             tokio::spawn(async move {
+                let _guard = guard;
                 let res =
                     serve_inbound_peer(&node, &conn.tx, stream_id, &source_id, alpn, in_rx).await;
-                conn.streams.lock().expect("streams").remove(&stream_id);
-                if let Ok(close) = encode_frame(KIND_CLOSE, stream_id, b"") {
-                    let _ = conn.tx.try_send(close);
-                }
                 if let Err(error) = res {
                     tracing::debug!(event = "gateway.peer_error", peer = %source_id, %error);
                 }
@@ -1270,10 +1590,13 @@ fn handle_client_inbound(node: &Arc<Runtime>, conn: &Arc<ClientConn>, bytes: &[u
                 .expect("streams")
                 .get(&stream_id)
                 .cloned();
-            if let Some(tx) = tx {
-                if tx.try_send(Some(payload.to_vec())).is_err() {
-                    conn.streams.lock().expect("streams").remove(&stream_id);
-                    let _ = tx.try_send(None);
+            if let Some(tx) = tx
+                && tx.try_send(Some(payload.to_vec())).is_err()
+            {
+                conn.streams.lock().expect("streams").remove(&stream_id);
+                let _ = tx.try_send(None);
+                if let Ok(close) = encode_frame(KIND_CLOSE, stream_id, b"backpressure") {
+                    let _ = conn.tx.try_send(close);
                 }
             }
         }
@@ -1308,41 +1631,50 @@ async fn serve_inbound_peer(
     mut in_rx: mpsc::Receiver<Option<Vec<u8>>>,
 ) -> Result<()> {
     let prologue = peer_noise_prologue(alpn);
-    let mut hs: Handshake = node
-        .identity
-        .handshake(false, Some(source_id.to_owned()), &prologue)
-        .map_err(|e| anyhow!("{e}"))?;
-    let m1 = recv_stream_bytes(&mut in_rx, "peer closed before handshake").await?;
-    let _ = hs.read(&m1).map_err(|e| anyhow!("{e}"))?;
-    let m2 = hs.write(&[]).map_err(|e| anyhow!("{e}"))?;
-    out_tx
-        .send(encode_frame(KIND_DATA, stream_id, &m2)?)
-        .await
-        .map_err(|_| anyhow!("gateway disconnected"))?;
-    let m3 = recv_stream_bytes(&mut in_rx, "peer closed during handshake").await?;
-    let _ = hs.read(&m3).map_err(|e| anyhow!("{e}"))?;
-    let mut channel = hs.finish().map_err(|e| anyhow!("{e}"))?;
-
-    let req_bytes = read_noise_message(&mut channel, &mut in_rx).await?;
-    let request: Value = serde_json::from_slice(&req_bytes).context("invalid peer JSON request")?;
-    let envelope = match node
-        .handle_gateway_peer_request(alpn, source_id, &request)
-        .await
-    {
-        Ok(result) => json!({ "result": result }),
-        Err(error) => json!({ "error": format!("{error:#}") }),
-    };
-    let resp_bytes = serde_json::to_vec(&envelope)?;
-    for rec in channel
-        .seal_message(&resp_bytes)
-        .map_err(|e| anyhow!("{e}"))?
-    {
+    let mut channel = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let mut hs: Handshake = node
+            .identity
+            .handshake(false, Some(source_id.to_owned()), &prologue)
+            .map_err(|e| anyhow!("{e}"))?;
+        let m1 = recv_stream_bytes(&mut in_rx, "peer closed before handshake").await?;
+        let _ = hs.read(&m1).map_err(|e| anyhow!("{e}"))?;
+        let m2 = hs.write(&[]).map_err(|e| anyhow!("{e}"))?;
         out_tx
-            .send(encode_frame(KIND_DATA, stream_id, &rec)?)
+            .send(encode_frame(KIND_DATA, stream_id, &m2)?)
             .await
             .map_err(|_| anyhow!("gateway disconnected"))?;
-    }
-    Ok(())
+        let m3 = recv_stream_bytes(&mut in_rx, "peer closed during handshake").await?;
+        let _ = hs.read(&m3).map_err(|e| anyhow!("{e}"))?;
+        hs.finish().map_err(|e| anyhow!("{e}"))
+    })
+    .await
+    .context("inbound gateway peer handshake timed out")??;
+
+    tokio::time::timeout(INBOUND_PEER_TIMEOUT, async {
+        let req_bytes = read_noise_message(&mut channel, &mut in_rx).await?;
+        let request: Value =
+            serde_json::from_slice(&req_bytes).context("invalid peer JSON request")?;
+        let envelope = match node
+            .handle_gateway_peer_request(alpn, source_id, &request)
+            .await
+        {
+            Ok(result) => json!({ "result": result }),
+            Err(error) => json!({ "error": format!("{error:#}") }),
+        };
+        let resp_bytes = serde_json::to_vec(&envelope)?;
+        for rec in channel
+            .seal_message(&resp_bytes)
+            .map_err(|e| anyhow!("{e}"))?
+        {
+            out_tx
+                .send(encode_frame(KIND_DATA, stream_id, &rec)?)
+                .await
+                .map_err(|_| anyhow!("gateway disconnected"))?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("inbound gateway peer request timed out")?
 }
 
 async fn recv_stream_bytes(rx: &mut mpsc::Receiver<Option<Vec<u8>>>, eof: &str) -> Result<Vec<u8>> {
@@ -1375,20 +1707,27 @@ mod tests {
     use std::net::SocketAddr;
     use tokio::net::TcpListener;
 
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     async fn spawn_test_node(
         label: &str,
         forwarding_any: bool,
         gateway_url: Option<String>,
     ) -> Result<(
         Arc<Runtime>,
-        std::path::PathBuf,
+        TempDir,
         Option<(String, tokio::task::JoinHandle<()>)>,
     )> {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = TempDir(std::env::temp_dir().join(format!(
             "vibeface-gw-test-{label}-{}",
             uuid::Uuid::new_v4().simple()
-        ));
-        config::private_dir(&dir)?;
+        )));
+        config::private_dir(&dir.0)?;
         let identity = LocalIdentity::generate();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -1402,12 +1741,15 @@ mod tests {
         cfg.network.mesh.allow_private = true;
         cfg.network.gateway = gateway_url;
         config::private_write(
-            &dir.join("data-epoch.json"),
+            &dir.0.join("data-epoch.json"),
             &serde_json::to_vec(&json!({"data_epoch": config::DATA_EPOCH}))?,
         )?;
-        config::private_write(&dir.join("identity.json"), &serde_json::to_vec(&identity)?)?;
-        cfg.save(&dir)?;
-        let node = Arc::new(Runtime::open(&dir).await?);
+        config::private_write(
+            &dir.0.join("identity.json"),
+            &serde_json::to_vec(&identity)?,
+        )?;
+        cfg.save(&dir.0)?;
+        let node = Arc::new(Runtime::open(&dir.0).await?);
         if forwarding_any {
             let site = Site::parse(&origin)?;
             let app = browser_router(node.clone(), vec![site], false);
@@ -1435,6 +1777,23 @@ mod tests {
         Ok(network_id)
     }
 
+    async fn wait_attached(gw: &Arc<Runtime>, nodes: &[(&Arc<Runtime>, &str)]) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let all_up = nodes
+                .iter()
+                .all(|(n, id)| gw.gateway_hub.is_attached(id) && n.gateway_client.is_connected());
+            if all_up {
+                return Ok(());
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "nodes did not attach in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[test]
     fn frame_and_open_peer_codec_enforce_bounds_and_alpns() -> Result<()> {
         let encoded = encode_frame(KIND_DATA, 42, b"hello")?;
@@ -1456,7 +1815,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_gateway_honors_explicit_disable_custom_and_public_default() {
+    fn effective_gateway_normalizes_case_and_trailing_slash() -> Result<()> {
         let mut cfg = net::NetworkConfig::default();
         assert_eq!(cfg.effective_gateway(false), None);
 
@@ -1468,17 +1827,21 @@ mod tests {
         cfg.gateway = Some(String::new());
         assert_eq!(cfg.effective_gateway(false), None);
 
-        cfg.gateway = Some("https://gw.example.com/".to_owned());
+        cfg.gateway = Some("HTTPS://GW.Example.com:8443/".to_owned());
         assert_eq!(
             cfg.effective_gateway(false).as_deref(),
-            Some("https://gw.example.com")
+            Some("https://gw.example.com:8443")
         );
+        assert_eq!(
+            build_ws_url("HTTPS://GW.Example.com:8443/")?,
+            "wss://gw.example.com:8443/api/gateway/attach"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn gateway_attach_rejects_non_public_and_bad_signatures() -> Result<()> {
-        let (priv_node, priv_dir, priv_srv) = spawn_test_node("priv", false, None).await?;
-        let priv_site = Site::parse(&priv_node.config.public_url)?;
+    async fn gateway_attach_rejects_non_public_and_bad_signatures_and_overflow_ts() -> Result<()> {
+        let (priv_node, _priv_dir, _) = spawn_test_node("priv", false, None).await?;
         let priv_listener = TcpListener::bind("127.0.0.1:0").await?;
         let priv_addr = priv_listener.local_addr()?;
         let priv_app = browser_router(
@@ -1498,58 +1861,51 @@ mod tests {
             .expect_err("non-public node must refuse attach");
         assert!(err.to_string().contains("403"), "{err}");
         priv_handle.abort();
-        drop(priv_site);
-        drop(priv_srv);
 
-        let (gw, gw_dir, Some((gw_origin, gw_handle))) =
+        let (gw, _gw_dir, Some((gw_origin, gw_handle))) =
             spawn_test_node("gw-auth", true, None).await?
         else {
             unreachable!()
         };
-        let ws_url = format!(
-            "{}/api/gateway/attach",
-            gw_origin.replace("http://", "ws://")
-        );
-        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await?;
-        let Some(Ok(TungMessage::Text(challenge_text))) = ws.next().await else {
-            bail!("missing challenge");
-        };
-        let challenge: ChallengeMsg = serde_json::from_str(&challenge_text)?;
-        let rogue = LocalIdentity::generate();
-        let bad_reg = json!({
-            "type": "register",
-            "device_id": rogue.device_id()?,
-            "ts_ms": now_ms(),
-            "sig": "00".repeat(64),
-        });
-        ws.send(TungMessage::Text(bad_reg.to_string().into()))
-            .await?;
-        let closed = ws.next().await;
-        assert!(
-            matches!(
-                closed,
-                None | Some(Ok(TungMessage::Close(_))) | Some(Err(_))
-            ),
-            "bad sig must close socket: {closed:?}"
-        );
+        let ws_url = build_ws_url(&gw_origin)?;
+        for ts_ms in [now_ms(), i64::MIN] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await?;
+            let Some(Ok(TungMessage::Text(challenge_text))) = ws.next().await else {
+                bail!("missing challenge");
+            };
+            let _challenge: ChallengeMsg = serde_json::from_str(&challenge_text)?;
+            let rogue = LocalIdentity::generate();
+            let bad_reg = json!({
+                "type": "register",
+                "device_id": rogue.device_id()?,
+                "ts_ms": ts_ms,
+                "sig": "00".repeat(64),
+            });
+            ws.send(TungMessage::Text(bad_reg.to_string().into()))
+                .await?;
+            let closed = ws.next().await;
+            assert!(
+                matches!(
+                    closed,
+                    None | Some(Ok(TungMessage::Close(_))) | Some(Err(_))
+                ),
+                "bad attach must close socket: {closed:?}"
+            );
+        }
         assert_eq!(gw.gateway_hub.attached_count(), 0);
-        let _ = challenge;
-
         gw_handle.abort();
-        let _ = std::fs::remove_dir_all(&priv_dir);
-        let _ = std::fs::remove_dir_all(&gw_dir);
         Ok(())
     }
 
     #[tokio::test]
-    async fn gateway_attach_forwards_mcp_discover_and_e2e_sync_without_disk_state() -> Result<()> {
+    async fn gateway_attach_forwards_mcp_client_discover_and_concurrent_e2e_sync() -> Result<()> {
         let (gw, gw_dir, Some((gw_origin, gw_handle))) =
             spawn_test_node("gw-full", true, None).await?
         else {
             unreachable!()
         };
-        let (node_a, dir_a, _) = spawn_test_node("node-a", false, Some(gw_origin.clone())).await?;
-        let (node_b, dir_b, _) = spawn_test_node("node-b", false, Some(gw_origin.clone())).await?;
+        let (node_a, _dir_a, _) = spawn_test_node("node-a", false, Some(gw_origin.clone())).await?;
+        let (node_b, _dir_b, _) = spawn_test_node("node-b", false, Some(gw_origin.clone())).await?;
         let id_a = node_a.identity.device_id()?;
         let id_b = node_b.identity.device_id()?;
         let network_id = install_pair_network(&node_a, &node_b).await?;
@@ -1564,18 +1920,9 @@ mod tests {
         let go_b = gw_origin.clone();
         let task_b = tokio::spawn(async move { cb.run_loop(nb, go_b).await });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !(gw.gateway_hub.is_attached(&id_a)
-            && gw.gateway_hub.is_attached(&id_b)
-            && node_a.gateway_client.is_connected()
-            && node_b.gateway_client.is_connected())
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "nodes did not attach in time"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_attached(&gw, &[(&node_a, &id_a), (&node_b, &id_b)]).await?;
+        // Clear the initial discover_task tick's DISCOVER_MIN_GAP window.
+        tokio::time::sleep(DISCOVER_MIN_GAP + Duration::from_millis(100)).await;
 
         // 1. Discovery finds peer B online.
         let discovered = node_a
@@ -1584,23 +1931,56 @@ mod tests {
             .await?;
         assert_eq!(discovered.online, vec![id_b.clone()]);
 
-        // 2. E2E-encrypted Noise SYNC request from A to B through the gateway.
+        // 2. Concurrent bidirectional E2E-encrypted Noise SYNC (tests AB/BA deadlock freedom).
         let hello = json!({"type": "hello", "network_id": network_id, "vector": {}});
-        let (sync_res, sent) = node_a
-            .gateway_client
-            .peer_request(
+        let ((res_ab, sent_ab), (res_ba, sent_ba)) = tokio::join!(
+            node_a.gateway_client.peer_request(
                 &node_a.identity,
                 &id_b,
                 net::SYNC,
                 &hello,
                 Duration::from_secs(5),
-            )
-            .await;
-        assert!(sent);
-        let reply = sync_res?;
-        assert_eq!(reply["network_id"].as_str(), Some(network_id.as_str()));
+            ),
+            node_b.gateway_client.peer_request(
+                &node_b.identity,
+                &id_a,
+                net::SYNC,
+                &hello,
+                Duration::from_secs(5),
+            ),
+        );
+        assert!(sent_ab && sent_ba);
+        assert_eq!(res_ab?["network_id"].as_str(), Some(network_id.as_str()));
+        assert_eq!(res_ba?["network_id"].as_str(), Some(network_id.as_str()));
 
-        // 3. MCP forwarding over the outbound attach WebSocket (no iroh needed).
+        // 3. Relayed /api/client WebSocket cleans up both hub and client stream maps on close.
+        let mut client_stream = gw.gateway_hub.open_client(&id_a).await?;
+        assert_eq!(gw.gateway_hub.peer_stream_count(&id_a), 1);
+        client_stream.send(AxumMessage::Close(None)).await?;
+        drop(client_stream);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(gw.gateway_hub.peer_stream_count(&id_a), 0);
+        assert_eq!(node_a.gateway_client.stream_count(), 0);
+        assert_eq!(node_b.gateway_client.stream_count(), 0);
+
+        // 4. Outer cancellation of peer_request cleans up stream maps immediately via RAII guard.
+        let slow_cancel = tokio::time::timeout(
+            Duration::from_nanos(1),
+            node_a.gateway_client.peer_request(
+                &node_a.identity,
+                &id_b,
+                net::SYNC,
+                &hello,
+                Duration::from_secs(5),
+            ),
+        )
+        .await;
+        assert!(slow_cancel.is_err());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(node_a.gateway_client.stream_count(), 0);
+        assert_eq!(gw.gateway_hub.peer_stream_count(&id_a), 0);
+
+        // 5. MCP forwarding over the outbound attach WebSocket (no iroh needed).
         let minted = node_a.create_mcp_token("gw-test").await?;
         let token = minted["token"]
             .as_str()
@@ -1626,8 +2006,8 @@ mod tests {
         let mcp_body: Value = mcp_res.json().await?;
         assert_eq!(mcp_body["result"]["serverInfo"]["name"], "vibeface");
 
-        // 4. Gateway keeps zero MCP/user state files on disk.
-        let entries: Vec<String> = std::fs::read_dir(&gw_dir)?
+        // 6. Gateway keeps zero MCP/user state files on disk.
+        let entries: Vec<String> = std::fs::read_dir(&gw_dir.0)?
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
@@ -1639,9 +2019,52 @@ mod tests {
         task_a.abort();
         task_b.abort();
         gw_handle.abort();
-        let _ = std::fs::remove_dir_all(&gw_dir);
-        let _ = std::fs::remove_dir_all(&dir_a);
-        let _ = std::fs::remove_dir_all(&dir_b);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_rejects_invalid_stream_id_parity() -> Result<()> {
+        let (gw, _gw_dir, Some((gw_origin, gw_handle))) =
+            spawn_test_node("gw-parity", true, None).await?
+        else {
+            unreachable!()
+        };
+        let ws_url = build_ws_url(&gw_origin)?;
+        let id = LocalIdentity::generate();
+        let target = LocalIdentity::generate().device_id()?;
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await?;
+        let Some(Ok(TungMessage::Text(ch_text))) = ws.next().await else {
+            bail!("missing challenge");
+        };
+        let ch: ChallengeMsg = serde_json::from_str(&ch_text)?;
+        let ts_ms = now_ms();
+        let sec = vibeface_secure::Identity::from_secret_hex(&id.secret_key_hex)
+            .map_err(|e| anyhow!("{e}"))?;
+        let reg = RegisterMsg {
+            kind: "register".into(),
+            device_id: id.device_id()?,
+            ts_ms,
+            sig: sec.sign_message(&attach_signing_bytes(&ch.gateway_id, &ch.nonce, ts_ms)),
+        };
+        ws.send(TungMessage::Text(serde_json::to_string(&reg)?.into()))
+            .await?;
+        let Some(Ok(TungMessage::Text(ack))) = ws.next().await else {
+            bail!("missing ack");
+        };
+        assert!(ack.contains("registered"));
+
+        // Send odd stream_id (reserved for gateway) as client OPEN_PEER.
+        let bad = encode_frame(KIND_OPEN_PEER, 1, &encode_open_peer(&target, net::SYNC)?)?;
+        ws.send(TungMessage::Binary(bad.into())).await?;
+        let Some(Ok(TungMessage::Binary(resp))) = ws.next().await else {
+            bail!("expected KIND_CLOSE reply");
+        };
+        let (kind, sid, reason) = decode_frame(&resp)?;
+        assert_eq!(kind, KIND_CLOSE);
+        assert_eq!(sid, 1);
+        assert_eq!(reason, b"invalid_stream_id");
+        assert_eq!(gw.gateway_hub.peer_stream_count(&id.device_id()?), 0);
+        gw_handle.abort();
         Ok(())
     }
 }

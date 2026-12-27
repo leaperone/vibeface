@@ -828,42 +828,68 @@ impl Runtime {
         let network = match self.member_node(remote).await {
             Ok(network) => network,
             Err(_) if alpn == net::SYNC && self.removed_here(remote).await => {
-                let network = self.membership_state().await?.genesis.network_id;
+                let remote_endpoint = net::endpoint_id(remote)?;
+                let _global = self
+                    .removed_sync_limits
+                    .open
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| anyhow::anyhow!("removed sync capacity reached"))?;
+                let peer_limits = self.removed_sync_limits.peers.for_peer(remote_endpoint);
+                let _peer_slot = peer_limits
+                    .slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| anyhow::anyhow!("removed sync peer busy"))?;
+                let inbound_bytes = serde_json::to_vec(request)?.len();
                 ensure!(
-                    request["network_id"].as_str() == Some(network.as_str()),
-                    "wrong personal network"
+                    inbound_bytes <= REMOVED_SYNC_BYTES,
+                    "removal sync request exceeds limit"
                 );
-                ensure!(
-                    matches!(request["type"].as_str(), Some("hello" | "membership")),
-                    "removed Nodes only exchange membership"
-                );
-                let known = if request["type"] == "membership" {
-                    let incoming: NetworkState = serde_json::from_value(request["state"].clone())
-                        .context("invalid membership")?;
-                    let known = incoming.project().ok().map(|_| incoming.clone());
-                    let local = self.membership_state().await?;
-                    let state = NetworkState {
-                        events: incoming.events,
-                        ..local
+                let node = self.clone();
+                let remote = remote.to_owned();
+                let request = request.clone();
+                return tokio::time::timeout(REMOVED_SYNC_TIMEOUT, async move {
+                    let network = node.membership_state().await?.genesis.network_id;
+                    ensure!(
+                        request["network_id"].as_str() == Some(network.as_str()),
+                        "wrong personal network"
+                    );
+                    ensure!(
+                        matches!(request["type"].as_str(), Some("hello" | "membership")),
+                        "removed Nodes only exchange membership"
+                    );
+                    let known = if request["type"] == "membership" {
+                        let incoming: NetworkState =
+                            serde_json::from_value(request["state"].clone())
+                                .context("invalid membership")?;
+                        let known = incoming.project().ok().map(|_| incoming.clone());
+                        let local = node.membership_state().await?;
+                        let state = NetworkState {
+                            events: incoming.events,
+                            ..local
+                        };
+                        if let Err(error) = node.install_membership(state).await {
+                            tracing::debug!(%error, "ignored a removed Node's history");
+                        }
+                        known
+                    } else {
+                        None
                     };
-                    if let Err(error) = self.install_membership(state).await {
-                        tracing::debug!(%error, "ignored a removed Node's history");
-                    }
-                    known
-                } else {
-                    None
-                };
-                let state = self.membership_state().await?;
-                let state = if state.project()?.node(remote).is_ok() {
-                    state
-                } else {
-                    state.removal_state(remote, known.as_ref())?
-                };
-                ensure!(
-                    serde_json::to_vec(&state)?.len() <= REMOVED_SYNC_BYTES,
-                    "removal evidence exceeds the recovery sync limit"
-                );
-                return Ok(json!({"type":"revoked","network_id":network,"state":state}));
+                    let state = node.membership_state().await?;
+                    let state = if state.project()?.node(&remote).is_ok() {
+                        state
+                    } else {
+                        state.removal_state(&remote, known.as_ref())?
+                    };
+                    ensure!(
+                        serde_json::to_vec(&state)?.len() <= REMOVED_SYNC_BYTES,
+                        "removal evidence exceeds the recovery sync limit"
+                    );
+                    Ok(json!({"type":"revoked","network_id":network,"state":state}))
+                })
+                .await
+                .context("removed sync timed out")?;
             }
             Err(error) => return Err(error),
         };
@@ -895,8 +921,9 @@ impl Runtime {
         timeout: Duration,
         after_send: fn(anyhow::Error) -> anyhow::Error,
     ) -> Result<(Value, Option<Connection>)> {
-        let net = self.net()?;
-        let direct = matches!(net.link(target).0, Some(crate::net::PathKind::Direct));
+        let maybe_net = self.net().ok();
+        let direct = maybe_net
+            .is_some_and(|net| matches!(net.link(target).0, Some(crate::net::PathKind::Direct)));
         if !direct && self.gateway_client.is_connected() {
             let (result, sent) = self
                 .gateway_client
@@ -908,6 +935,7 @@ impl Runtime {
                 Err(_) => {}
             }
         }
+        let net = maybe_net.context("node network unavailable")?;
         let (value, conn) = net
             .request_with_connection(target, alpn, request, timeout, after_send)
             .await?;

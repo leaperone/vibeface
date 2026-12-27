@@ -519,10 +519,10 @@ async fn forward_slot(
 }
 
 async fn open_forward(node: &Runtime, target: &str) -> Result<ClientSocket> {
-    if node.gateway_hub.is_attached(target) {
-        if let Ok(stream) = node.gateway_hub.open_client(target).await {
-            return Ok(ClientSocket::Gateway(Box::new(stream)));
-        }
+    if node.gateway_hub.is_attached(target)
+        && let Ok(stream) = node.gateway_hub.open_client(target).await
+    {
+        return Ok(ClientSocket::Gateway(Box::new(stream)));
     }
     let opened = async {
         let net = node.net()?;

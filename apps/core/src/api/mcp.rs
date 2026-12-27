@@ -28,9 +28,9 @@ use vibeface_control::mcp;
 
 const CSRF_COOKIE: &str = "vibeface_mcp_csrf";
 const MCP_FORWARD_OAUTH_TIMEOUT: Duration = Duration::from_secs(30);
-const MCP_FORWARD_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const MCP_FORWARD_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 const MCP_FORWARD_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const MCP_FORWARD_MAX_FRAME: usize = super::MAX_BODY_BYTES + 4096;
+pub(crate) const MCP_FORWARD_MAX_FRAME: usize = super::MAX_BODY_BYTES + 4096;
 
 fn request_origin(app: &App, headers: &HeaderMap) -> String {
     if let Some(host) = one_header(headers, header::HOST.as_str())

@@ -133,12 +133,17 @@ pub struct NetworkConfig {
 }
 
 impl NetworkConfig {
-    /// Returns the effective outbound gateway origin, or `None` when disabled.
+    /// Returns the normalized outbound gateway origin, or `None` when disabled.
     pub fn effective_gateway(&self, forwarding_any: bool) -> Option<String> {
         match self.gateway.as_deref() {
             Some(url) => {
-                let trimmed = url.trim().trim_end_matches('/');
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                let trimmed = url.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                http_origin(trimmed)
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization())
             }
             None if self.mesh.enabled
                 && self.mesh.network == mesh::DEFAULT_NETWORK
@@ -146,7 +151,8 @@ impl NetworkConfig {
             {
                 mesh::default_gateway()
                     .ok()
-                    .map(|url| url.trim_end_matches('/').to_owned())
+                    .and_then(|url| http_origin(&url).ok())
+                    .map(|u| u.origin().ascii_serialization())
             }
             None => None,
         }
