@@ -648,7 +648,7 @@ public class VibefaceInstallerTestResponse : System.Net.WebResponse {
     Assert-InstallerError { Install-Release -Channel hourly -InstallRoot $install -BinDir $bin } 'release lookup returned a different tag'
     $responses["$Api/releases/tags/$($building.tag_name)"] = @{ Code = 200; Body = 'null' }
     Assert-InstallerError { Install-Release -Channel hourly -InstallRoot $install -BinDir $bin } 'invalid GitHub release response'
-    $missing = @(0..15 | ForEach-Object { 'cli-v0.0.1-hourly.20261109{0:D2}' -f $_ })
+    $missing = @(0..15 | ForEach-Object { 'cli-v0.0.1-hourly.20261109{0:D2}0000' -f $_ })
     Set-Releases -Published @($complete) -Missing ($missing | Select-Object -Skip 1)
     $requests.Clear()
     Assert-InstallerError { Install-Release -Channel hourly -InstallRoot $install -BinDir $bin } 'download failed'

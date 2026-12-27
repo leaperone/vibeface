@@ -16,7 +16,7 @@ description: 独立发布 Core、Web App、CLI、Desktop、Mobile 与官网，�
 | Mobile | `mobile-v<version>` | `release-mobile.yml` | Android APK、iOS 设备归档与配置签名后的 IPA；不携带 App 网页或 Core |
 | WWW | `www-v<version>` | `release-www.yml` | 官网与文档静态归档；完成后自动部署 WWW |
 
-所有版本使用 `X.Y.Z`、`X.Y.Z-rc.N` 或 `X.Y.Z-hourly.YYYYMMDDHHMMSS`（定时触发固定 `YYYYMMDDHH0000`，手动触发取精确 UTC 秒）。首个正式版前基准为 `0.0.1`，main 固定保留开发版本 `0.0.1-hourly.20261113000000`。各应用的正式版本号独立，不要求一起递增。不再使用全局 `v<version>` 产品 Tag。
+所有版本使用 `X.Y.Z`、`X.Y.Z-rc.N` 或 `X.Y.Z-hourly.YYYYMMDDHHMMSS`（Core 统一取 run 创建时刻的精确 UTC 秒，客户端每日定时固定整点 `:00:00`、手动触发取精确 UTC 秒）。首个正式版前基准为 `0.0.1`，main 固定保留开发版本 `0.0.1-hourly.20261113000000`。各应用的正式版本号独立，不要求一起递增。不再使用全局 `v<version>` 产品 Tag。
 
 ## 精确依赖与制品校验
 
