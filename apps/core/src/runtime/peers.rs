@@ -858,6 +858,26 @@ impl Runtime {
         if changed {
             self.publish_reread(network);
         }
+        if let Ok((caps, _)) = self
+            .peer_transport_request(
+                peer,
+                net::RPC,
+                &json!({ "type": "capabilities", "network_id": network }),
+                PROBE_TIMEOUT,
+                std::convert::identity,
+            )
+            .await
+            && caps.is_object()
+            && serde_json::to_vec(&caps).is_ok_and(|b| b.len() <= 64 * 1024)
+        {
+            let peer_owned = peer.to_owned();
+            let _ = self
+                .store
+                .call("peers.keep_caps", move |s| {
+                    s.keep_peer_capabilities(&peer_owned, &caps)
+                })
+                .await;
+        }
         Ok(changed)
     }
 
