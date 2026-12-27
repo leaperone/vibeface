@@ -20,36 +20,6 @@
       "agent-approvals",
       "toast"
     ],
-    "workspace-layout.module.css": [
-      "sidebar",
-      "ai-chat"
-    ],
-    "conversation-composer.tsx": [
-      "ai-composer",
-      "textarea",
-      "button",
-      "badge"
-    ],
-    "conversation.module.css": [
-      "ai-chat",
-      "ai-composer",
-      "chat-thread"
-    ],
-    "task-compositions.module.css": [
-      "agent-run",
-      "sidebar",
-      "settings-page",
-      "security-settings"
-    ],
-    "record-panel.tsx": [
-      "agent-run",
-      "settings-page"
-    ],
-    "form-field.tsx": [
-      "settings-page",
-      "input",
-      "textarea"
-    ],
     "routed-action.tsx": [
       "button"
     ]

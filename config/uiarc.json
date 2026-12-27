@@ -27,6 +27,7 @@
       "app/logs.tsx",
       "app/recovery.tsx",
       "app/settings.tsx",
+      "app/share.tsx",
       "app/switch-network.tsx",
       "app/ticket/[ticketId].tsx"
     ]
