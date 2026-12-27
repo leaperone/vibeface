@@ -167,7 +167,7 @@ fn core_binary() -> Result<PathBuf> {
 fn package_core(package: &Path) -> Result<PathBuf> {
     let core = package.join(PROGRAMS[1]);
     #[cfg(target_os = "macos")]
-    let core = macos::service_core(&core)?;
+    let core = macos::service_core(&core)?.binary;
     Ok(core)
 }
 

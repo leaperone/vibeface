@@ -816,31 +816,13 @@ async fn run_cli() -> Result<()> {
     match cli.command {
         None => {
             let data_dir = data_dir_or_home(cli.data_dir)?;
-            let mut args = vec![
-                "--data-dir".to_owned(),
-                data_dir.to_string_lossy().into_owned(),
-            ];
-            if cli.no_web {
-                args.push("--no-web".into());
-            }
-            if let Some(app_dir) = cli.app_dir {
-                args.extend(["--app-dir".into(), app_dir.to_string_lossy().into_owned()]);
-            }
-            exec_core(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            exec_core(&data_dir, cli.no_web, cli.app_dir.as_deref())
         }
-        Some(Action::Serve(options)) => {
-            let mut args = vec![
-                "--data-dir".to_owned(),
-                options.data_dir.to_string_lossy().into_owned(),
-            ];
-            if options.no_web {
-                args.push("--no-web".into());
-            }
-            if let Some(app_dir) = options.app_dir {
-                args.extend(["--app-dir".into(), app_dir.to_string_lossy().into_owned()]);
-            }
-            exec_core(&args.iter().map(String::as_str).collect::<Vec<_>>())
-        }
+        Some(Action::Serve(options)) => exec_core(
+            &options.data_dir,
+            options.no_web,
+            options.app_dir.as_deref(),
+        ),
         Some(Action::Init(options)) => {
             let result = control(ControlRequest::Init {
                 options: Box::new((*options).into()),
@@ -919,53 +901,40 @@ async fn run_cli() -> Result<()> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn resolved_macos_app_dir(
-    original_binary: &Path,
-    service_binary: &Path,
-    args: &[&str],
+fn choose_core_app_dir(
+    no_web: bool,
+    explicit_app_dir: Option<&Path>,
+    service_web_dir: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if service_binary == original_binary
-        || args
-            .iter()
-            .any(|arg| *arg == "--app-dir" || *arg == "--no-web" || arg.starts_with("--app-dir="))
-    {
-        return None;
-    }
-    let web = original_binary.parent()?.join("web");
-    let canonical = std::fs::canonicalize(web).ok()?;
-    canonical.is_dir().then_some(canonical)
+    explicit_app_dir
+        .map(Path::to_path_buf)
+        .or_else(|| (!no_web).then_some(service_web_dir).flatten())
 }
 
-fn exec_core(args: &[&str]) -> Result<()> {
+fn exec_core(data_dir: &Path, no_web: bool, app_dir: Option<&Path>) -> Result<()> {
     let original = core_binary()?;
     #[cfg(target_os = "macos")]
-    let binary = update::macos::service_core(&original)?;
+    let (binary, resolved_app_dir) = {
+        let service = update::macos::service_core(&original)?;
+        (
+            service.binary,
+            choose_core_app_dir(no_web, app_dir, service.web_dir),
+        )
+    };
     #[cfg(not(target_os = "macos"))]
-    let binary = original;
-    #[cfg(target_os = "macos")]
-    let extra_app_dir = resolved_macos_app_dir(&original, &binary, args);
+    let (binary, resolved_app_dir) = (original, app_dir.map(Path::to_path_buf));
+    let mut args = vec![std::ffi::OsStr::new("--data-dir"), data_dir.as_os_str()];
+    if no_web {
+        args.push(std::ffi::OsStr::new("--no-web"));
+    }
+    if let Some(dir) = resolved_app_dir.as_deref() {
+        args.push(std::ffi::OsStr::new("--app-dir"));
+        args.push(dir.as_os_str());
+    }
     #[cfg(unix)]
     {
-        #[cfg(target_os = "macos")]
-        let owned: Vec<String>;
-        #[cfg(target_os = "macos")]
-        let exec_args: Vec<&str> = if let Some(app_dir) = &extra_app_dir {
-            owned = args
-                .iter()
-                .map(|s| (*s).to_owned())
-                .chain([
-                    "--app-dir".to_owned(),
-                    app_dir.to_string_lossy().into_owned(),
-                ])
-                .collect();
-            owned.iter().map(String::as_str).collect()
-        } else {
-            args.to_vec()
-        };
-        #[cfg(not(target_os = "macos"))]
-        let exec_args = args;
         Err(vibeface_bridge::platform::program::become_program(
-            &binary, &exec_args,
+            &binary, &args,
         ))
         .context("run vibeface-core")
     }
@@ -3297,38 +3266,22 @@ mod tests {
     }
 
     #[test]
-    fn macos_service_runtime_passes_canonical_web_app_dir() -> Result<()> {
-        let dir = std::env::temp_dir()
-            .canonicalize()?
-            .join(format!("vibeface-macos-web-{}", uuid::Uuid::new_v4()));
-        let release = dir.join("releases/one");
-        let web = release.join("web");
-        let service_dir = dir.join("service-runtime");
-        fs::create_dir_all(&web)?;
-        fs::create_dir_all(&service_dir)?;
-        let current = dir.join("current");
-        privatefs::link_dir(&release, &current)?;
-        let original = current.join("vibeface-core");
-        let service = service_dir.join("vibeface-core");
+    fn choose_core_app_dir_respects_explicit_flags_and_service_web() {
+        let service_web = PathBuf::from("/managed/releases/v1/web");
+        let explicit = Path::new("/custom/web");
         assert_eq!(
-            resolved_macos_app_dir(&original, &service, &["--data-dir", "/tmp/node"]),
-            Some(web.canonicalize()?)
-        );
-        assert_eq!(resolved_macos_app_dir(&original, &original, &[]), None);
-        assert_eq!(
-            resolved_macos_app_dir(&original, &service, &["--app-dir", "/custom"]),
-            None
+            choose_core_app_dir(false, None, Some(service_web.clone())),
+            Some(service_web.clone())
         );
         assert_eq!(
-            resolved_macos_app_dir(&original, &service, &["--app-dir=/custom"]),
-            None
+            choose_core_app_dir(false, Some(explicit), Some(service_web.clone())),
+            Some(explicit.to_path_buf())
         );
         assert_eq!(
-            resolved_macos_app_dir(&original, &service, &["--no-web"]),
-            None
+            choose_core_app_dir(true, Some(explicit), Some(service_web.clone())),
+            Some(explicit.to_path_buf())
         );
-        privatefs::remove_dir_link(&current)?;
-        fs::remove_dir_all(dir)?;
-        Ok(())
+        assert_eq!(choose_core_app_dir(true, None, Some(service_web)), None);
+        assert_eq!(choose_core_app_dir(false, None, None), None);
     }
 }
