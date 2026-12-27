@@ -48,8 +48,10 @@ pub use vibeface_protocol::client_frame::ALPN as CLIENT;
 pub const JOIN: &[u8] = b"vibeface/join/1";
 /// A decision sent to a session through another device; the target checks its token.
 pub const DECISION: &[u8] = b"vibeface/decision/1";
+/// An MCP HTTP/OAuth request forwarded through a gateway; the target alone validates credentials.
+pub const MCP: &[u8] = b"vibeface/mcp/1";
 pub const SERVICE: &[u8] = b"vibeface/service/1";
-pub const ALPNS: [&[u8]; 7] = [SYNC, BLOB, RPC, CLIENT, JOIN, DECISION, SERVICE];
+pub const ALPNS: [&[u8]; 8] = [SYNC, BLOB, RPC, CLIENT, JOIN, DECISION, SERVICE, MCP];
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the Node compares the wall clock with the monotonic one.
 const WAKE_CHECK: Duration = Duration::from_secs(5);

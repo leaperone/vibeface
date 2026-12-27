@@ -423,6 +423,7 @@ pub struct Runtime {
     sync_peers: std::sync::Mutex<HashMap<String, peers::PeerSync>>,
     peer_delivery_locks: peers::KeyedLocks,
     removed_sync_limits: peers::RemovedSyncLimits,
+    pub(crate) mcp_forward_limits: peers::McpForwardLimits,
     pub(crate) join_limits: crate::client::JoinLimits,
     /// Downloads and local uploads of the same attachment share one staging file.
     blob_locks: peers::KeyedLocks,
@@ -724,6 +725,7 @@ impl Runtime {
             sync_peers: std::sync::Mutex::new(HashMap::new()),
             peer_delivery_locks: peers::KeyedLocks::default(),
             removed_sync_limits: peers::RemovedSyncLimits::default(),
+            mcp_forward_limits: peers::McpForwardLimits::default(),
             join_limits: crate::client::JoinLimits::default(),
             blob_locks: peers::KeyedLocks::default(),
             staging_room_lock: Mutex::new(()),

@@ -90,6 +90,20 @@ impl Default for RemovedSyncLimits {
     }
 }
 
+pub(crate) struct McpForwardLimits {
+    pub(crate) open: Arc<tokio::sync::Semaphore>,
+    pub(crate) peers: net::PeerQuotas<4>,
+}
+
+impl Default for McpForwardLimits {
+    fn default() -> Self {
+        Self {
+            open: Arc::new(tokio::sync::Semaphore::new(16)),
+            peers: Default::default(),
+        }
+    }
+}
+
 type Targets = Arc<std::sync::Mutex<BTreeMap<Arc<str>, Weak<tokio::sync::RwLock<LockEntry>>>>>;
 
 #[derive(Default)]
@@ -405,7 +419,7 @@ impl Runtime {
         Ok(json!({ "requests": requests }))
     }
 
-    pub(super) async fn start_network(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn start_network(self: &Arc<Self>) -> Result<()> {
         let net = Arc::new(
             Net::bind(
                 &self.identity.secret_key_hex,
@@ -633,6 +647,9 @@ impl Runtime {
         }
         if alpn == net::DECISION {
             return self.serve_decisions(connection).await;
+        }
+        if alpn == net::MCP {
+            return self.serve_mcp_forwarded(connection).await;
         }
         let network = match self.member_node(&remote).await {
             Ok(network) => network,

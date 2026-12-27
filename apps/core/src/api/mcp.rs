@@ -4,10 +4,12 @@
 use super::{ApiError, ApiResult, App, bearer, one_header};
 use crate::{
     clock::now_ms,
+    net,
     runtime::{
-        Access, UserScope,
+        Access, Runtime, UserScope,
         mcp_auth::{
-            PendingAuthCode, TokenCapacityExceeded, validate_redirect_uri, verify_pkce_s256,
+            PendingAuthCode, TokenCapacityExceeded, token_device_id_for, validate_redirect_uri,
+            verify_pkce_s256,
         },
     },
     triage::AnswerAuthority,
@@ -21,10 +23,12 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use vibeface_control::mcp;
 
 const CSRF_COOKIE: &str = "vibeface_mcp_csrf";
+const MCP_FORWARD_OAUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const MCP_FORWARD_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn request_origin(app: &App, headers: &HeaderMap) -> String {
     if let Some(host) = one_header(headers, header::HOST.as_str())
@@ -177,11 +181,18 @@ pub(super) async fn oauth_register(
     State(app): State<App>,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
-    match app
-        .node
-        .register_oauth_client(&req.client_name, req.redirect_uris)
-        .await
-    {
+    let registered = if app.node.config.forwarding.any {
+        app.node.mcp_auth.register_pending_oauth_client(
+            &req.client_name,
+            req.redirect_uris,
+            now_ms(),
+        )
+    } else {
+        app.node
+            .register_oauth_client(&req.client_name, req.redirect_uris)
+            .await
+    };
+    match registered {
         Ok(client) => (
             StatusCode::CREATED,
             Json(json!({
@@ -230,11 +241,16 @@ fn validate_authorize_params(
         return Err(ApiError::bad("PKCE code_challenge with S256 is required"));
     }
     validate_redirect_uri(redirect_uri).map_err(ApiError::bad)?;
-    let client = app
-        .node
-        .find_oauth_client(client_id)
-        .map_err(ApiError::bad)?
-        .ok_or_else(|| ApiError::bad("unknown client_id"))?;
+    let client = if app.node.config.forwarding.any {
+        app.node
+            .mcp_auth
+            .find_pending_oauth_client(client_id, now_ms())
+    } else {
+        app.node
+            .find_oauth_client(client_id)
+            .map_err(ApiError::bad)?
+    }
+    .ok_or_else(|| ApiError::bad("unknown client_id"))?;
     if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
         return Err(ApiError::bad(
             "redirect_uri is not registered for this client",
@@ -392,28 +408,97 @@ pub(super) async fn oauth_authorize_post(
     }
 
     let approval_code = get("approval_code").trim();
-    if approval_code.is_empty() || !app.node.mcp_auth.consume_approval_code(approval_code, now) {
+    let Some(target) = token_device_id_for(approval_code, &["vfap"]) else {
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "valid single-use operator approval code required (run: vibeface mcp approve-code)"
                 .into(),
         ));
-    }
-
-    let code = app
-        .node
-        .mcp_auth
-        .issue_auth_code(
-            PendingAuthCode {
-                client_id: client.client_id,
-                redirect_uri: redirect_uri.to_owned(),
-                code_challenge: code_challenge.to_owned(),
-                scope: form.get("scope").cloned().filter(|s| !s.is_empty()),
-                expires_at_ms: 0,
-            },
-            now,
-        )
-        .map_err(ApiError::bad)?;
+    };
+    let self_id = app.node.identity.device_id().map_err(ApiError::bad)?;
+    let code = if app.node.config.forwarding.any || target != self_id {
+        if app.node.config.forwarding.any && target == self_id {
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "a public node cannot authorize personal MCP access".into(),
+            ));
+        }
+        authorize_mcp_forward(&app.node, target)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::FORBIDDEN,
+                    "target node is not allowed for this gateway".into(),
+                )
+            })?;
+        let forward_req = json!({
+            "op": "oauth_authorize",
+            "approval_code": approval_code,
+            "client_id": client.client_id,
+            "client_name": client.client_name,
+            "redirect_uris": client.redirect_uris,
+            "redirect_uri": redirect_uri,
+            "code_challenge": code_challenge,
+            "code_challenge_method": code_challenge_method,
+            "scope": form.get("scope").cloned().filter(|s| !s.is_empty()),
+        });
+        let reply = app
+            .node
+            .net()
+            .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "node network unavailable".into()))?
+            .request(target, net::MCP, &forward_req, MCP_FORWARD_OAUTH_TIMEOUT)
+            .await
+            .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "target node is unreachable".into()))?;
+        match reply["status"].as_u64() {
+            Some(200) => reply["code"]
+                .as_str()
+                .ok_or_else(|| {
+                    ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        "invalid response from target node".into(),
+                    )
+                })?
+                .to_owned(),
+            Some(401) => {
+                let message = reply["error"]
+                    .as_str()
+                    .unwrap_or("valid single-use operator approval code required (run: vibeface mcp approve-code)");
+                return Err(ApiError(StatusCode::UNAUTHORIZED, message.into()));
+            }
+            Some(400) => {
+                let message = reply["error"].as_str().unwrap_or("authorization failed");
+                return Err(ApiError::bad(message));
+            }
+            _ => {
+                return Err(ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    "target node rejected forwarded authorization".into(),
+                ));
+            }
+        }
+    } else {
+        if !app.node.mcp_auth.consume_approval_code(approval_code, now) {
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "valid single-use operator approval code required (run: vibeface mcp approve-code)"
+                    .into(),
+            ));
+        }
+        app.node
+            .mcp_auth
+            .issue_auth_code(
+                &self_id,
+                PendingAuthCode {
+                    client_id: client.client_id,
+                    redirect_uri: redirect_uri.to_owned(),
+                    code_challenge: code_challenge.to_owned(),
+                    scope: form.get("scope").cloned().filter(|s| !s.is_empty()),
+                    expires_at_ms: 0,
+                },
+                now,
+            )
+            .map_err(ApiError::bad)?
+    };
 
     let mut target = reqwest::Url::parse(redirect_uri).map_err(ApiError::bad)?;
     target.query_pairs_mut().append_pair("code", &code);
@@ -459,15 +544,26 @@ pub(super) async fn oauth_token(
             );
         }
     };
+    let (status, body) = handle_oauth_token_request(&app.node, &params).await;
+    (status, Json(body)).into_response()
+}
+
+async fn handle_oauth_token_local(
+    node: &Arc<Runtime>,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
     let get = |k: &str| params.get(k).map(String::as_str).unwrap_or_default();
+    let err = |status: StatusCode, code: &str, desc: &str| {
+        (status, json!({"error": code, "error_description": desc}))
+    };
     match get("grant_type") {
         "authorization_code" => {
             let code = get("code");
             let redirect_uri = get("redirect_uri");
             let verifier = get("code_verifier");
             let client_id = get("client_id");
-            let Some(pending) = app.node.mcp_auth.consume_auth_code(code, now_ms()) else {
-                return oauth_error(
+            let Some(pending) = node.mcp_auth.consume_auth_code(code, now_ms()) else {
+                return err(
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",
                     "invalid or expired authorization code",
@@ -478,40 +574,39 @@ pub(super) async fn oauth_token(
                 || pending.client_id != client_id
                 || !verify_pkce_s256(verifier, &pending.code_challenge)
             {
-                return oauth_error(
+                return err(
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",
                     "PKCE verification or client binding failed",
                 );
             }
-            let client = match app.node.find_oauth_client(&pending.client_id) {
+            let client = match node.find_oauth_client(&pending.client_id) {
                 Ok(Some(c)) => c,
                 _ => {
-                    return oauth_error(
+                    return err(
                         StatusCode::BAD_REQUEST,
                         "invalid_client",
                         "client no longer registered",
                     );
                 }
             };
-            match app.node.issue_oauth_token(&client).await {
+            match node.issue_oauth_token(&client).await {
                 Ok((access_token, refresh_token, expires_in)) => (
                     StatusCode::OK,
-                    Json(json!({
+                    json!({
                         "access_token": access_token,
                         "token_type": "Bearer",
                         "expires_in": expires_in,
                         "refresh_token": refresh_token,
                         "scope": pending.scope.unwrap_or_else(|| "vibeface:mcp".into()),
-                    })),
-                )
-                    .into_response(),
-                Err(error) if error.is::<TokenCapacityExceeded>() => oauth_error(
+                    }),
+                ),
+                Err(error) if error.is::<TokenCapacityExceeded>() => err(
                     StatusCode::TOO_MANY_REQUESTS,
                     "temporarily_unavailable",
                     &error.to_string(),
                 ),
-                Err(error) => oauth_error(
+                Err(error) => err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "server_error",
                     &error.to_string(),
@@ -524,40 +619,163 @@ pub(super) async fn oauth_token(
                 .get("client_id")
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
-            match app
-                .node
+            match node
                 .rotate_oauth_refresh_token(refresh_token, client_id)
                 .await
             {
                 Ok(Some((access_token, next_refresh, expires_in))) => (
                     StatusCode::OK,
-                    Json(json!({
+                    json!({
                         "access_token": access_token,
                         "token_type": "Bearer",
                         "expires_in": expires_in,
                         "refresh_token": next_refresh,
                         "scope": "vibeface:mcp",
-                    })),
-                )
-                    .into_response(),
-                Ok(None) => oauth_error(
+                    }),
+                ),
+                Ok(None) => err(
                     StatusCode::BAD_REQUEST,
                     "invalid_grant",
                     "invalid or revoked refresh token",
                 ),
-                Err(error) => oauth_error(
+                Err(error) => err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "server_error",
                     &error.to_string(),
                 ),
             }
         }
-        _ => oauth_error(
+        _ => err(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
             "supported: authorization_code, refresh_token",
         ),
     }
+}
+
+async fn handle_oauth_token_request(
+    node: &Arc<Runtime>,
+    params: &HashMap<String, String>,
+) -> (StatusCode, Value) {
+    let get = |k: &str| params.get(k).map(String::as_str).unwrap_or_default();
+    let err = |status: StatusCode, code: &str, desc: &str| {
+        (status, json!({"error": code, "error_description": desc}))
+    };
+    let (target, forward_req) = match get("grant_type") {
+        "authorization_code" => {
+            let code = get("code");
+            let Some(target) = token_device_id_for(code, &["vfac"]) else {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "invalid or expired authorization code",
+                );
+            };
+            (
+                target,
+                json!({
+                    "op": "oauth_token",
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": get("redirect_uri"),
+                    "code_verifier": get("code_verifier"),
+                    "client_id": get("client_id"),
+                }),
+            )
+        }
+        "refresh_token" => {
+            let refresh_token = get("refresh_token");
+            let Some(target) = token_device_id_for(refresh_token, &["vfmr"]) else {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "invalid or revoked refresh token",
+                );
+            };
+            (
+                target,
+                json!({
+                    "op": "oauth_token",
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": get("client_id"),
+                }),
+            )
+        }
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "unsupported_grant_type",
+                "supported: authorization_code, refresh_token",
+            );
+        }
+    };
+    let self_id = match node.identity.device_id() {
+        Ok(id) => id,
+        Err(error) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                &error.to_string(),
+            );
+        }
+    };
+    if target == self_id && !node.config.forwarding.any {
+        return handle_oauth_token_local(node, params).await;
+    }
+    if node.config.forwarding.any && target == self_id {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "a public node does not issue personal MCP tokens",
+        );
+    }
+    if authorize_mcp_forward(node, target).await.is_err() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "target node is not allowed for this gateway",
+        );
+    }
+    let Ok(network) = node.net() else {
+        return err(
+            StatusCode::BAD_GATEWAY,
+            "temporarily_unavailable",
+            "node network unavailable",
+        );
+    };
+    let Ok(reply) = network
+        .request(target, net::MCP, &forward_req, MCP_FORWARD_OAUTH_TIMEOUT)
+        .await
+    else {
+        return err(
+            StatusCode::BAD_GATEWAY,
+            "temporarily_unavailable",
+            "target node is unreachable",
+        );
+    };
+    let Some(code) = reply["status"].as_u64().and_then(|s| u16::try_from(s).ok()) else {
+        return err(
+            StatusCode::BAD_GATEWAY,
+            "temporarily_unavailable",
+            "invalid response from target node",
+        );
+    };
+    let Ok(status) = StatusCode::from_u16(code) else {
+        return err(
+            StatusCode::BAD_GATEWAY,
+            "temporarily_unavailable",
+            "invalid status from target node",
+        );
+    };
+    if !reply["body"].is_object() {
+        return err(
+            StatusCode::BAD_GATEWAY,
+            "temporarily_unavailable",
+            "invalid response body from target node",
+        );
+    }
+    (status, reply["body"].clone())
 }
 
 pub(super) async fn mcp_get() -> StatusCode {
@@ -568,13 +786,48 @@ pub(super) async fn mcp_delete() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+async fn authorize_mcp_forward(node: &Arc<Runtime>, target_device_id: &str) -> anyhow::Result<()> {
+    net::endpoint_id(target_device_id)?;
+    if node.config.forwarding.any {
+        return Ok(());
+    }
+    let network = node.network_id().await?;
+    let device_id = target_device_id.to_owned();
+    node.store
+        .call("mcp.authorize_forward_target", move |store| {
+            store.authorize_node(&network, &device_id)
+        })
+        .await
+        .map(|_| ())
+}
+
 pub(super) async fn mcp_post(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let origin = request_origin(&app, &headers);
     let Some(token) = bearer(&headers) else {
         return unauthorized_mcp(&origin);
     };
-    if !app.node.mcp_token_valid(token) {
+    let Some(target) = token_device_id_for(token, &["vfm", "vfmo"]) else {
         return unauthorized_mcp(&origin);
+    };
+    let Ok(self_id) = app.node.identity.device_id() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "node identity unavailable"})),
+        )
+            .into_response();
+    };
+    let is_local = target == self_id && !app.node.config.forwarding.any;
+    if is_local {
+        if !app.node.mcp_token_valid(token) {
+            return unauthorized_mcp(&origin);
+        }
+    } else {
+        if app.node.config.forwarding.any && target == self_id {
+            return unauthorized_mcp(&origin);
+        }
+        if authorize_mcp_forward(&app.node, target).await.is_err() {
+            return unauthorized_mcp(&origin);
+        }
     }
     let request: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
@@ -590,16 +843,59 @@ pub(super) async fn mcp_post(State(app): State<App>, headers: HeaderMap, body: B
                 .into_response();
         }
     };
+    if is_local {
+        let (status, maybe_body) = execute_mcp_jsonrpc(&app.node, request).await;
+        return match maybe_body {
+            Some(response) => (status, Json(response)).into_response(),
+            None => status.into_response(),
+        };
+    }
+    let Ok(network) = app.node.net() else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "target node is unreachable"})),
+        )
+            .into_response();
+    };
+    let forward_req = json!({
+        "op": "mcp_post",
+        "token": token,
+        "request": request,
+    });
+    let Ok(reply) = network
+        .request(target, net::MCP, &forward_req, MCP_FORWARD_RPC_TIMEOUT)
+        .await
+    else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "target node is unreachable"})),
+        )
+            .into_response();
+    };
+    match reply["status"].as_u64() {
+        Some(401) => unauthorized_mcp(&origin),
+        Some(202) => StatusCode::ACCEPTED.into_response(),
+        Some(200) if !reply["body"].is_null() => {
+            (StatusCode::OK, Json(reply["body"].clone())).into_response()
+        }
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "target node is unreachable"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn execute_mcp_jsonrpc(node: &Arc<Runtime>, request: Value) -> (StatusCode, Option<Value>) {
     let Some(obj) = request.as_object() else {
         return (
             StatusCode::OK,
-            Json(json!({
+            Some(json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
                 "error": { "code": -32600, "message": "Invalid Request" }
             })),
-        )
-            .into_response();
+        );
     };
     let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
     let method = obj.get("method").and_then(Value::as_str);
@@ -612,17 +908,16 @@ pub(super) async fn mcp_post(State(app): State<App>, headers: HeaderMap, body: B
             .unwrap_or(Value::Null);
         return (
             StatusCode::OK,
-            Json(json!({
+            Some(json!({
                 "jsonrpc": "2.0",
                 "id": reply_id,
                 "error": { "code": -32600, "message": "Invalid Request" }
             })),
-        )
-            .into_response();
+        );
     }
     let method = method.unwrap_or_default();
     if method.starts_with("notifications/") || raw_id.is_none() {
-        return StatusCode::ACCEPTED.into_response();
+        return (StatusCode::ACCEPTED, None);
     }
     let id = raw_id.cloned().unwrap_or(Value::Null);
     let params = &request["params"];
@@ -654,7 +949,7 @@ pub(super) async fn mcp_post(State(app): State<App>, headers: HeaderMap, body: B
             } else {
                 json!({})
             };
-            let result = match call_tool(&app, name, args).await {
+            let result = match call_tool(node, name, args).await {
                 Ok(value) => mcp::tool_result_ok(&value),
                 Err(error) => mcp::tool_result_err(crate::logging::scrub(&error.to_string())),
             };
@@ -670,25 +965,154 @@ pub(super) async fn mcp_post(State(app): State<App>, headers: HeaderMap, body: B
             "error": { "code": -32601, "message": format!("Method not found: {method}") }
         }),
     };
-    (StatusCode::OK, Json(response)).into_response()
+    (StatusCode::OK, Some(response))
 }
 
-async fn call_tool(app: &App, name: &str, args: Value) -> anyhow::Result<Value> {
-    let network_id = app.node.membership_state().await?.genesis.network_id;
+impl Runtime {
+    pub(crate) async fn serve_mcp_forwarded(
+        self: Arc<Self>,
+        connection: iroh::endpoint::Connection,
+    ) -> anyhow::Result<()> {
+        if self.config.forwarding.any {
+            anyhow::bail!("public gateway does not execute forwarded MCP requests");
+        }
+        let peer = self
+            .mcp_forward_limits
+            .peers
+            .for_peer(connection.remote_id());
+        let limit = (
+            self.mcp_forward_limits.open.clone(),
+            peer.slots.clone(),
+            MCP_FORWARD_RPC_TIMEOUT,
+        );
+        net::serve_streams_within(
+            connection,
+            Some(limit),
+            super::MAX_BODY_BYTES,
+            move |request: Value| {
+                let node = self.clone();
+                async move { handle_forwarded_mcp_request(&node, request).await }
+            },
+        )
+        .await;
+        Ok(())
+    }
+}
+
+async fn handle_forwarded_mcp_request(
+    node: &Arc<Runtime>,
+    request: Value,
+) -> anyhow::Result<Value> {
+    let self_id = node.identity.device_id()?;
+    match request["op"].as_str() {
+        Some("oauth_authorize") => {
+            let approval_code = request["approval_code"].as_str().unwrap_or_default().trim();
+            if token_device_id_for(approval_code, &["vfap"]) != Some(self_id.as_str())
+                || !node.mcp_auth.consume_approval_code(approval_code, now_ms())
+            {
+                return Ok(json!({
+                    "status": 401,
+                    "error": "valid single-use operator approval code required (run: vibeface mcp approve-code)"
+                }));
+            }
+            let client_id = request["client_id"].as_str().unwrap_or_default();
+            let client_name = request["client_name"].as_str().unwrap_or_default();
+            let redirect_uris: Vec<String> =
+                match serde_json::from_value(request["redirect_uris"].clone()) {
+                    Ok(uris) => uris,
+                    Err(_) => return Ok(json!({"status": 400, "error": "invalid redirect_uris"})),
+                };
+            let redirect_uri = request["redirect_uri"].as_str().unwrap_or_default();
+            let code_challenge = request["code_challenge"].as_str().unwrap_or_default();
+            let code_challenge_method = request["code_challenge_method"]
+                .as_str()
+                .unwrap_or_default();
+            if code_challenge_method != "S256" || code_challenge.trim().is_empty() {
+                return Ok(json!({
+                    "status": 400,
+                    "error": "PKCE code_challenge with S256 is required"
+                }));
+            }
+            if !redirect_uris.iter().any(|u| u == redirect_uri) {
+                return Ok(json!({
+                    "status": 400,
+                    "error": "redirect_uri is not registered for this client"
+                }));
+            }
+            let client = match node
+                .register_forwarded_oauth_client(client_id, client_name, redirect_uris)
+                .await
+            {
+                Ok(client) => client,
+                Err(error) => {
+                    return Ok(json!({"status": 400, "error": error.to_string()}));
+                }
+            };
+            let scope = request["scope"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let code = node.mcp_auth.issue_auth_code(
+                &self_id,
+                PendingAuthCode {
+                    client_id: client.client_id,
+                    redirect_uri: redirect_uri.to_owned(),
+                    code_challenge: code_challenge.to_owned(),
+                    scope,
+                    expires_at_ms: 0,
+                },
+                now_ms(),
+            )?;
+            Ok(json!({"status": 200, "code": code}))
+        }
+        Some("oauth_token") => {
+            let mut params = HashMap::new();
+            for key in [
+                "grant_type",
+                "code",
+                "redirect_uri",
+                "code_verifier",
+                "client_id",
+                "refresh_token",
+            ] {
+                if let Some(value) = request[key].as_str() {
+                    params.insert(key.to_owned(), value.to_owned());
+                }
+            }
+            let (status, body) = handle_oauth_token_local(node, &params).await;
+            Ok(json!({"status": status.as_u16(), "body": body}))
+        }
+        Some("mcp_post") => {
+            let token = request["token"].as_str().unwrap_or_default();
+            if token_device_id_for(token, &["vfm", "vfmo"]) != Some(self_id.as_str())
+                || !node.mcp_token_valid(token)
+            {
+                return Ok(json!({"status": 401}));
+            }
+            let (status, maybe_body) = execute_mcp_jsonrpc(node, request["request"].clone()).await;
+            Ok(match maybe_body {
+                Some(body) => json!({"status": status.as_u16(), "body": body}),
+                None => json!({"status": status.as_u16()}),
+            })
+        }
+        _ => Ok(json!({"status": 400, "error": "unsupported forwarded MCP operation"})),
+    }
+}
+
+async fn call_tool(node: &Arc<Runtime>, name: &str, args: Value) -> anyhow::Result<Value> {
+    let network_id = node.membership_state().await?.genesis.network_id;
     let access = Access::User {
         network_id: network_id.clone(),
         scope: UserScope::Network,
     };
     match name {
-        "vibeface_nodes" => app.node.rpc_mcp(access, "nodes", args).await,
-        "vibeface_list_bots" => app.node.rpc_mcp(access, "bots", json!({})).await,
-        "vibeface_workspace_state" => app.node.rpc_mcp(access, "workspace_state", args).await,
-        "vibeface_open_works" => app.node.rpc_mcp(access, "open_works", json!({})).await,
-        "vibeface_work_status" => app.node.rpc_mcp(access, "work_detail", args).await,
-        "vibeface_conversation_history" => {
-            app.node.rpc_mcp(access, "conversation_history", args).await
-        }
-        "vibeface_questions" => app.node.rpc_mcp(access, "questions", json!({})).await,
+        "vibeface_nodes" => node.rpc_mcp(access, "nodes", args).await,
+        "vibeface_list_bots" => node.rpc_mcp(access, "bots", json!({})).await,
+        "vibeface_workspace_state" => node.rpc_mcp(access, "workspace_state", args).await,
+        "vibeface_open_works" => node.rpc_mcp(access, "open_works", json!({})).await,
+        "vibeface_work_status" => node.rpc_mcp(access, "work_detail", args).await,
+        "vibeface_conversation_history" => node.rpc_mcp(access, "conversation_history", args).await,
+        "vibeface_questions" => node.rpc_mcp(access, "questions", json!({})).await,
         "vibeface_read_logs" => {
             let mut query = json!({});
             if let Some(obj) = args.as_object() {
@@ -714,7 +1138,7 @@ async fn call_tool(app: &App, name: &str, args: Value) -> anyhow::Result<Value> 
                     query["grep"] = contains.clone();
                 }
             }
-            let dir = app.node.data_dir.clone();
+            let dir = node.data_dir.clone();
             tokio::task::spawn_blocking(move || crate::runtime::health::read_logs(&dir, &query))
                 .await?
         }
@@ -731,17 +1155,12 @@ async fn call_tool(app: &App, name: &str, args: Value) -> anyhow::Result<Value> 
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("text is required"))?;
             if text.trim() == crate::store::triage::IGNORED_ANSWER {
-                let _work = app.node.maintenance.enter()?;
-                if app
-                    .node
-                    .close_lost_question(&network_id, question_id)
-                    .await?
-                {
+                let _work = node.maintenance.enter()?;
+                if node.close_lost_question(&network_id, question_id).await? {
                     return Ok(json!({"status":"closed","question_id":question_id}));
                 }
             }
-            let answered = app
-                .node
+            let answered = node
                 .post_answer(
                     &network_id,
                     question_id,
@@ -757,16 +1176,16 @@ async fn call_tool(app: &App, name: &str, args: Value) -> anyhow::Result<Value> 
                 "receipt": answered.2,
             }))
         }
-        "vibeface_stop_reply" => app.node.rpc_mcp(access, "cancel_manager", args).await,
-        "vibeface_dispatch_work" => app.node.dispatch_client_work(&access, &args).await,
-        "vibeface_stop_work" => app.node.rpc_mcp(access, "interrupt_work", args).await,
+        "vibeface_stop_reply" => node.rpc_mcp(access, "cancel_manager", args).await,
+        "vibeface_dispatch_work" => node.dispatch_client_work(&access, &args).await,
+        "vibeface_stop_work" => node.rpc_mcp(access, "interrupt_work", args).await,
         "vibeface_create_invite" => {
-            let _work = app.node.maintenance.enter()?;
-            app.node.create_operator_invite().await
+            let _work = node.maintenance.enter()?;
+            node.create_operator_invite().await
         }
         "vibeface_join_requests" => {
-            let _work = app.node.maintenance.enter()?;
-            app.node.operator_pending_joins().await
+            let _work = node.maintenance.enter()?;
+            node.operator_pending_joins().await
         }
         _ => anyhow::bail!("unknown tool: {name}"),
     }
@@ -1565,5 +1984,301 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&allowed_root);
         Ok(())
+    }
+
+    #[test]
+    fn token_device_id_validates_prefix_lowercase_device_and_secret() -> Result<()> {
+        let device = LocalIdentity::generate().device_id()?;
+        for prefix in ["vfm", "vfmo", "vfmr", "vfac", "vfap"] {
+            let token = format!("{prefix}_{device}_0123abcdef");
+            assert_eq!(
+                crate::runtime::mcp_auth::token_device_id(&token),
+                Some(device.as_str())
+            );
+            assert_eq!(
+                token_device_id_for(&token, &[prefix]),
+                Some(device.as_str())
+            );
+        }
+        let bearer = format!("vfm_{device}_0123abcdef");
+        assert_eq!(token_device_id_for(&bearer, &["vfap"]), None);
+        assert_eq!(
+            token_device_id_for(&format!("vfx_{device}_abcd"), &["vfm"]),
+            None
+        );
+        assert_eq!(
+            token_device_id_for(&format!("vfm_{}_abcd", device.to_uppercase()), &["vfm"]),
+            None
+        );
+        assert_eq!(
+            token_device_id_for(&format!("vfm_{device}_"), &["vfm"]),
+            None
+        );
+        assert_eq!(token_device_id_for("vfm_short_abcd", &["vfm"]), None);
+        assert_eq!(
+            token_device_id_for(&format!("vfm_{device}_zz"), &["vfm"]),
+            None
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn public_gateway_forwards_mcp_and_oauth_without_persisting_user_state() -> Result<()> {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.artifacts/feat-vibeface-mcp");
+        std::fs::create_dir_all(&root)?;
+
+        // Personal node in network A.
+        let p_dir = root.join(format!("personal-{}", uuid::Uuid::new_v4()));
+        config::private_dir(&p_dir)?;
+        let p_id = LocalIdentity::generate();
+        let p_device = p_id.device_id()?;
+        let p_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let p_addr = p_listener.local_addr()?;
+        let p_origin = format!("http://{p_addr}");
+        let mut p_cfg = Config::local(p_addr, vec![], false);
+        p_cfg.public_url = p_origin.clone();
+        p_cfg.web_enabled = true;
+        p_cfg.network.bind = Some("127.0.0.1:0".parse()?);
+        crate::runtime::test_support::initialize_node(&p_dir, &p_cfg, &p_id)?;
+        let personal = Arc::new(Runtime::open(&p_dir).await?);
+        let p_net_state = NetworkState::new(Genesis::create(
+            &LocalIdentity::generate(),
+            Member::client(&LocalIdentity::generate(), "admin", true)?,
+            Member::node(&personal.identity, "personal")?,
+        )?)?;
+        personal.install_membership(p_net_state).await?;
+
+        // Public gateway node in network B with forwarding.any = true and https://vibeface.dev allowed.
+        let g_dir = root.join(format!("gateway-{}", uuid::Uuid::new_v4()));
+        config::private_dir(&g_dir)?;
+        let g_id = LocalIdentity::generate();
+        let g_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let g_addr = g_listener.local_addr()?;
+        let g_origin = format!("http://{g_addr}");
+        let mut g_cfg = Config::local(g_addr, vec![], false);
+        g_cfg.public_url = g_origin.clone();
+        g_cfg.allowed_origins = vec!["https://vibeface.dev".into()];
+        g_cfg.web_enabled = true;
+        g_cfg.forwarding.any = true;
+        g_cfg.network.bind = Some("127.0.0.1:0".parse()?);
+        crate::runtime::test_support::initialize_node(&g_dir, &g_cfg, &g_id)?;
+        let gateway = Arc::new(Runtime::open(&g_dir).await?);
+        let g_net_state = NetworkState::new(Genesis::create(
+            &LocalIdentity::generate(),
+            Member::client(&LocalIdentity::generate(), "gw-admin", true)?,
+            Member::node(&gateway.identity, "gateway")?,
+        )?)?;
+        gateway.install_membership(g_net_state).await?;
+
+        let g_sites = vec![
+            Site::parse(&g_origin)?,
+            Site::parse("https://vibeface.dev")?,
+        ];
+        let g_router = browser_router(gateway.clone(), g_sites, false);
+        let g_server = tokio::spawn(async move {
+            let _ = axum::serve(
+                g_listener,
+                g_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let result = async {
+            personal.start_network().await?;
+            gateway.start_network().await?;
+            gateway.net()?.learn(&personal.net()?.addr()).await;
+
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+
+            // Discovery with Host: vibeface.dev returns https://vibeface.dev URLs.
+            let prm: Value = client
+                .get(format!("{g_origin}/.well-known/oauth-protected-resource"))
+                .header(header::HOST, "vibeface.dev")
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(prm["resource"], "https://vibeface.dev/mcp");
+            assert_eq!(prm["authorization_servers"], json!(["https://vibeface.dev"]));
+
+            // DCR on gateway stays strictly in-memory (no mcp-oauth.json on disk).
+            let redirect_uri = "https://grok.example.com/oauth/cb";
+            let reg_res = client
+                .post(format!("{g_origin}/oauth/register"))
+                .header(header::HOST, "vibeface.dev")
+                .header(header::ORIGIN, "https://vibeface.dev")
+                .json(&json!({"client_name":"Grok Bot","redirect_uris":[redirect_uri]}))
+                .send()
+                .await?;
+            assert_eq!(reg_res.status(), StatusCode::CREATED);
+            let reg: Value = reg_res.json().await?;
+            let client_id = reg["client_id"].as_str().unwrap().to_owned();
+            assert!(!g_dir.join(crate::runtime::mcp_auth::MCP_OAUTH_CLIENTS_FILE).exists());
+
+            // Consent page + approval forwarded to personal node.
+            let (verifier, challenge) = pkce_pair();
+            let auth_get = client
+                .get(format!("{g_origin}/oauth/authorize"))
+                .header(header::HOST, "vibeface.dev")
+                .query(&[
+                    ("client_id", client_id.as_str()),
+                    ("redirect_uri", redirect_uri),
+                    ("response_type", "code"),
+                    ("code_challenge", challenge.as_str()),
+                    ("code_challenge_method", "S256"),
+                    ("state", "gwstate"),
+                ])
+                .send()
+                .await?;
+            assert_eq!(auth_get.status(), StatusCode::OK);
+            let csrf_cookie = auth_get
+                .headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()?
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let csrf = csrf_cookie.split_once('=').unwrap().1.to_owned();
+
+            let approval = personal.create_mcp_approval_code()?;
+            let approval_code = approval["approval_code"].as_str().unwrap();
+            assert!(approval_code.starts_with(&format!("vfap_{p_device}_")));
+
+            let approved = client
+                .post(format!("{g_origin}/oauth/authorize"))
+                .header(header::HOST, "vibeface.dev")
+                .header(header::ORIGIN, "https://vibeface.dev")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &csrf_cookie)
+                .body(format!(
+                    "client_id={client_id}&redirect_uri={}&response_type=code&code_challenge={challenge}&code_challenge_method=S256&csrf={csrf}&approval_code={approval_code}&state=gwstate&decision=approve",
+                    redirect_uri.replace(':', "%3A").replace('/', "%2F"),
+                ))
+                .send()
+                .await?;
+            assert_eq!(approved.status(), StatusCode::SEE_OTHER);
+            let location = approved.headers().get(header::LOCATION).unwrap().to_str()?;
+            let code = reqwest::Url::parse(location)?
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .into_owned();
+            assert!(code.starts_with(&format!("vfac_{p_device}_")));
+
+            // Token exchange forwarded to personal node.
+            let token_res: Value = client
+                .post(format!("{g_origin}/oauth/token"))
+                .header(header::HOST, "vibeface.dev")
+                .header(header::ORIGIN, "https://vibeface.dev")
+                .json(&json!({
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "client_id": client_id,
+                    "code_verifier": verifier,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            let access_token = token_res["access_token"].as_str().unwrap().to_owned();
+            let refresh_token = token_res["refresh_token"].as_str().unwrap().to_owned();
+            assert!(access_token.starts_with(&format!("vfmo_{p_device}_")));
+            assert!(refresh_token.starts_with(&format!("vfmr_{p_device}_")));
+
+            // Gateway wrote zero user token/client state to disk.
+            assert!(!g_dir.join(crate::runtime::mcp_auth::MCP_OAUTH_CLIENTS_FILE).exists());
+            assert!(!g_dir.join(crate::runtime::mcp_auth::MCP_TOKENS_FILE).exists());
+
+            // Forwarded POST /mcp calls reach personal node.
+            let init_res: Value = client
+                .post(format!("{g_origin}/mcp"))
+                .header(header::HOST, "vibeface.dev")
+                .bearer_auth(&access_token)
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(init_res["result"]["protocolVersion"], mcp::PROTOCOL_VERSION);
+
+            let nodes_res: Value = client
+                .post(format!("{g_origin}/mcp"))
+                .header(header::HOST, "vibeface.dev")
+                .bearer_auth(&access_token)
+                .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vibeface_nodes","arguments":{}}}))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(nodes_res["result"]["isError"], false, "{nodes_res}");
+
+            // Rotate refresh token through gateway.
+            let rotated: Value = client
+                .post(format!("{g_origin}/oauth/token"))
+                .header(header::HOST, "vibeface.dev")
+                .header(header::ORIGIN, "https://vibeface.dev")
+                .json(&json!({
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            let next_access = rotated["access_token"].as_str().unwrap().to_owned();
+            assert!(next_access.starts_with(&format!("vfmo_{p_device}_")));
+
+            // Revoke on personal node -> gateway returns 401.
+            let token_id = personal.mcp_tokens()?["tokens"][0]["token_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            personal.revoke_mcp_token(&token_id).await?;
+            let after_revoke = client
+                .post(format!("{g_origin}/mcp"))
+                .header(header::HOST, "vibeface.dev")
+                .bearer_auth(&next_access)
+                .json(&json!({"jsonrpc":"2.0","id":3,"method":"ping"}))
+                .send()
+                .await?;
+            assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+
+            // Manual token minted on personal node works via gateway.
+            let manual = personal.create_mcp_token("grok-manual").await?;
+            let manual_secret = manual["token"].as_str().unwrap();
+            assert!(manual_secret.starts_with(&format!("vfm_{p_device}_")));
+            let manual_ping = client
+                .post(format!("{g_origin}/mcp"))
+                .header(header::HOST, "vibeface.dev")
+                .bearer_auth(manual_secret)
+                .json(&json!({"jsonrpc":"2.0","id":4,"method":"ping"}))
+                .send()
+                .await?;
+            assert_eq!(manual_ping.status(), StatusCode::OK);
+
+            // A non-public peer node refuses to forward MCP to a node outside its network.
+            let stranger_denied = authorize_mcp_forward(&personal, &g_id.device_id()?).await;
+            assert!(stranger_denied.is_err());
+
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+
+        g_server.abort();
+        for node in [&personal, &gateway] {
+            node.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&p_dir);
+        let _ = std::fs::remove_dir_all(&g_dir);
+        result
     }
 }
