@@ -202,6 +202,7 @@ struct Anchor {
     issuer: String,
     udp_host: String,
     udp_port: u16,
+    gateway_url: String,
     relay_url: String,
 }
 
@@ -232,6 +233,11 @@ pub fn default_bootstrap() -> Result<String> {
 /// The default bootstrap node's device ID.
 pub fn default_bootstrap_id() -> Result<String> {
     Ok(anchor()?.issuer)
+}
+
+/// The default official public gateway URL `config/public-bootstrap.json` pins.
+pub fn default_gateway() -> Result<String> {
+    Ok(anchor()?.gateway_url)
 }
 
 /// A bootstrap node: a node link naming where to dial it. Its relay stays in the relay map, as

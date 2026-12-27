@@ -106,6 +106,7 @@ pub enum ClientSocket {
     #[cfg(test)]
     Client(Box<NativeSocket>),
     Forwarded(Box<Forwarded>),
+    Gateway(Box<crate::net::gateway::GatewayClientStream>),
 }
 
 pub struct Forwarded {
@@ -166,6 +167,7 @@ impl ClientSocket {
                 }));
             },
             Self::Forwarded(forwarded) => forwarded.frames.recv().await,
+            Self::Gateway(stream) => stream.next().await,
         }
     }
 
@@ -204,6 +206,7 @@ impl ClientSocket {
                     .await
                     .map_err(|error| anyhow!("forwarded client stream failed: {error}"))
             }
+            Self::Gateway(stream) => stream.send(message).await,
         }
     }
 }
@@ -516,6 +519,11 @@ async fn forward_slot(
 }
 
 async fn open_forward(node: &Runtime, target: &str) -> Result<ClientSocket> {
+    if node.gateway_hub.is_attached(target)
+        && let Ok(stream) = node.gateway_hub.open_client(target).await
+    {
+        return Ok(ClientSocket::Gateway(Box::new(stream)));
+    }
     let opened = async {
         let net = node.net()?;
         let connection = net.connect(target, net::CLIENT).await?;
@@ -615,6 +623,25 @@ impl Pace {
 }
 
 /// The target side of `vibeface/client/1`: each stream is one forwarded client session.
+/// Serves a `/api/client` session relayed over the outbound gateway attach WebSocket.
+pub(crate) async fn serve_gateway_socket(
+    node: Arc<Runtime>,
+    stream: crate::net::gateway::GatewayClientStream,
+) -> Result<()> {
+    let Some(permit) = try_forwarded_slot(&CLIENT_SOCKETS, LOCAL_CLIENT_RESERVE) else {
+        bail!("too many forwarded client sessions");
+    };
+    let res = serve_session(
+        node,
+        ClientSocket::Gateway(Box::new(stream)),
+        None,
+        SessionTransport::WebSocket,
+    )
+    .await;
+    drop(permit);
+    res
+}
+
 pub async fn serve_forwarded(node: Arc<Runtime>, connection: Connection) -> Result<()> {
     while let Ok((mut send, recv)) = connection.accept_bi().await {
         let Some(permit) = try_forwarded_slot(&CLIENT_SOCKETS, LOCAL_CLIENT_RESERVE) else {

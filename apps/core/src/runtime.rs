@@ -424,6 +424,8 @@ pub struct Runtime {
     peer_delivery_locks: peers::KeyedLocks,
     removed_sync_limits: peers::RemovedSyncLimits,
     pub(crate) mcp_forward_limits: peers::McpForwardLimits,
+    pub(crate) gateway_hub: Arc<crate::net::gateway::GatewayHub>,
+    pub(crate) gateway_client: Arc<crate::net::gateway::GatewayClient>,
     pub(crate) join_limits: crate::client::JoinLimits,
     /// Downloads and local uploads of the same attachment share one staging file.
     blob_locks: peers::KeyedLocks,
@@ -726,6 +728,8 @@ impl Runtime {
             peer_delivery_locks: peers::KeyedLocks::default(),
             removed_sync_limits: peers::RemovedSyncLimits::default(),
             mcp_forward_limits: peers::McpForwardLimits::default(),
+            gateway_hub: Arc::new(crate::net::gateway::GatewayHub::default()),
+            gateway_client: Arc::new(crate::net::gateway::GatewayClient::default()),
             join_limits: crate::client::JoinLimits::default(),
             blob_locks: peers::KeyedLocks::default(),
             staging_room_lock: Mutex::new(()),
@@ -1500,7 +1504,7 @@ impl Runtime {
                                 .spawn(async move {
                                     let answer = tokio::time::timeout(
                                         Duration::from_secs(3),
-                                        node.peer_request_with_connection(
+                                        node.peer_request_with_link(
                                             &bg_network,
                                             &peer_id,
                                             json!({"type":"capabilities"}),
@@ -1513,9 +1517,7 @@ impl Runtime {
                                     let live = answer.is_some();
                                     let (path, rtt_ms) = answer
                                         .as_ref()
-                                        .and_then(|(_, connection)| {
-                                            crate::net::selected_link(connection)
-                                        })
+                                        .and_then(|(_, link)| link.clone())
                                         .map_or((None, None), |(path, rtt)| {
                                             (Some(path), Some(rtt))
                                         });
@@ -1552,7 +1554,7 @@ impl Runtime {
                     let answer = if attempted {
                         tokio::time::timeout(
                             Duration::from_secs(3),
-                            self.peer_request_with_connection(
+                            self.peer_request_with_link(
                                 network,
                                 &member.device_id,
                                 json!({"type":"capabilities"}),
@@ -1569,7 +1571,7 @@ impl Runtime {
                     // The path and its round-trip time, both of the connection that answered.
                     let (raw_path, raw_rtt_ms) = answer
                         .as_ref()
-                        .and_then(|(_, connection)| crate::net::selected_link(connection))
+                        .and_then(|(_, link)| link.clone())
                         .map_or((None, None), |(path, rtt)| (Some(path), Some(rtt)));
                     if attempted {
                         self.record_peer_probe(
