@@ -1956,13 +1956,80 @@ mod trigger_boundary_tests {
             dispatched_at_ms: None,
             finished_at_ms: None,
         };
-        for key in ["assignment:a:b", "task:", "schedule:s:-1", "work:"] {
+        for key in [
+            "assignment:a:b",
+            "task:",
+            "schedule:s:-1",
+            "work:",
+            "client:",
+            "client:a:b",
+        ] {
             work.trigger = key.into();
             assert!(
                 !work_native_authority_allowed_from(&store.connection, "network", &work)?,
                 "{key}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn client_trigger_maps_to_main_only_for_existing_conversation() -> Result<()> {
+        let net = crate::store::test_support::net()?;
+        let mut store = crate::store::test_support::store(&net)?;
+        crate::store::test_support::conversation(&mut store, &net)?;
+        let trigger = crate::scheduling::client_trigger("mcp-call-1");
+        let work = WorkProjection {
+            work_id: "work-client".into(),
+            conversation_id: "c".into(),
+            target_node: net.a.device_id()?,
+            trigger: trigger.clone(),
+            dispatcher: net.a.device_id()?,
+            kind: WorkKind::Agent(Provider::Codex),
+            cwd: String::new(),
+            title: String::new(),
+            prompt: String::new(),
+            call_ref: "mcp-call-1".into(),
+            model: None,
+            resolved: ResolvedModel {
+                provider: Provider::Codex,
+                model: None,
+            },
+            continues: None,
+            parent: None,
+            thread: None,
+            isolation: None,
+            phase: None,
+            summary: String::new(),
+            thread_id: None,
+            turn_id: None,
+            outcome: None,
+            result_text: String::new(),
+            failure_reason: None,
+            failure: None,
+            state: WorkStatus::Accepted,
+            dispatched_at_ms: None,
+            finished_at_ms: None,
+        };
+        assert_eq!(
+            trigger_scope_from(&store.connection, &net.network, "c", &trigger)?,
+            SessionScope::Main
+        );
+        assert!(work_native_authority_allowed_from(
+            &store.connection,
+            &net.network,
+            &work
+        )?);
+        assert_eq!(
+            known_trigger_scope_from(&store.connection, &net.network, "missing-conv", &trigger)?,
+            None
+        );
+        let err = trigger_scope_from(&store.connection, &net.network, "missing-conv", &trigger)
+            .expect_err("missing conversation must not resolve a client trigger scope");
+        assert!(
+            err.to_string().contains("trigger target is unknown"),
+            "{err}"
+        );
         Ok(())
     }
 }
