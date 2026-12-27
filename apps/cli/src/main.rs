@@ -918,14 +918,54 @@ async fn run_cli() -> Result<()> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn resolved_macos_app_dir(
+    original_binary: &Path,
+    service_binary: &Path,
+    args: &[&str],
+) -> Option<PathBuf> {
+    if service_binary == original_binary
+        || args
+            .iter()
+            .any(|arg| *arg == "--app-dir" || *arg == "--no-web" || arg.starts_with("--app-dir="))
+    {
+        return None;
+    }
+    let web = original_binary.parent()?.join("web");
+    let canonical = std::fs::canonicalize(web).ok()?;
+    canonical.is_dir().then_some(canonical)
+}
+
 fn exec_core(args: &[&str]) -> Result<()> {
-    let binary = core_binary()?;
+    let original = core_binary()?;
     #[cfg(target_os = "macos")]
-    let binary = update::macos::service_core(&binary)?;
+    let binary = update::macos::service_core(&original)?;
+    #[cfg(not(target_os = "macos"))]
+    let binary = original;
+    #[cfg(target_os = "macos")]
+    let extra_app_dir = resolved_macos_app_dir(&original, &binary, args);
     #[cfg(unix)]
     {
+        #[cfg(target_os = "macos")]
+        let owned: Vec<String>;
+        #[cfg(target_os = "macos")]
+        let exec_args: Vec<&str> = if let Some(app_dir) = &extra_app_dir {
+            owned = args
+                .iter()
+                .map(|s| (*s).to_owned())
+                .chain([
+                    "--app-dir".to_owned(),
+                    app_dir.to_string_lossy().into_owned(),
+                ])
+                .collect();
+            owned.iter().map(String::as_str).collect()
+        } else {
+            args.to_vec()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let exec_args = args;
         Err(vibeface_bridge::platform::program::become_program(
-            &binary, args,
+            &binary, &exec_args,
         ))
         .context("run vibeface-core")
     }
@@ -3252,6 +3292,42 @@ mod tests {
             assert!(private_write(&long, b"replacement must fail").is_err());
             assert_eq!(fs::read(&long)?, b"old complete content");
         }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn macos_service_runtime_passes_canonical_web_app_dir() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("vibeface-macos-web-{}", uuid::Uuid::new_v4()));
+        let release = dir.join("releases/one");
+        let web = release.join("web");
+        let service_dir = dir.join("service-runtime");
+        fs::create_dir_all(&web)?;
+        fs::create_dir_all(&service_dir)?;
+        let current = dir.join("current");
+        privatefs::link_dir(&release, &current)?;
+        let original = current.join("vibeface-core");
+        let service = service_dir.join("vibeface-core");
+        assert_eq!(
+            resolved_macos_app_dir(&original, &service, &["--data-dir", "/tmp/node"]),
+            Some(web.canonicalize()?)
+        );
+        assert_eq!(resolved_macos_app_dir(&original, &original, &[]), None);
+        assert_eq!(
+            resolved_macos_app_dir(&original, &service, &["--app-dir", "/custom"]),
+            None
+        );
+        assert_eq!(
+            resolved_macos_app_dir(&original, &service, &["--app-dir=/custom"]),
+            None
+        );
+        assert_eq!(
+            resolved_macos_app_dir(&original, &service, &["--no-web"]),
+            None
+        );
+        privatefs::remove_dir_link(&current)?;
         fs::remove_dir_all(dir)?;
         Ok(())
     }
