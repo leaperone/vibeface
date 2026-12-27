@@ -23,7 +23,8 @@ const requiredFiles = target => {
 const run = (program, args, options = {}) => execFileSync(program, args, {
   encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, ...options,
 });
-// The npm package holds every platform's programs, which together approach 600 MB unpacked.
+// The npm package holds every platform's programs; enforce headroom under npm's 200 MB upload limit.
+const MAX_NPM_TARBALL = 190 * 1024 * 1024;
 const MAX_UNPACKED = 1024 * 1024 * 1024;
 function verifyTarMetadata(compressed) {
   const bytes = gunzipSync(compressed, { maxOutputLength: MAX_UNPACKED });
@@ -100,6 +101,7 @@ function verifyReceipt(archive, version, sourceCommit) {
 }
 
 function verify(archive, version, sourceCommit, scratch) {
+  assert(fs.statSync(archive).size <= MAX_NPM_TARBALL, 'npm package exceeds the 190 MiB registry upload budget');
   verifyTarMetadata(fs.readFileSync(archive));
   const directory = unpack(archive, scratch, 'package');
   const metadata = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
