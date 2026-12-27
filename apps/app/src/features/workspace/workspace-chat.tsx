@@ -233,7 +233,7 @@ function ScopedConversation({ target, conversationId, label, task, channelId, ex
   for (const question of questions) entries.push({ key: `question:${question.question_id}`, node: <QuestionCard question={question} inTask /> })
   for (const item of pending) if (!postedIds.has(item.message_id)) entries.push({ key: item.message_id, conversationId: item.conversation_id, anchor: true, message: { message_id: item.message_id, event_hash: item.message_id, role: 'user', text: item.text, created_at_ms: item.created_at_ms, state: 'sending', ...(item.quotes ? { quotes: item.quotes } : {}) } })
   for (const item of pending) entries.push({ key: `delivery:${item.message_id}`, node: <WorkspaceInputStatus pending={item} refresh={refresh} /> })
-  const busy = task && ['running', 'update_pending'].includes(task.state)
+  const busy = Boolean(task && ['running', 'update_pending'].includes(task.state))
   const historySummary = history ? `已加载最近 ${history.events.length} 条${history.coverage.truncated ? '，更早的记录未加载' : ''}` : historyError ? '历史读取失败' : '正在读取历史'
   const empty = !history || historyError && !history.events.length
     ? <EmptyState className={styles.empty} icon={MessagesSquare} title={historyError ? '暂时无法读取对话记录' : `正在读取${channelId ? '频道' : '任务'}历史`} description={historyError ? '重新读取历史后再搜索；这不代表没有记录。' : ''} action={historyError ? <Button type="button" variant="secondary" onClick={() => void refresh().catch(setError)}>重新读取历史</Button> : undefined} />

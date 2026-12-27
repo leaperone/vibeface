@@ -1132,6 +1132,7 @@ test("workspace preserves bot and message requests while routing native decision
     assert.equal(messages.length, 1, "Bot creation and recovery never re-post the stored input")
 
     await t.test("new connections wait for their own complete read and retain unknown writes without replay", async () => {
+      try {
       knownBots = [bot]
       await render().refresh()
       assert.equal(render().pendingMessages.length, 0)
@@ -1199,6 +1200,10 @@ test("workspace preserves bot and message requests while routing native decision
       conversationHold = null
       await render().refresh()
       assert.deepEqual(acknowledgements.slice(ackBefore), ["after-reconnect"])
+      } finally {
+        conversationHold = null
+        messageHold = null
+      }
     })
 
     await t.test('opening Bot Main acknowledges only its typed Main notices and leaves Task and unknown scope unread', async () => {

@@ -19,6 +19,23 @@ const retired: Record<string, string> = {
   "自己启动": "由 Vibeface 启动", "只在网页": "只在待处理", "没有这个 Bot": "找不到这个 Bot", "skill": "Skill",
   "机器人": "Bot 或外部聊天", "管理员": "管理设备", "邀请": "加入链接",
 }
+const foldedCopyProperties: Record<string, Set<string>> = {
+  "delivery/model.ts": new Set(["intent", "paidAcceptance", "charityReceipt", "sha256", "priorityFeeNote", "freeOrder", "windowLine"]),
+  "workspace/labels.ts": new Set(["noSyncConflicts"]),
+  "workspace/node-diagnostics.ts": new Set(["viaRelay", "hopRelay"]),
+}
+const foldedCopyMembers = new Set([
+  "transferCopy.intent",
+  "transferCopy.paidAcceptance",
+  "transferCopy.charityReceipt",
+  "transferCopy.sha256",
+  "transferCopy.priorityFeeNote",
+  "transferCopy.freeOrder",
+  "transferCopy.windowLine",
+  "memoryControlCopy.noSyncConflicts",
+  "nodeConnectionCopy.viaRelay",
+  "nodeConnectionCopy.hopRelay",
+])
 const cjk = /[一-鿿]/
 
 function violations(source: string, file = "x.tsx") {
@@ -30,13 +47,21 @@ function violations(source: string, file = "x.tsx") {
     }
     return false
   }
+  const inFoldedProperty = (node: ts.Node): boolean => {
+    const allowedProps = foldedCopyProperties[file]
+    if (!allowedProps) return false
+    for (let p = node.parent; p; p = p.parent) {
+      if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && allowedProps.has(p.name.text)) return true
+    }
+    return false
+  }
   const check = (node: ts.Node, text: string) => {
     if (!cjk.test(text) && !ts.isJsxText(node)) return
     let clean = text
     for (const word of allowed) clean = clean.split(word).join("")
     const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
     const hit = banned.find((word) => clean.includes(word))
-    if (hit && !inDetails(node)) found.push(`${file}:${line} 「${hit}」 ${text.trim().slice(0, 40)}`)
+    if (hit && !inDetails(node) && !inFoldedProperty(node)) found.push(`${file}:${line} 「${hit}」 ${text.trim().slice(0, 40)}`)
     const old = Object.keys(retired).find((word) => text.includes(word))
     if (old) found.push(`${file}:${line} 「${old}」→「${retired[old]}」 ${text.trim().slice(0, 40)}`)
   }
@@ -44,6 +69,10 @@ function violations(source: string, file = "x.tsx") {
     if (ts.isJsxText(node)) check(node, node.text)
     else if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) check(node, node.text)
     else if (ts.isTemplateExpression(node)) check(node, [node.head.text, ...node.templateSpans.map((span) => span.literal.text)].join(""))
+    else if (ts.isPropertyAccessExpression(node) && file.endsWith(".tsx") && foldedCopyMembers.has(node.getText(sf)) && !inDetails(node)) {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+      found.push(`${file}:${line} 「folded-only」 ${node.getText(sf)}`)
+    }
     ts.forEachChild(node, visit)
   }
   visit(sf)
@@ -68,6 +97,10 @@ test("copy check flags jargon outside Details only", () => {
   assert.equal(violations(`const a = <Details><p>改为自己启动</p></Details>`).length, 1)
   assert.equal(violations(`const a = "已存为 skill"`).length, 1)
   assert.equal(violations(`const a = "已存为 Skill"`).length, 0)
+  assert.equal(violations(`const x = { viaRelay: "经中继" }`, "workspace/node-diagnostics.ts").length, 0)
+  assert.equal(violations(`const x = { other: "经中继" }`, "workspace/node-diagnostics.ts").length, 1)
+  assert.equal(violations(`const a = <p>{nodeConnectionCopy.viaRelay}</p>`).length, 1)
+  assert.equal(violations(`const a = <Details><p>{nodeConnectionCopy.viaRelay}</p></Details>`).length, 0)
 })
 
 test("user-facing copy avoids jargon outside Details", () => {
