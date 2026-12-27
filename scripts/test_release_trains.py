@@ -94,9 +94,9 @@ class ReleaseTrains(unittest.TestCase):
             result = hourly.run_hourly(datetime.fromisoformat('2026-11-18T02:17:00Z'))
         self.assertEqual(result, {'core': {'status': 'unchanged'}})
         latest.assert_called_once_with(('core',))
-        reconcile.assert_called_once_with('core', 'a' * 40, '2026111802', {}, None)
+        reconcile.assert_called_once_with('core', 'a' * 40, '20261118020000', {}, None)
         with self.assertRaisesRegex(ValueError, 'no scheduled release'):
-            hourly.reconcile_app('www', 'a' * 40, '2026111802', {}, None)
+            hourly.reconcile_app('www', 'a' * 40, '20261118020000', {}, None)
 
     def test_core_gap_summary_records_pending_status_and_warns_without_writing(self):
         summary = Path(self.fixture_temporary.name) / 'summary'
@@ -119,7 +119,7 @@ class ReleaseTrains(unittest.TestCase):
 
     def test_generated_commit_must_be_signed_and_match_the_local_release_tree(self):
         base, source = 'a' * 40, 'b' * 40
-        proof = dict(sha=source, tree={'sha': 'tree'}, message='chore(release): core hourly 2026111802',
+        proof = dict(sha=source, tree={'sha': 'tree'}, message='chore(release): core hourly 20261118020000',
                      author={'email': release_source.BOT, 'name': 'github-actions[bot]'},
                      committer={'email': 'noreply@github.com', 'name': 'GitHub'},
                      parents=[{'sha': base}], verification={'verified': True, 'reason': 'valid'})
@@ -135,7 +135,7 @@ class ReleaseTrains(unittest.TestCase):
                       patch.object(release_source, 'expected_tree', return_value='tree'),
                       patch.object(release_context, 'git', return_value='base-tree'),
                       patch.object(hourly, 'api', side_effect=[{'sha': 'tree'}, {'sha': source}, proof | mutation]) as api):
-                    self.assertEqual(hourly.signed_source('core', base, '2026111802', {}), source)
+                    self.assertEqual(hourly.signed_source('core', base, '20261118020000', {}), source)
                     self.assertEqual(set(api.call_args_list[1].args[2]), {'message', 'parents', 'tree'})
 
         invalid_cases = (
@@ -169,7 +169,7 @@ class ReleaseTrains(unittest.TestCase):
                       patch.object(release_context, 'git', return_value='base-tree'),
                       patch.object(hourly, 'api', side_effect=[{'sha': 'tree'}, {'sha': source}, proof | mutation]) as api):
                     with self.assertRaises(ValueError) as caught:
-                        hourly.signed_source('core', base, '2026111802', {})
+                        hourly.signed_source('core', base, '20261118020000', {})
                     detail = str(caught.exception)
                     self.assertIn('refusing to tag an unverified or unexpected release commit', detail)
                     for fragment in expected_fragments:
@@ -183,23 +183,23 @@ class ReleaseTrains(unittest.TestCase):
 
     def test_tag_write_uses_release_app_and_reconciles_a_lost_reply_once(self):
         base, source = 'a' * 40, 'b' * 40
-        tag = 'core-v0.0.1-hourly.2026111802'
-        with (patch.object(release_source, 'hourly_version', return_value='0.0.1-hourly.2026111802'),
+        tag = 'core-v0.0.1-hourly.20261118020000'
+        with (patch.object(release_source, 'hourly_version', return_value='0.0.1-hourly.20261118020000'),
               patch.object(hourly, 'tag_commit', side_effect=[None, source]),
               patch.object(hourly, 'pending_attempt', return_value=None),
               patch.object(hourly, 'signed_source', return_value=source),
-              patch.object(release_source, 'verify', return_value=(base, '2026111802')),
+              patch.object(release_source, 'verify', return_value=(base, '20261118020000')),
               patch.object(release_context, 'git'),
               patch.object(hourly, 'api', side_effect=ValueError('lost response')) as api,
               patch.object(hourly, 'release_run_after_tag', return_value=[{'html_url': 'ok'}])):
-            result = hourly.reconcile_app('core', base, '2026111802', {}, None)
+            result = hourly.reconcile_app('core', base, '20261118020000', {}, None)
         api.assert_called_once_with('git/refs', 'POST', {'ref': 'refs/tags/' + tag, 'sha': source}, release_app=True)
         self.assertEqual(result['runs'], ['ok'])
 
     def test_tag_creation_reuses_a_triggered_run_and_dispatches_once_only_when_missing(self):
         base = 'a' * 40
         source = 's' * 40
-        batch = '2026111802'
+        batch = '20261118020000'
         run = {'html_url': 'https://example.invalid/core', 'status': 'queued', 'head_sha': source,
                'head_branch': 'core-v0.0.1-hourly.' + batch, 'repository': {'full_name': hourly.REPO},
                'display_title': 'core / publish'}
@@ -264,11 +264,11 @@ class ReleaseTrains(unittest.TestCase):
                     'assets': [{'name': 'release.json', 'created_at': created_at}]}
 
         records = [
-            record('core', '2026111802', '2026-11-18T02:18:00Z'),
-            record('core', '2026111801', '2026-11-18T01:42:00Z', draft=True),
-            record('core', '2026111800', '2026-11-18T01:20:00Z'),
-            record('app', '2026111802', '2026-11-18T02:12:00Z'),
-            record('www', '2026111801', '2026-11-18T01:42:00Z'),
+            record('core', '20261118020000', '2026-11-18T02:18:00Z'),
+            record('core', '20261118010000', '2026-11-18T01:42:00Z', draft=True),
+            record('core', '20261118000000', '2026-11-18T01:20:00Z'),
+            record('app', '20261118020000', '2026-11-18T02:12:00Z'),
+            record('www', '20261118010000', '2026-11-18T01:42:00Z'),
         ]
         with patch.object(hourly, 'gitless_gh', return_value=json.dumps([records])):
             self.assertEqual(hourly.latest_release_tags(('core', *hourly.CLIENT_APPS), core_cutoff=cutoff),
@@ -287,15 +287,15 @@ class ReleaseTrains(unittest.TestCase):
             self.assertIsNone(hourly.green_main(cutoff))
 
     def test_legacy_tag_without_a_run_is_not_dispatched(self):
-        tag = 'mobile-v0.0.1-hourly.2026111802'
+        tag = 'mobile-v0.0.1-hourly.20261118020000'
         with (patch.object(release_context, 'git', side_effect=[tag, 'a' * 40]),
-              patch.object(release_source, 'verify', return_value=('b' * 40, '2026111802')),
+              patch.object(release_source, 'verify', return_value=('b' * 40, '20261118020000')),
               patch.object(hourly, 'is_ancestor', return_value=True),
               patch.object(hourly, 'input_digest', return_value='same'),
               patch.object(hourly, 'release_runs', return_value=[]),
               patch.object(release_context, 'blob', return_value=b'COORDINATOR_SCHEMA = 2'),
               patch.object(hourly, 'ensure_release_run') as dispatch):
-            self.assertIsNone(hourly.pending_attempt('mobile', 'c' * 40, '2026111902', {}))
+            self.assertIsNone(hourly.pending_attempt('mobile', 'c' * 40, '20261119020000', {}))
             dispatch.assert_not_called()
 
     def test_daily_rerun_recovers_source_from_generated_tags_and_rejects_stale_batches(self):
@@ -303,7 +303,7 @@ class ReleaseTrains(unittest.TestCase):
         base = release_context.git('rev-parse', 'HEAD')
         release_context.git('update-ref', 'refs/remotes/origin/main', base)
         with patch.object(hourly, 'green_main') as green:
-            for batch in ('2026111802', '2026111902'):
+            for batch in ('20261118020000', '20261119020000'):
                 tree = release_source.expected_tree('mobile', base, batch)
                 identity = dict(os.environ, GIT_AUTHOR_EMAIL=release_source.BOT, GIT_COMMITTER_EMAIL=release_source.BOT)
                 source = release_context.git('commit-tree', tree, '-p', base, '-m',
@@ -312,11 +312,11 @@ class ReleaseTrains(unittest.TestCase):
                 tag = f'mobile-v{version}'
                 release_context.git('tag', tag, source)
                 self.addCleanup(release_context.git, 'tag', '-d', tag)
-                if batch == '2026111802':
+                if batch == '20261118020000':
                     self.assertEqual(hourly.client_source(cutoff, batch), base)
                     with patch.object(hourly, 'supports_release_gates', return_value=False):
                         self.assertIsNone(hourly.client_source(cutoff, batch))
-            self.assertIsNone(hourly.client_source(cutoff, '2026111802'))
+            self.assertIsNone(hourly.client_source(cutoff, '20261118020000'))
         green.assert_not_called()
 
     def test_older_client_run_cannot_publish_after_a_newer_schedule_without_tags(self):
@@ -369,8 +369,8 @@ class ReleaseTrains(unittest.TestCase):
         base = 'a' * 40
         created = '2026-12-05T06:15:30Z'
         cutoff = datetime.fromisoformat(created)
-        version = '0.0.1-hourly.2026120506'
-        core = pin('core', value='0.0.1-hourly.2026120505')
+        version = '0.0.1-hourly.20261205061530'
+        core = pin('core', value='0.0.1-hourly.20261205050000')
         app_pin = pin('app', value=version)
         cli_pin = pin('cli', value=version)
         publications = {item['tag']: item for item in (core, app_pin, cli_pin)}
@@ -388,7 +388,7 @@ class ReleaseTrains(unittest.TestCase):
             return {'draft': False, 'assets': [{'name': 'release.json'}]}
 
         def reconcile(app, source, batch, pins, previous):
-            self.assertEqual((source, batch), (base, '2026120506'))
+            self.assertEqual((source, batch), (base, '20261205061530'))
             expected = {'core': core, 'app': app_pin} if app == 'cli' else {'cli': cli_pin} if app == 'desktop' else {}
             self.assertEqual(pins, expected)
             return {'status': 'dispatched', 'tag': f'{app}-v{version}'}
@@ -415,9 +415,9 @@ class ReleaseTrains(unittest.TestCase):
 
         # Same-hour recovery after a newer Core publishes mid-hour preserves the existing CLI tag's Core pin.
         real_base = release_context.git('rev-parse', 'HEAD')
-        batch = '2026120506'
-        older_core = pin('core', value='0.0.1-hourly.2026120505')
-        newer_core = pin('core', value='0.0.1-hourly.2026120506')
+        batch = '20261205061530'
+        older_core = pin('core', value='0.0.1-hourly.20261205050000')
+        newer_core = pin('core', value='0.0.1-hourly.20261205060000')
         tree = release_source.expected_tree('cli', real_base, batch, {'core': older_core, 'app': app_pin})
         identity = dict(os.environ, GIT_AUTHOR_EMAIL=release_source.BOT, GIT_COMMITTER_EMAIL=release_source.BOT)
         cli_source = release_context.git('commit-tree', tree, '-p', real_base, '-m',
@@ -433,12 +433,12 @@ class ReleaseTrains(unittest.TestCase):
 
         base = 'a' * 40
         cutoff = datetime.fromisoformat('2026-11-18T02:00:00Z')
-        version = '0.0.1-hourly.2026111802'
-        core = pin('core', value='0.0.1-hourly.2026111801')
+        version = '0.0.1-hourly.20261118020000'
+        core = pin('core', value='0.0.1-hourly.20261118010000')
         app_pin = pin('app', value=version)
         for failed_app in (None, 'app', 'cli'):
             with self.subTest(failed_app=failed_app):
-                cli_pin = pin('cli', value='0.0.1-hourly.2026111702' if failed_app == 'cli' else version)
+                cli_pin = pin('cli', value='0.0.1-hourly.20261117020000' if failed_app == 'cli' else version)
                 newest = {'core': core['tag']}
                 if failed_app == 'cli':
                     newest['cli'] = cli_pin['tag']
@@ -466,7 +466,7 @@ class ReleaseTrains(unittest.TestCase):
                     return {'draft': False, 'assets': [{'name': 'release.json'}] if complete else []}
 
                 def reconcile(app, source, batch, pins, previous):
-                    self.assertEqual((source, batch, previous), (base, '2026111802', newest.get(app)))
+                    self.assertEqual((source, batch, previous), (base, '20261118020000', newest.get(app)))
                     expected = {'core': core, 'app': app_pin} if app == 'cli' else {'cli': cli_pin} if app == 'desktop' else {}
                     self.assertEqual(pins, expected)
                     if previous:
@@ -504,7 +504,7 @@ class ReleaseTrains(unittest.TestCase):
 
     def test_client_retry_observes_the_existing_daily_tag_and_never_replaces_it(self):
         base = release_context.git('rev-parse', 'HEAD')
-        batch = '2026111802'
+        batch = '20261118020000'
         version = release_source.hourly_version('app', base, batch)
         tag = f'app-v{version}'
         source = 'b' * 40
@@ -537,12 +537,12 @@ class ReleaseTrains(unittest.TestCase):
         registry = {'versions': {'0.0.1-nightly.20261112.1': {}, '0.0.1-rc.1': {}}}
         records = [[{'tag_name': 'cli-v0.0.1-nightly.20261112.1', 'draft': False, 'assets': []},
                     {'tag_name': 'cli-v0.0.1', 'draft': False, 'prerelease': False, 'assets': [{'name': 'release.json'}]},
-                    {'tag_name': 'cli-v0.0.1-hourly.2026111409', 'draft': False, 'prerelease': True, 'assets': []}]]
+                    {'tag_name': 'cli-v0.0.1-hourly.20261114090000', 'draft': False, 'prerelease': True, 'assets': []}]]
         self.assertIsNone(choose(registry, records))
 
     def test_npm_baseline_selects_completed_registry_intersection(self):
         choose = runpy.run_path(str(release_context.ROOT / 'scripts/verify-node.py'))['_npm_cli_candidate']
-        old, new = '0.0.1-hourly.2026111408', '0.0.1-hourly.2026111409'
+        old, new = '0.0.1-hourly.20261114080000', '0.0.1-hourly.20261114090000'
         registry = {'versions': {old: {}, '0.0.1-nightly.20261112.1': {}}}
         completed = lambda value: {'tag_name': 'cli-v' + value, 'draft': False, 'prerelease': True,
                                    'assets': [{'name': 'release.json'}]}
@@ -553,24 +553,24 @@ class ReleaseTrains(unittest.TestCase):
 
     def test_running_release_is_not_rebuilt_on_the_next_hour(self):
         def git(*args, **kwargs):
-            return 'core-v0.0.1-hourly.2026111408' if args[:2] == ('tag', '--list') else 'a' * 40
-        with patch.object(release_context, 'git', side_effect=git), patch.object(release_source, 'verify', return_value=('b' * 40, '2026111408')), \
+            return 'core-v0.0.1-hourly.20261114080000' if args[:2] == ('tag', '--list') else 'a' * 40
+        with patch.object(release_context, 'git', side_effect=git), patch.object(release_source, 'verify', return_value=('b' * 40, '20261114080000')), \
                 patch.object(hourly, 'is_ancestor', return_value=True), \
                 patch.object(hourly, 'input_digest', return_value='same-inputs'), \
                 patch.object(hourly, 'release_runs', return_value=[{'status': 'in_progress', 'conclusion': None}]):
-            self.assertEqual(hourly.pending_attempt('core', 'c' * 40, '2026111409', {}),
-                             {'status': 'in_progress', 'tag': 'core-v0.0.1-hourly.2026111408'})
+            self.assertEqual(hourly.pending_attempt('core', 'c' * 40, '20261114090000', {}),
+                             {'status': 'in_progress', 'tag': 'core-v0.0.1-hourly.20261114080000'})
 
     def test_repeated_failed_source_stops_rebuilding(self):
         for count, expected in ((1, None), (2, 'failed_source_requires_fix')):
-            tags = '\n'.join('core-v0.0.1-hourly.202611140' + str(8 - index) for index in range(count))
+            tags = '\n'.join('core-v0.0.1-hourly.202611140' + str(8 - index) + '0000' for index in range(count))
             def git(*args, **kwargs):
                 return tags if args[:2] == ('tag', '--list') else 'a' * 40
-            with patch.object(release_context, 'git', side_effect=git), patch.object(release_source, 'verify', return_value=('b' * 40, '2026111408')), \
+            with patch.object(release_context, 'git', side_effect=git), patch.object(release_source, 'verify', return_value=('b' * 40, '20261114080000')), \
                     patch.object(hourly, 'is_ancestor', return_value=True), \
                     patch.object(hourly, 'input_digest', return_value='same-inputs'), \
                     patch.object(hourly, 'release_runs', return_value=[{'status': 'completed', 'conclusion': 'failure'}]):
-                state = hourly.pending_attempt('core', 'c' * 40, '2026111409', {})
+                state = hourly.pending_attempt('core', 'c' * 40, '20261114090000', {})
                 self.assertEqual(state['status'] if state else None, expected)
 
     def test_website_change_releases_only_website(self):
@@ -592,23 +592,23 @@ class ReleaseTrains(unittest.TestCase):
 
     def test_hourly_source_rejects_an_unrelated_change(self):
         base = release_context.git('rev-parse', 'HEAD')
-        tree = release_source.expected_tree('core', base, '2026111409')
+        tree = release_source.expected_tree('core', base, '20261114090000')
         identity = dict(os.environ, GIT_AUTHOR_EMAIL=release_source.BOT, GIT_COMMITTER_EMAIL=release_source.BOT,
                         GIT_AUTHOR_NAME='github-actions[bot]', GIT_COMMITTER_NAME='github-actions[bot]')
-        source = release_context.git('commit-tree', tree, '-p', base, '-m', 'chore(release): core hourly 2026111409', env=identity)
-        self.assertEqual(release_source.verify(source, 'core'), (base, '2026111409'))
+        source = release_context.git('commit-tree', tree, '-p', base, '-m', 'chore(release): core hourly 20261114090000', env=identity)
+        self.assertEqual(release_source.verify(source, 'core'), (base, '20261114090000'))
         with tempfile.TemporaryDirectory() as temporary:
             env = dict(identity, GIT_INDEX_FILE=str(Path(temporary) / 'index'))
             release_context.git('read-tree', tree, env=env)
             oid = release_context.git('hash-object', '-w', '--stdin', data=b'unrelated modification')
             release_context.git('update-index', '--cacheinfo', '100644', oid, 'README.md', env=env)
             bad_tree = release_context.git('write-tree', env=env)
-            bad = release_context.git('commit-tree', bad_tree, '-p', base, '-m', 'chore(release): core hourly 2026111409', env=identity)
+            bad = release_context.git('commit-tree', bad_tree, '-p', base, '-m', 'chore(release): core hourly 20261114090000', env=identity)
             with self.assertRaisesRegex(ValueError, 'exact selected version'):
                 release_source.verify(bad, 'core')
 
     def test_cli_composes_and_runs_different_component_versions(self):
-        own_version = '0.0.1-hourly.2026111409'
+        own_version = '0.0.1-hourly.20261114090000'
         cli_source, core_source, app_source = 'a' * 40, 'b' * 40, 'c' * 40
         target = 'x86_64-unknown-linux-gnu'
         own = dict(app='cli', version=own_version, tag='cli-v' + own_version, source_commit=cli_source, channel='hourly')

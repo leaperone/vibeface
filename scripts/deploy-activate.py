@@ -25,7 +25,8 @@ IMAGE = r'sha256:[0-9a-f]{64}'
 IMAGE_MANIFEST_TYPES = ('application/vnd.oci.image.manifest.v1+json',
                         'application/vnd.docker.distribution.manifest.v2+json')
 ARCHIVE_METADATA_LIMIT = 4 * 1024 * 1024
-VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*|-hourly\.[0-9]{10})?'
+VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*|-hourly\.[0-9]{14})?'
+DEPLOYED_VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?'
 DOCKER = ['docker', '--host', 'unix:///var/run/docker.sock']
 HEADER_NAMES = {'content-security-policy', 'x-content-type-options', 'x-frame-options',
                 'referrer-policy', 'cache-control', 'x-vibeface-source', 'x-vibeface-version'}
@@ -648,7 +649,7 @@ def node_origin(config, current):
             and all(current[key] == config[key] for key in ('role', 'project', 'device_id')),
             'current Node receipt belongs to a different service')
     tag, version, source = (current[key] for key in ('tag', 'version', 'source_sha'))
-    require(re.fullmatch(VERSION, version) and tag == 'core-v' + version
+    require(re.fullmatch(DEPLOYED_VERSION, version) and tag == 'core-v' + version
             and re.fullmatch(r'[0-9a-f]{40}', source), 'invalid current Node release identity')
     return {'mode': 'upgrade', 'tag': tag, 'source_sha': source}
 
@@ -1100,7 +1101,7 @@ server {
         config = {'role': 'node', 'project': 'official-node', 'device_id': 'b' * 64,
                   'deploy_dir': str(directory), 'data_dir': '/srv/node/data'}
         old = {'schema': 1, 'role': 'node', 'project': config['project'], 'device_id': config['device_id'],
-               'tag': 'core-v0.0.1-hourly.2026120115', 'version': '0.0.1-hourly.2026120115', 'source_sha': 'a' * 40}
+               'tag': 'core-v0.0.1-hourly.20261201150000', 'version': '0.0.1-hourly.20261201150000', 'source_sha': 'a' * 40}
         expected = {'mode': 'upgrade', 'tag': old['tag'], 'source_sha': old['source_sha']}
         from contextlib import nullcontext
         with patch(__name__ + '.deployment_lock', side_effect=nullcontext), \

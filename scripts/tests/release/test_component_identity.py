@@ -254,7 +254,7 @@ class ComponentIdentity(unittest.TestCase):
         _, info = self.fixture()
         bytecode_policy = sys.dont_write_bytecode
         # Prime the standard-library date parser before forbidding external access.
-        identity.version('0.0.1-hourly.2026111700')
+        identity.version('0.0.1-hourly.20261117000000')
 
         def forbidden(*args, **kwargs):
             raise AssertionError('pure component format attempted external access')
@@ -269,7 +269,7 @@ class ComponentIdentity(unittest.TestCase):
             namespace = {'__name__': 'detached_component_identity'}
             exec(compiled, namespace)
             self.assertEqual(namespace['validate_component'](info), info)
-            self.assertEqual(namespace['version']('0.0.1-hourly.2026111700'), 'hourly')
+            self.assertEqual(namespace['version']('0.0.1-hourly.20261117000000'), 'hourly')
             self.assertEqual(namespace['parse_tag']('app-v0.0.1-rc.1'), ('app', '0.0.1-rc.1', 'rc'))
             self.assertEqual(sys.dont_write_bytecode, bytecode_policy)
 

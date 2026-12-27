@@ -36,7 +36,12 @@ impl Channel {
         }
         match label {
             "rc" if number.parse::<u64>().is_ok_and(|number| number > 0) => Some(Self::Candidate),
-            "hourly" if number.len() == 10 && number[8..].parse::<u8>().ok()? < 24 => {
+            "hourly"
+                if number.len() == 14
+                    && number[8..10].parse::<u8>().ok()? < 24
+                    && number[10..12].parse::<u8>().ok()? < 60
+                    && number[12..14].parse::<u8>().ok()? < 60 =>
+            {
                 Some(Self::Hourly)
             }
             _ => None,
@@ -568,13 +573,13 @@ mod tests {
     #[test]
     fn chooses_only_newer_desktop_tags_in_the_same_channel() {
         let refs = [
-            "desktop-v0.0.1-hourly.2026111705",
-            "desktop-v0.0.1-hourly.2026111817",
+            "desktop-v0.0.1-hourly.20261117050000",
+            "desktop-v0.0.1-hourly.20261118170000",
             "desktop-v0.0.2-rc.3",
             "desktop-v0.0.2",
-            "desktop-v0.0.1-hourly.2026111807",
-            "cli-v0.0.1-hourly.2026111820",
-            "desktop-v0.0.1-hourly.2026111825",
+            "desktop-v0.0.1-hourly.20261118070000",
+            "cli-v0.0.1-hourly.20261118200000",
+            "desktop-v0.0.1-hourly.20261118250000",
         ]
         .into_iter()
         .map(|tag| TagRef {
@@ -587,7 +592,7 @@ mod tests {
         .collect();
         let result = candidate_refs(
             refs,
-            &"0.0.1-hourly.2026111706".parse().unwrap(),
+            &"0.0.1-hourly.20261117060000".parse().unwrap(),
             Channel::Hourly,
         );
         assert_eq!(
@@ -595,7 +600,7 @@ mod tests {
                 .into_iter()
                 .map(|(version, _)| version.to_string())
                 .collect::<Vec<_>>(),
-            ["0.0.1-hourly.2026111817", "0.0.1-hourly.2026111807"]
+            ["0.0.1-hourly.20261118170000", "0.0.1-hourly.20261118070000"]
         );
     }
 

@@ -32,7 +32,7 @@ def native_delivery_self_test(scratch):
         environment = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF_TYPE": "branch",
                        "GITHUB_EVENT_PATH": str(event_file), "GITHUB_SHA": head}
         arguments = argparse.Namespace(event=None, base=None, head=None, package_policy="standard")
-        metadata = {"channel": "hourly", "version": "1.2.3-hourly.2026110907", "msrv": "1.91", "prerelease": True}
+        metadata = {"channel": "hourly", "version": "1.2.3-hourly.20261109070000", "msrv": "1.91", "prerelease": True}
         def needs_for(selected):
             needs = {job: {"result": "success" if job in selected["required_jobs"] else "skipped"} for job in JOBS}
             needs["plan"] = {"result": "success", "outputs": {"plan": json.dumps(selected)}}

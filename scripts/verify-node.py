@@ -4754,7 +4754,7 @@ def _npm_cli_candidate(registry, pages):
         require(not complete, "a complete independent CLI release has no npm registry package")
         return None
     def key(value):
-        match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-hourly\.(\d{10})", value)
+        match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-hourly\.(\d{14})", value)
         require(match is not None, "registry hourly version has an invalid shape")
         return tuple(map(int, match.groups()))
     return max(matching, key=lambda pair: key(pair[0]))
@@ -4969,7 +4969,7 @@ def npm_service_acceptance(options):
     cleanup_script = run / "cleanup-service.sh"
     candidate_checksums = {name: file_sha256(vendor / name) for name in
                            ("vibeface", "vibeface-core", "BUILD-INFO.json", "FILES.sha256", "scripts/install-node-service.sh")}
-    hourly_order = lambda value: tuple(map(int, re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-hourly\.(\d{10})", value).groups()))
+    hourly_order = lambda value: tuple(map(int, re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-hourly\.(\d{14})", value).groups()))
     version_order = None
     if not first_release:
         baseline_version, candidate_version = hourly_order(pin["version"]), hourly_order(build["version"])

@@ -9,7 +9,7 @@ import re
 
 APPS = ('core', 'app', 'cli', 'desktop', 'mobile', 'www')
 COMPONENTS = ('core', 'app', 'www')
-VERSION = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(hourly)\.([0-9]{10})|-(rc)\.([1-9][0-9]*))?'
+VERSION = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(hourly)\.([0-9]{14})|-(rc)\.([1-9][0-9]*))?'
 COMMIT = r'[a-f0-9]{40}'
 SHA256 = r'[a-f0-9]{64}'
 SCHEMA_VERSION = 1
@@ -25,7 +25,7 @@ def version(value):
     match = re.fullmatch(VERSION, value)
     require(match, 'invalid release version')
     if match[4]:
-        datetime.datetime.strptime(match[5], '%Y%m%d%H')
+        datetime.datetime.strptime(match[5], '%Y%m%d%H%M%S')
     return 'hourly' if match[4] else 'rc' if match[6] else 'stable'
 
 

@@ -16,7 +16,7 @@ description: 独立发布 Core、Web App、CLI、Desktop、Mobile 与官网，�
 | Mobile | `mobile-v<version>` | `release-mobile.yml` | Android APK、iOS 设备归档与配置签名后的 IPA；不携带 App 网页或 Core |
 | WWW | `www-v<version>` | `release-www.yml` | 官网与文档静态归档；完成后自动部署 WWW |
 
-所有版本使用 `X.Y.Z`、`X.Y.Z-rc.N` 或 `X.Y.Z-hourly.YYYYMMDDHH`。首个正式版前基准为 `0.0.1`，main 固定保留开发版本 `0.0.1-hourly.2026111300`。各应用的正式版本号独立，不要求一起递增。不再使用全局 `v<version>` 产品 Tag。
+所有版本使用 `X.Y.Z`、`X.Y.Z-rc.N` 或 `X.Y.Z-hourly.YYYYMMDDHHMMSS`（定时触发固定 `YYYYMMDDHH0000`，手动触发取精确 UTC 秒）。首个正式版前基准为 `0.0.1`，main 固定保留开发版本 `0.0.1-hourly.20261113000000`。各应用的正式版本号独立，不要求一起递增。不再使用全局 `v<version>` 产品 Tag。
 
 ## 精确依赖与制品校验
 
@@ -44,7 +44,7 @@ CLI 包中的 `BUILD-INFO.json` 记录包的来源。发行包中，CLI 的身�
 
 每日客户端批次固定一个通过 main push CI 的源码和 UTC 小时版本后缀，继续使用 Hourly 分发渠道。Web App、CLI/npm、Desktop 和 Mobile（Android APK 与 iOS）按构建输入或依赖 pin 的变化发布，无变化时复用完整 Release。CLI 锁定批次截止时最新完整发布且验证通过的 Hourly Core，以及本批次选定的 Web App。Desktop 锁定选定的 CLI。协调器跟踪各个组件的发布运行，可跨小时继续依赖构建。官网仅手动发布。
 
-生成提交只改所选应用版本、相应 Cargo.lock 本地包版本或 Mobile build number，以及该应用的依赖 pin。Android versionCode 使用 `YYMMDDHH`，iOS buildNumber 使用 `YYMM.DD.HH`。发布来源校验重建这棵 Git tree，并验证唯一 main parent 的 CI。Tag 不移动。GitHub 的定时运行可能延迟或跳过。
+生成提交只改所选应用版本、相应 Cargo.lock 本地包版本或 Mobile build number，以及该应用的依赖 pin。Android versionCode 使用 `30_000_000 + 自 2026-01-01T00:00:00Z 起的秒数`（避免超过 32 位上限），iOS buildNumber 使用 `YYMM.DD.HHMMSS`。发布来源校验重建这棵 Git tree，并验证唯一 main parent 的 CI。Tag 不移动。GitHub 的定时运行可能延迟或跳过。
 
 ## 人工发布与构建验证
 
@@ -72,7 +72,7 @@ gh workflow run release-www.yml --ref 'www-v<version>' -f tag='www-v<version>' -
 
 ## 安装与更新
 
-Unix 与 Windows 安装器、Rust 更新器只跟踪 `cli-v` 发布线。Stable 选择 `cli-vX.Y.Z`，Hourly 选择 `cli-vX.Y.Z-hourly.YYYYMMDDHH`，均不选择 RC、其他应用或缺少完整清单的 Release。按数值版本比较，不自动降级，不在 Stable 缺失时退回 Hourly。
+Unix 与 Windows 安装器、Rust 更新器只跟踪 `cli-v` 发布线。Stable 选择 `cli-vX.Y.Z`，Hourly 选择 `cli-vX.Y.Z-hourly.YYYYMMDDHHMMSS`，均不选择 RC、其他应用或缺少完整清单的 Release。按数值版本比较，不自动降级，不在 Stable 缺失时退回 Hourly。
 
 三个消费者通过 GitHub `GET /git/matching-refs/tags/cli-v` 读取 Tag refs，筛选所选渠道的规范 `refs/tags/cli-v...`，按数值版本从新到旧查询 `GET /releases/tags/{tag}`，不遍历全仓库 Release 列表。更新器只查询比当前版本新的候选。查询返回的 Tag 必须与请求一致；404、草稿、prerelease 标记与渠道不符或缺少完整清单的候选会跳过。最多查询 16 个候选；若仍有未查候选且未找到完整 Release，则明确报错，不报告“没有更新”。
 

@@ -56,7 +56,7 @@ function Select-Release {
         $ref = $entry.PSObject.Properties['ref']
         if ($null -eq $ref -or $ref.Value -isnot [string]) { continue }
         $shape = if ($wanted) {
-            '\Arefs/tags/cli-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-hourly\.([0-9]{10})\z'
+            '\Arefs/tags/cli-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-hourly\.([0-9]{14})\z'
         } else {
             '\Arefs/tags/cli-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'
         }
@@ -70,7 +70,7 @@ function Select-Release {
         if ($wanted) {
             $stamp = $found.Groups[4].Value
             $parsed = [datetime]::MinValue
-            if (-not [datetime]::TryParseExact($stamp, 'yyyyMMddHH', [cultureinfo]::InvariantCulture,
+            if (-not [datetime]::TryParseExact($stamp, 'yyyyMMddHHmmss', [cultureinfo]::InvariantCulture,
                     [System.Globalization.DateTimeStyles]::None, [ref] $parsed)) {
                 continue
             }
@@ -122,7 +122,7 @@ function Confirm-DependencyPin {
         Fail 'invalid release dependency pin fields'
     }
     $match = [regex]::Match([string]$Pin.version,
-        '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-hourly\.([0-9]{10})|-rc\.([1-9][0-9]*))?$')
+        '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-hourly\.([0-9]{14})|-rc\.([1-9][0-9]*))?$')
     if ($Pin.version -isnot [string] -or -not $match.Success -or
         $Pin.tag -cne "$Component-v$($Pin.version)" -or
         $Pin.source_commit -isnot [string] -or $Pin.source_commit -cnotmatch '^[0-9a-f]{40}$' -or
@@ -135,7 +135,7 @@ function Confirm-DependencyPin {
     }
     if ($match.Groups[4].Success) {
         $parsed = [datetime]::MinValue
-        if (-not [datetime]::TryParseExact($match.Groups[4].Value, 'yyyyMMddHH', [cultureinfo]::InvariantCulture,
+        if (-not [datetime]::TryParseExact($match.Groups[4].Value, 'yyyyMMddHHmmss', [cultureinfo]::InvariantCulture,
                 [System.Globalization.DateTimeStyles]::None, [ref]$parsed)) { Fail 'invalid release dependency hour' }
     }
 }
@@ -481,9 +481,9 @@ function Invoke-SelfTest {
     $refs = @(
         'refs/tags/cli-v1.9.0', 'refs/tags/cli-v1.10.0',
         'refs/tags/core-v999.0.0', 'refs/tags/cli-v01.2.3', 'refs/tags/cli-v999.0.0-rc.1',
-        'refs/tags/cli-v0.0.1-hourly.2026101702', 'refs/tags/cli-v0.0.1-hourly.2026101710',
-        'refs/tags/cli-v0.0.1-hourly.2026022901', 'refs/tags/cli-v0.0.1-hourly.2026101724',
-        'refs/tags/cli-v0.0.1-nightly.20261018.1', 'refs/tags/www-v999.0.0-hourly.2026101723',
+        'refs/tags/cli-v0.0.1-hourly.20261017020000', 'refs/tags/cli-v0.0.1-hourly.20261017100000',
+        'refs/tags/cli-v0.0.1-hourly.20260229010000', 'refs/tags/cli-v0.0.1-hourly.20261017240000',
+        'refs/tags/cli-v0.0.1-nightly.20261018.1', 'refs/tags/www-v999.0.0-hourly.20261017230000',
         'refs/tags/v999.0.0', 'refs/tags/cli-v18446744073709551616.0.0',
         'refs/heads/cli-v999.0.0', 'cli-v999.0.0', 'refs/tags/cli-v999.0.0/extra',
         'refs/tags/cli-v999.0.0$(id)', "refs/tags/cli-v999.0.0`n"
@@ -491,7 +491,7 @@ function Invoke-SelfTest {
     $picked = @(Select-Release -Refs $refs -Channel 'stable')
     if (($picked.Tag -join ',') -cne 'cli-v1.10.0,cli-v1.9.0') { Fail 'self-test: stable numeric sorting or ref filtering' }
     $picked = @(Select-Release -Refs $refs -Channel 'hourly')
-    if (($picked.Tag -join ',') -cne 'cli-v0.0.1-hourly.2026101710,cli-v0.0.1-hourly.2026101702') {
+    if (($picked.Tag -join ',') -cne 'cli-v0.0.1-hourly.20261017100000,cli-v0.0.1-hourly.20261017020000') {
         Fail 'self-test: hourly numeric sorting or ref filtering'
     }
     $largest = @(Select-Release -Refs @([pscustomobject]@{ ref = 'refs/tags/cli-v18446744073709551615.0.0' }) -Channel stable)
@@ -552,7 +552,7 @@ public class VibefaceInstallerTestResponse : System.Net.WebResponse {
         assets = @($manifest.assets) + @([pscustomobject]@{ name = 'release.json'; size = 10000 })
     }
     $building = [pscustomobject]@{
-        tag_name = 'cli-v0.0.1-hourly.2026110822'; draft = $false; prerelease = $true
+        tag_name = 'cli-v0.0.1-hourly.20261108220000'; draft = $false; prerelease = $true
         assets = @([pscustomobject]@{ name = 'release.json'; size = 10000 })
     }
     $markerUrl = "$Downloads/$tag/release.json"
@@ -603,8 +603,8 @@ public class VibefaceInstallerTestResponse : System.Net.WebResponse {
     }
     $responses[$markerUrl] = @{ Code = 200; Body = $manifestJson }
     $responses[$buildingUrl] = @{ Code = 404; Body = '' }
-    if (Confirm-Completion -Release $building -Tag $building.tag_name -Version '0.0.1-hourly.2026110822' `
-            -Archive "vibeface-0.0.1-hourly.2026110822-$Target.tar.gz" -Target $Target) {
+    if (Confirm-Completion -Release $building -Tag $building.tag_name -Version '0.0.1-hourly.20261108220000' `
+            -Archive "vibeface-0.0.1-hourly.20261108220000-$Target.tar.gz" -Target $Target) {
         throw 'self-test: HTTP 404 marker was treated as complete'
     }
     function Set-Releases {

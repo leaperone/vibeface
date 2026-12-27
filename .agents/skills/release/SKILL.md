@@ -18,7 +18,7 @@ description: 独立发布 Vibeface Core、App、CLI/npm、Desktop、Mobile 或 W
 | mobile | `mobile-v<version>` | `release-mobile.yml` | Android 与 iOS 独立生产者；不内置 App/Core |
 | www | `www-v<version>` | `release-www.yml` | 静态官网；自动更新 WWW |
 
-CLI/npm 共用版本。版本语法为 `X.Y.Z`、`X.Y.Z-rc.N`、`X.Y.Z-hourly.YYYYMMDDHH`。没有全局 `v<version>` 标签，不创建可变标签、别名、build metadata 或重复版本。
+CLI/npm 共用版本。版本语法为 `X.Y.Z`、`X.Y.Z-rc.N`、`X.Y.Z-hourly.YYYYMMDDHHMMSS`（定时触发固定 `YYYYMMDDHH0000`，手动触发取精确 UTC 秒）。没有全局 `v<version>` 标签，不创建可变标签、别名、build metadata 或重复版本。
 
 ## 自动发布
 

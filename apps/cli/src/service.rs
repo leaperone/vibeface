@@ -523,7 +523,7 @@ mod tests {
         std::fs::write(root.join("bin/vibeface.mjs"), b"launcher").unwrap();
         std::fs::write(
             root.join("package.json"),
-            r#"{"name":"@leaperone/vibeface","version":"1.2.3-hourly.2026101909"}"#,
+            r#"{"name":"@leaperone/vibeface","version":"1.2.3-hourly.20261019090000"}"#,
         )
         .unwrap();
         std::fs::write(package.join(PROGRAMS[0]), b"binary").unwrap();
@@ -536,9 +536,9 @@ mod tests {
         std::fs::write(
             package.join("BUILD-INFO.json"),
             serde_json::to_vec(&serde_json::json!({
-                "version": "1.2.3-hourly.2026101909", "target": target,
-                "source_commit": "a".repeat(40), "core_version": "1.2.3-hourly.2026101909",
-                "core_source_commit": "a".repeat(40), "app_version": "1.2.3-hourly.2026101909",
+                "version": "1.2.3-hourly.20261019090000", "target": target,
+                "source_commit": "a".repeat(40), "core_version": "1.2.3-hourly.20261019090000",
+                "core_source_commit": "a".repeat(40), "app_version": "1.2.3-hourly.20261019090000",
                 "app_source_commit": "a".repeat(40),
                 "update_protocol": vibeface_control::UPDATE_PROTOCOL,
                 "data_epoch": vibeface_control::DATA_EPOCH,

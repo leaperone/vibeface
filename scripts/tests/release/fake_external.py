@@ -59,7 +59,7 @@ if tool == 'git':
         finish()
 elif tool == 'aapt':
     if len(args) == 3 and args[:2] == ['dump', 'badging'] and Path(args[2]).is_file():
-        finish(state.get('badging', "package: name='cn.leaperone.vibeface' versionCode='26111409' versionName='1.0.0'"))
+        finish(state.get('badging', "package: name='cn.leaperone.vibeface' versionCode='57421200' versionName='1.0.0'"))
 elif tool == 'gh':
     if len(args) == 4 and args[:3] == ['api', '--paginate', '--slurp']:
         source = args[3].split('head_sha=', 1)[-1].split('&')[0]

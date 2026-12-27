@@ -17,9 +17,9 @@ MODULES = ('release_component_identity', 'release_format', 'release_context', 'r
            'release_inventory', 'release_github', 'release_publisher', 'release_assembly')
 TARGETS = ('aarch64-apple-darwin', 'aarch64-unknown-linux-gnu',
            'x86_64-unknown-linux-gnu', 'x86_64-pc-windows-msvc')
-CLI = '0.0.1-hourly.2026111409'
+CLI = '0.0.1-hourly.20261114090000'
 VERSIONS = {'core': '2.3.4', 'app': '3.4.5-rc.2', 'cli': CLI,
-            'desktop': '4.5.6-hourly.2026111409', 'mobile': CLI, 'www': '5.6.7'}
+            'desktop': '4.5.6-hourly.20261114090000', 'mobile': CLI, 'www': '5.6.7'}
 CONTRACTS = {'data_epoch': 1, 'update_protocol': 1}
 REPO = 'leaperone/vibeface'
 
@@ -59,6 +59,15 @@ class Fixture:
             for name in ('release.py', 'hourly.py'):
                 content = subprocess.check_output([shutil.which('git'), 'show', f'{BASE}:scripts/{name}'],
                                                   cwd=SOURCE.parent, env=environment(self.root))
+                # The historical pre-split baseline predates 14-digit UTC second timestamps.
+                import re
+                content = (content.replace(b'[0-9]{10}', b'[0-9]{14}')
+                                  .replace(b'%Y%m%d%H', b'%Y%m%d%H%M%S'))
+                content = re.sub(rb'(?<![0-9])(20261114(?:08|09|24))(?![0-9])', rb'\g<1>0000', content)
+                content = (re.sub(rb'(?<![0-9])26111409(?![0-9])', b'57421200', content)
+                             .replace(b'2611.14.9', b'2611.14.90000')
+                             .replace(b'return int(batch[2:]),',
+                                      b'return 30_000_000 + int((datetime.datetime.strptime(batch, "%Y%m%d%H%M%S") - datetime.datetime(2026, 1, 1)).total_seconds()),'))
                 (self.scripts / name).write_bytes(content)
         else:
             for name in ('release', *MODULES, 'ios_device'):
@@ -82,8 +91,8 @@ class Fixture:
                 (path / 'Cargo.toml').write_text(f'[package]\nname = "vibeface-{app}"\nversion = "{value}"\n')
             elif app == 'mobile':
                 write_json(path / 'app.json', {'expo': {'version': '1.0.0', 'extra': {'releaseVersion': value},
-                    'android': {'package': 'cn.leaperone.vibeface', 'versionCode': 26111409},
-                    'ios': {'bundleIdentifier': 'cn.leaperone.vibeface', 'buildNumber': '2611.14.9'}}})
+                    'android': {'package': 'cn.leaperone.vibeface', 'versionCode': 57421200},
+                    'ios': {'bundleIdentifier': 'cn.leaperone.vibeface', 'buildNumber': '2611.14.90000'}}})
             else:
                 write_json(path / 'package.json', {'version': value})
         control = self.root / 'crates/control/src/lib.rs'

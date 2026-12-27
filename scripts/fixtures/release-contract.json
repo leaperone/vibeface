@@ -43,58 +43,58 @@
       ]
     },
     {
-      "value": "1.2.3-hourly.2024022923",
+      "value": "1.2.3-hourly.20240229230000",
       "channel": "hourly",
       "npm": "hourly",
       "parts": [
         "1",
         "2",
         "3",
-        "2024022923"
+        "20240229230000"
       ]
     },
     {
-      "value": "1.2.3-hourly.2000022900",
+      "value": "1.2.3-hourly.20000229000000",
       "channel": "hourly",
       "npm": "hourly",
       "parts": [
         "1",
         "2",
         "3",
-        "2000022900"
+        "20000229000000"
       ]
     },
     {
-      "value": "1.2.3-hourly.0001010100",
+      "value": "1.2.3-hourly.00010101000000",
       "channel": "hourly",
       "npm": "hourly",
       "parts": [
         "1",
         "2",
         "3",
-        "1010100"
+        "10101000000"
       ]
     },
     {
-      "value": "1.2.3-hourly.9999123123",
+      "value": "1.2.3-hourly.99991231230000",
       "channel": "hourly",
       "npm": "hourly",
       "parts": [
         "1",
         "2",
         "3",
-        "9999123123"
+        "99991231230000"
       ]
     },
     {
-      "value": "1.2.3-hourly.2026101900",
+      "value": "1.2.3-hourly.20261019000000",
       "channel": "hourly",
       "npm": "hourly",
       "parts": [
         "1",
         "2",
         "3",
-        "2026101900"
+        "20261019000000"
       ]
     }
   ],
@@ -108,19 +108,19 @@
     "1.2.3-nightly.1",
     "1.2.3 ",
     "1.2.3\n",
-    "1.2.3-hourly.2026022912",
-    "1.2.3-hourly.1900022900",
-    "1.2.3-hourly.2100022900",
-    "1.2.3-hourly.2026043100",
-    "1.2.3-hourly.2026130100",
-    "1.2.3-hourly.2026010000",
-    "1.2.3-hourly.0000010100",
-    "1.2.3-hourly.2026101924",
+    "1.2.3-hourly.20260229120000",
+    "1.2.3-hourly.19000229000000",
+    "1.2.3-hourly.21000229000000",
+    "1.2.3-hourly.20260431000000",
+    "1.2.3-hourly.20261301000000",
+    "1.2.3-hourly.20260100000000",
+    "1.2.3-hourly.00000101000000",
+    "1.2.3-hourly.20261019240000",
     "1.2.3-hourly.20261019",
     "1.2.3-hourly.202610190",
-    "1.2.3-hourly.2026101900.1",
+    "1.2.3-hourly.20261019000000.1",
     "1.2.3-hourly.２０２６１０１９００",
-    "1.2.3-hourly.2026101900\n",
+    "1.2.3-hourly.20261019000000\n",
     "1.2.3-rc.١"
   ],
   "comparisons": [
@@ -135,8 +135,8 @@
       1
     ],
     [
-      "1.2.3-hourly.2026010200",
-      "1.2.3-hourly.2026010123",
+      "1.2.3-hourly.20260102000000",
+      "1.2.3-hourly.20260101230000",
       1
     ],
     [
@@ -161,12 +161,12 @@
       "1.2.3-rc.1"
     ],
     [
-      "1.2.3-hourly.2026101900",
+      "1.2.3-hourly.20261019000000",
       "1.2.3-rc.1"
     ],
     [
       "1.2.3",
-      "1.2.3-hourly.2026101900"
+      "1.2.3-hourly.20261019000000"
     ]
   ],
   "platforms": [
@@ -230,8 +230,8 @@
   "ownVersions": {
     "core": "2.3.4",
     "app": "3.4.5-rc.2",
-    "cli": "1.2.3-hourly.2026101909",
-    "desktop": "9.9.9-hourly.2026110712",
+    "cli": "1.2.3-hourly.20261019090000",
+    "desktop": "9.9.9-hourly.20261107120000",
     "mobile": "7.8.9-rc.2",
     "www": "0.0.1"
   },
@@ -616,7 +616,7 @@
           "id": "build-valid-hourly-aarch64-apple-darwin",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -667,7 +667,7 @@
           "id": "build-valid-hourly-aarch64-unknown-linux-gnu",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-unknown-linux-gnu",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -718,7 +718,7 @@
           "id": "build-valid-hourly-x86_64-unknown-linux-gnu",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "x86_64-unknown-linux-gnu",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -769,7 +769,7 @@
           "id": "build-valid-hourly-x86_64-pc-windows-msvc",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "x86_64-pc-windows-msvc",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -803,7 +803,7 @@
           "id": "build-unknown-key",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -821,7 +821,7 @@
           "id": "build-missing-key",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -837,7 +837,7 @@
           "id": "build-unsupported-target",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "unknown",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -854,7 +854,7 @@
           "id": "build-contract-data_epoch-string",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -871,7 +871,7 @@
           "id": "build-contract-update_protocol-boolean",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": true,
@@ -888,7 +888,7 @@
           "id": "build-contract-data_epoch-wrong",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -905,7 +905,7 @@
           "id": "build-contract-update_protocol-wrong",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 0,
@@ -922,7 +922,7 @@
           "id": "build-commit-source_commit",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "update_protocol": 1,
@@ -939,7 +939,7 @@
           "id": "build-commit-core_source_commit",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -956,7 +956,7 @@
           "id": "build-commit-app_source_commit",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -990,12 +990,12 @@
           "id": "build-version-core_version",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
             "data_epoch": 1,
-            "core_version": "1.2.3-hourly.2026022912",
+            "core_version": "1.2.3-hourly.20260229120000",
             "core_source_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "app_version": "3.4.5-rc.2",
             "app_source_commit": "cccccccccccccccccccccccccccccccccccccccc"
@@ -1007,7 +1007,7 @@
           "id": "build-version-app_version",
           "kind": "build-info",
           "input": {
-            "version": "1.2.3-hourly.2026101909",
+            "version": "1.2.3-hourly.20261019090000",
             "target": "aarch64-apple-darwin",
             "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "update_protocol": 1,
@@ -1023,7 +1023,7 @@
         {
           "id": "build-duplicate-json-key",
           "kind": "build-info-raw",
-          "raw": "{\"version\": \"1.2.3-hourly.2026101909\", \"version\": \"1.2.3\", \"target\": \"aarch64-apple-darwin\", \"source_commit\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"update_protocol\": 1, \"data_epoch\": 1, \"core_version\": \"2.3.4\", \"core_source_commit\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"app_version\": \"3.4.5-rc.2\", \"app_source_commit\": \"cccccccccccccccccccccccccccccccccccccccc\"}",
+          "raw": "{\"version\": \"1.2.3-hourly.20261019090000\", \"version\": \"1.2.3\", \"target\": \"aarch64-apple-darwin\", \"source_commit\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"update_protocol\": 1, \"data_epoch\": 1, \"core_version\": \"2.3.4\", \"core_source_commit\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"app_version\": \"3.4.5-rc.2\", \"app_source_commit\": \"cccccccccccccccccccccccccccccccccccccccc\"}",
           "accepted": false,
           "error": "json-duplicate"
         },

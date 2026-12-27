@@ -295,7 +295,9 @@ def validate_origin(origin):
         return origin
     release_format.require(set(origin) == {'mode', 'tag', 'source_sha'} and origin['mode'] == 'upgrade'
                            and re.fullmatch(r'[0-9a-f]{40}', origin['source_sha'])
-                           and release_format.parse_tag(origin['tag'])[0] == 'core', 'invalid Node rehearsal origin')
+                           and isinstance(origin['tag'], str)
+                           and re.fullmatch(r'core-v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?',
+                                            origin['tag']), 'invalid Node rehearsal origin')
     return origin
 
 
@@ -500,6 +502,13 @@ def rehearse(output, *, origin_path=None):
     else:
         previous = origin if origin['mode'] == 'upgrade' else None
     already_current = bool(origin and previous and previous['tag'] == info['tag'])
+    if previous and not already_current:
+        try:
+            release_format.parse_tag(previous['tag'])
+        except ValueError:
+            # Predecessor on host uses a legacy tag format; rehearse fresh install + self-upgrade
+            # while still recording the real origin for schema preflight and --rehearsed-from checks.
+            previous = None
     if previous:
         # The rehearsal starts this predecessor directly from the local Docker store.
         previous = info if already_current else build('node', previous['tag'], output / 'previous', export_archive=False)
@@ -616,7 +625,7 @@ def self_test():
         with TestCase().assertRaises(ValueError, msg='accepted invalid transport'):
             transport(dict(base, **{key: value}))
     from unittest.mock import patch
-    origin = {'mode': 'upgrade', 'tag': 'core-v0.0.1-hourly.2026120115', 'source_sha': 'a' * 40}
+    origin = {'mode': 'upgrade', 'tag': 'core-v0.0.1-hourly.20261201150000', 'source_sha': 'a' * 40}
     with tempfile.TemporaryDirectory() as temporary:
         target = Path(temporary) / 'origin.json'
         environment = dict(base, DEPLOY_CONFIG=json.dumps({'role': 'node'}))
@@ -745,9 +754,9 @@ def self_test():
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary).resolve()
             host = output / 'host'; host.mkdir()
-            current = {'tag': 'core-v0.0.1-hourly.2026110812', 'version': '0.0.1-hourly.2026110812',
+            current = {'tag': 'core-v0.0.1-hourly.20261108120000', 'version': '0.0.1-hourly.20261108120000',
                        'source_sha': 'a' * 40, 'images': {'core': 'sha256:' + 'a' * 64}}
-            old = {'tag': 'core-v0.0.1-hourly.2026110712', 'version': '0.0.1-hourly.2026110712',
+            old = {'tag': 'core-v0.0.1-hourly.20261107120000', 'version': '0.0.1-hourly.20261107120000',
                    'source_sha': 'b' * 40, 'images': {'core': 'sha256:' + 'b' * 64}}
             (output / 'deployment.json').write_text(json.dumps(current))
             origin_path = None
@@ -951,7 +960,7 @@ def self_test():
         return sources[sha[0], path]
     with patch.object(deploy, 'gh', side_effect=source):
         node = {'role': 'node', 'data_dir': '/srv/node'}
-        upgrade = {'mode': 'upgrade', 'tag': 'core-v0.0.1-hourly.2026120115', 'source_sha': 'a' * 40}
+        upgrade = {'mode': 'upgrade', 'tag': 'core-v0.0.1-hourly.20261201150000', 'source_sha': 'a' * 40}
 
         def live(schema):
             with closing(sqlite3.connect(':memory:')) as db:
@@ -983,10 +992,10 @@ def self_test():
                 TestCase().assertRaisesRegex(ValueError, 'could not read the live Node database schema'):
             production_schema_preflight(upgrade, {'source_sha': 'b' * 40}, node, ['ssh', 'host'], 'deploy')
     # The production preflight runs before staging; an already current Node skips it.
-    for origin_tag, preflight_called in ((upgrade['tag'], False), ('core-v0.0.1-hourly.2026120114', True)):
+    for origin_tag, preflight_called in ((upgrade['tag'], False), ('core-v0.0.1-hourly.20261201140000', True)):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
-            info = {'targets': ['node'], 'tag': upgrade['tag'], 'version': '0.0.1-hourly.2026120115',
+            info = {'targets': ['node'], 'tag': upgrade['tag'], 'version': '0.0.1-hourly.20261201150000',
                     'source_sha': 'b' * 40, 'images': {'core': 'sha256:' + 'b' * 64}}
             (output / 'deployment.json').write_text(json.dumps(info))
             activation = runpy.run_path(str(ROOT / 'scripts/deploy-activate.py'))

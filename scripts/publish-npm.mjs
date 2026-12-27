@@ -97,15 +97,28 @@ function registryState(packument, version, integrity) {
   const current = packument.versions[version];
   const latest = packument['dist-tags'][channel];
   if (latest !== undefined) {
-    assert.equal(npmDistTag(parseReleaseVersion(latest).channel), channel, 'npm dist-tag must point to its own CLI channel');
     assert(typeof packument.versions[latest]?.dist?.integrity === 'string', `${channel} points to a missing registry version`);
+    let parsedLatest = null;
+    try {
+      parsedLatest = parseReleaseVersion(latest);
+    } catch {
+      parsedLatest = null;
+    }
+    if (parsedLatest !== null) {
+      assert.equal(npmDistTag(parsedLatest.channel), channel, 'npm dist-tag must point to its own CLI channel');
+    }
+    if (current !== undefined) {
+      assert.equal(current?.dist?.integrity, integrity, 'published version integrity mismatch');
+      return parsedLatest !== null && compareWithinChannel(latest, version) >= 0n ? 'complete' : 'unreconciled';
+    }
+    // Releases can finish out of order; an older version must not move its dist-tag back.
+    return parsedLatest === null || compareWithinChannel(version, latest) > 0n ? 'absent' : 'superseded';
   }
   if (current !== undefined) {
     assert.equal(current?.dist?.integrity, integrity, 'published version integrity mismatch');
-    return latest !== undefined && compareWithinChannel(latest, version) >= 0n ? 'complete' : 'unreconciled';
+    return 'unreconciled';
   }
-  // Releases can finish out of order; an older version must not move its dist-tag back.
-  return latest === undefined || compareWithinChannel(version, latest) > 0n ? 'absent' : 'superseded';
+  return 'absent';
 }
 
 // The full packument can lag behind the version and channel endpoints after npm publish.
@@ -165,7 +178,7 @@ async function publishOnce(version, integrity, { read = readRegistry, confirm = 
 }
 
 async function selfTest() {
-  const sha = 'a'.repeat(40), version = '0.0.1-hourly.2026110610', newer = '0.0.1-hourly.2026110611';
+  const sha = 'a'.repeat(40), version = '0.0.1-hourly.20261106100000', newer = '0.0.1-hourly.20261106110000';
   const tag = `cli-v${version}`, integrity = 'sha512-fixture';
   const run = { id: 7, head_sha: sha, head_branch: tag, path: workflow, run_attempt: 2, event: 'push',
     repository: { full_name: repository }, head_repository: { full_name: repository }, status: 'in_progress', conclusion: null };
@@ -251,13 +264,23 @@ async function selfTest() {
   assert.equal(registryState(packument(), version, integrity), 'complete');
   assert.equal(registryState(packument(newer), version, integrity), 'complete');
   assert.equal(registryState(null, version, integrity), 'absent');
-  assert.equal(registryState(packument('0.0.1-hourly.2026110523', false), version, integrity), 'absent');
+  assert.equal(registryState(packument('0.0.1-hourly.20261105230000', false), version, integrity), 'absent');
   assert.throws(() => registryState(packument(), version, 'sha512-different'), /integrity mismatch/);
   assert.equal(registryState(packument(newer, false), version, integrity), 'superseded');
   assert.equal(registryState({ versions: {}, 'dist-tags': {} }, version, integrity), 'absent');
+  // Legacy external dist-tags that predate the current format do not block publishing a new candidate.
+  const legacyTag = '0.0.1-nightly.20261106.1';
+  assert.equal(registryState({
+    versions: { [legacyTag]: { dist: { integrity: 'sha512-legacy' } } },
+    'dist-tags': { hourly: legacyTag },
+  }, version, integrity), 'absent');
+  assert.equal(registryState({
+    versions: { [legacyTag]: { dist: { integrity: 'sha512-legacy' } }, [version]: { dist: { integrity } } },
+    'dist-tags': { hourly: legacyTag },
+  }, version, integrity), 'unreconciled');
   assert.equal(await publishOnce(version, integrity, { read: async () => packument(newer, false), publish: () => assert.fail('superseded must not publish') }), 'superseded');
   assert.throws(() => parseReleaseVersion('0.0.1-nightly.20261106.1'), /invalid component release version/);
-  assert.throws(() => parseReleaseVersion('0.0.1-hourly.2026110624'), /invalid hourly date/);
+  assert.throws(() => parseReleaseVersion('0.0.1-hourly.20261106240000'), /invalid hourly date/);
   for (const value of [{}, [], { versions: [], 'dist-tags': {} }, { versions: {}, 'dist-tags': { hourly: 'latest' } }]) {
     assert.throws(() => registryState(value, version, integrity));
   }
@@ -294,13 +317,13 @@ async function selfTest() {
     await publishOnce(version, integrity, { read: async () => value, publish });
     assert.equal(writes, 0);
   }
-  for (const latest of [null, '0.0.1-hourly.2026110523']) {
+  for (const latest of [null, '0.0.1-hourly.20261105230000']) {
     await assert.rejects(publishOnce(version, integrity, { read: async () => packument(latest), publish }), /reconcile without republishing/);
     assert.equal(writes, 0);
   }
   await assert.rejects(publishOnce(version, 'sha512-different', { read: async () => packument(), publish }), /integrity mismatch/);
   assert.equal(writes, 0);
-  const reads = [packument('0.0.1-hourly.2026110523', false), null, null, new Error('transient read failed'), packument(null), packument(newer)];
+  const reads = [packument('0.0.1-hourly.20261105230000', false), null, null, new Error('transient read failed'), packument(null), packument(newer)];
   await publishOnce(version, integrity, { read: async () => {
     const value = reads.shift();
     if (value instanceof Error) throw value;

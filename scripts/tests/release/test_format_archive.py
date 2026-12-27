@@ -14,17 +14,17 @@ def self_test():
     import copy
     for app in release_format.APPS:
         assert release_format.parse_tag(f'{app}-v0.0.1') == (app, '0.0.1', 'stable')
-        assert release_format.parse_tag(f'{app}-v0.0.1-hourly.2026111409') == (app, '0.0.1-hourly.2026111409', 'hourly')
+        assert release_format.parse_tag(f'{app}-v0.0.1-hourly.20261114090000') == (app, '0.0.1-hourly.20261114090000', 'hourly')
     def rejects(action):
         try:
             action()
         except (ValueError, KeyError, TypeError):
             return
         raise AssertionError('invalid release was accepted')
-    for tag in ('v0.0.1', 'product-v0.0.1', 'core-v1.0.0-nightly.1', 'cli-v1.0.0-hourly.2026111424'):
+    for tag in ('v0.0.1', 'product-v0.0.1', 'core-v1.0.0-nightly.1', 'cli-v1.0.0-hourly.20261114240000'):
         rejects(lambda: release_format.parse_tag(tag))
-    build = dict(version='0.0.1-hourly.2026111409', target='x86_64-unknown-linux-gnu', source_commit='a' * 40,
-                 core_version='0.0.1-hourly.2026111408', core_source_commit='b' * 40,
+    build = dict(version='0.0.1-hourly.20261114090000', target='x86_64-unknown-linux-gnu', source_commit='a' * 40,
+                 core_version='0.0.1-hourly.20261114080000', core_source_commit='b' * 40,
                  app_version='0.0.1-rc.2', app_source_commit='c' * 40, **{'data_epoch': 1, 'update_protocol': 1})
     runtime = release_context.runtime_definitions()
     contracts = {'data_epoch': 1, 'update_protocol': 1}

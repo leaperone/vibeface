@@ -118,7 +118,7 @@ def release_privacy_test(root, scratch):
         (repo / "packages/docs/node.md").write_text("node guide")
         (repo / "packages/docs/releasing.md").write_text("release guide")
         (repo / "README.md").write_text("runtime readme")
-        for app, value in (("cli", "1.2.3-hourly.2026111400"), ("core", "2.3.4")):
+        for app, value in (("cli", "1.2.3-hourly.20261114000000"), ("core", "2.3.4")):
             manifest = repo / f"apps/{app}/Cargo.toml"
             manifest.write_text(re.sub(r'^version = "[^"]+"$', f'version = "{value}"', manifest.read_text(), count=1, flags=re.M))
         app_manifest = repo / "apps/app/package.json"
@@ -149,7 +149,7 @@ def release_privacy_test(root, scratch):
         environment.update({name: "" for name in ("VIBEFACE_CODESIGN_IDENTITY", "VIBEFACE_NOTARY_KEY", "VIBEFACE_NOTARY_KEY_ID", "VIBEFACE_NOTARY_ISSUER")})
         fake_cargo = repo / "bin/cargo"
         fake_cargo.parent.mkdir()
-        fake_cargo.write_text('#!/bin/sh\nset -eu\ntouch "$CARGO_MARKER"\nmkdir -p "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release"\nprintf "#!/bin/sh\\nprintf \\\"vibeface 1.2.3-hourly.2026111400\\\\n\\\"\\n" > "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/vibeface"\nprintf "#!/bin/sh\\nprintf \\\"vibeface-core 2.3.4\\\\n\\\"\\n" > "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/vibeface-core"\nchmod +x "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/vibeface" "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/vibeface-core"\n')
+        fake_cargo.write_text('#!/bin/sh\nset -eu\ntouch "$CARGO_MARKER"\nmkdir -p "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release"\nprintf "#!/bin/sh\\nprintf \\\"vibeface 1.2.3-hourly.20261114000000\\\\n\\\"\\n" > "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/vibeface"\nprintf "#!/bin/sh\\nprintf \\\"vibeface-core 2.3.4\\\\n\\\"\\n" > "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/vibeface-core"\nchmod +x "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/vibeface" "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/vibeface-core"\n')
         fake_cargo.chmod(0o755)
         marker = repo / "cargo-called"
         environment.update(PATH=f"{fake_cargo.parent}{os.pathsep}{environment['PATH']}", CARGO_MARKER=str(marker))
@@ -170,12 +170,12 @@ def release_privacy_test(root, scratch):
             assert archive.getmember(f"{package}/vibeface").mode & 0o111
             assert archive.getmember(f"{package}/vibeface-core").mode & 0o111
             info = json.load(archive.extractfile(f"{package}/BUILD-INFO.json"))
-            assert [info[key] for key in ("version", "core_version", "app_version")] == ["1.2.3-hourly.2026111400", "2.3.4", "3.4.5-rc.2"]
+            assert [info[key] for key in ("version", "core_version", "app_version")] == ["1.2.3-hourly.20261114000000", "2.3.4", "3.4.5-rc.2"]
             assert archive.extractfile(f"{package}/RUNTIME-REQUIREMENTS.md").read() == release_archive.RUNTIME_REQUIREMENTS.encode("utf-8")
             unpacked = repo / ".artifacts/sealed-fixture"
             archive.extractall(unpacked, filter="data")
         assert release_archive.verify_bundle(unpacked / package, "x86_64-unknown-linux-gnu", {
-            "version": "1.2.3-hourly.2026111400", "source_commit": info["source_commit"],
+            "version": "1.2.3-hourly.20261114000000", "source_commit": info["source_commit"],
             "dependencies": {"core": {"version": "2.3.4", "source_commit": info["source_commit"]},
                              "app": {"version": "3.4.5-rc.2", "source_commit": info["source_commit"]}},
         }) == info
@@ -185,7 +185,7 @@ def release_privacy_test(root, scratch):
                                          {"version": "2.3.4", "source_commit": "b" * 40},
                                          {"version": "3.4.5-rc.2", "source_commit": "c" * 40})
         assert json.loads((unpacked / package / "BUILD-INFO.json").read_text()) == {
-            "version": "1.2.3-hourly.2026111400", "target": "x86_64-unknown-linux-gnu", "source_commit": info["source_commit"],
+            "version": "1.2.3-hourly.20261114000000", "target": "x86_64-unknown-linux-gnu", "source_commit": info["source_commit"],
             "update_protocol": 1, "data_epoch": 1, "core_version": "2.3.4", "core_source_commit": "b" * 40,
             "app_version": "3.4.5-rc.2", "app_source_commit": "c" * 40,
         }

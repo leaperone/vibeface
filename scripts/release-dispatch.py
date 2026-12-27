@@ -64,7 +64,7 @@ def self_test():
     for app, workflow, label in (('core', 'deploy-node.yml', 'Node'),
                                  ('app', 'deploy-app.yml', 'Web App'),
                                  ('www', 'deploy-www.yml', 'Website')):
-        tag = app + '-v0.0.1-hourly.2026111409'
+        tag = app + '-v0.0.1-hourly.20261114090000'
         for scenario in scenarios:
             writes, pauses = [], []
             output = io.StringIO()

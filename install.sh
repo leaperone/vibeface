@@ -237,8 +237,8 @@ select_release() {
         if (split(part[1],base,".")!=3 || !number(base[1]) || !number(base[2]) || !number(base[3])) continue
         stamp=0
         if (channel=="hourly") {
-          if (split(part[2],hour,".")!=2 || hour[1]!="hourly" || length(hour[2])!=10 || !date(substr(hour[2],1,8))) continue
-          if (substr(hour[2],9,2) !~ /^([01][0-9]|2[0-3])$/) continue
+          if (split(part[2],hour,".")!=2 || hour[1]!="hourly" || length(hour[2])!=14 || !date(substr(hour[2],1,8))) continue
+          if (substr(hour[2],9,6) !~ /^([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]$/) continue
           stamp=hour[2]
         }
         print base[1],base[2],base[3],stamp,tag
@@ -278,11 +278,11 @@ verify_completion() {
       if (count==1) return 1
       if (parts[2] ~ /^rc\.[1-9][0-9]*$/) return number(substr(parts[2],4))
       if (parts[2] !~ /^hourly\.[0-9]+$/) return 0
-      stamp=substr(parts[2],8); if (length(stamp)!=10) return 0
+      stamp=substr(parts[2],8); if (length(stamp)!=14) return 0
       y=substr(stamp,1,4)+0; m=substr(stamp,5,2)+0; d=substr(stamp,7,2)+0
       days=31; if (m==4 || m==6 || m==9 || m==11) days=30
       if (m==2) days=28+(y%4==0 && (y%100!=0 || y%400==0))
-      return y>0 && m>=1 && m<=12 && d>=1 && d<=days && substr(stamp,9,2)+0<24
+      return y>0 && m>=1 && m<=12 && d>=1 && d<=days && substr(stamp,9,2)+0<24 && substr(stamp,11,2)+0<60 && substr(stamp,13,2)+0<60
     }
     $1 ~ /\.0$/ { root[$2]=$3 }
     $1 ~ /\.contracts$/ { contracts[$2]=$3 }
@@ -751,39 +751,39 @@ MOCK
   }
   cat > "$fixture/refs.json" <<'JSON'
 [
- {"ref":"refs/tags/cli-v0.0.1-hourly.2026101702","url":"quoted \"ref\": \"refs/tags/cli-v999.9.9\""},
+ {"ref":"refs/tags/cli-v0.0.1-hourly.20261017020000","url":"quoted \"ref\": \"refs/tags/cli-v999.9.9\""},
  {"ref":"refs/tags/core-v999.0.0"},
- {"ref":"refs/tags/www-v999.0.0-hourly.2026101722"},
- {"ref":"refs/tags/mobile-v999.0.0-hourly.2026101722"},
+ {"ref":"refs/tags/www-v999.0.0-hourly.20261017220000"},
+ {"ref":"refs/tags/mobile-v999.0.0-hourly.20261017220000"},
  {"ref":"refs/tags/v999.0.0"},
  {"ref":"refs/tags/cli-v1.9.0"},
- {"ref":"refs/tags/cli-v0.0.1-hourly.2026101710","object":{"type":"tag"}},
+ {"ref":"refs/tags/cli-v0.0.1-hourly.20261017100000","object":{"type":"tag"}},
  {"ref":"refs/tags/cli-v1.10.0"},
  {"ref":"refs/tags/cli-v999.0.0-rc.1"},
- {"ref":"refs/tags/cli-v0.0.1-hourly.2026022901"},
+ {"ref":"refs/tags/cli-v0.0.1-hourly.20260229010000"},
  {"ref":"refs/tags/cli-v01.2.3"},
  {"ref":"refs/tags/cli-v18446744073709551616.0.0"},
- {"ref":"refs/tags/cli-v0.0.1-hourly.2026101724"},
+ {"ref":"refs/tags/cli-v0.0.1-hourly.20261017240000"},
  {"ref":"refs/tags/cli-v0.0.1-hourly.20261017"},
  {"ref":"refs/tags/cli-v0.0.1-nightly.20261018.1"}
 ]
 JSON
   json_fields "$fixture/refs.json" refs > "$fixture/fields" || fail 'self-test: tag refs did not parse'
   [[ $(select_release "$fixture/fields" stable) == cli-v1.10.0 ]] || fail 'self-test: Stable numeric sorting or channel isolation'
-  [[ $(select_release "$fixture/fields" hourly) == cli-v0.0.1-hourly.2026101710 ]] || fail 'self-test: hourly numeric sorting or channel isolation'
+  [[ $(select_release "$fixture/fields" hourly) == cli-v0.0.1-hourly.20261017100000 ]] || fail 'self-test: hourly numeric sorting or channel isolation'
   local bad_ref
   for bad_ref in refs/heads/cli-v1.0.0 refs/abcde/cli-v1.0.0 'refs/tags/cli-v1.0.0;id' refs/tags/../cli-v1.0.0 refs/tags/cli-v1.0.0/x; do
     printf '[{"ref":"%s"}]\n' "$bad_ref" > "$fixture/bad-refs.json"
     json_fields "$fixture/bad-refs.json" refs > "$fixture/bad-fields"
     [[ ! -s "$fixture/bad-fields" ]] || fail "self-test: accepted tag ref $bad_ref"
   done
-  printf '[{"ref":"refs/tags/cli-v0.0.1-hourly.2026101702"}]\n' > "$fixture/compact.json"
+  printf '[{"ref":"refs/tags/cli-v0.0.1-hourly.20261017020000"}]\n' > "$fixture/compact.json"
   json_fields "$fixture/compact.json" refs > "$fixture/compact-fields"
-  awk 'BEGIN { print "["; print "{"; print "\"ref\":"; print "\"refs/tags/cli-v0.0.1-hourly.2026101702\","; printf "\"url\":\""; for (i=0;i<10000;i++) printf "ignored "; print "\""; print "}"; print "]" }' > "$fixture/pretty.json"
+  awk 'BEGIN { print "["; print "{"; print "\"ref\":"; print "\"refs/tags/cli-v0.0.1-hourly.20261017020000\","; printf "\"url\":\""; for (i=0;i<10000;i++) printf "ignored "; print "\""; print "}"; print "]" }' > "$fixture/pretty.json"
   json_fields "$fixture/pretty.json" refs > "$fixture/pretty-fields"
   cmp "$fixture/compact-fields" "$fixture/pretty-fields" || fail 'self-test: pretty JSON changed tag fields'
-  write_releases cli-v0.0.1-hourly.2026101702:false:true cli-v0.0.1-hourly.2026101710:false:true cli-v1.9.0:false:false
-  version=0.0.1-hourly.2026101710
+  write_releases cli-v0.0.1-hourly.20261017020000:false:true cli-v0.0.1-hourly.20261017100000:false:true cli-v1.9.0:false:false
+  version=0.0.1-hourly.20261017100000
   core_version=2.3.4; app_version=3.4.5-rc.2
   core_commit=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   app_commit=cccccccccccccccccccccccccccccccccccccccc
@@ -980,7 +980,7 @@ CASES
     printf '%s' "$2" > "$fixture/marker-code/$1"
   }
   progressive_releases() {
-    write_releases cli-v0.0.1-hourly.2026101722:false:true "cli-v$version:false:true" cli-v1.9.0:false:false
+    write_releases cli-v0.0.1-hourly.20261017220000:false:true "cli-v$version:false:true" cli-v1.9.0:false:false
   }
   cp "$fixture/supported-build" "$fixture/source/$package/BUILD-INFO.json"
   repack_fixture
@@ -997,28 +997,28 @@ CASES
   fi
   progressive_releases
   reset_progressive_markers
-  marker_code cli-v0.0.1-hourly.2026101722 404
+  marker_code cli-v0.0.1-hourly.20261017220000 404
   case_dir="$test_dir/progressive-fallback"
   mkdir -p "$case_dir/root" "$case_dir/bin"
   bash "$script" --channel hourly --install-root "$case_dir/root" --bin-dir "$case_dir/bin" > "$case_dir/output"
   [[ $("$case_dir/bin/vibeface" --version) == "vibeface $version" ]] || fail 'self-test: progressive fallback installed older complete release'
   reset_progressive_markers
-  marker_code cli-v0.0.1-hourly.2026101722 200
+  marker_code cli-v0.0.1-hourly.20261017220000 200
   mkdir -p "$fixture/marker-body"
-  printf '{not-json' > "$fixture/marker-body/cli-v0.0.1-hourly.2026101722.json"
+  printf '{not-json' > "$fixture/marker-body/cli-v0.0.1-hourly.20261017220000.json"
   case_dir="$test_dir/corrupt-marker"
   mkdir "$case_dir"
   expect_failure hourly 'invalid release completion manifest JSON'
   [[ ! -e "$case_dir/root/current" && ! -L "$case_dir/root/current" ]] || fail 'self-test: corrupt marker left a partial installation'
   reset_progressive_markers
   progressive_releases
-  marker_code cli-v0.0.1-hourly.2026101722 200
+  marker_code cli-v0.0.1-hourly.20261017220000 200
   write_marker
   mkdir -p "$fixture/marker-body"
-  cp "$fixture/release.json" "$fixture/marker-body/cli-v0.0.1-hourly.2026101722.json"
-  sed 's/"tag":"cli-v'"$version"'"/"tag":"cli-v0.0.1-hourly.2026101722"/' \
-    "$fixture/marker-body/cli-v0.0.1-hourly.2026101722.json" > "$fixture/marker-body/cli-v0.0.1-hourly.2026101722.json.tmp"
-  mv "$fixture/marker-body/cli-v0.0.1-hourly.2026101722.json.tmp" "$fixture/marker-body/cli-v0.0.1-hourly.2026101722.json"
+  cp "$fixture/release.json" "$fixture/marker-body/cli-v0.0.1-hourly.20261017220000.json"
+  sed 's/"tag":"cli-v'"$version"'"/"tag":"cli-v0.0.1-hourly.20261017220000"/' \
+    "$fixture/marker-body/cli-v0.0.1-hourly.20261017220000.json" > "$fixture/marker-body/cli-v0.0.1-hourly.20261017220000.json.tmp"
+  mv "$fixture/marker-body/cli-v0.0.1-hourly.20261017220000.json.tmp" "$fixture/marker-body/cli-v0.0.1-hourly.20261017220000.json"
   case_dir="$test_dir/marker-identity"
   mkdir "$case_dir"
   expect_failure hourly 'release completion manifest identity or target binding is invalid'
@@ -1042,22 +1042,22 @@ CASES
   expect_failure hourly 'completion manifest source does not match release tag'
   reset_progressive_markers
   progressive_releases
-  marker_code cli-v0.0.1-hourly.2026101722 404
-  marker_code cli-v0.0.1-hourly.2026101710 404
+  marker_code cli-v0.0.1-hourly.20261017220000 404
+  marker_code cli-v0.0.1-hourly.20261017100000 404
   case_dir="$test_dir/no-complete-channel"
   mkdir "$case_dir"
   expect_failure hourly 'no published hourly release'
   reset_progressive_markers
   local skipped
-  for skipped in cli-v0.0.1-hourly.2026101722:true:true cli-v0.0.1-hourly.2026101722:false:false cli-v0.0.1-hourly.2026101722; do
+  for skipped in cli-v0.0.1-hourly.20261017220000:true:true cli-v0.0.1-hourly.20261017220000:false:false cli-v0.0.1-hourly.20261017220000; do
     write_releases "$skipped" "cli-v$version:false:true"
     case_dir="$test_dir/skip-${skipped//:/-}"
     mkdir "$case_dir"
     bash "$script" --channel hourly --install-root "$case_dir/root" --bin-dir "$case_dir/bin" > "$case_dir/output"
     [[ $("$case_dir/bin/vibeface" --version) == "vibeface $version" ]] || fail "self-test: $skipped was not skipped"
   done
-  write_releases cli-v0.0.1-hourly.2026101722:false:true "cli-v$version:false:true"
-  cp "$fixture/release/cli-v$version.json" "$fixture/release/cli-v0.0.1-hourly.2026101722.json"
+  write_releases cli-v0.0.1-hourly.20261017220000:false:true "cli-v$version:false:true"
+  cp "$fixture/release/cli-v$version.json" "$fixture/release/cli-v0.0.1-hourly.20261017220000.json"
   case_dir="$test_dir/release-tag-mismatch"
   mkdir "$case_dir"
   expect_failure hourly 'release lookup returned a different tag'
@@ -1065,7 +1065,7 @@ CASES
   json_fields "$fixture/human-title.json" release > "$fixture/human-title.fields"
   [[ $(awk -F '\t' '$2=="tag_name" {print $3}' "$fixture/human-title.fields") == "cli-v$version" ]] || fail 'self-test: release title changed tag parsing'
   local n missing=()
-  for ((n=0; n<16; n++)); do missing+=("cli-v0.0.1-hourly.20261018$(printf '%02d' "$n")"); done
+  for ((n=0; n<16; n++)); do missing+=("cli-v0.0.1-hourly.20261018$(printf '%02d0000' "$n")"); done
   write_releases "${missing[@]:1}" "cli-v$version:false:true"
   case_dir="$test_dir/probe-limit-reached"
   mkdir "$case_dir"
