@@ -93,7 +93,10 @@ def download_verified_bundle(url, expected_sha256, destination, max_bytes,
     expected = expected_sha256.lower()
     validate_public_https_url(url, resolver=resolver)
     if opener is None:
-        opener = urllib.request.build_opener(_SafeRedirectHandler(resolver=resolver))
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _SafeRedirectHandler(resolver=resolver),
+        )
     request = urllib.request.Request(url, method='GET', headers={'User-Agent': 'vibeface-release-ingest/1'})
     hasher = hashlib.sha256()
     total = 0
@@ -133,14 +136,17 @@ def extract_flat_bundle(archive_path, destination, max_unpacked=2 * 1024 * 1024 
                                    and SAFE_FLAT_FILE.fullmatch(parts[0]),
                                    f'bundle must contain only flat safe filenames: {name}')
             filename = parts[0]
+            release_format.require(name == filename,
+                                   f'bundle member path must be normalized: {name}')
             release_format.require(filename not in seen, f'duplicate bundle entry: {filename}')
             seen.add(filename)
             total_size += member.size
             release_format.require(total_size <= max_unpacked, 'unpacked bundle exceeds size limit')
         for member in members:
+            filename = PurePosixPath(member.name).parts[0]
             src = archive.extractfile(member)
             release_format.require(src is not None, f'cannot read bundle member: {member.name}')
-            target = destination / member.name
+            target = destination / filename
             with src, target.open('wb') as dst:
                 shutil.copyfileobj(src, dst)
             os.chmod(target, 0o644)
@@ -308,6 +314,7 @@ def self_test():
         'https://private.example.com/bundle.tar.gz',
         'https://metadata.example.com/bundle.tar.gz',
         'https://v6loop.example.com/bundle.tar.gz',
+        'https://[::ffff:127.0.0.1]/bundle.tar.gz',
     ):
         try:
             validate_public_https_url(bad_url, resolver=_fake_resolver)
@@ -362,6 +369,19 @@ def self_test():
             pass
         else:
             raise AssertionError('path traversal tar entry was accepted')
+
+        dotslash_tgz = root / 'dotslash.tar.gz'
+        with tarfile.open(dotslash_tgz, 'w:gz') as tar:
+            info = tarfile.TarInfo('./file.txt')
+            data = b'nope'
+            info.size = len(data)
+            tar.addfile(info, __import__('io').BytesIO(data))
+        try:
+            extract_flat_bundle(dotslash_tgz, root / 'out-dotslash')
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('unnormalized ./ tar entry was accepted')
 
         # 4. Valid core and cli fixtures pass ingestion & provenance checks.
         real_core = release_context.identity('core')

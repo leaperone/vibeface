@@ -113,7 +113,7 @@ python3 -B scripts/release-macos-local.py --app cli --tag 'cli-v<version>' --sig
   --upload-put-url '<https-put-url>' --public-url '<https-get-url>' --dispatch
 ```
 
-未传 `--publish` 时默认只做构建校验（`publish=false`）；`--sign` 可配合本机 Keychain 的 Developer ID 身份与可选 `--notary-profile` 或 App Store Connect notary API key 参数使用。
+未传 `--publish` 时默认只做构建校验（`publish=false`）；`--sign` 在 Core/CLI 可配合本机 Keychain 的 Developer ID 身份与可选 `--notary-profile` 或 App Store Connect notary API key 参数使用，在 Desktop 需通过 `--team`（或证书主题自动解析）配合 notary API key 参数。
 
 iOS 设备归档与实际可分发的 App 区分记录。缺少分发证书与描述文件时，Hourly 的 unsigned archive 不可直接安装。App Store Connect IPA 的构建成功不代表 TestFlight 已接收，也不代表商店已审核；上传、处理与测试组分配按[移动端分发说明](ios.md)单独完成。
 

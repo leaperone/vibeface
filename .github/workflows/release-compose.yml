@@ -60,7 +60,7 @@ jobs:
             "$PY" -B -c '
           import pathlib, sys, tempfile
           sys.path.insert(0, "scripts")
-          import release_archive, release_context
+          import release_archive, release_context, release_format
           archive, core_a, app_a = map(pathlib.Path, sys.argv[1:4])
           with tempfile.TemporaryDirectory() as tmp:
               tmp = pathlib.Path(tmp)
@@ -70,8 +70,15 @@ jobs:
                   "core": {"version": c["version"], "source_commit": c["source_commit"]},
                   "app": {"version": a["version"], "source_commit": a["source_commit"]},
               }}
-              release_archive.verify_bundle(release_archive.unpack(archive, tmp / "cli"), "aarch64-apple-darwin", expected)
+              cli_root = release_archive.unpack(archive, tmp / "cli")
+              release_archive.verify_bundle(cli_root, "aarch64-apple-darwin", expected)
+              cli_files = release_archive.files(cli_root, ("FILES.sha256",))
+              for name, digest in c["files"].items():
+                  release_format.require(cli_files.get(name) == digest, f"embedded Core file mismatch: {name}")
+              for name, digest in a["files"].items():
+                  release_format.require(cli_files.get(name) == digest, f"embedded App file mismatch: {name}")
           ' "$archive" "$core_archive" "$app_archive"
+            "$PY" -B scripts/release.py manifest cli .artifacts/release
             exit 0
           fi
           chmod +x ".artifacts/native-input/vibeface$exe"

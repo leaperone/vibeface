@@ -72,21 +72,24 @@ def build_dispatch_command(app, tag, public_url, sha256, publish=False):
     ]
 
 
-def _resolve_signing_identity(explicit=None):
+def _resolve_signing_identity(explicit=None, explicit_team=None):
     if explicit:
-        return explicit
+        return explicit, explicit_team
     out = subprocess.check_output(
         ['security', 'find-identity', '-v', '-p', 'codesigning'],
         text=True,
     )
-    matches = [
-        line.strip().split()[1]
-        for line in out.splitlines()
-        if '"Developer ID Application:' in line and len(line.strip().split()) >= 2
-    ]
+    matches = []
+    for line in out.splitlines():
+        if '"Developer ID Application:' in line:
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                team_match = re.search(r'\(([A-Z0-9]{10})\)\s*"?\s*$', line)
+                matches.append((parts[1], team_match.group(1) if team_match else None))
     release_format.require(len(matches) == 1,
                            f'expected exactly one Developer ID Application identity, found {len(matches)}; pass --identity')
-    return matches[0]
+    identity, parsed_team = matches[0]
+    return identity, explicit_team or parsed_team
 
 
 def _sign_and_notarize_binary(binary, identity, notary_profile=None,
@@ -116,15 +119,17 @@ def _upload_put(bundle_path, put_url):
     parsed = urllib.parse.urlsplit(put_url)
     release_format.require(parsed.scheme == 'https' and bool(parsed.hostname),
                            'upload PUT URL must use https')
-    data = Path(bundle_path).read_bytes()
-    req = urllib.request.Request(
-        put_url,
-        data=data,
-        method='PUT',
-        headers={'Content-Type': 'application/gzip', 'Content-Length': str(len(data))},
-    )
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        release_format.require(200 <= resp.status < 300, f'upload failed with HTTP {resp.status}')
+    bundle_path = Path(bundle_path)
+    size = bundle_path.stat().st_size
+    with bundle_path.open('rb') as handle:
+        req = urllib.request.Request(
+            put_url,
+            data=handle,
+            method='PUT',
+            headers={'Content-Type': 'application/gzip', 'Content-Length': str(size)},
+        )
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            release_format.require(200 <= resp.status < 300, f'upload failed with HTTP {resp.status}')
 
 
 def _build_in_worktree(app, tag, worktree, stage_dir, args):
@@ -134,7 +139,11 @@ def _build_in_worktree(app, tag, worktree, stage_dir, args):
         [sys.executable, '-B', release_py, 'plan', '--app', app, '--tag', tag, '--require-main'],
         cwd=worktree, env=env,
     )
-    identity = _resolve_signing_identity(args.identity) if args.sign else None
+    identity, team = (
+        _resolve_signing_identity(args.identity, args.team)
+        if args.sign and app != 'mobile'
+        else (None, None)
+    )
 
     if app in ('core', 'cli'):
         flags = subprocess.check_output(
@@ -211,6 +220,8 @@ def _build_in_worktree(app, tag, worktree, stage_dir, args):
                  '--web-only'],
                 cwd=worktree, env=env,
             )
+        # Keep only the archive and its checksum; CI regenerates release.json after verification.
+        (stage_dir / 'release.json').unlink(missing_ok=True)
         return
 
     if app == 'desktop':
@@ -235,8 +246,17 @@ def _build_in_worktree(app, tag, worktree, stage_dir, args):
                 '--output', str(stage_dir),
             ]
             if identity:
+                release_format.require(
+                    not args.notary_profile,
+                    'desktop --sign requires --notary-key/--notary-key-id/--notary-issuer instead of --notary-profile',
+                )
+                release_format.require(
+                    bool(team),
+                    'desktop --sign requires a 10-character Apple Team ID; pass --team',
+                )
                 cmd.append('--sign')
                 env['VIBEFACE_CODESIGN_IDENTITY'] = identity
+                env['VIBEFACE_CODESIGN_TEAM'] = team
                 if args.notary_key:
                     env['VIBEFACE_NOTARY_KEY'] = str(args.notary_key)
                 if args.notary_key_id:
@@ -346,6 +366,7 @@ def main():
     parser.add_argument('--tag')
     parser.add_argument('--sign', action='store_true')
     parser.add_argument('--identity')
+    parser.add_argument('--team')
     parser.add_argument('--notary-profile')
     parser.add_argument('--notary-key', type=Path)
     parser.add_argument('--notary-key-id')

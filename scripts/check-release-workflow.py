@@ -175,9 +175,9 @@ def check_entry(app, source):
                     + hosted + "'" in block,
                     producer + ' must keep automatic Hourly releases on GitHub Hosted ' + hosted)
         if producer in ('native-macos', 'desktop-macos', 'ios'):
-            require("local_macos_url: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && inputs.local_macos_url || '' }}" in block
-                    and "local_macos_sha256: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && inputs.local_macos_sha256 || '' }}" in block,
-                    producer + ' must gate local_macos_url/sha256 to manual local-upload dispatches')
+            require("local_macos_url: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && !(endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.')) && inputs.local_macos_url || '' }}" in block
+                    and "local_macos_sha256: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && !(endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.')) && inputs.local_macos_sha256 || '' }}" in block,
+                    producer + ' must gate local_macos_url/sha256 to manual non-bot local-upload dispatches')
     inventory = composed or producers
     collect = workflow['collect']
     require(needs(collect) == {'identity', *inventory} and not guard(collect)
@@ -299,6 +299,10 @@ def check_helpers(helpers):
                 and '--sha256 "$LOCAL_MACOS_SHA256"' in text,
                 name + ' must verify local macOS bundles via ingest-local-macos.py with url and sha256')
     compose = helpers['release-compose.yml']
+    require('scripts/release.py manifest cli .artifacts/release' in compose
+            and 'embedded Core file mismatch' in compose
+            and 'embedded App file mismatch' in compose,
+            'local_prebuilt compose must verify embedded Core/App digests and write release.json')
     for app in ('core', 'app'):
         require(f'dependency --app cli --dependency {app} --target "$TARGET"' in compose,
                 'CLI composition must resolve exact Core and App release pins')
@@ -582,7 +586,7 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
         candidate = entries[app].replace(f"&& '{hosted}'", "&& 'local-macos'", 1)
         require(candidate != entries[app], 'automatic Hourly runner mutation did not reach ' + app)
         rejects(lambda candidate=candidate, app=app: check_entry(app, candidate))
-        candidate = entries[app].replace("inputs.macos_mode == 'local-upload' && inputs.local_macos_url", 'true', 1)
+        candidate = entries[app].replace("inputs.macos_mode == 'local-upload' && !(endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.')) && inputs.local_macos_url", 'true', 1)
         require(candidate != entries[app], 'local-upload guard mutation did not reach ' + app)
         rejects(lambda candidate=candidate, app=app: check_entry(app, candidate))
     for before, after in (
