@@ -94,7 +94,7 @@ function TicketsPage() {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-medium">工单台</h1>
-          <p className="text-sm opacity-70">线性签名工单，执行日志仅保存在执行节点本地按需拉取。</p>
+          <p className="text-sm opacity-70">跨设备同步工单状态，执行日志仅保存在执行节点本地按需拉取。</p>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="secondary" size="sm" onClick={() => void refresh()} disabled={loading}>

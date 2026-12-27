@@ -4,10 +4,10 @@ use crate::clock::now_ms;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs::File,
     io::{BufRead as _, BufReader},
     path::Path,
 };
+use vibeface_bridge::platform::privatefs;
 
 pub(crate) const MAX_LOG_READ: usize = 500;
 
@@ -53,9 +53,15 @@ pub(crate) fn read_logs(data_dir: &Path, query: &Value) -> Result<Value> {
     let until_ms = query["until_ms"].as_i64();
 
     let path = data_dir.join("node.log");
-    let Ok(file) = File::open(&path) else {
+    let Ok(file) = privatefs::open_no_follow(&path) else {
         return Ok(json!({ "entries": [], "total": 0 }));
     };
+    let Ok(meta) = file.metadata() else {
+        return Ok(json!({ "entries": [], "total": 0 }));
+    };
+    if !privatefs::is_plain_file(&meta) {
+        return Ok(json!({ "entries": [], "total": 0 }));
+    }
     let reader = BufReader::new(file);
     let mut matched = Vec::new();
     for line in reader.lines() {

@@ -125,10 +125,19 @@ pub(crate) fn install_trust_bundle_in(
         .as_deref()
         .map(serde_json::from_str::<NetworkState>)
         .transpose()?;
-    reset_membership_state(connection, previous.as_ref(), state)?;
+    let merged = if let Some(prev) = previous.as_ref() {
+        prev.merge(state)?
+    } else {
+        state.clone()
+    };
+    let merged_encoded = serde_json::to_string(&merged)?;
+    if existing.as_deref() == Some(merged_encoded.as_str()) {
+        return Ok(false);
+    }
+    reset_membership_state(connection, previous.as_ref(), &merged)?;
     connection.execute(
         "INSERT INTO networks(network_id,bundle) VALUES(?,?) ON CONFLICT(network_id) DO UPDATE SET bundle=excluded.bundle",
-        params![network_id, encoded],
+        params![network_id, merged_encoded],
     )?;
     Ok(true)
 }
@@ -385,5 +394,53 @@ impl Store {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod trust_bundle_tests {
+    use super::*;
+    use crate::crypto::LocalIdentity;
+
+    #[test]
+    fn install_trust_bundle_merges_and_never_rolls_back_revocations() -> Result<()> {
+        let node = LocalIdentity::generate();
+        let peer = LocalIdentity::generate();
+        let old_state = node.sign_network_fixture(1, vec![node.device_id()?, peer.device_id()?])?;
+        let network_id = old_state.genesis.network_id.clone();
+
+        // Advance `newer_state` by revoking `peer` using the fixture admin.
+        let admin = node.fixture_admin();
+        let mut newer_state = old_state.clone();
+        let view = newer_state.project()?;
+        let revocation = crate::identity::Revocation::new(&peer.device_id()?, None)?;
+        newer_state.append(crate::identity::GovernanceEvent::revoke(
+            &admin, &view, revocation,
+        )?)?;
+
+        let mut store = Store::open(":memory:")?;
+        store.install_trust_bundle(&network_id, &newer_state)?;
+        assert!(
+            store
+                .authorize_node(&network_id, &peer.device_id()?)
+                .is_err()
+        );
+
+        // Re-installing identical state returns false (no-op).
+        assert!(!store.install_trust_bundle(&network_id, &newer_state)?);
+
+        // Attempting to roll back to `old_state` merges monotonically: revocation stays intact!
+        assert!(!store.install_trust_bundle(&network_id, &old_state)?);
+        assert!(
+            store
+                .authorize_node(&network_id, &peer.device_id()?)
+                .is_err(),
+            "rollback must not restore revoked peer"
+        );
+
+        // Installing a state from another network is rejected.
+        let other = peer.sign_network_fixture(1, vec![peer.device_id()?])?;
+        assert!(store.install_trust_bundle(&network_id, &other).is_err());
+        Ok(())
     }
 }

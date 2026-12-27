@@ -31,7 +31,7 @@ function AppLayout() {
     return (
       <div className="flex min-h-dvh items-center justify-center p-6">
         <EmptyState
-          title={access.kind === 'resuming' ? `正在重连 (${access.retryInSeconds}s)` : '正在连接个人网络'}
+          title={access.kind === 'resuming' ? `正在重连 (${access.retryInSeconds}s)` : '正在连接设备'}
           description="请稍候，正在建立加密会话。"
           icon={<Loader2 className="h-5 w-5 animate-spin" />}
           action={

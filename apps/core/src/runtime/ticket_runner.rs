@@ -18,9 +18,9 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Command,
     sync::watch,
 };
+use vibeface_bridge::platform::tree::Tree;
 
 const MAX_OUTPUT_BYTES: usize = MAX_TICKET_RESULT_BYTES;
 const DEFAULT_CHAT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -94,8 +94,12 @@ pub async fn run_provider_oneshot(req: RunnerRequest) -> Result<RunnerResult> {
     }
 }
 
-fn prepare_command(bin: &Path, cwd: &Path, env: &BTreeMap<String, String>) -> Command {
-    let mut cmd = Command::new(bin);
+fn prepare_std_command(
+    bin: &Path,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("VIBEFACE_") {
             cmd.env_remove(name);
@@ -105,9 +109,31 @@ fn prepare_command(bin: &Path, cwd: &Path, env: &BTreeMap<String, String>) -> Co
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     cmd
+}
+
+struct KillTreeOnDrop(Tree);
+
+impl KillTreeOnDrop {
+    fn kill(&mut self) {
+        self.0.kill();
+    }
+}
+
+impl Drop for KillTreeOnDrop {
+    fn drop(&mut self) {
+        self.0.kill();
+    }
+}
+
+fn spawn_tree(
+    cmd: std::process::Command,
+    label: &str,
+) -> Result<(KillTreeOnDrop, tokio::process::Child)> {
+    let key = format!("vf-ticket-{label}-{}", uuid::Uuid::new_v4());
+    let (tree, child) = Tree::spawn(cmd, &key, true)?;
+    Ok((KillTreeOnDrop(tree), child))
 }
 
 fn push_bounded(target: &mut String, chunk: &str) {
@@ -138,7 +164,7 @@ fn redact_output(text: &str, secrets: &[String]) -> String {
 
 async fn run_codex(req: RunnerRequest) -> Result<RunnerResult> {
     let secrets: Vec<String> = req.env.values().cloned().collect();
-    let mut cmd = prepare_command(&req.bin, &req.cwd, &req.env);
+    let mut cmd = prepare_std_command(&req.bin, &req.cwd, &req.env);
     cmd.args(["exec", "--json", "--skip-git-repo-check", "-C"])
         .arg(&req.cwd);
     if let Some(model) = req
@@ -159,8 +185,7 @@ async fn run_codex(req: RunnerRequest) -> Result<RunnerResult> {
     }
     cmd.args(["--dangerously-bypass-approvals-and-sandbox", "-"]);
 
-    let mut child = cmd
-        .spawn()
+    let (mut tree, mut child) = spawn_tree(cmd, "codex")
         .with_context(|| format!("failed to spawn codex at {}", req.bin.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(req.prompt.as_bytes()).await?;
@@ -197,6 +222,7 @@ async fn run_codex(req: RunnerRequest) -> Result<RunnerResult> {
             changed = cancel.changed() => {
                 if changed.is_ok() && *cancel.borrow() {
                     cancelled = true;
+                    tree.kill();
                     let _ = child.kill().await;
                     break;
                 }
@@ -268,7 +294,7 @@ async fn run_codex(req: RunnerRequest) -> Result<RunnerResult> {
 
 async fn run_claude(req: RunnerRequest) -> Result<RunnerResult> {
     let secrets: Vec<String> = req.env.values().cloned().collect();
-    let mut cmd = prepare_command(&req.bin, &req.cwd, &req.env);
+    let mut cmd = prepare_std_command(&req.bin, &req.cwd, &req.env);
     cmd.args([
         "-p",
         "--output-format",
@@ -284,8 +310,7 @@ async fn run_claude(req: RunnerRequest) -> Result<RunnerResult> {
     {
         cmd.args(["--model", model]);
     }
-    let mut child = cmd
-        .spawn()
+    let (mut tree, mut child) = spawn_tree(cmd, "claude")
         .with_context(|| format!("failed to spawn claude at {}", req.bin.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(req.prompt.as_bytes()).await?;
@@ -321,6 +346,7 @@ async fn run_claude(req: RunnerRequest) -> Result<RunnerResult> {
             changed = cancel.changed() => {
                 if changed.is_ok() && *cancel.borrow() {
                     cancelled = true;
+                    tree.kill();
                     let _ = child.kill().await;
                     break;
                 }
@@ -391,11 +417,10 @@ async fn run_claude(req: RunnerRequest) -> Result<RunnerResult> {
 
 async fn run_antigravity(req: RunnerRequest) -> Result<RunnerResult> {
     let secrets: Vec<String> = req.env.values().cloned().collect();
-    let mut cmd = prepare_command(&req.bin, &req.cwd, &req.env);
+    let mut cmd = prepare_std_command(&req.bin, &req.cwd, &req.env);
     cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .args(["acp", "--dangerously-skip-permissions"]);
-    let mut child = cmd
-        .spawn()
+    let (mut tree, mut child) = spawn_tree(cmd, "agy")
         .with_context(|| format!("failed to spawn agy at {}", req.bin.display()))?;
     let mut stdin = child.stdin.take().context("missing agy stdin")?;
     let stdout = child.stdout.take().context("missing agy stdout")?;
@@ -456,6 +481,7 @@ async fn run_antigravity(req: RunnerRequest) -> Result<RunnerResult> {
             changed = cancel.changed() => {
                 if changed.is_ok() && *cancel.borrow() {
                     cancelled = true;
+                    tree.kill();
                     let _ = child.kill().await;
                     break;
                 }
@@ -585,6 +611,7 @@ async fn run_antigravity(req: RunnerRequest) -> Result<RunnerResult> {
     }
 
     drop(stdin);
+    tree.kill();
     let _ = child.kill().await;
     let _ = child.wait().await;
     let stderr_tail = stderr_task.await.unwrap_or_default();

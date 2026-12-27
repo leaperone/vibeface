@@ -33,7 +33,9 @@ export default function DeviceDetailScreen() {
     try {
       const data = await getNodeSettings(rpc, deviceId)
       setSettings(data)
-      setRootsInput(Array.isArray(data.roots) ? data.roots.join(', ') : '')
+      const nestedRoots = (data.settings as { roots?: unknown } | undefined)?.roots
+      const rawRoots = Array.isArray(nestedRoots) ? nestedRoots : data.roots
+      setRootsInput(Array.isArray(rawRoots) ? rawRoots.join(', ') : '')
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }

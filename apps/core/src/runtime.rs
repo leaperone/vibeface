@@ -52,6 +52,8 @@ pub enum Access {
     User {
         network_id: String,
         scope: UserScope,
+        device_id: String,
+        can_manage_node: bool,
     },
 }
 
@@ -59,6 +61,20 @@ impl Access {
     pub fn network_id(&self) -> &str {
         match self {
             Self::User { network_id, .. } => network_id,
+        }
+    }
+
+    pub fn device_id(&self) -> &str {
+        match self {
+            Self::User { device_id, .. } => device_id,
+        }
+    }
+
+    pub fn can_manage_node(&self) -> bool {
+        match self {
+            Self::User {
+                can_manage_node, ..
+            } => *can_manage_node,
         }
     }
 
@@ -617,15 +633,25 @@ impl Runtime {
         args: Value,
     ) -> Result<Value> {
         let network = access.network_id().to_owned();
+        let caller = access.device_id().to_owned();
+        let can_manage = access.can_manage_node();
         let self_id = self.identity.device_id()?;
         match method {
             "nodes" => self.nodes_list(&network).await,
             "node_settings" => {
+                ensure!(
+                    can_manage,
+                    "management permission or local operator access required"
+                );
                 let target = args["target_node"].as_str().unwrap_or(&self_id);
                 if target == self_id {
                     self.node_settings().await
                 } else {
-                    let p = json!({ "type": "node_settings", "network_id": network });
+                    let p = json!({
+                        "type": "node_settings",
+                        "network_id": network,
+                        "subject": caller,
+                    });
                     let (reply, _) = self
                         .peer_transport_request(
                             target,
@@ -639,17 +665,117 @@ impl Runtime {
                 }
             }
             "configure_node" => {
+                ensure!(
+                    can_manage,
+                    "management permission or local operator access required"
+                );
                 let target = args["target_node"].as_str().unwrap_or(&self_id);
                 let roots: Vec<PathBuf> = serde_json::from_value(args["roots"].clone())
                     .context("roots array is required")?;
                 let settings = NodeSettings { roots };
                 if target == self_id {
-                    self.configure_node(settings, &self_id, None).await
+                    self.configure_node(settings, &caller, None).await
                 } else {
                     let p = json!({
                         "type": "configure_node",
                         "network_id": network,
+                        "subject": caller,
                         "settings": settings,
+                    });
+                    let (reply, _) = self
+                        .peer_transport_request(
+                            target,
+                            crate::net::RPC,
+                            &p,
+                            Duration::from_secs(15),
+                            |err| {
+                                err.context(
+                                    "remote configure_node outcome unknown; re-read node_settings before retrying",
+                                )
+                            },
+                        )
+                        .await?;
+                    Ok(reply)
+                }
+            }
+            "configure_provider" => {
+                ensure!(
+                    can_manage,
+                    "management permission or local operator access required"
+                );
+                let target = args["target_node"].as_str().unwrap_or(&self_id);
+                let mut change_val = args.clone();
+                if let Some(obj) = change_val.as_object_mut() {
+                    obj.remove("target_node");
+                }
+                let change: settings::ProviderChange = serde_json::from_value(change_val.clone())
+                    .context("invalid provider settings")?;
+                if target == self_id {
+                    self.configure_provider(change, &caller, None).await
+                } else {
+                    let p = json!({
+                        "type": "configure_provider",
+                        "network_id": network,
+                        "subject": caller,
+                        "change": change_val,
+                    });
+                    let (reply, _) = self
+                        .peer_transport_request(
+                            target,
+                            crate::net::RPC,
+                            &p,
+                            Duration::from_secs(30),
+                            |err| {
+                                err.context(
+                                    "remote configure_provider outcome unknown; re-read node_settings before retrying",
+                                )
+                            },
+                        )
+                        .await?;
+                    Ok(reply)
+                }
+            }
+            "probe_providers" => {
+                ensure!(
+                    can_manage,
+                    "management permission or local operator access required"
+                );
+                let target = args["target_node"].as_str().unwrap_or(&self_id);
+                let provider = args["provider"].as_str();
+                if target == self_id {
+                    self.probe_local_providers(provider).await
+                } else {
+                    let p = json!({
+                        "type": "probe_providers",
+                        "network_id": network,
+                        "subject": caller,
+                        "provider": provider,
+                    });
+                    let (reply, _) = self
+                        .peer_transport_request(
+                            target,
+                            crate::net::RPC,
+                            &p,
+                            Duration::from_secs(30),
+                            std::convert::identity,
+                        )
+                        .await?;
+                    Ok(reply)
+                }
+            }
+            "pending_joins" => {
+                ensure!(
+                    can_manage,
+                    "management permission or local operator access required"
+                );
+                let target = args["target_node"].as_str().unwrap_or(&self_id);
+                if target == self_id {
+                    self.operator_pending_joins().await
+                } else {
+                    let p = json!({
+                        "type": "pending_joins",
+                        "network_id": network,
+                        "admin": caller,
                     });
                     let (reply, _) = self
                         .peer_transport_request(
@@ -663,52 +789,32 @@ impl Runtime {
                     Ok(reply)
                 }
             }
-            "configure_provider" => {
+            "approve_join" => {
+                ensure!(
+                    can_manage,
+                    "management permission or local operator access required"
+                );
                 let target = args["target_node"].as_str().unwrap_or(&self_id);
-                let mut change_val = args.clone();
-                if let Some(obj) = change_val.as_object_mut() {
-                    obj.remove("target_node");
-                }
-                let change: settings::ProviderChange = serde_json::from_value(change_val.clone())
-                    .context("invalid provider settings")?;
                 if target == self_id {
-                    self.configure_provider(change, &self_id, None).await
+                    crate::client::approve_join(self, &caller, &args).await
                 } else {
                     let p = json!({
-                        "type": "configure_provider",
+                        "type": "approve_join",
                         "network_id": network,
-                        "change": change_val,
+                        "admin": caller,
+                        "params": args,
                     });
                     let (reply, _) = self
                         .peer_transport_request(
                             target,
                             crate::net::RPC,
                             &p,
-                            Duration::from_secs(30),
-                            std::convert::identity,
-                        )
-                        .await?;
-                    Ok(reply)
-                }
-            }
-            "probe_providers" => {
-                let target = args["target_node"].as_str().unwrap_or(&self_id);
-                let provider = args["provider"].as_str();
-                if target == self_id {
-                    self.probe_local_providers(provider).await
-                } else {
-                    let p = json!({
-                        "type": "probe_providers",
-                        "network_id": network,
-                        "provider": provider,
-                    });
-                    let (reply, _) = self
-                        .peer_transport_request(
-                            target,
-                            crate::net::RPC,
-                            &p,
-                            Duration::from_secs(30),
-                            std::convert::identity,
+                            Duration::from_secs(15),
+                            |err| {
+                                err.context(
+                                    "remote approve_join outcome unknown; re-read pending_joins before retrying",
+                                )
+                            },
                         )
                         .await?;
                     Ok(reply)
@@ -917,5 +1023,59 @@ impl Runtime {
             let _ = router.shutdown().await;
         }
         self.store.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod rpc_auth_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn non_manager_user_is_denied_on_settings_probe_and_join_rpcs() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vf-rpc-auth-{}", uuid::Uuid::new_v4()));
+        config::private_dir(&dir)?;
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws)?;
+        let id = LocalIdentity::generate();
+        vibeface_bridge::platform::privatefs::write_atomic(
+            &dir.join("identity.json"),
+            &zeroize::Zeroizing::new(serde_json::to_vec_pretty(&id)?),
+        )?;
+        let mut cfg = Config::local("127.0.0.1:0".parse()?, vec![ws], false);
+        cfg.web_enabled = false;
+        cfg.save(&dir)?;
+        vibeface_bridge::platform::privatefs::write_atomic(
+            &dir.join("data-epoch.json"),
+            &serde_json::to_vec(&json!({ "data_epoch": config::DATA_EPOCH }))?,
+        )?;
+        let node = Arc::new(Runtime::open(&dir).await?);
+
+        let non_manager = Access::User {
+            network_id: "net-test".into(),
+            scope: UserScope::Network,
+            device_id: "a".repeat(64),
+            can_manage_node: false,
+        };
+        for (method, args) in [
+            ("node_settings", json!({})),
+            ("configure_node", json!({ "roots": [] })),
+            ("configure_provider", json!({ "provider": "codex" })),
+            ("probe_providers", json!({})),
+            ("pending_joins", json!({})),
+            ("approve_join", json!({ "join_id": "abc" })),
+        ] {
+            let err = node
+                .rpc_mcp(non_manager.clone(), method, args)
+                .await
+                .expect_err(&format!("{method} must reject non-manager"));
+            assert!(
+                err.to_string().contains("management permission"),
+                "unexpected error for {method}: {err:#}"
+            );
+        }
+
+        node.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 }

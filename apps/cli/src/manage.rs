@@ -667,6 +667,8 @@ pub enum ClientAction {
         #[arg(long)]
         recovery_password_fd: Option<i64>,
     },
+    /// Print machine-readable CLI capability catalog for linear tickets and remote control.
+    Capabilities,
     /// Call a client method as this management client.
     Call {
         method: String,
@@ -674,9 +676,46 @@ pub enum ClientAction {
     },
 }
 
+fn cli_capabilities() -> Value {
+    json!({
+        "schema_version": 1,
+        "operations": [
+            { "method": "nodes", "command": "client nodes", "kind": "read" },
+            { "method": "node_settings", "command": "client node-settings", "kind": "read" },
+            { "method": "configure_node", "command": "node", "kind": "write" },
+            { "method": "configure_provider", "command": "provider", "kind": "write" },
+            { "method": "probe_providers", "command": "client probe-providers", "kind": "read" },
+            { "method": "ticket_create", "command": "ticket create", "kind": "write" },
+            { "method": "ticket_list", "command": "ticket list", "kind": "read" },
+            { "method": "ticket_get", "command": "ticket get", "kind": "read" },
+            { "method": "ticket_cancel", "command": "ticket cancel", "kind": "write" },
+            { "method": "ticket_logs", "command": "ticket logs", "kind": "read" },
+            { "method": "node_chat", "command": "chat", "kind": "write" },
+            { "method": "pending_joins", "command": "client pending-joins", "kind": "read" },
+            { "method": "approve_join", "command": "client approve", "kind": "write" }
+        ],
+        "local_lifecycle": [
+            { "command": "client create-network", "core_methods": ["recover"] },
+            { "command": "client enroll", "core_methods": ["join_check", "join", "join_status"] },
+            { "command": "client status", "core_methods": ["directory", "authenticate"] },
+            { "command": "client invite", "core_methods": ["invite"] },
+            { "command": "client requests", "core_methods": ["join_status"] },
+            { "command": "client approve", "core_methods": ["approve"] },
+            { "command": "client grant", "core_methods": ["grant"] },
+            { "command": "client revoke", "core_methods": ["revoke"] },
+            { "command": "client recovery", "core_methods": ["approve_recovery", "veto"] },
+            { "command": "client recover", "core_methods": ["recovery_state", "recover"] },
+            { "command": "client withdraw-enrollment", "core_methods": ["join_withdraw"] }
+        ]
+    })
+}
+
 pub async fn client(options: ClientOptions) -> Result<()> {
     let access = options.access;
     match options.command {
+        ClientAction::Capabilities => {
+            crate::cli_client::session::print_value(&cli_capabilities(), access.json)
+        }
         ClientAction::Lifecycle(command) => crate::client_lifecycle::run(&access, command).await,
         ClientAction::Access(command) => crate::cli_client::run(&access, command).await,
         ClientAction::CreateNetwork {
@@ -972,6 +1011,7 @@ async fn signed(
         ClientAction::CreateNetwork { .. }
         | ClientAction::Enroll { .. }
         | ClientAction::Recover { .. }
+        | ClientAction::Capabilities
         | ClientAction::Lifecycle(_)
         | ClientAction::Access(_) => unreachable!("handled before connecting"),
     };

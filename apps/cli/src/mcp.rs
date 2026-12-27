@@ -243,7 +243,16 @@ async fn call_tool(profile: &Profile, name: &str, args: Value) -> Result<Value> 
         "vibeface_ticket_cancel" => client.rpc("ticket_cancel", args).await,
         "vibeface_ticket_logs" => client.rpc("ticket_logs", args).await,
         "vibeface_node_chat" => client.rpc("node_chat", args).await,
-        "vibeface_read_logs" => client.logs(args).await,
+        "vibeface_read_logs" => {
+            let mut query = args.clone();
+            if let Some(obj) = query.as_object_mut()
+                && obj.get("grep").is_none()
+                && let Some(contains) = obj.remove("contains")
+            {
+                obj.insert("grep".into(), contains);
+            }
+            client.logs(query).await
+        }
         "vibeface_create_invite" => client.node_invite().await,
         "vibeface_join_requests" => client.pending_joins().await,
         _ => anyhow::bail!("unknown MCP tool '{name}'"),

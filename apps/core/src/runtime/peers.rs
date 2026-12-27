@@ -451,7 +451,10 @@ impl Runtime {
             "peer request belongs to another network"
         );
         let view = state.project()?;
-        let removed_here = view.node(origin).is_err();
+        let removed_here = view.revocation(origin).is_some();
+        if !removed_here {
+            view.node(origin)?;
+        }
         if removed_here {
             ensure!(
                 alpn == net::SYNC
@@ -574,6 +577,8 @@ impl Runtime {
         origin: &str,
         input: &Value,
     ) -> Result<Value> {
+        let view = self.membership_state().await?.project()?;
+        view.node(origin)?;
         let kind = field(input, "type")?;
         let _work = (!matches!(
             kind,
@@ -581,6 +586,12 @@ impl Runtime {
         ))
         .then(|| self.maintenance.enter())
         .transpose()?;
+        let ensure_peer_manager = |subject: &str| -> Result<()> {
+            if subject != origin && !view.member(subject).is_ok_and(|m| m.manage) {
+                bail!("caller is not authorized to perform this management RPC");
+            }
+            Ok(())
+        };
         match kind {
             "capabilities" => Ok(self.capabilities().await),
             "read_logs" => {
@@ -604,6 +615,7 @@ impl Runtime {
             }
             "pending_joins" => {
                 let admin = field(input, "admin")?.to_owned();
+                ensure_peer_manager(&admin)?;
                 let reqs = self
                     .store
                     .read("peers.pending_joins", move |s| s.pending_joins(&admin))
@@ -611,7 +623,9 @@ impl Runtime {
                 Ok(json!({"requests": reqs}))
             }
             "approve_join" => {
-                crate::client::approve_join(self, field(input, "admin")?, &input["params"]).await
+                let admin = field(input, "admin")?;
+                ensure_peer_manager(admin)?;
+                crate::client::approve_join(self, admin, &input["params"]).await
             }
             "ticket_dispatch" => {
                 let dispatcher = input["dispatcher"].as_str().unwrap_or(origin).to_owned();
@@ -634,6 +648,12 @@ impl Runtime {
             }
             "ticket_cancel" => {
                 let ticket_id = field(input, "ticket_id")?;
+                validate_ticket_id(ticket_id).map_err(anyhow::Error::msg)?;
+                let existing = self.ticket_get(network, ticket_id).await?;
+                ensure!(
+                    existing.target_node == self.identity.device_id()?,
+                    "ticket does not belong to this Node"
+                );
                 let cancelled_by = input["cancelled_by"].as_str().unwrap_or(origin);
                 let reason = input["reason"].as_str().map(str::to_owned);
                 let detail = self
@@ -657,21 +677,31 @@ impl Runtime {
                 let res = self.run_local_stateless_chat(network, req).await?;
                 Ok(serde_json::to_value(res)?)
             }
-            "node_settings" => self.node_settings().await,
+            "node_settings" => {
+                if let Some(subject) = input["subject"].as_str() {
+                    ensure_peer_manager(subject)?;
+                }
+                self.node_settings().await
+            }
             "configure_node" => {
                 let settings: NodeSettings = serde_json::from_value(input["settings"].clone())
                     .context("invalid Node settings")?;
-                let subject = self.identity.device_id()?;
-                self.configure_node(settings, &subject, None).await
+                let subject = input["subject"].as_str().unwrap_or(origin);
+                ensure_peer_manager(subject)?;
+                self.configure_node(settings, subject, None).await
             }
             "configure_provider" => {
                 let change: super::settings::ProviderChange =
                     serde_json::from_value(input["change"].clone())
                         .context("invalid provider settings")?;
-                let subject = self.identity.device_id()?;
-                self.configure_provider(change, &subject, None).await
+                let subject = input["subject"].as_str().unwrap_or(origin);
+                ensure_peer_manager(subject)?;
+                self.configure_provider(change, subject, None).await
             }
             "probe_providers" => {
+                if let Some(subject) = input["subject"].as_str() {
+                    ensure_peer_manager(subject)?;
+                }
                 let provider = input["provider"].as_str();
                 self.probe_local_providers(provider).await
             }

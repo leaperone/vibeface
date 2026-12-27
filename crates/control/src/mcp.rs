@@ -158,7 +158,8 @@ pub fn input_schema(name: &str) -> Value {
                 "target_node": { "type": "string", "description": "Target Node device ID. Defaults to this Node." },
                 "agent": {
                     "type": "string",
-                    "enum": ["codex", "claude", "cursor", "pi", "opencode", "antigravity"]
+                    "enum": ["codex", "claude", "antigravity"],
+                    "description": "Supported one-shot execution agent."
                 },
                 "model": { "type": "string" },
                 "effort": { "type": "string" },
@@ -211,7 +212,8 @@ pub fn input_schema(name: &str) -> Value {
                 "target_node": { "type": "string", "description": "Target Node device ID. Defaults to this Node." },
                 "agent": {
                     "type": "string",
-                    "enum": ["codex", "claude", "cursor", "pi", "opencode", "antigravity"]
+                    "enum": ["codex", "claude", "antigravity"],
+                    "description": "Supported one-shot execution agent."
                 },
                 "model": { "type": "string" },
                 "cwd": { "type": "string" },
@@ -322,7 +324,7 @@ mod tests {
         assert!(schema["properties"].get("conversation_id").is_none());
         assert_eq!(
             schema["properties"]["agent"]["enum"],
-            json!(["codex", "claude", "cursor", "pi", "opencode", "antigravity"])
+            json!(["codex", "claude", "antigravity"])
         );
     }
 }

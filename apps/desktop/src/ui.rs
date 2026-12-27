@@ -39,6 +39,7 @@ pub enum AssistantProviderMode {
 pub struct LocalAssistantConfig {
     pub mode: AssistantProviderMode,
     pub api_base_url: String,
+    #[serde(skip_serializing, default)]
     pub api_key: String,
     pub api_model: String,
     pub node_target: Option<String>,

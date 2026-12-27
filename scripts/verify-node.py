@@ -7915,30 +7915,40 @@ if __name__ == "__main__":
             elif arguments.delivery_charity:
                 delivery_charity_acceptance(arguments)
             elif arguments.mesh:
-                mesh_acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "mesh", "mesh-")
             elif arguments.phase5:
-                phase5_acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "phase5", "phase5-")
             elif arguments.public_node:
-                public_node_acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "public-node", "public-node-")
             elif arguments.phase4:
-                phase4_acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "phase4", "phase4-")
             elif arguments.auto_route:
-                auto_route_acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "auto-route", "auto-route-")
             elif arguments.conversation_history:
-                from conversation_history_probe import conversation_history_acceptance
-                conversation_history_acceptance(arguments, sys.modules[__name__])
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "conversation-history", "conversation-history-")
             elif arguments.npm_service:
-                npm_service_acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "npm-service", "npm-service-")
             elif arguments.web_only:
                 web_acceptance(arguments)
             elif arguments.chat_agent:
-                chat_agent_acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "chat-agent", "chat-agent-process-")
             elif arguments.memory_sync:
-                memory_sync_acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "memory-sync", "memory-sync-")
             elif arguments.phase1:
-                phase1_acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "phase1", "phase1-process-")
             else:
-                acceptance(arguments)
+                import verify_tickets
+                verify_tickets.run_mode(arguments, "default", "multi-node-")
         except Exception as error:
             print(f"FAIL {type(error).__name__}: {error}", file=sys.stderr)
             sys.exit(1)

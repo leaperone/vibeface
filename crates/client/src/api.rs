@@ -115,9 +115,13 @@ impl Client {
     }
 
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        self.connection
-            .call("rpc", json!({ "method": method, "params": params }))
-            .await
+        let mut payload = match params {
+            Value::Object(map) => map,
+            Value::Null => serde_json::Map::new(),
+            _ => anyhow::bail!("rpc params for '{method}' must be a JSON object"),
+        };
+        payload.insert("method".into(), Value::String(method.to_owned()));
+        self.connection.call("rpc", Value::Object(payload)).await
     }
 
     pub async fn subscribe(

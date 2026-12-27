@@ -200,12 +200,15 @@ impl Runtime {
         };
         let identity = self.identity.clone();
         let net_owned = network.to_owned();
-        let created = self
+        let (detail, inserted) = self
             .store
-            .call("ticket.append_created", move |s| {
-                s.append_ticket_entry(&identity, &net_owned, body)
+            .call("ticket.append_created_if_absent", move |s| {
+                s.append_ticket_created_if_absent(&identity, &net_owned, body)
             })
             .await?;
+        let Some(created) = inserted else {
+            return Ok(detail);
+        };
         self.notify_ticket_have(network, &created.entry.author, created.entry.seq)
             .await;
 
@@ -528,7 +531,7 @@ impl Runtime {
                 .first()
                 .cloned()
                 .filter(|p| p.is_dir())
-                .unwrap_or_else(std::env::temp_dir),
+                .context("no allowed workspace root configured on this Node")?,
         };
 
         let mut prompt = String::new();
@@ -561,6 +564,10 @@ impl Runtime {
         for msg in &req.messages {
             prompt.push_str(&format_chat_message(msg));
         }
+        ensure!(
+            prompt.len() <= MAX_TICKET_PROMPT_BYTES,
+            "node_chat prompt exceeds maximum size"
+        );
 
         let (_tx, rx) = watch::channel(false);
         let res = run_provider_oneshot(RunnerRequest {
@@ -800,6 +807,57 @@ mod tests {
             .await?;
         assert_eq!((log_count, ticket_count, run_count), (0, 0, 0));
         assert!(!dir.join("ticket-logs").exists());
+
+        node.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn node_chat_rejects_missing_roots_and_oversized_prompt() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vf-chat-bounds-{}", uuid::Uuid::new_v4()));
+        let mut cfg = Config::local("127.0.0.1:0".parse()?, vec![], false);
+        cfg.web_enabled = false;
+        let _id = init_test_node(&dir, &cfg)?;
+        let node = Arc::new(Runtime::open(&dir).await?);
+
+        let no_root_req = NodeChatRequest {
+            target_node: None,
+            agent: Some("codex".into()),
+            model: None,
+            cwd: None,
+            system_prompt: None,
+            include_recent_tickets: false,
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+        };
+        assert!(
+            node.run_local_stateless_chat("net-test", no_root_req)
+                .await
+                .is_err()
+        );
+
+        let ws = dir.join("workspace");
+        std::fs::create_dir_all(&ws)?;
+        let big_req = NodeChatRequest {
+            target_node: None,
+            agent: Some("codex".into()),
+            model: None,
+            cwd: Some(ws.to_string_lossy().into_owned()),
+            system_prompt: None,
+            include_recent_tickets: false,
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "x".repeat(MAX_TICKET_PROMPT_BYTES + 1),
+            }],
+        };
+        assert!(
+            node.run_local_stateless_chat("net-test", big_req)
+                .await
+                .is_err()
+        );
 
         node.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

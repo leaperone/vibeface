@@ -19,6 +19,7 @@ import { useCallback, useEffect, useState } from 'react'
 export const Route = createFileRoute('/_app/chat')({ component: AssistantChatPage })
 
 const STORAGE_KEY = 'vibeface.assistant.local.v1'
+const API_KEY_SESSION_KEY = 'vibeface.assistant.apikey.v1'
 const MODE_OPTIONS = [
   { value: 'node_agent', label: '节点 Agent（无状态）' },
   { value: 'local_api_key', label: '本地 API Key' },
@@ -35,9 +36,15 @@ function AssistantChatPage() {
   useEffect(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY)
-      if (!raw) return
-      const parsed = JSON.parse(raw) as { config?: AssistantConfig; messages?: ChatMessage[] }
-      if (parsed.config) setConfig(parsed.config)
+      const sessionKey = sessionStorage.getItem(API_KEY_SESSION_KEY) ?? ''
+      if (!raw) {
+        if (sessionKey) setConfig((prev) => ({ ...prev, apiKey: sessionKey }))
+        return
+      }
+      const parsed = JSON.parse(raw) as { config?: Omit<AssistantConfig, 'apiKey'>; messages?: ChatMessage[] }
+      if (parsed.config) {
+        setConfig({ ...DEFAULT_ASSISTANT_CONFIG, ...parsed.config, apiKey: sessionKey })
+      }
       if (Array.isArray(parsed.messages)) setMessages(parsed.messages)
     } catch {
       // Ignore corrupt local state.
@@ -46,7 +53,13 @@ function AssistantChatPage() {
 
   const persist = useCallback((nextConfig: AssistantConfig, nextMessages: ChatMessage[]) => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ config: nextConfig, messages: nextMessages }))
+      const { apiKey, ...nonSecretConfig } = nextConfig
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ config: nonSecretConfig, messages: nextMessages }))
+      if (apiKey) {
+        sessionStorage.setItem(API_KEY_SESSION_KEY, apiKey)
+      } else {
+        sessionStorage.removeItem(API_KEY_SESSION_KEY)
+      }
     } catch {
       // Ignore storage quota errors.
     }
@@ -132,7 +145,7 @@ function AssistantChatPage() {
                 }}
               />
               <Input
-                label="API Key（仅存本机）"
+                label="API Key（仅存当前会话）"
                 type="password"
                 value={config.apiKey}
                 onChange={(e) => {

@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs,
     io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
 };
@@ -70,8 +70,8 @@ pub fn append_ticket_log_line(
     if line.len() > allowed {
         return Ok(existing_len);
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    privatefs::restrict_file(&path)?;
+    let mut file = privatefs::append_or_create(&path)?;
+    let _ = privatefs::restrict_file(&path);
     file.write_all(&line)?;
     Ok(existing_len + line.len() as u64)
 }
@@ -89,14 +89,8 @@ pub fn read_ticket_log_lines(
     let cap = limit
         .unwrap_or(MAX_TICKET_LOG_READ_BYTES)
         .clamp(1, MAX_TICKET_LOG_READ_BYTES);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => {
-            ensure!(
-                privatefs::is_plain_file(&m),
-                "ticket log must be a regular file"
-            );
-            m
-        }
+    let mut file = match privatefs::open_no_follow(&path) {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(TicketLogsResponse {
                 ticket_id: ticket_id.to_owned(),
@@ -109,16 +103,27 @@ pub fn read_ticket_log_lines(
         }
         Err(err) => return Err(err.into()),
     };
+    let meta = file.metadata()?;
+    ensure!(
+        privatefs::is_plain_file(&meta),
+        "ticket log must be a regular file"
+    );
     let total_bytes = meta.len();
     let start = if tail {
         total_bytes.saturating_sub(cap as u64)
     } else {
         offset.unwrap_or(0).min(total_bytes)
     };
-    let mut file = fs::File::open(&path)?;
     file.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; cap.min((total_bytes - start) as usize)];
-    file.read_exact(&mut buf)?;
+    let mut buf = Vec::new();
+    (&mut file).take(cap as u64).read_to_end(&mut buf)?;
+    let eof_reached = start + buf.len() as u64 >= total_bytes;
+    if !tail
+        && !eof_reached
+        && let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n')
+    {
+        buf.truncate(last_nl + 1);
+    }
     let raw = String::from_utf8_lossy(&buf);
     let mut lines = Vec::new();
     let mut skip_first_partial = tail && start > 0;
@@ -172,7 +177,31 @@ fn ensure_ticket_author(
                 "ticket_finished author must match target_node"
             );
         }
-        TicketBody::TicketCancelled { .. } => {}
+        TicketBody::TicketCancelled {
+            ticket_id,
+            cancelled_by,
+            ..
+        } => {
+            let target: Option<String> = connection
+                .query_row(
+                    "SELECT target_node FROM tickets WHERE network_id=? AND ticket_id=?",
+                    params![network, ticket_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let target = target.context("ticket_cancelled references unknown ticket")?;
+            ensure!(
+                author == target,
+                "ticket_cancelled author must match target_node"
+            );
+            let view = membership_view_from(connection, network)?;
+            ensure!(
+                cancelled_by == author
+                    || view.node(cancelled_by).is_ok()
+                    || view.client(cancelled_by).is_ok(),
+                "ticket_cancelled cancelled_by is not a network member"
+            );
+        }
     }
     Ok(())
 }
@@ -299,8 +328,13 @@ fn apply_terminal(
     };
     let should_replace = if cur_state == TicketState::Open.as_str() {
         true
+    } else if cur_state == TicketState::Finished.as_str() && next_state == TicketState::Cancelled {
+        // Finished strictly dominates Cancelled; a late/backdated cancel never flips a finished ticket.
+        false
+    } else if cur_state == TicketState::Cancelled.as_str() && next_state == TicketState::Finished {
+        true
     } else {
-        // Deterministic tie-break across concurrent terminal entries: earlier (ts, author, seq) wins.
+        // Deterministic tie-break across same-state terminal entries: earlier (ts, author, seq) wins.
         let cur_key = (
             cur_ts.unwrap_or(i64::MAX),
             cur_author.as_deref().unwrap_or(""),
@@ -392,6 +426,85 @@ impl Store {
             )
             .optional()?
             .is_some())
+    }
+
+    /// Atomically appends `TicketCreated` if `(network, ticket_id)` is not yet present.
+    /// Returns `(detail, Some(verified))` only for the first caller so duplicate retries never
+    /// spawn a second execution subprocess.
+    pub fn append_ticket_created_if_absent(
+        &mut self,
+        identity: &LocalIdentity,
+        network: &str,
+        body: TicketBody,
+    ) -> Result<(TicketDetail, Option<VerifiedTicketEntry>)> {
+        let ticket_id = body.ticket_id().to_owned();
+        let author = identity.device_id()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        membership_view_from(&tx, network)?.node(&author)?;
+        if let Some(existing) = ticket_get_in(&tx, &self.data_dir, network, &ticket_id)? {
+            return Ok((existing, None));
+        }
+        ensure_ticket_author(&tx, network, &author, &body)?;
+        let head: Option<(u64, String)> = tx
+            .query_row(
+                "SELECT max_seq, head_hash FROM ticket_heads WHERE network_id=? AND author=?",
+                params![network, author],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (seq, prev) = match head {
+            Some((max_seq, head_hash)) => (
+                max_seq.checked_add(1).context("ticket seq overflow")?,
+                Some(head_hash),
+            ),
+            None => (1, None),
+        };
+        let entry = TicketEntry {
+            version: TICKET_ENTRY_VERSION,
+            network_id: network.to_owned(),
+            author: author.clone(),
+            seq,
+            prev,
+            created_at_ms: now_ms(),
+            body,
+        };
+        let signed = identity.sign_ticket_entry(entry)?;
+        let verified_entry = verify_ticket_entry(network, &signed)?;
+        let envelope = serde_json::to_string(&signed)?;
+        tx.execute(
+            "INSERT INTO ticket_log(network_id,author,seq,prev,hash,created_at_ms,kind,ticket_id,envelope)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+            params![
+                network,
+                verified_entry.author,
+                verified_entry.seq,
+                verified_entry.prev,
+                signed.hash,
+                verified_entry.created_at_ms,
+                verified_entry.body.kind(),
+                verified_entry.body.ticket_id(),
+                envelope,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO ticket_heads(network_id,author,max_seq,head_hash)
+             VALUES(?,?,?,?)
+             ON CONFLICT(network_id,author) DO UPDATE SET max_seq=excluded.max_seq, head_hash=excluded.head_hash",
+            params![network, verified_entry.author, verified_entry.seq, signed.hash],
+        )?;
+        project_ticket_entry(&tx, network, &verified_entry)?;
+        let detail = ticket_get_in(&tx, &self.data_dir, network, &ticket_id)?
+            .context("created ticket missing after insert")?;
+        tx.commit()?;
+        Ok((
+            detail,
+            Some(VerifiedTicketEntry {
+                hash: signed.hash,
+                entry: verified_entry,
+            }),
+        ))
     }
 
     /// Appends one signed entry to this Node's strictly linear ticket log and projects it.
@@ -609,54 +722,7 @@ impl Store {
     }
 
     pub fn ticket_get(&self, network: &str, ticket_id: &str) -> Result<Option<TicketDetail>> {
-        let row = self
-            .connection
-            .query_row(
-                "SELECT ticket_id, call_ref, title, prompt, target_node, dispatcher, agent,
-                        model, effort, cwd, isolation, state, outcome, result_text,
-                        failure_reason, failure_kind, cancelled_by, cancel_reason,
-                        created_at_ms, updated_at_ms, finished_at_ms
-                 FROM tickets WHERE network_id=? AND ticket_id=?",
-                params![network, ticket_id],
-                |r| {
-                    let state_raw: String = r.get(11)?;
-                    let outcome_raw: Option<String> = r.get(12)?;
-                    Ok(TicketDetail {
-                        ticket_id: r.get(0)?,
-                        call_ref: r.get(1)?,
-                        title: r.get(2)?,
-                        prompt: r.get(3)?,
-                        target_node: r.get(4)?,
-                        dispatcher: r.get(5)?,
-                        agent: r.get(6)?,
-                        model: r.get(7)?,
-                        effort: r.get(8)?,
-                        cwd: r.get(9)?,
-                        isolation: r.get(10)?,
-                        state: state_raw.parse().unwrap_or(TicketState::Open),
-                        outcome: outcome_raw.and_then(|s| s.parse().ok()),
-                        result_text: r.get(13)?,
-                        failure_reason: r.get(14)?,
-                        failure_kind: r.get(15)?,
-                        cancelled_by: r.get(16)?,
-                        cancel_reason: r.get(17)?,
-                        created_at_ms: r.get(18)?,
-                        updated_at_ms: r.get(19)?,
-                        finished_at_ms: r.get(20)?,
-                        local_log_bytes: None,
-                    })
-                },
-            )
-            .optional()?;
-        let Some(mut detail) = row else {
-            return Ok(None);
-        };
-        if let Ok(path) = ticket_log_path(&self.data_dir, &detail.ticket_id)
-            && let Ok(meta) = fs::metadata(path)
-        {
-            detail.local_log_bytes = Some(meta.len());
-        }
-        Ok(Some(detail))
+        ticket_get_in(&self.connection, &self.data_dir, network, ticket_id)
     }
 
     pub fn upsert_ticket_run(&mut self, run: &TicketRun) -> Result<()> {
@@ -726,6 +792,61 @@ impl Store {
         }
         Ok(settled)
     }
+}
+
+fn ticket_get_in(
+    connection: &Connection,
+    data_dir: &Path,
+    network: &str,
+    ticket_id: &str,
+) -> Result<Option<TicketDetail>> {
+    let row = connection
+        .query_row(
+            "SELECT ticket_id, call_ref, title, prompt, target_node, dispatcher, agent,
+                    model, effort, cwd, isolation, state, outcome, result_text,
+                    failure_reason, failure_kind, cancelled_by, cancel_reason,
+                    created_at_ms, updated_at_ms, finished_at_ms
+             FROM tickets WHERE network_id=? AND ticket_id=?",
+            params![network, ticket_id],
+            |r| {
+                let state_raw: String = r.get(11)?;
+                let outcome_raw: Option<String> = r.get(12)?;
+                Ok(TicketDetail {
+                    ticket_id: r.get(0)?,
+                    call_ref: r.get(1)?,
+                    title: r.get(2)?,
+                    prompt: r.get(3)?,
+                    target_node: r.get(4)?,
+                    dispatcher: r.get(5)?,
+                    agent: r.get(6)?,
+                    model: r.get(7)?,
+                    effort: r.get(8)?,
+                    cwd: r.get(9)?,
+                    isolation: r.get(10)?,
+                    state: state_raw.parse().unwrap_or(TicketState::Open),
+                    outcome: outcome_raw.and_then(|s| s.parse().ok()),
+                    result_text: r.get(13)?,
+                    failure_reason: r.get(14)?,
+                    failure_kind: r.get(15)?,
+                    cancelled_by: r.get(16)?,
+                    cancel_reason: r.get(17)?,
+                    created_at_ms: r.get(18)?,
+                    updated_at_ms: r.get(19)?,
+                    finished_at_ms: r.get(20)?,
+                    local_log_bytes: None,
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut detail) = row else {
+        return Ok(None);
+    };
+    if let Ok(path) = ticket_log_path(data_dir, &detail.ticket_id)
+        && let Ok(meta) = fs::metadata(path)
+    {
+        detail.local_log_bytes = Some(meta.len());
+    }
+    Ok(Some(detail))
 }
 
 #[cfg(test)]
@@ -885,6 +1006,93 @@ mod tests {
         let detail = store.ticket_get(&network_id, &tid)?.context("missing")?;
         assert_eq!(detail.state, TicketState::Finished);
         assert_eq!(detail.outcome, Some(TicketOutcome::Failed));
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_create_if_absent_and_backdated_cancel_precedence_and_log_pagination() -> Result<()>
+    {
+        let node = LocalIdentity::generate();
+        let (network_id, state) = test_network(&[&node])?;
+        let mut store = Store::open(":memory:")?;
+        store.install_trust_bundle(&network_id, &state)?;
+        let id = node.device_id()?;
+        let tid = ticket_id_for(&id, "dup-1");
+        let body = TicketBody::TicketCreated {
+            ticket_id: tid.clone(),
+            call_ref: "dup-1".into(),
+            title: "Once".into(),
+            prompt: "echo once".into(),
+            target_node: id.clone(),
+            dispatcher: id.clone(),
+            agent: "codex".into(),
+            model: None,
+            effort: None,
+            cwd: "/tmp".into(),
+            isolation: None,
+        };
+        let (_, first) = store.append_ticket_created_if_absent(&node, &network_id, body.clone())?;
+        let (_, second) = store.append_ticket_created_if_absent(&node, &network_id, body)?;
+        assert!(first.is_some());
+        assert!(second.is_none());
+
+        // Finished at ts=5000, then backdated cancel at ts=1000 must NOT flip Finished -> Cancelled.
+        store.append_ticket_entry(
+            &node,
+            &network_id,
+            TicketBody::TicketFinished {
+                ticket_id: tid.clone(),
+                outcome: TicketOutcome::Completed,
+                result_text: "done".into(),
+                failure_reason: None,
+                failure_kind: None,
+                finished_at_ms: 5000,
+            },
+        )?;
+        store.append_ticket_entry(
+            &node,
+            &network_id,
+            TicketBody::TicketCancelled {
+                ticket_id: tid.clone(),
+                cancelled_by: id.clone(),
+                reason: Some("late backdated cancel".into()),
+                cancelled_at_ms: 1000,
+            },
+        )?;
+        let detail = store.ticket_get(&network_id, &tid)?.context("missing")?;
+        assert_eq!(detail.state, TicketState::Finished);
+        assert_eq!(detail.outcome, Some(TicketOutcome::Completed));
+
+        // Pagination with small byte limit aligns on newline boundaries with zero dropped lines.
+        let dir = std::env::temp_dir().join(format!("vf-tkt-page-{}", uuid::Uuid::new_v4()));
+        privatefs::create_dir(&dir)?;
+        for i in 0..5 {
+            append_ticket_log_line(&dir, &tid, "stdout", &format!("line-{i}-payload"), &[])?;
+        }
+        let mut collected = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let page = read_ticket_log_lines(&dir, &tid, &id, Some(offset), Some(90), false)?;
+            for l in page.lines {
+                collected.push(l.text);
+            }
+            if !page.truncated {
+                break;
+            }
+            assert!(page.next_offset > offset);
+            offset = page.next_offset;
+        }
+        assert_eq!(
+            collected,
+            vec![
+                "line-0-payload",
+                "line-1-payload",
+                "line-2-payload",
+                "line-3-payload",
+                "line-4-payload",
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

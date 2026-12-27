@@ -11,8 +11,9 @@ pub struct ChatOptions {
     /// Prompt text to send to the Node agent.
     #[arg(long)]
     pub message: String,
+    /// Target Node device ID (defaults to the connected Node).
     #[arg(long)]
-    pub node: Option<String>,
+    pub target_node: Option<String>,
     #[arg(long)]
     pub agent: Option<String>,
     #[arg(long)]
@@ -31,7 +32,7 @@ pub async fn run(options: ChatOptions) -> Result<()> {
     let client = profile.client().await?;
     let reply = client
         .node_chat(NodeChatRequest {
-            target_node: options.node,
+            target_node: options.target_node,
             agent: options.agent,
             model: options.model,
             cwd: options.cwd,

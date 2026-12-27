@@ -529,7 +529,104 @@ def web_inventory(root):
     return sites, classified, errors, payload_sources
 
 
+def business_command_names(root):
+    source = (root / "apps/core/src/command.rs").read_text()
+    match = re.search(r"business_commands!\s*\{(.*?)\}", source, re.S)
+    if not match:
+        raise ValueError("business_commands! macro not found in apps/core/src/command.rs")
+    return re.findall(r'\b\w+\("([^"]+)"\)\s*=>', match.group(1))
+
+
+def source_cli_operations(root):
+    manage_source = (root / "apps/cli/src/manage.rs").read_text()
+    match = re.search(r"fn cli_capabilities\(\).*?\"operations\":\s*\[(.*?)\]", manage_source, re.S)
+    if not match:
+        raise ValueError("cli_capabilities operations not found in apps/cli/src/manage.rs")
+    ops = []
+    for entry in re.finditer(
+        r'\{\s*"method":\s*"([^"]+)",\s*"command":\s*"([^"]+)",\s*"kind":\s*"([^"]+)"\s*\}',
+        match.group(1),
+    ):
+        ops.append({"method": entry.group(1), "command": entry.group(2), "kind": entry.group(3)})
+    return ops
+
+
+ACTIVE_WEB_FILES = (
+    "packages/client/src/tickets.ts",
+    "packages/client/src/nodes.ts",
+    "packages/client/src/assistant-chat.ts",
+)
+
+
+def active_web_rpc_calls(root):
+    sites = []
+    for rel in ACTIVE_WEB_FILES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text()
+        for match in re.finditer(r"\brpc\('([^']+)'", text):
+            line = text.count("\n", 0, match.start()) + 1
+            sites.append({"method": match.group(1), "source": f"{rel}:{line}"})
+    routes_dir = root / "apps/app/src/routes"
+    if routes_dir.is_dir():
+        for path in sorted(routes_dir.rglob("*.tsx")):
+            rel = path.relative_to(root).as_posix()
+            text = path.read_text()
+            for match in re.finditer(r"\brpc\(['\"]([^'\"]+)['\"]", text):
+                line = text.count("\n", 0, match.start()) + 1
+                sites.append({"method": match.group(1), "source": f"{rel}:{line}"})
+    return sites
+
+
 def check(root, binary=None):
+    # Support legacy synthetic self-test layouts when crates/protocol/src/workspace.rs is present.
+    if (root / "crates/protocol/src/workspace.rs").is_file():
+        return _check_legacy(root, binary)
+    business = business_command_names(root)
+    source_ops = source_cli_operations(root)
+    operations = source_ops
+    errors = []
+    if binary:
+        completed = subprocess.run(
+            [str(binary), "client", "capabilities"],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        catalog = json.loads(completed.stdout)
+        if catalog.get("schema_version") != 1:
+            errors.append("capabilities: unsupported or missing schema_version")
+        operations = catalog.get("operations", [])
+        if operations != source_ops:
+            errors.append("capabilities: binary operations differ from apps/cli/src/manage.rs")
+    op_methods = {op["method"] for op in operations}
+    for name in business:
+        if name not in op_methods:
+            errors.append(f"apps/core/src/command.rs: business command '{name}' missing from CLI capabilities")
+    for op in operations:
+        cmd = op.get("command", "")
+        if not cmd or "call" in cmd.split():
+            errors.append(f"capabilities: invalid or raw Call command {op}")
+    web_calls = active_web_rpc_calls(root)
+    for call in web_calls:
+        if call["method"] not in op_methods:
+            errors.append(f"{call['source']}: Web RPC '{call['method']}' has no CLI capability mapping")
+    return {
+        "schema_version": 1,
+        "mode": "binary" if binary else "source",
+        "passed": not errors,
+        "operations": operations,
+        "web_calls": web_calls,
+        "errors": errors,
+        "limitations": [
+            "Scans business_commands! and active linear-ticket Web client RPC sites.",
+            "Does not replace process-level behavior verification.",
+        ],
+    }
+
+
+def _check_legacy(root, binary=None):
     enum_sources = {}
     for path, names in (
         ("crates/client/src/api.rs", ("ReadRequest", "Action")),

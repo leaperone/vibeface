@@ -162,6 +162,36 @@ pub fn render(
         "Provider: Stateless Node Agent (node_chat)"
     };
 
+    let tx_summary = tx.clone();
+    let footer = div()
+        .pt_2()
+        .border_t_1()
+        .border_color(palette.border)
+        .flex()
+        .flex_row()
+        .justify_between()
+        .items_center()
+        .child(div().text_xs().text_color(palette.text_muted).child(status))
+        .child(
+            div()
+                .id("assistant-ask-summary")
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(palette.surface)
+                .border_1()
+                .border_color(palette.border)
+                .text_xs()
+                .text_color(palette.foreground)
+                .on_click(move |_, _, _| {
+                    let _ = tx_summary.send(Command::SendChat(
+                        "Summarize recent tickets and their current statuses.".into(),
+                    ));
+                })
+                .child("Summarize tickets"),
+        );
+
     div()
         .flex()
         .flex_col()
@@ -169,13 +199,5 @@ pub fn render(
         .p_4()
         .child(header)
         .child(transcript)
-        .child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(palette.border)
-                .text_xs()
-                .text_color(palette.text_muted)
-                .child(status),
-        )
+        .child(footer)
 }

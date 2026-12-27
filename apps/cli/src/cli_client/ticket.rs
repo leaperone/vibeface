@@ -23,8 +23,9 @@ pub enum TicketCommand {
         prompt: String,
         #[arg(long)]
         cwd: String,
+        /// Target Node device ID (defaults to the connected Node).
         #[arg(long)]
-        node: Option<String>,
+        target_node: Option<String>,
         #[arg(long)]
         agent: Option<String>,
         #[arg(long)]
@@ -40,8 +41,9 @@ pub enum TicketCommand {
     List {
         #[arg(long)]
         state: Option<String>,
+        /// Target Node device ID (defaults to the connected Node).
         #[arg(long)]
-        node: Option<String>,
+        target_node: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
@@ -73,7 +75,7 @@ pub async fn run(options: TicketOptions) -> Result<()> {
             title,
             prompt,
             cwd,
-            node,
+            target_node,
             agent,
             model,
             effort,
@@ -85,7 +87,7 @@ pub async fn run(options: TicketOptions) -> Result<()> {
                     title,
                     prompt,
                     cwd,
-                    target_node: node,
+                    target_node,
                     agent,
                     model,
                     effort,
@@ -95,14 +97,18 @@ pub async fn run(options: TicketOptions) -> Result<()> {
                 .await?;
             profile.print(&detail)
         }
-        TicketCommand::List { state, node, limit } => {
+        TicketCommand::List {
+            state,
+            target_node,
+            limit,
+        } => {
             let parsed_state = state
                 .as_deref()
                 .map(|s| s.parse::<TicketState>())
                 .transpose()
                 .map_err(|_| anyhow::anyhow!("invalid ticket state"))?;
             let tickets = client
-                .ticket_list(parsed_state, node.as_deref(), Some(limit))
+                .ticket_list(parsed_state, target_node.as_deref(), Some(limit))
                 .await?;
             profile.print(&json!({ "tickets": tickets }))
         }

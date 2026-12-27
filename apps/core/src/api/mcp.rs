@@ -1178,9 +1178,12 @@ pub(crate) async fn handle_forwarded_mcp_request(
 
 async fn call_tool(node: &Arc<Runtime>, name: &str, args: Value) -> anyhow::Result<Value> {
     let network_id = node.membership_state().await?.genesis.network_id;
+    let self_id = node.identity.device_id()?;
     let access = Access::User {
         network_id: network_id.clone(),
         scope: UserScope::Network,
+        device_id: self_id,
+        can_manage_node: true,
     };
     match name {
         "vibeface_nodes" => node.rpc_mcp(access, "nodes", args).await,

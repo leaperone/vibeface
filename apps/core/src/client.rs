@@ -983,7 +983,7 @@ const NOT_ACTIONS: &[&str] = &[
 struct UserAction {
     method: &'static str,
     command: Option<String>,
-    conversation_id: Option<String>,
+    ticket_id: Option<String>,
     started: std::time::Instant,
 }
 
@@ -994,7 +994,7 @@ impl UserAction {
             return Some(Self {
                 method: "unknown",
                 command: None,
-                conversation_id: None,
+                ticket_id: None,
                 started,
             });
         };
@@ -1010,7 +1010,7 @@ impl UserAction {
             return Some(Self {
                 method,
                 command: None,
-                conversation_id: None,
+                ticket_id: None,
                 started,
             });
         };
@@ -1019,7 +1019,7 @@ impl UserAction {
         Some(Self {
             method,
             command: None,
-            conversation_id: field(&params["ticket_id"]),
+            ticket_id: field(&params["ticket_id"]),
             started,
         })
     }
@@ -1028,7 +1028,7 @@ impl UserAction {
         let Self {
             method,
             command,
-            conversation_id,
+            ticket_id,
             started,
         } = self;
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -1038,7 +1038,7 @@ impl UserAction {
                 event = "user.action",
                 method,
                 command = command.as_deref(),
-                conversation_id = conversation_id.as_deref(),
+                ticket_id = ticket_id.as_deref(),
                 device,
                 operator,
                 outcome = "ok",
@@ -1051,7 +1051,7 @@ impl UserAction {
                     event = "user.action",
                     method,
                     command = command.as_deref(),
-                    conversation_id = conversation_id.as_deref(),
+                    ticket_id = ticket_id.as_deref(),
                     device,
                     operator,
                     outcome = "error",
@@ -1321,9 +1321,13 @@ async fn dispatch_inner(
             let mut params = params;
             bind_client_identity(&mut params, &principal.device_id)?;
             let include_session_path = matches!(&params, Ok(BusinessCommand::Nodes(_)));
+            let can_manage_node = principal.can_manage
+                || matches!(principal.source, "local_session" | "local_operator");
             let access = Access::User {
                 network_id: principal.network_id,
                 scope: crate::runtime::UserScope::Network,
+                device_id: principal.device_id,
+                can_manage_node,
             };
             let mut result = node.rpc(access, params).await?;
             if include_session_path {
