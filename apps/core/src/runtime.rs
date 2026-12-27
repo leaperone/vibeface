@@ -866,7 +866,12 @@ impl Runtime {
             "ticket_cancel" => {
                 let ticket_id = field(&args, "ticket_id")?;
                 let reason = args["reason"].as_str().map(str::to_owned);
-                let cancelled_by = if local_cookie.is_some() {
+                let cancelled_by = if let Some(cookie) = local_cookie {
+                    let session = self.local_access.session(cookie, &self_id, &network)?;
+                    ensure!(
+                        session.device_id == caller,
+                        "local session identity changed"
+                    );
                     &self_id
                 } else {
                     &caller

@@ -855,6 +855,9 @@ impl Runtime {
             .entry(peer.to_owned())
             .or_default()
             .last_synced_at_ms = Some(now_ms());
+        if changed {
+            self.publish_reread(network);
+        }
         if let Ok((caps, _)) = self
             .peer_transport_request(
                 peer,
@@ -864,6 +867,8 @@ impl Runtime {
                 std::convert::identity,
             )
             .await
+            && caps.is_object()
+            && serde_json::to_vec(&caps).is_ok_and(|b| b.len() <= 64 * 1024)
         {
             let peer_owned = peer.to_owned();
             let _ = self
@@ -872,9 +877,6 @@ impl Runtime {
                     s.keep_peer_capabilities(&peer_owned, &caps)
                 })
                 .await;
-        }
-        if changed {
-            self.publish_reread(network);
         }
         Ok(changed)
     }

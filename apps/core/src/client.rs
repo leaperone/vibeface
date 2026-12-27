@@ -1323,7 +1323,7 @@ async fn dispatch_inner(
             let include_session_path = matches!(&params, Ok(BusinessCommand::Nodes(_)));
             let can_manage_node = principal.can_manage
                 || matches!(principal.source, "local_session" | "local_operator");
-            let local_cookie = if is_local_only(node, session).await? {
+            let local_cookie = if principal.source == "local_session" {
                 session.cookie.clone()
             } else {
                 None
