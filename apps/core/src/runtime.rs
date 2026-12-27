@@ -270,9 +270,20 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 
 pub(crate) fn node_display_names(bundle: &NetworkState) -> BTreeMap<String, String> {
     let mut names = BTreeMap::new();
-    for member in bundle.genesis.members() {
-        if member.kind == IdentityKind::Node {
-            names.insert(member.device_id.clone(), member.name.clone());
+    match bundle.project() {
+        Ok(view) => {
+            for member in view.members {
+                if member.kind == IdentityKind::Node {
+                    names.insert(member.device_id, member.name);
+                }
+            }
+        }
+        Err(_) => {
+            for member in bundle.genesis.members() {
+                if member.kind == IdentityKind::Node {
+                    names.insert(member.device_id.clone(), member.name.clone());
+                }
+            }
         }
     }
     names
@@ -855,8 +866,13 @@ impl Runtime {
             "ticket_cancel" => {
                 let ticket_id = field(&args, "ticket_id")?;
                 let reason = args["reason"].as_str().map(str::to_owned);
+                let cancelled_by = if local_cookie.is_some() {
+                    &self_id
+                } else {
+                    &caller
+                };
                 let detail = self
-                    .ticket_cancel(&network, &caller, ticket_id, reason)
+                    .ticket_cancel(&network, cancelled_by, ticket_id, reason)
                     .await?;
                 Ok(serde_json::to_value(detail)?)
             }
@@ -1112,6 +1128,38 @@ mod rpc_auth_tests {
 
         node.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn active_member_nodes_includes_post_genesis_granted_node_and_excludes_revoked() -> Result<()> {
+        let genesis_node = LocalIdentity::generate();
+        let granted_node = LocalIdentity::generate();
+        let mut state = genesis_node.sign_network_fixture(1, vec![genesis_node.device_id()?])?;
+        let admin = genesis_node.fixture_admin();
+        let view = state.project()?;
+        let new_member = crate::identity::Member::node(&granted_node, "t3os-1")?;
+        state.append(crate::identity::GovernanceEvent::grant(
+            &admin, &view, new_member,
+        )?)?;
+
+        let granted_id = granted_node.device_id()?;
+        let names = node_display_names(&state);
+        assert_eq!(names.get(&granted_id).map(String::as_str), Some("t3os-1"));
+        let active = active_member_nodes(&state)?;
+        assert!(
+            active
+                .iter()
+                .any(|(id, name)| id == &granted_id && name == "t3os-1")
+        );
+
+        let view2 = state.project()?;
+        let rev = crate::identity::Revocation::new(&granted_id, None)?;
+        state.append(crate::identity::GovernanceEvent::revoke(
+            &admin, &view2, rev,
+        )?)?;
+        let active_after = active_member_nodes(&state)?;
+        assert!(!active_after.iter().any(|(id, _)| id == &granted_id));
         Ok(())
     }
 }

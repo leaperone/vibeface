@@ -1323,12 +1323,17 @@ async fn dispatch_inner(
             let include_session_path = matches!(&params, Ok(BusinessCommand::Nodes(_)));
             let can_manage_node = principal.can_manage
                 || matches!(principal.source, "local_session" | "local_operator");
+            let local_cookie = if is_local_only(node, session).await? {
+                session.cookie.clone()
+            } else {
+                None
+            };
             let access = Access::User {
                 network_id: principal.network_id,
                 scope: crate::runtime::UserScope::Network,
                 device_id: principal.device_id,
                 can_manage_node,
-                local_cookie: session.cookie.clone(),
+                local_cookie,
             };
             let mut result = node.rpc(access, params).await?;
             if include_session_path {
