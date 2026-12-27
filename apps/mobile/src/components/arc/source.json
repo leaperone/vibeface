@@ -37,11 +37,6 @@
       "tabs",
       "sidebar"
     ],
-    "chat.tsx": [
-      "ai-chat",
-      "ai-composer",
-      "chat-thread"
-    ],
     "selection.tsx": [
       "radio-group",
       "checkbox"

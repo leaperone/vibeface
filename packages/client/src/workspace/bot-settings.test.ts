@@ -7,7 +7,6 @@ import type { BotChangeRecord, MemoryMetadata } from "./types.ts"
 import type { OutboxItem, OutboxStore } from "../lib/outbox.ts"
 import { requestKey } from "../lib/secure.ts"
 import { DATA_EPOCH, canRememberMessage, memoryBase, memoryController, memoryResultLabel, memorySaved, parseMemoryControlResult, parseMemoryStateResult } from "./memory.ts"
-import { feedbackComposerCopy, feedbackDraftKeptError, feedbackMessage, feedbackSavedStatus, validFeedbackSource, type FeedbackSource } from './feedback.ts'
 import type { TranscriptMessage } from '../chat/types.ts'
 
 const at = (day: number, hour: number, minute = 0) => new Date(2026, 9, day, hour, minute).getTime()
@@ -21,33 +20,6 @@ test('explicit preferences require this authenticated author and exclude quoted 
   }
   assert.equal(canRememberMessage(message, undefined, 'bot'), false)
   assert.equal(canRememberMessage(message, 'client', 'another-bot'), false)
-})
-
-test('feedback quotes an immutable task revision or scoped attachment without a restart request', () => {
-  const result: FeedbackSource = { kind: 'task_result', scope_id: 'workspace', task_id: 'task', revision: 2, event_hash: 'a'.repeat(64) }
-  const message = feedbackMessage(result, 'bot-chat', '请讨论结果中的措辞')
-  assert.match(message, /第 2 版/)
-  assert.match(message, /引用范围 workspace/)
-  assert.match(message, /不继续或重新执行原任务/)
-  assert.match(message, new RegExp(result.event_hash))
-  const original = feedbackMessage({ kind: 'attachment', scope_id: 'chat', hash: 'b'.repeat(64), name: 'report.txt', size: 4 }, 'chat', '第一段需要说明')
-  const updated = feedbackMessage({ kind: 'attachment', scope_id: 'chat', hash: 'c'.repeat(64), name: 'report.txt', size: 4 }, 'chat', '第一段需要说明')
-  assert.notEqual(original, updated)
-  assert.equal(validFeedbackSource({ ...result, revision: 0 }), false)
-  assert.throws(() => feedbackMessage(result, 'chat', ' '))
-  assert.equal(feedbackDraftKeptError, '反馈尚未保存，草稿已保留。')
-  assert.equal(feedbackSavedStatus('助手', 'm1'), '反馈已保存在 助手 的主聊天，送达状态请查看原消息。')
-  assert.equal(feedbackSavedStatus('助手', null), '反馈已保存，但未取得消息位置；请打开 助手 的主聊天查看是否送达。')
-  assert.equal(feedbackComposerCopy.saving, '正在保存反馈…')
-  assert.equal(feedbackComposerCopy.send, '发送反馈到主聊天')
-  assert.equal(feedbackComposerCopy.cancel, '取消反馈')
-  assert.equal(feedbackComposerCopy.viewReference, '查看引用版本')
-  assert.equal(feedbackComposerCopy.start, '针对这个结果补充')
-  assert.equal(feedbackComposerCopy.heading('这个工作结果', '助手'), '针对这个工作结果反馈给 助手')
-  assert.equal(feedbackComposerCopy.viewMessage, '查看反馈消息')
-  assert.equal(feedbackComposerCopy.openMainChat, '打开主聊天')
-  assert.equal(feedbackComposerCopy.returnToTask, '返回原任务')
-  assert.equal(feedbackComposerCopy.field, '成果反馈')
 })
 
 test("unknown running providers still show effort-only Bot preferences without duplicates", () => {

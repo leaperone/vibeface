@@ -1,54 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { availability, canSetProviderEnvironment, parseNodeSettings, probeIssueText, summaryReadiness, type JoinRequest, type ProviderStatus } from '../lib/node.ts'
-import { inboxItems, waitingItems, type InboxSource } from './inbox.ts'
-import { questionInboxKey } from './questions.ts'
+import { openJoins } from './inbox.ts'
 import { chatTaskState, deviceForm, deviceOnline, entryLabel, externalSessionLabels, externalSessionStatus, fixOnDevice, formName, parseSummarySteps, promptSummary, schedulerStatus, shownState, staleTaskLabel, summaryStepLabels, taskLabel, taskStale } from './labels.ts'
-import { isMainNotification, type BotRecord, type NodeInfo, type NotificationRecord, type PendingMessage, type Question, type ResolvedModel, type WorkCard, type WorkRecord, type WorkspaceTask } from './types.ts'
+import { isMainNotification, type NodeInfo, type WorkCard, type WorkRecord } from './types.ts'
 import { parseNotifications } from './model.ts'
 
-const question = (id: string, closed = false): Question => ({
-  question_id: id, conversation_id: 'c', bot: { bot_id: 'b', name: '助手' }, severity: 'attention', text: id, choices: [], about: { node: 'node', agent: 'codex', session_id: 's', cwd: '/w', summary: '' },
-  author: 'node', created_at_ms: 1, answer: null, closed: closed ? 'request_lost' : null,
-})
 const join = (status: JoinRequest['status']): JoinRequest => ({
   join_id: status, status, network_id: 'n', invite_id: 'i', device_id: 'phone', kind: 'client', name: '我的手机', commit: 'c',
   admin_id: null, admin_nonce: null, joiner_nonce: null, reason: null, expires_at_ms: 1,
 })
 const unready: NodeInfo = { device_id: 'mac', name: 'Mac', local: true, online: true, revoked: false, capabilities: { manager: 'codex', manager_state: 'needs_setup', relay: false, roots: [] } }
-const botRecord: BotRecord = { bot_id: 'b', conversation_id: 'c', name: '助手', instructions: '', models: {}, skills: null, avatar: null, avatar_version: null, event_hash: 'h', last_message: null, busy: null }
 
-const source = (manage: boolean, answered: Record<string, string> = {}): InboxSource => ({
-  device: { ready: { principal: { network_id: 'n', device_id: 'me', epoch: 1, source: 'membership', can_manage: manage }, entry: { device_id: 'mac' } }, joins: [join('pending'), join('joined')], pendingRecovery: null, rotateHint: false },
-  workspace: {
-    writeState: { state: 'writable', conflicts: [] }, questions: [question('open'), question('closed', true)], answered, openWorks: [], nodes: [unready], data: null,
-    pendingMessages: [], notifications: [], ignoredNotifications: new Set(), bots: [], workspaceState: null,
-  },
-})
-
-test('task conversations waiting on the person wait in 待处理 under their bot; the rest do not', () => {
-  const state = source(false)
-  state.workspace.bots = [botRecord]
-  const states = ['running', 'waiting_user', 'update_pending', 'stop_pending', 'needs_reconciliation', 'completed', 'deferred'] as const
-  state.workspace.workspaceState = { tasks: states.map((state) => ({ task_id: state, owner_bot: 'b', title: state, state, updated_at_ms: 0 }) as unknown as WorkspaceTask) }
-  const tasks = inboxItems(state).filter((item) => item.kind === 'task')
-  assert.deepEqual(tasks.map((item) => [item.key, item.meta]), [['task:waiting_user', '助手'], ['task:needs_reconciliation', '助手']])
-  assert.equal(waitingItems(inboxItems(state)).length - waitingItems(inboxItems({ ...state, workspace: { ...state.workspace, workspaceState: null } })).length, 2)
-})
-
-test('unknown inputs keep separate Inbox IDs and their original Task and Channel targets', () => {
-  const state = source(false)
-  const pending = (message_id: string, target: PendingMessage['target'], delivery: PendingMessage['delivery']): PendingMessage => ({ message_id, conversation_id: 'c', target, delivery, text: message_id, report_results: true, intent: 'continue', sequence: 1, created_at_ms: 1 })
-  state.workspace.pendingMessages = [pending('task-input', { kind: 'task', task_id: 'task' }, 'unknown'), pending('saved-main', { kind: 'bot_main', bot_id: 'b' }, 'saved'), pending('channel-input', { kind: 'channel_task', channel_id: 'channel', task_id: 'other', bot_id: 'b' }, 'unknown')]
-  const items = inboxItems(state).flatMap((item) => item.kind === 'undelivered' ? [item] : [])
-  assert.deepEqual(items.map((item) => item.key), ['undelivered:task-input', 'undelivered:channel-input'])
-  assert.deepEqual(items.map((item) => item.message.target), [{ kind: 'task', task_id: 'task' }, { kind: 'channel_task', channel_id: 'channel', task_id: 'other', bot_id: 'b' }])
-  assert.equal(waitingItems(items).length, 2)
-  const refused = pending('refused-main', { kind: 'bot_main', bot_id: 'b' }, 'accepted')
-  refused.receipt = { message_id: refused.message_id, target: refused.target, stage: 'refused', actual_turn_id: null, reason: '认证尚未就绪', retry_safe: true, control_event: 'a'.repeat(64) }
-  state.workspace.pendingMessages = [refused]
-  const refusedItems = inboxItems(state).flatMap((item) => item.kind === 'undelivered' ? [item] : [])
-  assert.deepEqual(refusedItems.map((item) => [item.key, item.title, item.message.receipt?.control_event]), [['undelivered:refused-main', '输入被拒绝', 'a'.repeat(64)]])
+test('only a manager sees pending and confirming join requests', () => {
+  const joins = [join('pending'), join('confirming'), join('joined')]
+  assert.deepEqual(openJoins({ ready: { principal: { can_manage: true } }, joins }).map((item) => item.status), ['pending', 'confirming'])
+  assert.deepEqual(openJoins({ ready: { principal: { can_manage: false } }, joins }), [])
+  assert.deepEqual(openJoins({ ready: null, joins }), [])
 })
 
 test('Main acknowledgements require an exact BotMain notification target', () => {
@@ -57,74 +25,6 @@ test('Main acknowledgements require an exact BotMain notification target', () =>
   assert.deepEqual(notes.map((item) => isMainNotification(item, 'b')), [true, false, false, false])
   assert.equal(isMainNotification(notes[0], undefined), false)
   assert.deepEqual(notes[2].target, { kind: 'task', task_id: 'task' })
-})
-
-test('待处理 counts the same items wherever it shows: open questions, joins to approve and a bot device to set up', () => {
-  const items = inboxItems(source(true))
-  assert.deepEqual(items.map((item) => item.kind), ['question', 'join', 'setup'])
-  assert.equal(waitingItems(items).length, 3)
-  assert.equal(waitingItems(inboxItems(source(true, { open: 'ok' }))).length, 2, 'a question this device just answered no longer counts')
-  assert.deepEqual(inboxItems(source(false)).map((item) => item.kind), ['question'], 'only a manager is asked to approve or set up')
-  const starting = source(true)
-  starting.workspace.nodes = [{ ...unready, capabilities: { ...unready.capabilities!, manager_state: 'starting' } }]
-  assert.deepEqual(inboxItems(starting).map((item) => item.kind), ['question', 'join'], 'a bot still starting is not a device to set up')
-  starting.workspace.nodes.push({ ...unready, device_id: 'pc', local: false })
-  assert.deepEqual(inboxItems(starting).find((item) => item.kind === 'setup'), { key: 'setup', kind: 'setup', device: 'pc', title: '运行 Bot 的设备需设置' }, 'one device starting does not hide another that needs setup')
-  const unverified = source(true)
-  unverified.workspace.nodes = [{ ...unready, capabilities: { ...unready.capabilities!, manager_state: 'unverified' } }]
-  assert.equal(inboxItems(unverified).some((item) => item.kind === 'setup'), false, 'unverified login does not require setup')
-})
-
-test('a synced list receipt hides only its ordinary question and leaves approvals and new questions visible', () => {
-  const state = source(false)
-  const held = question('held')
-  held.about = { ...held.about, request_id: 'request' }
-  held.attention = { kind: 'approval', device_id: 'node' }
-  state.workspace.questions = [question('old'), held, question('new')]
-  state.workspace.questions[2].created_at_ms = 2
-  state.workspace.dismissedQuestions = new Set([questionInboxKey('c', 'old')])
-  assert.deepEqual(inboxItems(state).filter((item) => item.kind === 'question').map((item) => item.question.question_id), ['new', 'held'])
-})
-
-test('a different pending recovery gets a fresh confirmation card', () => {
-  const current = source(true)
-  const recovery = { checkpoint: 'first', effective_at_ms: 1, members: [] }
-  current.device.pendingRecovery = recovery
-  const first = inboxItems(current).find((item) => item.kind === 'recovery')
-  assert.ok(first)
-  current.device.pendingRecovery = { ...recovery, effective_at_ms: 2 }
-  assert.equal(inboxItems(current).find((item) => item.kind === 'recovery')?.key, first.key)
-  current.device.pendingRecovery = { ...recovery, checkpoint: 'replacement' }
-  const replacement = inboxItems(current).find((item) => item.kind === 'recovery')
-  assert.ok(replacement)
-  assert.notEqual(replacement.key, first.key)
-  current.device.pendingRecovery = null
-  assert.equal(inboxItems(current).some((item) => item.kind === 'recovery'), false)
-})
-
-test('a failed task waits in 待处理 under its bot until something follows it up, naming its device', () => {
-  const failed = source(false)
-  const work = {
-    dispatcher: 'gateway', call_ref: 'dispatch',
-    continues: null, parent: null,
-    thread: null, phase: null, dispatched_at_ms: 0, finished_at_ms: null,
-    work_id: 'w1', conversation_id: 'c', trigger: '', target_node: 'mac', cwd: '/w', title: '跑测试', prompt: '', state: 'finished', summary: '', outcome: 'failed', result_text: '', failure_reason: 'timed out' } as const
-  failed.workspace.openWorks = [
-    { ...work, resolved: { provider: 'codex', model: null } satisfies ResolvedModel },
-    { ...work, work_id: 'w2', outcome: null, state: 'running', resolved: { provider: 'codex', model: null } satisfies ResolvedModel },
-    { ...work, work_id: 'w3', title: '', outcome: null, state: 'dispatch_rejected' },
-  ]
-  failed.workspace.bots = [botRecord]
-  assert.deepEqual(inboxItems(failed).filter((item) => item.kind === 'failed').map((item) => [item.key, item.title, item.meta]), [['failed:w1', '跑测试', 'Mac'], ['failed:w3', '任务没有完成', 'Mac']], 'a refused dispatch waits like a failure')
-})
-
-test('a session handoff reminder points at its Bot and keeps its text', () => {
-  const handoff = source(true)
-  handoff.workspace.bots = [botRecord]
-  handoff.workspace.notifications = [{ notification_id: 'n-session', kind: 'session_attributed', text: 'tests fail', conversation_id: 'c' }]
-  const item = inboxItems(handoff).find((entry) => entry.kind === 'session')
-  assert.equal(item?.kind, 'session')
-  if (item?.kind === 'session') assert.deepEqual([item.bot.bot_id, item.notification.text], ['b', 'tests fail'])
 })
 
 test('a phone asking to join reads as a phone, and only a node has an online state', () => {
@@ -306,16 +206,4 @@ test('losing the entry makes active tasks stale without claiming every target is
   assert.equal(externalSessionLabels[externalSessionStatus({ node: 'mac' }, [{ ...unready, revoked: true }])], '设备已撤权')
   assert.equal(externalSessionStatus({ node: 'mac' }, [{ ...unready, online: false }]), 'offline')
   assert.equal(externalSessionStatus({ node: 'other' }, [unready]), 'unknown')
-})
-
-test('manager attention keeps its notification identity and can be hidden locally', () => {
-  const attention = source(true)
-  const note = { notification_id: 'n1', kind: 'manager_attention', text: '看看进展', conversation_id: 'c' } satisfies NotificationRecord
-  attention.workspace.bots = [botRecord]
-  attention.workspace.notifications = [note]
-  const item = inboxItems(attention).find((candidate) => candidate.kind === 'attention')
-  assert.equal(item?.kind, 'attention')
-  if (item?.kind === 'attention') assert.equal(item.notification.notification_id, 'n1')
-  attention.workspace.ignoredNotifications = new Set(['n1'])
-  assert.equal(inboxItems(attention).some((candidate) => candidate.kind === 'attention'), false)
 })

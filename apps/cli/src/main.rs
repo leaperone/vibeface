@@ -79,7 +79,7 @@ enum Action {
     Call(manage::Call),
     /// Change one config.json value after init.
     Config(manage::ConfigOptions),
-    /// Show or change this Node's project roots, bot and write state.
+    /// Show or change this Node's project roots and provider settings.
     Node(manage::NodeOptions),
     /// Configure and check the AI providers on this Node.
     Provider(manage::ProviderOptions),
