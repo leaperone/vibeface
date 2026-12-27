@@ -169,6 +169,15 @@ def check_entry(app, source):
             require(f'scripts/release.py component {app}' in block
                     and "ref: '${{ needs.identity.outputs.source_sha }}'" in block,
                     'static producer must build only its own validated source')
+        if producer in ('native-macos', 'compose-macos', 'desktop-macos', 'ios'):
+            hosted = 'macos-26' if producer == 'ios' else 'macos-15'
+            require("endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.') && '"
+                    + hosted + "'" in block,
+                    producer + ' must keep automatic Hourly releases on GitHub Hosted ' + hosted)
+        if producer in ('native-macos', 'desktop-macos', 'ios'):
+            require("local_macos_url: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && inputs.local_macos_url || '' }}" in block
+                    and "local_macos_sha256: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && inputs.local_macos_sha256 || '' }}" in block,
+                    producer + ' must gate local_macos_url/sha256 to manual local-upload dispatches')
     inventory = composed or producers
     collect = workflow['collect']
     require(needs(collect) == {'identity', *inventory} and not guard(collect)
@@ -283,6 +292,12 @@ def check_helpers(helpers):
             and 'scripts/release.py verify-local' in publish
             and publish.index('scripts/release.py verify-local') < publish.index('uses: actions/attest@')
             < publish.index('scripts/release.py publish '), 'require provenance before publication')
+    for name in ('release-native.yml', 'release-desktop.yml', 'release-ios.yml'):
+        text = helpers[name]
+        require('scripts/ingest-local-macos.py' in text
+                and '--url "$LOCAL_MACOS_URL"' in text
+                and '--sha256 "$LOCAL_MACOS_SHA256"' in text,
+                name + ' must verify local macOS bundles via ingest-local-macos.py with url and sha256')
     compose = helpers['release-compose.yml']
     for app in ('core', 'app'):
         require(f'dependency --app cli --dependency {app} --target "$TARGET"' in compose,
@@ -556,10 +571,20 @@ def self_test(entries, helpers, hourly, daily, deployment, deployment_entries):
         ('npm-publish.yml', '--app cli', '--app app'),
         ('npm-publish.yml', 'id-token: write', 'id-token: none'),
         ('npm-publish.yml', 'run-id: ${{ steps.artifact.outputs.run_id }}', 'run-id: 123'),
+        ('release-native.yml', 'scripts/ingest-local-macos.py', 'scripts/skip-ingest.py'),
+        ('release-desktop.yml', '--sha256 "$LOCAL_MACOS_SHA256"', '--sha256 ""'),
+        ('release-ios.yml', '--url "$LOCAL_MACOS_URL"', '--url ""'),
     ):
         candidate = helpers[filename].replace(before, after, 1)
         require(candidate != helpers[filename], 'helper mutation did not reach ' + filename)
         rejects(lambda: check_helpers(helpers | {filename: candidate}))
+    for app, hosted in (('core', 'macos-15'), ('cli', 'macos-15'), ('desktop', 'macos-15'), ('mobile', 'macos-26')):
+        candidate = entries[app].replace(f"&& '{hosted}'", "&& 'local-macos'", 1)
+        require(candidate != entries[app], 'automatic Hourly runner mutation did not reach ' + app)
+        rejects(lambda candidate=candidate, app=app: check_entry(app, candidate))
+        candidate = entries[app].replace("inputs.macos_mode == 'local-upload' && inputs.local_macos_url", 'true', 1)
+        require(candidate != entries[app], 'local-upload guard mutation did not reach ' + app)
+        rejects(lambda candidate=candidate, app=app: check_entry(app, candidate))
     for before, after in (
         ("cron: '17 * * * *'", "cron: '17 5 * * *'"),
         ("github.event.workflow_run.conclusion == 'success'", "github.event.workflow_run.conclusion != 'failure'"),

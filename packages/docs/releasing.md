@@ -99,6 +99,22 @@ Android 公开发布要求配置受控发布密钥库、密码、别名、密钥
 
 macOS Core 和 CLI 各自签名、公证，Desktop 保留其已封存依赖的签名，不再重签依赖。仓库需要现有 `MACOS_CERTIFICATE_P12_BASE64`、`MACOS_CERTIFICATE_PASSWORD`、`APPLE_API_KEY_P8_BASE64`、`APPLE_API_KEY_ID` 和 `APPLE_API_ISSUER_ID`。Windows 使用现有 `WINDOWS_CERTIFICATE_PFX_BASE64` 和相关校验配置；不会购买证书或修改系统信任设置。
 
+### 手动触发时的 macOS 构建后端
+
+自动 Hourly 发布（`[bot]` 触发且版本包含 `-hourly.`）始终固定在 GitHub Hosted runner（Core/CLI/Desktop 为 `macos-15`，iOS 为 `macos-26`）。手动 `workflow_dispatch` 触发 `release-core.yml`、`release.yml`、`release-desktop-app.yml` 或 `release-mobile.yml` 时，可通过 `macos_mode` 选择 macOS 构建方式：
+
+- `hayabuild`（手动默认）：使用 `hayabuild-macos` runner。
+- `github`：使用 GitHub Hosted `macos-15`（iOS 为 `macos-26`）。
+- `local-runner`：使用标注为 `local-macos` 的自托管本机 Mac runner。
+- `local-upload`：先在 Apple Silicon Mac 上运行 `scripts/release-macos-local.py` 生成并上传确定性归档到 HTTPS 地址，再在派发时传入 `local_macos_url` 和 `local_macos_sha256`。CI 在 `ubuntu-24.04` 上通过 `scripts/ingest-local-macos.py` 校验公网 HTTPS、流式核对精确 SHA-256、安全解包并复核来源与依赖收据，随后照常进入 `collect`、`verify-local`、`actions/attest` 和 `publish`。
+
+```sh
+python3 -B scripts/release-macos-local.py --app cli --tag 'cli-v<version>' --sign \
+  --upload-put-url '<https-put-url>' --public-url '<https-get-url>' --dispatch
+```
+
+未传 `--publish` 时默认只做构建校验（`publish=false`）；`--sign` 可配合本机 Keychain 的 Developer ID 身份与可选 `--notary-profile` 或 App Store Connect notary API key 参数使用。
+
 iOS 设备归档与实际可分发的 App 区分记录。缺少分发证书与描述文件时，Hourly 的 unsigned archive 不可直接安装。App Store Connect IPA 的构建成功不代表 TestFlight 已接收，也不代表商店已审核；上传、处理与测试组分配按[移动端分发说明](ios.md)单独完成。
 
 ## 源码构建

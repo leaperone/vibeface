@@ -28,6 +28,8 @@ CHECKS = (
     ("scripts/run-delivery-live.py", "--self-test"),
     ("scripts/hourly.py", "--self-test"),
     ("scripts/release.py", "self-test"),
+    ("scripts/ingest-local-macos.py", "--self-test"),
+    ("scripts/release-macos-local.py", "--self-test"),
     ("scripts/tests/release/test_component_identity.py",),
     *PARALLEL_RELEASE_CHECKS,
     ("scripts/tests/release/test_source.py",),

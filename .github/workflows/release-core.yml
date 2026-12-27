@@ -7,6 +7,19 @@ on:
     inputs:
       tag: {description: Exact application tag, type: string, default: ''}
       publish: {description: Publish this exact tag, type: boolean, default: false}
+      macos_mode:
+        description: macOS build backend for manual runs (automatic Hourly always uses GitHub Hosted runners)
+        type: choice
+        default: hayabuild
+        options: [hayabuild, github, local-runner, local-upload]
+      local_macos_url:
+        description: HTTPS URL of the local macOS bundle when macos_mode is local-upload
+        type: string
+        default: ''
+      local_macos_sha256:
+        description: Exact 64-hex SHA-256 of the local macOS bundle when macos_mode is local-upload
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -44,8 +57,10 @@ jobs:
     with:
       app: core
       source_sha: ${{ needs.identity.outputs.source_sha }}
-      runner: ${{ endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.') && 'macos-15' || 'hayabuild-macos' }}
+      runner: ${{ endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.') && 'macos-15' || (inputs.macos_mode == 'github' && 'macos-15' || (inputs.macos_mode == 'local-runner' && 'local-macos' || (inputs.macos_mode == 'local-upload' && 'ubuntu-24.04' || 'hayabuild-macos'))) }}
       target: aarch64-apple-darwin
+      local_macos_url: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && inputs.local_macos_url || '' }}
+      local_macos_sha256: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && inputs.local_macos_sha256 || '' }}
     secrets: inherit
   native-linux-x64:
     name: Build core / linux-x64

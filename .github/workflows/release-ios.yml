@@ -10,6 +10,9 @@ on:
         required: false
         default: app-store-connect
         description: app-store-connect for TestFlight or ad-hoc for devices registered in the profile
+      runner: {type: string, required: false, default: ''}
+      local_macos_url: {type: string, required: false, default: ''}
+      local_macos_sha256: {type: string, required: false, default: ''}
     secrets:
       IOS_CERTIFICATE_P12_BASE64: {required: false}
       IOS_CERTIFICATE_PASSWORD: {required: false}
@@ -25,7 +28,7 @@ permissions:
 jobs:
   build:
     name: Build iOS device archive
-    runs-on: ${{ endsWith(github.triggering_actor, '[bot]') && contains(inputs.version, '-hourly.') && 'macos-26' || 'hayabuild-macos' }}
+    runs-on: ${{ inputs.runner != '' && inputs.runner || (endsWith(github.triggering_actor, '[bot]') && contains(inputs.version, '-hourly.') && 'macos-26' || 'hayabuild-macos') }}
     timeout-minutes: 90
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -33,31 +36,37 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.source_sha }}', persist-credentials: false}
       - uses: ./.github/actions/hayabuild-cargo-cache
+        if: inputs.local_macos_url == ''
         id: mac-cache
         with: {name: ios}
       - uses: ./.github/actions/setup-rust
+        if: inputs.local_macos_url == ''
         with: {targets: 'aarch64-apple-ios,aarch64-apple-ios-sim'}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: steps.mac-cache.outputs.enabled != 'true'
+        if: inputs.local_macos_url == '' && steps.mac-cache.outputs.enabled != 'true'
         with:
           shared-key: mobile-ios
           save-if: 'false'
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
-        if: steps.mac-cache.outputs.enabled != 'true'
+        if: inputs.local_macos_url == '' && steps.mac-cache.outputs.enabled != 'true'
         with:
           key: ios-pods-v1-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'apps/mobile/package.json') }}
           path: ~/Library/Caches/CocoaPods/Pods
       - uses: ./.github/actions/setup-js
+        if: inputs.local_macos_url == ''
         with: {pnpm: 'true'}
       - name: Verify requested release identity
+        if: inputs.local_macos_url == ''
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(python3 -c 'import json; print(json.load(open("apps/mobile/app.json"))["expo"]["extra"]["releaseVersion"])')" = "$RELEASE_VERSION"
-      - run: pnpm install --frozen-lockfile
+      - if: inputs.local_macos_url == ''
+        run: pnpm install --frozen-lockfile
       - name: Build generic iOS device archive
+        if: inputs.local_macos_url == ''
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_VERSION: ${{ inputs.version }}
@@ -68,6 +77,7 @@ jobs:
           IOS_SHARE_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_SHARE_PROVISIONING_PROFILE_BASE64 }}
         run: scripts/build-ios.sh "$RELEASE_VERSION" "$SOURCE_SHA"
       - name: Package and verify archive provenance
+        if: inputs.local_macos_url == ''
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_VERSION: ${{ inputs.version }}
@@ -112,6 +122,16 @@ jobs:
               --output ".artifacts/ios/$ipa_name.provenance.json"
           fi
           python3 -B scripts/release.py manifest mobile .artifacts/ios
+      - name: Ingest and verify local macOS iOS bundle
+        if: inputs.local_macos_url != ''
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          LOCAL_MACOS_URL: ${{ inputs.local_macos_url }}
+          LOCAL_MACOS_SHA256: ${{ inputs.local_macos_sha256 }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 -B scripts/ingest-local-macos.py --app mobile --url "$LOCAL_MACOS_URL" --sha256 "$LOCAL_MACOS_SHA256" --source-sha "$SOURCE_SHA" --version "$RELEASE_VERSION" --output .artifacts/ios
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: upload
         with:
