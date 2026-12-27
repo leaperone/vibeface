@@ -184,11 +184,8 @@ pub(super) async fn oauth_register(
     Json(req): Json<RegisterRequest>,
 ) -> Response {
     let registered = if app.node.config.forwarding.any {
-        app.node.mcp_auth.register_pending_oauth_client(
-            &req.client_name,
-            req.redirect_uris,
-            now_ms(),
-        )
+        app.node
+            .register_stateless_oauth_client(&req.client_name, req.redirect_uris)
     } else {
         app.node
             .register_oauth_client(&req.client_name, req.redirect_uris)
@@ -244,9 +241,7 @@ fn validate_authorize_params(
     }
     validate_redirect_uri(redirect_uri).map_err(ApiError::bad)?;
     let client = if app.node.config.forwarding.any {
-        app.node
-            .mcp_auth
-            .find_pending_oauth_client(client_id, now_ms())
+        app.node.verify_stateless_oauth_client(client_id)
     } else {
         app.node
             .find_oauth_client(client_id)
@@ -2205,15 +2200,77 @@ mod tests {
             .await;
         });
 
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+
+        // DCR on gateway returns a stateless HMAC-signed vfms_ client_id (no disk state).
+        let redirect_uri = "https://grok.example.com/oauth/cb";
+        let reg_res = client
+            .post(format!("{g_origin}/oauth/register"))
+            .header(header::HOST, "vibeface.dev")
+            .header(header::ORIGIN, "https://vibeface.dev")
+            .json(&json!({"client_name":"Grok Bot","redirect_uris":[redirect_uri]}))
+            .send()
+            .await?;
+        assert_eq!(reg_res.status(), StatusCode::CREATED);
+        let reg: Value = reg_res.json().await?;
+        let client_id = reg["client_id"].as_str().unwrap().to_owned();
+        assert!(
+            client_id.starts_with("vfms_"),
+            "expected vfms_ prefix: {client_id}"
+        );
+        assert!(
+            !g_dir
+                .join(crate::runtime::mcp_auth::MCP_OAUTH_CLIENTS_FILE)
+                .exists()
+        );
+
+        // Tampered vfms_ client_id is rejected before showing consent.
+        let (verifier, challenge) = pkce_pair();
+        let tampered = format!("{client_id}x");
+        let tampered_get = client
+            .get(format!("{g_origin}/oauth/authorize"))
+            .header(header::HOST, "vibeface.dev")
+            .query(&[
+                ("client_id", tampered.as_str()),
+                ("redirect_uri", redirect_uri),
+                ("response_type", "code"),
+                ("code_challenge", challenge.as_str()),
+                ("code_challenge_method", "S256"),
+            ])
+            .send()
+            .await?;
+        assert_eq!(tampered_get.status(), StatusCode::BAD_REQUEST);
+
+        // Simulate a public gateway restart: previously issued vfms_ client_id must still work.
+        g_server.abort();
+        gateway.shutdown().await;
+        let gateway = Arc::new(Runtime::open(&g_dir).await?);
+        let g_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let g_addr = g_listener.local_addr()?;
+        let g_origin = format!("http://{g_addr}");
+        let g_router = browser_router(
+            gateway.clone(),
+            vec![
+                Site::parse(&g_origin)?,
+                Site::parse("https://vibeface.dev")?,
+            ],
+            false,
+        );
+        let g_server = tokio::spawn(async move {
+            let _ = axum::serve(
+                g_listener,
+                g_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
         let result = async {
             personal.start_network().await?;
             gateway.start_network().await?;
             gateway.net()?.learn(&personal.net()?.addr()).await;
-
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?;
 
             // Discovery with Host: vibeface.dev returns https://vibeface.dev URLs.
             let prm: Value = client
@@ -2226,22 +2283,7 @@ mod tests {
             assert_eq!(prm["resource"], "https://vibeface.dev/mcp");
             assert_eq!(prm["authorization_servers"], json!(["https://vibeface.dev"]));
 
-            // DCR on gateway stays strictly in-memory (no mcp-oauth.json on disk).
-            let redirect_uri = "https://grok.example.com/oauth/cb";
-            let reg_res = client
-                .post(format!("{g_origin}/oauth/register"))
-                .header(header::HOST, "vibeface.dev")
-                .header(header::ORIGIN, "https://vibeface.dev")
-                .json(&json!({"client_name":"Grok Bot","redirect_uris":[redirect_uri]}))
-                .send()
-                .await?;
-            assert_eq!(reg_res.status(), StatusCode::CREATED);
-            let reg: Value = reg_res.json().await?;
-            let client_id = reg["client_id"].as_str().unwrap().to_owned();
-            assert!(!g_dir.join(crate::runtime::mcp_auth::MCP_OAUTH_CLIENTS_FILE).exists());
-
-            // Consent page + approval forwarded to personal node.
-            let (verifier, challenge) = pkce_pair();
+            // Consent page + approval forwarded to personal node using the pre-restart client_id.
             let auth_get = client
                 .get(format!("{g_origin}/oauth/authorize"))
                 .header(header::HOST, "vibeface.dev")

@@ -18,11 +18,10 @@ pub(crate) const MCP_TOKENS_FILE: &str = "mcp-tokens.json";
 pub(crate) const MCP_OAUTH_CLIENTS_FILE: &str = "mcp-oauth.json";
 pub(crate) const MAX_MCP_TOKENS: usize = 32;
 pub(crate) const MAX_OAUTH_CLIENTS: usize = 64;
-pub(crate) const MAX_PENDING_CLIENTS: usize = 512;
+pub(crate) const MAX_STATELESS_CLIENT_ID_LEN: usize = 2048;
 pub(crate) const AUTH_CODE_TTL_MS: i64 = 60_000;
 pub(crate) const CSRF_TTL_MS: i64 = 10 * 60_000;
 pub(crate) const APPROVAL_CODE_TTL_MS: i64 = 5 * 60_000;
-pub(crate) const PENDING_CLIENT_TTL_MS: i64 = 30 * 60_000;
 pub(crate) const REFRESH_TOKEN_MAX_AGE_MS: i64 = 7 * OAUTH_TOKEN_TTL_MS;
 
 #[derive(Debug)]
@@ -100,7 +99,12 @@ struct EphemeralState {
     auth_codes: HashMap<String, PendingAuthCode>,
     csrf_tokens: HashMap<String, i64>,
     approval_codes: HashMap<String, i64>,
-    pending_clients: HashMap<String, (OAuthClientRecord, i64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StatelessOAuthClient {
+    n: String,
+    r: Vec<String>,
 }
 
 #[derive(Default)]
@@ -206,18 +210,32 @@ fn validate_client_metadata(
 }
 
 fn validate_client_id(client_id: &str) -> Result<()> {
-    let Some(suffix) = client_id.strip_prefix("vfmc_") else {
-        anyhow::bail!("invalid client_id prefix");
-    };
-    ensure!(
-        !suffix.is_empty()
-            && client_id.len() <= 64
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-        "invalid client_id"
-    );
-    Ok(())
+    if let Some(suffix) = client_id.strip_prefix("vfmc_") {
+        ensure!(
+            !suffix.is_empty()
+                && client_id.len() <= 64
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid client_id"
+        );
+        return Ok(());
+    }
+    if let Some(rest) = client_id.strip_prefix("vfms_") {
+        ensure!(
+            client_id.len() <= MAX_STATELESS_CLIENT_ID_LEN,
+            "invalid client_id"
+        );
+        let (payload, tag) = rest.split_once('.').context("invalid client_id")?;
+        let is_b64url = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        };
+        ensure!(is_b64url(payload) && is_b64url(tag), "invalid client_id");
+        return Ok(());
+    }
+    anyhow::bail!("invalid client_id prefix")
 }
 
 fn evict_oauth_clients(data_dir: &Path, clients: &mut Vec<OAuthClientRecord>) {
@@ -330,53 +348,6 @@ impl McpAuthState {
         }
     }
 
-    pub(crate) fn register_pending_oauth_client(
-        &self,
-        client_name: &str,
-        redirect_uris: Vec<String>,
-        now: i64,
-    ) -> Result<OAuthClientRecord> {
-        let (name, validated) = validate_client_metadata(client_name, redirect_uris)?;
-        let record = OAuthClientRecord {
-            client_id: format!("vfmc_{}", crypto::random_hex(12)),
-            client_name: name,
-            redirect_uris: validated,
-            created_ms: now,
-        };
-        let mut state = self
-            .ephemeral
-            .lock()
-            .map_err(|_| anyhow::anyhow!("mcp auth lock poisoned"))?;
-        state.pending_clients.retain(|_, (_, exp)| *exp > now);
-        if state.pending_clients.len() >= MAX_PENDING_CLIENTS
-            && let Some(oldest) = state
-                .pending_clients
-                .iter()
-                .min_by_key(|(_, (_, exp))| *exp)
-                .map(|(k, _)| k.clone())
-        {
-            state.pending_clients.remove(&oldest);
-        }
-        state.pending_clients.insert(
-            record.client_id.clone(),
-            (record.clone(), now + PENDING_CLIENT_TTL_MS),
-        );
-        Ok(record)
-    }
-
-    pub(crate) fn find_pending_oauth_client(
-        &self,
-        client_id: &str,
-        now: i64,
-    ) -> Option<OAuthClientRecord> {
-        let mut state = self.ephemeral.lock().ok()?;
-        state.pending_clients.retain(|_, (_, exp)| *exp > now);
-        state
-            .pending_clients
-            .get(client_id)
-            .map(|(record, _)| record.clone())
-    }
-
     pub(crate) fn issue_auth_code(
         &self,
         device_id: &str,
@@ -410,6 +381,58 @@ impl McpAuthState {
 }
 
 impl super::Runtime {
+    pub(crate) fn register_stateless_oauth_client(
+        &self,
+        client_name: &str,
+        redirect_uris: Vec<String>,
+    ) -> Result<OAuthClientRecord> {
+        let (name, validated) = validate_client_metadata(client_name, redirect_uris)?;
+        let payload = serde_json::to_vec(&StatelessOAuthClient {
+            n: name.clone(),
+            r: validated.clone(),
+        })?;
+        let tag = self.identity.sign_mcp_client(&payload)?;
+        let client_id = format!(
+            "vfms_{}.{}",
+            URL_SAFE_NO_PAD.encode(&payload),
+            URL_SAFE_NO_PAD.encode(tag)
+        );
+        ensure!(
+            client_id.len() <= MAX_STATELESS_CLIENT_ID_LEN,
+            "OAuth client metadata too large"
+        );
+        Ok(OAuthClientRecord {
+            client_id,
+            client_name: name,
+            redirect_uris: validated,
+            created_ms: now_ms(),
+        })
+    }
+
+    pub(crate) fn verify_stateless_oauth_client(
+        &self,
+        client_id: &str,
+    ) -> Option<OAuthClientRecord> {
+        if client_id.len() > MAX_STATELESS_CLIENT_ID_LEN {
+            return None;
+        }
+        let rest = client_id.strip_prefix("vfms_")?;
+        let (payload_b64, tag_b64) = rest.split_once('.')?;
+        let payload = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+        let tag = URL_SAFE_NO_PAD.decode(tag_b64).ok()?;
+        if !self.identity.verify_mcp_client(&payload, &tag) {
+            return None;
+        }
+        let decoded: StatelessOAuthClient = serde_json::from_slice(&payload).ok()?;
+        let (client_name, redirect_uris) = validate_client_metadata(&decoded.n, decoded.r).ok()?;
+        Some(OAuthClientRecord {
+            client_id: client_id.to_owned(),
+            client_name,
+            redirect_uris,
+            created_ms: 0,
+        })
+    }
+
     pub(crate) fn mcp_tokens(&self) -> Result<Value> {
         let now = now_ms();
         let tokens: Vec<Value> = load_tokens(&self.data_dir)?

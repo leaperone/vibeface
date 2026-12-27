@@ -9,6 +9,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const EVENT_DOMAIN: &[u8] = b"vibeface:event:v1:";
 const PROVIDER_CONFIG_DOMAIN: &[u8] = b"vibeface:provider-runtime-key:v1";
+const MCP_DCR_DOMAIN: &[u8] = b"vibeface:mcp-dcr:v1";
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +68,26 @@ impl LocalIdentity {
         let seed = Zeroizing::new(self.key()?.to_bytes());
         let key = Zeroizing::new(hmac_sha256(&seed[..], PROVIDER_CONFIG_DOMAIN));
         Ok(hex::encode(hmac_sha256(&key[..], payload)))
+    }
+
+    pub(crate) fn sign_mcp_client(&self, payload: &[u8]) -> Result<[u8; 32]> {
+        let seed = Zeroizing::new(self.key()?.to_bytes());
+        let key = Zeroizing::new(hmac_sha256(&seed[..], MCP_DCR_DOMAIN));
+        Ok(hmac_sha256(&key[..], payload))
+    }
+
+    pub(crate) fn verify_mcp_client(&self, payload: &[u8], tag: &[u8]) -> bool {
+        let Ok(expected) = self.sign_mcp_client(payload) else {
+            return false;
+        };
+        if tag.len() != expected.len() {
+            return false;
+        }
+        expected
+            .iter()
+            .zip(tag.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
     }
     pub fn sign_event(&self, mut event: Event) -> Result<SignedEvent> {
         ensure!(
