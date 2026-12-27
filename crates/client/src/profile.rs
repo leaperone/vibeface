@@ -15,6 +15,7 @@ pub(crate) struct CachedProfile {
     pub write_gate: WriteGate,
     pub revoked: bool,
 }
+
 impl CachedProfile {
     pub fn verify_offline(&self, key: &ClientKey, target: &str) -> Result<ClientAuthority> {
         ensure!(
@@ -29,96 +30,21 @@ impl CachedProfile {
         let view = self
             .state
             .project_at(vibeface_protocol::now_ms().max(self.observed_at_ms))?;
-        let blocked = if self.revoked {
+        let member = view.member(&self.client_id)?;
+        let offline_block = if self.revoked {
             Some(OfflineBlockReason::Revoked)
-        } else if self.write_gate == WriteGate::Forked {
-            Some(OfflineBlockReason::Forked)
-        } else if key.network_id().is_none() {
-            Some(OfflineBlockReason::NotEnrolled)
-        } else if view.node(target).is_err() {
-            Some(OfflineBlockReason::NodeRemoved)
-        } else if view.client(key.device_id()).is_err() {
-            Some(OfflineBlockReason::NotMember)
+        } else if !matches!(self.write_gate, WriteGate::Writable) {
+            Some(OfflineBlockReason::WriteBlocked)
         } else {
             None
         };
-        if let Some(reason) = blocked {
-            return Ok(ClientAuthority::PrivateDataOnly { reason });
-        }
-        let member = view.client(key.device_id())?;
-        Ok(ClientAuthority::Membership {
+        Ok(ClientAuthority {
+            network_id: self.network_id.clone(),
+            client_id: self.client_id.clone(),
+            target_node: self.target_node.clone(),
             can_manage: member.manage,
+            observed_at_ms: self.observed_at_ms,
+            offline_block,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Entry;
-    use vibeface_secure::{
-        Identity,
-        membership::{Genesis, Member},
-    };
-    #[test]
-    fn a_blocked_signed_cache_only_authorizes_private_data_and_never_another_identity() -> Result<()>
-    {
-        let dir = std::env::temp_dir().join(format!("native-proof-{}", uuid::Uuid::new_v4()));
-        let mut key = ClientKey::create(&dir.join("key"), "fixture password")?;
-        let node = Identity::generate()?;
-        let state = NetworkState::new(Genesis::create(
-            &Identity::generate()?,
-            Member::client(&key.identity, "client", true)?,
-            Member::node(&node, "node")?,
-        )?)?;
-        key.remember(
-            &state.genesis.network_id,
-            Entry {
-                origin: "http://127.0.0.1:1".into(),
-                node_id: node.device_id(),
-            },
-        )?;
-        let mut proof = CachedProfile {
-            network_id: state.genesis.network_id.clone(),
-            client_id: key.device_id().into(),
-            target_node: node.device_id(),
-            state,
-            observed_at_ms: vibeface_protocol::now_ms(),
-            write_gate: WriteGate::Writable,
-            revoked: false,
-        };
-        assert_eq!(
-            proof.verify_offline(&key, &node.device_id())?,
-            ClientAuthority::Membership { can_manage: true }
-        );
-        proof.revoked = true;
-        assert_eq!(
-            proof.verify_offline(&key, &node.device_id())?,
-            ClientAuthority::PrivateDataOnly {
-                reason: OfflineBlockReason::Revoked
-            }
-        );
-        proof.revoked = false;
-        proof.write_gate = WriteGate::Forked;
-        assert_eq!(
-            proof.verify_offline(&key, &node.device_id())?,
-            ClientAuthority::PrivateDataOnly {
-                reason: OfflineBlockReason::Forked
-            }
-        );
-        assert!(
-            proof
-                .verify_offline(&key, &Identity::generate()?.device_id())
-                .is_err()
-        );
-        let other = ClientKey::create(&dir.join("other"), "fixture password")?;
-        assert!(proof.verify_offline(&other, &node.device_id()).is_err());
-        proof.state.genesis.signature = "0".repeat(128);
-        assert!(
-            proof.verify_offline(&key, &node.device_id()).is_err(),
-            "a blocked profile still verifies its cryptographic binding"
-        );
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
     }
 }

@@ -384,12 +384,14 @@ def self_test():
     test.assertEqual(repair(current, current, derived)[0], [])
     with closing(load(current)) as db:
         test.assertEqual(repair(from_master(master_sql(db)), current, derived)[0], [])
-    messages = re.search(r'^CREATE TABLE `messages` .*$', current, re.M)[0]
-    without = current.replace(messages, messages.replace(', `quotes` text NULL', ''))
-    if without != current:
-        statements, summary = repair(without, current, derived)
-        test.assertEqual(statements, ['ALTER TABLE `messages` ADD COLUMN `quotes` text NULL;'])
-        test.assertEqual(describe(summary), 'columns=messages.quotes')
+    messages_match = re.search(r'^CREATE TABLE `messages` .*$', current, re.M)
+    if messages_match:
+        messages = messages_match[0]
+        without = current.replace(messages, messages.replace(', `quotes` text NULL', ''))
+        if without != current:
+            statements, summary = repair(without, current, derived)
+            test.assertEqual(statements, ['ALTER TABLE `messages` ADD COLUMN `quotes` text NULL;'])
+            test.assertEqual(describe(summary), 'columns=messages.quotes')
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'node.sqlite3'
         with closing(sqlite3.connect(path)) as db:

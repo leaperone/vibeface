@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 pub use vibeface_control::DATA_EPOCH;
 /// SHA-256 of the Core and delivery initial SQL schemas.
 pub const DATA_EPOCH_SCHEMA_SHA256: &str =
-    "53ca44bc85f2f3b43437c476e3035622ddfc54941190a7c563a7f849823b2cbd";
+    "120c1891887029e1a715708ec3a21b09fbbda37bf557dd7a83de24503439e994";
 pub fn data_epoch_marker() -> Vec<u8> {
     format!(r#"{{"data_epoch":{DATA_EPOCH}}}"#).into_bytes()
 }
@@ -286,14 +286,6 @@ pub struct Config {
     pub bins: std::collections::BTreeMap<crate::providers::Provider, PathBuf>,
     pub timeout_secs: u64,
     pub daily_decision_limit: u64,
-    #[serde(default)]
-    pub scheduling: SchedulingLimits,
-    /// Where triaged local sessions go; the webhook secret is a separate private file.
-    #[serde(default)]
-    pub triage: crate::triage::TriageConfig,
-    /// Local-only zero-token precheck commands keyed by schedule_id.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub schedule_prechecks: std::collections::BTreeMap<String, SchedulePrecheck>,
     /// Local worktree dependency sharing & CoW materialization settings.
     #[serde(default)]
     pub worktree: WorktreeConfig,
@@ -312,8 +304,6 @@ pub struct ManagerSettings {
     pub workspace: PathBuf,
     pub model: String,
     pub reasoning_effort: Option<String>,
-    #[serde(default)]
-    pub backup: crate::scheduler::BackupPolicy,
 }
 impl Config {
     pub fn local(listen: SocketAddr, roots: Vec<PathBuf>, allow_insecure_lan: bool) -> Self {
@@ -333,9 +323,6 @@ impl Config {
             bins: Default::default(),
             timeout_secs: 600,
             daily_decision_limit: 20,
-            scheduling: Default::default(),
-            triage: Default::default(),
-            schedule_prechecks: Default::default(),
             worktree: Default::default(),
             providers: Default::default(),
             provider_env: Default::default(),
@@ -361,22 +348,14 @@ impl Config {
                     .iter()
                     .map(PathBuf::as_path),
             )
-            .chain(self.triage.codex_sessions.iter().map(PathBuf::as_path))
         {
             crate::logging::add_private_path(path);
         }
         if let Some(manager) = &self.manager {
             crate::logging::add_private_path(&manager.workspace);
         }
-        for project in &self.triage.projects {
-            crate::logging::add_private_path(Path::new(&project.prefix));
-        }
-        for precheck in self.schedule_prechecks.values() {
-            crate::logging::add_private_path(&precheck.cwd);
-        }
     }
     pub fn validate(&self) -> Result<()> {
-        self.scheduling.validate()?;
         self.network.validate()?;
         self.forwarding.validate()?;
         let url = http_origin(&self.public_url)?;
@@ -409,38 +388,18 @@ impl Config {
         for root in &self.roots {
             ensure!(root.is_absolute(), "project root must be an absolute path");
         }
-        self.triage.validate()?;
-        for (schedule_id, precheck) in &self.schedule_prechecks {
-            ensure!(
-                vibeface_protocol::valid_business_id(schedule_id),
-                "invalid schedule_prechecks key {schedule_id:?}"
-            );
-            precheck.validate()?;
-        }
         self.worktree.validate()?;
-        self.providers.validate(
-            self.manager
-                .as_ref()
-                .is_some_and(|manager| manager.provider == crate::providers::Provider::Codex),
-        )?;
+        self.providers.validate(false)?;
         for (provider, bin) in &self.bins {
             crate::providers::validate_bin(*provider, bin)?;
         }
         if let Some(m) = &self.manager {
-            ensure!(
-                m.provider
-                    .supports()
-                    .contains(&crate::providers::Role::Agent),
-                "{} does not run bots",
-                m.provider.name()
-            );
             ensure!(
                 m.workspace.is_absolute(),
                 "manager workspace must be absolute"
             );
             m.provider
                 .validate_reasoning_effort(m.reasoning_effort.as_deref())?;
-            m.backup.validate()?;
         }
         self.provider_env.validate()?;
         if let Some(source) = &self.codex_config {
@@ -579,7 +538,6 @@ mod tests {
             workspace: workspace.clone(),
             model: "fixture-model".into(),
             reasoning_effort: None,
-            backup: Default::default(),
         });
         configuration.provider_env.apply(
             crate::providers::Provider::Pi,

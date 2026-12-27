@@ -563,7 +563,6 @@ fn initialize_from_options(options: InitOptions) -> Result<Value> {
                 .context("resolve manager workspace")?,
             model: provider.model(options.model.as_deref().unwrap_or_default()),
             reasoning_effort: None,
-            backup: Default::default(),
         });
     }
     let mut relays: Vec<net::Relay> = options

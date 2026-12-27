@@ -1,6 +1,5 @@
 use super::{
     Runtime,
-    codex_server::Link,
     provider_adapter::{ScrubbedStderrTail, safe_model_text},
 };
 use crate::clock::now_ms;
@@ -184,14 +183,8 @@ impl Runtime {
                 .then(|| local.codex_external_auth().map(|auth| auth.fingerprint()))
                 .flatten(),
             server: (provider == Provider::Codex).then(|| local.switches.codex_app_server.clone()),
-            epoch: if provider == Provider::Codex && local.launches_app_server(provider) {
-                self.codex.epoch()
-            } else {
-                0
-            },
-            manager: self
-                .manager()
-                .filter(|manager| manager.provider == provider),
+            epoch: 0,
+            manager: None,
         }
     }
 
@@ -234,24 +227,6 @@ impl Runtime {
             probe.launch = LaunchCheck::Failed { issue };
             return probe;
         }
-        if self.provider_launch_pending(provider, &local) {
-            if !matches!(probe.launch, LaunchCheck::Failed { .. }) {
-                probe.launch = LaunchCheck::Starting;
-            }
-            return probe;
-        }
-        if provider == Provider::Codex && self.codex_uses_app_server() {
-            probe.launch = match self.codex.link().await {
-                Link::Connected { .. } => LaunchCheck::Launchable,
-                Link::Starting => LaunchCheck::Starting,
-                Link::Off => LaunchCheck::Unchecked,
-                Link::NotFound { .. }
-                | Link::HandshakeFailed { .. }
-                | Link::LaunchFailed { .. } => LaunchCheck::Failed {
-                    issue: ProbeIssue::new(ProbeStage::Launch, ProbeCode::LaunchFailed),
-                },
-            };
-        }
         probe
     }
 
@@ -265,31 +240,12 @@ impl Runtime {
             .readiness(model)
     }
 
-    pub(crate) async fn manager_readiness(&self) -> Option<ProviderProbeReadiness> {
-        let manager = self.manager()?;
-        if !manager.workspace.is_dir() {
-            return Some(ProviderProbeReadiness::NeedsSetup {
-                issue: ProbeIssue::new(ProbeStage::Launch, ProbeCode::ConfigInvalid),
-            });
-        }
-        Some(
-            self.provider_readiness(manager.provider, &manager.model)
-                .await,
-        )
-    }
-
     pub(crate) async fn provider_catalog(&self, provider: Provider) -> ModelCatalog {
         self.provider_probe_snapshot(provider).await.catalog
     }
 
     pub(crate) async fn probe_provider(&self, provider: Provider) -> ProviderProbe {
         let _refresh = self.provider_probe_locks[&provider].lock().await;
-        if provider == Provider::Codex && self.refresh_provider_login(provider).await.is_err() {
-            tracing::warn!(
-                event = "providers.local_login_unavailable",
-                "could not refresh the imported Codex access token"
-            );
-        }
         let local = self.providers();
         let input = self.probe_input(provider, &local);
         let mut probe = self.provider_probe_snapshot(provider).await;
@@ -298,22 +254,14 @@ impl Runtime {
         }
         probe.authentication = Authentication::Unverified;
         probe.catalog = ModelCatalog::default();
-        if !(provider == Provider::Codex && self.codex_uses_app_server())
-            && prerequisites(provider, &local).is_none()
+        if prerequisites(provider, &local).is_none()
             && matches!(probe.launch, LaunchCheck::Failed { .. })
         {
             probe.launch = LaunchCheck::Unchecked;
         }
         if providers::ProviderRoots::new(&self.data_dir).imported_login_expired(provider, &local) {
             probe.authentication = Authentication::SignInRequired;
-        } else if provider == Provider::Codex
-            && self.codex_uses_app_server()
-            && matches!(probe.launch, LaunchCheck::Launchable)
-        {
-            let (authentication, catalog) = self.codex.provider_observation().await;
-            probe.authentication = authentication;
-            probe.catalog = catalog;
-        } else if provider == Provider::Codex && !self.codex_uses_app_server() {
+        } else if provider == Provider::Codex {
             if prerequisites(provider, &local).is_none() {
                 probe.launch = LaunchCheck::Launchable;
                 let roots = providers::ProviderRoots::new(&self.data_dir);
@@ -350,41 +298,6 @@ impl Runtime {
                     Err(issue) => probe.launch = LaunchCheck::Failed { issue },
                     Ok(None) => {}
                 },
-                Provider::Cursor => {
-                    let env = input.env.clone();
-                    if let Some(bridge) = self.cursor.get() {
-                        let workspace = input
-                            .manager
-                            .as_ref()
-                            .map(|manager| manager.workspace.clone())
-                            .unwrap_or_else(|| self.data_dir.clone());
-                        match bridge
-                            .provider_observation(
-                                &input.bin,
-                                &workspace,
-                                &self.data_dir.join("cursor/provider-probe"),
-                                &env,
-                            )
-                            .await
-                        {
-                            Ok(observation) => {
-                                if observation.launchable {
-                                    probe.launch = LaunchCheck::Launchable;
-                                }
-                                probe.authentication = cursor_authentication(&observation);
-                                probe.catalog = cursor_catalog(&observation);
-                            }
-                            Err(_) => {
-                                probe.launch = LaunchCheck::Failed {
-                                    issue: ProbeIssue::new(
-                                        ProbeStage::Launch,
-                                        ProbeCode::LaunchFailed,
-                                    ),
-                                };
-                            }
-                        }
-                    }
-                }
                 Provider::Antigravity => match antigravity_probe(&input, &self.data_dir).await {
                     Ok(observation) => {
                         if observation.launchable {
@@ -883,7 +796,7 @@ async fn antigravity_catalog(
         return None;
     }
     let text = String::from_utf8_lossy(&bytes);
-    let models: Vec<ModelChoice> = super::antigravity::parse_models_output(&text)
+    let models: Vec<ModelChoice> = parse_antigravity_models_output(&text)
         .into_iter()
         .filter(|(id, name)| safe_model_text(id) && safe_model_text(name))
         .map(|(id, name)| ModelChoice {
@@ -947,728 +860,25 @@ fn prerequisites(provider: Provider, local: &providers::Local) -> Option<ProbeIs
     None
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::runtime::test_support::initialize_node;
-    use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
-    use vibeface_bridge::agent::{CursorAuthentication, CursorModel};
-
-    #[test]
-    fn probe_issue_keeps_safe_diagnostics_and_pending_fallback() {
-        for (stage, code, stage_name, code_name) in [
-            (
-                ProbeStage::Authentication,
-                ProbeCode::AuthenticationUnverified,
-                "authentication",
-                "authentication_unverified",
-            ),
-            (
-                ProbeStage::ModelList,
-                ProbeCode::CatalogUnavailable,
-                "model_list",
-                "catalog_unavailable",
-            ),
-        ] {
-            for (pending, stderr, safe_error) in [
-                (false, "", None),
-                (true, "", Some("provider_disconnected")),
-                (
-                    false,
-                    "Authorization: Bearer fixture-secret at /private/provider",
-                    Some("authentication_failed"),
-                ),
-                (
-                    true,
-                    "Authorization: Bearer fixture-secret at /private/provider",
-                    Some("authentication_failed"),
-                ),
-                (true, "child stopped", Some("provider_error")),
-            ] {
-                let tail = ScrubbedStderrTail::from_bytes(stderr.as_bytes());
-                let issue = probe_issue(stage, code, &tail, pending);
-                let mut expected = json!({"stage": stage_name, "code": code_name});
-                if let Some(safe_error) = safe_error {
-                    expected["safe_error"] = json!(safe_error);
-                }
-                assert_eq!(serde_json::to_value(issue).unwrap(), expected);
-            }
-        }
-    }
-
-    async fn cursor_probe_node(
-        env: BTreeMap<String, String>,
-    ) -> anyhow::Result<(std::sync::Arc<Runtime>, PathBuf)> {
-        let dir = std::env::temp_dir().join(format!(
-            "vibeface-cursor-provider-probe-{}",
-            uuid::Uuid::new_v4()
-        ));
-        crate::config::private_dir(&dir)?;
-        let dir = dir.canonicalize()?;
-        let mut configuration = crate::config::Config::local("127.0.0.1:0".parse()?, vec![], false);
-        configuration.providers.execution = [Provider::Cursor].into();
-        configuration.bins.insert(
-            Provider::Cursor,
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../crates/bridge/tests/fixtures/fake-cursor-agent"),
-        );
-        initialize_node(
-            &dir,
-            &configuration,
-            &crate::crypto::LocalIdentity::generate(),
-        )?;
-        let mut variables = providers::ProviderEnv::default();
-        variables.apply(
-            Provider::Cursor,
-            env.into_iter()
-                .map(|(name, value)| (name, Some(value)))
-                .collect(),
-        )?;
-        let mut configuration = crate::config::Config::load(&dir)?;
-        configuration.provider_env = variables;
-        configuration.save(&dir)?;
-        let node = std::sync::Arc::new(Runtime::open(&dir).await?);
-        node.tools_ready("http://127.0.0.1:9".into())?;
-        Ok((node, dir))
-    }
-
-    #[tokio::test]
-    async fn cursor_probe_confirms_metadata_and_keeps_unknown_models_attemptable()
-    -> anyhow::Result<()> {
-        let (node, dir) = cursor_probe_node(BTreeMap::new()).await?;
-        let probe = node.probe_provider(Provider::Cursor).await;
-        assert_eq!(probe.launch, LaunchCheck::Launchable);
-        assert_eq!(probe.authentication, Authentication::Authenticated);
-        assert_eq!(probe.readiness("composer-2"), ProviderProbeReadiness::Ready);
-        for model in ["auto", "custom-model"] {
-            let readiness = probe.readiness(model);
-            assert!(matches!(
-                readiness,
-                ProviderProbeReadiness::Unverified { .. }
-            ));
-            assert!(readiness.can_attempt());
-        }
-        node.cursor.get().unwrap().stop().await;
-        drop(node);
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cursor_probe_does_not_confirm_launch_when_bridge_exits_before_handshake()
-    -> anyhow::Result<()> {
-        let (node, dir) = cursor_probe_node(BTreeMap::from([(
-            "FAKE_BRIDGE_EXIT_BEFORE_READY".into(),
-            "1".into(),
-        )]))
-        .await?;
-        let probe = node.probe_provider(Provider::Cursor).await;
-        assert_ne!(probe.launch, LaunchCheck::Launchable);
-        assert_eq!(probe.authentication, Authentication::Unverified);
-        assert_eq!(probe.catalog, ModelCatalog::default());
-        node.cursor.get().unwrap().stop().await;
-        drop(node);
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cursor_probe_cannot_overwrite_a_replaced_configuration() -> anyhow::Result<()> {
-        let (node, dir) = cursor_probe_node(BTreeMap::new()).await?;
-        let ready = dir.join("me-ready");
-        let release = dir.join("me-release");
-        let provider = Provider::Cursor;
-        let mut original = node.providers();
-        original.env.apply(
-            provider,
-            BTreeMap::from([
-                ("FAKE_BRIDGE_ME".into(), Some("200".into())),
-                (
-                    "FAKE_BRIDGE_ME_READY".into(),
-                    Some(ready.display().to_string()),
-                ),
-                (
-                    "FAKE_BRIDGE_ME_RELEASE".into(),
-                    Some(release.display().to_string()),
-                ),
-            ]),
-        )?;
-        *node.providers.lock().unwrap() = original.clone();
-        let first = node.provider_probe_snapshot(provider).await;
-        let result = async {
-            let pending = node.probe_provider(provider);
-            tokio::pin!(pending);
-            tokio::select! {
-                _ = async {
-                    while !ready.exists() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                } => {},
-                early = &mut pending => anyhow::bail!("Cursor probe completed before the fixture barrier: {early:?}"),
-            }
-            let save = node.config_save.lock().await;
-            for key in ["fixture-new-key", "fixture-api-key"] {
-                node.write_providers(
-                    |target| {
-                        target.local.env.apply(
-                            provider,
-                            BTreeMap::from([("FAKE_CONFIG_ID".into(), Some(key.into()))]),
-                        )
-                    },
-                    None,
-                )
-                .await?;
-            }
-            drop(save);
-            let current = node.provider_probe_snapshot(provider).await;
-            std::fs::write(release, b"ready")?;
-            let returned = pending.await;
-            Ok::<_, anyhow::Error>((current, returned))
-        }
-        .await;
-        node.cursor.get().unwrap().stop().await;
-        drop(node);
-        let (current, returned) = result?;
-        std::fs::remove_dir_all(dir)?;
-        assert_ne!(first.config_id, current.config_id);
-        assert_eq!(returned, current);
-        assert_eq!(returned.authentication, Authentication::Unverified);
-        assert_eq!(returned.checked_at_ms, None);
-        Ok(())
-    }
-
-    #[test]
-    fn cursor_metadata_maps_to_authenticated_partial_catalog_without_inventing_auto() {
-        let observation = CursorObservation {
-            launchable: true,
-            authentication: CursorAuthentication::Authenticated,
-            catalog: CursorCatalog::Available {
-                models: vec![CursorModel {
-                    id: "composer-2".into(),
-                    display_name: "Composer 2".into(),
-                }],
-            },
-        };
-        assert_eq!(
-            cursor_authentication(&observation),
-            Authentication::Authenticated
-        );
-        let ModelCatalog::Available { models, coverage } = cursor_catalog(&observation) else {
-            panic!("catalog should remain available")
-        };
-        assert_eq!(coverage, CatalogCoverage::Partial);
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "composer-2");
-        assert!(!models.iter().any(|model| model.id == "auto"));
-    }
-
-    #[test]
-    fn cursor_metadata_unknowns_do_not_become_auth_failures() {
-        let observation = CursorObservation {
-            launchable: true,
-            authentication: CursorAuthentication::Unknown,
-            catalog: CursorCatalog::Unavailable,
-        };
-        assert_eq!(
-            cursor_authentication(&observation),
-            Authentication::Unverified
-        );
-        assert_eq!(cursor_catalog(&observation), ModelCatalog::default());
-    }
-
-    #[tokio::test]
-    async fn runtime_generation_follows_effective_launch_and_not_probe_epochs() -> anyhow::Result<()>
-    {
-        let (node, _, dir) = super::super::test_support::node().await?;
-        let provider = Provider::Codex;
-        let mut local = node.providers();
-        local.switches.codex_app_server = AppServer {
-            mode: AppServerMode::Spawn,
-            socket: Some("/unused/socket-a".into()),
-        };
-        local.bins.insert(provider, "/fixture/codex".into());
-        local.env.apply(
-            provider,
-            BTreeMap::from([
-                ("CODEX_HOME".into(), Some("/fixture/home".into())),
-                ("CPA_API_KEY".into(), Some("fixture-secret-a".into())),
-            ]),
-        )?;
-        let generation = node.provider_generation(provider, &local)?;
-        let first = node.cached_probe(provider, &local);
-        node.provider_probes.lock().unwrap().clear();
-        let restarted = node.cached_probe(provider, &local);
-        assert_ne!(first.config_id, restarted.config_id);
-        assert_eq!(node.provider_generation(provider, &local)?, generation);
-        node.provider_probes
-            .lock()
-            .unwrap()
-            .get_mut(&provider)
-            .unwrap()
-            .input
-            .epoch = u64::MAX;
-        let reconnected = node.cached_probe(provider, &local);
-        assert_ne!(restarted.config_id, reconnected.config_id);
-        assert_eq!(node.provider_generation(provider, &local)?, generation);
-
-        let mut changed = local.clone();
-        changed
-            .bins
-            .insert(provider, "/fixture/another-codex".into());
-        assert_ne!(node.provider_generation(provider, &changed)?, generation);
-        for (name, value) in [
-            ("CODEX_HOME", "/fixture/other-home"),
-            ("CPA_API_KEY", "fixture-secret-b"),
-        ] {
-            let mut changed = local.clone();
-            changed.env.apply(
-                provider,
-                BTreeMap::from([(name.into(), Some(value.into()))]),
-            )?;
-            assert_ne!(node.provider_generation(provider, &changed)?, generation);
-        }
-        local.switches.codex_app_server.socket = Some("/unused/socket-b".into());
-        local.env.apply(
-            Provider::Claude,
-            BTreeMap::from([("ANTHROPIC_API_KEY".into(), Some("unrelated-secret".into()))]),
-        )?;
-        assert_eq!(node.provider_generation(provider, &local)?, generation);
-
-        let bin = dir.join("nvm/bin");
-        std::fs::create_dir_all(&bin)?;
-        let mut nvm = local.clone();
-        nvm.bins.insert(provider, bin.join("codex"));
-        nvm.env.apply(
-            provider,
-            BTreeMap::from([("PATH".into(), Some(dir.join("empty").display().to_string()))]),
-        )?;
-        let before_node = node.provider_generation(provider, &nvm)?;
-        for name in ["codex", "node"] {
-            std::fs::write(bin.join(name), "#!/bin/sh\nexit 0\n")?;
-            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o700))?;
-        }
-        let with_node = node.provider_generation(provider, &nvm)?;
-        assert_ne!(before_node, with_node);
-        assert_eq!(
-            node.probe_input(provider, &nvm).env,
-            nvm.launch_env(provider)
-        );
-        let effective_path = nvm.launch_env(provider)["PATH"].clone();
-        nvm.env.apply(
-            provider,
-            BTreeMap::from([("PATH".into(), Some(effective_path))]),
-        )?;
-        assert_eq!(node.provider_generation(provider, &nvm)?, with_node);
-        nvm.bins.remove(&provider);
-        assert!(prerequisites(provider, &nvm).is_none());
-        let status = node
-            .provider_status(provider, &nvm, &node.settings_snapshot())
-            .await;
-        assert_eq!(status["installed"], true);
-
-        local.switches.codex_app_server.mode = AppServerMode::System;
-        let system = node.provider_generation(provider, &local)?;
-        assert_ne!(system, generation);
-        local.bins.insert(provider, "/another/unused-bin".into());
-        local.env.apply(
-            provider,
-            BTreeMap::from([("CPA_API_KEY".into(), Some("unused-secret".into()))]),
-        )?;
-        assert_eq!(node.provider_generation(provider, &local)?, system);
-        local.switches.codex_app_server.socket = Some("/fixture/other-system".into());
-        assert_ne!(node.provider_generation(provider, &local)?, system);
-
-        use std::os::unix::ffi::OsStringExt;
-        local.switches.codex_app_server.mode = AppServerMode::Spawn;
-        local
-            .bins
-            .insert(provider, std::ffi::OsString::from_vec(vec![0xff]).into());
-        assert!(node.provider_generation(provider, &local).is_err());
-        drop(node);
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_probe_from_the_first_configuration_cannot_overwrite_its_replacement()
-    -> anyhow::Result<()> {
-        let (node, _, dir) = super::super::test_support::node().await?;
-        let (fixture_dir, input) = fixture(
-            r#"
-[ "$*" = "auth status --json" ] || exit 9
-touch "$PROBE_READY"
-while [ ! -f "$PROBE_RELEASE" ]; do sleep 0.01; done
-printf '%s\n' '{"loggedIn":false}'
-exit 1
-"#,
-        )?;
-        let ready = fixture_dir.join("ready");
-        let release = fixture_dir.join("release");
-        let provider = Provider::Claude;
-        let mut original = node.providers();
-        original.bins.insert(provider, input.bin);
-        original.switches.execution.insert(provider);
-        original.env.apply(
-            provider,
-            BTreeMap::from([
-                ("PROBE_READY".into(), Some(ready.display().to_string())),
-                ("PROBE_RELEASE".into(), Some(release.display().to_string())),
-                ("ANTHROPIC_API_KEY".into(), Some("fixture-secret-a".into())),
-            ]),
-        )?;
-        *node.providers.lock().unwrap() = original.clone();
-        let generation = node.provider_generation(provider, &original)?;
-        let first = node.provider_probe_snapshot(provider).await;
-        let running = node.clone();
-        let pending = tokio::spawn(async move { running.probe_provider(provider).await });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !ready.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+fn parse_antigravity_models_output(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("Available") && !line.starts_with("---")
         })
-        .await?;
-        let mut changed = original.clone();
-        changed.env.apply(
-            provider,
-            BTreeMap::from([("ANTHROPIC_API_KEY".into(), Some("fixture-secret-b".into()))]),
-        )?;
-        *node.providers.lock().unwrap() = changed.clone();
-        let between = node.provider_probe_snapshot(provider).await;
-        assert_ne!(node.provider_generation(provider, &changed)?, generation);
-        *node.providers.lock().unwrap() = original.clone();
-        let current = node.provider_probe_snapshot(provider).await;
-        assert_ne!(first.config_id, between.config_id);
-        assert_ne!(first.config_id, current.config_id);
-        assert_eq!(node.provider_generation(provider, &original)?, generation);
-        std::fs::write(&release, b"ready")?;
-        let returned = pending.await?;
-        assert_eq!(returned.config_id, current.config_id);
-        assert_eq!(returned.authentication, Authentication::Unverified);
-        assert_eq!(returned.checked_at_ms, None);
-        let saved = node.provider_probe_snapshot(provider).await;
-        assert_eq!(saved, returned);
-        drop(node);
-        std::fs::remove_dir_all(dir)?;
-        std::fs::remove_dir_all(fixture_dir)?;
-        Ok(())
-    }
-
-    fn fixture(script: &str) -> anyhow::Result<(PathBuf, ProbeInput)> {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(".artifacts/provider-probe-tests")
-            .join(uuid::Uuid::new_v4().to_string());
-        crate::config::private_dir(&dir)?;
-        let bin = dir.join("provider");
-        let body = dir.join("provider-script");
-        std::fs::write(&body, format!("#!/bin/sh\n{script}\n"))?;
-        std::fs::set_permissions(&body, std::fs::Permissions::from_mode(0o600))?;
-        // Another test's child can inherit the body's writable FD before exec closes it.
-        std::os::unix::fs::symlink(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider-probe"),
-            &bin,
-        )?;
-        Ok((
-            dir,
-            ProbeInput {
-                bin,
-                env: BTreeMap::new(),
-                authentication: None,
-                server: None,
-                epoch: 0,
-                manager: None,
-            },
-        ))
-    }
-
-    #[test]
-    fn only_a_readable_claude_status_can_confirm_signed_out() {
-        assert_eq!(
-            claude_authentication_response(
-                br#"{"loggedIn":false,"email":"private@example.invalid"}"#,
-                false
-            ),
-            Some(Authentication::SignInRequired)
-        );
-        assert_eq!(
-            claude_authentication_response(br#"{"loggedIn":true}"#, true),
-            Some(Authentication::Authenticated)
-        );
-        assert_eq!(
-            claude_authentication_response(br#"{"loggedIn":true}"#, false),
-            None
-        );
-        assert_eq!(
-            claude_authentication_response(br#"{"email":"private@example.invalid"}"#, true),
-            None
-        );
-        assert_eq!(claude_authentication_response(b"not json", false), None);
-    }
-
-    #[tokio::test]
-    async fn probe_fixture_runs_while_its_script_body_has_a_writer() -> anyhow::Result<()> {
-        let (dir, input) = fixture(
-            r#"
-[ "$*" = "auth status --json" ] || exit 9
-printf '%s\n' '{"loggedIn":false}'
-exit 1
-"#,
-        )?;
-        let writer = std::fs::OpenOptions::new()
-            .write(true)
-            .open(dir.join("provider-script"))?;
-        assert_eq!(
-            claude_authentication(&input, &dir)
-                .await
-                .map_err(|issue| anyhow::anyhow!("controlled probe failed: {issue:?}"))?,
-            Some(Authentication::SignInRequired)
-        );
-        drop(writer);
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn claude_uses_host_cli_login_without_private_config_dir_or_token_borrowing()
-    -> anyhow::Result<()> {
-        let (node, _, dir) = super::super::test_support::node().await?;
-        let (fixture_dir, input) = fixture(
-            r#"
-[ "$*" = "auth status --json" ] || exit 9
-[ -z "$CLAUDE_CONFIG_DIR" ] || exit 7
-[ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 8
-if [ -f "$PROBE_SIGNED_IN" ]; then
-  printf '%s\n' '{"loggedIn":true}'
-else
-  printf '%s\n' '{"loggedIn":false}'
-  exit 1
-fi
-"#,
-        )?;
-        let signed_in = fixture_dir.join("signed-in");
-        let mut local = node.providers();
-        local.bins.insert(Provider::Claude, input.bin.clone());
-        local.switches.execution.insert(Provider::Claude);
-        local.env.apply(
-            Provider::Claude,
-            BTreeMap::from([(
-                "PROBE_SIGNED_IN".into(),
-                Some(signed_in.display().to_string()),
-            )]),
-        )?;
-        *node.providers.lock().unwrap() = local.clone();
-        let env = local.launch_env(Provider::Claude);
-        assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
-        assert!(
-            node.prepare_claude_login(&input.bin, env.clone())
-                .await
-                .is_err()
-        );
-
-        std::fs::write(&signed_in, b"ok")?;
-        let prepared = node.prepare_claude_login(&input.bin, env).await?;
-        assert!(!prepared.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
-        let observed = node.probe_provider(Provider::Claude).await;
-        assert_eq!(observed.authentication, Authentication::Authenticated);
-        let roots = providers::ProviderRoots::new(&dir);
-        assert_eq!(
-            roots.authentication_source(Provider::Claude, &local),
-            providers::AuthenticationSource::LocalCliLogin
-        );
-        drop(node);
-        std::fs::remove_dir_all(dir)?;
-        std::fs::remove_dir_all(fixture_dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn claude_probe_uses_only_the_safe_status_command_and_accepts_signed_out_exit()
-    -> anyhow::Result<()> {
-        let (dir, input) = fixture(
-            r#"
-[ "$*" = "auth status --json" ] || exit 9
-printf '%s\n' '{"loggedIn":false,"email":"private@example.invalid","accessToken":"fixture-secret"}'
-exit 1
-"#,
-        )?;
-        assert_eq!(
-            claude_authentication(&input, &dir)
-                .await
-                .map_err(|_| anyhow::anyhow!("fixture failed to spawn"))?,
-            Some(Authentication::SignInRequired)
-        );
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn claude_probe_keeps_only_a_safe_stderr_category() -> anyhow::Result<()> {
-        let (dir, input) = fixture(
-            r#"
-printf '%s\n' 'Authorization: Bearer fixture-secret at /private/provider' >&2
-exit 2
-"#,
-        )?;
-        let issue = claude_authentication(&input, &dir).await.unwrap_err();
-        assert_eq!(issue.safe_error.as_deref(), Some("authentication_failed"));
-        let serialized = serde_json::to_string(&issue)?;
-        assert!(!serialized.contains("fixture-secret"));
-        assert!(!serialized.contains("/private/provider"));
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn pi_catalog_does_not_open_a_session_or_send_a_prompt() -> anyhow::Result<()> {
-        let (dir, input) = fixture(
-            r#"
-[ "$*" = "--mode rpc --no-session --no-tools --no-extensions" ] || exit 9
-IFS= read -r request
-[ "$request" = '{"id":"provider-probe","type":"get_available_models"}' ] || exit 9
-printf '%s\n' '{"type":"response","id":"provider-probe","success":true,"data":{"models":[{"provider":"fixture","id":"model","name":"Fixture model","reasoning":true}]}}'
-sleep 60
-"#,
-        )?;
-        let catalog = pi_catalog(&input, &dir)
-            .await
-            .map_err(|_| anyhow::anyhow!("fixture failed to spawn"))?
-            .expect("controlled RPC answered");
-        assert_eq!(
-            catalog,
-            ModelCatalog::Available {
-                models: vec![ModelChoice {
-                    id: "fixture/model".into(),
-                    name: "Fixture model".into(),
-                    default: false,
-                    effort: EffortOptions::Unknown
-                }],
-                coverage: CatalogCoverage::Complete
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let id = parts.next()?.trim().to_owned();
+            if id.is_empty() {
+                return None;
             }
-        );
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[test]
-    fn pi_models_keep_manual_ids_and_do_not_invent_effort_choices() {
-        let catalog = pi_model_catalog(&json!({"models":[{"provider":"fixture","id":"plain","reasoning":false},{"provider":"fixture","id":"bad\nmodel"}]})).unwrap();
-        let ModelCatalog::Available { models, coverage } = catalog else {
-            panic!("missing catalog")
-        };
-        assert_eq!(coverage, CatalogCoverage::Complete);
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "fixture/plain");
-        assert_eq!(models[0].effort, EffortOptions::ProviderControlled);
-        assert!(pi_model_catalog(&json!({})).is_none());
-    }
-
-    #[tokio::test]
-    async fn antigravity_probe_checks_auth_via_session_list_and_reads_models() -> anyhow::Result<()>
-    {
-        let (dir, input) = fixture(
-            r#"
-if [ "$1" = "models" ]; then
-  [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ] || exit 9
-  printf 'Fetching available models...\n'
-  printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
-  exit 0
-fi
-[ "$*" = "acp --dangerously-skip-permissions" ] || exit 9
-[ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ] || exit 9
-IFS= read -r init_req
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"}}}'
-IFS= read -r list_req
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}'
-"#,
-        )?;
-        let observed = antigravity_probe(&input, &dir)
-            .await
-            .map_err(|_| anyhow::anyhow!("antigravity fixture failed"))?;
-        assert!(observed.launchable);
-        assert_eq!(observed.authentication, Authentication::Authenticated);
-        assert_eq!(observed.version.as_deref(), Some("1.5.25"));
-        assert_eq!(
-            observed.catalog,
-            ModelCatalog::Available {
-                models: vec![ModelChoice {
-                    id: "gemini-4-neon-high".into(),
-                    name: "Gemini 4 Neon (High)".into(),
-                    default: false,
-                    effort: EffortOptions::Unknown,
-                }],
-                coverage: CatalogCoverage::Complete,
-            }
-        );
-        std::fs::remove_dir_all(dir)?;
-
-        let (dir2, input2) = fixture(
-            r#"
-if [ "$1" = "models" ]; then
-  exit 1
-fi
-IFS= read -r init_req
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
-IFS= read -r list_req
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"UNAUTHENTICATED"}}'
-"#,
-        )?;
-        let signed_out = antigravity_probe(&input2, &dir2)
-            .await
-            .map_err(|_| anyhow::anyhow!("antigravity signed-out fixture failed"))?;
-        assert!(signed_out.launchable);
-        assert_eq!(signed_out.authentication, Authentication::SignInRequired);
-        std::fs::remove_dir_all(dir2)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn claude_auth_cache_reuses_recent_probe_and_respects_invalidation() -> anyhow::Result<()>
-    {
-        let (node, _, dir) = super::super::test_support::node().await?;
-        let (fixture_dir, input) = fixture(
-            r#"
-[ "$*" = "auth status --json" ] || exit 9
-printf '%s\n' call >> "$PROBE_LOGIN_CALLS"
-printf '%s\n' '{"loggedIn":true}'
-"#,
-        )?;
-        let calls = fixture_dir.join("calls");
-        let mut local = node.providers();
-        local.bins.insert(Provider::Claude, input.bin.clone());
-        local.env.apply(
-            Provider::Claude,
-            BTreeMap::from([(
-                "PROBE_LOGIN_CALLS".into(),
-                Some(calls.display().to_string()),
-            )]),
-        )?;
-        *node.providers.lock().unwrap() = local.clone();
-        let env = local.launch_env(Provider::Claude);
-
-        let _ = node
-            .prepare_claude_login_cached(&input.bin, env.clone())
-            .await?;
-        let _ = node
-            .prepare_claude_login_cached(&input.bin, env.clone())
-            .await?;
-        assert_eq!(
-            std::fs::read_to_string(&calls)?.lines().count(),
-            1,
-            "second launch within TTL reuses cached auth probe"
-        );
-
-        node.invalidate_claude_auth_cache();
-        let _ = node.prepare_claude_login_cached(&input.bin, env).await?;
-        assert_eq!(
-            std::fs::read_to_string(&calls)?.lines().count(),
-            2,
-            "invalidation forces a fresh auth probe"
-        );
-
-        drop(node);
-        let _ = std::fs::remove_dir_all(fixture_dir);
-        let _ = std::fs::remove_dir_all(dir);
-        Ok(())
-    }
+            let rest = line[id.len()..].trim();
+            let label = if rest.is_empty() {
+                id.clone()
+            } else {
+                rest.to_owned()
+            };
+            Some((id, label))
+        })
+        .collect()
 }

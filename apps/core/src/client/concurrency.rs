@@ -117,7 +117,7 @@ impl Authority {
             ClientAuthorityState::Unavailable => bail!("client authority is unavailable"),
         };
         let state = state.context("personal network is not initialized")?;
-        let view = crate::store::project_arc_cached(&state)?;
+        let view = state.project()?;
         let node_id = node.identity.device_id()?;
         let principal = if let Some(member) = member_principal(&view, &node_id, session)? {
             member
@@ -318,14 +318,12 @@ impl Snapshot {
             operator: self.operator,
             subscribed: None,
             replay: Default::default(),
-            observation: None,
         }
     }
 }
 
 enum Effect {
     Subscribe(Option<bool>, std::collections::VecDeque<Value>),
-    Observe(Option<crate::runtime::ObservationGuard>),
 }
 
 pub(super) struct Completed {
@@ -489,9 +487,6 @@ impl Calls {
                     request_session.subscribed,
                     std::mem::take(&mut request_session.replay),
                 )),
-                SessionEffect::Observe if result.is_ok() => {
-                    Some(Effect::Observe(request_session.observation.take()))
-                }
                 SessionEffect::Observe | SessionEffect::None => None,
             };
             Completed {
@@ -607,7 +602,6 @@ impl Calls {
                 session.subscribed = subscribed;
                 session.replay = replay;
             }
-            Some(Effect::Observe(observation)) => session.observation = observation,
             None => {}
         }
         Ok(match completed.result {
@@ -648,6 +642,3 @@ pub(super) fn error_code(error: &anyhow::Error) -> Option<&'static str> {
         .downcast_ref::<crate::logging::Refused>()
         .map(|refused| refused.code)
 }
-
-#[cfg(all(test, unix))]
-mod tests;

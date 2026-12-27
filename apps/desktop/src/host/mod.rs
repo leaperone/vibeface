@@ -136,6 +136,9 @@ impl DesktopHost {
     pub fn client_storage_dir(&self) -> PathBuf {
         self.profile_dir.join("native-client")
     }
+    pub fn profile_dir(&self) -> &Path {
+        &self.profile_dir
+    }
     pub fn snapshot(&self) -> HostSnapshot {
         let core_missing = !executable(&self.core());
         let cli_missing = !executable(&self.cli());
@@ -255,6 +258,7 @@ impl DesktopHost {
             Ok(result)
         }
     }
+    #[allow(dead_code)]
     pub(crate) fn complete_startup_discovery(&mut self, result: Result<Discovery>) {
         if self.discovery_state == DiscoveryState::Scanning {
             let _ = self.apply_discovery(result, self.startup_selection_allowed);

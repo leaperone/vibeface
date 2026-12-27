@@ -1,6 +1,7 @@
 pub mod amount;
 pub mod client_frame;
 pub mod delivery;
+pub mod tickets;
 
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -128,9 +129,3 @@ mod tests {
         assert_eq!(serde_json::to_value(text).unwrap(), json!("7"));
     }
 }
-
-pub mod workspace;
-
-pub mod history;
-
-pub mod message_search;

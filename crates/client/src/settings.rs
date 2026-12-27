@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 pub enum SettingsKind {
     Node,
     Provider,
-    Triage,
     Relay,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +33,6 @@ pub(crate) fn kind(request: &Value) -> Option<SettingsKind> {
     match request["method"].as_str() {
         Some("configure_node") => Some(SettingsKind::Node),
         Some("configure_provider") => Some(SettingsKind::Provider),
-        Some("configure_triage") => Some(SettingsKind::Triage),
         Some("configure_relay") => Some(SettingsKind::Relay),
         _ => None,
     }
@@ -42,7 +40,6 @@ pub(crate) fn kind(request: &Value) -> Option<SettingsKind> {
 pub(crate) fn read_method(kind: SettingsKind) -> &'static str {
     match kind {
         SettingsKind::Node | SettingsKind::Provider => "node_settings",
-        SettingsKind::Triage => "triage_settings",
         SettingsKind::Relay => "relay_settings",
     }
 }
@@ -51,26 +48,6 @@ pub(crate) fn goal_matches(kind: SettingsKind, wanted: &Value, current: &Value) 
         SettingsKind::Node => wanted == &current["settings"],
         // Provider setup can discover or replace private variables which its public snapshot never reveals.
         SettingsKind::Provider => false,
-        SettingsKind::Triage => {
-            if wanted
-                .get("webhook_secret")
-                .is_some_and(|secret| !secret.is_null())
-            {
-                return false;
-            }
-            if wanted.get("webhook_secret").is_some() && current["webhook_secret_set"] != false {
-                return false;
-            }
-            [
-                "default_outlet",
-                "projects",
-                "webhook_url",
-                "scan_codex_sessions",
-                "codex_sessions",
-            ]
-            .iter()
-            .all(|field| wanted[*field] == current[*field])
-        }
         SettingsKind::Relay => {
             if wanted["volunteer"] != current["volunteer"] {
                 return false;
@@ -98,19 +75,10 @@ pub(crate) fn review(operation: &Operation, dependent_ids: Vec<String>) -> Resul
         SettingsKind::Node => &["roots", "manager"],
         SettingsKind::Provider => &[
             "provider",
-            "bot",
             "execution",
             "execution_model",
             "bin",
-            "app_server",
             "connect_local",
-        ],
-        SettingsKind::Triage => &[
-            "default_outlet",
-            "projects",
-            "webhook_url",
-            "scan_codex_sessions",
-            "codex_sessions",
         ],
         SettingsKind::Relay => &[
             "volunteer",
@@ -222,20 +190,15 @@ mod tests {
     use serde_json::json;
     #[test]
     fn positive_readback_requires_the_full_public_goal_and_never_guesses_secret_values() {
-        let wanted = json!({"default_outlet":"record","projects":[],"webhook_url":null,"scan_codex_sessions":false,"codex_sessions":null,"webhook_secret":"synthetic-secret"});
-        let mut current = json!({"default_outlet":"record","projects":[],"webhook_url":null,"scan_codex_sessions":false,"codex_sessions":null,"webhook_secret_set":true});
-        assert!(!goal_matches(SettingsKind::Triage, &wanted, &current));
-        let mut clear = wanted;
-        clear["webhook_secret"] = Value::Null;
-        assert!(!goal_matches(SettingsKind::Triage, &clear, &current));
-        current["webhook_secret_set"] = json!(false);
-        assert!(goal_matches(SettingsKind::Triage, &clear, &current));
-        current["scan_codex_sessions"] = json!(true);
-        assert!(!goal_matches(SettingsKind::Triage, &clear, &current));
         assert!(!goal_matches(
             SettingsKind::Provider,
             &json!({"env":{"KEY":"x"}}),
             &json!({"env":{"KEY":{"set":true}}})
+        ));
+        assert!(goal_matches(
+            SettingsKind::Node,
+            &json!({"roots":["/tmp/ws"]}),
+            &json!({"settings":{"roots":["/tmp/ws"]}})
         ));
     }
     #[test]
@@ -292,10 +255,7 @@ mod endpoint_tests {
                     &json!({"id":"original","method":"configure_provider","params":{"provider":"opencode","opencode_endpoint":endpoint}}),
                 )?,
                 reconciliation: Reconciliation::Manual,
-                attachments: vec![],
-                upload_scope: None,
                 prerequisites: vec![],
-                input: None,
             };
             let result = review(&operation, vec![])?;
             assert!(result.has_secret_changes);

@@ -26,7 +26,7 @@ impl Replay {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Notices {
     pub boot: String,
     pub n: u64,

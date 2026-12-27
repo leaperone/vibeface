@@ -51,7 +51,7 @@ export function Onboarding({ networkId, step }: { networkId: string; step: 4 | 5
       const bot = await workspace.createBot(pending ? { name: pending.name, instructions: pending.instructions, project: pending.project } : { name: name.trim(), instructions, project })
       if (!workspace.isCurrent()) return
       finishOnboarding()
-      if (bot) void navigate({ to: "/b/$botId", params: { botId: bot.bot_id } })
+      if (bot) void navigate({ to: "/" })
     } catch (cause) { if (workspace.isCurrent()) setError(cause) }
     finally { if (workspace.isCurrent()) { setBusy(false); setSent(undefined) } }
   }

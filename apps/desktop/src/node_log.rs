@@ -47,6 +47,7 @@ async fn post(data_dir: PathBuf, body: Value) -> anyhow::Result<()> {
 }
 
 /// Sends one error to the attached Node without waiting for it.
+#[allow(dead_code)]
 pub fn error(event: &str, message: &str) {
     let Some((data_dir, handle)) = node().clone() else {
         return;

@@ -17,12 +17,14 @@ impl Params {
 #[derive(Debug, Clone)]
 pub(crate) struct BusinessParams(Value);
 impl BusinessParams {
+    #[allow(dead_code)]
     pub(crate) fn empty() -> Self {
         Self(serde_json::json!({}))
     }
     pub(crate) fn value(&self) -> &Value {
         &self.0
     }
+    #[allow(dead_code)]
     pub(crate) fn bind_client(&mut self, subject: &str) {
         self.0["client_id"] = Value::String(subject.to_owned());
     }
@@ -59,6 +61,7 @@ pub(crate) enum DeliveryCheck {
     ReturnedPrincipal,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum SessionEffect {
     None,
     Subscribe,
@@ -165,17 +168,11 @@ client_commands! {
     Delivery("delivery", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
     ConfigureNode("configure_node", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
     ConfigureProvider("configure_provider", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
-    TestCodexAppServer("test_codex_app_server", Params, |params| params) => (Long, Enter, false, false, Allowed, Captured, None);
     ProviderModels("provider_models", Params, |params| params) => (Long, Exempt, false, false, Allowed, Captured, None);
     ProviderProbe("provider_probe", Params, |params| params) => (Long, Exempt, false, false, Allowed, Captured, None);
-    TriageSettings("triage_settings", Params, |params| params) => (Read, Enter, false, false, Allowed, Captured, None);
-    ConfigureTriage("configure_triage", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
     RelaySettings("relay_settings", Params, |params| params) => (Read, Enter, false, false, Allowed, Captured, None);
     ShareLink("share_link", Params, |params| params) => (Read, Enter, false, false, Allowed, Captured, None);
     ConfigureRelay("configure_relay", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
-    TestWebhook("test_webhook", Params, |params| params) => (Long, Enter, false, false, Allowed, Captured, None);
-    CreateDecisionToken("create_decision_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
-    RevokeDecisionToken("revoke_decision_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
     McpTokens("mcp_tokens", Params, |params| params) => (Read, Enter, false, false, Allowed, Captured, None);
     CreateMcpToken("create_mcp_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
     RevokeMcpToken("revoke_mcp_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
@@ -253,49 +250,18 @@ macro_rules! business_commands {
 }
 business_commands! {
     Nodes("nodes") => (Read, CommittedDisplay, None);
-    Conversations("conversations") => (Read, CommittedDisplay, None);
-    CreateConversation("create_conversation") => (Ordered, AuthoritativeWriter, None);
-    Conversation("conversation") => (Ordered, AuthoritativeWriter, Observe);
-    ConversationHistory("conversation_history") => (Read, CommittedDisplay, None);
-    OpenWorks("open_works") => (Read, CommittedDisplay, None);
-    WorkDetail("work_detail") => (Read, AuthoritativeWriter, None);
-    WorkspaceCommand("workspace_command") => (Ordered, AuthoritativeWriter, None);
-    SignedReceipt("signed_receipt") => (Read, AuthoritativeWriter, None);
-    WorkspaceCommandReceipt("workspace_command_receipt") => (Read, AuthoritativeWriter, None);
-    WorkspaceState("workspace_state") => (Read, CommittedDisplay, None);
-    WorkspaceHistory("workspace_history") => (Read, CommittedDisplay, None);
-    MessageSearch("message_search") => (Read, CommittedDisplay, None);
-    Message("message") => (Ordered, AuthoritativeWriter, None);
-    InputReceipt("input_receipt") => (Read, AuthoritativeWriter, None);
-    ScopeContext("scope_context") => (Read, AuthoritativeWriter, None);
-    SetOwner("set_owner") => (Ordered, AuthoritativeWriter, None);
-    ReadArtifact("read_artifact") => (Read, AuthoritativeWriter, None);
-    UploadAttachment("upload_attachment") => (Ordered, AuthoritativeWriter, None);
-    InterruptWork("interrupt_work") => (Control, AuthoritativeWriter, None);
-    DispatchWork("dispatch_work") => (Ordered, AuthoritativeWriter, None);
-    CodexState("codex_state") => (Ordered, AuthoritativeWriter, None);
-    Bots("bots") => (Read, CommittedDisplay, None);
-    Questions("questions") => (Read, CommittedDisplay, None);
-    Answer("answer") => (Ordered, AuthoritativeWriter, None);
-    CreateBot("create_bot") => (Ordered, AuthoritativeWriter, None);
-    DeleteBot("delete_bot") => (Ordered, AuthoritativeWriter, None);
-    SetPrimaryBot("set_primary_bot") => (Ordered, AuthoritativeWriter, None);
-    SetBotProject("set_bot_project") => (Ordered, AuthoritativeWriter, None);
-    SetBotAvatar("set_bot_avatar") => (Ordered, AuthoritativeWriter, None);
-    ControlSchedule("control_schedule") => (Ordered, AuthoritativeWriter, None);
-    ControlMemory("control_memory") => (Ordered, AuthoritativeWriter, None);
-    MemoryState("memory_state") => (Read, AuthoritativeWriter, None);
-    CancelManager("cancel_manager") => (Control, AuthoritativeWriter, None);
-    ReplyUnanswered("reply_unanswered") => (Ordered, AuthoritativeWriter, None);
-    DismissUnanswered("dismiss_unanswered") => (Ordered, AuthoritativeWriter, None);
-    Resolve("resolve") => (Ordered, AuthoritativeWriter, None);
-    Notifications("notifications") => (Read, CommittedDisplay, None);
-    SessionDigests("session_digests") => (Read, CommittedDisplay, None);
-    RegisterPush("register_push") => (Ordered, AuthoritativeWriter, None);
-    UnregisterPush("unregister_push") => (Ordered, AuthoritativeWriter, None);
-    DismissWork("dismiss_work") => (Ordered, AuthoritativeWriter, None);
-    DismissQuestion("dismiss_question") => (Ordered, AuthoritativeWriter, None);
-    Ack("ack") => (Ordered, AuthoritativeWriter, None);
+    TicketCreate("ticket_create") => (Ordered, AuthoritativeWriter, None);
+    TicketList("ticket_list") => (Read, CommittedDisplay, None);
+    TicketGet("ticket_get") => (Read, AuthoritativeWriter, None);
+    TicketCancel("ticket_cancel") => (Control, AuthoritativeWriter, None);
+    TicketLogs("ticket_logs") => (Read, AuthoritativeWriter, None);
+    NodeChat("node_chat") => (Long, AuthoritativeWriter, None);
+    ProbeProviders("probe_providers") => (Long, AuthoritativeWriter, None);
+    NodeSettings("node_settings") => (Read, AuthoritativeWriter, None);
+    ConfigureNode("configure_node") => (Ordered, AuthoritativeWriter, None);
+    ConfigureProvider("configure_provider") => (Ordered, AuthoritativeWriter, None);
+    PendingJoins("pending_joins") => (Read, CommittedDisplay, None);
+    ApproveJoin("approve_join") => (Ordered, AuthoritativeWriter, None);
 }
 
 pub(crate) fn decode_business(params: Params) -> BusinessInput {
@@ -319,6 +285,7 @@ pub(crate) fn decode_business(params: Params) -> BusinessInput {
     }
     BusinessCommand::decode(&method, params)
 }
+#[allow(dead_code)]
 pub(crate) fn business_params(input: &BusinessInput) -> &BusinessParams {
     match input {
         Ok(command) => command.params(),
@@ -352,105 +319,81 @@ mod tests {
     fn literal_business_policy_preserves_display_receipts_and_ordering() {
         for (method, lane, consistency, effect) in [
             (
-                "conversations",
-                Lane::Read,
-                ReadConsistency::CommittedDisplay,
-                SessionEffect::None,
-            ),
-            (
-                "conversation_history",
-                Lane::Read,
-                ReadConsistency::CommittedDisplay,
-                SessionEffect::None,
-            ),
-            (
-                "open_works",
-                Lane::Read,
-                ReadConsistency::CommittedDisplay,
-                SessionEffect::None,
-            ),
-            (
-                "workspace_state",
-                Lane::Read,
-                ReadConsistency::CommittedDisplay,
-                SessionEffect::None,
-            ),
-            (
-                "workspace_history",
-                Lane::Read,
-                ReadConsistency::CommittedDisplay,
-                SessionEffect::None,
-            ),
-            (
-                "message_search",
-                Lane::Read,
-                ReadConsistency::CommittedDisplay,
-                SessionEffect::None,
-            ),
-            (
-                "notifications",
-                Lane::Read,
-                ReadConsistency::CommittedDisplay,
-                SessionEffect::None,
-            ),
-            (
-                "session_digests",
-                Lane::Read,
-                ReadConsistency::CommittedDisplay,
-                SessionEffect::None,
-            ),
-            (
-                "workspace_command_receipt",
-                Lane::Read,
-                ReadConsistency::AuthoritativeWriter,
-                SessionEffect::None,
-            ),
-            (
-                "signed_receipt",
-                Lane::Read,
-                ReadConsistency::AuthoritativeWriter,
-                SessionEffect::None,
-            ),
-            (
-                "input_receipt",
-                Lane::Read,
-                ReadConsistency::AuthoritativeWriter,
-                SessionEffect::None,
-            ),
-            (
-                "conversation",
-                Lane::Ordered,
-                ReadConsistency::AuthoritativeWriter,
-                SessionEffect::Observe,
-            ),
-            (
-                "interrupt_work",
-                Lane::Control,
-                ReadConsistency::AuthoritativeWriter,
-                SessionEffect::None,
-            ),
-            (
-                "cancel_manager",
-                Lane::Control,
-                ReadConsistency::AuthoritativeWriter,
-                SessionEffect::None,
-            ),
-            (
                 "nodes",
                 Lane::Read,
                 ReadConsistency::CommittedDisplay,
                 SessionEffect::None,
             ),
             (
-                "bots",
+                "ticket_list",
                 Lane::Read,
                 ReadConsistency::CommittedDisplay,
                 SessionEffect::None,
             ),
             (
-                "questions",
+                "ticket_get",
+                Lane::Read,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "ticket_logs",
+                Lane::Read,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "node_settings",
+                Lane::Read,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "pending_joins",
                 Lane::Read,
                 ReadConsistency::CommittedDisplay,
+                SessionEffect::None,
+            ),
+            (
+                "probe_providers",
+                Lane::Long,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "ticket_create",
+                Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "ticket_cancel",
+                Lane::Control,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "node_chat",
+                Lane::Long,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "configure_node",
+                Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "configure_provider",
+                Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "approve_join",
+                Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
                 SessionEffect::None,
             ),
             (

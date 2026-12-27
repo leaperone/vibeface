@@ -2,9 +2,20 @@
 mod api;
 pub mod connection;
 mod identity;
+pub mod local;
+#[allow(dead_code)]
 pub mod outbox;
-mod presentation;
+#[allow(dead_code)]
+mod profile;
+#[allow(dead_code)]
 pub mod replay;
+#[allow(dead_code)]
+mod settings;
+#[cfg(test)]
+mod test_support;
+#[allow(dead_code)]
+mod write_gate;
+
 pub use api::*;
 pub use connection::{Connection, Endpoint, ProbeOutcome, Refused};
 pub use identity::{
@@ -12,27 +23,38 @@ pub use identity::{
     IdentityPlanInfo, IdentityPlanKind, Progress, RecoveryOptions, RecoveryReview, Session,
     prepare_create, prepare_key_rotation, prepare_recovery, review_recovery,
 };
-pub use presentation::pending_input_label;
-pub use vibeface_protocol::workspace as wire;
-
-pub mod local;
 pub use local::{LocalGrant, LocalTarget};
-
-mod profile;
-mod write_gate;
-
-mod settings;
-
-#[cfg(test)]
-mod test_support;
+pub use outbox::{OperationSnapshot, OperationState};
 pub use settings::{SettingsField, SettingsKind, SettingsReview};
+pub use vibeface_protocol::delivery::{
+    DeliveryAcceptance, DeliveryAction, DeliveryBudgetFlush, DeliveryFlushIntent, DeliveryMode,
+    DeliveryPrepare, DeliveryRead,
+};
+pub use vibeface_protocol::tickets::{
+    ChatMessage, NodeChatRequest, NodeChatResponse, TicketDetail, TicketLogLine,
+    TicketLogsResponse, TicketOutcome, TicketState, TicketSummary, validate_ticket_id,
+};
 
-pub use vibeface_protocol::history;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfflineBlockReason {
+    Revoked,
+    WriteBlocked,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ClientAuthority {
+    pub network_id: String,
+    pub client_id: String,
+    pub target_node: String,
+    pub can_manage: bool,
+    pub observed_at_ms: u64,
+    pub offline_block: Option<OfflineBlockReason>,
+}
 
 use std::time::Duration;
 
-/// Reconnect schedule shared by native clients. The constants mirror
-/// `packages/client/src/lib/reconnect.ts:35-46`.
+/// Reconnect schedule shared by native clients.
 pub fn reconnect_delay(attempt: u32, immediate: bool, jitter: f64) -> Duration {
     let exponent = attempt.saturating_sub(1).min(5);
     let base_ms = 500u64.saturating_mul(1u64 << exponent).min(10_000);
@@ -50,7 +72,7 @@ mod reconnect_delay_tests {
     use std::time::Duration;
 
     #[test]
-    fn follows_ts_schedule_and_caps() {
+    fn follows_schedule_and_caps() {
         assert_eq!(reconnect_delay(0, true, 1.3), Duration::from_millis(500));
         assert_eq!(reconnect_delay(1, true, 0.7), Duration::from_millis(500));
         assert_eq!(reconnect_delay(2, true, 0.7), Duration::from_secs(1));
