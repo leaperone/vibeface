@@ -354,6 +354,57 @@ impl Runtime {
         }
     }
 
+    /// Creates a single-use, ten-minute invite signed by this admitted Node.
+    /// Admission still requires a human manager to verify the 6-digit SAS code and approve.
+    pub(crate) async fn create_operator_invite(&self) -> Result<Value> {
+        use rand::{RngCore, rngs::OsRng};
+        use vibeface_secure::join::{INVITE_DOMAIN, InviteRecord, TICKET_LIFETIME_MS, Ticket};
+
+        let device_id = self.identity.device_id()?;
+        let network_id = self.membership_state().await?.genesis.network_id;
+        let mut secret = [0u8; 32];
+        OsRng.fill_bytes(&mut secret);
+        let expires_at_ms = now_ms() + TICKET_LIFETIME_MS;
+        let mut record = InviteRecord {
+            network_id,
+            invite_hash: vibeface_secure::join::invite_hash(&secret),
+            issuer: device_id.clone(),
+            expires_at_ms,
+            signature: String::new(),
+        };
+        record.signature = self
+            .identity
+            .sign_payload(INVITE_DOMAIN, &record.signing_payload()?)?;
+        let entry = self.share_link()?;
+        let link = Ticket::new(entry.clone(), secret)?.link()?;
+        let join_id = self
+            .store
+            .call("register_node_invite", move |store| {
+                store.register_node_invite(&record, &device_id)
+            })
+            .await?;
+        Ok(json!({
+            "join_id": join_id,
+            "link": link,
+            "entry": entry.to_string(),
+            "expires_at_ms": expires_at_ms,
+            "single_use": true,
+            "expires_in_seconds": TICKET_LIFETIME_MS / 1000,
+        }))
+    }
+
+    /// Lists pending join requests held by this Node for its local operator.
+    pub(crate) async fn operator_pending_joins(&self) -> Result<Value> {
+        let device_id = self.identity.device_id()?;
+        let requests = self
+            .store
+            .call("operator_pending_joins", move |store| {
+                store.operator_pending_joins(&device_id)
+            })
+            .await?;
+        Ok(json!({ "requests": requests }))
+    }
+
     pub(super) async fn start_network(self: &Arc<Self>) -> Result<()> {
         let net = Arc::new(
             Net::bind(

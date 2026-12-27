@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use vibeface_secure::join::{InviteRecord, TICKET_LIFETIME_MS, invite_id, join_commit};
 
 const MAX_PENDING_INVITES: i64 = 32;
+const MAX_NODE_PENDING_INVITES: i64 = 8;
 const CLOCK_SKEW_MS: i64 = 60_000;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +57,40 @@ pub struct JoinRequest {
     pub joiner_nonce: Option<String>,
     pub reason: Option<String>,
     pub expires_at_ms: i64,
+}
+
+/// Metadata-only view of a pending join request for local operators and MCP tools.
+/// Deliberately omits `commit`, `admin_nonce`, and `joiner_nonce` so the 6-digit SAS
+/// confirmation code cannot be computed outside a human manager client.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JoinRequestSummary {
+    pub join_id: String,
+    pub status: JoinStatus,
+    pub network_id: String,
+    pub invite_id: String,
+    pub device_id: String,
+    pub kind: IdentityKind,
+    pub name: String,
+    pub admin_id: Option<String>,
+    pub reason: Option<String>,
+    pub expires_at_ms: i64,
+}
+
+impl From<JoinRequest> for JoinRequestSummary {
+    fn from(r: JoinRequest) -> Self {
+        Self {
+            join_id: r.join_id,
+            status: r.status,
+            network_id: r.network_id,
+            invite_id: r.invite_id,
+            device_id: r.device_id,
+            kind: r.kind,
+            name: r.name,
+            admin_id: r.admin_id,
+            reason: r.reason,
+            expires_at_ms: r.expires_at_ms,
+        }
+    }
 }
 
 /// What opening a link may tell its holder before anything is sent to a manager.
@@ -230,6 +265,25 @@ impl Store {
 
     /// Registers a manager-signed invite; registering the same record again is a no-op.
     pub fn register_invite(&self, record: &InviteRecord, issuer: &str) -> Result<String> {
+        self.register_invite_checked(record, issuer, true)
+    }
+
+    /// Registers a Node-signed invite; registering the same record again is a no-op.
+    /// The joining device still requires manager approval via `approve_nonce` / `approve_grant`.
+    pub fn register_node_invite(
+        &self,
+        record: &InviteRecord,
+        node_device_id: &str,
+    ) -> Result<String> {
+        self.register_invite_checked(record, node_device_id, false)
+    }
+
+    fn register_invite_checked(
+        &self,
+        record: &InviteRecord,
+        issuer: &str,
+        require_manager: bool,
+    ) -> Result<String> {
         record.verify()?;
         ensure!(
             record.issuer == issuer,
@@ -245,7 +299,11 @@ impl Store {
         self.transaction(|tx| {
             let view = load_state(tx)?.project()?;
             ensure!(record.network_id == view.network_id, "invite belongs to another network");
-            view.manager(issuer)?;
+            if require_manager {
+                view.manager(issuer)?;
+            } else {
+                view.node(issuer)?;
+            }
             let encoded = serde_json::to_string(record)?;
             if let Some(existing) = tx
                 .query_row(
@@ -258,12 +316,32 @@ impl Store {
                 ensure!(existing == encoded, "invite was registered with another record");
                 return Ok(());
             }
-            let pending: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM invites WHERE status IS NULL AND expires_at_ms>?",
-                [now],
-                |r| r.get(0),
+            let mut statement = tx.prepare(
+                "SELECT json_extract(record, '$.issuer') FROM invites WHERE status IS NULL AND expires_at_ms>?",
             )?;
-            ensure!(pending < MAX_PENDING_INVITES, "too many pending invites");
+            let issuers = statement
+                .query_map([now], |r| r.get::<_, Option<String>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut manager_pending = 0i64;
+            let mut node_pending = 0i64;
+            for existing_issuer in issuers.into_iter().flatten() {
+                if view.manager(&existing_issuer).is_ok() {
+                    manager_pending += 1;
+                } else {
+                    node_pending += 1;
+                }
+            }
+            if require_manager {
+                ensure!(
+                    manager_pending < MAX_PENDING_INVITES,
+                    "too many pending invites"
+                );
+            } else {
+                ensure!(
+                    node_pending < MAX_NODE_PENDING_INVITES,
+                    "too many pending node invites"
+                );
+            }
             tx.execute(
                 "INSERT INTO invites(join_id,invite_hash,epoch,expires_at_ms,record) VALUES(?,?,?,?,?)",
                 params![join_id, record.invite_hash, view.epoch, record.expires_at_ms, encoded],
@@ -396,6 +474,22 @@ impl Store {
     pub fn pending_joins(&self, admin: &str) -> Result<Vec<JoinRequest>> {
         let view = load_state(&self.connection)?.project()?;
         view.manager(admin)?;
+        self.list_pending_joins(&view)
+    }
+
+    /// Pending join requests visible to an admitted Node's local operator (read-only metadata,
+    /// without SAS nonces or commitments).
+    pub fn operator_pending_joins(&self, node_device_id: &str) -> Result<Vec<JoinRequestSummary>> {
+        let view = load_state(&self.connection)?.project()?;
+        view.node(node_device_id)?;
+        Ok(self
+            .list_pending_joins(&view)?
+            .into_iter()
+            .map(JoinRequestSummary::from)
+            .collect())
+    }
+
+    fn list_pending_joins(&self, view: &AuthorizationView) -> Result<Vec<JoinRequest>> {
         let now = now_ms();
         let mut statement = self.connection.prepare(
             "SELECT join_id FROM invites WHERE status IN ('pending','confirming') AND expires_at_ms>? ORDER BY expires_at_ms",
@@ -406,7 +500,7 @@ impl Store {
         let mut open = Vec::new();
         for id in &ids {
             if let Some(row) = load_request(&self.connection, "join_id", id)? {
-                let request = row.view(&view, now)?;
+                let request = row.view(view, now)?;
                 if matches!(request.status, JoinStatus::Pending | JoinStatus::Confirming) {
                     open.push(request);
                 }

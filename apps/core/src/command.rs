@@ -180,6 +180,8 @@ client_commands! {
     CreateMcpToken("create_mcp_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
     RevokeMcpToken("revoke_mcp_token", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
     CreateMcpApprovalCode("create_mcp_approval_code", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
+    NodeInvite("node_invite", Params, |params| params) => (Ordered, Enter, false, false, Allowed, Captured, None);
+    NodeJoinRequests("node_join_requests", Params, |params| params) => (Read, Enter, false, false, Allowed, Captured, None);
     Subscribe("subscribe", Params, |params| params) => (Ordered, Exempt, false, false, Unavailable, Captured, Subscribe);
     Rpc("rpc", BusinessInput, decode_business) => (Ordered, Enter, false, false, Allowed, Captured, None);
     LocalAccess("local_access", Params, |params| params) => (Ordered, Enter, false, false, Unavailable, Captured, None);

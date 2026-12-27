@@ -1274,6 +1274,14 @@ async fn dispatch_inner(
             node_operator(node, session).await?;
             node.create_mcp_approval_code()
         }
+        ClientCommand::NodeInvite(_params) => {
+            node_operator(node, session).await?;
+            node.create_operator_invite().await
+        }
+        ClientCommand::NodeJoinRequests(_params) => {
+            node_operator(node, session).await?;
+            node.operator_pending_joins().await
+        }
         ClientCommand::Subscribe(params) => {
             let params = params.into_value();
             // The browser sends the vector it has already shown; a lagging entry asks its peers now.

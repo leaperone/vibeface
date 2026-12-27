@@ -10,6 +10,7 @@ struct Fixture {
     dir: PathBuf,
     store: Store,
     admin: LocalIdentity,
+    node: LocalIdentity,
     network: String,
 }
 
@@ -26,10 +27,11 @@ fn fixture() -> Result<Fixture> {
     let store = Store::open(dir.join("node.sqlite3"))?;
     let root = LocalIdentity::generate();
     let admin = LocalIdentity::generate();
+    let node = LocalIdentity::generate();
     let state = NetworkState::new(Genesis::create(
         &root,
         Member::client(&admin, "admin", true)?,
-        Member::node(&LocalIdentity::generate(), "local")?,
+        Member::node(&node, "local")?,
     )?)?;
     let capability = store.bootstrap_capability()?.capability;
     store.bootstrap_network(state.clone(), &capability, &admin.device_id()?)?;
@@ -37,6 +39,7 @@ fn fixture() -> Result<Fixture> {
         dir,
         store,
         admin,
+        node,
         network: state.genesis.network_id,
     })
 }
@@ -449,6 +452,162 @@ fn checking_a_link_tells_only_its_holder_whether_join_would_take_it_and_takes_no
             .store
             .invite_state(&hex::encode([10; 32]), &device)?,
         InviteState::Expired
+    );
+    Ok(())
+}
+
+#[test]
+fn node_issued_invite_allows_join_and_keeps_manager_approval_gate() -> Result<()> {
+    let mut fixture = fixture()?;
+    let node_id = fixture.node.device_id()?;
+    let admin_id = fixture.admin.device_id()?;
+    let secret = [11; 32];
+    let mut record = InviteRecord {
+        network_id: fixture.network.clone(),
+        invite_hash: invite_hash(&secret),
+        issuer: node_id.clone(),
+        expires_at_ms: now_ms() + 60_000,
+        signature: String::new(),
+    };
+    record.signature = fixture
+        .node
+        .sign_payload(INVITE_DOMAIN, &record.signing_payload()?)?;
+    let join_id = fixture.store.register_node_invite(&record, &node_id)?;
+    assert_eq!(
+        fixture.store.register_node_invite(&record, &node_id)?,
+        join_id
+    );
+
+    let outsider = LocalIdentity::generate();
+    let outsider_id = outsider.device_id()?;
+    let mut bad_record = InviteRecord {
+        network_id: fixture.network.clone(),
+        invite_hash: invite_hash(&[12; 32]),
+        issuer: outsider_id.clone(),
+        expires_at_ms: now_ms() + 60_000,
+        signature: String::new(),
+    };
+    bad_record.signature = outsider.sign_payload(INVITE_DOMAIN, &bad_record.signing_payload()?)?;
+    assert!(
+        fixture
+            .store
+            .register_node_invite(&bad_record, &outsider_id)
+            .is_err()
+    );
+
+    let joiner = LocalIdentity::generate();
+    let joiner_id = joiner.device_id()?;
+    let join = request(&joiner, secret, &random_hex(32))?;
+    let pending = fixture.store.join(&join, &joiner_id)?;
+    assert_eq!(pending.status, JoinStatus::Pending);
+
+    let operator_list = fixture.store.operator_pending_joins(&node_id)?;
+    assert_eq!(operator_list.len(), 1);
+    assert_eq!(operator_list[0].join_id, join_id);
+    let summary_json = serde_json::to_value(&operator_list[0])?;
+    for sensitive in ["commit", "admin_nonce", "joiner_nonce", "code"] {
+        assert!(
+            summary_json.get(sensitive).is_none(),
+            "operator summary must omit {sensitive}"
+        );
+    }
+    assert!(fixture.store.operator_pending_joins(&outsider_id).is_err());
+
+    let node_nonce = random_hex(32);
+    assert!(
+        fixture
+            .store
+            .approve_nonce(&join_id, &node_id, &node_nonce)
+            .is_err(),
+        "an admitted Node must never approve join requests"
+    );
+
+    let admin_nonce = random_hex(32);
+    let confirming = fixture
+        .store
+        .approve_nonce(&join_id, &admin_id, &admin_nonce)?;
+    assert_eq!(confirming.status, JoinStatus::Confirming);
+
+    let after_confirm = fixture.store.operator_pending_joins(&node_id)?;
+    assert!(
+        serde_json::to_value(&after_confirm[0])?
+            .get("admin_nonce")
+            .is_none(),
+        "operator summary must omit admin_nonce after confirmation starts"
+    );
+
+    // Non-manager client cannot register node invites or read operator summaries.
+    let mut non_manager_state = fixture.store.public_state()?;
+    let view = non_manager_state.project()?;
+    let member_client = LocalIdentity::generate();
+    let member_client_id = member_client.device_id()?;
+    let grant = GovernanceEvent::grant(
+        &fixture.admin,
+        &view,
+        Member::client(&member_client, "viewer", false)?,
+    )?;
+    non_manager_state.append(grant)?;
+    let store = &mut fixture.store;
+    store.install_state(non_manager_state)?;
+    let mut client_record = InviteRecord {
+        network_id: fixture.network.clone(),
+        invite_hash: invite_hash(&[13; 32]),
+        issuer: member_client_id.clone(),
+        expires_at_ms: now_ms() + 60_000,
+        signature: String::new(),
+    };
+    client_record.signature =
+        member_client.sign_payload(INVITE_DOMAIN, &client_record.signing_payload()?)?;
+    assert!(
+        store
+            .register_node_invite(&client_record, &member_client_id)
+            .is_err()
+    );
+    assert!(store.operator_pending_joins(&member_client_id).is_err());
+
+    // Node cannot consume the manager invite quota.
+    for i in 0..MAX_NODE_PENDING_INVITES {
+        let mut r = InviteRecord {
+            network_id: fixture.network.clone(),
+            invite_hash: invite_hash(&[(20 + i) as u8; 32]),
+            issuer: node_id.clone(),
+            expires_at_ms: now_ms() + 60_000,
+            signature: String::new(),
+        };
+        r.signature = fixture
+            .node
+            .sign_payload(INVITE_DOMAIN, &r.signing_payload()?)?;
+        store.register_node_invite(&r, &node_id)?;
+    }
+    let mut overflow = InviteRecord {
+        network_id: fixture.network.clone(),
+        invite_hash: invite_hash(&[99; 32]),
+        issuer: node_id.clone(),
+        expires_at_ms: now_ms() + 60_000,
+        signature: String::new(),
+    };
+    overflow.signature = fixture
+        .node
+        .sign_payload(INVITE_DOMAIN, &overflow.signing_payload()?)?;
+    assert!(store.register_node_invite(&overflow, &node_id).is_err());
+
+    let mut admin_record = InviteRecord {
+        network_id: fixture.network.clone(),
+        invite_hash: invite_hash(&[100; 32]),
+        issuer: admin_id.clone(),
+        expires_at_ms: now_ms() + 60_000,
+        signature: String::new(),
+    };
+    admin_record.signature = fixture
+        .admin
+        .sign_payload(INVITE_DOMAIN, &admin_record.signing_payload()?)?;
+    assert!(store.register_invite(&admin_record, &admin_id).is_ok());
+
+    // Node cannot approve_grant even with a grant signed by its own key.
+    let view = store.public_state()?.project()?;
+    assert!(
+        GovernanceEvent::grant(&fixture.node, &view, Member::node(&joiner, "joiner")?).is_err(),
+        "a Node cannot sign a valid governance grant"
     );
     Ok(())
 }
