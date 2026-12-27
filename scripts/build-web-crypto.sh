@@ -25,7 +25,7 @@ mkdir -p "$out"
   --target web --out-dir "$out"
 opt="${WASM_OPT:-wasm-opt}"
 if command -v "$opt" >/dev/null 2>&1; then
-  "$opt" -Oz "$out/vibeface_secure_bg.wasm" -o "$out/vibeface_secure_bg.wasm"
+  "$opt" -Oz --enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int "$out/vibeface_secure_bg.wasm" -o "$out/vibeface_secure_bg.wasm"
 else
   printf 'wasm-opt not found; keeping the unoptimized module.\n' >&2
 fi
