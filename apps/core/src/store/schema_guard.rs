@@ -3,6 +3,15 @@ use anyhow::{Result, bail, ensure};
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 
+#[allow(dead_code)]
+const DERIVED_TABLES: &[&str] = &["tickets"];
+
+#[allow(dead_code)]
+const DERIVED_INDEXES: &[(&str, &str)] = &[
+    ("tickets", "tickets_state_updated"),
+    ("tickets", "tickets_target_updated"),
+];
+
 const EXPECTED_TABLES: &[&str] = &[
     "addresses",
     "identity_meta",
