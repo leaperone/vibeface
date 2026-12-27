@@ -165,7 +165,7 @@ async function selfTest() {
   const artifacts = path.join(repo, '.artifacts');
   fs.mkdirSync(artifacts, { recursive: true });
   const scratch = fs.mkdtempSync(path.join(artifacts, 'npm-self-test-'));
-  const version = '1.2.3-hourly.2026101909';
+  const version = '1.2.3-hourly.20261019090000';
   const commit = 'a'.repeat(40);
   try {
     const input = path.join(scratch, 'input');
@@ -221,7 +221,7 @@ async function selfTest() {
     assert.equal(run(core, ['--version']), 'vibeface-core 2.3.4\n');
     const installedBuild = JSON.parse(fs.readFileSync(path.join(path.dirname(core), 'BUILD-INFO.json'), 'utf8'));
     assert.deepEqual([installedBuild.version, installedBuild.core_version, installedBuild.app_version],
-      ['1.2.3-hourly.2026101909', '2.3.4', '3.4.5-rc.2']);
+      ['1.2.3-hourly.20261019090000', '2.3.4', '3.4.5-rc.2']);
     assert.deepEqual([installedBuild.source_commit, installedBuild.core_source_commit, installedBuild.app_source_commit],
       ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)]);
     assert.equal(spawnSync(binary, ['exit']).status, 23);
@@ -252,7 +252,7 @@ async function selfTest() {
       fs.writeFileSync(manifest, JSON.stringify({ ...build, [field]: '1.2.3-nightly.20261019.1' }));
       repack(target);
       assert.throws(() => pack(input, path.join(scratch, `mixed-${field}`), version, commit), /invalid component release version/);
-      fs.writeFileSync(manifest, JSON.stringify({ ...build, [field]: '1.2.3-hourly.2026101910' }));
+      fs.writeFileSync(manifest, JSON.stringify({ ...build, [field]: '1.2.3-hourly.20261019100000' }));
       repack(target);
       assert.throws(() => pack(input, path.join(scratch, `pins-${field}`), version, commit), /dependency pins mismatch across native targets/);
     }
@@ -333,11 +333,11 @@ async function selfTest() {
     fs.symlinkSync('/tmp/vibeface-outside-package', path.join(sources.get(target), 'link'));
     repack(target);
     assert.throws(() => pack(input, path.join(scratch, 'unsafe-archive'), version, commit), /links or special files/);
-    parseReleaseVersion('1.2.3-hourly.2026101923');
-    for (const invalid of ['1.2.3-nightly.20261019.1', '1.2.3-hourly.20261019', '1.2.3-hourly.2026101900.1']) {
+    parseReleaseVersion('1.2.3-hourly.20261019230000');
+    for (const invalid of ['1.2.3-nightly.20261019.1', '1.2.3-hourly.20261019', '1.2.3-hourly.20261019000000.1']) {
       assert.throws(() => parseReleaseVersion(invalid), /invalid component release version/);
     }
-    for (const invalid of ['1.2.3-hourly.2026022912', '1.2.3-hourly.2026101924', '1.2.3-hourly.0000101900']) {
+    for (const invalid of ['1.2.3-hourly.20260229120000', '1.2.3-hourly.20261019240000', '1.2.3-hourly.00001019000000']) {
       assert.throws(() => parseReleaseVersion(invalid), /invalid hourly date/);
     }
     console.log(`npm self-test passed: independent CLI/Core/App identities, consistent dependency pins across ${targets.length} targets including Windows, epoch/protocol rejection, global install without scripts, arguments, exit status, signals, checksums and unsafe archive rejection.`);

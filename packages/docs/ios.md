@@ -34,7 +34,7 @@ iOS 先通过 TestFlight 内测，验证后再上 App Store。当前工作流只
 输出包含经两个 bundle 的签名、证书和 App Group 权限校验的 SHA256 与来源收据。
 unsigned 收据只证明 bundle 元数据和设备架构，不证明签名权限。只配置部分 secrets 时构建失败。
 
-Hourly 协调器在 Tag 提交中把 iOS `buildNumber` 设为 `YYMM.DD.HH`（UTC），main 上的值不变。
+Hourly 协调器在 Tag 提交中把 iOS `buildNumber` 设为 `YYMM.DD.<int(HHMMSS)>`（UTC，末段为去掉前导零的 `HHMMSS` 整数，例如 `2611.14.90000`），main 上的值不变。
 构建号按 Apple 的 CFBundleVersion 分段规则验证；末段超出上限时停止，不重置或自动进位。
 Mobile 的 marketing version 仍保持 `0.0.1`。
 

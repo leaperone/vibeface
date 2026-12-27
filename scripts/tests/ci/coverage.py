@@ -163,7 +163,7 @@ def changed_ranges_and_metadata(scratch):
             needs = {"plan": {"result": "success"}, **{job: {"result": "success" if job in selected["required_jobs"] else "skipped"} for job in JOBS}}
             gate(needs, selected)
         coverage_self_test(directory, base, new_base)
-        for version, channel in (("1.2.3", "stable"), ("1.2.3-rc.2", "rc"), ("1.2.3-hourly.2026101923", "hourly")):
+        for version, channel in (("1.2.3", "stable"), ("1.2.3-rc.2", "rc"), ("1.2.3-hourly.20261019230000", "hourly")):
             cargo_metadata = {"packages": [{"name": "vibeface", "version": version, "rust_version": "1.89"}]}
             with patch("subprocess.check_output", return_value=json.dumps(cargo_metadata)), patch("ci.git", return_value=b"a" * 40), patch("release_source.validate_source") as ancestor:
                 assert release_metadata("branch", "")["channel"] == channel
@@ -172,7 +172,7 @@ def changed_ranges_and_metadata(scratch):
                 expect_failure(lambda: release_metadata("tag", "cli-v0.0.0"))
                 for other in ("core", "app", "desktop", "mobile", "www"):
                     expect_failure(lambda: release_metadata("tag", f"{other}-v{version}"))
-        for version in ("01.2.3", "1.2.3-nightly.20261019.1", "1.2.3-hourly.2026022912", "1.2.3-hourly.2026101924", "1.2.3-hourly.20261019", "1.2.3-hourly.2026101900.1", "1.2.3+build"):
+        for version in ("01.2.3", "1.2.3-nightly.20261019.1", "1.2.3-hourly.20260229120000", "1.2.3-hourly.20261019240000", "1.2.3-hourly.20261019", "1.2.3-hourly.20261019000000.1", "1.2.3+build"):
             cargo_metadata = {"packages": [{"name": "vibeface", "version": version, "rust_version": "1.89"}]}
             with patch("subprocess.check_output", return_value=json.dumps(cargo_metadata)):
                 expect_failure(lambda: release_metadata("branch", ""))

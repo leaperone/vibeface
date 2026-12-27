@@ -288,7 +288,7 @@ function selfTest() {
   fs.mkdirSync(artifacts, { recursive: true });
   const scratch = fs.mkdtempSync(path.join(artifacts, 'desktop-build-'));
   try {
-    const version = '9.9.9-hourly.2026110712';
+    const version = '9.9.9-hourly.20261107120000';
     const commit = 'a'.repeat(40);
     const target = 'aarch64-apple-darwin';
     const bundle = path.join(scratch, `vibeface-${version}-${target}`);
@@ -325,7 +325,7 @@ function selfTest() {
     assert.equal(sealed.size, Object.keys(entries).length + 1, 'the sealed set covers every runtime file');
     const independent = readRuntime(bundle, target, contracts).info;
     assert.deepEqual([independent.version, independent.core_version, independent.app_version],
-      ['9.9.9-hourly.2026110712', '2.3.4', '3.4.5-rc.2']);
+      ['9.9.9-hourly.20261107120000', '2.3.4', '3.4.5-rc.2']);
     assert.deepEqual([independent.source_commit, independent.core_source_commit, independent.app_source_commit],
       ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)]);
 

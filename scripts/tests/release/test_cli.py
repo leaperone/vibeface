@@ -21,7 +21,7 @@ import tarfile
 import unittest
 from tests.release.support import Fixture, SOURCE, TARGETS, CLI, VERSIONS, CONTRACTS, pin, write_json
 
-IDENTITY = '{"app": "cli", "version": "0.0.1-hourly.2026111409", "tag": "cli-v0.0.1-hourly.2026111409", "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "channel": "hourly"}\n'
+IDENTITY = '{"app": "cli", "version": "0.0.1-hourly.20261114090000", "tag": "cli-v0.0.1-hourly.20261114090000", "source_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "channel": "hourly"}\n'
 SELF_TEST = 'Independent release self-test passed: six tags, independent pins, sealed bytes and tampering rejection\n'
 
 
@@ -127,9 +127,9 @@ class CliContracts(unittest.TestCase):
         with Fixture() as f:
             for argv in ([], ['unknown'], ['plan'], ['plan', '--app', 'invalid'], ['component','app']):
                 self.assertEqual(f.cli(*argv, code=2).stdout, '')
-            for tag in ('core-v' + CLI, 'cli-v1.0.0-nightly.1', 'cli-v1.0.0-hourly.2026111424', 'cli-v1.0.0-hourly.2026023000'):
+            for tag in ('core-v' + CLI, 'cli-v1.0.0-nightly.1', 'cli-v1.0.0-hourly.20261114240000', 'cli-v1.0.0-hourly.20260230000000'):
                 self.assertEqual(f.cli('plan','--app','cli','--tag',tag,code=1).stdout, '')
-            for value in ('1.0.0-hourly.2026111424', '1.0.0-hourly.2026023000', 'invalid'):
+            for value in ('1.0.0-hourly.20261114240000', '1.0.0-hourly.20260230000000', 'invalid'):
                 (f.root/'apps/cli/Cargo.toml').write_text('version = ' + json.dumps(value))
                 self.assertEqual(f.cli('plan','--app','cli',code=1).stdout, '')
 
@@ -310,8 +310,8 @@ class CliContracts(unittest.TestCase):
                 apk=f.root/'fixture.apk';apk.write_bytes(b'apk fixture\n')
                 self.assertEqual(f.cli('mobile-provenance',apk).stdout,'')
                 self.assertEqual(json.loads(apk.with_name(apk.name+'.provenance.json').read_text()),dict(version=CLI,sourceCommit='a'*40,
-                    sha256=hashlib.sha256(apk.read_bytes()).hexdigest(),applicationId='cn.leaperone.vibeface',versionCode=26111409,versionName='1.0.0'))
-                for badging in ("package: name='other' versionCode='26111409' versionName='1.0.0'", "package: name='cn.leaperone.vibeface' versionCode='1' versionName='1.0.0'", "package: name='cn.leaperone.vibeface' versionCode='26111409' versionName='9.0.0'"):
+                    sha256=hashlib.sha256(apk.read_bytes()).hexdigest(),applicationId='cn.leaperone.vibeface',versionCode=57421200,versionName='1.0.0'))
+                for badging in ("package: name='other' versionCode='57421200' versionName='1.0.0'", "package: name='cn.leaperone.vibeface' versionCode='1' versionName='1.0.0'", "package: name='cn.leaperone.vibeface' versionCode='57421200' versionName='9.0.0'"):
                     f.change(badging=badging);f.cli('mobile-provenance',apk,code=1)
 
     def test_publish_and_selftest_real_entrypoints(self):
@@ -368,10 +368,10 @@ class CliContracts(unittest.TestCase):
                     info_name = 'Payload/Vibeface.app/Info.plist' if index else 'Vibeface.xcarchive/Products/Applications/Vibeface.app/Info.plist'
                     with zipfile.ZipFile(path, 'w') as archive:
                         archive.writestr(info_name, plistlib.dumps(dict(CFBundleIdentifier='cn.leaperone.vibeface',
-                            CFBundleShortVersionString='1.0.0', CFBundleVersion='2611.14.9', CFBundleSupportedPlatforms=['iPhoneOS'],
+                            CFBundleShortVersionString='1.0.0', CFBundleVersion='2611.14.90000', CFBundleSupportedPlatforms=['iPhoneOS'],
                             ExpoShareIntoAppGroupId='group.one.leaper.vibeface')))
                         share_info = dict(CFBundleIdentifier='one.leaper.vibeface.share', CFBundleShortVersionString='1.0.0',
-                            CFBundleVersion='2611.14.9', CFBundleSupportedPlatforms=['iPhoneOS'], CFBundleDisplayName='Vibeface',
+                            CFBundleVersion='2611.14.90000', CFBundleSupportedPlatforms=['iPhoneOS'], CFBundleDisplayName='Vibeface',
                             AppGroupId='group.one.leaper.vibeface', CFBundlePackageType='XPC!',
                             NSExtension={'NSExtensionPointIdentifier': 'com.apple.share-services'})
                         share_prefix = info_name.rsplit('/', 1)[0] + '/PlugIns/expo-sharing-extension.appex/'
@@ -382,11 +382,11 @@ class CliContracts(unittest.TestCase):
                     sha = hashlib.sha256(path.read_bytes()).hexdigest()
                     path.with_name(name + '.sha256').write_text(sha + '  ' + name + '\n')
                     receipt = dict(schema=1, platform='ios-device', source_sha='a' * 40, release_version=CLI,
-                        bundle_identifier='cn.leaperone.vibeface', bundle_short_version='1.0.0', build_number='2611.14.9',
+                        bundle_identifier='cn.leaperone.vibeface', bundle_short_version='1.0.0', build_number='2611.14.90000',
                         artifact=name, sha256=sha, signed=signed, installable=bool(index),
                         kind='signed-ios-ipa' if index else state + '-xcarchive-inspection-only',
                         share_extension=dict(bundle_identifier='one.leaper.vibeface.share', bundle_short_version='1.0.0',
-                            build_number='2611.14.9', display_name='Vibeface', app_group_identifier='group.one.leaper.vibeface',
+                            build_number='2611.14.90000', display_name='Vibeface', app_group_identifier='group.one.leaper.vibeface',
                             extension_point_identifier='com.apple.share-services'))
                     if index:
                         receipt.update(distribution_method='ad-hoc', team_id='ABCDE12345', provisioning_profile_uuid='fixture-uuid',

@@ -19,7 +19,7 @@ import time
 from zoneinfo import ZoneInfo
 
 
-COORDINATOR_SCHEMA = 3
+COORDINATOR_SCHEMA = 4
 REPO = release_format.GITHUB_REPO
 CLIENT_APPS = ('app', 'cli', 'desktop', 'mobile')
 CLIENT_TIME_ZONE = 'America/Los_Angeles'
@@ -164,8 +164,13 @@ def is_ancestor(ancestor, source):
 
 def pending_attempt(app, base, batch, pins):
     """Reuse pending builds and cap retries for the same release inputs."""
-    tags = sorted(release_context.git('tag', '--list', app + '-v*-hourly.*').splitlines(),
-                  key=lambda tag: version_key(release_format.parse_tag(tag)[1]), reverse=True)
+    tags = []
+    for tag in release_context.git('tag', '--list', app + '-v*-hourly.*').splitlines():
+        try:
+            tags.append((version_key(release_format.parse_tag(tag)[1]), tag))
+        except ValueError:
+            continue
+    tags = [tag for _, tag in sorted(tags, reverse=True)]
     failures = 0
     for tag in tags:
         source = release_context.git('rev-parse', tag + '^{commit}')
@@ -342,11 +347,15 @@ def report_core_lag(now, base, outcome):
 
 def run_hourly(now):
     require_coordinator_context()
-    batch = now.astimezone(datetime.timezone.utc).strftime('%Y%m%d%H')
+    batch = now.astimezone(datetime.timezone.utc).strftime('%Y%m%d%H%M%S')
     release_context.git('fetch', '--quiet', 'origin', 'main', '--tags')
     base = green_main()
     previous = latest_release_tags(('core',))
-    outcomes = {'core': reconcile_app('core', base, batch, {}, previous.get('core'))}
+    previous_tag = previous.get('core')
+    if previous_tag and version_key(release_format.parse_tag(previous_tag)[1]) > version_key(release_source.hourly_version('core', base, batch)):
+        outcomes = {'core': {'status': 'superseded', 'tag': previous_tag}}
+    else:
+        outcomes = {'core': reconcile_app('core', base, batch, {}, previous_tag)}
     print(json.dumps({'batch': batch, 'main_commit': base, 'applications': outcomes}, indent=2))
     report_core_lag(now, base, outcomes['core'])
     release_format.require(outcomes['core']['status'] != 'failed_source_requires_fix', 'Core release retries exhausted')
@@ -374,7 +383,10 @@ def client_source(cutoff, batch):
     sources = set()
     for app in CLIENT_APPS:
         for tag in release_context.git('tag', '--list', f'{app}-v*-hourly.*').splitlines():
-            _, version, _ = release_format.parse_tag(tag)
+            try:
+                _, version, _ = release_format.parse_tag(tag)
+            except ValueError:
+                continue
             tag_batch = version.rsplit('.', 1)[1]
             if tag_batch < batch:
                 continue
@@ -397,7 +409,10 @@ def client_source(cutoff, batch):
 
 def client_core_pin(batch, base, previous):
     for tag in release_context.git('tag', '--list', f'cli-v*-hourly.{batch}').splitlines():
-        _, version, _ = release_format.parse_tag(tag)
+        try:
+            _, version, _ = release_format.parse_tag(tag)
+        except ValueError:
+            continue
         if version.rsplit('.', 1)[1] != batch:
             continue
         source = release_context.git('rev-parse', tag + '^{commit}')
@@ -424,7 +439,7 @@ def run_clients():
     created = datetime.datetime.fromisoformat(run['created_at'])
     cutoff = client_batch_cutoff(created, event)
     print(json.dumps({'trigger': event, 'cutoff': cutoff.isoformat(), 'lag_seconds': int((created - cutoff).total_seconds())}))
-    batch = cutoff.strftime('%Y%m%d%H')
+    batch = cutoff.strftime('%Y%m%d%H%M%S')
     recent = api(f"actions/workflows/{run['workflow_id']}/runs?branch=main&per_page=100")['workflow_runs']
     for candidate in recent:
         candidate_event = candidate.get('event')
@@ -519,8 +534,8 @@ def self_test():
     source = release_context.git('rev-parse', 'HEAD')
     for app in release_format.APPS:
         selected = pins if app == 'cli' else {'cli': pin('cli')} if app == 'desktop' else {}
-        value, changes = release_source.generated(app, source, '2026111409', selected)
-        assert value == '0.0.1-hourly.2026111409'
+        value, changes = release_source.generated(app, source, '20261114090000', selected)
+        assert value == '0.0.1-hourly.20261114090000'
         assert release_source.version_path(app) in changes
         for other in release_format.APPS:
             if other != app:
@@ -532,7 +547,8 @@ def self_test():
             assert len(modified) == 1 and f'name = "{release_source.RUST[app]}"' in modified[0]
         if app == 'mobile':
             mobile = json.loads(changes[release_source.version_path(app)])['expo']
-            assert mobile['android']['versionCode'] == 26111409 and mobile['ios']['buildNumber'] == '2611.14.9'
+            expected_code, expected_ios = release_source.build_numbers('20261114090000')
+            assert mobile['android']['versionCode'] == expected_code and mobile['ios']['buildNumber'] == expected_ios
     assert input_digest('core', source) == input_digest('core', source)
     with mock.patch.object(release_context, 'git', return_value='100644 blob ' + 'a' * 40 + '\tCargo.toml\n'):
         unchanged = input_digest('app', source)
@@ -569,7 +585,10 @@ def main():
     elif args.clients:
         run_clients()
     else:
-        run_hourly(datetime.datetime.now(datetime.timezone.utc))
+        run_id = os.environ.get('GITHUB_RUN_ID')
+        now = (datetime.datetime.fromisoformat(api('actions/runs/' + run_id)['created_at'])
+               if run_id else datetime.datetime.now(datetime.timezone.utc))
+        run_hourly(now)
 
 
 if __name__ == '__main__':

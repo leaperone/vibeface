@@ -2202,7 +2202,7 @@ mod tests {
         let root = sandbox();
         let data = root.join("data");
         private_dir(&data)?;
-        let package = sealed_package(&root, "1.0.0-hourly.2026111701");
+        let package = sealed_package(&root, "1.0.0-hourly.20261117010000");
         privatefs::link_dir(&package, &root.join("current"))?;
         assert_eq!(
             service_install_root(&data, &package.join(PROGRAMS[0]))?,
@@ -2272,7 +2272,7 @@ mod tests {
     #[test]
     fn npm_installation_requires_matching_package_metadata() {
         let root = sandbox();
-        let original = package(&root, "1.2.3-hourly.2026101909");
+        let original = package(&root, "1.2.3-hourly.20261019090000");
         assert_eq!(npm_install_root(&original.join(PROGRAMS[0])).unwrap(), None);
         fs::create_dir_all(root.join("vendor")).unwrap();
         let target = if cfg!(windows) {
@@ -2286,7 +2286,7 @@ mod tests {
         fs::write(root.join("bin/vibeface.mjs"), b"launcher").unwrap();
         fs::write(
             root.join("package.json"),
-            r#"{"name":"@leaperone/vibeface","version":"1.2.3-hourly.2026101909"}"#,
+            r#"{"name":"@leaperone/vibeface","version":"1.2.3-hourly.20261019090000"}"#,
         )
         .unwrap();
         assert_eq!(
@@ -2294,8 +2294,8 @@ mod tests {
             Some(root.clone())
         );
         for metadata in [
-            r#"{"name":"another-package","version":"1.2.3-hourly.2026101909"}"#,
-            r#"{"name":"vibeface","version":"1.2.3-hourly.2026101909"}"#,
+            r#"{"name":"another-package","version":"1.2.3-hourly.20261019090000"}"#,
+            r#"{"name":"vibeface","version":"1.2.3-hourly.20261019090000"}"#,
             r#"{"name":"@leaperone/vibeface","version":"2.0.0"}"#,
             r#"{"name":"@leaperone/vibeface"}"#,
         ] {

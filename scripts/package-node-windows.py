@@ -56,7 +56,7 @@ def self_test():
     web_files = release_assembly.node_web_files()
     scratch = release_context.ROOT / '.artifacts/windows-package-tests'
     scratch.mkdir(parents=True, exist_ok=True)
-    versions = {'cli': '0.0.1-hourly.2026111409', 'core': '2.3.4', 'app': '3.4.5-rc.2'}
+    versions = {'cli': '0.0.1-hourly.20261114090000', 'core': '2.3.4', 'app': '3.4.5-rc.2'}
     version = versions['cli']
     source = 'a' * 40
     installers = scratch / 'service-installers'

@@ -247,7 +247,7 @@ function selfTest() {
     const entitlementSource = fs.readFileSync(path.join(repo, 'apps/desktop/build/entitlements.mac.plist'), 'utf8');
     const configuredPermissions = Object.fromEntries([...entitlementSource.matchAll(/<key>([^<]+)<\/key>\s*<(true|false)\s*\/>/g)].map(match => [match[1], match[2] === 'true']));
     verifyMacEntitlements(configuredPermissions);
-    const version = '9.9.9-hourly.2026110712';
+    const version = '9.9.9-hourly.20261107120000';
     const commit = 'a'.repeat(40);
     const runtimeVersion = '2.3.4';
     const runtimeCommit = 'b'.repeat(40);

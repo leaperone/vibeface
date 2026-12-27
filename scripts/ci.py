@@ -312,13 +312,13 @@ def release_metadata(ref_type, ref_name):
     package = next(package for package in metadata["packages"] if package["name"] == "vibeface")
     version = package["version"]
     number = r"(?:0|[1-9][0-9]*)"
-    match = re.fullmatch(rf"{number}\.{number}\.{number}(?:-(hourly)\.([0-9]{{10}})|-(rc)\.([1-9][0-9]*))?", version)
+    match = re.fullmatch(rf"{number}\.{number}\.{number}(?:-(hourly)\.([0-9]{{14}})|-(rc)\.([1-9][0-9]*))?", version)
     if not match:
-        raise ValueError("Expected X.Y.Z, X.Y.Z-hourly.YYYYMMDDHH or X.Y.Z-rc.N")
+        raise ValueError("Expected X.Y.Z, X.Y.Z-hourly.YYYYMMDDHHMMSS or X.Y.Z-rc.N")
     channel = "hourly" if match[1] else "rc" if match[3] else "stable"
     if channel == "hourly":
         stamp = match[2]
-        datetime.datetime(int(stamp[:4]), int(stamp[4:6]), int(stamp[6:8]), int(stamp[8:]))
+        datetime.datetime(int(stamp[:4]), int(stamp[4:6]), int(stamp[6:8]), int(stamp[8:10]), int(stamp[10:12]), int(stamp[12:14]))
     if ref_type == "tag":
         if ref_name != f"cli-v{version}":
             raise ValueError("Release tag must exactly match the Cargo version")

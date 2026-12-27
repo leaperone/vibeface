@@ -52,7 +52,7 @@ def self_test():
     from unittest.mock import patch
     source = 'a' * 40
     for app in release_format.APPS:
-        context = dict(app=app, version='0.0.1-hourly.2026111409', channel='hourly', tag=app+'-v0.0.1-hourly.2026111409', source_commit=source)
+        context = dict(app=app, version='0.0.1-hourly.20261114090000', channel='hourly', tag=app+'-v0.0.1-hourly.20261114090000', source_commit=source)
         env = dict(RELEASE_TAG=context['tag'], PUBLISH='true', GITHUB_REPOSITORY=release_format.GITHUB_REPO,
                    GITHUB_REF='refs/tags/'+context['tag'], GITHUB_SHA=source)
         with patch.object(release_publisher, 'plan', side_effect=lambda *_, c=context, **__: c.copy()):

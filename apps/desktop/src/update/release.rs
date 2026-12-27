@@ -36,7 +36,13 @@ impl Channel {
         }
         match label {
             "rc" if number.parse::<u64>().is_ok_and(|number| number > 0) => Some(Self::Candidate),
-            "hourly" if number.len() == 10 && number[8..].parse::<u8>().ok()? < 24 => {
+            "hourly"
+                if number.len() == 14
+                    && valid_date(&number[..8])
+                    && number[8..10].parse::<u8>().ok()? < 24
+                    && number[10..12].parse::<u8>().ok()? < 60
+                    && number[12..14].parse::<u8>().ok()? < 60 =>
+            {
                 Some(Self::Hourly)
             }
             _ => None,
@@ -50,6 +56,34 @@ impl Channel {
             Self::Hourly => "hourly",
         }
     }
+}
+
+fn valid_date(date: &str) -> bool {
+    if date.len() != 8 || !date.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let year = date[..4].parse::<u32>().unwrap_or(0);
+    let month = date[4..6].parse::<usize>().unwrap_or(0);
+    let day = date[6..].parse::<u32>().unwrap_or(0);
+    if year == 0 || !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    (1..=days[month - 1]).contains(&day)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -568,13 +602,13 @@ mod tests {
     #[test]
     fn chooses_only_newer_desktop_tags_in_the_same_channel() {
         let refs = [
-            "desktop-v0.0.1-hourly.2026111705",
-            "desktop-v0.0.1-hourly.2026111817",
+            "desktop-v0.0.1-hourly.20261117050000",
+            "desktop-v0.0.1-hourly.20261118170000",
             "desktop-v0.0.2-rc.3",
             "desktop-v0.0.2",
-            "desktop-v0.0.1-hourly.2026111807",
-            "cli-v0.0.1-hourly.2026111820",
-            "desktop-v0.0.1-hourly.2026111825",
+            "desktop-v0.0.1-hourly.20261118070000",
+            "cli-v0.0.1-hourly.20261118200000",
+            "desktop-v0.0.1-hourly.20261118250000",
         ]
         .into_iter()
         .map(|tag| TagRef {
@@ -587,7 +621,7 @@ mod tests {
         .collect();
         let result = candidate_refs(
             refs,
-            &"0.0.1-hourly.2026111706".parse().unwrap(),
+            &"0.0.1-hourly.20261117060000".parse().unwrap(),
             Channel::Hourly,
         );
         assert_eq!(
@@ -595,8 +629,25 @@ mod tests {
                 .into_iter()
                 .map(|(version, _)| version.to_string())
                 .collect::<Vec<_>>(),
-            ["0.0.1-hourly.2026111817", "0.0.1-hourly.2026111807"]
+            ["0.0.1-hourly.20261118170000", "0.0.1-hourly.20261118070000"]
         );
+    }
+
+    #[test]
+    fn rejects_invalid_hourly_calendar_dates_and_times() {
+        for invalid in [
+            "0.0.1-hourly.20260229000000",
+            "0.0.1-hourly.20261301000000",
+            "0.0.1-hourly.20261114240000",
+            "0.0.1-hourly.20261114006000",
+            "0.0.1-hourly.20261114000060",
+        ] {
+            let version: Version = invalid.parse().unwrap();
+            assert!(
+                Channel::of(&version).is_none(),
+                "{invalid} should be rejected"
+            );
+        }
     }
 
     #[test]

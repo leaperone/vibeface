@@ -1592,8 +1592,8 @@ mod tests {
             "data_dir": "/fixture/node",
             "device_id": "a".repeat(64),
             "status": "running",
-            "core_version": "0.0.1-hourly.2026110812",
-            "version": "0.0.1-hourly.2026110812",
+            "core_version": "0.0.1-hourly.20261108120000",
+            "version": "0.0.1-hourly.20261108120000",
             "maintenance_socket": "/fixture/node/maintenance.sock",
             "listen": "127.0.0.1:4790",
             "local_listen": "127.0.0.1:4791",
@@ -1611,7 +1611,7 @@ mod tests {
         assert_eq!(inspected.status, NodeStatus::Running);
         assert_eq!(
             running_core_version(&inspected).unwrap(),
-            "0.0.1-hourly.2026110812"
+            "0.0.1-hourly.20261108120000"
         );
         let mut missing_identity = report;
         missing_identity
@@ -1625,35 +1625,37 @@ mod tests {
     fn runtime_update_availability_covers_current_newer_conflict_and_downgrade() {
         let root = temp("runtime-compare");
         let bundled = sealed_fixture_version(&root.join("bundled"), env!("CARGO_PKG_VERSION"));
-        let installed = sealed_fixture_version(&root.join("installed"), "0.0.1-hourly.2026110712");
+        let installed =
+            sealed_fixture_version(&root.join("installed"), "0.0.1-hourly.20261107120000");
         let newer = runtime_update_for_packages(&bundled, Some(&installed), None).unwrap();
         assert_eq!(newer.availability, UpdateAvailability::NewerAvailable);
         let matching = sealed_fixture_version(&root.join("matching"), env!("CARGO_PKG_VERSION"));
         let build_path = matching.join("BUILD-INFO.json");
         let mut build: serde_json::Value =
             serde_json::from_slice(&fs::read(&build_path).unwrap()).unwrap();
-        build["core_version"] = "0.0.1-hourly.2026110711".into();
+        build["core_version"] = "0.0.1-hourly.20261107110000".into();
         fs::write(build_path, serde_json::to_vec(&build).unwrap()).unwrap();
         reseal(&matching);
         let current = runtime_update_for_packages(
             &matching,
             Some(&matching),
-            Some("0.0.1-hourly.2026110711"),
+            Some("0.0.1-hourly.20261107110000"),
         )
         .unwrap();
         assert_eq!(current.availability, UpdateAvailability::Current);
         let downgraded =
-            sealed_fixture_version(&root.join("downgraded"), "0.0.1-hourly.2026110612");
+            sealed_fixture_version(&root.join("downgraded"), "0.0.1-hourly.20261106120000");
         let downgrade = runtime_update_for_packages(&downgraded, Some(&installed), None).unwrap();
         assert_eq!(downgrade.availability, UpdateAvailability::DowngradeRefused);
-        let same_version = sealed_fixture_version(&root.join("same"), "0.0.1-hourly.2026110712");
+        let same_version =
+            sealed_fixture_version(&root.join("same"), "0.0.1-hourly.20261107120000");
         fs::write(installed.join("web/index.html"), b"changed-bytes").unwrap();
         let conflict = runtime_update_for_packages(&same_version, Some(&installed), None).unwrap();
         assert_eq!(conflict.availability, UpdateAvailability::ImmutableConflict);
         let mismatch = runtime_update_for_packages(
             &matching,
             Some(&matching),
-            Some("0.0.1-hourly.2026110612"),
+            Some("0.0.1-hourly.20261106120000"),
         )
         .unwrap();
         assert_eq!(mismatch.availability, UpdateAvailability::NewerAvailable);
@@ -1666,7 +1668,7 @@ mod tests {
         let managed = root.join("managed");
         fs::create_dir(&managed).unwrap();
         privatefs::restrict_dir(&managed).unwrap();
-        let first = sealed_fixture_version(&root.join("first"), "0.0.1-hourly.2026110712");
+        let first = sealed_fixture_version(&root.join("first"), "0.0.1-hourly.20261107120000");
         let first_release = stage_runtime_release(&managed, &first).unwrap();
         crate::update::switch_managed_current(&managed, &first_release).unwrap();
         let current_before = managed_package_version(&managed_current(&managed).unwrap()).unwrap();
@@ -1674,7 +1676,7 @@ mod tests {
         stage_runtime_release(&managed, &second).unwrap();
         let current_after = managed_package_version(&managed_current(&managed).unwrap()).unwrap();
         assert_eq!(current_before, current_after);
-        assert_eq!(current_before, "0.0.1-hourly.2026110712");
+        assert_eq!(current_before, "0.0.1-hourly.20261107120000");
         fs::remove_dir_all(root).unwrap();
     }
 

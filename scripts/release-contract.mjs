@@ -61,15 +61,15 @@ export function loadRuntimeDefinitions(contract) {
 
 export function parseReleaseVersion(value) {
   assert(typeof value === 'string', 'invalid component release version');
-  const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(hourly)\.([0-9]{10})|-(rc)\.([1-9][0-9]*))?$/.exec(value);
+  const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(hourly)\.([0-9]{14})|-(rc)\.([1-9][0-9]*))?$/.exec(value);
   assert(match && match[0] === value, 'invalid component release version');
   const channel = match[4] ? 'hourly' : match[6] ? 'rc' : 'stable';
   if (channel === 'hourly') {
     const stamp = match[5];
-    const [year, month, day, hour] = [stamp.slice(0, 4), stamp.slice(4, 6), stamp.slice(6, 8), stamp.slice(8)].map(Number);
+    const [year, month, day, hour, minute, second] = [stamp.slice(0, 4), stamp.slice(4, 6), stamp.slice(6, 8), stamp.slice(8, 10), stamp.slice(10, 12), stamp.slice(12, 14)].map(Number);
     const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
     const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    assert(year >= 1 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1] && hour <= 23,
+    assert(year >= 1 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1] && hour <= 23 && minute <= 59 && second <= 59,
       'invalid hourly date');
   }
   return Object.freeze({ value, channel, parts: Object.freeze([match[1], match[2], match[3],

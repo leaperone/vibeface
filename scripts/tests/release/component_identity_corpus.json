@@ -26,13 +26,13 @@
     },
     {
       "name": "hourly",
-      "version": "0.0.1-hourly.2026111700",
+      "version": "0.0.1-hourly.20261117000000",
       "channel": "hourly",
       "valid": true
     },
     {
       "name": "leap-day",
-      "version": "0.0.1-hourly.2024022923",
+      "version": "0.0.1-hourly.20240229230000",
       "channel": "hourly",
       "valid": true
     },
@@ -68,31 +68,31 @@
     },
     {
       "name": "hourly-bad-hour",
-      "version": "0.0.1-hourly.2026111724",
+      "version": "0.0.1-hourly.20261117240000",
       "channel": "hourly",
       "valid": false
     },
     {
       "name": "hourly-bad-date",
-      "version": "0.0.1-hourly.2026023000",
+      "version": "0.0.1-hourly.20260230000000",
       "channel": "hourly",
       "valid": false
     },
     {
       "name": "hourly-bad-leap",
-      "version": "0.0.1-hourly.2026022900",
+      "version": "0.0.1-hourly.20260229000000",
       "channel": "hourly",
       "valid": false
     },
     {
       "name": "hourly-bad-month",
-      "version": "0.0.1-hourly.2026131700",
+      "version": "0.0.1-hourly.20261317000000",
       "channel": "hourly",
       "valid": false
     },
     {
       "name": "hourly-year-zero",
-      "version": "0.0.1-hourly.0000010100",
+      "version": "0.0.1-hourly.00000101000000",
       "channel": "hourly",
       "valid": false
     },

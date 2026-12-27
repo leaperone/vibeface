@@ -147,7 +147,7 @@ def self_test():
     source = 'a' * 40
     fake_info = {'schema': release_format.SCHEMA_VERSION, 'source_commit': source,
                  'channel': 'hourly', 'app': 'app',
-                 'tag': 'app-v0.0.1-hourly.2026111300', 'version': '0.0.1-hourly.2026111300'}
+                 'tag': 'app-v0.0.1-hourly.20261113000000', 'version': '0.0.1-hourly.20261113000000'}
     fake_remote = {'tag_name': fake_info['tag'], 'draft': False, 'prerelease': True, 'assets': []}
     with patch(__name__ + '.gh') as mocked_gh, \
             patch('release_publisher.published', return_value=(fake_info, fake_remote, 'c' * 64)):
@@ -163,16 +163,16 @@ def self_test():
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         source = 'b' * 40
-        tag = 'app-v0.0.1-hourly.2026111300'
-        component = root / 'vibeface-app-0.0.1-hourly.2026111300'
+        tag = 'app-v0.0.1-hourly.20261113000000'
+        component = root / 'vibeface-app-0.0.1-hourly.20261113000000'
         (component / 'web').mkdir(parents=True)
         (component / 'web/_shell.html').write_text('fixture')
         component_info = {'app': 'app', 'schema': release_format.SCHEMA_VERSION, 'tag': tag,
-                          'version': '0.0.1-hourly.2026111300', 'source_commit': source,
+                          'version': '0.0.1-hourly.20261113000000', 'source_commit': source,
                           'channel': 'hourly', 'target': None,
                           'files': release_archive.files(component)}
         (component / 'COMPONENT-INFO.json').write_text(json.dumps(component_info))
-        archive = root / 'vibeface-app-0.0.1-hourly.2026111300.tar.gz'
+        archive = root / 'vibeface-app-0.0.1-hourly.20261113000000.tar.gz'
         with tarfile.open(archive, 'w:gz') as output:
             output.add(component, arcname=component.name)
         checksum = archive.with_name(archive.name + '.sha256')

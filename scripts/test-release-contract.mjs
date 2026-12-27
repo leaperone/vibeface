@@ -20,7 +20,7 @@ const write = (root, name, content) => { const file = path.join(root, name); fs.
 const json = (root, name, value) => write(root, name, JSON.stringify(value));
 const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const contracts = { data_epoch: 1, update_protocol: 1 };
-const commit = 'a'.repeat(40), version = '1.2.3-hourly.2026101909';
+const commit = 'a'.repeat(40), version = '1.2.3-hourly.20261019090000';
 const info = target => ({ version, target, source_commit: commit, update_protocol: 1, data_epoch: 1,
   core_version: '2.3.4', core_source_commit: 'b'.repeat(40), app_version: '3.4.5-rc.2', app_source_commit: 'c'.repeat(40) });
 
@@ -236,7 +236,7 @@ function cliFixtures(root) {
   const cliManifest = value => `[package]\nname = "vibeface"\nversion = "${value}"\n`;
   const desktopManifest = value => `[package]\nname = "vibeface-desktop"\nversion = "${value}"\n[dependencies]\ngpui-kit = "=0.9.1"\n`;
   write(root, 'apps/cli/Cargo.toml', cliManifest(version));
-  write(root, 'apps/desktop/Cargo.toml', desktopManifest('9.9.9-hourly.2026110712'));
+  write(root, 'apps/desktop/Cargo.toml', desktopManifest('9.9.9-hourly.20261107120000'));
   // No inherited credentials or signing configuration. Fake tools reject unexpected operations.
   const tools = path.join(root, 'tools'); fs.mkdirSync(tools);
   write(root, 'tools/git', `#!${process.execPath}\nconst fs = require('node:fs'); const args = process.argv.slice(2); fs.appendFileSync(${JSON.stringify(path.join(root, 'external.log'))}, args.join(' ')+'\\n'); if (JSON.stringify(args) === '["rev-parse","HEAD"]') console.log('${commit}'); else { console.error('unexpected git operation'); process.exit(97); }\n`);
@@ -267,7 +267,7 @@ function cliFixtures(root) {
   }
   assert(!fs.existsSync(path.join(root, 'external.log')), 'invalid dates fail before external tools');
   assert(!fs.existsSync(path.join(root, 'forbidden.log')), 'invalid dates never start builds/signatures/network tools');
-  write(root, 'apps/cli/Cargo.toml', cliManifest(version)); write(root, 'apps/desktop/Cargo.toml', desktopManifest('9.9.9-hourly.2026110712'));
+  write(root, 'apps/cli/Cargo.toml', cliManifest(version)); write(root, 'apps/desktop/Cargo.toml', desktopManifest('9.9.9-hourly.20261107120000'));
   const input = path.join(root, 'native-input'); fs.mkdirSync(input);
   const seal = directory => {
     const entries = fs.readdirSync(directory, { recursive: true }).filter(name => name !== 'FILES.sha256' && fs.statSync(path.join(directory, name)).isFile()).sort();
@@ -306,7 +306,7 @@ function cliFixtures(root) {
 }
 
 function desktopFixture(root, cli, seal, env) {
-  const target = 'x86_64-unknown-linux-gnu', desktopVersion = '9.9.9-hourly.2026110712';
+  const target = 'x86_64-unknown-linux-gnu', desktopVersion = '9.9.9-hourly.20261107120000';
   const base = `vibeface-desktop-${desktopVersion}-${target}`;
   const source = path.join(root, 'desktop-source');
   const native = Buffer.alloc(512); Buffer.from([127, 69, 76, 70, 2, 1]).copy(native); native.writeUInt16LE(62, 18);

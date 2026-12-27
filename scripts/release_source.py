@@ -32,15 +32,22 @@ def identity_mismatches(author_email, committer_email, committer_name=None):
     return mismatches
 
 
+ANDROID_BUILD_EPOCH = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+ANDROID_BUILD_OFFSET = 30_000_000
+
+
 def hour_of(batch):
-    release_format.require(isinstance(batch, str) and re.fullmatch(r'[0-9]{10}', batch), 'Hourly batch must be YYYYMMDDHH')
-    datetime.datetime.strptime(batch, '%Y%m%d%H')
+    release_format.require(isinstance(batch, str) and re.fullmatch(r'[0-9]{14}', batch), 'Hourly batch must be YYYYMMDDHHMMSS')
+    datetime.datetime.strptime(batch, '%Y%m%d%H%M%S')
     return batch
 
 
 def build_numbers(batch):
     hour_of(batch)
-    return int(batch[2:]), f'{int(batch[2:6])}.{int(batch[6:8])}.{int(batch[8:])}'
+    dt = datetime.datetime.strptime(batch, '%Y%m%d%H%M%S').replace(tzinfo=datetime.timezone.utc)
+    delta = int((dt - ANDROID_BUILD_EPOCH).total_seconds())
+    release_format.require(delta >= 0 and ANDROID_BUILD_OFFSET + delta <= 2_147_483_647, 'Android versionCode out of range')
+    return ANDROID_BUILD_OFFSET + delta, f'{int(batch[2:6])}.{int(batch[6:8])}.{int(batch[8:])}'
 
 
 def version_path(app):
@@ -112,7 +119,7 @@ def verify(source, app, root=None):
     parts = release_context.git('rev-list', '--parents', '-n', '1', source, root=root).split()
     release_format.require(len(parts) == 2 and parts[0] == source, 'Hourly source must be one ordinary commit')
     base = parts[1]
-    match = re.fullmatch(r'chore\(release\): ' + app + r' hourly ([0-9]{10})', release_context.git('show', '-s', '--format=%B', source, root=root))
+    match = re.fullmatch(r'chore\(release\): ' + app + r' hourly ([0-9]{14})', release_context.git('show', '-s', '--format=%B', source, root=root))
     release_format.require(match, 'Hourly application/message mismatch')
     identity_parts = release_context.git('show', '-s', '--format=%x00%ae%x00%ce%x00%cn%x00', source, root=root).split('\x00')
     release_format.require(

@@ -150,17 +150,22 @@ fn channel_version(tag: &str, channel: Channel) -> Option<Version> {
         Channel::Stable if version.pre.is_empty() => Some(version),
         Channel::Hourly => {
             let (label, stamp) = version.pre.as_str().split_once('.')?;
-            if label != "hourly"
-                || stamp.len() != 10
-                || !valid_date(&stamp[..8])
-                || stamp[8..].parse::<u8>().ok()? > 23
-            {
+            if label != "hourly" || !valid_hourly_stamp(stamp) {
                 return None;
             }
             Some(version)
         }
         _ => None,
     }
+}
+
+fn valid_hourly_stamp(stamp: &str) -> bool {
+    stamp.len() == 14
+        && stamp.bytes().all(|byte| byte.is_ascii_digit())
+        && valid_date(&stamp[..8])
+        && stamp[8..10].parse::<u8>().is_ok_and(|hour| hour <= 23)
+        && stamp[10..12].parse::<u8>().is_ok_and(|minute| minute <= 59)
+        && stamp[12..14].parse::<u8>().is_ok_and(|second| second <= 59)
 }
 
 fn valid_date(date: &str) -> bool {
@@ -333,12 +338,9 @@ fn valid_pin(pin: &Pin, component: &str) -> bool {
         || prerelease
             .strip_prefix("rc.")
             .is_some_and(|number| number.parse::<u64>().is_ok_and(|number| number > 0))
-        || prerelease.strip_prefix("hourly.").is_some_and(|stamp| {
-            stamp.len() == 10
-                && stamp.bytes().all(|byte| byte.is_ascii_digit())
-                && valid_date(&stamp[..8])
-                && stamp[8..].parse::<u8>().is_ok_and(|hour| hour <= 23)
-        });
+        || prerelease
+            .strip_prefix("hourly.")
+            .is_some_and(valid_hourly_stamp);
     valid_commit(&pin.source_commit)
         && version.build.is_empty()
         && version.to_string() == pin.version
@@ -1936,8 +1938,8 @@ mod tests {
             channel_version("cli-v1.2.3", Channel::Stable),
             Some(Version::new(1, 2, 3))
         );
-        assert!(channel_version("cli-v1.2.3-hourly.2026022800", Channel::Hourly).is_some());
-        assert!(channel_version("cli-v1.2.3-hourly.2024022923", Channel::Hourly).is_some());
+        assert!(channel_version("cli-v1.2.3-hourly.20260228000000", Channel::Hourly).is_some());
+        assert!(channel_version("cli-v1.2.3-hourly.20240229230000", Channel::Hourly).is_some());
         for tag in [
             "1.2.3",
             "core-v1.2.3",
@@ -1945,48 +1947,49 @@ mod tests {
             "mobile-v1.2.3",
             "www-v1.2.3",
             "v1.2.3",
-            "v1.2.3-hourly.2026010100",
+            "v1.2.3-hourly.20260101000000",
             "cli-v01.2.3",
             "cli-v1.2.3+build",
             "cli-v1.2.3-rc.1",
             "cli-v1.2.3-nightly.20260101.1",
-            "cli-v1.2.3-hourly.2026022900",
-            "cli-v1.2.3-hourly.2026130100",
-            "cli-v1.2.3-hourly.2026010000",
-            "cli-v1.2.3-hourly.2026010124",
+            "cli-v1.2.3-hourly.20260229000000",
+            "cli-v1.2.3-hourly.20261301000000",
+            "cli-v1.2.3-hourly.20260100000000",
+            "cli-v1.2.3-hourly.20260101240000",
             "cli-v1.2.3-hourly.20260101",
             "cli-v1.2.3-hourly.202601010",
-            "cli-v1.2.3-hourly.2026010100.1",
-            "cli-v1.2.3-hourly.2026010100.extra",
+            "cli-v1.2.3-hourly.20260101000000.1",
+            "cli-v1.2.3-hourly.20260101000000.extra",
             "cli-v18446744073709551616.0.0",
         ] {
             assert!(channel_version(tag, Channel::Stable).is_none(), "{tag}");
             assert!(channel_version(tag, Channel::Hourly).is_none(), "{tag}");
         }
         assert!(channel_version("cli-v1.2.3", Channel::Hourly).is_none());
-        assert!(channel_version("cli-v1.2.3-hourly.2026010100", Channel::Stable).is_none());
+        assert!(channel_version("cli-v1.2.3-hourly.20260101000000", Channel::Stable).is_none());
         assert!(
-            Version::parse("1.2.3-hourly.2026010200").unwrap()
-                > Version::parse("1.2.3-hourly.2026010123").unwrap()
+            Version::parse("1.2.3-hourly.20260102000000").unwrap()
+                > Version::parse("1.2.3-hourly.20260101230000").unwrap()
         );
         assert!(
-            Version::parse("1.2.3").unwrap() > Version::parse("1.2.3-hourly.2026010223").unwrap()
+            Version::parse("1.2.3").unwrap()
+                > Version::parse("1.2.3-hourly.20260102230000").unwrap()
         );
     }
 
     #[test]
     fn candidate_tags_keep_newer_cli_channel_tags_in_version_order() {
         let refs: Vec<TagRef> = serde_json::from_value(serde_json::json!([
-            {"ref": "refs/tags/cli-v0.0.1-hourly.2026111310", "object": {"type": "commit"}},
-            {"ref": "refs/tags/cli-v0.0.1-hourly.2026111302"},
-            {"ref": "refs/tags/cli-v0.0.1-hourly.2026111401"},
-            {"ref": "refs/tags/cli-v0.0.1-hourly.2026111200"},
+            {"ref": "refs/tags/cli-v0.0.1-hourly.20261113100000", "object": {"type": "commit"}},
+            {"ref": "refs/tags/cli-v0.0.1-hourly.20261113020000"},
+            {"ref": "refs/tags/cli-v0.0.1-hourly.20261114010000"},
+            {"ref": "refs/tags/cli-v0.0.1-hourly.20261112000000"},
             {"ref": "refs/tags/cli-v1.9.0"},
             {"ref": "refs/tags/cli-v1.10.0"},
             {"ref": "refs/tags/cli-v0.0.1"},
             {"ref": "refs/tags/cli-v999.0.0-rc.1"},
             {"ref": "refs/tags/cli-v999.0.0-nightly.20261113.1"},
-            {"ref": "refs/tags/cli-v999.0.0-hourly.2026022900"},
+            {"ref": "refs/tags/cli-v999.0.0-hourly.20260229000000"},
             {"ref": "refs/tags/cli-v01.2.3"},
             {"ref": "refs/tags/cli-v999.0.0+build"},
             {"ref": "refs/tags/cli-v999.0.0/extra"},
@@ -1997,7 +2000,7 @@ mod tests {
             {"ref": "cli-v999.0.0"}
         ]))
         .unwrap();
-        let current = Version::parse("0.0.1-hourly.2026111300").unwrap();
+        let current = Version::parse("0.0.1-hourly.20261113000000").unwrap();
         let tags = |channel| {
             candidate_tags(&refs, channel, &current)
                 .into_iter()
@@ -2010,9 +2013,9 @@ mod tests {
         assert_eq!(
             tags(Channel::Hourly),
             [
-                "cli-v0.0.1-hourly.2026111401",
-                "cli-v0.0.1-hourly.2026111310",
-                "cli-v0.0.1-hourly.2026111302"
+                "cli-v0.0.1-hourly.20261114010000",
+                "cli-v0.0.1-hourly.20261113100000",
+                "cli-v0.0.1-hourly.20261113020000"
             ]
         );
         assert_eq!(
@@ -2113,10 +2116,10 @@ mod tests {
     #[test]
     fn canonical_manifest_binds_target_archive_and_checksum() {
         let body = include_bytes!("../../../../scripts/fixtures/cli-release-completion.json");
-        let version = Version::parse("0.0.1-hourly.2026110812").unwrap();
+        let version = Version::parse("0.0.1-hourly.20261108120000").unwrap();
         let manifest =
-            parse_completion_manifest(body, "cli-v0.0.1-hourly.2026110812", &version).unwrap();
-        let name = "vibeface-0.0.1-hourly.2026110812-x86_64-unknown-linux-gnu.tar.gz";
+            parse_completion_manifest(body, "cli-v0.0.1-hourly.20261108120000", &version).unwrap();
+        let name = "vibeface-0.0.1-hourly.20261108120000-x86_64-unknown-linux-gnu.tar.gz";
         let (archive, checksum) = manifest_target_pair(&manifest, name).unwrap();
         assert_eq!(archive.size, 29_685_481);
         assert_eq!(checksum.size, 132);
@@ -2160,7 +2163,7 @@ mod tests {
             "1.0.0+build",
             "1.0.0-nightly.1",
             "1.0.0-rc.0",
-            "1.0.0-hourly.2026111424",
+            "1.0.0-hourly.20261114240000",
         ] {
             let mut manifest: serde_json::Value = serde_json::from_str(&good).unwrap();
             manifest["dependencies"]["core"]["version"] = value.into();
@@ -2505,7 +2508,7 @@ printf 'local-token\n'"#,
             .unwrap();
         for field in ["core_version", "app_version"] {
             let mut mixed = build.clone();
-            mixed[field] = serde_json::json!("0.0.1-hourly.2026110100");
+            mixed[field] = serde_json::json!("0.0.1-hourly.20261101000000");
             assert!(
                 serde_json::from_value::<BuildInfo>(mixed)
                     .unwrap()

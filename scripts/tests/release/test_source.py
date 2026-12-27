@@ -35,7 +35,7 @@ class SourceContracts(unittest.TestCase):
         for p in reversed(cls.patches):p.stop()
         cls.temporary.cleanup()
 
-    def commit(self,tree,message='chore(release): core hourly 2026111409',parents=None,author=None,committer=None,committer_name=None):
+    def commit(self,tree,message='chore(release): core hourly 20261114090000',parents=None,author=None,committer=None,committer_name=None):
         env=dict(os.environ,GIT_AUTHOR_EMAIL=author or release_source.BOT,GIT_COMMITTER_EMAIL=committer or author or release_source.BOT)
         if committer_name is not None:
             env['GIT_COMMITTER_NAME']=committer_name
@@ -46,20 +46,20 @@ class SourceContracts(unittest.TestCase):
     def test_generated_bytes_match_fixed_baseline_all_six_apps(self):
         for app in ('core','app','cli','desktop','mobile','www'):
             pins={d:pin(d) for d in release_format.DEPENDENCIES[app]}
-            value,content=release_source.generated(app,self.base,'2026111409',pins)
-            self.assertEqual(value,'0.0.1-hourly.2026111409')
+            value,content=release_source.generated(app,self.base,'20261114090000',pins)
+            self.assertEqual(value,'0.0.1-hourly.20261114090000')
             self.assertEqual(set(content),{release_source.version_path(app)} | ({'Cargo.lock'} if app in ('core','cli','desktop') else set()) | ({'releases/'+app+'.json'} if pins else set()))
             with Fixture(True) as baseline:
                 # Only the scratch repository is writable by Git in this subprocess.
-                code='import hourly,json,base64; from pathlib import Path; hourly.release.ROOT=Path('+repr(str(self.root))+'); value,content=hourly.generated('+repr(app)+','+repr(self.base)+',"2026111409",'+repr(pins)+'); print(json.dumps([value,{k:base64.b64encode(v).decode() for k,v in content.items()}],sort_keys=True))'
+                code='import hourly,json,base64; from pathlib import Path; hourly.release.ROOT=Path('+repr(str(self.root))+'); value,content=hourly.generated('+repr(app)+','+repr(self.base)+',"20261114090000",'+repr(pins)+'); print(json.dumps([value,{k:base64.b64encode(v).decode() for k,v in content.items()}],sort_keys=True))'
                 env=dict(self.environment,PYTHONPATH=str(baseline.scripts))
                 result=subprocess.run([sys.executable,'-B','-c',code],cwd=self.root,env=env,capture_output=True,text=True,check=True)
                 expected=json.loads(result.stdout)
                 self.assertEqual([value,{k:base64.b64encode(v).decode() for k,v in content.items()}],expected)
             if app=='mobile':
                 expo=json.loads(content['apps/mobile/app.json'])['expo']
-                self.assertEqual(expo['android']['versionCode'],26111409)
-                self.assertEqual(expo['ios']['buildNumber'],'2611.14.9')
+                self.assertEqual(expo['android']['versionCode'],57421200)
+                self.assertEqual(expo['ios']['buildNumber'],'2611.14.90000')
             elif app in ('core','cli','desktop'):
                 before=release_context.blob(self.base,'Cargo.lock').split(b'[[package]]')
                 after=content['Cargo.lock'].split(b'[[package]]')
@@ -68,9 +68,9 @@ class SourceContracts(unittest.TestCase):
                 self.assertIn(('name = "'+{'core':'vibeface-core','cli':'vibeface','desktop':'vibeface-desktop'}[app]+'"').encode(),changed[0])
 
     def test_exact_tree_author_single_parent_message_and_extra_change(self):
-        tree=release_source.expected_tree('core',self.base,'2026111409')
+        tree=release_source.expected_tree('core',self.base,'20261114090000')
         source=self.commit(tree)
-        self.assertEqual(release_source.verify(source,'core'),(self.base,'2026111409'))
+        self.assertEqual(release_source.verify(source,'core'),(self.base,'20261114090000'))
         self.assertEqual(release_source.validate_source(source,'core'),{'ci_source_commit':self.base})
         self.assertEqual(release_source.validate_source(self.base,'core'),{'ci_source_commit':self.base})
         cases=[self.commit(tree,author='other@example.invalid'),self.commit(tree,message='wrong message'),
@@ -86,17 +86,17 @@ class SourceContracts(unittest.TestCase):
         release_context.git('update-ref','refs/remotes/origin/main',cases[-1])
         # A valid hourly child whose parent is not on main is refused.
         unrelated=self.commit(tree,parents=[self.base],message='unrelated')
-        nexttree=release_source.expected_tree('core',unrelated,'2026111409')
+        nexttree=release_source.expected_tree('core',unrelated,'20261114090000')
         detached=self.commit(nexttree,parents=[unrelated])
         with self.assertRaisesRegex(ValueError,'parent must be on main'):release_source.validate_source(detached,'core')
         release_context.git('update-ref','refs/remotes/origin/main',self.base)
 
     def test_verify_accepts_github_signed_committer_and_rejects_unexpected_identities(self):
-        tree = release_source.expected_tree('core', self.base, '2026111409')
+        tree = release_source.expected_tree('core', self.base, '20261114090000')
         github_signed = self.commit(tree, author=release_source.BOT, committer='noreply@github.com', committer_name='GitHub')
         legacy_bot = self.commit(tree, author=release_source.BOT, committer=release_source.BOT, committer_name='github-actions[bot]')
         for good in (github_signed, legacy_bot):
-            self.assertEqual(release_source.verify(good, 'core'), (self.base, '2026111409'))
+            self.assertEqual(release_source.verify(good, 'core'), (self.base, '20261114090000'))
             self.assertEqual(release_source.validate_source(good, 'core'), {'ci_source_commit': self.base})
         rejected = (
             ('author', 'other@example.invalid', 'noreply@github.com', 'GitHub'),
@@ -138,8 +138,8 @@ class SourceContracts(unittest.TestCase):
 
     def test_publish_rechecks_the_signature_even_for_an_existing_generated_tag(self):
         source = 'a' * 40
-        identity = {'source_commit': source, 'version': '0.0.1-hourly.2026111802',
-                    'channel': 'hourly', 'tag': 'core-v0.0.1-hourly.2026111802'}
+        identity = {'source_commit': source, 'version': '0.0.1-hourly.20261118020000',
+                    'channel': 'hourly', 'tag': 'core-v0.0.1-hourly.20261118020000'}
         proof = {'sha': source, 'verification': {'verified': True, 'reason': 'valid'}}
         with (patch.object(release_context, 'identity', return_value=identity),
               patch.object(release_context, 'run', side_effect=['', '', '', source]),
@@ -269,9 +269,11 @@ class SourceContracts(unittest.TestCase):
             self.assertTrue(select([path])['full'])
 
     def test_invalid_hour_and_dependency_contracts(self):
-        for batch in ('2026023000','2026111424','20261114','invalid'):
+        for batch in ('20260230000000','20261114240000','20261114006000','20261114000060','2026023000','2026111424','20261114','invalid'):
             with self.assertRaises(ValueError):release_source.hour_of(batch)
-        with self.assertRaises(ValueError):release_source.generated('cli',self.base,'2026111409',{})
+        for batch in ('20251231235959','20940101000000'):
+            with self.assertRaises(ValueError):release_source.build_numbers(batch)
+        with self.assertRaises(ValueError):release_source.generated('cli',self.base,'20261114090000',{})
         with self.assertRaises(ValueError):release_source.validate_source('not-a-sha','core')
 
 
