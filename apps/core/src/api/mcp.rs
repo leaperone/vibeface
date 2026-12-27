@@ -286,7 +286,9 @@ pub(super) async fn oauth_authorize_get(
     if redirect_origin == "null" {
         return Err(ApiError::bad("redirect_uri requires an explicit origin"));
     }
-    let approval_field = "<label>Operator approval code (<code>vibeface mcp approve-code</code>)<br><input type=\"password\" name=\"approval_code\" autocomplete=\"off\" required></label><br>";
+    let approval_field = "<div class=\"field\"><label for=\"approval_code\">Operator approval code</label>\
+<p class=\"hint\">Run <code>vibeface mcp approve-code</code> on the target Node to generate a 5-minute single-use code.</p>\
+<input id=\"approval_code\" type=\"password\" name=\"approval_code\" placeholder=\"vfap_...\" autocomplete=\"off\" required autofocus></div>";
     let state_field = query
         .state
         .as_deref()
@@ -308,10 +310,86 @@ pub(super) async fn oauth_authorize_get(
         })
         .unwrap_or_default();
     let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Authorize MCP Client</title></head>\
-<body><main><h1>Authorize MCP Client</h1>\
-<p><strong>{}</strong> requests MCP access to this Vibeface Node.</p>\
-<p>Redirect URI: <code>{}</code></p>\
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>Authorize MCP Client</title>\
+<style>\
+:root{{\
+color-scheme:light dark;\
+--background:oklch(100% 0 0);\
+--surface:oklch(100% 0 0);\
+--surface-muted:oklch(97.8% 0 0);\
+--foreground:oklch(15% 0 0);\
+--text-secondary:oklch(46% 0 0);\
+--text-muted:oklch(59% 0 0);\
+--border:oklch(93.5% 0 0);\
+--border-strong:oklch(82% 0 0);\
+--accent:oklch(23% 0 0);\
+--accent-strong:oklch(15% 0 0);\
+--accent-foreground:oklch(100% 0 0);\
+--shadow-floating:0 20px 48px oklch(0% 0 0 / .08),0 3px 10px oklch(0% 0 0 / .04);\
+--bg-wash:linear-gradient(135deg,oklch(97.5% .016 300),oklch(98% .016 65));\
+--radius-control:1.125rem;--radius-panel:1.625rem;--radius-pill:9999px;\
+--control-height-md:2.75rem;\
+--font-body:\"Inter Variable\",Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;\
+--font-mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;\
+}}\
+@media(prefers-color-scheme:dark){{:root{{\
+--background:oklch(19% 0 0);\
+--surface:oklch(21.5% 0 0);\
+--surface-muted:oklch(26% 0 0);\
+--foreground:oklch(96% 0 0);\
+--text-secondary:oklch(77% 0 0);\
+--text-muted:oklch(64% 0 0);\
+--border:oklch(29% 0 0);\
+--border-strong:oklch(40% 0 0);\
+--accent:oklch(93% 0 0);\
+--accent-strong:oklch(100% 0 0);\
+--accent-foreground:oklch(19% 0 0);\
+--shadow-floating:0 22px 55px oklch(0% 0 0 / .34);\
+--bg-wash:linear-gradient(135deg,oklch(21.5% .016 300),oklch(21.5% .014 65));\
+}}}}\
+*,*::before,*::after{{box-sizing:border-box;}}\
+body{{margin:0;min-height:100svh;display:flex;align-items:center;justify-content:center;padding:1.5rem;\
+background:var(--bg-wash);color:var(--foreground);font-family:var(--font-body);font-size:.9375rem;\
+line-height:1.45;letter-spacing:-.01em;-webkit-font-smoothing:antialiased;}}\
+.card{{width:100%;max-width:27.5rem;background:var(--surface);border:1px solid var(--border);\
+border-radius:var(--radius-panel);box-shadow:var(--shadow-floating);padding:1.75rem;}}\
+.brand{{display:inline-flex;align-items:center;gap:.5rem;margin-bottom:1.25rem;\
+font-size:.8125rem;font-weight:600;color:var(--text-secondary);letter-spacing:.01em;}}\
+.dot{{width:.55rem;height:.55rem;border-radius:var(--radius-pill);background:var(--foreground);}}\
+h1{{margin:0 0 .5rem;font-size:1.375rem;font-weight:650;letter-spacing:-.03em;line-height:1.15;}}\
+.lead{{margin:0 0 1.25rem;color:var(--text-secondary);}}\
+.lead strong{{color:var(--foreground);font-weight:600;}}\
+.meta{{margin:0 0 1.25rem;padding:.75rem .9rem;background:var(--surface-muted);\
+border:1px solid var(--border);border-radius:var(--radius-control);}}\
+.meta-label{{display:block;font-size:.75rem;font-weight:500;color:var(--text-muted);margin-bottom:.25rem;}}\
+.meta code{{font-family:var(--font-mono);font-size:.8125rem;color:var(--foreground);\
+word-break:break-all;overflow-wrap:anywhere;}}\
+.field{{margin-bottom:1.25rem;}}\
+label{{display:block;font-size:.875rem;font-weight:550;margin-bottom:.25rem;}}\
+.hint{{margin:0 0 .6rem;font-size:.8125rem;color:var(--text-secondary);}}\
+.hint code{{font-family:var(--font-mono);font-size:.78rem;padding:.1rem .35rem;\
+background:var(--surface-muted);border:1px solid var(--border);border-radius:.4rem;color:var(--foreground);}}\
+input[type=password]{{width:100%;height:var(--control-height-md);padding:0 .95rem;\
+font-family:var(--font-mono);font-size:.875rem;color:var(--foreground);background:var(--surface);\
+border:1px solid var(--border-strong);border-radius:var(--radius-control);outline:none;\
+transition:border-color 160ms ease,box-shadow 160ms ease;}}\
+input[type=password]:focus{{border-color:var(--foreground);box-shadow:0 0 0 3px oklch(50% 0 0 / .14);}}\
+.actions{{display:flex;gap:.625rem;}}\
+button{{flex:1;height:var(--control-height-md);border-radius:var(--radius-pill);\
+font-family:var(--font-body);font-size:.875rem;font-weight:600;letter-spacing:-.01em;\
+cursor:pointer;transition:background-color 160ms ease,opacity 160ms ease,border-color 160ms ease;}}\
+.primary{{border:1px solid transparent;background:var(--accent);color:var(--accent-foreground);}}\
+.primary:hover{{background:var(--accent-strong);}}\
+.secondary{{border:1px solid var(--border-strong);background:var(--surface);color:var(--foreground);}}\
+.secondary:hover{{background:var(--surface-muted);}}\
+</style></head>\
+<body><main class=\"card\">\
+<div class=\"brand\"><span class=\"dot\" aria-hidden=\"true\"></span>Vibeface</div>\
+<h1>Authorize MCP Client</h1>\
+<p class=\"lead\"><strong>{}</strong> requests MCP access to this Vibeface Node.</p>\
+<div class=\"meta\"><span class=\"meta-label\">Redirect URI</span><code>{}</code></div>\
 <form method=\"post\" action=\"/oauth/authorize\">\
 <input type=\"hidden\" name=\"client_id\" value=\"{}\">\
 <input type=\"hidden\" name=\"redirect_uri\" value=\"{}\">\
@@ -320,8 +398,10 @@ pub(super) async fn oauth_authorize_get(
 <input type=\"hidden\" name=\"code_challenge_method\" value=\"S256\">\
 <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
 {state_field}{scope_field}{approval_field}\
-<button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button>\
-<button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\
+<div class=\"actions\">\
+<button class=\"secondary\" type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\
+<button class=\"primary\" type=\"submit\" name=\"decision\" value=\"approve\">Approve</button>\
+</div>\
 </form></main></body></html>",
         html_escape(&client.client_name),
         html_escape(&query.redirect_uri),
@@ -339,12 +419,11 @@ pub(super) async fn oauth_authorize_get(
     } else {
         format!("{CSRF_COOKIE}={csrf}; HttpOnly; SameSite=Lax; Path=/oauth/authorize; Max-Age=600")
     };
-    let response_csp = format!(
-        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' {redirect_origin}"
-    );
+    // Allow HTTPS redirect chains (e.g. www. -> apex 308) while keeping exact URI checks server-side.
+    let response_csp = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*";
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&response_csp).map_err(ApiError::bad)?,
+        HeaderValue::from_str(response_csp).map_err(ApiError::bad)?,
     );
     response.headers_mut().insert(
         header::REFERRER_POLICY,
@@ -1410,6 +1489,9 @@ mod tests {
         assert_eq!(auth_referrer, "same-origin");
         let html = auth_get.text().await?;
         assert!(html.contains("Test Client"));
+        assert!(html.contains("name=\"approval_code\""));
+        assert!(html.contains("name=\"csrf\""));
+        assert!(html.contains("name=\"decision\""));
 
         // POST /oauth/authorize rejects bad CSRF.
         let bad_csrf = client
@@ -1609,9 +1691,15 @@ mod tests {
             .await?;
         assert_eq!(list_res["result"]["tools"].as_array().unwrap().len(), 14);
 
-        // Consent GET response carries per-response CSP allowing redirect origin in form-action.
+        // Consent GET response carries per-response CSP allowing HTTPS redirect chains.
         assert!(
-            auth_csp.contains("form-action 'self' http://127.0.0.1:45678"),
+            auth_csp.contains(
+                "form-action 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*"
+            ),
+            "unexpected CSP: {auth_csp}"
+        );
+        assert!(
+            auth_csp.contains("frame-ancestors 'none'"),
             "unexpected CSP: {auth_csp}"
         );
 
