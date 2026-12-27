@@ -313,6 +313,12 @@ fn target_from(
                     )?
                     .map_or(Destination::Unknown, Destination::from_target));
                 }
+                Ok(Trigger::Client(_)) => {
+                    if super::conversation_from(connection, network, &conversation)?.is_none() {
+                        return Ok(Destination::Unknown);
+                    }
+                    return main_target_from(connection, network, &conversation);
+                }
                 _ => return Ok(Destination::Unknown),
             },
         };
