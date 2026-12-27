@@ -94,9 +94,22 @@ class ReleaseTrains(unittest.TestCase):
             result = hourly.run_hourly(datetime.fromisoformat('2026-11-18T02:17:00Z'))
         self.assertEqual(result, {'core': {'status': 'unchanged'}})
         latest.assert_called_once_with(('core',))
-        reconcile.assert_called_once_with('core', 'a' * 40, '20261118020000', {}, None)
+        reconcile.assert_called_once_with('core', 'a' * 40, '20261118021700', {}, None)
         with self.assertRaisesRegex(ValueError, 'no scheduled release'):
-            hourly.reconcile_app('www', 'a' * 40, '20261118020000', {}, None)
+            hourly.reconcile_app('www', 'a' * 40, '20261118021700', {}, None)
+
+    def test_hourly_coordinator_marks_older_batch_superseded_by_newer_core_release(self):
+        newer = 'core-v0.0.1-hourly.20261118022000'
+        with (patch.object(hourly, 'require_coordinator_context'),
+              patch.object(release_context, 'git'),
+              patch.object(hourly, 'green_main', return_value='a' * 40),
+              patch.object(hourly, 'latest_release_tags', return_value={'core': newer}),
+              patch.object(release_source, 'hourly_version', return_value='0.0.1-hourly.20261118021700'),
+              patch.object(hourly, 'reconcile_app') as reconcile,
+              patch('sys.stdout', new_callable=StringIO)):
+            result = hourly.run_hourly(datetime.fromisoformat('2026-11-18T02:17:00Z'))
+        self.assertEqual(result, {'core': {'status': 'superseded', 'tag': newer}})
+        reconcile.assert_not_called()
 
     def test_core_gap_summary_records_pending_status_and_warns_without_writing(self):
         summary = Path(self.fixture_temporary.name) / 'summary'

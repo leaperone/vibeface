@@ -44,7 +44,7 @@ CLI 包中的 `BUILD-INFO.json` 记录包的来源。发行包中，CLI 的身�
 
 每日客户端批次固定一个通过 main push CI 的源码和 UTC 小时版本后缀，继续使用 Hourly 分发渠道。Web App、CLI/npm、Desktop 和 Mobile（Android APK 与 iOS）按构建输入或依赖 pin 的变化发布，无变化时复用完整 Release。CLI 锁定批次截止时最新完整发布且验证通过的 Hourly Core，以及本批次选定的 Web App。Desktop 锁定选定的 CLI。协调器跟踪各个组件的发布运行，可跨小时继续依赖构建。官网仅手动发布。
 
-生成提交只改所选应用版本、相应 Cargo.lock 本地包版本或 Mobile build number，以及该应用的依赖 pin。Android versionCode 使用 `30_000_000 + 自 2026-01-01T00:00:00Z 起的秒数`（避免超过 32 位上限），iOS buildNumber 使用 `YYMM.DD.HHMMSS`。发布来源校验重建这棵 Git tree，并验证唯一 main parent 的 CI。Tag 不移动。GitHub 的定时运行可能延迟或跳过。
+生成提交只改所选应用版本、相应 Cargo.lock 本地包版本或 Mobile build number，以及该应用的依赖 pin。Android versionCode 使用 `30_000_000 + 自 2026-01-01T00:00:00Z 起的秒数`（避免超过 32 位上限），iOS buildNumber 使用 `YYMM.DD.<int(HHMMSS)>`（末段去掉前导零，如 `2611.14.90000`）。发布来源校验重建这棵 Git tree，并验证唯一 main parent 的 CI。Tag 不移动。GitHub 的定时运行可能延迟或跳过。
 
 ## 人工发布与构建验证
 

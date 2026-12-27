@@ -26,7 +26,7 @@ IMAGE_MANIFEST_TYPES = ('application/vnd.oci.image.manifest.v1+json',
                         'application/vnd.docker.distribution.manifest.v2+json')
 ARCHIVE_METADATA_LIMIT = 4 * 1024 * 1024
 VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*|-hourly\.[0-9]{14})?'
-DEPLOYED_VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?'
+DEPLOYED_VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*|-hourly\.(?:[0-9]{14}|[0-9]{10}))?'
 DOCKER = ['docker', '--host', 'unix:///var/run/docker.sock']
 HEADER_NAMES = {'content-security-policy', 'x-content-type-options', 'x-frame-options',
                 'referrer-policy', 'cache-control', 'x-vibeface-source', 'x-vibeface-version'}
@@ -1110,7 +1110,15 @@ server {
                 patch(__name__ + '.running') as probe, patch(__name__ + '.image_preflight'), \
                 patch(__name__ + '.rollback') as recover, patch(__name__ + '.stop') as stop_container:
             assert read_node_origin(config) == {'mode': 'first_install'}
+            legacy = dict(old, tag='core-v0.0.1-hourly.2026120115', version='0.0.1-hourly.2026120115')
+            write_json(directory / 'current.json', legacy)
+            assert read_node_origin(config) == {'mode': 'upgrade', 'tag': legacy['tag'], 'source_sha': legacy['source_sha']}
+            malformed = dict(old, tag='core-v0.0.1-..', version='0.0.1-..')
+            write_json(directory / 'current.json', malformed)
+            with TestCase().assertRaisesRegex(ValueError, 'invalid current Node release identity'):
+                read_node_origin(config)
             write_json(directory / 'current.json', old)
+            probe.reset_mock()
             assert read_node_origin(config) == expected
             probe.assert_called_once_with(old)
             for origin in ({'mode': 'first_install'}, dict(expected, source_sha='c' * 40)):

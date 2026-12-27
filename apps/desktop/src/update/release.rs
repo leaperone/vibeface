@@ -38,6 +38,7 @@ impl Channel {
             "rc" if number.parse::<u64>().is_ok_and(|number| number > 0) => Some(Self::Candidate),
             "hourly"
                 if number.len() == 14
+                    && valid_date(&number[..8])
                     && number[8..10].parse::<u8>().ok()? < 24
                     && number[10..12].parse::<u8>().ok()? < 60
                     && number[12..14].parse::<u8>().ok()? < 60 =>
@@ -55,6 +56,34 @@ impl Channel {
             Self::Hourly => "hourly",
         }
     }
+}
+
+fn valid_date(date: &str) -> bool {
+    if date.len() != 8 || !date.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let year = date[..4].parse::<u32>().unwrap_or(0);
+    let month = date[4..6].parse::<usize>().unwrap_or(0);
+    let day = date[6..].parse::<u32>().unwrap_or(0);
+    if year == 0 || !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    (1..=days[month - 1]).contains(&day)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -602,6 +631,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["0.0.1-hourly.20261118170000", "0.0.1-hourly.20261118070000"]
         );
+    }
+
+    #[test]
+    fn rejects_invalid_hourly_calendar_dates_and_times() {
+        for invalid in [
+            "0.0.1-hourly.20260229000000",
+            "0.0.1-hourly.20261301000000",
+            "0.0.1-hourly.20261114240000",
+            "0.0.1-hourly.20261114006000",
+            "0.0.1-hourly.20261114000060",
+        ] {
+            let version: Version = invalid.parse().unwrap();
+            assert!(
+                Channel::of(&version).is_none(),
+                "{invalid} should be rejected"
+            );
+        }
     }
 
     #[test]

@@ -296,7 +296,7 @@ def validate_origin(origin):
     release_format.require(set(origin) == {'mode', 'tag', 'source_sha'} and origin['mode'] == 'upgrade'
                            and re.fullmatch(r'[0-9a-f]{40}', origin['source_sha'])
                            and isinstance(origin['tag'], str)
-                           and re.fullmatch(r'core-v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?',
+                           and re.fullmatch(r'core-v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*|-hourly\.(?:[0-9]{14}|[0-9]{10}))?',
                                             origin['tag']), 'invalid Node rehearsal origin')
     return origin
 
@@ -506,7 +506,7 @@ def rehearse(output, *, origin_path=None):
         try:
             release_format.parse_tag(previous['tag'])
         except ValueError:
-            # Predecessor on host uses a legacy tag format; rehearse fresh install + self-upgrade
+            # Predecessor on host uses a legacy tag format; rehearse candidate_first_boot + idempotent_verify
             # while still recording the real origin for schema preflight and --rehearsed-from checks.
             previous = None
     if previous:
@@ -626,6 +626,10 @@ def self_test():
             transport(dict(base, **{key: value}))
     from unittest.mock import patch
     origin = {'mode': 'upgrade', 'tag': 'core-v0.0.1-hourly.20261201150000', 'source_sha': 'a' * 40}
+    legacy_origin = {'mode': 'upgrade', 'tag': 'core-v0.0.1-hourly.2026120115', 'source_sha': 'a' * 40}
+    assert validate_origin(legacy_origin) == legacy_origin
+    with TestCase().assertRaisesRegex(ValueError, 'invalid Node rehearsal origin'):
+        validate_origin({'mode': 'upgrade', 'tag': 'core-v0.0.1-..', 'source_sha': 'a' * 40})
     with tempfile.TemporaryDirectory() as temporary:
         target = Path(temporary) / 'origin.json'
         environment = dict(base, DEPLOY_CONFIG=json.dumps({'role': 'node'}))

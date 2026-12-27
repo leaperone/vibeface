@@ -89,6 +89,8 @@ async function readRegistry(request = fetch) {
   return value;
 }
 
+const LEGACY_NPM_VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-(?:hourly\.[0-9]{10}|nightly\.[0-9]{8}\.[1-9][0-9]*)$/;
+
 function registryState(packument, version, integrity) {
   const channel = npmDistTag(parseReleaseVersion(version).channel);
   if (packument === null) return 'absent';
@@ -101,7 +103,8 @@ function registryState(packument, version, integrity) {
     let parsedLatest = null;
     try {
       parsedLatest = parseReleaseVersion(latest);
-    } catch {
+    } catch (error) {
+      if (!LEGACY_NPM_VERSION.test(latest)) throw error;
       parsedLatest = null;
     }
     if (parsedLatest !== null) {
@@ -269,15 +272,20 @@ async function selfTest() {
   assert.equal(registryState(packument(newer, false), version, integrity), 'superseded');
   assert.equal(registryState({ versions: {}, 'dist-tags': {} }, version, integrity), 'absent');
   // Legacy external dist-tags that predate the current format do not block publishing a new candidate.
-  const legacyTag = '0.0.1-nightly.20261106.1';
-  assert.equal(registryState({
-    versions: { [legacyTag]: { dist: { integrity: 'sha512-legacy' } } },
-    'dist-tags': { hourly: legacyTag },
-  }, version, integrity), 'absent');
-  assert.equal(registryState({
-    versions: { [legacyTag]: { dist: { integrity: 'sha512-legacy' } }, [version]: { dist: { integrity } } },
-    'dist-tags': { hourly: legacyTag },
-  }, version, integrity), 'unreconciled');
+  for (const legacyTag of ['0.0.1-nightly.20261106.1', '0.0.1-hourly.2026121402']) {
+    assert.equal(registryState({
+      versions: { [legacyTag]: { dist: { integrity: 'sha512-legacy' } } },
+      'dist-tags': { hourly: legacyTag },
+    }, version, integrity), 'absent');
+    assert.equal(registryState({
+      versions: { [legacyTag]: { dist: { integrity: 'sha512-legacy' } }, [version]: { dist: { integrity } } },
+      'dist-tags': { hourly: legacyTag },
+    }, version, integrity), 'unreconciled');
+  }
+  assert.throws(() => registryState({
+    versions: { '1.0.0+build': { dist: { integrity: 'sha512-legacy' } } },
+    'dist-tags': { hourly: '1.0.0+build' },
+  }, version, integrity), /invalid component release version/);
   assert.equal(await publishOnce(version, integrity, { read: async () => packument(newer, false), publish: () => assert.fail('superseded must not publish') }), 'superseded');
   assert.throws(() => parseReleaseVersion('0.0.1-nightly.20261106.1'), /invalid component release version/);
   assert.throws(() => parseReleaseVersion('0.0.1-hourly.20261106240000'), /invalid hourly date/);

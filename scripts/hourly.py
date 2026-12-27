@@ -347,13 +347,15 @@ def report_core_lag(now, base, outcome):
 
 def run_hourly(now):
     require_coordinator_context()
-    event = os.environ.get('GITHUB_EVENT_NAME')
-    stamp_format = '%Y%m%d%H%M%S' if event == 'workflow_dispatch' else '%Y%m%d%H0000'
-    batch = now.astimezone(datetime.timezone.utc).strftime(stamp_format)
+    batch = now.astimezone(datetime.timezone.utc).strftime('%Y%m%d%H%M%S')
     release_context.git('fetch', '--quiet', 'origin', 'main', '--tags')
     base = green_main()
     previous = latest_release_tags(('core',))
-    outcomes = {'core': reconcile_app('core', base, batch, {}, previous.get('core'))}
+    previous_tag = previous.get('core')
+    if previous_tag and version_key(release_format.parse_tag(previous_tag)[1]) > version_key(release_source.hourly_version('core', base, batch)):
+        outcomes = {'core': {'status': 'superseded', 'tag': previous_tag}}
+    else:
+        outcomes = {'core': reconcile_app('core', base, batch, {}, previous_tag)}
     print(json.dumps({'batch': batch, 'main_commit': base, 'applications': outcomes}, indent=2))
     report_core_lag(now, base, outcomes['core'])
     release_format.require(outcomes['core']['status'] != 'failed_source_requires_fix', 'Core release retries exhausted')
@@ -583,7 +585,10 @@ def main():
     elif args.clients:
         run_clients()
     else:
-        run_hourly(datetime.datetime.now(datetime.timezone.utc))
+        run_id = os.environ.get('GITHUB_RUN_ID')
+        now = (datetime.datetime.fromisoformat(api('actions/runs/' + run_id)['created_at'])
+               if run_id else datetime.datetime.now(datetime.timezone.utc))
+        run_hourly(now)
 
 
 if __name__ == '__main__':

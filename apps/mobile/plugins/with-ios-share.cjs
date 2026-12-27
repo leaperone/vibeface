@@ -14,7 +14,7 @@ module.exports = (config) => withXcodeProject(config, (mod) => {
   const version = mod.version
   const buildNumber = mod.ios?.buildNumber
   if (typeof version !== 'string' || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)
-    || typeof buildNumber !== 'string' || !/^[1-9][0-9]{0,3}(?:\.[0-9]{1,2}){0,2}$/.test(buildNumber)) {
+    || typeof buildNumber !== 'string' || !/^[1-9][0-9]{0,3}(?:\.[0-9]{1,2}(?:\.[0-9]{1,6})?)?$/.test(buildNumber)) {
     throw new Error('The sharing extension requires valid app version and iOS build number metadata')
   }
   project.updateBuildProperty('MARKETING_VERSION', JSON.stringify(version), undefined, target)

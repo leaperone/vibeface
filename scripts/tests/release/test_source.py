@@ -269,8 +269,10 @@ class SourceContracts(unittest.TestCase):
             self.assertTrue(select([path])['full'])
 
     def test_invalid_hour_and_dependency_contracts(self):
-        for batch in ('2026023000','2026111424','20261114','invalid'):
+        for batch in ('20260230000000','20261114240000','20261114006000','20261114000060','2026023000','2026111424','20261114','invalid'):
             with self.assertRaises(ValueError):release_source.hour_of(batch)
+        for batch in ('20251231235959','20940101000000'):
+            with self.assertRaises(ValueError):release_source.build_numbers(batch)
         with self.assertRaises(ValueError):release_source.generated('cli',self.base,'20261114090000',{})
         with self.assertRaises(ValueError):release_source.validate_source('not-a-sha','core')
 
