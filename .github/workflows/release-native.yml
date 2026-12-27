@@ -9,6 +9,8 @@ on:
       source_sha: {type: string, required: true}
       runner: {type: string, required: true}
       target: {type: string, required: true}
+      local_macos_url: {type: string, required: false, default: ''}
+      local_macos_sha256: {type: string, required: false, default: ''}
     secrets:
       MACOS_CERTIFICATE_P12_BASE64: {required: false}
       MACOS_CERTIFICATE_PASSWORD: {required: false}
@@ -36,11 +38,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.source_sha }}', persist-credentials: false}
       - uses: ./.github/actions/hayabuild-cargo-cache
+        if: inputs.local_macos_url == ''
         id: mac-cache
         with: {name: '${{ inputs.app }}'}
       - uses: ./.github/actions/setup-rust
+        if: inputs.local_macos_url == ''
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: steps.mac-cache.outputs.enabled != 'true'
+        if: inputs.local_macos_url == '' && steps.mac-cache.outputs.enabled != 'true'
         with:
           key: ${{ runner.os == 'Windows' && 'windows-static-crt' || '' }}
           # Tag runs restore main's caches but never save: a tag's cache serves only that tag.
@@ -48,8 +52,9 @@ jobs:
       - name: Select this platform's Python
         run: printf 'PY=%s\n' "$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
       - uses: ./.github/actions/msvc-environment
-        if: runner.os == 'Windows'
+        if: inputs.local_macos_url == '' && runner.os == 'Windows'
       - name: Build selected native program
+        if: inputs.local_macos_url == ''
         env:
           APP: ${{ inputs.app }}
           TARGET: ${{ inputs.target }}
@@ -74,7 +79,7 @@ jobs:
             fi
           fi
       - name: Sign and notarize selected macOS program
-        if: runner.os == 'macOS'
+        if: inputs.local_macos_url == '' && runner.os == 'macOS'
         env:
           APP: ${{ inputs.app }}
           TARGET: ${{ inputs.target }}
@@ -85,9 +90,9 @@ jobs:
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: bash scripts/sign-release.sh "$APP" "target/$TARGET/release"
       - uses: ./.github/actions/setup-js
-        if: runner.os == 'Windows'
+        if: inputs.local_macos_url == '' && runner.os == 'Windows'
       - name: Sign and verify Windows programs before sealing
-        if: runner.os == 'Windows'
+        if: inputs.local_macos_url == '' && runner.os == 'Windows'
         env:
           APP: ${{ inputs.app }}
           TARGET: ${{ inputs.target }}
@@ -104,6 +109,7 @@ jobs:
             echo 'Windows native programs are an unsigned development preview'
           fi
       - name: Bind native inputs to the source
+        if: inputs.local_macos_url == ''
         env:
           APP: ${{ inputs.app }}
           TARGET: ${{ inputs.target }}
@@ -116,6 +122,18 @@ jobs:
           else
             "$PY" -B scripts/release.py stage-native --app cli --target "$TARGET" --input "target/$TARGET/release" --output .artifacts/native-input
           fi
+      - name: Ingest and verify local macOS bundle
+        if: inputs.local_macos_url != ''
+        env:
+          APP: ${{ inputs.app }}
+          TARGET: ${{ inputs.target }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          LOCAL_MACOS_URL: ${{ inputs.local_macos_url }}
+          LOCAL_MACOS_SHA256: ${{ inputs.local_macos_sha256 }}
+        run: |
+          [[ "$TARGET" == 'aarch64-apple-darwin' ]] || { echo 'Local macOS bundle requires aarch64-apple-darwin' >&2; exit 2; }
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          "$PY" -B scripts/ingest-local-macos.py --app "$APP" --url "$LOCAL_MACOS_URL" --sha256 "$LOCAL_MACOS_SHA256" --source-sha "$SOURCE_SHA" --output .artifacts/native-input
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: upload
         with:

@@ -6,6 +6,7 @@ on:
       runner: {type: string, required: true}
       target: {type: string, required: true}
       native_artifact_id: {type: string, required: true}
+      local_prebuilt: {type: boolean, required: false, default: false}
     outputs:
       artifact_id:
         value: ${{ jobs.compose.outputs.artifact_id }}
@@ -38,17 +39,49 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ inputs.target }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          LOCAL_PREBUILT: ${{ inputs.local_prebuilt }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           exe=''
           if [[ "$TARGET" == *-windows-* ]]; then exe='.exe'; fi
-          chmod +x ".artifacts/native-input/vibeface$exe"
           mkdir -p .artifacts/deps/core .artifacts/deps/app
           "$PY" -B scripts/release.py dependency --app cli --dependency core --target "$TARGET" --output .artifacts/deps/core
           "$PY" -B scripts/release.py dependency --app cli --dependency app --target "$TARGET" --output .artifacts/deps/app
           core_archive=$(find .artifacts/deps/core -maxdepth 1 -type f -name '*.tar.gz' -print -quit)
           app_archive=$(find .artifacts/deps/app -maxdepth 1 -type f -name '*.tar.gz' -print -quit)
           [[ -n "$core_archive" && -n "$app_archive" ]] || { echo 'Pinned Core/App dependency archive is missing' >&2; exit 1; }
+          if [[ "$LOCAL_PREBUILT" == 'true' ]]; then
+            [[ "$TARGET" == 'aarch64-apple-darwin' ]] || { echo 'local_prebuilt requires aarch64-apple-darwin' >&2; exit 2; }
+            mkdir -p .artifacts/release
+            cp .artifacts/native-input/vibeface-*.tar.gz .artifacts/native-input/vibeface-*.tar.gz.sha256 .artifacts/release/
+            archive=$(find .artifacts/release -maxdepth 1 -type f -name 'vibeface-*.tar.gz' ! -name 'vibeface-core-*' -print -quit)
+            [[ -n "$archive" ]] || { echo 'Prebuilt CLI archive is missing' >&2; exit 1; }
+            "$PY" -B scripts/checksum.py "$archive.sha256"
+            "$PY" -B -c '
+          import pathlib, sys, tempfile
+          sys.path.insert(0, "scripts")
+          import release_archive, release_context, release_format
+          archive, core_a, app_a = map(pathlib.Path, sys.argv[1:4])
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp = pathlib.Path(tmp)
+              c = release_archive.verify_component(release_archive.unpack(core_a, tmp / "core"), "core", {"target": "aarch64-apple-darwin"})
+              a = release_archive.verify_component(release_archive.unpack(app_a, tmp / "app"), "app")
+              expected = {**release_context.identity("cli"), "dependencies": {
+                  "core": {"version": c["version"], "source_commit": c["source_commit"]},
+                  "app": {"version": a["version"], "source_commit": a["source_commit"]},
+              }}
+              cli_root = release_archive.unpack(archive, tmp / "cli")
+              release_archive.verify_bundle(cli_root, "aarch64-apple-darwin", expected)
+              cli_files = release_archive.files(cli_root, ("FILES.sha256",))
+              for name, digest in c["files"].items():
+                  release_format.require(cli_files.get(name) == digest, f"embedded Core file mismatch: {name}")
+              for name, digest in a["files"].items():
+                  release_format.require(cli_files.get(name) == digest, f"embedded App file mismatch: {name}")
+          ' "$archive" "$core_archive" "$app_archive"
+            "$PY" -B scripts/release.py manifest cli .artifacts/release
+            exit 0
+          fi
+          chmod +x ".artifacts/native-input/vibeface$exe"
           "$PY" -B scripts/release.py compose --target "$TARGET" --native-dir .artifacts/native-input --app-archive "$app_archive" --core-archive "$core_archive" --output .artifacts/release
           archive=$(find .artifacts/release -maxdepth 1 -type f -name 'vibeface-*.tar.gz' ! -name 'vibeface-core-*' -print -quit)
           [[ -n "$archive" ]] || { echo 'Composed CLI archive is missing' >&2; exit 1; }
@@ -62,6 +95,7 @@ jobs:
             printf 'exe=%s\n' "$exe"
           } >> "$GITHUB_OUTPUT"
       - name: Verify the composed programs and Web resources
+        if: ${{ !inputs.local_prebuilt }}
         env:
           PACKAGE: ${{ steps.package.outputs.package }}
           EXE: ${{ steps.package.outputs.exe }}

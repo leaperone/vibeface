@@ -7,6 +7,8 @@ on:
       target: {type: string, required: true}
       runtime_tag: {type: string, required: true}
       sign: {type: boolean, default: false}
+      local_macos_url: {type: string, required: false, default: ''}
+      local_macos_sha256: {type: string, required: false, default: ''}
     secrets:
       MACOS_CERTIFICATE_P12_BASE64: {required: false}
       MACOS_CERTIFICATE_PASSWORD: {required: false}
@@ -36,22 +38,27 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: '${{ inputs.source_sha }}', fetch-depth: 0, persist-credentials: false}
       - uses: ./.github/actions/setup-release-gh
+        if: inputs.local_macos_url == ''
       - uses: ./.github/actions/setup-js
+        if: inputs.local_macos_url == ''
       - name: Select this platform's Python
         run: printf 'PY=%s\n' "$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
       - uses: ./.github/actions/hayabuild-cargo-cache
+        if: inputs.local_macos_url == ''
         id: mac-cache
         with: {name: 'desktop-${{ inputs.target }}'}
       - uses: ./.github/actions/native-desktop
+        if: inputs.local_macos_url == ''
       - uses: ./.github/actions/msvc-environment
-        if: runner.os == 'Windows'
+        if: inputs.local_macos_url == '' && runner.os == 'Windows'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: steps.mac-cache.outputs.enabled != 'true'
+        if: inputs.local_macos_url == '' && steps.mac-cache.outputs.enabled != 'true'
         with:
           key: gpui-native-${{ inputs.target }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Unpack the released runtime for this platform
+        if: inputs.local_macos_url == ''
         id: runtime
         env:
           TARGET: ${{ inputs.target }}
@@ -70,7 +77,7 @@ jobs:
             printf 'archive=%s\n' "$PWD/$archive"
           } >> "$GITHUB_OUTPUT"
       - name: Import the Developer ID signing identity
-        if: inputs.sign && runner.os == 'macOS'
+        if: inputs.local_macos_url == '' && inputs.sign && runner.os == 'macOS'
         env:
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -79,6 +86,7 @@ jobs:
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: bash scripts/import-mac-identity.sh
       - name: Build the desktop application around the sealed runtime
+        if: inputs.local_macos_url == ''
         env:
           TARGET: ${{ inputs.target }}
           RUNTIME_DIR: ${{ steps.runtime.outputs.dir }}
@@ -93,16 +101,29 @@ jobs:
           if [[ "$SIGN" == true && ( "$TARGET" == *-apple-darwin || -n "$WIN_CSC_LINK" ) ]]; then arguments+=(--sign); fi
           node scripts/build-desktop.mjs "${arguments[@]}"
       - name: Verify the built application and its provenance
+        if: inputs.local_macos_url == ''
         env:
           TARGET: ${{ inputs.target }}
         run: |
           node scripts/verify-desktop.mjs --target "$TARGET" --input .artifacts/desktop
           "$PY" -B scripts/release.py manifest desktop .artifacts/desktop
       - name: Remove the signing keychain and notary key
-        if: always() && inputs.sign && runner.os == 'macOS'
+        if: always() && inputs.local_macos_url == '' && inputs.sign && runner.os == 'macOS'
         run: |
           security delete-keychain "$RUNNER_TEMP/vibeface-signing.keychain-db" 2> /dev/null || true
           rm -f "$RUNNER_TEMP/vibeface-notary.p8" "$RUNNER_TEMP/vibeface-signing.p12"
+      - name: Ingest and verify local macOS desktop bundle
+        if: inputs.local_macos_url != ''
+        env:
+          TARGET: ${{ inputs.target }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RUNTIME_TAG: ${{ inputs.runtime_tag }}
+          LOCAL_MACOS_URL: ${{ inputs.local_macos_url }}
+          LOCAL_MACOS_SHA256: ${{ inputs.local_macos_sha256 }}
+        run: |
+          [[ "$TARGET" == 'aarch64-apple-darwin' ]] || { echo 'Local macOS bundle requires aarch64-apple-darwin' >&2; exit 2; }
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          "$PY" -B scripts/ingest-local-macos.py --app desktop --url "$LOCAL_MACOS_URL" --sha256 "$LOCAL_MACOS_SHA256" --source-sha "$SOURCE_SHA" --runtime-tag "$RUNTIME_TAG" --output .artifacts/desktop
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: upload
         with:

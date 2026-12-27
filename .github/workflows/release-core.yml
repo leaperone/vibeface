@@ -7,6 +7,19 @@ on:
     inputs:
       tag: {description: Exact application tag, type: string, default: ''}
       publish: {description: Publish this exact tag, type: boolean, default: false}
+      macos_mode:
+        description: macOS build backend for manual runs (automatic Hourly always uses GitHub Hosted runners)
+        type: choice
+        default: hayabuild
+        options: [hayabuild, github, local-runner, local-upload]
+      local_macos_url:
+        description: HTTPS URL of the local macOS bundle when macos_mode is local-upload
+        type: string
+        default: ''
+      local_macos_sha256:
+        description: Exact 64-hex SHA-256 of the local macOS bundle when macos_mode is local-upload
+        type: string
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -37,6 +50,20 @@ jobs:
           WINDOWS_SIGNING_CONFIGURED: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 != '' }}
           IOS_SIGNING_CONFIGURED: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 != '' && secrets.IOS_CERTIFICATE_PASSWORD != '' && secrets.IOS_PROVISIONING_PROFILE_BASE64 != '' }}
         run: python3 -B scripts/release-entry.py --app core
+      - name: Validate local macOS upload inputs
+        if: github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload'
+        env:
+          TRIGGER_ACTOR: ${{ github.triggering_actor }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          LOCAL_MACOS_URL: ${{ inputs.local_macos_url }}
+          LOCAL_MACOS_SHA256: ${{ inputs.local_macos_sha256 }}
+        run: |
+          if [[ "$TRIGGER_ACTOR" == *'[bot]' && "$VERSION" == *'-hourly.'* ]]; then
+            echo 'Automatic Hourly runs must use GitHub Hosted macOS runners' >&2; exit 2
+          fi
+          [[ -n "$LOCAL_MACOS_URL" && "$LOCAL_MACOS_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || {
+            echo 'local-upload requires local_macos_url and 64-hex local_macos_sha256' >&2; exit 2
+          }
   native-macos:
     name: Build core / macos
     needs: [identity]
@@ -44,8 +71,10 @@ jobs:
     with:
       app: core
       source_sha: ${{ needs.identity.outputs.source_sha }}
-      runner: ${{ endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.') && 'macos-15' || 'hayabuild-macos' }}
+      runner: ${{ endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.') && 'macos-15' || (inputs.macos_mode == 'github' && 'macos-15' || (inputs.macos_mode == 'local-runner' && 'local-macos' || (inputs.macos_mode == 'local-upload' && 'ubuntu-24.04' || 'hayabuild-macos'))) }}
       target: aarch64-apple-darwin
+      local_macos_url: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && !(endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.')) && inputs.local_macos_url || '' }}
+      local_macos_sha256: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_mode == 'local-upload' && !(endsWith(github.triggering_actor, '[bot]') && contains(needs.identity.outputs.version, '-hourly.')) && inputs.local_macos_sha256 || '' }}
     secrets: inherit
   native-linux-x64:
     name: Build core / linux-x64
