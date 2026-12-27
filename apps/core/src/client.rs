@@ -1328,6 +1328,7 @@ async fn dispatch_inner(
                 scope: crate::runtime::UserScope::Network,
                 device_id: principal.device_id,
                 can_manage_node,
+                local_cookie: session.cookie.clone(),
             };
             let mut result = node.rpc(access, params).await?;
             if include_session_path {

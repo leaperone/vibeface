@@ -106,7 +106,10 @@ impl Runtime {
             );
         } else if subject != self_id {
             let view = self.membership_state().await?.project()?;
-            view.manager(subject)?;
+            ensure!(
+                view.manager(subject).is_ok() || view.node(subject).is_ok(),
+                "management client or member Node required to modify settings"
+            );
         }
         Ok(())
     }

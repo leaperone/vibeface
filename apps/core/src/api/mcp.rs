@@ -1184,6 +1184,7 @@ async fn call_tool(node: &Arc<Runtime>, name: &str, args: Value) -> anyhow::Resu
         scope: UserScope::Network,
         device_id: self_id,
         can_manage_node: true,
+        local_cookie: None,
     };
     match name {
         "vibeface_nodes" => node.rpc_mcp(access, "nodes", args).await,

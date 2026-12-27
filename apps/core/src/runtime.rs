@@ -54,6 +54,7 @@ pub enum Access {
         scope: UserScope,
         device_id: String,
         can_manage_node: bool,
+        local_cookie: Option<String>,
     },
 }
 
@@ -75,6 +76,12 @@ impl Access {
             Self::User {
                 can_manage_node, ..
             } => *can_manage_node,
+        }
+    }
+
+    pub fn local_cookie(&self) -> Option<&str> {
+        match self {
+            Self::User { local_cookie, .. } => local_cookie.as_deref(),
         }
     }
 
@@ -635,6 +642,7 @@ impl Runtime {
         let network = access.network_id().to_owned();
         let caller = access.device_id().to_owned();
         let can_manage = access.can_manage_node();
+        let local_cookie = access.local_cookie();
         let self_id = self.identity.device_id()?;
         match method {
             "nodes" => self.nodes_list(&network).await,
@@ -674,7 +682,7 @@ impl Runtime {
                     .context("roots array is required")?;
                 let settings = NodeSettings { roots };
                 if target == self_id {
-                    self.configure_node(settings, &caller, None).await
+                    self.configure_node(settings, &caller, local_cookie).await
                 } else {
                     let p = json!({
                         "type": "configure_node",
@@ -711,7 +719,7 @@ impl Runtime {
                 let change: settings::ProviderChange = serde_json::from_value(change_val.clone())
                     .context("invalid provider settings")?;
                 if target == self_id {
-                    self.configure_provider(change, &caller, None).await
+                    self.configure_provider(change, &caller, local_cookie).await
                 } else {
                     let p = json!({
                         "type": "configure_provider",
@@ -823,7 +831,7 @@ impl Runtime {
             "ticket_create" => {
                 let params: tickets::TicketCreateParams =
                     serde_json::from_value(args).context("invalid ticket_create params")?;
-                let detail = self.ticket_create(&network, &self_id, params).await?;
+                let detail = self.ticket_create(&network, &caller, params).await?;
                 Ok(serde_json::to_value(detail)?)
             }
             "ticket_list" => {
@@ -848,7 +856,7 @@ impl Runtime {
                 let ticket_id = field(&args, "ticket_id")?;
                 let reason = args["reason"].as_str().map(str::to_owned);
                 let detail = self
-                    .ticket_cancel(&network, &self_id, ticket_id, reason)
+                    .ticket_cancel(&network, &caller, ticket_id, reason)
                     .await?;
                 Ok(serde_json::to_value(detail)?)
             }
@@ -1055,6 +1063,7 @@ mod rpc_auth_tests {
             scope: UserScope::Network,
             device_id: "a".repeat(64),
             can_manage_node: false,
+            local_cookie: None,
         };
         for (method, args) in [
             ("node_settings", json!({})),
@@ -1073,6 +1082,33 @@ mod rpc_auth_tests {
                 "unexpected error for {method}: {err:#}"
             );
         }
+
+        // Verify peer member Node can execute configure_node/configure_provider (remote MCP path),
+        // while an unknown non-member outsider is rejected.
+        let peer = LocalIdentity::generate();
+        let outsider = LocalIdentity::generate();
+        let state = id.sign_network_fixture(1, vec![id.device_id()?, peer.device_id()?])?;
+        node.install_membership(state).await?;
+        let ws_path = dir.join("ws");
+        node.configure_node(
+            NodeSettings {
+                roots: vec![ws_path.clone()],
+            },
+            &peer.device_id()?,
+            None,
+        )
+        .await?;
+        assert!(
+            node.configure_node(
+                NodeSettings {
+                    roots: vec![ws_path],
+                },
+                &outsider.device_id()?,
+                None,
+            )
+            .await
+            .is_err()
+        );
 
         node.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

@@ -246,10 +246,10 @@ async fn call_tool(profile: &Profile, name: &str, args: Value) -> Result<Value> 
         "vibeface_read_logs" => {
             let mut query = args.clone();
             if let Some(obj) = query.as_object_mut()
-                && obj.get("grep").is_none()
-                && let Some(contains) = obj.remove("contains")
+                && obj.get("text").is_none()
+                && let Some(needle) = obj.remove("contains").or_else(|| obj.remove("grep"))
             {
-                obj.insert("grep".into(), contains);
+                obj.insert("text".into(), needle);
             }
             client.logs(query).await
         }
