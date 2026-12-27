@@ -38,3 +38,9 @@ vibeface-bridge = { path = "crates/bridge" }
 vibeface-control = { path = "crates/control" }
 vibeface-client = { path = "crates/client" }
 vibeface-native-transport = { path = "crates/native-transport" }
+
+[profile.release]
+# Keep unwinding enabled because store/actor, scheduler, delivery, net, and CLI TUI use catch_unwind.
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
