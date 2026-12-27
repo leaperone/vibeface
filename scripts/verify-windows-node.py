@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -382,7 +383,7 @@ def maintenance_probe(pipe_name):
 
 
 class FakeProvider:
-    """A provider program that starts a child and waits, so a stop must clear both."""
+    """A provider program used to catch any unexpected boot-time codex app-server spawn."""
 
     SOURCE = '''\
 import os, subprocess, sys, time
@@ -709,26 +710,15 @@ def check_second_node_refused(node):
     )
 
 
-def check_provider_tree_is_cleared(node):
-    pids = wait_for(
-        "the fake provider and its own child to start",
-        lambda: node.provider.pids() if len(node.provider.pids()) == 2 else None,
-        timeout=60,
+def check_no_resident_provider_on_boot(node):
+    status = node.status(diagnose_runtime=True)
+    require(status["status"] == "running", f"status reports a running node: {status}")
+    time.sleep(2)
+    require(
+        not node.provider.pids(),
+        "one-shot codex does not spawn a resident app-server on boot",
     )
-    for name, (pid, created) in pids.items():
-        handle, identity_error = open_fixture_process(pid, created, sys.executable)
-        if handle is None:
-            raise FixtureProcessCheckError(name.removesuffix(".pid"), identity_error)
-        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(ctypes.c_void_p(handle))
     node.ask_to_stop()
-    for name, (pid, created) in pids.items():
-        wait_for(
-            f"the fake provider's {name} to be cleared with the node",
-            lambda pid=pid, created=created:
-                not fixture_process_is_running(pid, created, sys.executable),
-            timeout=30,
-        )
-    return pids
 
 
 def service_task_xml_encoding(data):
@@ -1030,9 +1020,8 @@ def main():
 
         node.use_fake_provider()
         node.start()
-        check_provider_tree_is_cleared(node)
-        checks["provider_tree"] = "child process tree cleared"
-        checks["provider_arguments"] = json.loads((provider.marks / "argv.json").read_text())
+        check_no_resident_provider_on_boot(node)
+        checks["provider_boot"] = "no resident codex app-server spawned on boot"
         checks["service"] = check_service_scripts(package, node, options.skip_service)
     except BaseException as error:
         failure = error
