@@ -363,7 +363,7 @@ h1{{margin:0 0 .5rem;font-size:1.375rem;font-weight:650;letter-spacing:-.03em;li
 .lead strong{{color:var(--foreground);font-weight:600;}}\
 .meta{{margin:0 0 1.25rem;padding:.75rem .9rem;background:var(--surface-muted);\
 border:1px solid var(--border);border-radius:var(--radius-control);}}\
-.meta-label{{display:block;font-size:.75rem;font-weight:500;color:var(--text-muted);margin-bottom:.25rem;}}\
+.meta-label{{display:block;font-size:.75rem;font-weight:500;color:var(--text-secondary);margin-bottom:.25rem;}}\
 .meta code{{font-family:var(--font-mono);font-size:.8125rem;color:var(--foreground);\
 word-break:break-all;overflow-wrap:anywhere;}}\
 .field{{margin-bottom:1.25rem;}}\
@@ -376,7 +376,7 @@ font-family:var(--font-mono);font-size:.875rem;color:var(--foreground);backgroun
 border:1px solid var(--border-strong);border-radius:var(--radius-control);outline:none;\
 transition:border-color 160ms ease,box-shadow 160ms ease;}}\
 input[type=password]:focus{{border-color:var(--foreground);box-shadow:0 0 0 3px oklch(50% 0 0 / .14);}}\
-.actions{{display:flex;gap:.625rem;}}\
+.actions{{display:flex;flex-direction:row-reverse;gap:.625rem;}}\
 button{{flex:1;height:var(--control-height-md);border-radius:var(--radius-pill);\
 font-family:var(--font-body);font-size:.875rem;font-weight:600;letter-spacing:-.01em;\
 cursor:pointer;transition:background-color 160ms ease,opacity 160ms ease,border-color 160ms ease;}}\
@@ -399,8 +399,8 @@ cursor:pointer;transition:background-color 160ms ease,opacity 160ms ease,border-
 <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
 {state_field}{scope_field}{approval_field}\
 <div class=\"actions\">\
-<button class=\"secondary\" type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\
 <button class=\"primary\" type=\"submit\" name=\"decision\" value=\"approve\">Approve</button>\
+<button class=\"secondary\" type=\"submit\" name=\"decision\" value=\"deny\" formnovalidate>Deny</button>\
 </div>\
 </form></main></body></html>",
         html_escape(&client.client_name),
@@ -1492,6 +1492,13 @@ mod tests {
         assert!(html.contains("name=\"approval_code\""));
         assert!(html.contains("name=\"csrf\""));
         assert!(html.contains("name=\"decision\""));
+        let approve_pos = html.find("value=\"approve\"").unwrap();
+        let deny_pos = html.find("value=\"deny\"").unwrap();
+        assert!(
+            approve_pos < deny_pos,
+            "Approve must come first in DOM for Enter submit"
+        );
+        assert!(html.contains("formnovalidate"));
 
         // POST /oauth/authorize rejects bad CSRF.
         let bad_csrf = client
