@@ -1261,12 +1261,16 @@ mod tests {
         let pending = requests_res["result"]["structuredContent"]["requests"]
             .as_array()
             .unwrap();
-        assert!(
-            pending
-                .iter()
-                .any(|r| r["join_id"] == expected_join_id && r["status"] == "pending"),
-            "pending requests: {pending:?}"
-        );
+        let entry = pending
+            .iter()
+            .find(|r| r["join_id"] == expected_join_id && r["status"] == "pending")
+            .unwrap_or_else(|| panic!("pending requests: {pending:?}"));
+        for sensitive in ["commit", "admin_nonce", "joiner_nonce", "code"] {
+            assert!(
+                entry.get(sensitive).is_none(),
+                "HTTP MCP summary must omit {sensitive}"
+            );
+        }
 
         // Rotate refresh token: old refresh fails, new access token works.
         let rotated: Value = client

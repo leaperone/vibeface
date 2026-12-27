@@ -414,11 +414,25 @@ async fn call_tool(profile: &Profile, name: &str, args: Value) -> Result<Value> 
         }
         "vibeface_join_requests" => {
             let mut session = profile.key.connect_endpoint(&profile.endpoint).await?;
-            let requests = session.requests().await?;
+            let requests: Vec<Value> = session
+                .requests()
+                .await?
+                .into_iter()
+                .map(strip_join_secrets)
+                .collect();
             Ok(json!({ "requests": requests }))
         }
         _ => anyhow::bail!("unknown tool: {name}"),
     }
+}
+
+fn strip_join_secrets(mut request: Value) -> Value {
+    if let Some(obj) = request.as_object_mut() {
+        for sensitive in ["commit", "admin_nonce", "joiner_nonce", "code"] {
+            obj.remove(sensitive);
+        }
+    }
+    request
 }
 
 fn required_str(args: &Value, key: &str) -> Result<String> {
@@ -451,5 +465,26 @@ mod tests {
         assert!(names.contains(&"vibeface_nodes"));
         assert!(names.contains(&"vibeface_create_invite"));
         assert!(names.contains(&"vibeface_join_requests"));
+    }
+
+    #[test]
+    fn strip_join_secrets_removes_sas_and_commit_fields() {
+        let cleaned = strip_join_secrets(json!({
+            "join_id": "abc",
+            "status": "confirming",
+            "commit": "secret-commit",
+            "admin_nonce": "n1",
+            "joiner_nonce": "n2",
+            "code": "123456",
+            "name": "t3os-1",
+        }));
+        assert_eq!(cleaned["join_id"], "abc");
+        assert_eq!(cleaned["name"], "t3os-1");
+        for sensitive in ["commit", "admin_nonce", "joiner_nonce", "code"] {
+            assert!(
+                cleaned.get(sensitive).is_none(),
+                "{sensitive} must be stripped"
+            );
+        }
     }
 }

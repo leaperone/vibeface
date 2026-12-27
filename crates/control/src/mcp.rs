@@ -83,12 +83,12 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "vibeface_create_invite",
-        description: "Create a single-use, 10-minute invite link for a new device to request joining the personal network (still requires human 6-digit manager approval).",
+        description: "Create a single-use, 10-minute invite link for a new device to request joining the personal network (still requires human 6-digit manager approval). Uses the Node's own bounded invite quota on HTTP /mcp and the manager client key on CLI stdio.",
         read_only: false,
     },
     ToolDef {
         name: "vibeface_join_requests",
-        description: "List pending device join requests waiting for human 6-digit manager approval.",
+        description: "List metadata-only pending device join requests waiting for human 6-digit manager approval (omits SAS nonces, commitments, and short codes). HTTP /mcp lists requests held by this Node; CLI stdio lists requests visible through the manager client.",
         read_only: true,
     },
 ];
