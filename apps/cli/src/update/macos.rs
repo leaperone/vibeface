@@ -94,21 +94,38 @@ fn unchanged(source: &mut fs::File, destination: &Path) -> Result<bool> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceCore {
+    pub(crate) binary: PathBuf,
+    pub(crate) web_dir: Option<PathBuf>,
+}
+
+fn canonical_web_dir(package: &Path) -> Option<PathBuf> {
+    let web = package.join("web");
+    web.is_dir().then_some(web)
+}
+
 // launchd follows current into a different releases directory on every update.
 // Keep the executable itself at a fixed path. Never overwrite a running Mach-O in place.
-pub(crate) fn service_core(core: &Path) -> Result<PathBuf> {
+pub(crate) fn service_core(core: &Path) -> Result<ServiceCore> {
     // The launcher may supply either current/... or its resolved releases/<version>/... path.
     let package = core
         .parent()
         .context("missing Core directory")?
         .canonicalize()?;
     let Some(releases) = package.parent().filter(|p| p.ends_with("releases")) else {
-        return Ok(core.to_owned());
+        return Ok(ServiceCore {
+            binary: core.to_owned(),
+            web_dir: None,
+        });
     };
     let root = releases.parent().context("missing installation root")?;
     let current = root.join("current");
     if !current.is_symlink() || fs::canonicalize(&current)? != package {
-        return Ok(core.to_owned());
+        return Ok(ServiceCore {
+            binary: core.to_owned(),
+            web_dir: None,
+        });
     }
     owned_directory(root)?;
     owned_directory(releases)?;
@@ -141,7 +158,10 @@ pub(crate) fn service_core(core: &Path) -> Result<PathBuf> {
             fs::canonicalize(&current)? == package,
             "active release changed during startup"
         );
-        return Ok(destination);
+        return Ok(ServiceCore {
+            binary: destination,
+            web_dir: canonical_web_dir(&package),
+        });
     }
     input.rewind()?;
     let temp = dir.join(format!(".core-{}", uuid::Uuid::new_v4()));
@@ -162,7 +182,10 @@ pub(crate) fn service_core(core: &Path) -> Result<PathBuf> {
         let _ = fs::remove_file(&temp);
     }
     result?;
-    Ok(destination)
+    Ok(ServiceCore {
+        binary: destination,
+        web_dir: canonical_web_dir(&package),
+    })
 }
 
 #[cfg(test)]
@@ -171,9 +194,16 @@ mod tests {
 
     #[test]
     fn managed_service_keeps_a_real_path_through_update_and_rollback() -> Result<()> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir()
             .canonicalize()?
             .join(uuid::Uuid::new_v4().to_string());
+        let _guard = TempDirGuard(dir.clone());
         let releases = dir.join("releases");
         fs::create_dir_all(&releases)?;
         let stable = dir.join("service-runtime/vibeface-core");
@@ -192,8 +222,10 @@ mod tests {
             )?;
             fs::write(package.join("vibeface"), version)?;
             privatefs::point_dir_link(&package, &dir.join("current"))?;
-            let path = service_core(&dir.join("current/vibeface-core"))?;
+            let service = service_core(&dir.join("current/vibeface-core"))?;
+            let path = service.binary;
             assert_eq!(path.canonicalize()?, stable);
+            assert_eq!(service.web_dir, Some(package.join("web")));
             assert_eq!(
                 fs::read(path.with_file_name("vibeface"))?,
                 version.as_bytes()
@@ -209,12 +241,16 @@ mod tests {
             );
             use std::os::unix::fs::MetadataExt;
             let inode = path.metadata()?.ino();
-            assert_eq!(service_core(&source)?.metadata()?.ino(), inode);
+            assert_eq!(service_core(&source)?.binary.metadata()?.ino(), inode);
         }
+        let one = releases.join("one");
+        fs::remove_dir_all(one.join("web"))?;
+        assert_eq!(service_core(&one.join("vibeface-core"))?.web_dir, None);
+        fs::write(one.join("web"), b"not a directory")?;
+        assert_eq!(service_core(&one.join("vibeface-core"))?.web_dir, None);
         fs::remove_file(&stable)?;
         symlink("/usr/bin/true", &stable)?;
         assert!(service_core(&releases.join("one/vibeface-core")).is_err());
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
