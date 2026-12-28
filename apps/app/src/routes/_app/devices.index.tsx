@@ -1,3 +1,4 @@
+import { NetworkAccess } from '@/features/devices/network-access'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
@@ -11,7 +12,7 @@ import { useCallback, useEffect, useState } from 'react'
 export const Route = createFileRoute('/_app/devices/')({ component: DevicesPage })
 
 function DevicesPage() {
-  const { ready } = useDevice()
+  const { ready, refreshDirectory } = useDevice()
   const [nodes, setNodes] = useState<NodeInfo[]>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -26,11 +27,12 @@ function DevicesPage() {
     setBusy(true)
     setError(null)
     try {
-      setNodes(await listNodes(rpc))
+      const [items] = await Promise.all([listNodes(rpc), refreshDirectory()])
+      if (ready.isCurrent()) setNodes(items)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (ready.isCurrent()) setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusy(false)
+      if (ready.isCurrent()) setBusy(false)
     }
   }, [ready, rpc])
 
@@ -43,7 +45,7 @@ function DevicesPage() {
       <header className="flex items-center justify-between gap-2">
         <div>
           <h1 className="text-xl font-medium">设备与节点</h1>
-          <p className="text-sm opacity-70">远程查看节点根目录、配置代理环境变量并探测模型。</p>
+          <p className="text-sm opacity-70">添加设备，设置可用目录，检查每台电脑上的 Agent。</p>
         </div>
         <Button variant="secondary" size="sm" onClick={() => void refresh()} disabled={busy}>
           <RefreshCw className="h-4 w-4" />
@@ -57,6 +59,7 @@ function DevicesPage() {
         </Alert>
       ) : null}
 
+      {ready && <NetworkAccess key={ready.generation} onJoined={() => void refresh()} />}
       <div className="flex flex-col gap-3">
         {nodes.map((node) => (
           <Link

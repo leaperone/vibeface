@@ -166,13 +166,13 @@ quick-check 与 preflight 运行 `tests/release/test_cli.py`、`test_publisher.p
 | Rust 快、慢测试及 Clippy | 整个工作区；慢组为精确名称的 `SLOW_TESTS` |
 | 最低 Rust 版本 | 安装 Cargo 声明的 MSRV，检查整个工作区 |
 | 原生 release 制品 | Linux x64、Linux ARM64、macOS ARM64、Windows x64，分别校验身份；Windows 使用原生进程验收 |
-| 单 Node 调度与事件日志验收 | Linux x64 一次，使用 `--phase1` |
-| 多 Node 同步、入口与投递验收 | Linux x64 一次，不带模式参数，四台 Node 经 iroh 和成员 relay 互连 |
-| 聊天 Agent 模拟协议验收 | macOS ARM64 一次，使用 `--chat-agent` |
-| 跨设备协作、换负责人与附件验收 | Linux x64 一次，使用 `--phase4` |
-| 公共节点、排队与私有 relay 令牌验收 | Linux x64 一次，使用 `--public-node` |
-| 全网入网、志愿 relay、relay 选择与无网页 Node 验收 | Linux x64 一次，使用 `--mesh` |
-| 写入保护、状态与诊断包验收 | macOS ARM64 一次，使用 `--phase5` |
+| 单节点工单、签名日志与 MCP | Linux x64 一次，使用 `--phase1` |
+| 工单与设置脱敏 | Linux x64 一次，不带模式参数。跨设备同步另用 `--memory-sync` 验证 |
+| 无状态聊天与取消工单 | macOS ARM64 一次，使用 `--chat-agent` |
+| 单节点工单与 MCP 回归 | Linux x64 一次，使用 `--phase4` |
+| 公共网页转发入口和私有中继准入 | Linux x64 一次，使用 `--public-node` |
+| 无网页设备发现和显式入网 | Linux x64 一次，使用 `--mesh` |
+| 单节点工单、重启状态与日志完整性 | macOS ARM64 一次，使用 `--phase5` |
 | Hourly npm 包（扩展运行且声明版本为 Hourly 时） | 组装四个原生包，四个平台分别安装并检查版本；macOS ARM64、Linux x64/ARM64 另执行 `--web-only` 和 `--npm-service` 原生服务验收 |
 
 `--npm-service` 仅允许无既有 Vibeface 数据或默认服务的 GitHub hosted runner，使用真实 launchd 或 systemd user manager，不能在开发者机器运行。Linux job 显式准备 user manager 和 D-Bus；不可用即失败。验收通过公开 npm CLI 执行安装、启动、停止、重启和卸载，核对服务使用 scoped npm vendor 中的原生程序。
@@ -202,9 +202,17 @@ python3 scripts/check-cli-parity.py --binary /absolute/path/vibeface --output .a
 python3 scripts/verify-cli-client.py --binary /absolute/path/vibeface --core-binary /absolute/path/vibeface-core --artifacts .artifacts/cli-client
 ```
 
-CLI 进程验收仅使用所属 Node、合成身份与受控 Provider，验证签名聊天、稳定请求 ID、附件、并行订阅、设置、问题、停止及丢失回执核对。它不调用真实模型，不启动用户后台服务。Core CI 的 Linux 制品验收也运行这两个检查。
+`verify-cli-client.py` 使用隔离 Node、测试身份和受控代理，验证客户端权限、Bot 资料和草稿、独立工单、签名序号、日志脱敏及 HTTP 和标准输入输出两种 MCP 接入。它不会调用真实模型或更改用户的后台服务。
 
-开发者修改同步、恢复、调度或工具执行时，除 PR 核心检查外，必须执行对应专项并记录命令及结果；不能只依赖下次定期运行。每次只跑相关模式。安装器或平台交付改动应额外手动触发完整 Core 或对应平台入口，确认目标平台制品。
+修改安装器、首次配置、邀请或审批时，在干净的提交上构建 CLI、Core 和 Web，另跑安装包专项。脚本以本机构建的完整包代替发布下载，验证安装和防覆盖、普通模式与 `--no-web` 模式下的两台 Node、恢复备份、错误短码拒绝、批准加入和独立客户端的中断续接。它不访问真实发布服务。
+
+```sh
+python3 scripts/verify-agent-setup.py --binary target/debug/vibeface --core-binary target/debug/vibeface-core --artifacts .artifacts/agent-setup
+```
+
+默认情况下，普通模式使用 Node 的默认 QUIC 监听地址，`--no-web` 组在回环地址上验证私有中继。只允许本机通信的环境可给脚本加 `--loopback-only`。验收回执的 `quic_bind` 分别记录两组使用的监听方式。回环测试只证明同机进程能加入和同步，默认网卡和跨主机通信需要单独验证。
+
+修改同步、恢复、调度或工具执行时，运行对应的本地专项并记录结果。各进程专项串行运行，避免端口竞争。
 
 Web 开发使用 `pnpm --filter vibeface-web dev` 或 `pnpm --filter vibeface-www dev`，Vite HMR 只更新开发页面。Rust 可按需复用 Cargo 增量缓存，依赖与编译结果仍以 Cargo 为准，不引入另一套构建调度或 Core 热重载。最终验收使用当前提交的真实制品并重启进程，核对 Node、scheduler、Provider、DAG 和持久化状态的恢复、去重与未知结果对账。
 
@@ -266,21 +274,17 @@ probe="$PWD/.artifacts/delivery-probe/target/debug/vibeface-delivery-probe"
 python3 scripts/verify-node.py --binary "$binary" --core-binary "$core" --crypto-module "$crypto" --artifacts .artifacts/local-delivery-charity --delivery-charity --delivery-probe "$probe"
 ```
 
-Memory 签名、版本、归约或用户操作改动补跑 `--memory-sync`。它冻结 binary、JS 和 WASM，启动两台隔离 Node，用真实 WASM 用户签名和受控 Agent callback 验证用户编辑、删除墓碑、Agent 并发分支、跨入口旧签名重封装、完整版本与来源、共享冲突和重启后的签名日志重导入。该模式不调用真实模型，也不替代 Web/Mobile 渲染、默认同步专项或 `--phase1`。各进程专项串行运行，避免固定 UDP 端口竞争。
+当前进程专项由 `scripts/verify_tickets.py` 分发。按实际运行的检查项记录证据。
 
-身份、加入和浏览器网关改动跑 `--auto-route`，覆盖建网、目标与 Origin 校验、承诺加短码加入与授予管理权、承诺不符或拒绝作废、撤销、写入签名、CLI 加入、经另一台 Node 的 Gateway 跨入口访问、根恢复进入 48 小时等待、现有管理设备签名确认后立即生效、被现有管理设备拦下后旧恢复文件仍有效、空 Node 上的找回同样等待，以及未知写入不重放。
+| 模式 | 实际覆盖 |
+| --- | --- |
+| `--memory-sync` | 两台隔离 Node 加入同一个人网络，跨设备读取 Bot 记忆、生成并批准工单、远端执行、重启后追问结果和验证不重放。 |
+| `--chat-agent` | 无状态聊天不写会话或工单日志，取消运行中的工单。 |
+| `--phase5` | 单节点工单、重启后的状态与签名序号。 |
+| `--public-node` | 公共转发入口和本机初始化路由边界。独立私有中继在重启前后分别检查有效及无效的令牌。 |
+| `--mesh` | 两个无网页 Node 经回环地址互相发现，在线增删引导节点、重启保留配置，独立核准后才成为个人网络成员。 |
+| 默认及共用分支的 `--phase1`、`--phase4`、`--auto-route` | 单节点工单、设置脱敏、签名序号及 MCP 检查。单凭模式名不能证明完整网络拓扑、恢复或公网转发已经验证。 |
 
-Node 之间的传输、同步、地址簿、跨入口转发和投递改动跑默认模式（不带模式参数）。它启动四台真实 Node 和一台其他网络的 Node：P 运行不开放的成员 relay，B 只绑定 IPv6 loopback，其他 Node 只绑定 IPv4 loopback，协议族隔离使 B 必须经 relay 连接；B 不入全网（`--no-mesh`），凭 P 所发邀请的令牌经这台 relay 加入。A 负责调度。覆盖经 iroh 加入与同步、签名入口记录（浏览器 WASM 验签，伪造记录被拒）、四条跨入口转发路径与非成员拒绝、成员 Gateway 的 Origin 放行、调度 Node 离线时入口保留并投递且只执行一次、经另一入口重发得到原结果、崩溃与重启后不重放、relay 中断时直连继续而只经 relay 的 Node 在 relay 恢复后追平、入口切换后每条消息只出现一次，以及撤销后不再列出和转发。
-
-队列、停止回复、待核对和事件日志改动跑 `--phase1`；工作派发、App Server 直连、请求处理、分诊、决定回传、中断、托管与崩溃恢复改动跑 `--chat-agent`。`--phase1` 包含跨 Node 的父子任务依赖与收敛；`--chat-agent` 使用单 Node。`--chat-agent` 的夹具 App Server 启动时核对 `crates/bridge/schema/app-server-methods.json`，缺一个客户端请求即失败；夹具 Agent 用真实 CLI（`vibeface tool dispatch_work`、`vibeface codex call|send|watch`、`vibeface requests|respond`、`vibeface triage events|raise|dismiss`）工作。覆盖直接派发与重试只开一轮、Bot `codex send` 作为工作 steer 进行中的回合（同一 `--id` 只回读、换内容被拒、Bot 轮外拒绝，两项工作共用一个回合并各自回报一次）、未知结果按 clientId 对账不重发、服务端请求由 Agent 应答一次、置之不理时回退拒绝、无 Agent 时立即回退、hook 经分诊在拥有会话的聊天里提问并发出 HMAC 签名 webhook（重试同一 event_id、4xx 进死信、回答后再发 `answered`）、挂住请求的提问经 `answer` 保存本人签名答案后，由持有原请求的 Node 领取独立的私有回答控制，核验原请求、传输代次、权限及响应 schema，只向仍活跃的原请求应答一次（该控制不进入 Bot 的 Main/Task 回合，结果未知时不重放）、文字回答经 Bot `codex send --id a-<问题>` 作为一项工作只送达一次、外来会话不提问、由运行它的设备归给主 Bot 一次（重复 hook 只写一次，事件照常进分诊；Bot 轮次列出名下会话，Bot 用 `hand_over_session` 转给其他 Bot 与不再关注各写一次、重试只读回、过期版本被拒、转走后原 Bot 不能再改，不再关注后静默，换主 Bot 后下一个会话归新主 Bot，之后的提问进接手的 Bot 聊天；`codex exec` 等非交互会话不归属也不分诊），以及 decision token 经 HTTP 回答拥有会话的提问一次、回答经 Bot 作为一项工作送达会话一次（不向已失效的会话发送）。
-
-跨设备派发与停止、负责人切换、撤销后结果待确认、待核对结清、跨入口加入和附件上传改动跑 `--phase4`。它启动四台 Node：A、B、C 都带夹具协调 Agent 和 App Server，P 是运行 relay 的公网角色。跨设备工作是 Agent 交给 Agent：目标设备的 Agent 自己开 Codex 线程；目标上的服务端请求变成拥有该线程的聊天里的提问，在 A 回答后由 A 的 Bot 经 `respond --node` 转发应答一次。C 接任务后离线并被撤销。
-
-公共节点、relay 准入和浏览器转发排队的改动跑 `--public-node`。P 是不入个人网络的公共节点，在随机网络名的全网里当 bootstrap 节点，提供显式开放并设限的 relay 和面向任何设备的浏览器转发，转发名额和队列各为 1；M 只把 P 配成 bootstrap 节点。覆盖浏览器经 P 加入 M 并对话、P 重启后重连、decision token 经 P 的 `POST /api/decision` 以 `vibeface/decision/1` 转给 M（P 不核对成员、不验 token）并回答 M 上的提问一次、回答经 M 的 Bot 送达线程一次且错误 token 得 401、名额占满时第二个浏览器排队并在轮到后接通、带运营者令牌的私有 relay R 在 A 与只有 IPv6 的 X 之间转发且 X 换成错误令牌后不可达，只开 TLS 的 Node 用 `init --tls` 的证书应答钉住它的客户端、换一张证书校验失败、明文 HTTP 得不到应答、数据目录换成另一对证书和私钥后不重启即用新证书应答，以及 P 不存事件、会话、日志和附件。
-
-全网、志愿 relay、relay 选择或无网页 Node 改动另跑 `--mesh`，全程用 CLI 和 RPC 驱动，不开浏览器。四台 Node 用一个随机网络名并打开 `network.mesh.allow_private`：A 是 bootstrap 节点并打开志愿 relay，自己不存业务记录；B、C 入网后都持有 A、B、C 的在线记录，先直连同步，C 改为只用 `[::1]` 重启后选 A 的 relay 做 home 并经它与 B 同步业务数据；D 只把 B 配成 bootstrap 节点，入网后拿到全部四条记录；D 停止时用 `mesh bootstrap remove` 撤掉 bootstrap 配置，B 也停止，D 重启后凭旧表重新入网；A 关闭志愿 relay 后，D 看到 A 撤回 relay 角色，B、C、D 都不再用它做 home。无网页 Node 覆盖 `serve --no-web`、单独的 `--no-web` 和持久化的 `web_enabled=false`：没有公网 TCP 监听、本地路径 404、真实 hook 照常工作、工具鉴权 401、同步继续，入口撤回且 `gateway_url` 为空。真实公网 NAT、公网 HTTPS 网关、浏览器渲染与真实 Agent 工具执行另行验收。
-
-写入闸门、对齐、分叉、日志、`status` 与诊断导出改动跑 `--phase5`。A、B 两台 Node：A 从备份恢复后对齐前拒绝写入、对齐后无分叉；B 离线时 A 只读，用户确认后才写；复制的数据目录在 B 处分叉后只有副本停写并列出冲突，原 A 与 B 继续写；同时检查 `status` 的对端连通与上次同步、`node.log` 权限与内容、诊断包和日志里没有能力、口令或邀请。
 
 CI 不运行界面用例；页面验收、其他浏览器渲染、真正模型调用、实体设备授权、实际公网 NAT 与用户后台服务安装需单独按任务验收，不属于 CI 的通过声明。
 
@@ -325,4 +329,4 @@ GitHub 主分支规则不要求 PR 先更新到最新 base，也不将 `ci-gate`
 
 ## 会话分页的交付检查
 
-修改会话分页时，至少核对 `crates/protocol/src/history.rs` 的 19 分区与所有客户端解析器一致，并执行 Core 的 `conversation_history`、`conversation_sections`、`conversation_settings`、`scheduler_history` 专项，原生 `native_ui_history` 和共享 Client 的 history 测试。需要覆盖空页继续游标、字节预算、稳定身份去重、同一连接刷新时保留已加载旧页、重连或连接代次变化后清空旧投影、完整替换后的删除、治理/分叉/owner 失效，以及网络或会话切换后的晚到响应。源码有测试不等于该 HEAD 已执行通过。
+Bot 历史按问答分页，旧页使用 `next_before`。修改分页时运行 Core 的 `store::bots`、共享客户端的 `bots-store.test.ts` 和桌面的 `views::bots_state` 单测。检查旧页合并、同一消息的工单状态更新、网络切换、延迟响应和重连时未确认的写入。同步和读取不得重新派发任务或调用模型。

@@ -617,6 +617,9 @@ fn browser_router_with_assets(
                 .route("/api/local/exchange", post(local_exchange))
                 .route("/api/local/ws", get(local_websocket));
         }
+    } else if local {
+        // Headless Nodes still accept the authenticated native client on loopback.
+        routes = routes.route("/api/client", get(client_gateway));
     }
     if local {
         routes = routes
@@ -746,6 +749,17 @@ async fn check_boundary(
     path: &str,
     ip: IpAddr,
 ) -> ApiResult<()> {
+    if path == "/api/client"
+        && !app.node.config.web_enabled
+        && (!app.local
+            || !ip.is_loopback()
+            || headers.contains_key(header::ORIGIN)
+            || !headers
+                .get(header::UPGRADE)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket")))
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
+    }
     let site = if CROSS_ORIGIN.contains(&path) && *method == Method::GET {
         // Cross-origin by design: this Node's browser origins and those of the personal
         // network's other Gateways, as their signed address records state them. A page such as

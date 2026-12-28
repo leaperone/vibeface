@@ -1,5 +1,6 @@
 //! Native personal-network client. Network and durable writes run off the render thread.
 mod api;
+pub mod bots;
 pub mod connection;
 mod identity;
 pub mod local;
@@ -19,13 +20,19 @@ mod write_gate;
 pub use api::*;
 pub use connection::{Connection, Endpoint, ProbeOutcome, Refused};
 pub use identity::{
-    ClientKey, Directory, Enrollment, Entry, IdentityOperationState, IdentityPlan,
+    ClientKey, Directory, Enrollment, EnrollmentEnded, Entry, IdentityOperationState, IdentityPlan,
     IdentityPlanInfo, IdentityPlanKind, Progress, RecoveryOptions, RecoveryReview, Session,
-    prepare_create, prepare_key_rotation, prepare_recovery, review_recovery,
+    invitation_request_id, prepare_create, prepare_key_rotation, prepare_recovery, review_recovery,
 };
 pub use local::{LocalGrant, LocalTarget};
 pub use outbox::{OperationSnapshot, OperationState};
 pub use settings::{SettingsField, SettingsKind, SettingsReview};
+pub use vibeface_protocol::bots::{
+    ALLOWED_BOT_AGENTS, BotCreateRequest, BotDecideRequest, BotDecision, BotGetRequest, BotIntent,
+    BotListRequest, BotListResponse, BotMessage, BotProfile, BotProposal, BotRole, BotSendRequest,
+    BotThread, BotUpdateRequest, DEFAULT_BOT_AGENT, ProposalState, TicketDraft, is_valid_bot_agent,
+    validate_bot_agent,
+};
 pub use vibeface_protocol::delivery::{
     DeliveryAcceptance, DeliveryAction, DeliveryBudgetFlush, DeliveryFlushIntent, DeliveryMode,
     DeliveryPrepare, DeliveryRead,

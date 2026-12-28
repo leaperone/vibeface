@@ -24,6 +24,7 @@ use std::{
 };
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
+mod bots;
 #[allow(dead_code)]
 mod child_pipes;
 pub(crate) mod health;
@@ -244,6 +245,7 @@ pub struct Runtime {
     boot: String,
     sync_wakeup: tokio::sync::Notify,
     pub events: broadcast::Sender<Update>,
+    bot_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) active_tickets: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
     pub maintenance: Arc<Gate>,
     pub local_access: Arc<crate::local_access::LocalAccess>,
@@ -370,6 +372,7 @@ impl Runtime {
             boot: uuid::Uuid::new_v4().simple().to_string(),
             sync_wakeup: tokio::sync::Notify::new(),
             events,
+            bot_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             active_tickets: std::sync::Mutex::new(HashMap::new()),
             maintenance: Arc::new(Gate::new(dir.join("update-pending.json").try_exists()?)),
             local_access,
@@ -423,6 +426,16 @@ impl Runtime {
     }
 
     pub async fn install_membership(&self, incoming: NetworkState) -> Result<AuthorizationView> {
+        let view = self.store_membership(incoming).await?;
+        self.wake_sync_all();
+        Ok(view)
+    }
+
+    /// A joining Node must learn the entry's return address before the first sync wakes.
+    pub(crate) async fn store_membership(
+        &self,
+        incoming: NetworkState,
+    ) -> Result<AuthorizationView> {
         let view = incoming.project()?;
         let network_id = incoming.genesis.network_id.clone();
         self.store
@@ -513,21 +526,31 @@ impl Runtime {
     }
 
     pub async fn start(self: &Arc<Self>) -> Result<()> {
-        if let Ok(state) = self.membership_state().await {
+        if let Ok(state) = self.membership_state().await
+            && state.project()?.node(&self.identity.device_id()?).is_ok()
+        {
             let id = self.identity.clone();
             let network = state.genesis.network_id;
-            let _ = self
-                .store
-                .call("tickets.reconcile", move |s| {
-                    s.reconcile_interrupted_runs(&id, &network)
+            self.store
+                .call("work.reconcile", move |s| {
+                    s.reconcile_interrupted_runs(&id, &network)?;
+                    s.reconcile_bot_turns(&id, &network)
                 })
-                .await;
+                .await?;
         }
         self.start_network().await?;
+        self.delivery.attach(Arc::downgrade(self))?;
 
         let sync_node = self.clone();
         self.background_tasks
             .spawn(async move { sync_node.run_sync_loop().await })?;
+
+        let node = self.clone();
+        self.background_tasks
+            .spawn(async move { node.grant_sweep_loop().await })?;
+        let node = self.clone();
+        self.background_tasks
+            .spawn(async move { node.volunteer_loop().await })?;
 
         if let Some(gateway_url) = self
             .config
@@ -586,7 +609,7 @@ impl Runtime {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "roots": self.settings_snapshot().roots,
-            "relay": self.config.forwarding.any,
+            "relay": self.relay.lock().await.is_some(),
             "execution": execution,
             "execution_models": local.switches.execution_models.iter().map(|(k,v)| (k.name(), v)).collect::<BTreeMap<_,_>>(),
         })
@@ -657,6 +680,9 @@ impl Runtime {
         let self_id = self.identity.device_id()?;
         match method {
             "nodes" => self.nodes_list(&network).await,
+            "bot_list" | "bot_get" | "bot_create" | "bot_update" | "bot_send" | "bot_decide" => {
+                self.bot_rpc(&network, method, args).await
+            }
             "node_settings" => {
                 ensure!(
                     can_manage,
@@ -708,9 +734,7 @@ impl Runtime {
                             &p,
                             Duration::from_secs(15),
                             |err| {
-                                err.context(
-                                    "remote configure_node outcome unknown; re-read node_settings before retrying",
-                                )
+                                err.context(vibeface_protocol::OutcomeUnknown("remote configure_node outcome unknown; re-read node_settings before retrying".into()))
                             },
                         )
                         .await?;
@@ -745,9 +769,7 @@ impl Runtime {
                             &p,
                             Duration::from_secs(30),
                             |err| {
-                                err.context(
-                                    "remote configure_provider outcome unknown; re-read node_settings before retrying",
-                                )
+                                err.context(vibeface_protocol::OutcomeUnknown("remote configure_provider outcome unknown; re-read node_settings before retrying".into()))
                             },
                         )
                         .await?;
@@ -830,9 +852,7 @@ impl Runtime {
                             &p,
                             Duration::from_secs(15),
                             |err| {
-                                err.context(
-                                    "remote approve_join outcome unknown; re-read pending_joins before retrying",
-                                )
+                                err.context(vibeface_protocol::OutcomeUnknown("remote approve_join outcome unknown; re-read pending_joins before retrying".into()))
                             },
                         )
                         .await?;
@@ -842,10 +862,31 @@ impl Runtime {
             "ticket_create" => {
                 let params: tickets::TicketCreateParams =
                     serde_json::from_value(args).context("invalid ticket_create params")?;
+                ensure!(
+                    !params
+                        .call_ref
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("dispatch-proposal-")),
+                    "proposal references are reserved for reviewed Bot decisions"
+                );
                 let detail = self.ticket_create(&network, &caller, params).await?;
                 Ok(serde_json::to_value(detail)?)
             }
             "ticket_list" => {
+                if args.get("call_ref").is_some() {
+                    ensure!(
+                        args.get("state").is_none(),
+                        "receipt lookup must include every ticket state"
+                    );
+                    let ticket = self
+                        .ticket_receipt(
+                            &network,
+                            field(&args, "target_node")?,
+                            field(&args, "call_ref")?,
+                        )
+                        .await?;
+                    return Ok(json!({ "tickets": ticket.into_iter().collect::<Vec<_>>() }));
+                }
                 let state = args["state"]
                     .as_str()
                     .map(|s| s.parse::<TicketState>())
@@ -931,23 +972,20 @@ impl Runtime {
     }
 
     pub(crate) fn mesh_roles(&self) -> Vec<crate::net::mesh::record::Role> {
-        let mut roles = Vec::new();
-        if self.config.forwarding.any && !self.config.public_url.trim().is_empty() {
-            roles.push(crate::net::mesh::record::Role::Gateway {
-                url: self.config.public_url.clone(),
-            });
-        }
-        if let Some(url) = self.volunteer.announced_url() {
-            let net = self.relay_config();
-            roles.push(crate::net::mesh::record::Role::Relay {
-                url,
-                access: crate::net::mesh::record::Access::Open,
-                rate: net.relay_rate.map_or(16 * 1024, |r| r.get()),
-                max_clients: net.relay_max_clients.map_or(128, |m| m.get() as u32),
-                offer: None,
-            });
-        }
-        roles
+        let url = &self.config.public_url;
+        let reachable = reqwest::Url::parse(url).is_ok_and(|parsed| {
+            self.config.network.mesh.allow_private || crate::net::mesh::public_host(&parsed)
+        });
+        let gateway = (self.config.web_enabled
+            && self.config.forwarding.any
+            && reachable
+            && crate::net::mesh::record::gateway_url(url).is_ok())
+        .then(|| crate::net::mesh::record::Role::Gateway { url: url.clone() });
+        gateway
+            .into_iter()
+            .chain(self.relay_role())
+            .chain(self.delivery.mesh_role())
+            .collect()
     }
 
     pub(crate) async fn peer_health(&self) -> Vec<crate::maintenance::PeerHealth> {
@@ -990,7 +1028,11 @@ impl Runtime {
     }
 
     pub(crate) fn network_health(&self) -> Option<crate::maintenance::NetworkHealth> {
-        None
+        let net = self.net().ok()?;
+        Some(crate::maintenance::NetworkHealth {
+            home_relays: net.home_relays(),
+            last_change: net.last_network_change(),
+        })
     }
 
     pub(crate) fn confirm_writable(&self) -> Result<()> {
@@ -1003,9 +1045,29 @@ impl Runtime {
     }
 
     pub(crate) async fn entrances(&self) -> Result<Vec<crate::net::SignedAddress>> {
-        self.store
+        let state = self.membership_state().await?;
+        let network = state.genesis.network_id.clone();
+        let view = state.project()?;
+        let local = self.identity.device_id()?;
+        view.node(&local)?;
+        self.refresh_own_address(&network).await?;
+        let mut records = self
+            .store
             .read("runtime.entrances", |s| s.address_book())
-            .await
+            .await?
+            .into_iter()
+            .filter_map(|signed| {
+                let record = signed.open(&network).ok()?;
+                view.node(&record.device_id).ok()?;
+                Some((record.device_id != local, signed))
+            })
+            .collect::<Vec<_>>();
+        records.sort_by_key(|(other, _)| *other);
+        Ok(records
+            .into_iter()
+            .take(peers::MAX_ADDRESS_RECORDS)
+            .map(|(_, signed)| signed)
+            .collect())
     }
 
     pub(crate) fn mesh_gateways(&self) -> Vec<String> {
@@ -1024,9 +1086,16 @@ impl Runtime {
 
     pub(crate) async fn edit_mesh_bootstrap(
         &self,
-        _add: &[String],
-        _remove: &[String],
+        add: &[String],
+        remove: &[String],
     ) -> Result<()> {
+        let _save = self.config_save.lock().await;
+        let mut cfg = Config::load(&self.data_dir)?;
+        cfg.network.mesh.edit_bootstrap(add, remove)?;
+        cfg.save(&self.data_dir)?;
+        if let Some(mesh) = self.net().ok().and_then(|net| net.mesh()) {
+            mesh.set_bootstrap(cfg.network.mesh.bootstrap).await;
+        }
         Ok(())
     }
 
@@ -1047,9 +1116,16 @@ impl Runtime {
         for tx in active {
             let _ = tx.send(true);
         }
+        self.delivery.shutdown().await;
         self.background_tasks.shutdown().await;
+        if let Ok(net) = self.net() {
+            net.close().await;
+        }
         if let Some(router) = self.router.lock().await.take() {
             let _ = router.shutdown().await;
+        }
+        if let Some(relay) = self.relay.lock().await.take() {
+            relay.shutdown().await;
         }
         self.store.shutdown().await;
     }

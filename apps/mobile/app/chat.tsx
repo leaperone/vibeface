@@ -17,13 +17,16 @@ import { ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 const MODE_OPTIONS = [
-  { value: 'node_agent', label: '节点 Agent' },
-  { value: 'local_api_key', label: '本地 API Key' },
+  { value: 'local_api_key' as const, label: '本地直连 API Key' },
+  { value: 'node_agent' as const, label: '节点临时代理' },
 ]
 
-export default function AssistantChatScreen() {
+export default function LocalAssistantChatScreen() {
   const { ready } = useDevice()
-  const [config, setConfig] = useState<AssistantConfig>(DEFAULT_ASSISTANT_CONFIG)
+  const [config, setConfig] = useState<AssistantConfig>({
+    ...DEFAULT_ASSISTANT_CONFIG,
+    mode: 'local_api_key',
+  })
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
@@ -36,16 +39,16 @@ export default function AssistantChatScreen() {
 
   async function onSend() {
     const content = draft.trim()
-    if (!content) return
+    if (!content || busy) return
     const next: ChatMessage[] = [...messages, { role: 'user', content }]
-    setMessages(next)
-    setDraft('')
     setBusy(true)
     setError(null)
     try {
       const reply = await sendAssistantMessage(config, next, ready ? rpc : undefined)
       setMessages([...next, { role: 'assistant', content: reply }])
+      setDraft('')
     } catch (err) {
+      // Retain draft on failure.
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
@@ -53,22 +56,30 @@ export default function AssistantChatScreen() {
   }
 
   return (
-    <SafeAreaView className="flex-1 bg-background">
-      <ScrollView className="flex-1 px-4" contentContainerClassName="gap-4 pb-8 pt-3">
-        <View className="flex-row items-center justify-between">
-          <Text role="heading" className="text-lg font-medium">
-            助手对话
-          </Text>
+    <SafeAreaView edges={['left', 'right', 'bottom']} className="flex-1 bg-background">
+      <ScrollView
+        className="flex-1 px-4"
+        contentContainerClassName="gap-4 pb-8 pt-3"
+        keyboardShouldPersistTaps="handled"
+      >
+        <View className="flex-row items-center justify-between gap-2">
+          <View className="min-w-0 flex-1">
+            <Text role="heading" className="text-lg font-medium text-foreground">
+              本地助手（仅本机）
+            </Text>
+            <Text className="text-xs text-muted">
+              独立于共享 Bot：对话仅存当前页面内存，不同步到设备组，不持久化模型密钥。
+            </Text>
+          </View>
           <Button variant="ghost" size="sm" onPress={() => setMessages([])}>
             <Text>清空</Text>
           </Button>
         </View>
-        <Text className="text-xs text-muted">对话历史仅存本机，不同步到 node.sqlite3。</Text>
 
         <Segmented
           options={MODE_OPTIONS}
           value={config.mode}
-          onChange={(mode) => setConfig((prev) => ({ ...prev, mode: mode as AssistantProviderMode }))}
+          onChange={(mode: AssistantProviderMode) => setConfig((prev) => ({ ...prev, mode }))}
         />
 
         {config.mode === 'local_api_key' ? (
@@ -84,8 +95,10 @@ export default function AssistantChatScreen() {
               onChangeText={(apiModel) => setConfig((prev) => ({ ...prev, apiModel }))}
             />
             <Input
-              placeholder="API Key（仅存本机）"
+              placeholder="API Key（仅内存，不保存）"
               secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
               value={config.apiKey}
               onChangeText={(apiKey) => setConfig((prev) => ({ ...prev, apiKey }))}
             />
@@ -100,7 +113,7 @@ export default function AssistantChatScreen() {
               }
             />
             <Input
-              placeholder="代理 (codex / antigravity / claude)"
+              placeholder="代理 (codex / claude / antigravity)"
               value={config.nodeAgent ?? ''}
               onChangeText={(nodeAgent) =>
                 setConfig((prev) => ({ ...prev, nodeAgent: nodeAgent || undefined }))
@@ -117,13 +130,13 @@ export default function AssistantChatScreen() {
 
         {messages.map((msg, idx) => (
           <Card key={idx}>
-            <Text className="text-xs text-muted">{msg.role === 'user' ? '你' : '助手'}</Text>
-            <Text className="text-sm">{msg.content}</Text>
+            <Text className="text-xs text-muted">{msg.role === 'user' ? '你' : '本地助手'}</Text>
+            <Text className="text-sm text-foreground">{msg.content}</Text>
           </Card>
         ))}
 
-        <Textarea placeholder="输入消息…" value={draft} onChangeText={setDraft} />
-        <Button disabled={busy} onPress={() => void onSend()}>
+        <Textarea placeholder="仅在本机提问…" value={draft} onChangeText={setDraft} editable={!busy} />
+        <Button disabled={busy || !draft.trim()} onPress={() => void onSend()}>
           <Text>{busy ? '等待回复…' : '发送'}</Text>
         </Button>
       </ScrollView>

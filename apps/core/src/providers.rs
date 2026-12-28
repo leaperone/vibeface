@@ -827,18 +827,10 @@ impl Provider {
         }
     }
 
-    /// The model the bot runs with: Cursor needs one, and Codex, Claude Code and pi read "auto" as a
-    /// model name, so there an empty one means their default.
     pub fn model(self, model: &str) -> String {
-        match self {
-            Provider::Cursor if model.trim().is_empty() => "auto".into(),
-            Provider::Codex | Provider::Claude | Provider::Pi | Provider::Antigravity
-                if model == "auto" =>
-            {
-                String::new()
-            }
-            _ => model.into(),
-        }
+        vibeface_control::provider::Provider::from(self)
+            .configured_model(model)
+            .to_owned()
     }
 
     pub fn descriptor(self) -> ProviderDescriptor {

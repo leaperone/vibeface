@@ -56,13 +56,14 @@ for (const query of ['恢复包', '安全码']) {
   if (!result.some((group) => group.result.length > 0)) fail(`search index does not match ${query}`)
 }
 for (const [query, url] of [
-  ['长期 Bot 聊天', '/docs/overview'],
+  ['项目背景', '/docs/overview'],
   ['快速上手', '/docs/quick-start'],
   ['首次配置', '/docs/onboarding'],
-  ['取消排队', '/docs/user-guide'],
+  ['取消工单', '/docs/user-guide'],
+  ['自动安装与组网', '/docs/agent-setup'],
   ['工作方式', '/docs/comparison'],
-  ['协调角色', '/docs/bot-and-execution'],
-  ['逐字流式进度', '/docs/history-sync'],
+  ['默认代理', '/docs/bot-and-execution'],
+  ['执行日志', '/docs/history-sync'],
   ['被盗管理设备', '/docs/privacy-security'],
 ]) {
   const result = await index.searchAsync(query, { index: 'content', limit: 30 })

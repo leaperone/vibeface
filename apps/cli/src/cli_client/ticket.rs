@@ -1,6 +1,6 @@
 //! CLI commands for linear tickets (`vibeface ticket <create|list|get|cancel|logs>`).
 use crate::{cli_client::session::Profile, manage::ClientAccess};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
 use serde_json::json;
 use vibeface_client::{TicketCreateRequest, TicketState};
@@ -33,17 +33,18 @@ pub enum TicketCommand {
         #[arg(long)]
         effort: Option<String>,
         #[arg(long)]
-        isolation: Option<String>,
-        #[arg(long)]
         call_ref: Option<String>,
     },
     /// List linear tickets.
     List {
         #[arg(long)]
         state: Option<String>,
-        /// Target Node device ID (defaults to the connected Node).
+        /// Only list tickets on this Node.
         #[arg(long)]
         target_node: Option<String>,
+        /// Check the original submission on its target, even if it has not synced yet.
+        #[arg(long, requires = "target_node", conflicts_with = "state")]
+        call_ref: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
@@ -79,9 +80,18 @@ pub async fn run(options: TicketOptions) -> Result<()> {
             agent,
             model,
             effort,
-            isolation,
             call_ref,
         } => {
+            let call_ref = call_ref.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            vibeface_protocol::validate_id(&call_ref).map_err(anyhow::Error::msg)?;
+            let target = target_node
+                .as_deref()
+                .unwrap_or_else(|| profile.endpoint.node_id())
+                .to_owned();
+            anyhow::ensure!(
+                target.len() == 64 && target.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid target Node device ID"
+            );
             let detail = client
                 .ticket_create(TicketCreateRequest {
                     title,
@@ -91,17 +101,31 @@ pub async fn run(options: TicketOptions) -> Result<()> {
                     agent,
                     model,
                     effort,
-                    isolation,
-                    call_ref,
+                    isolation: None,
+                    call_ref: Some(call_ref.clone()),
                 })
-                .await?;
+                .await
+                .with_context(|| crate::onboarding::WriteRequest {
+                    method: "ticket_create",
+                    call_ref,
+                    target_node: target,
+                })?;
             profile.print(&detail)
         }
         TicketCommand::List {
             state,
             target_node,
+            call_ref,
             limit,
         } => {
+            if let Some(reference) = call_ref {
+                let target = target_node
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing target"))?;
+                let receipt = client.ticket_receipt(target, &reference).await?;
+                return profile
+                    .print(&json!({ "tickets": receipt.into_iter().collect::<Vec<_>>() }));
+            }
             let parsed_state = state
                 .as_deref()
                 .map(|s| s.parse::<TicketState>())

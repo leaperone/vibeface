@@ -429,9 +429,9 @@ impl Connection {
         .await
         .context("request queue did not admit the operation")?
         .map_err(|_| anyhow::anyhow!("connection closed before request admission"))?;
-        response
-            .await
-            .context("connection closed; outcome unknown")?
+        response.await.context(vibeface_protocol::OutcomeUnknown(
+            "connection closed; outcome unknown".into(),
+        ))?
     }
 }
 
@@ -508,7 +508,13 @@ async fn run(
                                 if let Some(request) = pending.remove(id) {
                                     pending_count.fetch_sub(1, Ordering::AcqRel);
                                     drop(request.probe_permit);
-                                    let answer = match value["error"].as_str() { Some(error) => Err(Refused(error.into()).into()), None => Ok(value["result"].take()) };
+                                    let answer = match value["error"].as_str() {
+                                        Some(error) if value["code"] == vibeface_protocol::OutcomeUnknown::CODE => {
+                                            Err(vibeface_protocol::OutcomeUnknown(error.into()).into())
+                                        }
+                                        Some(error) => Err(Refused(error.into()).into()),
+                                        None => Ok(value["result"].take()),
+                                    };
                                     let _ = request.reply.send(answer);
                                 }
                             } else { let _ = pushes.send(value); }
@@ -523,7 +529,7 @@ async fn run(
                         if let Some(p) = pending.remove(&id) {
                             pending_count.fetch_sub(1, Ordering::AcqRel);
                             drop(p.probe_permit);
-                            let _ = p.reply.send(Err(anyhow::anyhow!("request timed out; outcome unknown")));
+                            let _ = p.reply.send(Err(vibeface_protocol::OutcomeUnknown("request timed out; outcome unknown".into()).into()));
                         }
                     }
                 }
@@ -677,6 +683,44 @@ pub(crate) fn client_url(origin: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::test_support::{receive, send, server};
+
+    #[tokio::test]
+    async fn unknown_remote_outcome_is_not_a_refusal() -> Result<()> {
+        let node = Identity::generate()?;
+        let client = Identity::generate()?;
+        let target = node.device_id();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let task = tokio::spawn(async move {
+            let (mut socket, mut channel) = server(&listener, &node).await?;
+            for code in [Some(vibeface_protocol::OutcomeUnknown::CODE), None] {
+                let request = receive(&mut socket, &mut channel).await?;
+                send(
+                    &mut socket,
+                    &mut channel,
+                    json!({
+                        "id":request["id"], "error":"same text", "code":code
+                    }),
+                )
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let connection = Connection::open(&origin, &client, &target).await?;
+        let first = connection
+            .call("rpc", json!({"method":"ticket_create"}))
+            .await
+            .unwrap_err();
+        assert!(first.is::<vibeface_protocol::OutcomeUnknown>());
+        assert!(!first.is::<Refused>());
+        let second = connection
+            .call("rpc", json!({"method":"ticket_create"}))
+            .await
+            .unwrap_err();
+        assert!(second.is::<Refused>());
+        task.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn noise_multiplexes_out_of_order_responses_and_keeps_pushes() -> Result<()> {

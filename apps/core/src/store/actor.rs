@@ -37,6 +37,12 @@ impl std::fmt::Display for StoreCallError {
 }
 impl std::error::Error for StoreCallError {}
 
+fn unconfirmed_operation() -> anyhow::Error {
+    anyhow!(StoreCallError::OutcomeUnknown).context(vibeface_protocol::OutcomeUnknown(
+        "database worker stopped; check the original operation before retrying".into(),
+    ))
+}
+
 struct Lane {
     admission: Mutex<Option<mpsc::Sender<Request>>>,
     done: watch::Receiver<bool>,
@@ -111,13 +117,13 @@ impl Lane {
                         true
                     }
                     Err(_) => {
-                        let _ = reply_tx.send(Err(anyhow!("database operation panicked")));
+                        let _ = reply_tx.send(Err(unconfirmed_operation()));
                         false
                     }
                 }
             }),
         });
-        reply.await.map_err(|_| StoreCallError::OutcomeUnknown)?
+        reply.await.map_err(|_| unconfirmed_operation())?
     }
 
     async fn shutdown(&self) {
@@ -291,5 +297,28 @@ impl StoreActor {
             reader.shutdown().await;
         }
         self.writer.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_store_response_is_unknown_to_mcp_and_internal_callers() {
+        let error = unconfirmed_operation();
+        assert!(matches!(
+            error.downcast_ref::<StoreCallError>(),
+            Some(StoreCallError::OutcomeUnknown)
+        ));
+        let result = vibeface_control::mcp::tool_call_error(&error, "internal failure");
+        assert_eq!(result["isError"], true);
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "outcome_unknown"
+        );
+        let refused =
+            vibeface_control::mcp::tool_call_error(&StoreCallError::NotAdmitted.into(), "refused");
+        assert!(refused.get("structuredContent").is_none());
     }
 }

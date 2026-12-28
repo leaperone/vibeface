@@ -3,7 +3,7 @@
 use super::{Store, membership_view_from};
 use crate::{
     clock::now_ms,
-    crypto::{LocalIdentity, verify_ticket_entry},
+    crypto::{LocalIdentity, verify_entry},
     model::*,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -21,7 +21,7 @@ pub const MAX_PULL_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub(crate) struct TicketIngestOutcome {
-    pub stored: Vec<VerifiedTicketEntry>,
+    pub stored: Vec<VerifiedEntry>,
     pub duplicates: usize,
     pub rejected: usize,
 }
@@ -150,20 +150,21 @@ pub fn read_ticket_log_lines(
     })
 }
 
-fn ensure_ticket_author(
+fn ensure_entry_author(
     connection: &Connection,
     network: &str,
     author: &str,
-    body: &TicketBody,
+    body: &EntryBody,
 ) -> Result<()> {
     match body {
-        TicketBody::TicketCreated { target_node, .. } => {
+        EntryBody::Bot(record) => super::bots::authorize(connection, network, author, record)?,
+        EntryBody::TicketCreated { target_node, .. } => {
             ensure!(
                 author == target_node,
                 "ticket_created author must match target_node"
             );
         }
-        TicketBody::TicketFinished { ticket_id, .. } => {
+        EntryBody::TicketFinished { ticket_id, .. } => {
             let target: Option<String> = connection
                 .query_row(
                     "SELECT target_node FROM tickets WHERE network_id=? AND ticket_id=?",
@@ -177,7 +178,7 @@ fn ensure_ticket_author(
                 "ticket_finished author must match target_node"
             );
         }
-        TicketBody::TicketCancelled {
+        EntryBody::TicketCancelled {
             ticket_id,
             cancelled_by,
             ..
@@ -206,9 +207,10 @@ fn ensure_ticket_author(
     Ok(())
 }
 
-fn project_ticket_entry(connection: &Connection, network: &str, entry: &TicketEntry) -> Result<()> {
+fn project_entry(connection: &Connection, network: &str, entry: &JournalEntry) -> Result<()> {
     match &entry.body {
-        TicketBody::TicketCreated {
+        EntryBody::Bot(record) => super::bots::project(connection, entry, record)?,
+        EntryBody::TicketCreated {
             ticket_id,
             call_ref,
             title,
@@ -247,7 +249,7 @@ fn project_ticket_entry(connection: &Connection, network: &str, entry: &TicketEn
                 ],
             )?;
         }
-        TicketBody::TicketFinished {
+        EntryBody::TicketFinished {
             ticket_id,
             outcome,
             result_text,
@@ -271,7 +273,7 @@ fn project_ticket_entry(connection: &Connection, network: &str, entry: &TicketEn
                 entry.seq,
             )?;
         }
-        TicketBody::TicketCancelled {
+        EntryBody::TicketCancelled {
             ticket_id,
             cancelled_by,
             reason,
@@ -371,6 +373,35 @@ fn apply_terminal(
     Ok(())
 }
 
+/// A receipt and its private request fingerprint are committed in one transaction.
+/// A missing fingerprint must not turn an unrelated or replicated receipt into an acknowledgement.
+fn submitted_ticket_in(
+    connection: &Connection,
+    data_dir: &Path,
+    network: &str,
+    ticket_id: &str,
+    fingerprint: &str,
+) -> Result<Option<TicketDetail>> {
+    let Some(detail) = ticket_get_in(connection, data_dir, network, ticket_id)? else {
+        return Ok(None);
+    };
+    let key = format!("ticket_request:{network}:{ticket_id}");
+    let existing: Option<String> = connection
+        .query_row(
+            "SELECT value FROM identity_meta WHERE key=?",
+            [&key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    ensure!(
+        existing
+            .as_deref()
+            .is_some_and(|stored| crate::net::same_token(stored, fingerprint)),
+        "ticket reference already belongs to another request"
+    );
+    Ok(Some(detail))
+}
+
 impl Store {
     /// `{author: (max_seq, head_hash)}` for the strictly linear per-author ticket log.
     pub fn ticket_heads(&self, network: &str) -> Result<BTreeMap<String, (u64, String)>> {
@@ -388,7 +419,7 @@ impl Store {
         author: &str,
         from_seq: u64,
         limit: usize,
-    ) -> Result<Vec<SignedTicketEntry>> {
+    ) -> Result<Vec<SignedEntry>> {
         let mut stmt = self.connection.prepare(
             "SELECT envelope FROM ticket_log
              WHERE network_id=? AND author=? AND seq>=?
@@ -428,6 +459,21 @@ impl Store {
             .is_some())
     }
 
+    pub(crate) fn submitted_ticket(
+        &self,
+        network: &str,
+        ticket_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<TicketDetail>> {
+        submitted_ticket_in(
+            &self.connection,
+            &self.data_dir,
+            network,
+            ticket_id,
+            fingerprint,
+        )
+    }
+
     /// Atomically appends `TicketCreated` if `(network, ticket_id)` is not yet present.
     /// Returns `(detail, Some(verified))` only for the first caller so duplicate retries never
     /// spawn a second execution subprocess.
@@ -435,18 +481,21 @@ impl Store {
         &mut self,
         identity: &LocalIdentity,
         network: &str,
-        body: TicketBody,
-    ) -> Result<(TicketDetail, Option<VerifiedTicketEntry>)> {
-        let ticket_id = body.ticket_id().to_owned();
+        body: EntryBody,
+        fingerprint: &str,
+    ) -> Result<(TicketDetail, Option<VerifiedEntry>)> {
+        let ticket_id = body.subject_id().to_owned();
         let author = identity.device_id()?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         membership_view_from(&tx, network)?.node(&author)?;
-        if let Some(existing) = ticket_get_in(&tx, &self.data_dir, network, &ticket_id)? {
+        if let Some(existing) =
+            submitted_ticket_in(&tx, &self.data_dir, network, &ticket_id, fingerprint)?
+        {
             return Ok((existing, None));
         }
-        ensure_ticket_author(&tx, network, &author, &body)?;
+        ensure_entry_author(&tx, network, &author, &body)?;
         let head: Option<(u64, String)> = tx
             .query_row(
                 "SELECT max_seq, head_hash FROM ticket_heads WHERE network_id=? AND author=?",
@@ -461,7 +510,7 @@ impl Store {
             ),
             None => (1, None),
         };
-        let entry = TicketEntry {
+        let entry = JournalEntry {
             version: TICKET_ENTRY_VERSION,
             network_id: network.to_owned(),
             author: author.clone(),
@@ -470,8 +519,8 @@ impl Store {
             created_at_ms: now_ms(),
             body,
         };
-        let signed = identity.sign_ticket_entry(entry)?;
-        let verified_entry = verify_ticket_entry(network, &signed)?;
+        let signed = identity.sign_entry(entry)?;
+        let verified_entry = verify_entry(network, &signed)?;
         let envelope = serde_json::to_string(&signed)?;
         tx.execute(
             "INSERT INTO ticket_log(network_id,author,seq,prev,hash,created_at_ms,kind,ticket_id,envelope)
@@ -484,7 +533,7 @@ impl Store {
                 signed.hash,
                 verified_entry.created_at_ms,
                 verified_entry.body.kind(),
-                verified_entry.body.ticket_id(),
+                verified_entry.body.subject_id(),
                 envelope,
             ],
         )?;
@@ -494,13 +543,17 @@ impl Store {
              ON CONFLICT(network_id,author) DO UPDATE SET max_seq=excluded.max_seq, head_hash=excluded.head_hash",
             params![network, verified_entry.author, verified_entry.seq, signed.hash],
         )?;
-        project_ticket_entry(&tx, network, &verified_entry)?;
+        project_entry(&tx, network, &verified_entry)?;
         let detail = ticket_get_in(&tx, &self.data_dir, network, &ticket_id)?
             .context("created ticket missing after insert")?;
+        tx.execute(
+            "INSERT INTO identity_meta(key,value) VALUES(?,?)",
+            params![format!("ticket_request:{network}:{ticket_id}"), fingerprint],
+        )?;
         tx.commit()?;
         Ok((
             detail,
-            Some(VerifiedTicketEntry {
+            Some(VerifiedEntry {
                 hash: signed.hash,
                 entry: verified_entry,
             }),
@@ -508,18 +561,18 @@ impl Store {
     }
 
     /// Appends one signed entry to this Node's strictly linear ticket log and projects it.
-    pub fn append_ticket_entry(
+    pub fn append_entry(
         &mut self,
         identity: &LocalIdentity,
         network: &str,
-        body: TicketBody,
-    ) -> Result<VerifiedTicketEntry> {
+        body: EntryBody,
+    ) -> Result<VerifiedEntry> {
         let author = identity.device_id()?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         membership_view_from(&tx, network)?.node(&author)?;
-        ensure_ticket_author(&tx, network, &author, &body)?;
+        ensure_entry_author(&tx, network, &author, &body)?;
         let head: Option<(u64, String)> = tx
             .query_row(
                 "SELECT max_seq, head_hash FROM ticket_heads WHERE network_id=? AND author=?",
@@ -534,7 +587,7 @@ impl Store {
             ),
             None => (1, None),
         };
-        let entry = TicketEntry {
+        let entry = JournalEntry {
             version: TICKET_ENTRY_VERSION,
             network_id: network.to_owned(),
             author: author.clone(),
@@ -543,8 +596,8 @@ impl Store {
             created_at_ms: now_ms(),
             body,
         };
-        let signed = identity.sign_ticket_entry(entry)?;
-        let verified_entry = verify_ticket_entry(network, &signed)?;
+        let signed = identity.sign_entry(entry)?;
+        let verified_entry = verify_entry(network, &signed)?;
         let envelope = serde_json::to_string(&signed)?;
         tx.execute(
             "INSERT INTO ticket_log(network_id,author,seq,prev,hash,created_at_ms,kind,ticket_id,envelope)
@@ -557,7 +610,7 @@ impl Store {
                 signed.hash,
                 verified_entry.created_at_ms,
                 verified_entry.body.kind(),
-                verified_entry.body.ticket_id(),
+                verified_entry.body.subject_id(),
                 envelope,
             ],
         )?;
@@ -567,9 +620,9 @@ impl Store {
              ON CONFLICT(network_id,author) DO UPDATE SET max_seq=excluded.max_seq, head_hash=excluded.head_hash",
             params![network, verified_entry.author, verified_entry.seq, signed.hash],
         )?;
-        project_ticket_entry(&tx, network, &verified_entry)?;
+        project_entry(&tx, network, &verified_entry)?;
         tx.commit()?;
-        Ok(VerifiedTicketEntry {
+        Ok(VerifiedEntry {
             hash: signed.hash,
             entry: verified_entry,
         })
@@ -581,7 +634,7 @@ impl Store {
     pub(crate) fn ingest_ticket_entries(
         &mut self,
         network: &str,
-        entries: &[SignedTicketEntry],
+        entries: &[SignedEntry],
     ) -> Result<TicketIngestOutcome> {
         let tx = self
             .connection
@@ -589,15 +642,11 @@ impl Store {
         let view = membership_view_from(&tx, network)?;
         let mut outcome = TicketIngestOutcome::default();
         for signed in entries {
-            let Ok(entry) = verify_ticket_entry(network, signed) else {
+            let Ok(entry) = verify_entry(network, signed) else {
                 outcome.rejected += 1;
                 continue;
             };
             if view.node(&entry.author).is_err() {
-                outcome.rejected += 1;
-                continue;
-            }
-            if ensure_ticket_author(&tx, network, &entry.author, &entry.body).is_err() {
                 outcome.rejected += 1;
                 continue;
             }
@@ -615,6 +664,10 @@ impl Store {
                     // Equivocation rejected; linear log keeps the first canonical chain.
                     outcome.rejected += 1;
                 }
+                continue;
+            }
+            if ensure_entry_author(&tx, network, &entry.author, &entry.body).is_err() {
+                outcome.rejected += 1;
                 continue;
             }
             let head: Option<(u64, String)> = tx
@@ -645,7 +698,7 @@ impl Store {
                     signed.hash,
                     entry.created_at_ms,
                     entry.body.kind(),
-                    entry.body.ticket_id(),
+                    entry.body.subject_id(),
                     envelope,
                 ],
             )?;
@@ -655,8 +708,8 @@ impl Store {
                  ON CONFLICT(network_id,author) DO UPDATE SET max_seq=excluded.max_seq, head_hash=excluded.head_hash",
                 params![network, entry.author, entry.seq, signed.hash],
             )?;
-            project_ticket_entry(&tx, network, &entry)?;
-            outcome.stored.push(VerifiedTicketEntry {
+            project_entry(&tx, network, &entry)?;
+            outcome.stored.push(VerifiedEntry {
                 hash: signed.hash.clone(),
                 entry,
             });
@@ -763,32 +816,36 @@ impl Store {
         identity: &LocalIdentity,
         network: &str,
     ) -> Result<usize> {
-        let orphaned = self.running_ticket_ids()?;
-        let mut settled = 0usize;
-        for ticket_id in orphaned {
+        // A crash can occur either side of the local process marker. The signed creation
+        // and terminal records, not the marker, determine whether the work is unsettled.
+        let open = {
+            let mut stmt = self.connection.prepare(
+                "SELECT ticket_id FROM tickets WHERE network_id=? AND target_node=? AND state='open'",
+            )?;
+            stmt.query_map(params![network, identity.device_id()?], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let settled = open.len();
+        for ticket_id in open {
             let now = now_ms();
+            self.append_entry(
+                identity,
+                network,
+                EntryBody::TicketFinished {
+                    ticket_id: ticket_id.clone(),
+                    outcome: TicketOutcome::Failed,
+                    result_text: String::new(),
+                    failure_reason: Some("node restarted while ticket was running".into()),
+                    failure_kind: Some(FailureKind::Restarted),
+                    finished_at_ms: now,
+                },
+            )?;
             self.connection.execute(
                 "UPDATE ticket_runs SET state='failed', finished_at_ms=?, updated_at_ms=?, error=? WHERE ticket_id=?",
                 params![now, now, "node restarted while ticket was running", ticket_id],
             )?;
-            let exists_open = self
-                .ticket_get(network, &ticket_id)?
-                .is_some_and(|t| t.state == TicketState::Open);
-            if exists_open {
-                self.append_ticket_entry(
-                    identity,
-                    network,
-                    TicketBody::TicketFinished {
-                        ticket_id,
-                        outcome: TicketOutcome::Failed,
-                        result_text: String::new(),
-                        failure_reason: Some("node restarted while ticket was running".into()),
-                        failure_kind: Some(FailureKind::Restarted),
-                        finished_at_ms: now,
-                    },
-                )?;
-                settled += 1;
-            }
         }
         Ok(settled)
     }
@@ -879,10 +936,10 @@ mod tests {
         let id_a = node_a.device_id()?;
         let id_b = node_b.device_id()?;
         let tid = ticket_id_for(&id_a, "call-1");
-        let e1 = sa.append_ticket_entry(
+        let e1 = sa.append_entry(
             &node_a,
             &network_id,
-            TicketBody::TicketCreated {
+            EntryBody::TicketCreated {
                 ticket_id: tid.clone(),
                 call_ref: "call-1".into(),
                 title: "Run check".into(),
@@ -896,10 +953,10 @@ mod tests {
                 isolation: None,
             },
         )?;
-        let e2 = sa.append_ticket_entry(
+        let e2 = sa.append_entry(
             &node_a,
             &network_id,
-            TicketBody::TicketFinished {
+            EntryBody::TicketFinished {
                 ticket_id: tid.clone(),
                 outcome: TicketOutcome::Completed,
                 result_text: "OK".into(),
@@ -923,14 +980,14 @@ mod tests {
         assert_eq!(dup.duplicates, 2);
 
         // Equivocating entry at seq=2 is rejected.
-        let evil = node_a.sign_ticket_entry(TicketEntry {
+        let evil = node_a.sign_entry(JournalEntry {
             version: TICKET_ENTRY_VERSION,
             network_id: network_id.clone(),
             author: id_a.clone(),
             seq: 2,
             prev: Some(e1.hash),
             created_at_ms: 2001,
-            body: TicketBody::TicketCancelled {
+            body: EntryBody::TicketCancelled {
                 ticket_id: tid.clone(),
                 cancelled_by: id_a.clone(),
                 reason: Some("equivocate".into()),
@@ -975,10 +1032,10 @@ mod tests {
         store.install_trust_bundle(&network_id, &state)?;
         let id = node.device_id()?;
         let tid = ticket_id_for(&id, "crash-1");
-        store.append_ticket_entry(
+        store.append_entry(
             &node,
             &network_id,
-            TicketBody::TicketCreated {
+            EntryBody::TicketCreated {
                 ticket_id: tid.clone(),
                 call_ref: "crash-1".into(),
                 title: "Crash test".into(),
@@ -1010,6 +1067,44 @@ mod tests {
     }
 
     #[test]
+    fn restart_settles_local_creation_before_process_marker_but_leaves_peer_work_alone()
+    -> Result<()> {
+        let a = LocalIdentity::generate();
+        let b = LocalIdentity::generate();
+        let (network, state) = test_network(&[&a, &b])?;
+        let mut store = Store::open(":memory:")?;
+        store.install_trust_bundle(&network, &state)?;
+        for node in [&a, &b] {
+            let id = node.device_id()?;
+            store.append_entry(
+                node,
+                &network,
+                EntryBody::TicketCreated {
+                    ticket_id: ticket_id_for(&id, "interrupted"),
+                    call_ref: "interrupted".into(),
+                    title: "Compile".into(),
+                    prompt: "build".into(),
+                    target_node: id.clone(),
+                    dispatcher: id,
+                    agent: "codex".into(),
+                    model: None,
+                    effort: None,
+                    cwd: "/project".into(),
+                    isolation: None,
+                },
+            )?;
+        }
+        assert_eq!(store.reconcile_interrupted_runs(&a, &network)?, 1);
+        assert_eq!(store.reconcile_interrupted_runs(&a, &network)?, 0);
+        let peer_ticket = ticket_id_for(&b.device_id()?, "interrupted");
+        assert_eq!(
+            store.ticket_get(&network, &peer_ticket)?.unwrap().state,
+            TicketState::Open
+        );
+        Ok(())
+    }
+
+    #[test]
     fn duplicate_create_if_absent_and_backdated_cancel_precedence_and_log_pagination() -> Result<()>
     {
         let node = LocalIdentity::generate();
@@ -1018,7 +1113,7 @@ mod tests {
         store.install_trust_bundle(&network_id, &state)?;
         let id = node.device_id()?;
         let tid = ticket_id_for(&id, "dup-1");
-        let body = TicketBody::TicketCreated {
+        let body = EntryBody::TicketCreated {
             ticket_id: tid.clone(),
             call_ref: "dup-1".into(),
             title: "Once".into(),
@@ -1031,16 +1126,27 @@ mod tests {
             cwd: "/tmp".into(),
             isolation: None,
         };
-        let (_, first) = store.append_ticket_created_if_absent(&node, &network_id, body.clone())?;
-        let (_, second) = store.append_ticket_created_if_absent(&node, &network_id, body)?;
+        let one = node.ticket_request_fingerprint(b"original")?;
+        let other = node.ticket_request_fingerprint(b"changed")?;
+        let (_, first) =
+            store.append_ticket_created_if_absent(&node, &network_id, body.clone(), &one)?;
+        let (_, second) =
+            store.append_ticket_created_if_absent(&node, &network_id, body.clone(), &one)?;
+        assert!(store.submitted_ticket(&network_id, &tid, &one)?.is_some());
+        assert!(store.submitted_ticket(&network_id, &tid, &other).is_err());
+        assert!(
+            store
+                .append_ticket_created_if_absent(&node, &network_id, body, &other)
+                .is_err()
+        );
         assert!(first.is_some());
         assert!(second.is_none());
 
         // Finished at ts=5000, then backdated cancel at ts=1000 must NOT flip Finished -> Cancelled.
-        store.append_ticket_entry(
+        store.append_entry(
             &node,
             &network_id,
-            TicketBody::TicketFinished {
+            EntryBody::TicketFinished {
                 ticket_id: tid.clone(),
                 outcome: TicketOutcome::Completed,
                 result_text: "done".into(),
@@ -1049,10 +1155,10 @@ mod tests {
                 finished_at_ms: 5000,
             },
         )?;
-        store.append_ticket_entry(
+        store.append_entry(
             &node,
             &network_id,
-            TicketBody::TicketCancelled {
+            EntryBody::TicketCancelled {
                 ticket_id: tid.clone(),
                 cancelled_by: id.clone(),
                 reason: Some("late backdated cancel".into()),

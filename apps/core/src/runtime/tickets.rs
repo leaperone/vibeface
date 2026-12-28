@@ -9,10 +9,27 @@ use crate::{
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
 use vibeface_protocol::tickets::{ChatMessage, NodeChatRequest, NodeChatResponse};
+
+/// Keep conversational CLIs out of workspaces, including project-local hooks and MCP settings.
+struct ChatDirectory(PathBuf);
+
+impl ChatDirectory {
+    fn new() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("vf-chat-{}", uuid::Uuid::new_v4().simple()));
+        vibeface_bridge::platform::privatefs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ChatDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,7 +111,27 @@ fn validate_root_cwd(node: &Runtime, raw_cwd: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+fn ticket_write_reply(
+    reply: Value,
+    target: &str,
+    ticket_id: &str,
+    reference: &str,
+) -> Result<TicketDetail> {
+    let receipt: Option<TicketDetail> = serde_json::from_value(reply).ok();
+    receipt
+        .filter(|t| t.target_node == target && t.ticket_id == ticket_id && t.call_ref == reference)
+        .context(vibeface_protocol::OutcomeUnknown(
+            "invalid remote ticket receipt; check the original request before retrying".into(),
+        ))
+}
+
 impl Runtime {
+    pub(super) fn check_draft_target(&self, cwd: &str, agent: &str) -> Result<()> {
+        validate_root_cwd(self, cwd)?;
+        resolve_execution_provider(self, Some(agent))?;
+        Ok(())
+    }
+
     pub(crate) async fn ticket_create(
         self: &Arc<Self>,
         network: &str,
@@ -120,9 +157,6 @@ impl Runtime {
             !params.prompt.trim().is_empty() && params.prompt.len() <= MAX_TICKET_PROMPT_BYTES,
             "invalid ticket prompt"
         );
-        if let Some(iso) = params.isolation.as_deref() {
-            ensure!(iso == "worktree", "isolation takes only 'worktree'");
-        }
         if target == local_id {
             self.accept_local_ticket(network, dispatcher, call_ref, params)
                 .await
@@ -142,9 +176,12 @@ impl Runtime {
             let reply = self
                 .peer_rpc_write_safe(network, &target, &mut payload)
                 .await?;
-            let detail: TicketDetail =
-                serde_json::from_value(reply).context("invalid ticket_dispatch reply")?;
-            Ok(detail)
+            ticket_write_reply(
+                reply,
+                &target,
+                &ticket_id_for(&target, &call_ref),
+                &call_ref,
+            )
         }
     }
 
@@ -158,19 +195,50 @@ impl Runtime {
         let local_id = self.identity.device_id()?;
         let ticket_id = ticket_id_for(&local_id, &call_ref);
 
-        // Idempotent retry: if already recorded, return existing ticket without re-executing.
+        // Compare the submitted intent before resolving mutable provider defaults or redacting
+        // prompt text. Only a keyed digest is stored locally alongside the signed receipt.
+        let fingerprint = self
+            .identity
+            .ticket_request_fingerprint(&zeroize::Zeroizing::new(serde_json::to_vec(&(
+                network,
+                &ticket_id,
+                dispatcher,
+                params.title.trim(),
+                &params.prompt,
+                &params.cwd,
+                params
+                    .agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                params
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                &params.effort,
+                &params.isolation,
+            ))?))?;
         {
             let net_owned = network.to_owned();
             let tid = ticket_id.clone();
+            let submitted = fingerprint.clone();
             if let Some(existing) = self
                 .store
-                .read("ticket.existing", move |s| s.ticket_get(&net_owned, &tid))
+                .read("ticket.existing", move |s| {
+                    s.submitted_ticket(&net_owned, &tid, &submitted)
+                })
                 .await?
             {
                 return Ok(existing);
             }
         }
 
+        // A requested worktree must never silently run against the original checkout.
+        ensure!(
+            params.isolation.is_none(),
+            "ticket isolation is unavailable; no execution was started"
+        );
         let cwd = validate_root_cwd(self, &params.cwd)?;
         let (provider, bin, default_model, env) =
             resolve_execution_provider(self, params.agent.as_deref())?;
@@ -185,7 +253,7 @@ impl Runtime {
             validate_model(m)?;
         }
 
-        let body = TicketBody::TicketCreated {
+        let body = EntryBody::TicketCreated {
             ticket_id: ticket_id.clone(),
             call_ref: call_ref.clone(),
             title: params.title.trim().to_owned(),
@@ -203,15 +271,12 @@ impl Runtime {
         let (detail, inserted) = self
             .store
             .call("ticket.append_created_if_absent", move |s| {
-                s.append_ticket_created_if_absent(&identity, &net_owned, body)
+                s.append_ticket_created_if_absent(&identity, &net_owned, body, &fingerprint)
             })
             .await?;
         let Some(created) = inserted else {
             return Ok(detail);
         };
-        self.notify_ticket_have(network, &created.entry.author, created.entry.seq)
-            .await;
-
         let now = now_ms();
         let tid_run = ticket_id.clone();
         self.store
@@ -227,7 +292,10 @@ impl Runtime {
                     error: None,
                 })
             })
-            .await?;
+            .await
+            .context(vibeface_protocol::OutcomeUnknown(
+                "ticket recorded; verify execution status".into(),
+            ))?;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.active_tickets
@@ -269,7 +337,7 @@ impl Runtime {
             let (run_state, body, run_err) = match outcome {
                 Ok(res) if res.cancelled => (
                     "cancelled",
-                    TicketBody::TicketCancelled {
+                    EntryBody::TicketCancelled {
                         ticket_id: tid_bg.clone(),
                         cancelled_by: local_id.clone(),
                         reason: res.error.clone(),
@@ -279,7 +347,7 @@ impl Runtime {
                 ),
                 Ok(res) if res.error.is_none() => (
                     "finished",
-                    TicketBody::TicketFinished {
+                    EntryBody::TicketFinished {
                         ticket_id: tid_bg.clone(),
                         outcome: TicketOutcome::Completed,
                         result_text: res.text,
@@ -291,7 +359,7 @@ impl Runtime {
                 ),
                 Ok(res) => (
                     "failed",
-                    TicketBody::TicketFinished {
+                    EntryBody::TicketFinished {
                         ticket_id: tid_bg.clone(),
                         outcome: TicketOutcome::Failed,
                         result_text: res.text,
@@ -305,7 +373,7 @@ impl Runtime {
                     let msg = format!("{err:#}");
                     (
                         "failed",
-                        TicketBody::TicketFinished {
+                        EntryBody::TicketFinished {
                             ticket_id: tid_bg.clone(),
                             outcome: TicketOutcome::Failed,
                             result_text: String::new(),
@@ -344,7 +412,7 @@ impl Runtime {
             if let Ok(entry) = node
                 .store
                 .call("ticket.append_terminal", move |s| {
-                    s.append_ticket_entry(&id_finish, &net_finish, body)
+                    s.append_entry(&id_finish, &net_finish, body)
                 })
                 .await
             {
@@ -353,12 +421,58 @@ impl Runtime {
             }
         });
 
+        self.notify_ticket_have(network, &created.entry.author, created.entry.seq)
+            .await;
         let net_get = network.to_owned();
         let tid_get = ticket_id;
         self.store
             .read("ticket.get", move |s| s.ticket_get(&net_get, &tid_get))
-            .await?
-            .context("created ticket missing")
+            .await
+            .and_then(|ticket| ticket.context("created ticket missing"))
+            .context(vibeface_protocol::OutcomeUnknown(
+                "ticket recorded; verify execution status".into(),
+            ))
+    }
+
+    /// A bounded, possibly lagging list cannot prove that the target never accepted a write.
+    pub(super) async fn ticket_receipt(
+        &self,
+        network: &str,
+        target: &str,
+        reference: &str,
+    ) -> Result<Option<TicketSummary>> {
+        vibeface_protocol::validate_id(reference).map_err(anyhow::Error::msg)?;
+        self.membership_state().await?.project()?.node(target)?;
+        let id = ticket_id_for(target, reference);
+        let net = network.to_owned();
+        let lookup = id.clone();
+        let known = self
+            .store
+            .read("ticket.receipt", move |s| s.ticket_get(&net, &lookup))
+            .await?;
+        if known.is_some() || target == self.identity.device_id()? {
+            return Ok(known.map(Into::into));
+        }
+        let mut payload = json!({"type": "ticket_received", "call_ref": reference});
+        let reply = self
+            .peer_rpc_readonly(network, target, &mut payload)
+            .await?;
+        let receipt: Option<TicketSummary> = serde_json::from_value(
+            reply
+                .get("ticket")
+                .cloned()
+                .context("missing ticket receipt")?,
+        )?;
+        if let Some(ticket) = &receipt {
+            ensure!(
+                ticket.ticket_id == id
+                    && ticket.target_node == target
+                    && ticket.call_ref == reference,
+                "unexpected ticket receipt"
+            );
+            self.wake_sync(target);
+        }
+        Ok(receipt)
     }
 
     pub(crate) async fn ticket_list(
@@ -411,7 +525,7 @@ impl Runtime {
             let reply = self
                 .peer_rpc_write_safe(network, &detail.target_node, &mut payload)
                 .await?;
-            Ok(serde_json::from_value(reply)?)
+            ticket_write_reply(reply, &detail.target_node, ticket_id, &detail.call_ref)
         }
     }
 
@@ -430,7 +544,7 @@ impl Runtime {
         {
             let _ = tx.send(true);
         } else {
-            let body = TicketBody::TicketCancelled {
+            let body = EntryBody::TicketCancelled {
                 ticket_id: ticket_id.to_owned(),
                 cancelled_by: cancelled_by.to_owned(),
                 reason,
@@ -441,13 +555,17 @@ impl Runtime {
             let entry = self
                 .store
                 .call("ticket.append_cancelled", move |s| {
-                    s.append_ticket_entry(&id, &net_owned, body)
+                    s.append_entry(&id, &net_owned, body)
                 })
                 .await?;
             self.notify_ticket_have(network, &entry.entry.author, entry.entry.seq)
                 .await;
         }
-        self.ticket_get(network, ticket_id).await
+        self.ticket_get(network, ticket_id)
+            .await
+            .context(vibeface_protocol::OutcomeUnknown(
+                "cancellation requested; verify ticket status".into(),
+            ))
     }
 
     pub(crate) async fn ticket_logs(
@@ -513,6 +631,30 @@ impl Runtime {
         network: &str,
         req: NodeChatRequest,
     ) -> Result<NodeChatResponse> {
+        if let Some(raw) = req.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+            validate_root_cwd(self, raw)?;
+        } else {
+            ensure!(
+                self.settings_snapshot()
+                    .roots
+                    .iter()
+                    .any(|root| root.is_dir()),
+                "no allowed workspace root configured on this Node"
+            );
+        }
+
+        self.infer_chat(network, req).await
+    }
+
+    pub(super) async fn infer_chat(
+        &self,
+        network: &str,
+        req: NodeChatRequest,
+    ) -> Result<NodeChatResponse> {
+        ensure!(
+            !req.messages.is_empty() && req.messages.len() <= MAX_CHAT_MESSAGES,
+            "invalid message count"
+        );
         let local_id = self.identity.device_id()?;
         let (provider, bin, default_model, env) =
             resolve_execution_provider(self, req.agent.as_deref())?;
@@ -523,17 +665,9 @@ impl Runtime {
             .filter(|m| !m.is_empty())
             .map(str::to_owned)
             .or(default_model);
-        let cwd = match req.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(raw) => validate_root_cwd(self, raw)?,
-            None => self
-                .settings_snapshot()
-                .roots
-                .first()
-                .cloned()
-                .filter(|p| p.is_dir())
-                .context("no allowed workspace root configured on this Node")?,
-        };
-
+        if let Some(model) = &model {
+            validate_model(model)?;
+        }
         let mut prompt = String::new();
         if let Some(sys) = req
             .system_prompt
@@ -569,16 +703,17 @@ impl Runtime {
             "node_chat prompt exceeds maximum size"
         );
 
+        let scratch = ChatDirectory::new()?;
         let (_tx, rx) = watch::channel(false);
         let res = run_provider_oneshot(RunnerRequest {
             provider,
             bin,
             env,
-            cwd,
+            cwd: scratch.0.clone(),
             model: model.clone(),
             effort: None,
             prompt,
-            log_ctx: None, // Strictly stateless: zero disk/SQLite persistence.
+            log_ctx: None,
             cancel: rx,
             is_chat: true,
         })
@@ -594,7 +729,8 @@ impl Runtime {
         })
     }
 
-    async fn notify_ticket_have(&self, network: &str, author: &str, seq: u64) {
+    pub(super) async fn notify_ticket_have(&self, network: &str, author: &str, seq: u64) {
+        self.publish_reread(network);
         let Ok(peers) = self.member_peers().await else {
             return;
         };
@@ -617,12 +753,13 @@ impl Runtime {
         }
     }
 
-    async fn peer_rpc_readonly(
+    pub(super) async fn peer_rpc_readonly(
         &self,
         network: &str,
         target: &str,
         payload: &mut Value,
     ) -> Result<Value> {
+        self.membership_state().await?.project()?.node(target)?;
         payload["network_id"] = json!(network);
         let (reply, _) = self
             .peer_transport_request(
@@ -642,6 +779,7 @@ impl Runtime {
         target: &str,
         payload: &mut Value,
     ) -> Result<Value> {
+        self.membership_state().await?.project()?.node(target)?;
         payload["network_id"] = json!(network);
         let (reply, _) = self
             .peer_transport_request(
@@ -649,7 +787,11 @@ impl Runtime {
                 net::RPC,
                 payload,
                 std::time::Duration::from_secs(30),
-                |err| err.context("remote write outcome unknown; query ticket_get before retrying"),
+                |err| {
+                    err.context(vibeface_protocol::OutcomeUnknown(
+                        "remote write outcome unknown; query ticket_get before retrying".into(),
+                    ))
+                },
             )
             .await?;
         Ok(reply)
@@ -660,15 +802,19 @@ fn format_chat_message(msg: &ChatMessage) -> String {
     format!("[{}]\n{}\n\n", msg.role, msg.content)
 }
 
-#[allow(dead_code)]
-fn _assert_path_is_send(_p: &Path) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{self, Config};
     use crate::crypto::LocalIdentity;
     use crate::store::tickets::append_ticket_log_line;
+    use std::path::Path;
+
+    #[test]
+    fn invalid_ticket_write_receipt_is_not_an_execution_refusal() {
+        let err = ticket_write_reply(json!({}), "node", "ticket", "ref").unwrap_err();
+        assert!(err.is::<vibeface_protocol::OutcomeUnknown>());
+    }
 
     fn init_test_node(dir: &Path, cfg: &Config) -> Result<LocalIdentity> {
         config::private_dir(dir)?;
@@ -717,7 +863,7 @@ mod tests {
             "secret leaked in node_settings response"
         );
 
-        // Also confirm DATA_EPOCH remains 1 and schema has strictly 8 tables.
+        // The Bot projections share the existing signed journal.
         assert_eq!(crate::config::DATA_EPOCH, 1);
         let tables: Vec<String> = node
             .store
@@ -736,6 +882,8 @@ mod tests {
                 && tables.contains(&"tickets".into())
                 && tables.contains(&"ticket_runs".into())
                 && tables.contains(&"ticket_heads".into())
+                && tables.contains(&"bot_profiles".into())
+                && tables.contains(&"bot_turns".into())
                 && !tables.contains(&"events".into())
                 && !tables.contains(&"pending_events".into())
                 && !tables.contains(&"conversations".into()),
@@ -761,6 +909,120 @@ mod tests {
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         }
 
+        node.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_bot_handoff_only_runs_once_after_explicit_continuation() -> Result<()> {
+        use crate::model::bots::*;
+        use std::os::unix::fs::PermissionsExt;
+        use vibeface_protocol::bots::{BotDecideRequest, BotDecision, BotThread, ProposalState};
+
+        let dir = std::env::temp_dir().join(format!("vf-handoff-{}", uuid::Uuid::new_v4()));
+        let ws = dir.join("project");
+        std::fs::create_dir_all(&ws)?;
+        let fake = dir.join("controlled-agent");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+cat >/dev/null
+echo started >> attempts
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"compiled"}}'
+"#,
+        )?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+        let mut cfg = Config::local("127.0.0.1:0".parse()?, vec![ws.clone()], false);
+        cfg.bins.insert(Provider::Codex, fake);
+        cfg.providers.execution.insert(Provider::Codex);
+        let identity = init_test_node(&dir, &cfg)?;
+        let id = identity.device_id()?;
+        let net = identity.sign_network_fixture(1, vec![id.clone()])?;
+        let network = net.genesis.network_id.clone();
+        let node = Arc::new(Runtime::open(&dir).await?);
+        node.install_membership(net).await?;
+        let bot = node
+            .bot_rpc(
+                &network,
+                "bot_create",
+                json!({
+                    "name":"Builder", "call_ref":"new", "cwd":ws, "target_node":id
+                }),
+            )
+            .await?;
+        let bot_id = bot["bot_id"].as_str().unwrap().to_owned();
+        let read = || async {
+            let result = node
+                .bot_rpc(&network, "bot_get", json!({"bot_id":bot_id}))
+                .await?;
+            Ok::<BotThread, anyhow::Error>(serde_json::from_value(result)?)
+        };
+        node.bot_rpc(
+            &network,
+            "bot_send",
+            json!({
+                "bot_id":bot_id, "intent":"ticket", "content":"build", "call_ref":"draft"
+            }),
+        )
+        .await?;
+        let proposal = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let thread = read().await?;
+                if let Some(proposal) = thread.messages.into_iter().flat_map(|m| m.proposals).next()
+                {
+                    break Ok::<_, anyhow::Error>(proposal);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        let request = BotDecideRequest {
+            bot_id: bot_id.clone(),
+            proposal_id: proposal.proposal_id.clone(),
+            decision: BotDecision::Dispatch,
+            call_ref: "confirmed".into(),
+            draft: Some(proposal.draft),
+        };
+        let expected = ticket_id_for(&id, &dispatch_ref(&proposal.proposal_id));
+        let args = serde_json::to_value(&request)?;
+        let net = network.clone();
+        // Simulate interruption after committing the decision but before contacting the target.
+        node.store
+            .call("fixture.claim", move |s| {
+                s.append_bot(&identity, &net, BotRecord::Decision { request })
+            })
+            .await?;
+        let initial = read().await?;
+        let card = &initial.messages[1].proposals[0];
+        assert_eq!(card.state, ProposalState::Dispatching);
+        assert_eq!(card.ticket_id.as_deref(), Some(expected.as_str()));
+        assert!(!ws.join("attempts").exists());
+
+        let (one, two) = tokio::join!(
+            node.bot_rpc(&network, "bot_decide", args.clone()),
+            node.bot_rpc(&network, "bot_decide", args.clone()),
+        );
+        one?;
+        two?;
+        let detail = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let ticket = node.ticket_get(&network, &expected).await?;
+                if ticket.state.is_terminal() {
+                    break Ok::<_, anyhow::Error>(ticket);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        assert_eq!(detail.outcome, Some(TicketOutcome::Completed));
+        node.bot_rpc(&network, "bot_decide", args).await?;
+        assert_eq!(std::fs::read_to_string(ws.join("attempts"))?, "started\n");
+        assert_eq!(
+            read().await?.messages[1].proposals[0].state,
+            ProposalState::Linked
+        );
         node.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
         Ok(())

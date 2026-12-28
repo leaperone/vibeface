@@ -48,88 +48,19 @@ vibeface serve
 
 ## 选择设备名称
 
-在建网页面填写设备名称。加入已有网络时显式指定名称：
+在建网页面填写设备名称。程序建网时通过 `client create-network --node-name` 指定名称。另一台已运行的 Node 可以从标准输入读取邀请，并立即返回加入请求编号。
 
 ```sh
-vibeface join '<加入链接>' --name '<设备显示名称>'
+vibeface join --json --name '<设备显示名称>' --no-wait - < "$INVITE"
 ```
 
-程序不读取系统主机名。未授权连接只能取得通用 Node 信息；实际名称、网络 ID 和入口信息要求有效成员身份或本机会话。
+发出申请后仍需管理端核对安全码并批准。完整命令、凭据通道和中断恢复见[自动安装与组网](agent-setup.md)。
 
-## 配置 SDK 与 App Server
+## 配置本机 Agent
 
-先安装所选 Provider，再配置程序路径、工作目录和认证环境。修改已有 `config.json` 时保留未列出的字段。
+在参与聊天或执行的电脑上安装并登录 Codex、Claude Code 或 Antigravity。后台服务的程序路径、环境和登录状态可能与当前终端不同。通过 `vibeface node settings` 查看本机允许的目录，通过 `vibeface provider probe` 检查所选代理。在[配置 Agent 和项目目录](onboarding.md#配置-agent-和项目目录)中启用需要的代理。密钥留在本机，避免放进命令历史、共享记忆和工单。
 
-用到 Codex、Claude Code 或 Cursor 而程序路径缺失时，Node 在 `init`、启动和网页打开用途开关时从本机找出并写进配置。设备页的**自动接入**也能为尚未启用的服务准备设置，不开启 Bot 或任务执行。Node 按写入的路径启动程序。
-
-- 程序先查 PATH，再查用户安装、Homebrew、npm、Bun、Volta 和 NVM 目录。Cursor 使用官方 `agent` 或 `cursor-agent`。Codex 另查 `/Applications/Codex.app/Contents/Resources`，Claude Code 另查 `~/.claude/local`，opencode 另查 `~/.opencode/bin`。NVM 根取 `NVM_DIR`，默认 `~/.nvm`；Windows 使用 PATHEXT。
-- npm wrapper 使用同一 `bin` 目录下的 Node。无保存程序或 PATH 且常见目录仍找不到时，仅查询登记登录 shell 的 PATH。
-
-已写下的程序路径、模型和用途不被替换。
-
-启用 Node 独立 App Server 或自动接入 Codex，且私有 `config.toml` 尚不存在时，Node 从用户的 Codex 配置中初始化当前选中的模型、Provider 地址和认证环境变量名称。已有私有配置保持不变。配置投影不复制登录文件、密钥、固定认证请求头、会话、hooks、MCP 或项目信任设置。
-
-启动已启用服务、开启用途及自动接入时，Node 只补该服务实际需要的认证变量。已有私有值优先，其次是 Node 继承环境，最后按需读取操作系统登记的 `zsh`、`bash` 或 `sh` 交互登录环境。只查询缺少的名称，使用 Node 的 `HOME`；不继承 `ZDOTDIR`，不保存整个 shell 环境。补入的值只写进当前 Node 私有 `config.json` 的 `provider_env`，与其余配置同一次原子保存，不会跟随来源自动更新。本次明确填写或删除的变量不被补回；删除仍表示移除私有覆盖，后续接入或重启可以再次补缺。
-
-登录 shell 有执行用户启动脚本的副作用，只在存在变量缺口时运行，并限制输出和时限、回收子进程。无可复用变量时显示缺失；读取异常时按钮报告失败，启动只记录固定告警并继续上线。新配置或变量等待活跃任务结束后切换并重新检查，不中断任务或重放历史。
-
-要让 Node 使用已经运行的 Codex App Server，在 `config.json` 中选择 `system` 并填入实际的绝对 socket 路径。
-
-```json
-{
-	"bins": {
-		"codex": "<Codex 程序的绝对路径>"
-	},
-	"providers": {
-		"execution": ["codex"],
-		"codex_app_server": {
-			"mode": "system",
-			"socket": "<App Server socket 的绝对路径>"
-		}
-	}
-}
-```
-
-要让 Node 托管 App Server 并把 Bot 消息送回本人已有的 Codex 会话，把示例中的 `mode` 改为 `spawn`，并填入本人 Codex 的 App Server socket。也可以让 Bot 用 `propose_provider_config app_server_socket` 提议该路径，再在聊天中批准。两种模式的连接范围与 socket 行为见 [Codex App Server 配置](node-protocol.md#codex-app-server-配置)。
-
-在设备设置或服务配置中填写 Provider 的认证环境。不要把密钥写入源码、URL、共享记录或命令历史。Cursor 的 CLI 程序和协调 Agent 工作目录也由本机配置指定。
-
-## 为 Node 私有目录登录
-
-Codex spawn 和 OpenCode 的本机 CLI 已登录，不代表 Node 的私有目录已登录。打开设备 **AI** 设置，复制对应服务的认证命令，在运行该 Node 的电脑上执行，再点**检查可用性**。命令包含实际程序与私有目录的绝对路径，不包含凭证。
-
-Codex 命令设置 `<data-dir>/providers/codex` 的 `CODEX_HOME` 后执行 `codex login`。OpenCode 命令固定 `<data-dir>/providers/opencode` 内的 XDG 与数据库路径，清除外部 config override，再执行 `opencode --standalone auth login`，防止登录到用户已有后台服务。Codex 自动接入可从官方 CLI store 准备访问令牌镜像，已有私有登录优先；不复制个人会话，不消费源刷新令牌。Codex 仅有 Keychain 的登录需独立登录。镜像不会替原 CLI 刷新，源无新访问令牌且过期时需重新检查或独立登录。Claude Code 直接沿用宿主机现有 CLI 登录、配置、插件与会话（未登录时直接执行 `claude auth login`）。详见[接入边界](design/local-provider-onboarding.md)。
-
-pi 的认证目录不变，只有 session 目录固定为 `<data-dir>/providers/pi/sessions`。OpenCode 的数据、配置、状态和缓存分别位于私有根的 `data`、`config`、`state` 和 `cache`，项目配置不会覆盖此运行配置。使用 Codex `system` 模式时，按外部服务的登录步骤操作。
-
-Cursor 只使用官方 Agent CLI 的已有订阅登录，缺认证时提供所选 CLI 的 `login` 命令，不自动打开浏览器。网页打开设备页「Bot 与任务」里的「AI 服务」或首次引导选择服务的一步，以及返回页面时，自动接入并重新检查 Cursor，不开启用途。Node 忽略已有私有文件中的 Cursor API key/token 和 credential-store 覆盖，拒绝新设置，并在子进程边界清除这些覆盖。检查先读官方 status JSON，再按需初始化私有空 ACP 会话取得模型目录，不发送模型提示。Node 设置私有 CURSOR_CONFIG_DIR 和 CURSOR_DATA_DIR，保持真实 HOME 供 CLI 读取认证。CLI 自身用户和项目资源仍按官方规则加载；Node 工具只取得当前 attempt 的作用域认证。
-
-## 配置会话扫描和终端观测
-
-会话扫描默认关闭。需要扫描时，在 `config.json` 的 `triage` 中配置：
-
-```json
-{
-	"default_outlet": "record",
-	"projects": [],
-	"webhook_url": null,
-	"scan_codex_sessions": true,
-	"codex_sessions": "<Codex sessions 目录的绝对路径>"
-}
-```
-
-观察本机终端里手工启动的 Coding Agent 会话不需要修改任何 Agent 配置文件，也不会在 `~/.claude`、`~/.codex`、`~/.pi` 或 `~/.config/opencode` 中写入 hook 或扩展。有两种接入方式，均基于标准 OSC 7501 终端状态协议，见 [观察本人自己开的会话](node.md#观察本人自己开的会话)：
-
-```sh
-# 方式 1：透明 PTY 包装，任意终端可用
-vibeface watch -- claude
-
-# 方式 2：在已解析 OSC 7501 的终端（如 Rex、Ghostty）中上报状态
-vibeface report --state done --app claude --title "Build finished" --msg "All checks passed"
-vibeface report --test
-```
-
-本地执行保留所需的真实路径。共享事件和 webhook 使用工作区相对标识，日志隐藏已配置的私有目录。诊断导出提供配置摘要，不输出本机配置文件全文。
+Bot 资料和对话从个人网络同步。每个回复和每张新工单由相应设备启动单次进程。无需部署常驻的模型服务、导入私人终端会话或安装观测脚本。执行前核对目标设备、工作目录和任务内容，见[对话与执行权限](privacy-security.md#执行权限与项目目录)。
 
 ## 配置网络入口
 

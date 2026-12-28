@@ -1,4 +1,4 @@
-//! Lightweight schema validation for the 8-table linear-ticket Core database.
+//! Lightweight schema validation for the signed Bot and ticket database.
 use anyhow::{Result, bail, ensure};
 use rusqlite::Connection;
 use std::collections::BTreeSet;
@@ -14,6 +14,10 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
 
 const EXPECTED_TABLES: &[&str] = &[
     "addresses",
+    "bot_profiles",
+    "bot_proposals",
+    "bot_receipts",
+    "bot_turns",
     "identity_meta",
     "invites",
     "networks",

@@ -14,7 +14,7 @@ mod recovery_tests;
 #[cfg(test)]
 mod rotation_tests;
 use anyhow::{Context, Result, bail, ensure};
-pub use enrollment::{Enrollment, Progress};
+pub use enrollment::{Enrollment, EnrollmentEnded, Progress};
 pub use plan::{IdentityOperationState, IdentityPlan, IdentityPlanInfo, IdentityPlanKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,6 +45,11 @@ const PINS_FILE: &str = "approvals.json";
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const INVITE_LIFETIME_MS: i64 = 10 * 60 * 1000;
 const RECOVERY_READ_DOMAIN: &str = "identity-recovery-read";
+
+/// Public request ID shared by the invitation, joining device and manager.
+pub fn invitation_request_id(link: &str) -> Result<String> {
+    Ok(invite_id(&Ticket::from_link(link)?.invite_hash())?)
+}
 
 /// Where this client reaches its Node: a Gateway origin and the Node's device ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

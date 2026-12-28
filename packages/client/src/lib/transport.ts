@@ -71,7 +71,7 @@ const page = () => (globalThis as { location?: { origin: string; protocol: strin
 // Keep aligned with Lane::Read in apps/core/src/command.rs. In particular,
 // `conversation` changes the observation lease and must retain the Node's ordered lane.
 const readMethods = new Set(['info', 'directory', 'write_state', 'node_settings', 'triage_settings', 'relay_settings', 'share_link', 'entrances'])
-const readRpcMethods = new Set(['nodes', 'conversations', 'conversation_history', 'message_search', 'open_works', 'work_detail', 'workspace_overview', 'workspace_state', 'workspace_history', 'workspace_command_receipt', 'signed_receipt', 'input_receipt', 'scope_context', 'read_artifact', 'bots', 'questions', 'memory_state', 'notifications', 'session_digests'])
+const readRpcMethods = new Set(['nodes', 'bot_list', 'bot_get', 'ticket_list', 'ticket_get', 'ticket_logs', 'node_settings', 'pending_joins', 'conversations', 'conversation_history', 'message_search', 'open_works', 'work_detail', 'workspace_overview', 'workspace_state', 'workspace_history', 'workspace_command_receipt', 'signed_receipt', 'input_receipt', 'scope_context', 'read_artifact', 'bots', 'questions', 'memory_state', 'notifications', 'session_digests'])
 const readCalls = 8, queuedReads = 64, requestTimeoutMs = 60000
 const suspendedReadGraceMs = 1000
 const isRead = (method: string, params: Record<string, unknown>) => readMethods.has(method) || (method === 'rpc' && typeof params.method === 'string' && readRpcMethods.has(params.method))
@@ -353,7 +353,7 @@ export function createTransport(secure: SecureApi, keys: DeviceKeys, dialLan?: L
     const waitingReads: (Reply & { id: string; plaintext: Uint8Array })[] = []
     let activeReads = 0
     let channel: SecureChannel | undefined, closed = false, nextId = 0, lastFrame = Date.now()
-    const disconnected = () => new Error('连接已断开，操作结果还没确认。重新连接后先确认原操作的结果，不要重复提交。')
+    const disconnected = () => Object.assign(new Error('连接已断开，操作结果还没确认。重新连接后先确认原操作的结果，不要重复提交。'), { code: 'outcome_unknown' })
     const closing = (error: Error) => {
       closed = true
       const reason = channel ? disconnected() : error
@@ -392,7 +392,7 @@ export function createTransport(secure: SecureApi, keys: DeviceKeys, dialLan?: L
       const expire = () => {
         pending.delete(id)
         const error = new Error('设备还没确认结果。先确认原操作的结果，别重复提交。')
-        reject(error)
+        reject(read ? error : Object.assign(error, { code: 'outcome_unknown' }))
         // A local timeout does not cancel work on the Node. Close a stalled read
         // connection instead of releasing its slot and exceeding the remote budget.
         if (read) wire.close(error)

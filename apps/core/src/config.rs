@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 pub use vibeface_control::DATA_EPOCH;
 /// SHA-256 of the Core and delivery initial SQL schemas.
 pub const DATA_EPOCH_SCHEMA_SHA256: &str =
-    "120c1891887029e1a715708ec3a21b09fbbda37bf557dd7a83de24503439e994";
+    "41d9ed04034412c5fedd08e5d52128dee2e1e96dca9e7665b154ba43249c31c3";
 pub fn data_epoch_marker() -> Vec<u8> {
     format!(r#"{{"data_epoch":{DATA_EPOCH}}}"#).into_bytes()
 }

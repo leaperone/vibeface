@@ -126,6 +126,28 @@ pub struct TicketDetail {
     pub local_log_bytes: Option<u64>,
 }
 
+impl From<TicketDetail> for TicketSummary {
+    fn from(detail: TicketDetail) -> Self {
+        Self {
+            ticket_id: detail.ticket_id,
+            call_ref: detail.call_ref,
+            title: detail.title,
+            target_node: detail.target_node,
+            dispatcher: detail.dispatcher,
+            agent: detail.agent,
+            model: detail.model,
+            cwd: detail.cwd,
+            state: detail.state,
+            outcome: detail.outcome,
+            failure_reason: detail.failure_reason,
+            cancel_reason: detail.cancel_reason,
+            created_at_ms: detail.created_at_ms,
+            updated_at_ms: detail.updated_at_ms,
+            finished_at_ms: detail.finished_at_ms,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TicketLogLine {

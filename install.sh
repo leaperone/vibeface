@@ -5,16 +5,141 @@ export LC_ALL=C
 
 usage() {
   cat <<'USAGE'
-Usage: install.sh [--channel stable|hourly] --install-root DIRECTORY --bin-dir DIRECTORY
+Usage: install.sh [--channel stable|hourly] [--json] --install-root DIRECTORY --bin-dir DIRECTORY
        install.sh --self-test
 
 Install the latest published Vibeface release for this platform (default: stable).
+Pass --json to emit one deterministic JSON result on stdout (or a JSON error on stderr).
 No account, provider, node data, background service, or automatic update is configured.
 Existing installations must use vibeface update apply instead.
 USAGE
 }
 
-fail() { printf 'Vibeface installer: %s\n' "$*" >&2; exit 1; }
+JSON_MODE=false
+JSON_ERR_FD=''
+JSON_ERROR_EMITTED=false
+
+json_escape() {
+  local input="$1" output="" i=0 len=${#1} ch ord esc
+  local bs=$'\\' dq='"'
+  while ((i < len)); do
+    ch=${input:i:1}
+    case "$ch" in
+      "$bs") output+=$'\\\\' ;;
+      "$dq") output+='\"' ;;
+      $'\b') output+='\b' ;;
+      $'\f') output+='\f' ;;
+      $'\n') output+='\n' ;;
+      $'\r') output+='\r' ;;
+      $'\t') output+='\t' ;;
+      [[:cntrl:]])
+        printf -v ord '%d' "'$ch"
+        printf -v esc '\\u%04x' "$ord"
+        output+="$esc"
+        ;;
+      *) output+="$ch" ;;
+    esac
+    i=$((i + 1))
+  done
+  printf '%s' "$output"
+}
+
+sanitize_error_message() {
+  local msg="$1"
+  local url_userinfo_re='^(.*[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@[:space:]]+@(.*)$'
+  while [[ $msg =~ $url_userinfo_re ]]; do
+    msg="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+  done
+  printf '%s' "$msg"
+}
+
+classify_error() {
+  local message="$1"
+  case "$message" in
+    'missing value for '*|'unknown argument:'*|'channel must be stable or hourly'|'Specify --install-root'*|'installation directories must be absolute paths'*|'--self-test does not accept'*)
+      ERROR_CODE='invalid_arguments'
+      ERROR_ACTION='Pass --install-root DIR --bin-dir DIR [--channel stable|hourly] [--json], or run with --help.'
+      ;;
+    'current already exists'*|'vibeface already exists in the bin directory'*|'installation appeared during download'*|'release directory already exists'*)
+      ERROR_CODE='already_installed'
+      ERROR_ACTION='Existing installation was preserved. Run vibeface update apply to update it, or choose an empty install_root and bin_dir.'
+      ;;
+    'another installer is active'*)
+      ERROR_CODE='install_locked'
+      ERROR_ACTION='Wait for the other installer process to finish, then retry.'
+      ;;
+    'installation directories must not be symbolic links'|'installation directories must not be the filesystem root')
+      ERROR_CODE='unsafe_path'
+      ERROR_ACTION='Use real non-symlink absolute directories for install_root and bin_dir.'
+      ;;
+    'supported platforms:'*)
+      ERROR_CODE='unsupported_platform'
+      ERROR_ACTION='Use a supported platform: macOS Apple Silicon, Linux x64/ARM64 glibc, or Windows x64 with scripts/install.ps1.'
+      ;;
+    'required installation tool not found:'*|'sha256sum or shasum is required')
+      ERROR_CODE='missing_dependency'
+      ERROR_ACTION='Install the required system tool and retry.'
+      ;;
+    'no published Stable release'*|'no published hourly release'*|'none of the 16 newest candidate releases is complete'*)
+      ERROR_CODE='no_release'
+      ERROR_ACTION='Retry later, or pass --channel hourly explicitly to install a preview release.'
+      ;;
+    *'transport failed'*|*'request failed with HTTP'*|'download failed'*|*'exceeds size limit'*)
+      ERROR_CODE='download_failed'
+      ERROR_ACTION='Check network access and GitHub API rate limits, then retry.'
+      ;;
+    'invalid '*|*'mismatch'*|'release lookup returned a different tag'|'release tag has no valid source commit'|'completion manifest'*|'release completion manifest'*|'checksum must name'*|'expanded archive exceeds'*|'archive contains'*|'cannot inspect archive members'|'package is missing'*|'unsafe file checksum path'|'duplicate file checksums'|'file checksum entries are not in canonical order'|'BUILD-INFO does not'*|'packaged CLI'*|'packaged Core'*|'cannot inspect package files')
+      ERROR_CODE='integrity_error'
+      ERROR_ACTION='Nothing was installed. Retry once; if verification still fails, do not bypass checks and inspect the published release.'
+      ;;
+    *)
+      ERROR_CODE='install_failed'
+      ERROR_ACTION='Check directory permissions and free disk space, then retry.'
+      ;;
+  esac
+}
+
+emit_json_error() {
+  local raw="$1" sanitized payload
+  local ERROR_CODE='' ERROR_ACTION=''
+  sanitized=$(sanitize_error_message "$raw")
+  classify_error "$sanitized"
+  payload=$(printf '{"schema_version":1,"status":"error","error":{"code":"%s","message":"%s","action":"%s"}}' \
+    "$(json_escape "$ERROR_CODE")" \
+    "$(json_escape "$sanitized")" \
+    "$(json_escape "$ERROR_ACTION")")
+  JSON_ERROR_EMITTED=true
+  if [[ $JSON_ERR_FD == 3 ]]; then
+    printf '%s\n' "$payload" >&3
+  else
+    printf '%s\n' "$payload" >&2
+  fi
+}
+
+emit_json_success() {
+  local channel="$1" tag="$2" version="$3" target="$4" install_root="$5" bin_dir="$6" cli="$7"
+  local help_text='No node data, background service, or shell settings were created or modified. Run vibeface init --json using the cli path above to initialize a Node, or run --help for available commands.'
+  printf '{"schema_version":1,"status":"installed","channel":"%s","tag":"%s","version":"%s","target":"%s","install_root":"%s","bin_dir":"%s","cli":"%s","next_command":["%s","init","--json"],"help":"%s"}\n' \
+    "$(json_escape "$channel")" \
+    "$(json_escape "$tag")" \
+    "$(json_escape "$version")" \
+    "$(json_escape "$target")" \
+    "$(json_escape "$install_root")" \
+    "$(json_escape "$bin_dir")" \
+    "$(json_escape "$cli")" \
+    "$(json_escape "$cli")" \
+    "$(json_escape "$help_text")"
+}
+
+fail() {
+  local message="$*"
+  if [[ ${JSON_MODE:-false} == true ]]; then
+    emit_json_error "$message"
+    exit 1
+  fi
+  printf 'Vibeface installer: %s\n' "$message" >&2
+  exit 1
+}
 
 # BEGIN AUTO-16 GENERATED INSTALLER CONTRACTS
 # Generated by scripts/generate-installer-contract.mjs; do not edit.
@@ -306,7 +431,7 @@ verify_completion() {
         if (name==archive) {foundA++; ahash=ah[i]; size=as[i]}
         if (name==archive ".sha256") {foundC++; chash=ah[i]; csize=as[i]}
       }
-      if (foundA!=1 || foundC!=1 || ahash !~ /^[a-f0-9]{64}$/ || chash !~ /^[a-f0-9]{64}$/ ||
+      if (foundA!=1 || foundC!=1 || !hex(ahash,64) || !hex(chash,64) ||
           size !~ /^(0|[1-9][0-9]*)$/ || csize !~ /^(0|[1-9][0-9]*)$/) exit 1
       print source "\t" ahash "\t" chash "\t" size "\t" csize "\t" core["version"] "\t" core["source_commit"] "\t" web["version"] "\t" web["source_commit"]
     }
@@ -404,10 +529,39 @@ verify_package() {
   [[ $("$package/$AUTO16_PROGRAM_CORE" --version) == "$AUTO16_PROGRAM_CORE $core_version" ]] || fail 'packaged Core version does not match the release'
 }
 
+normalize_abs_dir() {
+  local p="$1"
+  while [[ $p != / && $p == */ ]]; do
+    p=${p%/}
+  done
+  printf '%s' "$p"
+}
+
+check_target_dirs() {
+  [[ ! -L "$1" && ! -L "$1/releases" && ! -L "$2" ]] || fail 'installation directories must not be symbolic links'
+}
+
 install_release() (
-  local channel=stable install_root='' bin_dir=''
+  local channel=stable install_root='' bin_dir='' json_mode=false
   local target tag version package archive scratch='' lock='' destination='' complete=false
-  local made_current=false made_bin=false
+  local made_current=false made_bin=false rc=0
+  local arg skip_next=false
+  for arg in "$@"; do
+    if "$skip_next"; then
+      skip_next=false
+      continue
+    fi
+    case "$arg" in
+      --channel|--install-root|--bin-dir) skip_next=true ;;
+      --json) json_mode=true ;;
+    esac
+  done
+  if "$json_mode"; then
+    JSON_MODE=true
+    exec 3>&2
+    exec 2>/dev/null
+    JSON_ERR_FD=3
+  fi
   while (($#)); do
     case "$1" in
       --channel|--install-root|--bin-dir)
@@ -418,13 +572,20 @@ install_release() (
           --bin-dir) bin_dir="$2" ;;
         esac
         shift 2 ;;
+      --json)
+        shift ;;
       --help|-h) usage; exit 0 ;;
-      *) fail "unknown argument: $1" ;;
+      *) fail "unknown argument: ${1%%=*}" ;;
     esac
   done
   [[ $channel == stable || $channel == hourly ]] || fail 'channel must be stable or hourly'
   [[ -n "$install_root" && -n "$bin_dir" ]] || fail 'Specify --install-root and --bin-dir explicitly.'
-  [[ $install_root == /* && $bin_dir == /* && $install_root != *$'\n'* && $bin_dir != *$'\n'* ]] || fail 'installation directories must be absolute paths without newlines'
+  [[ $install_root == /* && $bin_dir == /* && $install_root != *$'\n'* && $bin_dir != *$'\n'* && $install_root != *$'\r'* && $bin_dir != *$'\r'* ]] || fail 'installation directories must be absolute paths without line breaks'
+  install_root=$(normalize_abs_dir "$install_root")
+  bin_dir=$(normalize_abs_dir "$bin_dir")
+  case "$install_root/|$bin_dir/" in *'/./'*|*'/../'*) fail 'installation directories must be absolute paths without dot segments' ;; esac
+  [[ $install_root != / && $bin_dir != / ]] || fail 'installation directories must not be the filesystem root'
+  check_target_dirs "$install_root" "$bin_dir"
   [[ ! -e "$install_root/current" && ! -L "$install_root/current" ]] || fail 'current already exists; use vibeface update apply'
   [[ ! -e "$bin_dir/$AUTO16_PROGRAM_CLI" && ! -L "$bin_dir/$AUTO16_PROGRAM_CLI" ]] || fail 'vibeface already exists in the bin directory; use update apply for a managed installation'
   case "$(uname -s)/$(uname -m)" in
@@ -438,12 +599,16 @@ install_release() (
     command -v "$tool" >/dev/null 2>&1 || fail "required installation tool not found: $tool"
   done
   command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || fail 'sha256sum or shasum is required'
-  scratch=$(mktemp -d "${TMPDIR:-/tmp}/vibeface-install.XXXXXX")
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/vibeface-install.XXXXXX") || fail 'cannot create temporary directory'
   trap '
+    rc=$?
     if ! "$complete"; then
       if "$made_bin" && [[ -L "$bin_dir/$AUTO16_PROGRAM_CLI" && $(readlink "$bin_dir/$AUTO16_PROGRAM_CLI") == "$install_root/current/$AUTO16_PROGRAM_CLI" ]]; then rm "$bin_dir/$AUTO16_PROGRAM_CLI"; fi
       if "$made_current" && [[ -L "$install_root/current" && $(readlink "$install_root/current") == "releases/$version" ]]; then rm "$install_root/current"; fi
       if [[ -n $destination ]]; then rm -rf "$destination"; fi
+      if [[ ${JSON_MODE:-false} == true && ${JSON_ERROR_EMITTED:-false} != true && $rc -ne 0 ]]; then
+        emit_json_error "installation aborted unexpectedly (exit $rc)"
+      fi
     fi
     [[ -z $lock ]] || rmdir "$lock" || true
     rm -rf "$scratch"
@@ -469,7 +634,8 @@ install_release() (
     if ! fetch_optional "https://github.com/leaperone/vibeface/releases/download/$candidate/release.json" "$scratch/release.json" 1048576 'completion manifest'; then
       continue
     fi
-    manifest_fields=$(verify_completion "$scratch/release.json" "$candidate" "$version" "$target" "$archive") || fail 'release completion manifest validation failed'
+    verify_completion "$scratch/release.json" "$candidate" "$version" "$target" "$archive" > "$scratch/manifest-fields"
+    manifest_fields=$(cat "$scratch/manifest-fields")
     tag=$candidate
     selected=true
     break
@@ -488,7 +654,9 @@ install_release() (
   commit=$(awk -F '\t' '$2=="sha" {print $3}' "$scratch/commit-fields")
   [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'release tag has no valid source commit'
   [[ $(awk -F '\t' '{print $1}' <<< "$manifest_fields") == "$commit" ]] || fail 'completion manifest source does not match release tag'
-  printf 'Downloading %s (%s)...\n' "$tag" "$target"
+  if ! "$json_mode"; then
+    printf 'Downloading %s (%s)...\n' "$tag" "$target"
+  fi
   fetch "https://github.com/leaperone/vibeface/releases/download/$tag/$archive" "$scratch/$archive" 134217728
   fetch "https://github.com/leaperone/vibeface/releases/download/$tag/$archive.sha256" "$scratch/checksum" 4096
   [[ $(wc -c < "$scratch/$archive" | tr -d ' ') == $(awk -F '\t' '{print $4}' <<< "$manifest_fields") &&
@@ -504,13 +672,13 @@ install_release() (
   actual=$(sha256 "$scratch/$archive")
   [[ $actual == "$expected" ]] || fail 'SHA256 mismatch; nothing was installed'
   check_archive "$scratch/$archive" "$package" "$scratch"
-  mkdir "$scratch/unpack"
+  mkdir "$scratch/unpack" || fail 'cannot create unpack directory'
   COPYFILE_DISABLE=1 tar -xzf "$scratch/$archive" --no-same-owner --no-same-permissions -C "$scratch/unpack" || fail 'cannot unpack release'
   verify_package "$scratch/unpack/$package" "$version" "$target" "$commit" "$scratch" "$manifest_fields"
-  [[ ! -L "$install_root" && ! -L "$install_root/releases" && ! -L "$bin_dir" ]] || fail 'installation directories must not be symbolic links'
-  mkdir -p "$install_root/releases" "$bin_dir"
-  install_root=$(cd "$install_root" && pwd -P)
-  bin_dir=$(cd "$bin_dir" && pwd -P)
+  check_target_dirs "$install_root" "$bin_dir"
+  mkdir -p "$install_root/releases" "$bin_dir" || fail 'cannot create installation directories'
+  install_root=$(cd -- "$install_root" && pwd -P) || fail 'cannot resolve install_root'
+  bin_dir=$(cd -- "$bin_dir" && pwd -P) || fail 'cannot resolve bin_dir'
   mkdir "$install_root/.install-lock" || fail 'another installer is active; no changes made'
   lock="$install_root/.install-lock"
   [[ ! -e "$install_root/current" && ! -L "$install_root/current" && ! -e "$bin_dir/$AUTO16_PROGRAM_CLI" && ! -L "$bin_dir/$AUTO16_PROGRAM_CLI" ]] || fail 'installation appeared during download; use update apply'
@@ -522,11 +690,15 @@ install_release() (
   ln -s "$install_root/current/$AUTO16_PROGRAM_CLI" "$bin_dir/$AUTO16_PROGRAM_CLI" || fail 'cannot create the CLI link'
   made_bin=true
   complete=true
-  printf 'Installed %s at %s\n' "$tag" "$bin_dir/$AUTO16_PROGRAM_CLI"
-  printf 'No node data or services were created. Start your local node:\n  %q\n' "$bin_dir/$AUTO16_PROGRAM_CLI"
-  printf 'After initialization, stop the foreground Node and install the user service with automatic updates on the %s channel:\n  %q service install\n' "$channel" "$bin_dir/$AUTO16_PROGRAM_CLI"
-  # shellcheck disable=SC2016 # Print the PATH expression for the user to evaluate.
-  case ":$PATH:" in *":$bin_dir:"*) ;; *) printf 'Add your bin directory to PATH, or use the absolute CLI path above:\n  export PATH=%q:"$PATH"\n' "$bin_dir" ;; esac
+  if "$json_mode"; then
+    emit_json_success "$channel" "$tag" "$version" "$target" "$install_root" "$bin_dir" "$bin_dir/$AUTO16_PROGRAM_CLI"
+  else
+    printf 'Installed %s at %s\n' "$tag" "$bin_dir/$AUTO16_PROGRAM_CLI"
+    printf 'No node data or services were created. Start your local node:\n  %q\n' "$bin_dir/$AUTO16_PROGRAM_CLI"
+    printf 'After initialization, stop the foreground Node and install the user service with automatic updates on the %s channel:\n  %q service install\n' "$channel" "$bin_dir/$AUTO16_PROGRAM_CLI"
+    # shellcheck disable=SC2016 # Print the PATH expression for the user to evaluate.
+    case ":$PATH:" in *":$bin_dir:"*) ;; *) printf 'Add your bin directory to PATH, or use the absolute CLI path above:\n  export PATH=%q:"$PATH"\n' "$bin_dir" ;; esac
+  fi
 )
 
 # The sourced production action reads fixture variables and calls the manager stubs.
@@ -1078,8 +1250,241 @@ CASES
   : > "$fixture/lookups"
   expect_failure hourly 'none of the 16 newest candidate releases is complete'
   [[ $(wc -l < "$fixture/lookups") -eq 16 ]] || fail 'self-test: candidate lookup bound was exceeded'
+  assert_installer_json() {
+    local file="$1" mode="$2"
+    [[ $(wc -l < "$file" | tr -d ' ') -eq 1 ]] || fail "self-test: JSON $mode output must be a single line"
+    LC_ALL=C awk -v mode="$mode" -v expected_channel="${3:-}" -v expected_tag="${4:-}" \
+      -v expected_version="${5:-}" -v expected_target="${6:-}" -v expected_root="${7:-}" \
+      -v expected_bin="${8:-}" -v expected_cli="${9:-}" -v expected_code="${10:-}" \
+      -v expected_msg="${11:-}" -v expected_action="${12:-}" '
+      function error() { invalid=1; exit 1 }
+      function unescape(s, out, i, len, ch, hex) {
+        s=substr(s,2,length(s)-2); out=""; i=1; len=length(s)
+        while (i<=len) {
+          ch=substr(s,i,1)
+          if (ch=="\\") {
+            i++; if (i>len) error()
+            ch=substr(s,i,1)
+            if (ch=="\"" || ch=="\\" || ch=="/") out=out ch
+            else if (ch=="b") out=out "\b"
+            else if (ch=="f") out=out "\f"
+            else if (ch=="n") out=out "\n"
+            else if (ch=="r") out=out "\r"
+            else if (ch=="t") out=out "\t"
+            else if (ch=="u") {
+              hex=substr(s,i+1,4); if (length(hex)!=4 || hex ~ /[^0-9a-fA-F]/) error()
+              i+=4; out=out "?"
+            } else error()
+          } else {
+            out=out ch
+          }
+          i++
+        }
+        return out
+      }
+      function consume(token, ctx, name, val) {
+        if (closed) error()
+        if (!depth) {
+          if (started++ || token!="{") error()
+          depth=1; kind[depth]="{"; scope[depth]="root"; state[depth]="first"
+          return
+        }
+        ctx=scope[depth]
+        if (token=="}" || token=="]") {
+          if ((token=="}" ? kind[depth]!="{" : kind[depth]!="[") || (state[depth]!="after" && state[depth]!="first")) error()
+          depth--; if (!depth) closed=1
+          return
+        }
+        if (token==",") {
+          if (state[depth]!="after") error()
+          state[depth]=(kind[depth]=="{" ? "key" : "value"); return
+        }
+        if (token==":") {
+          if (state[depth]!="colon") error()
+          state[depth]="value"; return
+        }
+        if (kind[depth]=="{" && (state[depth]=="first" || state[depth]=="key")) {
+          if (token !~ /^"[a-z_][a-z0-9_]*"$/) error()
+          name=substr(token,2,length(token)-2)
+          if (seen[ctx SUBSEP name]++) error()
+          key[depth]=name; state[depth]="colon"; return
+        }
+        if (state[depth]!="value" && !(kind[depth]=="[" && state[depth]=="first")) error()
+        name=key[depth]
+        if (ctx=="root" && name=="next_command") {
+          if (token!="[") error()
+          state[depth]="after"; depth++; kind[depth]="["; scope[depth]="next_command"; state[depth]="first"; return
+        }
+        if (ctx=="root" && name=="error") {
+          if (token!="{") error()
+          state[depth]="after"; depth++; kind[depth]="{"; scope[depth]="error"; state[depth]="first"; return
+        }
+        if (ctx=="next_command") {
+          if (token !~ /^"/) error()
+          next_cmd[++next_len]=unescape(token)
+          state[depth]="after"; return
+        }
+        if (ctx=="root" && name=="schema_version") {
+          if (token !~ /^(0|[1-9][0-9]*)$/) error()
+          fields[ctx "." name]=token
+          state[depth]="after"; return
+        }
+        if (token !~ /^"/) error()
+        val=unescape(token)
+        fields[ctx "." name]=val
+        state[depth]="after"
+      }
+      {
+        if (NR>1) error()
+        json=$0; pos=1; sz=length(json)
+        while (pos<=sz) {
+          c=substr(json,pos,1)
+          if (c ~ /[ \t\r]/) { pos++; continue }
+          start=pos
+          if (c=="\"") {
+            esc=0; pos++
+            while (pos<=sz) {
+              c=substr(json,pos,1)
+              if (!esc && c=="\"") break
+              if (!esc && c=="\\") esc=1; else esc=0
+              pos++
+            }
+            if (pos>sz) error()
+            pos++
+          } else if (c ~ /[][{}:,]/) pos++
+          else while (pos<=sz && substr(json,pos,1) !~ /[ \t\r]|[][{}:,]/) pos++
+          consume(substr(json,start,pos-start))
+        }
+      }
+      END {
+        if (invalid || !started || depth || !closed) exit 1
+        if (fields["root.schema_version"] != "1") exit 1
+        if (mode=="installed") {
+          if (fields["root.status"] != "installed") exit 1
+          if (fields["root.channel"] != expected_channel) exit 1
+          if (fields["root.tag"] != expected_tag) exit 1
+          if (fields["root.version"] != expected_version) exit 1
+          if (fields["root.target"] != expected_target) exit 1
+          if (fields["root.install_root"] != expected_root) exit 1
+          if (fields["root.bin_dir"] != expected_bin) exit 1
+          if (fields["root.cli"] != expected_cli) exit 1
+          if (next_len != 3 || next_cmd[1] != expected_cli || next_cmd[2] != "init" || next_cmd[3] != "--json") exit 1
+          if (index(fields["root.help"], "vibeface init --json") == 0) exit 1
+        } else if (mode=="error") {
+          if (fields["root.status"] != "error") exit 1
+          if (fields["error.code"] != expected_code) exit 1
+          if (expected_msg != "" && index(fields["error.message"], expected_msg) == 0) exit 1
+          if (expected_action != "" && index(fields["error.action"], expected_action) == 0) exit 1
+          if (fields["error.message"] == "" || fields["error.action"] == "") exit 1
+        } else exit 1
+      }
+    ' "$file" || { cat "$file" >&2; fail "self-test: invalid $mode JSON payload"; }
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import json, sys; obj = json.load(open(sys.argv[1], encoding="utf-8")); assert isinstance(obj, dict)' "$file" \
+        || fail "self-test: python3 rejected $mode JSON payload"
+    fi
+  }
+  expect_json_error() {
+    local out_prefix="$1" expected_code="$2" expected_msg="$3" expected_action="$4"
+    shift 4
+    if bash "$script" "$@" > "$out_prefix.stdout" 2> "$out_prefix.stderr"; then
+      fail "self-test: --json $expected_code unexpectedly succeeded"
+    fi
+    [[ ! -s "$out_prefix.stdout" ]] || fail "self-test: --json $expected_code wrote to stdout"
+    assert_installer_json "$out_prefix.stderr" error '' '' '' '' '' '' '' "$expected_code" "$expected_msg" "$expected_action"
+  }
+  write_releases "cli-v$version:false:true"
+  repack_fixture
+  case_dir="$test_dir/human-output"
+  mkdir "$case_dir"
+  bash "$script" --channel hourly --install-root "$case_dir/root" --bin-dir "$case_dir/bin" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  [[ ! -s "$case_dir/stderr" ]] || fail 'self-test: human success wrote unexpected stderr'
+  awk '
+    /^Downloading / { dl=1 }
+    /^Installed / { inst=1 }
+    /^No node data or services were created\./ { nodata=1 }
+    /service install$/ { svc=1 }
+    END { exit !(dl && inst && nodata && svc) }
+  ' "$case_dir/stdout" || fail 'self-test: human output changed unexpectedly'
+  case_dir="$test_dir/json-success"
+  mkdir "$case_dir"
+  bash "$script" --json --channel hourly --install-root "$case_dir/my root/" --bin-dir "$case_dir/my bin///" > "$case_dir/stdout" 2> "$case_dir/stderr"
+  [[ ! -s "$case_dir/stderr" ]] || fail 'self-test: --json success wrote unexpected stderr'
+  ! grep -q 'Downloading ' "$case_dir/stdout" || fail 'self-test: --json stdout was contaminated by progress'
+  local canonical_root canonical_bin
+  canonical_root=$(cd "$case_dir/my root" && pwd -P)
+  canonical_bin=$(cd "$case_dir/my bin" && pwd -P)
+  assert_installer_json "$case_dir/stdout" installed hourly "cli-v$version" "$version" "$target" "$canonical_root" "$canonical_bin" "$canonical_bin/vibeface"
+  [[ $("$canonical_bin/vibeface" --version) == "vibeface $version" ]] || fail 'self-test: --json installed CLI did not run'
+  [[ ! -e "$canonical_root/.install-lock" ]] || fail 'self-test: --json left .install-lock behind'
+  printf 'preserved-sentinel\n' > "$canonical_root/current/sentinel.txt"
+  : > "$fixture/lookups"
+  expect_json_error "$case_dir/occupied" already_installed 'current already exists' 'vibeface update apply' \
+    --json --channel hourly --install-root "$case_dir/my root" --bin-dir "$case_dir/my bin"
+  [[ $(readlink "$canonical_root/current") == "releases/$version" ]] || fail 'self-test: --json occupied re-run changed current link'
+  [[ $(cat "$canonical_root/current/sentinel.txt") == 'preserved-sentinel' ]] || fail 'self-test: --json occupied re-run changed installed data'
+  [[ ! -s "$fixture/lookups" ]] || fail 'self-test: --json occupied re-run performed network lookups'
+  case_dir="$test_dir/json-bin-conflict"
+  mkdir -p "$case_dir/bin"
+  printf 'keep-bin\n' > "$case_dir/bin/vibeface"
+  expect_json_error "$case_dir/run" already_installed 'already exists in the bin directory' 'vibeface update apply' \
+    --json --channel hourly --install-root "$case_dir/root" --bin-dir "$case_dir/bin"
+  [[ $(cat "$case_dir/bin/vibeface") == 'keep-bin' && ! -e "$case_dir/root" ]] || fail 'self-test: --json bin conflict modified disk'
+  case_dir="$test_dir/json-locked"
+  mkdir -p "$case_dir/root/.install-lock" "$case_dir/bin"
+  expect_json_error "$case_dir/run" install_locked 'another installer is active' 'Wait for the other installer' \
+    --json --channel hourly --install-root "$case_dir/root" --bin-dir "$case_dir/bin"
+  [[ -d "$case_dir/root/.install-lock" && ! -e "$case_dir/root/current" ]] || fail 'self-test: --json lock failure disturbed lock or created current'
+  case_dir="$test_dir/json-checksum-fail"
+  mkdir "$case_dir"
+  printf '%064d  %s.tar.gz\n' 0 "$package" > "$fixture/checksum"
+  expect_json_error "$case_dir/run" integrity_error 'completion manifest digest' 'Nothing was installed' \
+    --json --channel hourly --install-root "$case_dir/root" --bin-dir "$case_dir/bin"
+  ! grep -q 'Downloading ' "$case_dir/run.stderr" || fail 'self-test: --json checksum stderr was contaminated by progress'
+  [[ ! -e "$case_dir/root/current" && ! -L "$case_dir/root/current" ]] || fail 'self-test: --json checksum failure activated release'
+  repack_fixture
+  case_dir="$test_dir/json-invalid-args"
+  mkdir "$case_dir"
+  expect_json_error "$case_dir/unknown" invalid_arguments 'unknown argument: --token' '--install-root' \
+    --token=secret-cred-value-999 --json
+  ! grep -q 'secret-cred-value-999' "$case_dir/unknown.stderr" || fail 'self-test: --json error leaked flag value'
+  expect_json_error "$case_dir/missing" invalid_arguments 'Specify --install-root and --bin-dir explicitly.' '--install-root' \
+    --json
+  case_dir="$test_dir/path-guards"
+  mkdir -p "$case_dir/real-root" "$case_dir/real-bin" "$case_dir/nested-root" "$case_dir/real-releases"
+  ln -s "$case_dir/real-root" "$case_dir/link-root"
+  ln -s "$case_dir/real-bin" "$case_dir/link-bin"
+  ln -s "$case_dir/missing-target" "$case_dir/dangling-root"
+  ln -s "$case_dir/real-releases" "$case_dir/nested-root/releases"
+  : > "$fixture/lookups"
+  expect_json_error "$case_dir/link-root-slash" unsafe_path 'must not be symbolic links' 'non-symlink' \
+    --json --channel hourly --install-root "$case_dir/link-root/" --bin-dir "$case_dir/real-bin"
+  expect_json_error "$case_dir/link-root-slashes" unsafe_path 'must not be symbolic links' 'non-symlink' \
+    --json --channel hourly --install-root "$case_dir/link-root///" --bin-dir "$case_dir/real-bin"
+  expect_json_error "$case_dir/link-bin-slash" unsafe_path 'must not be symbolic links' 'non-symlink' \
+    --json --channel hourly --install-root "$case_dir/real-root" --bin-dir "$case_dir/link-bin/"
+  expect_json_error "$case_dir/dangling-slash" unsafe_path 'must not be symbolic links' 'non-symlink' \
+    --json --channel hourly --install-root "$case_dir/dangling-root/" --bin-dir "$case_dir/real-bin"
+  expect_json_error "$case_dir/releases-link" unsafe_path 'must not be symbolic links' 'non-symlink' \
+    --json --channel hourly --install-root "$case_dir/nested-root" --bin-dir "$case_dir/real-bin"
+  expect_json_error "$case_dir/dot-segment" invalid_arguments 'without dot segments' '--install-root' \
+    --json --channel hourly --install-root "$case_dir/link-root/." --bin-dir "$case_dir/real-bin"
+  expect_json_error "$case_dir/dotdot-segment" invalid_arguments 'without dot segments' '--install-root' \
+    --json --channel hourly --install-root "$case_dir/real-root/../other" --bin-dir "$case_dir/real-bin"
+  expect_json_error "$case_dir/fs-root" unsafe_path 'filesystem root' 'non-symlink' \
+    --json --channel hourly --install-root / --bin-dir "$case_dir/real-bin"
+  expect_json_error "$case_dir/fs-root-slashes" unsafe_path 'filesystem root' 'non-symlink' \
+    --json --channel hourly --install-root '///' --bin-dir "$case_dir/real-bin"
+  [[ ! -s "$fixture/lookups" ]] || fail 'self-test: path guard failure reached network'
+  [[ ! -e "$case_dir/real-root/current" && ! -e "$case_dir/real-root/releases" ]] || fail 'self-test: symlink guard touched target directory'
+  printf 'not a directory\n' > "$case_dir/not-a-dir"
+  if TMPDIR="$case_dir/not-a-dir" bash "$script" --json --channel hourly --install-root "$case_dir/scratch-root" --bin-dir "$case_dir/scratch-bin" > "$case_dir/scratch.stdout" 2> "$case_dir/scratch.stderr"; then
+    fail 'self-test: --json scratch failure unexpectedly succeeded'
+  fi
+  [[ ! -s "$case_dir/scratch.stdout" ]] || fail 'self-test: --json scratch failure wrote to stdout'
+  assert_installer_json "$case_dir/scratch.stderr" error '' '' '' '' '' '' '' install_failed 'cannot create temporary directory' 'Check directory permissions'
   service_self_test "$(dirname "$script")/scripts/install-node-service.sh" "$test_dir/service"
-  printf 'Public installer self-test passed: tag discovery, bounded lookups, independent CLI/Core/App pins, closed manifests, contracts, channels, SHA256, layout, paths, progressive completion and existing-install protection.\n'
+  printf 'Public installer self-test passed: tag discovery, bounded lookups, independent CLI/Core/App pins, closed manifests, contracts, channels, SHA256, layout, paths, progressive completion, JSON mode and existing-install protection.\n'
 )
 
 if [[ ${BASH_SOURCE[0]:-$0} == "$0" ]]; then

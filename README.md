@@ -2,7 +2,7 @@
 
 # Vibeface
 
-**Chat with a bot. Run work on your own computers. Keep the results in one conversation.**
+**Keep conversations with your Bots across devices. Send a Ticket to a computer you choose.**
 
 [English](README.md) · [简体中文](https://github.com/leaperone/vibeface/blob/main/README.zh-CN.md)
 
@@ -30,16 +30,18 @@
 
 ## What you can do
 
-- **Ask in chat.** Give a bot a name and a job, then use its conversation to ask for work and review results.
-- **Choose a computer.** Run tasks on your own Mac, Windows, or Linux computer using Codex, Claude Code, pi, opencode, or Cursor.
-- **Continue elsewhere.** Approved computers share conversations, task updates, and saved results. Open a synced conversation on another computer and choose to continue there.
-- **Check from your phone.** Connect through a browser or the native iOS and Android apps.
+- Create a Bot for each project or role. Give it instructions and save long-term memory you want it to use.
+- Open the same Bot on another authorized Node in your personal network. Each Node uses its own Agent and model access.
+- Review a proposed Ticket in chat or create one directly in **工单**. Choose the computer, Agent and working directory before dispatch.
+- Track the Ticket from the web, desktop or phone. Open its logs, cancel it or ask about the result in the linked conversation.
 
-Vibeface coordinates the work. You provide the Agent, its login and model access, and the project folder on each computer. Project files, dependencies, and logins do not move with the conversation.
+Bot conversations and Tickets use Codex, Claude Code or Antigravity. Install and sign in to the Agent on each computer that will use it. Project files, dependencies and logins stay on that computer.
 
 ## Get started
 
-You need an Apple Silicon Mac, Windows x64, Linux x64, or Linux ARM64 with glibc, plus a supported Agent set up on that computer.
+For a scripted or headless installation, follow the [Agent setup guide](packages/docs/agent-setup.md). It covers installation, initialization, network creation, invitations, code verification and resuming a pending join.
+
+The shell steps below are for Apple Silicon Macs and Linux x64 or ARM64 with glibc. For Windows x64, see [installation](packages/docs/install.md).
 
 1. Install the hourly build. The installer selects and verifies the complete package for your platform:
 
@@ -57,8 +59,8 @@ You need an Apple Silicon Mac, Windows x64, Linux x64, or Linux ARM64 with glibc
 
 3. Open `http://localhost:4790` in the browser on that computer.
 4. Create your personal network. Download the recovery file and keep its password somewhere safe.
-5. Choose an Agent in the computer's AI settings, complete its login, and check availability. A login from your usual terminal may not apply to Vibeface's private directory.
-6. Create a bot and send a message. To work on a project, enable task execution and add the project folder in the AI settings.
+5. Open **设备与节点** in the web app, select the computer and click **探测代理**. Enable the Agent under **执行代理开关**. For project work, save an allowed root directory on the target computer.
+6. In **Bot 对话**, create a Bot with that Agent and send a test message. To run work, review the Ticket draft and click **确认并派发**. You can also create an independent Ticket in **工单**.
 
 The default data directory is `~/.vibeface`. The first run initializes only a missing or empty directory. See the [quick start](packages/docs/quick-start.md) for the full walkthrough.
 
@@ -68,13 +70,13 @@ With Node.js 22 or newer, you can also install the CLI from npm with `npm instal
 
 ## Add another device
 
-Create a join link in **Add device** on a device that manages your network. Open it in another browser or the phone app. For another computer, run:
+On a management device, go to **设备与节点** and click **添加设备**. Scan the QR code or paste the one-time link in your new client. To add a Node, open its local setup page and choose **加入已有网络**. If you saved the link in a private file, you can also run this on the new computer.
 
 ```sh
-vibeface join '<join link>' --name '<device name>'
+vibeface join - --name 'second-computer' < invitation.txt
 ```
 
-Compare the six-digit code on both devices before approving. Join the existing network instead of creating a new one. Read [first-time setup](packages/docs/onboarding.md) for joining and recovery.
+On the management device, select the request and click **显示安全码**. Approve only if the device and six-digit codes match. See [first-time setup](packages/docs/onboarding.md) for details.
 
 ## Public mesh
 
@@ -84,15 +86,15 @@ Every Node joins one public mesh by default: it announces a signed record with i
 vibeface://node/<issuer>?addr=84.54.3.78:4792&relay=http://node.vibeface.dev:3340
 ```
 
-New personal Nodes join the mesh through it, and pick verified open relays from the mesh when no direct path works. `https://app.vibeface.dev` connects straight to its browser access address, `gateway_url` (`https://node.vibeface.dev:4792`), and reaches your Node through it by device ID; you can switch to your own Gateway in the connection settings, and LAN connections remain preferred. It forwards ciphertext and sees addresses, device IDs and traffic volume, not content. Use `--no-mesh` during first initialization to stay off the mesh, or `--bootstrap <node link>` to join through the first Node you know (`vibeface mesh share` prints a running Node's link). See [The mesh](packages/docs/node.md#全网) for configuration, visible metadata, and connection limits. Joining a personal network still requires an invitation and approval.
+New personal Nodes use it for discovery. To add a specific relay, pass `--relay <URL>` during initialization. Check `home_relays[].connected` in `vibeface mesh status --json` to verify the connection. `https://app.vibeface.dev` connects straight to its browser access address, `gateway_url` (`https://node.vibeface.dev:4792`), and reaches your Node through it by device ID; you can switch to your own Gateway in the connection settings, and LAN connections remain preferred. It forwards ciphertext and sees addresses, device IDs and traffic volume, not content. Use `--no-mesh` during first initialization to stay off the mesh, or `--bootstrap <node link>` to join through the first Node you know (`vibeface mesh share` prints a running Node's link). See [The mesh](packages/docs/node.md#全网) for configuration, visible metadata, and connection limits. Joining a personal network still requires an invitation and approval.
 
 ## Privacy and permissions
 
 - You approve each device that joins your private network. Only add devices you trust.
 - Connections are encrypted. A public node forwards encrypted traffic without becoming a member of your network.
-- Configured credentials stay on the computer. A secret sent in chat becomes part of the shared conversation.
+- Keep secrets out of Bot settings, memory, chat and Tickets. Authorized Nodes share these records.
 - Approved computers and your chosen model service process task content. Connection encryption does not encrypt files on disk.
-- Agents can run commands and change files. Project folder settings are not an operating system sandbox.
+- Dispatching a Ticket lets the Agent run commands and change files with host permissions. An allowed root only limits the starting directory.
 - If a task result is unknown, check the original task before sending it again. Syncing history never starts old tasks.
 
 Read the [privacy and security guide](packages/docs/privacy-security.md) before enabling access to your projects.
@@ -104,10 +106,10 @@ Detailed guides are currently in Chinese.
 | Guide | Use it to |
 | --- | --- |
 | [Quick start](packages/docs/quick-start.md) | Install Vibeface and finish the first conversation. |
-| [User guide](packages/docs/user-guide.md) | Manage bots, tasks, notifications, and computers. |
-| [Terminal client](packages/docs/cli.md) | Chat, attach files, control work, and call business operations from scripts. |
+| [User guide](packages/docs/user-guide.md) | Manage Bots, memory, Tickets and computers. |
+| [Terminal client](packages/docs/cli.md) | Work with Bots and Tickets from the terminal. |
 | [Product overview](packages/docs/overview.md) | Understand what Vibeface does and its limits. |
-| [Agent support](packages/docs/bot-and-execution.md) | Set up coordination and task execution. |
+| [Agent support](packages/docs/bot-and-execution.md) | Configure Agents for conversations and Ticket execution. |
 | [History sync](packages/docs/history-sync.md) | See what syncs and how to continue on another computer. |
 | [Installation and updates](packages/docs/install.md) | Manage packages, background services, and updates. |
 | [Troubleshooting](packages/docs/troubleshooting.md) | Diagnose connection and task problems. |

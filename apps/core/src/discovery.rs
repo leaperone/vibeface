@@ -198,77 +198,13 @@ impl Host {
     /// A program's absolute path: from the Node's `PATH`, then where installers put programs
     /// that a service's short `PATH` leaves out.
     pub fn program(&self, name: &str) -> Option<PathBuf> {
-        let mut dirs: Vec<PathBuf> = self
-            .path
-            .iter()
-            .flat_map(std::env::split_paths)
-            .filter(|dir| dir.is_absolute())
-            .collect();
-        let home = |dir: &str| self.home.as_ref().map(|home| home.join(dir));
-        dirs.extend(home(".local/bin"));
-        // Where Claude Code's and opencode's own installers put them.
-        dirs.extend(match name {
-            "claude" => home(".claude/local"),
-            "opencode" => home(".opencode/bin"),
-            _ => None,
-        });
-        for directory in [
-            ".npm-global/bin",
-            ".bun/bin",
-            ".volta/bin",
-            "AppData/Roaming/npm",
-        ] {
-            dirs.extend(home(directory));
-        }
-        if !cfg!(test) {
-            dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-        }
-        if name == "codex" && !cfg!(test) {
-            dirs.push("/Applications/Codex.app/Contents/Resources".into());
-        }
-        dirs.extend(self.nvm_bins());
-        let names: &[&str] = if name == "agent" {
-            &["agent", "cursor-agent"]
-        } else {
-            &[name]
-        };
-        dirs.into_iter()
-            .filter(|dir| dir.is_absolute())
-            .flat_map(|dir| {
-                names.iter().flat_map(move |name| {
-                    vibeface_bridge::platform::program::candidates(&dir.join(name))
-                })
-            })
-            .find(|path| executable_file(path))
-    }
-
-    fn nvm_bins(&self) -> Vec<PathBuf> {
-        let Some(root) = self
-            .nvm_dir
-            .clone()
-            .or_else(|| self.home.as_ref().map(|home| home.join(".nvm")))
-        else {
-            return vec![];
-        };
-        if !root.is_absolute() {
-            return vec![];
-        }
-        let mut versions: Vec<_> = std::fs::read_dir(root.join("versions/node"))
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let name = entry.file_name();
-                let version = semver::Version::parse(name.to_str()?.strip_prefix('v')?).ok()?;
-                let bin = entry.path().join("bin");
-                vibeface_bridge::platform::program::candidates(&bin.join("node"))
-                    .iter()
-                    .any(|node| executable_file(node))
-                    .then_some((version, bin))
-            })
-            .collect();
-        versions.sort_by(|(a, path_a), (b, path_b)| b.cmp(a).then(path_a.cmp(path_b)));
-        versions.into_iter().map(|(_, path)| path).collect()
+        vibeface_control::provider::find_program(
+            name,
+            self.path.as_deref(),
+            self.home.as_deref(),
+            self.nvm_dir.as_deref(),
+            !cfg!(test),
+        )
     }
 
     /// The usual project folders in the home folder that exist, for a first folder to offer.
@@ -368,13 +304,7 @@ pub fn runnable(program: &Path, path: Option<&OsString>) -> bool {
     if program.components().count() != 1 || program.is_absolute() {
         return program::runnable(program);
     }
-    path.is_some_and(|paths| {
-        std::env::split_paths(paths).any(|dir| {
-            program::candidates(&dir.join(program))
-                .iter()
-                .any(|candidate| program::runnable(candidate))
-        })
-    })
+    vibeface_control::provider::command_on_path(program, path.map(OsString::as_os_str)).is_some()
 }
 
 /// Provider paths for this device, each `None` when it stays as it is, and the providers to

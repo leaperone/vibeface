@@ -7,6 +7,7 @@ import { webPlatform } from '@/lib/platform'
 import { themeScript } from '@/lib/theme'
 import { installValidityMessages } from '@/lib/validity'
 import { HeadContent,Outlet,Scripts,createRootRoute } from '@tanstack/react-router'
+import { BotsProvider } from '@vibeface/client/bots-context.tsx'
 import { DeviceProvider } from '@vibeface/client/identity/context.tsx'
 import { useEffect } from 'react'
 
@@ -53,7 +54,12 @@ function AppNotFound() {
 
 /** DeviceProvider reads and clears invitation hashes on mount, so it wraps every route including /join. */
 function RootLayout() {
-  return <DeviceProvider platform={webPlatform}><Outlet /><Toaster /></DeviceProvider>
+  return (
+    <DeviceProvider platform={webPlatform}>
+      <BotsProvider><Outlet /></BotsProvider>
+      <Toaster />
+    </DeviceProvider>
+  )
 }
 
 function RootDocument({ children }: { children: React.ReactNode }) {

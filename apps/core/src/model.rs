@@ -1,4 +1,6 @@
-//! Shared Core data types for the DAG-free linear signed ticket log.
+//! Signed per-Node journal of Bot conversations and ticket execution.
+pub mod bots;
+pub use bots::BotRecord;
 use serde::{Deserialize, Serialize};
 
 pub use vibeface_bridge::failure::FailureKind;
@@ -22,6 +24,10 @@ pub type EntryHash = String;
 /// Empty means the device's default model.
 pub fn validate_model(model: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
+        !model.starts_with('-') && !looks_secret(model) && !model.contains("://"),
+        "invalid model identifier"
+    );
+    anyhow::ensure!(
         model.trim() == model
             && model.chars().count() <= MAX_MODEL_CHARS
             && !model.chars().any(char::is_control),
@@ -40,7 +46,8 @@ pub fn ticket_id_for(target_node: &str, call_ref: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TicketBody {
+pub enum EntryBody {
+    Bot(Box<BotRecord>),
     TicketCreated {
         ticket_id: String,
         call_ref: String,
@@ -76,17 +83,19 @@ pub enum TicketBody {
     },
 }
 
-impl TicketBody {
+impl EntryBody {
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::Bot(record) => record.kind(),
             Self::TicketCreated { .. } => "ticket_created",
             Self::TicketFinished { .. } => "ticket_finished",
             Self::TicketCancelled { .. } => "ticket_cancelled",
         }
     }
 
-    pub fn ticket_id(&self) -> &str {
+    pub fn subject_id(&self) -> &str {
         match self {
+            Self::Bot(record) => record.bot_id(),
             Self::TicketCreated { ticket_id, .. }
             | Self::TicketFinished { ticket_id, .. }
             | Self::TicketCancelled { ticket_id, .. } => ticket_id,
@@ -106,28 +115,28 @@ impl TicketBody {
 /// One entry in an author's strictly linear, signed append-only ticket log (`seq = 1, 2, ...`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct TicketEntry {
+pub struct JournalEntry {
     pub version: u32,
     pub network_id: NetworkId,
     pub author: DeviceId,
     pub seq: u64,
     pub prev: Option<EntryHash>,
     pub created_at_ms: i64,
-    pub body: TicketBody,
+    pub body: EntryBody,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct SignedTicketEntry {
+pub struct SignedEntry {
     pub hash: EntryHash,
     pub canonical_body: String,
     pub signature: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct VerifiedTicketEntry {
+pub struct VerifiedEntry {
     pub hash: EntryHash,
-    pub entry: TicketEntry,
+    pub entry: JournalEntry,
 }
 
 /// Record emitted by the local Node into `data_dir/node.sqlite3` `ticket_runs` (never synced).

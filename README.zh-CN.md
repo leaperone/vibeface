@@ -2,7 +2,7 @@
 
 # Vibeface
 
-**在聊天里提需求，用自己的电脑执行，在同一段对话里查看结果。**
+**跨设备和 Bot 继续对话，把工单交给自己指定的电脑执行。**
 
 [English](README.md) · [简体中文](https://github.com/leaperone/vibeface/blob/main/README.zh-CN.md)
 
@@ -30,16 +30,18 @@
 
 ## 可以做什么
 
-- **在聊天里提需求。** 给 Bot 设置名称和职责，在同一段对话里安排工作、查看结果。
-- **选择执行的电脑。** 使用自己 Mac、Windows 或 Linux 上的 Codex、Claude Code、pi、opencode 或 Cursor 完成任务。
-- **换台电脑继续。** 已授权的电脑会同步聊天、任务进展和保存的结果。在另一台已同步的电脑打开对话，选择由它继续处理。
-- **用手机查看。** 通过浏览器或原生 iOS、Android 应用连接自己的设备。
+- 按项目或职责创建多个长期 Bot，分别设置指令和长期记忆。
+- 换到同一个人网络内已同步的节点，打开原 Bot 接着聊。
+- 在对话里核对工单草稿，或在 **工单** 中直接新建。派发前指定电脑、执行代理和工作目录。
+- 在网页、桌面或手机上查看状态、拉取日志或取消工单。关联 Bot 的工单会把结果带回原对话，方便追问。
 
-Vibeface 负责协调工作。每台电脑上的 Agent、登录、模型服务和项目目录由你准备。聊天同步不会自动复制项目文件、依赖或登录状态。
+Bot 对话和工单执行支持 Codex、Claude Code 和 Antigravity。每台需要使用 Agent 的电脑都要单独安装并登录。项目文件、依赖和登录状态留在各自的电脑上。
 
 ## 快速开始
 
-准备一台 Apple Silicon Mac、Windows x64、Linux x64 或 Linux ARM64（glibc）电脑，并在上面配置一个支持的 Agent。
+通过命令行或委托 Agent 部署时，按[自动化配置指南](packages/docs/agent-setup.md)安装、初始化、建网、发邀请、核对安全码并续办中断的加入请求。
+
+以下命令适用于 Apple Silicon Mac 和使用 glibc 的 Linux x64、ARM64。Windows x64 请看[安装与更新](packages/docs/install.md)。
 
 1. 安装 Hourly。安装器自动选择并校验本机平台的完整包：
 
@@ -57,8 +59,8 @@ Vibeface 负责协调工作。每台电脑上的 Agent、登录、模型服务�
 
 3. 在这台电脑的浏览器打开 `http://localhost:4790`。
 4. 创建个人网络，下载恢复文件，并妥善保存恢复密码。
-5. 在设备的 AI 设置中选择 Agent，完成登录并检查可用性。平时在终端里的登录不一定适用于 Vibeface 的私有目录。
-6. 创建 Bot 并发送消息。需要操作项目时，在 AI 设置中启用任务执行，添加项目目录。
+5. 打开 **设备与节点**，选中这台电脑，点 **探测代理**，在 **执行代理开关** 中启用已登录的 Agent。需要操作项目时，在目标电脑的设置里保存允许的工作根目录。
+6. 在 **Bot 对话** 中用这个 Agent 新建 Bot，发送测试消息。需要执行时，核对工单草稿后点 **确认并派发**，也可以在 **工单** 中直接新建独立工单。
 
 数据目录默认为 `~/.vibeface`，首次运行只初始化不存在或为空的目录。完整步骤见[快速上手](packages/docs/quick-start.md)。
 
@@ -68,13 +70,13 @@ Vibeface 负责协调工作。每台电脑上的 Agent、登录、模型服务�
 
 ## 添加另一台设备
 
-在管理设备的**添加设备**中生成加入链接，用另一个浏览器或手机 App 打开。添加另一台电脑时运行：
+在管理设备的 **设备与节点** 中点 **添加设备**。新客户端可扫码或粘贴一次性链接。添加节点时，在新电脑的本机页面选 **加入已有网络**。已将链接单独保存在私有文件中时，也可以在新电脑运行以下命令。
 
 ```sh
-vibeface join '<加入链接>' --name '<设备名称>'
+vibeface join - --name '第二台电脑' < invitation.txt
 ```
 
-在两台设备上核对 6 位安全码后再批准。请加入已有网络，不要重新建网。加入和恢复步骤见[首次配置](packages/docs/onboarding.md)。
+在管理设备上找到对应申请，点 **显示安全码**。核对设备和两边的 6 位安全码，一致后再批准。详见[首次配置](packages/docs/onboarding.md)。
 
 ## 全网
 
@@ -84,15 +86,15 @@ vibeface join '<加入链接>' --name '<设备名称>'
 vibeface://node/<issuer>?addr=84.54.3.78:4792&relay=http://node.vibeface.dev:3340
 ```
 
-新建的个人 Node 默认经它入网，直连不通时用全网表里经验证的开放 Relay 连通。`https://app.vibeface.dev` 直接连它的浏览器接入地址 `gateway_url`（`https://node.vibeface.dev:4792`），再按设备编号连到你的 Node，也可以在连接设置里换成自己的 Gateway；局域网直连仍优先。它只转发密文，能看到地址、设备编号和流量大小。首次初始化时可用 `--no-mesh` 不加入全网，或用 `--bootstrap <节点链接>` 经你认识的第一台 Node 入网（`vibeface mesh share` 打印运行中 Node 的节点链接）。配置方法、可见元数据和连接限制见[全网](packages/docs/node.md#全网)。加入个人网络仍需邀请和批准。
+新建的个人 Node 默认经它发现其他设备。需要指定中继时，初始化加 `--relay <URL>`，用 `vibeface mesh status --json` 的 `home_relays[].connected` 确认连接。`https://app.vibeface.dev` 直接连它的浏览器接入地址 `gateway_url`（`https://node.vibeface.dev:4792`），再按设备编号连到你的 Node，也可以在连接设置里换成自己的 Gateway；局域网直连仍优先。它只转发密文，能看到地址、设备编号和流量大小。首次初始化时可用 `--no-mesh` 不加入全网，或用 `--bootstrap <节点链接>` 经你认识的第一台 Node 入网（`vibeface mesh share` 打印运行中 Node 的节点链接）。配置方法、可见元数据和连接限制见[全网](packages/docs/node.md#全网)。加入个人网络仍需邀请和批准。
 
 ## 隐私与权限
 
 - 新设备加入私有网络需要你批准。只添加你信任的设备。
 - 连接经过加密。公共节点只转发加密流量，不会因此成为网络成员。
-- 配置中的凭证留在本机。发送到聊天里的秘密会成为共享对话的一部分。
+- Bot 设置、长期记忆、聊天和工单会同步给授权节点，请勿在其中填写密钥。
 - 已授权的电脑和你选择的模型服务会处理任务内容。连接加密不等于磁盘文件加密。
-- Agent 能运行命令、修改文件。项目目录设置不是操作系统沙箱。
+- 派发工单后，Agent 能以宿主机权限运行命令、修改文件。根目录设置只限制起始目录。
 - 任务结果未知时，先核对原任务再决定是否重发。同步历史不会重新启动旧任务。
 
 启用项目访问前，请阅读[隐私与安全](packages/docs/privacy-security.md)。
@@ -104,10 +106,10 @@ vibeface://node/<issuer>?addr=84.54.3.78:4792&relay=http://node.vibeface.dev:334
 | 文档 | 用途 |
 | --- | --- |
 | [快速上手](packages/docs/quick-start.md) | 安装并完成第一次对话。 |
-| [日常使用](packages/docs/user-guide.md) | 管理 Bot、任务、通知和电脑。 |
-| [终端客户端](packages/docs/cli.md) | 在 CLI 聊天、传附件、控制任务，并供脚本调用。 |
+| [日常使用](packages/docs/user-guide.md) | 管理 Bot、记忆、工单和电脑。 |
+| [终端客户端](packages/docs/cli.md) | 从终端操作 Bot 和工单。 |
 | [产品概览](packages/docs/overview.md) | 了解用途和功能边界。 |
-| [Bot 与任务执行](packages/docs/bot-and-execution.md) | 配置协调和执行任务的 Agent。 |
+| [Bot 与任务执行](packages/docs/bot-and-execution.md) | 配置对话与工单使用的 Agent。 |
 | [历史同步](packages/docs/history-sync.md) | 查看同步范围，以及如何换电脑继续。 |
 | [安装与更新](packages/docs/install.md) | 管理安装包、后台服务和更新。 |
 | [排障](packages/docs/troubleshooting.md) | 诊断连接和任务问题。 |

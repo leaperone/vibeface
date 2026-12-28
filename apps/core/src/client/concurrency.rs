@@ -635,6 +635,9 @@ impl Calls {
 
 /// The code a refused request answers with, for errors a client acts on by kind.
 pub(super) fn error_code(error: &anyhow::Error) -> Option<&'static str> {
+    if error.is::<vibeface_protocol::OutcomeUnknown>() {
+        return Some(vibeface_protocol::OutcomeUnknown::CODE);
+    }
     if error.is::<crate::discovery::CodexMissing>() {
         return Some(crate::discovery::CodexMissing::CODE);
     }

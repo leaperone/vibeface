@@ -24,6 +24,7 @@ mod desktop_node;
 mod logs;
 mod manage;
 mod mcp;
+mod onboarding;
 mod service;
 mod terminal;
 mod trace;
@@ -37,7 +38,7 @@ const NO_HOME: &str = "no absolute home directory: pass --data-dir or set VIBEFA
     version,
     about = "Personal device network for local coding agents.",
     long_about = "Your coding agents, connected across your own devices.\n\nRun without a command to start this Node in the foreground.\nUse tui to observe it without starting or stopping anything.",
-    after_help = "Examples:\n  Start this Node\n    vibeface\n\n  Watch your personal network\n    vibeface tui\n\n  Inspect from a script\n    vibeface status --json\n\n  Get the browser URL\n    vibeface access\n\nUse vibeface <command> --help for command options.",
+    after_help = "Examples:\n  Start this Node\n    vibeface\n\n  Watch your personal network\n    vibeface tui\n\n  Inspect from a script\n    vibeface status --json\n\n  Set up a Node without a browser\n    vibeface init --json\n    vibeface client --json capabilities\n\n  Get the browser URL\n    vibeface access\n\nUse vibeface <command> --help for command options.",
     styles = terminal::help_styles(),
     args_conflicts_with_subcommands = true
 )]
@@ -85,6 +86,8 @@ enum Action {
     Provider(manage::ProviderOptions),
     /// Manage linear tickets (`create`, `list`, `get`, `cancel`, `logs`).
     Ticket(cli_client::ticket::TicketOptions),
+    /// Manage persistent named bots (`list`, `create`, `get`, `update`, `send`, `decide`).
+    Bot(cli_client::bot::BotOptions),
     /// Inspect delivery orders and the Nodes that offer delivery.
     Delivery(manage::DeliveryOptions),
     /// Volunteer this Node's relay to the public mesh.
@@ -110,17 +113,17 @@ enum Action {
     Trace(trace::Trace),
 }
 
-#[derive(Args)]
+#[derive(Args, Clone, Default)]
 struct Init {
     /// Node data directory.
     #[arg(long, env = "VIBEFACE_DATA_DIR", value_parser = data_dir, default_value_os_t = default_data_dir())]
     data_dir: PathBuf,
-    /// Address for peer connections.
-    #[arg(long, default_value_t = DEFAULT_LISTEN)]
-    listen: SocketAddr,
-    /// Address for the local control API.
-    #[arg(long, default_value_t = DEFAULT_LOCAL_LISTEN)]
-    local_listen: SocketAddr,
+    /// Address for peer connections (default 127.0.0.1:4790).
+    #[arg(long)]
+    listen: Option<SocketAddr>,
+    /// Address for the local control API (default 127.0.0.1:4791).
+    #[arg(long)]
+    local_listen: Option<SocketAddr>,
     /// Public browser entry URL.
     #[arg(long)]
     public_url: Option<String>,
@@ -216,14 +219,17 @@ struct Init {
     /// the default bootstrap node.
     #[arg(long = "bootstrap", value_name = "LINK")]
     bootstrap: Vec<String>,
+    /// Print compact machine-readable JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 impl From<Init> for InitOptions {
     fn from(args: Init) -> Self {
         Self {
             data_dir: args.data_dir,
-            listen: args.listen,
-            local_listen: args.local_listen,
+            listen: args.listen.unwrap_or(DEFAULT_LISTEN),
+            local_listen: args.local_listen.unwrap_or(DEFAULT_LOCAL_LISTEN),
             public_url: args.public_url,
             tls: args.tls,
             no_web: args.no_web,
@@ -302,7 +308,7 @@ struct LocalEntry {
 
 #[derive(Args)]
 struct Join {
-    /// Invite link from a device in your personal network.
+    /// Invite link from a device in your personal network; `-` reads it from standard input.
     link: String,
     /// Node data directory.
     #[arg(long, env = "VIBEFACE_DATA_DIR", value_parser = data_dir, default_value_os_t = default_data_dir())]
@@ -310,6 +316,15 @@ struct Join {
     /// Name for this device in your network.
     #[arg(long)]
     name: String,
+    /// Print compact machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+    /// Start the join through the running local Node and return the current snapshot immediately.
+    #[arg(long)]
+    no_wait: bool,
+    /// Write the confirmation short code atomically to a new owner-only file when confirming.
+    #[arg(long)]
+    code_output: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -416,11 +431,17 @@ enum MeshAction {
     },
     /// Change the Nodes this one joins the mesh through first.
     Bootstrap {
+        /// Print the effective bootstrap list and whether the running Node applied it.
+        #[arg(long, global = true)]
+        json: bool,
         #[command(subcommand)]
         command: BootstrapAction,
     },
     /// Print this running Node's node link, for another Node's --bootstrap.
-    Share,
+    Share {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -526,22 +547,68 @@ impl std::fmt::Display for CliExitCode {
 
 impl std::error::Error for CliExitCode {}
 
+impl Cli {
+    fn is_json(&self) -> bool {
+        match &self.command {
+            Some(Action::Init(options)) => options.json,
+            Some(Action::Config(options)) => options.json,
+            Some(Action::Status(options) | Action::Health(options)) => options.json,
+            Some(Action::Access(options)) => options.access.json,
+            Some(Action::Join(options)) => options.json,
+            Some(Action::Mesh(options)) => matches!(
+                options.command,
+                MeshAction::Status { json: true }
+                    | MeshAction::Records { json: true, .. }
+                    | MeshAction::Bootstrap { json: true, .. }
+                    | MeshAction::Share { json: true }
+            ),
+            Some(Action::Node(options)) => options.json,
+            Some(Action::Client(options)) => options.access.json,
+            Some(Action::Ticket(options)) => options.client.json,
+            Some(Action::Bot(options)) => options.client.json,
+            Some(Action::Chat(options)) => options.client.json,
+            Some(Action::Mcp(options)) => options.client.json,
+            _ => false,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    match run_cli().await {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) || !onboarding::argv_requests_json()
+            {
+                error.exit();
+            }
+            let payload = onboarding::json_clap_error_payload(&error);
+            eprintln!("{}", serde_json::to_string(&payload).unwrap_or_default());
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let json_mode = cli.is_json();
+    match run_cli(cli).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             if let Some(exit) = error.downcast_ref::<CliExitCode>() {
                 return std::process::ExitCode::from(exit.0);
             }
-            eprintln!("Error: {error:?}");
+            if json_mode {
+                let payload = onboarding::json_error_payload(&error);
+                eprintln!("{}", serde_json::to_string(&payload).unwrap_or_default());
+            } else {
+                eprintln!("Error: {error:?}");
+            }
             std::process::ExitCode::FAILURE
         }
     }
 }
 
-async fn run_cli() -> Result<()> {
-    let cli = Cli::parse();
+async fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         None => {
             let data_dir = data_dir_or_home(cli.data_dir)?;
@@ -552,27 +619,7 @@ async fn run_cli() -> Result<()> {
             options.no_web,
             options.app_dir.as_deref(),
         ),
-        Some(Action::Init(options)) => {
-            let result = control(ControlRequest::Init {
-                options: Box::new((*options).into()),
-            })
-            .await?;
-            println!("Vibeface 已就绪");
-            if let Some(open) = result["open"].as_str() {
-                println!("打开 {open}");
-            }
-            let mesh = &result["mesh"];
-            if mesh["enabled"] == true {
-                println!(
-                    "全网: 开启（{}，bootstrap 节点 {} 个；--no-mesh 可关闭）",
-                    mesh["network"].as_str().unwrap_or_default(),
-                    mesh["bootstrap"].as_array().map_or(0, Vec::len)
-                );
-            } else {
-                println!("全网: 关闭");
-            }
-            Ok(())
-        }
+        Some(Action::Init(options)) => init_node(*options).await,
         Some(Action::Status(options)) => status(options).await,
         Some(Action::Health(options)) => health(options).await,
         Some(Action::Tui(options)) => tui::run(options.data_dir).await,
@@ -585,6 +632,7 @@ async fn run_cli() -> Result<()> {
         Some(Action::Node(options)) => manage::node(options).await,
         Some(Action::Provider(options)) => manage::provider(options).await,
         Some(Action::Ticket(options)) => cli_client::ticket::run(options).await,
+        Some(Action::Bot(options)) => cli_client::bot::run(options).await,
         Some(Action::Delivery(options)) => manage::delivery(options).await,
         Some(Action::Relay(options)) => manage::relay(options).await,
         Some(Action::Client(options)) => manage::client(options).await,
@@ -778,8 +826,11 @@ fn plain_sync_description(synced_ms: Option<i64>, now_ms: i64) -> String {
 
 async fn mesh(options: MeshOptions) -> Result<()> {
     let operation = match &options.command {
-        MeshAction::Share => {
+        MeshAction::Share { json } => {
             let shared = manage::operator(&options.data_dir, "share_link", json!({})).await?;
+            if *json {
+                return onboarding::print_json(&shared, true);
+            }
             println!("{}", shared["link"].as_str().unwrap_or_default());
             return Ok(());
         }
@@ -789,9 +840,11 @@ async fn mesh(options: MeshOptions) -> Result<()> {
         }
         MeshAction::Bootstrap {
             command: BootstrapAction::Add { nodes },
+            ..
         } => json!({"op":"bootstrap","add":nodes}),
         MeshAction::Bootstrap {
             command: BootstrapAction::Remove { nodes },
+            ..
         } => json!({"op":"bootstrap","remove":nodes}),
     };
     let result = control(ControlRequest::Mesh {
@@ -800,7 +853,9 @@ async fn mesh(options: MeshOptions) -> Result<()> {
     })
     .await?;
     match options.command {
-        MeshAction::Status { json: true } | MeshAction::Records { json: true, .. } => {
+        MeshAction::Status { json: true }
+        | MeshAction::Records { json: true, .. }
+        | MeshAction::Bootstrap { json: true, .. } => {
             println!("{}", serde_json::to_string(&result)?);
         }
         MeshAction::Status { json: false } => {
@@ -816,7 +871,18 @@ async fn mesh(options: MeshOptions) -> Result<()> {
             println!("Records: {}", result["records"]);
             match result["neighbors"].as_u64() {
                 Some(neighbors) => println!("Neighbors: {neighbors}"),
-                None => println!("Neighbors: - (Node not running)"),
+                None => println!("Neighbors: - (discovery inactive)"),
+            }
+            for relay in result["home_relays"].as_array().into_iter().flatten() {
+                let state = if relay["connected"] == true {
+                    "connected"
+                } else {
+                    "disconnected"
+                };
+                println!(
+                    "Relay: {} ({state})",
+                    relay["url"].as_str().unwrap_or_default()
+                );
             }
             for node in result["bootstrap"].as_array().into_iter().flatten() {
                 println!("Bootstrap: {}", node.as_str().unwrap_or_default());
@@ -851,7 +917,7 @@ async fn mesh(options: MeshOptions) -> Result<()> {
                 );
             }
         }
-        MeshAction::Share => unreachable!("answered by the running Node above"),
+        MeshAction::Share { .. } => unreachable!("answered by the running Node above"),
         MeshAction::Bootstrap { .. } => {
             for node in result["bootstrap"].as_array().into_iter().flatten() {
                 println!("{}", node.as_str().unwrap_or_default());
@@ -912,7 +978,85 @@ async fn access(options: LocalEntry) -> Result<()> {
     Ok(())
 }
 
+async fn init_node(options: Init) -> Result<()> {
+    let json = options.json;
+    let data_dir = options.data_dir.clone();
+    if onboarding::is_already_initialized_node(&data_dir) {
+        onboarding::check_init_conflicts(&data_dir, &options)?;
+        let inspected = inspect_node(&data_dir).await?;
+        return emit_init_result("already_initialized", &inspected, json);
+    }
+    let result = match control(ControlRequest::Init {
+        options: Box::new(options.clone().into()),
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error)
+            if format!("{error:#}").contains("node already initialized")
+                && onboarding::is_already_initialized_node(&data_dir) =>
+        {
+            onboarding::check_init_conflicts(&data_dir, &options)?;
+            let inspected = inspect_node(&data_dir).await?;
+            return emit_init_result("already_initialized", &inspected, json);
+        }
+        Err(error) => return Err(error),
+    };
+    if json {
+        let inspected = inspect_node(&data_dir).await?;
+        return emit_init_result("initialized", &inspected, true);
+    }
+    println!("Vibeface 已就绪");
+    if let Some(open) = result["open"].as_str() {
+        println!("打开 {open}");
+    }
+    let mesh = &result["mesh"];
+    if mesh["enabled"] == true {
+        println!(
+            "全网: 开启（{}，bootstrap 节点 {} 个；--no-mesh 可关闭）",
+            mesh["network"].as_str().unwrap_or_default(),
+            mesh["bootstrap"].as_array().map_or(0, Vec::len)
+        );
+    } else {
+        println!("全网: 关闭");
+    }
+    Ok(())
+}
+
+fn emit_init_result(
+    disposition: &str,
+    inspected: &vibeface_control::inspection::Inspection,
+    json: bool,
+) -> Result<()> {
+    let payload = onboarding::init_json_payload(disposition, inspected);
+    if json {
+        return onboarding::print_json(&payload, true);
+    }
+    if disposition == "already_initialized" {
+        println!("Vibeface 已初始化，已保留现有配置");
+    } else {
+        println!("Vibeface 已就绪");
+    }
+    if let Some(open) = payload["open"].as_str() {
+        println!("打开 {open}");
+    }
+    if inspected.mesh.enabled {
+        println!("全网: 开启（{}）", inspected.mesh.network);
+    } else {
+        println!("全网: 关闭");
+    }
+    Ok(())
+}
+
 async fn join(options: Join) -> Result<()> {
+    onboarding::ensure_valid_join_name(&options.name)?;
+    if let Some(path) = options.code_output.as_deref() {
+        onboarding::ensure_new_private_output_target(path, "code output file")?;
+    }
+    if options.json && !options.no_wait && options.code_output.is_none() {
+        return Err(onboarding::MachineError::non_interactive_join_requires_code_channel().into());
+    }
+    let link = onboarding::read_bounded_invite(options.link, !(options.json || options.no_wait))?;
     let data_dir = options.data_dir.clone();
     let running = match inspect_node(&data_dir).await?.status {
         vibeface_control::inspection::NodeStatus::Running => true,
@@ -922,9 +1066,27 @@ async fn join(options: Join) -> Result<()> {
         }
     };
     if !running {
+        if options.no_wait {
+            return Err(onboarding::MachineError::node_not_running(
+                "vibeface join --no-wait requires a running local Node",
+            )
+            .into());
+        }
+        if options.json {
+            return Err(onboarding::MachineError::node_not_running(
+                "vibeface join --json requires a running local Node",
+            )
+            .into());
+        }
+        if options.code_output.is_some() {
+            return Err(onboarding::MachineError::node_not_running(
+                "vibeface join --code-output requires a running local Node",
+            )
+            .into());
+        }
         let result = control(ControlRequest::Join {
             data_dir: data_dir.clone(),
-            link: options.link.clone(),
+            link: link.to_string(),
             name: options.name.clone(),
         })
         .await?;
@@ -934,7 +1096,15 @@ async fn join(options: Join) -> Result<()> {
                 Ok(())
             }
             Some("waiting" | "confirming") => {
-                join_through_running_node(&data_dir, &options.link, &options.name).await
+                join_through_running_node(
+                    &data_dir,
+                    &link,
+                    &options.name,
+                    options.json,
+                    options.no_wait,
+                    options.code_output.as_deref(),
+                )
+                .await
             }
             Some("failed") => bail!(join_failure_text(
                 result["reason"].as_str().unwrap_or_default()
@@ -946,14 +1116,31 @@ async fn join(options: Join) -> Result<()> {
             }
         }
     } else {
-        join_through_running_node(&data_dir, &options.link, &options.name).await
+        join_through_running_node(
+            &data_dir,
+            &link,
+            &options.name,
+            options.json,
+            options.no_wait,
+            options.code_output.as_deref(),
+        )
+        .await
     }
 }
 
-async fn join_through_running_node(data_dir: &Path, link: &str, name: &str) -> Result<()> {
+async fn join_through_running_node(
+    data_dir: &Path,
+    link: &str,
+    name: &str,
+    json: bool,
+    no_wait: bool,
+    code_output: Option<&Path>,
+) -> Result<()> {
     let socket = inspect_socket(data_dir).await?;
+    let join_id = vibeface_client::invitation_request_id(link)?;
     let mut shown = None;
     let mut unreachable = 0;
+    let mut code_written = false;
     loop {
         let response = match maintenance::request(
             &socket,
@@ -966,16 +1153,28 @@ async fn join_through_running_node(data_dir: &Path, link: &str, name: &str) -> R
         {
             Ok(response) => response,
             Err(error) if error.downcast_ref::<maintenance::Busy>().is_some() => {
+                if json {
+                    return Err(error);
+                }
                 bail!("Vibeface 正在更新。等它重新启动后，再运行同一条命令。");
             }
             Err(error) if error.downcast_ref::<maintenance::Refused>().is_some() => {
+                if json {
+                    return Err(error);
+                }
                 bail!(join_failure_text(&error.to_string()));
             }
             Err(error) => {
+                if no_wait {
+                    return Err(error).context("cannot reach the running local Node");
+                }
                 unreachable += 1;
                 if unreachable < 5 {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
+                }
+                if json {
+                    return Err(error).context("cannot reach the running local Node");
                 }
                 bail!(
                     "连不上正在运行的 Vibeface（{error}）。\n加入可能还在进行：确认它在运行后，再运行同一条命令，会接着上次的请求，不会重复提交。"
@@ -983,30 +1182,105 @@ async fn join_through_running_node(data_dir: &Path, link: &str, name: &str) -> R
             }
         };
         unreachable = 0;
-        let MaintenanceResponse::Join { join: status, .. } = response else {
+        let MaintenanceResponse::Join {
+            health,
+            join: status,
+        } = response
+        else {
             bail!("node returned an invalid join response");
         };
-        let status = serde_json::to_value(status)?;
-        let state = status["status"].as_str().unwrap_or_default();
-        if shown.as_ref() != Some(&status) {
-            match state {
-                "waiting" => println!("已提交加入请求，等待管理设备批准。"),
-                "confirming" => println!(
-                    "安全码：{}。在「{}」上比对一致后允许。",
-                    status["code"].as_str().unwrap_or_default(),
-                    status["admin"].as_str().unwrap_or_default()
-                ),
-                "joined" => {
+        let mut snapshot = serde_json::to_value(&status)?;
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("device_id".to_owned(), json!(health.device_id));
+            obj.insert("join_id".to_owned(), json!(join_id));
+        }
+        if let maintenance::NodeJoin::Confirming { code, .. } = &status
+            && let Some(path) = code_output
+            && !code_written
+        {
+            onboarding::write_new_private_secret(path, code, "code output file")?;
+            code_written = true;
+        }
+        if code_output.is_some()
+            && matches!(status, maintenance::NodeJoin::Confirming { .. })
+            && let Some(obj) = snapshot.as_object_mut()
+        {
+            obj.remove("code");
+            obj.insert("code_saved".to_owned(), Value::Bool(true));
+        }
+        if no_wait {
+            return match status {
+                maintenance::NodeJoin::Waiting
+                | maintenance::NodeJoin::Confirming { .. }
+                | maintenance::NodeJoin::Joined => {
+                    if json {
+                        onboarding::print_json(&snapshot, true)
+                    } else {
+                        match &status {
+                            maintenance::NodeJoin::Waiting => {
+                                println!("已提交加入请求，等待管理设备批准。")
+                            }
+                            maintenance::NodeJoin::Confirming { code, admin } => {
+                                if code_output.is_some() {
+                                    println!(
+                                        "安全码已保存到私有文件。在「{admin}」上比对一致后允许。"
+                                    );
+                                } else {
+                                    println!("安全码：{code}。在「{admin}」上比对一致后允许。");
+                                }
+                            }
+                            maintenance::NodeJoin::Joined => {
+                                println!("已加入。这台电脑的 Vibeface 已开始同步，不用重启。")
+                            }
+                            _ => unreachable!(),
+                        }
+                        Ok(())
+                    }
+                }
+                maintenance::NodeJoin::Failed { reason } => {
+                    if json {
+                        bail!("{}", onboarding::sanitize_error_message(&reason))
+                    }
+                    bail!(join_failure_text(&reason))
+                }
+                maintenance::NodeJoin::Cancelled => {
+                    if json {
+                        bail!("join was cancelled")
+                    }
+                    bail!("这次加入已在这台电脑的网页上取消。")
+                }
+            };
+        }
+        let state = snapshot["status"].as_str().unwrap_or_default();
+        if json {
+            match status {
+                maintenance::NodeJoin::Joined => {
+                    return onboarding::print_json(&snapshot, true);
+                }
+                maintenance::NodeJoin::Failed { reason } => {
+                    bail!("{}", onboarding::sanitize_error_message(&reason))
+                }
+                maintenance::NodeJoin::Cancelled => bail!("join was cancelled"),
+                maintenance::NodeJoin::Waiting | maintenance::NodeJoin::Confirming { .. } => {}
+            }
+        } else if shown.as_ref() != Some(&snapshot) {
+            match &status {
+                maintenance::NodeJoin::Waiting => println!("已提交加入请求，等待管理设备批准。"),
+                maintenance::NodeJoin::Confirming { code, admin } => {
+                    if code_output.is_some() {
+                        println!("安全码已保存到私有文件。在「{admin}」上比对一致后允许。");
+                    } else {
+                        println!("安全码：{code}。在「{admin}」上比对一致后允许。");
+                    }
+                }
+                maintenance::NodeJoin::Joined => {
                     println!("已加入。这台电脑的 Vibeface 已开始同步，不用重启。");
                     return Ok(());
                 }
-                "failed" => bail!(join_failure_text(
-                    status["reason"].as_str().unwrap_or_default()
-                )),
-                "cancelled" => bail!("这次加入已在这台电脑的网页上取消。"),
-                _ => println!("{}", serde_json::to_string(&status)?),
+                maintenance::NodeJoin::Failed { reason } => bail!(join_failure_text(reason)),
+                maintenance::NodeJoin::Cancelled => bail!("这次加入已在这台电脑的网页上取消。"),
             }
-            shown = Some(status.clone());
+            shown = Some(snapshot.clone());
         }
         if state != "waiting" && state != "confirming" {
             return Ok(());
@@ -1438,6 +1712,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
     use std::path::Path;
 
     pub(crate) fn mark_runnable(path: &Path) {
@@ -1449,5 +1724,298 @@ pub(crate) mod tests {
         #[cfg(windows)]
         let _ = path;
         assert!(vibeface_bridge::platform::privatefs::is_executable(path));
+    }
+
+    #[test]
+    fn onboarding_cli_commands_parse_and_detect_json_mode() -> Result<()> {
+        let init = Cli::try_parse_from([
+            "vibeface",
+            "init",
+            "--data-dir",
+            "/tmp/vf-node",
+            "--no-web",
+            "--no-mesh",
+            "--json",
+        ])?;
+        assert!(init.is_json());
+        let Some(Action::Init(init_opts)) = init.command else {
+            bail!("expected init");
+        };
+        assert!(init_opts.json);
+        let wire: InitOptions = (*init_opts).into();
+        assert!(wire.no_web && wire.no_mesh);
+
+        let join = Cli::try_parse_from([
+            "vibeface",
+            "join",
+            "--data-dir",
+            "/tmp/vf-node",
+            "--name",
+            "worker-node",
+            "--json",
+            "--no-wait",
+            "-",
+        ])?;
+        assert!(join.is_json());
+        let Some(Action::Join(join_opts)) = join.command else {
+            bail!("expected join");
+        };
+        assert_eq!(join_opts.link, "-");
+        assert_eq!(join_opts.name, "worker-node");
+        assert!(join_opts.json && join_opts.no_wait);
+
+        let create = Cli::try_parse_from([
+            "vibeface",
+            "client",
+            "--client-dir",
+            "/tmp/vf-client",
+            "--passphrase-file",
+            "/tmp/vf-pass",
+            "--data-dir",
+            "/tmp/vf-node",
+            "--json",
+            "create-network",
+            "--recovery-file",
+            "/tmp/vf-rec.json",
+            "--recovery-password-file",
+            "/tmp/vf-rec-pass",
+            "--name",
+            "agent-admin",
+            "--node-name",
+            "node-1",
+        ])?;
+        assert!(create.is_json());
+        let Some(Action::Client(client_opts)) = create.command else {
+            bail!("expected client");
+        };
+        assert_eq!(
+            client_opts.access.passphrase_file.as_deref(),
+            Some(Path::new("/tmp/vf-pass"))
+        );
+        let manage::ClientAction::CreateNetwork {
+            recovery_password_file,
+            recovery_password_fd,
+            ..
+        } = client_opts.command
+        else {
+            bail!("expected create-network");
+        };
+        assert_eq!(
+            recovery_password_file.as_deref(),
+            Some(Path::new("/tmp/vf-rec-pass"))
+        );
+        assert!(recovery_password_fd.is_none());
+
+        let confirm =
+            Cli::try_parse_from(["vibeface", "client", "--json", "confirm-join", "join-123"])?;
+        assert!(confirm.is_json());
+        let Some(Action::Client(confirm_opts)) = confirm.command else {
+            bail!("expected client confirm-join");
+        };
+        assert!(matches!(
+            confirm_opts.command,
+            manage::ClientAction::ConfirmJoin { ref join_id } if join_id == "join-123"
+        ));
+
+        let approve_file = Cli::try_parse_from([
+            "vibeface",
+            "client",
+            "--json",
+            "approve",
+            "join-123",
+            "--code-file",
+            "/tmp/vf-code",
+            "--manage",
+        ])?;
+        assert!(approve_file.is_json());
+        let Some(Action::Client(approve_opts)) = approve_file.command else {
+            bail!("expected client approve");
+        };
+        let manage::ClientAction::Approve {
+            join_id,
+            manage,
+            code,
+            code_file,
+            reject,
+        } = approve_opts.command
+        else {
+            bail!("expected approve");
+        };
+        assert_eq!(join_id, "join-123");
+        assert!(manage && !reject && code.is_none());
+        assert_eq!(code_file.as_deref(), Some(Path::new("/tmp/vf-code")));
+
+        let enroll_start = Cli::try_parse_from([
+            "vibeface",
+            "client",
+            "--json",
+            "enroll",
+            "--name",
+            "agent-2",
+            "--no-wait",
+            "-",
+        ])?;
+        assert!(enroll_start.is_json());
+        let Some(Action::Client(enroll_opts)) = enroll_start.command else {
+            bail!("expected enroll");
+        };
+        let manage::ClientAction::Enroll {
+            link,
+            no_wait,
+            resume,
+            code_output,
+            ..
+        } = enroll_opts.command
+        else {
+            bail!("expected enroll action");
+        };
+        assert_eq!(link.as_deref(), Some("-"));
+        assert!(no_wait && !resume && code_output.is_none());
+
+        let enroll_resume = Cli::try_parse_from([
+            "vibeface",
+            "client",
+            "--json",
+            "enroll",
+            "--resume",
+            "--no-wait",
+            "--code-output",
+            "/tmp/vf-code-out",
+        ])?;
+        let Some(Action::Client(resume_opts)) = enroll_resume.command else {
+            bail!("expected enroll resume");
+        };
+        let manage::ClientAction::Enroll {
+            link,
+            no_wait,
+            resume,
+            code_output,
+            ..
+        } = resume_opts.command
+        else {
+            bail!("expected enroll resume action");
+        };
+        assert!(link.is_none() && no_wait && resume);
+        assert_eq!(code_output.as_deref(), Some(Path::new("/tmp/vf-code-out")));
+
+        let node_invite = Cli::try_parse_from([
+            "vibeface",
+            "node",
+            "--data-dir",
+            "/tmp/vf-node",
+            "--json",
+            "invite",
+            "--secret-output",
+            "/tmp/vf-invite.secret",
+        ])?;
+        assert!(node_invite.is_json());
+        let Some(Action::Node(node_opts)) = node_invite.command else {
+            bail!("expected node invite");
+        };
+        assert!(matches!(
+            node_opts.command,
+            manage::NodeAction::Invite {
+                secret_output: Some(_)
+            }
+        ));
+
+        let client_invite = Cli::try_parse_from([
+            "vibeface",
+            "client",
+            "--json",
+            "--secret-output",
+            "/tmp/vf-client-invite.secret",
+            "invite",
+        ])?;
+        assert!(client_invite.is_json());
+        let Some(Action::Client(ci_opts)) = client_invite.command else {
+            bail!("expected client invite");
+        };
+        assert_eq!(
+            ci_opts.access.secret_output.as_deref(),
+            Some(Path::new("/tmp/vf-client-invite.secret"))
+        );
+
+        let join_status = Cli::try_parse_from([
+            "vibeface",
+            "client",
+            "--data-dir",
+            "/tmp/vf-node",
+            "--json",
+            "node-join-status",
+            "--code-output",
+            "/tmp/vf-join-code",
+        ])?;
+        assert!(join_status.is_json());
+        let Some(Action::Client(js_opts)) = join_status.command else {
+            bail!("expected client node-join-status");
+        };
+        assert!(matches!(
+            js_opts.command,
+            manage::ClientAction::Lifecycle(client_lifecycle::LifecycleCommand::NodeJoinStatus {
+                code_output: Some(_)
+            })
+        ));
+
+        let discard = Cli::try_parse_from(["vibeface", "client", "--json", "discard-enrollment"])?;
+        assert!(discard.is_json());
+        let Some(Action::Client(discard_opts)) = discard.command else {
+            bail!("expected client discard-enrollment");
+        };
+        assert!(matches!(
+            discard_opts.command,
+            manage::ClientAction::Lifecycle(client_lifecycle::LifecycleCommand::DiscardEnrollment)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn onboarding_cli_rejects_conflicting_flags_and_sanitizes_clap_errors() {
+        // Conflicting --code and --code-file
+        assert!(
+            Cli::try_parse_from([
+                "vibeface",
+                "client",
+                "approve",
+                "j1",
+                "--code",
+                "123-456",
+                "--code-file",
+                "/tmp/code",
+            ])
+            .is_err()
+        );
+        // Conflicting --resume and link
+        assert!(Cli::try_parse_from(["vibeface", "client", "enroll", "--resume", "-"]).is_err());
+        // Conflicting --recovery-password-file and --recovery-password-fd
+        assert!(
+            Cli::try_parse_from([
+                "vibeface",
+                "client",
+                "create-network",
+                "--recovery-file",
+                "/tmp/rec.json",
+                "--recovery-password-file",
+                "/tmp/rp",
+                "--recovery-password-fd",
+                "3",
+            ])
+            .is_err()
+        );
+        // Clap error JSON must not echo raw secret/url/path values
+        let err = Cli::try_parse_from([
+            "vibeface",
+            "init",
+            "--json",
+            "--data-dir",
+            "relative/secret-token-xyz",
+        ])
+        .err()
+        .expect("relative data-dir must fail");
+        let payload = onboarding::json_clap_error_payload(&err);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["error"]["code"], "invalid_arguments");
+        assert!(!serialized.contains("secret-token-xyz"));
     }
 }

@@ -42,7 +42,10 @@ EXPECTED_TABLES = {
     "ticket_log",
     "tickets",
     "ticket_runs",
-    "write_gate",
+    "bot_profiles",
+    "bot_proposals",
+    "bot_receipts",
+    "bot_turns",
 }
 FORBIDDEN_LEGACY_TABLES = {
     "events",
@@ -57,6 +60,26 @@ FORBIDDEN_LEGACY_TABLES = {
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+BOT_METHODS = {"bot_list", "bot_create", "bot_get", "bot_update", "bot_send", "bot_decide"}
+
+
+def require_mcp_catalog(tools):
+    expected = {
+        "nodes", "node_settings", "configure_node", "configure_provider", "probe_providers",
+        "ticket_create", "ticket_list", "ticket_get", "ticket_cancel", "ticket_logs",
+        "node_chat", "read_logs", "create_invite", "join_requests",
+    } | BOT_METHODS
+    by_name = {tool["name"]: tool["inputSchema"] for tool in tools}
+    require(len(by_name) == len(tools), "duplicate MCP tool names")
+    require(set(by_name) == {"vibeface_" + method for method in expected}, "unexpected MCP catalog")
+    standalone = by_name["vibeface_ticket_create"]["properties"]
+    require(not {"conversation_id", "bot_id"} & standalone.keys(), "standalone ticket unexpectedly bound to a Bot")
+    for method in BOT_METHODS:
+        schema = by_name["vibeface_" + method]
+        require(schema["additionalProperties"] is False, f"{method} must reject extra fields")
+        require("api_key" not in schema["properties"], f"{method} accepts a provider secret")
 
 
 def _http_json(url, method="GET", body=None, headers=None, allow_status=None):
@@ -142,7 +165,7 @@ class LinearNode:
             "--data-dir", str(self.data_dir),
             "--listen", f"127.0.0.1:{self.port}",
             "--local-listen", f"127.0.0.1:{self.local_port}",
-            "--no-mesh",
+            *([] if "--mesh-network" in self.extra_init_args else ["--no-mesh"]),
             *self.extra_init_args,
         ]
         subprocess.run(cmd, env=self.env(), check=True, capture_output=True, text=True)
@@ -164,6 +187,15 @@ class LinearNode:
         def ready():
             if self.process and self.process.poll() is not None:
                 raise RuntimeError(f"Node {self.name} exited early with code {self.process.returncode}")
+            if "--no-web" in self.extra_init_args:
+                status = self.cli("status", "--json", "--data-dir", str(self.data_dir), input_text="", check=False)
+                if status.returncode == 0:
+                    info = json.loads(status.stdout)
+                    if info.get("status") == "running":
+                        require(info["web_enabled"] is False, "headless Node unexpectedly enabled Web")
+                        self.device_id = info["device_id"]
+                        return info
+                return None
             try:
                 status, info = _http_json(f"{self.url}/api/info")
                 if status == 200 and info.get("device_id"):
@@ -173,7 +205,7 @@ class LinearNode:
                 return None
             return None
 
-        return wait_for_deadline(f"Node {self.name} /api/info", ready, timeout=30)
+        return wait_for_deadline(f"Node {self.name} ready", ready, timeout=30)
 
     def stop(self):
         if self.process is not None:
@@ -305,11 +337,59 @@ class LinearNode:
         return json.loads(res.stdout)
 
 
+def run_private_relay_checks(run_dir, binary, core_binary, workspace, record_check):
+    """An unrestricted Web gateway still needs a valid credential for a private relay."""
+    ports = set()
+    address = f"127.0.0.1:{reserve_loopback_port(protocols=('tcp',), assigned=ports)}"
+    url = "http://" + address
+    keys = [run_dir / ("operator-" + name) for name in ("valid", "invalid")]
+    nodes = []
+
+    def node(name, args):
+        current = LinearNode(run_dir, name, binary, core_binary, workspace, ports=ports,
+                             extra_init_args=args)
+        nodes.append(current)
+        current.init()
+        current.start()
+        return current
+
+    def connected(current):
+        health = current.cli("mesh", "--data-dir", str(current.data_dir), "status", "--json",
+                             input_text="", check=False)
+        require(health.returncode == 0, "could not inspect the running relay client")
+        relays = json.loads(health.stdout)["home_relays"]
+        require(isinstance(relays, list), "no live relay status")
+        return any(r["url"].rstrip("/") == url and r["connected"] for r in relays)
+
+    try:
+        for key in keys:
+            fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as out:
+                out.write(secrets.token_hex(32) + "\n")
+        relay = node("Relay", ["--forward-any", "--relay-listen", address,
+                               "--relay-url", url, "--relay-operator-token", str(keys[0])])
+        denied = node("Denied", ["--relay", url, "--relay-token", f"{url}={keys[1]}"])
+        allowed = node("Allowed", ["--relay", url, "--relay-token", f"{url}={keys[0]}"])
+        wait_for_deadline("authenticated relay connection", lambda: connected(allowed), timeout=30)
+        require(not connected(denied), "Web forwarding admitted an invalid relay credential")
+        relay.stop()
+        relay.start()
+        wait_for_deadline("relay after restart", lambda: connected(relay), timeout=30)
+        wait_for_deadline("client after restart", lambda: connected(allowed), timeout=30)
+        require(not connected(denied), "relay accepted an invalid token after restart")
+        record_check("gateway-and-private-relay-have-independent-admission")
+    finally:
+        for current in reversed(nodes):
+            current.stop()
+        for key in keys:
+            key.unlink(missing_ok=True)
+
+
 def run_ticket_checks(node: LinearNode, fake_codex: Path, record_check, *, check_mcp: bool = False):
     tables = node.db_tables()
     require(not (tables & FORBIDDEN_LEGACY_TABLES), f"legacy tables present: {tables & FORBIDDEN_LEGACY_TABLES}")
-    require({"networks", "ticket_log", "ticket_heads", "tickets", "ticket_runs"} <= tables, f"missing ticket tables: {tables}")
-    record_check("schema-linear-tickets-only", tables=len(tables))
+    require(tables == EXPECTED_TABLES, f"unexpected schema: {tables ^ EXPECTED_TABLES}")
+    record_check("schema-bots-and-tickets", tables=len(tables))
 
     secret_val = "sk-synthetic-test-secret-" + secrets.token_hex(8)
     cfg_res = node.configure_fake_codex(fake_codex, secret_value=secret_val)
@@ -322,7 +402,7 @@ def run_ticket_checks(node: LinearNode, fake_codex: Path, record_check, *, check
     create_args = [
         "ticket", *node.client_args(), "create",
         "--title", "Smoke check",
-        "--prompt", "hello linear ticket",
+        "--prompt", "hello linear ticket token=fixture-first",
         "--cwd", str(node.workspace),
         "--agent", "codex",
         "--call-ref", "verify-ref-1",
@@ -331,6 +411,13 @@ def run_ticket_checks(node: LinearNode, fake_codex: Path, record_check, *, check
     tid = created["ticket_id"]
     dup = json.loads(node.cli(*create_args).stdout)
     require(dup["ticket_id"] == tid, "duplicate call_ref must return same ticket_id")
+    require("fixture-first" not in created["prompt"], "credential-shaped text leaked into the ticket")
+    changed = create_args.copy()
+    changed[changed.index("--prompt") + 1] = "hello linear ticket token=fixture-different"
+    collision = node.cli(*changed, input_text="", check=False)
+    require(collision.returncode != 0 and not collision.stdout
+            and json.loads(collision.stderr)["error"]["code"] == "request_refused",
+            "conflicting request reused an existing receipt")
 
     def finished():
         detail = json.loads(node.cli("ticket", *node.client_args(), "get", tid).stdout)
@@ -370,10 +457,15 @@ def run_ticket_checks(node: LinearNode, fake_codex: Path, record_check, *, check
             )
             require(status == 200, f"MCP tools/list HTTP {status}")
             tools = body["result"]["tools"]
-            require(len(tools) == 14, f"expected 14 MCP tools, got {len(tools)}")
-            t_create = next(t for t in tools if t["name"] == "vibeface_ticket_create")
-            require("conversation_id" not in t_create["inputSchema"]["properties"], "conversation_id must be absent")
-            record_check("mcp-http-14-tools", tools=len(tools))
+            require_mcp_catalog(tools)
+            status, response = _http_json(
+                f"{node.url}/mcp", method="POST", headers=hdr,
+                body={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "vibeface_bot_list", "arguments": {}}},
+            )
+            require(status == 200 and response["result"]["structuredContent"]["bots"] == [],
+                    "HTTP MCP could not read the initial Bot list")
+            record_check("mcp-http-bots-and-tickets", tools=len(tools))
         finally:
             if tok_file.exists():
                 tok_file.unlink()
@@ -382,7 +474,7 @@ def run_ticket_checks(node: LinearNode, fake_codex: Path, record_check, *, check
             f"{node.url}/mcp",
             method="POST",
             body={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-            headers={"Authorization": "Bearer vfm_revoked"},
+            headers=hdr,
             allow_status={401},
         )
         require(code == 401, f"expected 401 after token revoke, got {code}")
@@ -464,6 +556,8 @@ def run_mode(options, mode_name: str, dir_prefix: str):
                 f"unexpected gateway attach status {code}",
             )
             record_check("public-node-forwarding-endpoints", device_id=node.device_id)
+            node.stop()
+            run_private_relay_checks(run_dir, binary, core_binary, workspace, record_check)
         elif mode_name == "npm-service":
             ver = subprocess.run([str(binary), "--version"], check=True, capture_output=True, text=True)
             require(bool(ver.stdout.strip()), "version output non-empty")
@@ -476,6 +570,18 @@ def run_mode(options, mode_name: str, dir_prefix: str):
             items = json.loads(node.cli("ticket", *node.client_args(), "list").stdout)
             require(items["tickets"] == [], "fresh node has zero tickets")
             record_check("npm-service-smoke", version=ver.stdout.strip())
+        elif mode_name == "mesh":
+            from verify_bots import run_discovery_checks
+
+            run_discovery_checks(binary, core_binary, workspace, run_dir, record_check)
+        elif mode_name == "memory-sync":
+            from verify_bots import run_bot_checks
+
+            node = LinearNode(run_dir, "BOT", binary, core_binary, workspace, extra_init_args=["--root", str(workspace)])
+            node.init()
+            node.start()
+            node.create_network(run_dir)
+            run_bot_checks(node, run_dir, record_check)
         elif mode_name == "chat-agent":
             node = LinearNode(run_dir, "CHAT", binary, core_binary, workspace, extra_init_args=["--root", str(workspace)])
             node.init()

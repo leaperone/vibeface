@@ -412,8 +412,9 @@ test('a suspended write deadline remains unknown immediately and never receives 
   const channel = await app.connect()
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
   const sent = channel.request('rpc', { method: 'send_message', input_id: 'suspended-write' })
-  const unknown = assert.rejects(sent, (error: Error & { responded?: boolean }) => {
+  const unknown = assert.rejects(sent, (error: Error & { responded?: boolean; code?: string }) => {
     assert.match(error.message, /还没确认结果/)
+    assert.equal(error.code, 'outcome_unknown')
     assert.equal(error.responded, undefined)
     return true
   })

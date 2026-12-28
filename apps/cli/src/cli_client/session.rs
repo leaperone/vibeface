@@ -1,7 +1,6 @@
 use crate::manage::ClientAccess;
 use anyhow::Result;
 use serde::Serialize;
-use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use vibeface_client::{Client, ClientKey, Endpoint};
 
@@ -46,9 +45,12 @@ impl Profile {
     }
 }
 
-pub fn print_value<T: Serialize>(value: &T, _as_json: bool) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+pub fn print_value<T: Serialize>(value: &T, as_json: bool) -> Result<()> {
+    let output = if as_json {
+        serde_json::to_string(value)?
+    } else {
+        serde_json::to_string_pretty(value)?
+    };
+    println!("{output}");
     Ok(())
 }
-
-pub fn _unused_value(_v: &Value) {}

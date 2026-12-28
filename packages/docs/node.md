@@ -70,98 +70,15 @@ bash scripts/build-web.sh
 
 ## 配置管理 Agent
 
-协调 Agent 理解用户指令，用宿主 SDK 的 Shell 和文件工具读取本机，通过 Node 的 `dispatch_work` 工具派发工作来修改代码：交给本机打开了执行任务的 Agent，或把任务交给另一台设备的协调 Agent（Bot），由它在那台设备上执行并回传结果，所以接任务的设备要运行 Bot。SDK 会话缓存与共享聊天分开保存。`manager.workspace` 是 SDK 的本机工作目录，项目选择来自 `roots`。
+Bot 采用当前接入节点启用的 Agent 回复对话。每张工单另选执行节点、工作目录和 Agent。两者都只使用该电脑上的本机程序与登录。需要准备执行环境时，见[配置 Agent 和项目目录](onboarding.md#配置-agent-和项目目录)。
 
-通过 `manager.model` 选择账户实际可用的模型。`auto` 或默认模型不保证响应速度，实际延迟取决于 Provider、模型和网络。
+当前共享 Bot 和工单支持 `codex`、`claude`、`antigravity`。在执行电脑上准备对应的 CLI 与登录。可通过 `vibeface node settings` 查看设置，按[首次配置说明](onboarding.md#配置-agent-和项目目录)启用代理和项目目录。设备发现能列出更多程序，能探测到程序不代表它已经接入工单执行器。
 
-在签名管理浏览器或可信本机会话打开设备详情页的 **Bot 与任务**。Codex、Cursor、Claude Code、pi 和 opencode 各占一行：打开某一行的 **运行 Bot** 开关，由它运行 Bot，关掉即关闭 Bot；各行的 **执行任务** 开关控制本机执行任务，Bot 和执行任务可分别选择；没有 Bot 时打开执行任务会让这个服务同时运行 Bot，因为派来的任务由 Bot 接下。服务的**设置**分别展开**运行 Bot**与**执行任务**的模型配置，两个角色独立保存；连接方式、Bot 工作文件夹、程序路径和环境变量收在**设置 → 高级**里，出问题时自动展开。允许 Agent 访问的项目目录在**可用文件夹**里。默认 Agent 工作目录为当前数据目录下的 `manager-workspace`，首次选择 Bot 时自动建立为私有目录。自定义工作目录须已存在，且与项目编辑目录分开。修改只影响当前节点的本机配置，新操作立即读取，已运行任务不会重启或自动取消。
-
-网页在每个服务那一行列出所需程序和准备状态。Codex 打开执行任务且选择由 Vibeface 启动时，Node 启动私有 App Server，但不会安装 Provider、执行账户登录、调用模型或扩大节点角色。程序可用也不代表 Provider 已登录。确认安装和授权前提后，再通过真实对话核验。下面的初始化参数是可选备用方式，字段说明见 [本机配置](node-protocol.md#本机配置)。
-
-### 使用 Cursor CLI
-
-Node 使用已安装的官方 Cursor Agent CLI，通过 ACP 复用 `agent login` 的已有订阅登录。网页显示设备的 **AI 服务** 时自动发现并检查 Cursor，也可点**自动接入**或显式配置程序绝对路径。发现结果会保存，已有有效自定义 CLI 保持选择；不支持的旧 SDK Bridge 选择会重新发现官方 CLI。Vibeface 不安装 Agent，不自动执行登录。
-
-```sh
-./vibeface init \
-    --root /absolute/path/to/projects \
-    --manager cursor \
-    --workspace /absolute/path/to/manager-workspace \
-    --model auto \
-    --bin cursor=/absolute/path/to/agent
-```
-
-此命令用于尚未初始化的 Node。Cursor 请求只使用本机 CLI 当前登录的订阅账户；Node 不接收、导入或传递 CURSOR_API_KEY、CURSOR_AUTH_TOKEN 或 credential-store 覆盖。检查只观察 CLI 状态并初始化私有空会话和模型目录，不发送模型提示。需要本人登录时，设备页提供官方登录命令。登录后返回网页会重新检查认证和模型，不自动启用 Bot 或执行任务。
-
-每个 Bot 和任务 owner 使用私有 ACP 配置、数据和 Node journal。各轮使用独立进程，同一 owner 串行，不同 owner 可并行。Node 工具经私有回环 MCP 入口使用当前 attempt 认证，保留网络、聊天、任务和写操作去重边界。CLI 自身的用户及项目 MCP、规则与 hooks 仍按官方行为加载。
-
-任务先保存会话归属和提交凭证，再发送提示；终态先落盘后报告完成。ACP 没有持久原生 run 查询，断流后缺终态的提交保持待核对，不重发。历史加载只用于明确的后续回合，历史消息不会算作新回复。只有原 prompt 返回 cancelled 才确认停止，结束进程不能替代。任务支持文本与模型选择，运行中插话仍排队。
-
-认证镜像与目录的厂商契约边界见[本机接入设计](design/local-provider-onboarding.md)。
-
-### 使用 Codex SDK
-
-安装 Codex 后，按下面的示例初始化运行 Codex Bot 的 Node。要使用已经运行的 App Server，在 `init` 命令中另加 `--codex-socket '<App Server socket 的绝对路径>'`。已有 Node 的设置见[配置 SDK 与 App Server](deployment.md#配置-sdk-与-app-server)。
-
-```sh
-./vibeface init \
-    --root /absolute/path/to/projects \
-    --manager codex \
-    --workspace /absolute/path/to/manager-workspace
-```
-
-可用 `--model` 指定模型，省略时使用 Codex 配置中的默认模型。需要在 Node 私有目录登录时，按设备 **AI 服务** 中的[认证命令](deployment.md#为-node-私有目录登录)操作。
-
-Bot 通过本机 `vibeface tool` 命令调用限定到当前网络和聊天的协调工具，Codex 等 CLI 工具的令牌和地址经线程的 Shell 环境传入，Cursor 使用当前 attempt 的 MCP bearer。Provider 凭据按官方 CLI 认证途径使用，不进入 Node 工具载荷或共享记录；各 Provider 不承诺相同的系统隔离。
-
-### 使用 Claude Code、pi 或 opencode
-
-三者都像 Codex 一样经 `vibeface tool` 调用协调工具，Bot 和执行任务都能用。Node 在本机运行它们，不安装、不登录。先安装所选程序。Claude Code 直接复用宿主机 `~/.claude` 中的登录、插件、配置与会话；OpenCode 仍使用 Node 私有目录与私有登录，需要登录时按设备 **AI 服务** 提供的命令在这台电脑上操作，再点**检查可用性**。pi 只隔离会话目录，继续读取用户本机认证配置。已有显式认证环境仍按对应 Provider 使用。
-
-| 产品 | 程序 | 登录 | Node 怎么运行 |
-|---|---|---|---|
-| Claude Code | `claude` | 直接复用宿主机 Claude CLI 登录，或使用现有认证环境。未登录时直接执行 `claude auth login` | `claude -p` 进程（顺序 Bot 回合复用常驻暖进程），`bypassPermissions` |
-| pi | npm 包 `@earendil-works/pi-coding-agent` 的 `pi` | pi 里的 `/login`，或所用服务的密钥变量 | Bot 会话复用健康的 `pi --mode rpc --no-extensions` 进程，派发工作每项独立启动进程 |
-| opencode | `opencode` | **AI 服务** 提供带私有 XDG 与 DB 路径的 `opencode --standalone auth login`，或现有认证环境 | 回环地址上的一个 `opencode serve`；Node 建的会话允许全部工具、拒绝提问，规则排在本人配置之后。Bot 的常驻指令写入会话指令条目（`PUT /api/experimental/session/{id}/instructions/entries/vibeface`），新建会话或恢复会话需要重发指令时写入，压缩上下文不丢；opencode 没有该接口（404/405）时回合失败并提示升级。子 Agent 的会话不带这些规则 |
-
-#### opencode 自定义模型服务
-
-不想登录 opencode 账户时，可以在 opencode 的**设置 → 自定义模型服务**里填一个兼容 API 的端点：协议（`openai_compatible`、`anthropic` 或 `openai`）、Base URL、API Token 和至少一个模型名。保存后 Node 在下一轮重启自己的 `opencode serve`，Bot 和执行任务的模型写成 `custom/<模型名>`。Token 只能写入、不回显，存在本机私有 `config.json` 的 opencode Provider 变量里，变量名为 `OPENCODE_ENDPOINT_API_KEY`，不进共享记录或工具载荷。Token 不能含引号、反斜杠、`{`、`}` 或空白；不填 Token 时认证头带固定值 `no-token`，不会回落到本机的 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`，适合本机 Ollama、LM Studio 一类服务。Base URL 不能带账号密码，Base URL 和模型名都不能含 `{`、`}`。配置了自定义模型服务后不再提示 opencode 登录。CLI 用同一个入口：
-
-```bash
-printf '%s' '{"opencode_endpoint":{"protocol":"openai_compatible","base_url":"https://api.example.com/v1","models":["model-a"],"api_key":"<Token>"}}' \
-  | vibeface provider configure opencode -
-```
-
-`opencode_endpoint` 省略 `api_key` 时保留已存的 Token，给 `null` 时删除；整个 `opencode_endpoint` 为 `null` 时删除端点和 Token。
-
-程序先使用保存的路径和 PATH，再查 Node 的 PATH、常见用户目录、Homebrew、npm/Volta/Bun/NVM 安装。npm wrapper 的启动环境会补齐所需 Node；必要时只向登记登录 shell 查询 PATH。自定义安装仍无法发现时，在设置里填程序绝对路径和所需 PATH。
-
-模型留空时用各自的默认模型；opencode 写成 `provider/model`。Codex 和 pi 可在检查状态后提供模型列表，网页和手机保留手填模型。目录未取得或不完整时，不会清空已有配置。登录未确认时显示提醒并允许尝试，只有程序缺失、明确需要登录等已确认的问题才阻止发送。Claude Code 的进度按整条消息更新，活动回复中的补充输入走原生 steer，并区分接纳、归属和结果未知。
-
-`dispatch_work` 的 `thread` 只接受本机任务跑过的 Claude Code、pi 或 opencode 会话；本人自己开的会话不接任务。opencode 会话里还有未结束的工作（在跑、发送结果未知或待确认）时，新工作以 `writer_busy` 被拒，不发送；能确定是哪项工作占用时，错误里点名它。不给 `agent` 时沿用该会话里工作用过的产品。
-
-### 观察本人自己开的会话
-
-本机终端里手工启动的 Coding Agent（Claude Code、Codex、pi、OpenCode 等）统一通过官方 **OSC 7501（Program Status Protocol）** 上报运行状态，不再向各产品的配置目录注入 hook 或扩展插件，卸载或停止使用后不留任何配置残留。
-
-| 方式 | 命令 | 适用场景 |
-|---|---|---|
-| 透明 PTY 观察 | `vibeface watch -- <命令...>` | 任意终端；透传全部终端 I/O，解析子进程发出的 OSC 7501 状态序列并异步上报本机 Node |
-| 终端事件上报 | `vibeface report --state <idle\|working\|blocked\|done\|error\|clear> [...]` | 已原生支持 OSC 7501 的终端（如 Rex、Ghostty 脚本）通过 `--osc`、`--stdin` 或参数非阻塞上报状态 |
-
-OSC 7501 上报只做非阻塞状态观测、摘要更新和分诊通知，不挂起本地终端会话；`blocked` / `done` / `error` 会送入分诊队列并通知归属 Bot 或外部聊天。需要远程审批、问答或续派的任务应交给 Vibeface 托管的 Bot 工作（由结构化协议和 Codex App Server 挂起请求处理）。
-
-### 转发到外部聊天
-
-**设置 → 会话等你时 → 转发到外部聊天**把需要本人决定的提问发给自己的外部聊天，例如 Grok Bot。外部聊天只要能接收 HTTPS POST 即可。
-
-- **地址**：外部聊天接收消息的 HTTPS 地址，由它所在的平台或自建服务提供。
-- **密钥**：自己生成的随机串，至少 16 个字符。外部聊天那边填同一串，用来确认消息来自本人的设备。
-
-Node 把每个事件作为 JSON 正文 POST 到该地址，附带 `X-Vibeface-Event-Id`、`X-Vibeface-Timestamp` 和 `X-Vibeface-Signature: v1=<hex>`。签名是以密钥对 `<timestamp>.<正文>` 计算的 HMAC-SHA256。事件格式见 [聊天里的提问与回答](design/questions-in-chat.md)。**测试**发送一条 `test: true` 的事件。返回 2xx 视为送达；超时、408、429 和 5xx 稍后重试，其他状态或多次失败记为失败。
-
-要让外部聊天代你回答，展开**让外部聊天代你回答**，复制地址并生成授权码。外部聊天发送 `POST <地址>`，带 `Authorization: Bearer <授权码>`，正文为 `{device_id, question_id, choice?, text?}`，`choice` 与 `text` 二选一。授权码只显示一次，只能回答提问，可随时撤销。
+| 操作 | 代理权限与上下文 |
+| --- | --- |
+| 长期 Bot 讨论 | 当前连接的节点提供该 Bot 的资料、记忆、近期对话和已关联结果。使用受限参数启动单次进程，不授予项目执行权限。 |
+| 整理工单草稿 | 明确选择起草时，直接从输入生成草稿，无需调用代理。 |
+| 执行工单 | 指定的电脑验证目录和代理。每张新工单启动独立进程，可操作宿主机，详见[执行权限](privacy-security.md#执行权限与项目目录)。 |
 
 ## 添加自己的设备
 
@@ -171,22 +88,13 @@ Node 把每个事件作为 JSON 正文 POST 到该地址，附带 `X-Vibeface-Ev
 
 App 扫码后先直连票据里发出邀请的 Node 的地址，连不上再经当前配置的 Gateway 按设备编号转发过去，所以只在本机或局域网监听、不在全网的 Node 也能被同一网络里的 App 加入；局域网直连见 [手机 App 局域网直连](#手机-app-局域网直连)。手机浏览器打不开本机或局域网地址；要在外网用手机浏览器加入，见 [从外网访问](#从外网访问)。`localhost` 与 `127.0.0.1` 仅指向各自本机。
 
-添加另一个节点时，不要在新机器的本机网页上建网。先在电脑或服务器上安装 Vibeface，见[安装](install.md)。管理设备的**添加设备**选**节点**，有两种方式：
-
-- 主方式：点**复制链接**，在新机器的本机网页选**加入已有网络**并粘贴。Node 保持运行，网页显示安全码并等待批准。没能加入时，网页用与命令相同的话说明原因和下一步；网络中断后再点**加入**，Node 沿用原请求，不重新创建。
-- 终端方式：点**复制命令**，在新机器的终端执行，Node 运行与否都可以。Node 正在运行时，命令交给它加入，加入后它直接开始同步，不用重启。数据目录为空或不存在时，`join` 先按直接启动的默认配置初始化；要预设执行目录或 relay，可先运行 `vibeface init`。命令的完整写法：
+在另一台电脑上先安装并初始化 Node。加入已有网络时，在管理设备生成邀请，在新电脑的本机网页选择 **加入已有网络**。也可以使用 [CLI 无交互加入](agent-setup.md)，把邀请交给新设备的标准输入。
 
 ```sh
-vibeface join 'vibeface://join/vibeface1…' --name '<设备显示名称>'
+vibeface join --name "工作电脑" --json --no-wait - < "$INVITE"
 ```
 
-链接也可以是单独的 `vibeface1…` 票据。CLI 先拨票据里的直连地址和 home relay，同时在[全网](#全网)表里查目标，表里没有时问邻居，再加上配置的 relay。所以新机器关闭全网、换了网络名，或 bootstrap 节点连不上时，也能连到发出邀请的 Node。票据没有地址、全网里找不到目标、也没有配置 relay 时，`vibeface join` 直接报错。
-
-Node 复用新 Node 已配置的 `network.relays`，并加入票据里和全网表里入口 Node 的 home relay。邀请令牌让入口 Node 自己的私有 relay 认得新 Node：票据里的 relay 没配令牌时带邀请令牌；在全网表里找到入口时，它没配令牌的 home relay 带邀请令牌，这台 relay 是全网里的开放 relay 时不带，其他已配置的 relay 不带；找不到入口时，没配令牌的 `network.relays` 都带邀请令牌。配了令牌的 relay 始终用自己的令牌，开放 relay 不看令牌。使用同一 relay 要求两端都能到达它并具备对应授权。全网表只提供地址提示，不授予私有 relay 使用权。
-
-命令显示 6 位安全码并等待批准；在管理设备上比对安全码一致后点**一致，允许**，命令完成加入。Node 原本没在运行时，再启动它（后台服务用 `vibeface service start`）。`--name` 必须明确指定设备名，不读取系统主机名。设备名和已有设备或进行中的请求重名时，Node 自动加序号，例如“我的电脑 2”，重试同一请求沿用该名称。连接中断或按了 Ctrl-C 时，用同一链接、名称和目录重跑，命令先核对原请求，不重新创建；Node 正在运行时，按 Ctrl-C 不会取消加入，批准后照样完成。链接已用过、过期或被拒绝时，命令说明原因，请在管理设备上重新生成链接。
-
-任何管理设备都能撤销设备，也能在设备详情页把已加入的浏览器或手机设为管理设备或取消，至少保留一台。设为管理设备立即生效；取消要先确认，确认里写出之后还剩几台，只剩 1 台时提醒它丢了或清了数据就只能用恢复文件找回。管理设备不能取消自己的管理权限，所以网络里始终至少有一台。在设备详情页点设备名可以给任何一台自己的设备改名，改名同样由管理设备签名。浏览器或手机在设置里断开时会撤销自己并删除本机设备密钥，之后要用加入链接作为新设备加入；唯一的管理设备不能这样断开，需先把另一台设备设为管理设备。Node 不代替本人签署授权，Agent 不能添加设备、扩大权限或撤销设备。浏览器设备私钥不可导出，清除站点数据后需要重新加入。
+管理设备按请求编号和设备编号找到这次申请，发起短码确认。加入设备提供独立算出的六位安全码，两端一致才批准。签名成员目录生效后，新设备才能同步个人历史。
 
 ## 开放局域网入口
 
@@ -213,7 +121,7 @@ Node 复用新 Node 已配置的 `network.relays`，并加入票据里和全网�
 
 手机 App 和 Node 在同一局域网时，不经网页入口，直接用 iroh QUIC 连这台 Node，再在这条连接上做和网页入口相同的 Noise 握手，由设备密钥证明对方就是要连的 Node。App 每次启动换一个临时的 QUIC 密钥，不用 relay。网页没有这条路径。
 
-- App 在前台时收听 Node 的 mDNS 广播；iOS 每分钟重新解析一次地址，Android 14 及以上跟随地址变化，更早的 Android 等 Node 整点换标签时更新（见 [Node 之间的连接](#node-之间的连接) 的“局域网发现”），用个人网络编号和已知 Node 的设备编号比对标签，认出本人的 Node 和它当前的地址；退到后台就停止。
+- 当前 Node 不会发出 mDNS 广播。首次接入请使用邀请里的地址或指定可信入口，不要依赖局域网自动发现。
 - 重连顺序：当前 Node 的局域网直连、当前网页入口、局域网里看到的其他本人 Node、其他网页入口，最后是“接入地址”（默认官方公共节点，可在设置里改）。局域网直连每次最多等 2 秒，只剩一种可试时等 10 秒。拨号会在 TLS 里明文带上对方的设备编号，所以 App 不盲拨没看到的地址；只有没有任何网页入口可试时，才按上次连上或 Node 签名记录里的地址试一次。
 - 已经经网页入口在线时，一发现当前连着的这台 Node 出现在局域网，就先试连一次。只要 App 在前台、仍经网页入口连接，且还能看到这台 Node，就每分钟再试一次；退出网络或恢复出厂时，试连随即取消。成功后最多等 30 秒让进行中的请求返回，再切到直连；仍有请求未返回、正在做需要确认的操作或试连失败时，保持当前连接。
 - 扫码加入时，App 先直连票据里发出邀请的 Node 的地址（每次最多等 2 秒，不用其中的 relay），连不上再经“接入地址”按设备编号转发。这些地址是邀请方自己给的，所以不受“不盲拨”限制。
@@ -239,7 +147,7 @@ iOS 第一次在局域网里查找或连接电脑时，会询问是否允许 Vib
 - **开放 relay**：`http://node.vibeface.dev:3340`，显式开放，不要求令牌；每个连接每秒最多上行 4 MiB，突发桶约 400 KiB，同时最多 128 个连接，同一来源地址（IPv6 按 /56 计）最多 8 个；整台 relay 的总出口可按需在宿主侧另设限速，部署时单独核对。
 - **浏览器接入**：`https://node.vibeface.dev:4792`，即 `config/public-bootstrap.json` 的 `gateway_url`。`https://app.vibeface.dev` 只提供静态网页，网页里的 `/api/client`、`/api/info` 和 `/api/decision` 直接连这个地址，它的 `allowed_origins` 包含 App 的 origin。这个端口只接受 TLS，证书是 Let's Encrypt 签给这个域名的证书，由宿主续期后写进数据目录，Node 不重启就换用新证书。浏览器直连，限额按 TCP 对端地址计。它把浏览器会话转发给任何设备，同时转发 32 个，另有 192 个排队，同一浏览器地址最多保持 8 个连接，每个会话每秒最多 256 KiB。
 
-`vibeface init` 和首次直接启动在空数据目录里把官方公共节点写成 `network.mesh.bootstrap`。Node 启动后在后台经它加入全网并宣告自己的记录，本机网页、维护接口和局域网发现不等待它。Node 从全网表里选经验证的开放 relay 作为候选，所以直连不通的设备之间也能经公共节点的 relay 连通。浏览器在官方页面按设备编号连接，公共节点在全网表里找到这台 Node，转发 Noise 密文；它能看到浏览器地址、目标设备编号和流量大小，看不到内容。
+默认初始化会在新数据目录中设置官方引导节点。启用发现后，Node 交换签名地址记录。可用 `--no-mesh` 关闭发现，或用 `--mesh-network` 和 `--bootstrap` 指定自己的发现网络。当前版本不会从发现列表中自动选用开放中继。需要指定中继时，在初始化参数中显式添加 `--relay`。
 
 `vibeface status` 的 `Mesh` 一行显示全网是否开启、记录数和邻居数，`vibeface mesh status` 显示详情。入网失败不影响本机使用和局域网内同步，只是外网设备暂时找不到它。
 
@@ -322,7 +230,7 @@ iOS 第一次在局域网里查找或连接电脑时，会询问是否允许 Vib
    vibeface serve
    ```
 
-   Node 经这台公共节点加入全网，从表里取到它宣告的开放 relay 作为候选，不需要令牌。
+   如需使用该节点的开放中继，在初始化时用 `--relay` 指定它的 URL。只填写引导节点不会自动选用中继。
 
 5. 在个人电脑上打开 `http://localhost:4790` 建网。之后**添加设备**生成 `vibeface://join/…` 链接和二维码。手机 App 扫码后确认名字，在个人电脑上核对 6 位安全码并点**一致，允许**。只用手机浏览器时，打开 `https://vb.example.com`，点**扫码加入**扫描**添加设备**里的二维码，或粘贴链接。
 
@@ -349,53 +257,29 @@ iOS 第一次在局域网里查找或连接电脑时，会询问是否允许 Vib
 
 默认启动网页。只运行节点传输、同步、Agent 与本地工具时，执行 `vibeface serve --data-dir /absolute/node-data --no-web`。直接启动同样支持 `vibeface --data-dir /absolute/node-data --no-web`。
 
-`--no-web` 不绑定浏览器公开 listener，不提供网页、浏览器会话或浏览器转发。本地 hook、分诊、日志、SDK 工具和维护接口继续运行。其他设备仍可经个人网络连接这个 Node。关闭后不发布本机网页入口；公共节点和其他成员 Gateway 仍可转发到这个 Node。
+`--no-web` 关闭公开 HTTP 监听、网页和浏览器会话。本机回环地址上的 `/api/client` 仍可接受无浏览器来源的原生客户端 WebSocket 连接，客户端需要照常完成身份认证。本机维护接口继续运行。不要把本机控制端口反代到公网。
 
 后台服务要保持关闭网页时，在 `init` 时传入 `--no-web`，或把 `config.json` 的 `web_enabled` 设为 `false` 后重启。直接启动和 `serve` 的开关只影响本次运行。
 
 ## 命令行管理
 
-网页能做的设置和管理都有对应命令，分两种身份：
+本机操作者通过受操作系统保护的维护接口管理当前节点。已加入的 CLI 客户端使用独立密钥，管理网络还需要管理授权。Agent 可以通过 `vibeface client --json capabilities` 读取可用命令。首次操作见[自动安装与组网](agent-setup.md)。
 
-- **本机操作者**：在这台电脑上、经只有同一用户能访问的维护 socket 调用运行中的 Node，权限同本机网页，不需要网页或 cookie。能改本机设置、Provider、relay，能读数据；不能签成员授权。
-- **管理客户端**（`vibeface client`、`bots` 的写操作）：CLI 自己的设备密钥，像浏览器一样经邀请加入、双方核对短码、由管理设备签发授权，之后签它自己的写操作。Node 从不替任何人签成员授权，所以邀请、批准、撤销和恢复必须走管理客户端。
+| 命令 | 用途 |
+| --- | --- |
+| `init`、`serve`、`status` | 初始化本机身份、保持节点运行、读取状态 |
+| `node settings`、`node configure`、`config set` | 查看节点设置、更改允许的目录或配置 |
+| `provider configure`、`provider probe`、`provider models` | 配置本机 Agent，检查可用性和模型 |
+| `client create-network`、`client identity-plan` | 创建个人网络，处理尚未完成的身份操作 |
+| `client invite`、`client requests`、`client confirm-join`、`client approve` | 创建邀请、匹配申请、确认短码并批准或拒绝 |
+| `join`、`client node-join-status` | 让另一台电脑加入，查询加入进度 |
+| `client enroll`、`client status` | 加入一个独立客户端，检查成员权限 |
+| `bot list/create/get/update/send/decide` | 管理长期 Bot 资料、记忆、对话和工单草稿 |
+| `ticket list/create/get/logs/cancel` | 直接派单、查询结果和日志、取消工单 |
+| `chat` | 发起一次无共享历史的临时对话 |
+| `mcp` | 通过标准输入输出向外部 Agent 提供工具 |
 
-| 命令 | 身份 | 用途 |
-|---|---|---|
-| `call <method> [json]` | 本机操作者 | 直接调用一个客户端方法；需要管理客户端签名的 `invite`、`approve`、`grant`、`revoke`、`veto`、`approve_recovery`、`recover`、`recovery_state`、`join`、`join_withdraw` 和不带 `join_id` 的 `join_status` 被拒绝，`subscribe`、`log`、`local_access`、`node_join` 不经维护 socket 提供 |
-| `config set <key> <value>` | 本机操作者 | 改 `config.json` 一项。值按 JSON 解析，不是 JSON 时当字符串；`null` 恢复默认；全网配置使用 `network.mesh.*`。按加载时的规则校验，不接受 token 和 `provider_env`；值写 `-` 时从标准输入读。Node 运行中时回复带 `restart_required: true`，重启后生效 |
-| `node settings / configure / write-state / confirm-writable / diagnostics / rejoin` | 本机操作者 | 项目目录（`--root`、`--no-roots`）、本机 Bot（`--manager <JSON>`、`--no-manager`）、恢复后确认可写、诊断包、被移出后重新开始 |
-| `provider configure / probe / models / test-codex` | 本机操作者 | 改 Provider（`codex`、`claude`、`opencode`、`cursor`、`pi`）设置、检查就绪、列模型、测 App Server；`configure` 的 JSON 写 `-` 时从标准输入读，带 API key 的 `env` 用这种方式传 |
-| `bots list / memory` | 本机操作者 | 列 Bot、读一条记忆 |
-| `bots create / delete / set-primary / set-project / schedule / remember / forget` | 管理客户端 | 用客户端密钥签名的 Bot 写操作 |
-| `delivery status / list / get / providers` | 本机操作者 | 交付状态、订单和全网里提供交付的 Node |
-| `relay status / volunteer on / off` | 本机操作者 | 见[公共转发](#公共转发) |
-| `triage settings / configure / test-webhook / create-token / revoke-token` | 本机操作者 | 分诊、webhook 和决定 token；token 只显示一次 |
-| `mesh status / records / share / bootstrap add / remove` | 本机操作者 | 见[全网](#全网) |
-| `client create-network / enroll / status / invite / requests / approve / grant / revoke / recovery approve / veto / recover / call` | 管理客户端 | 建网、加入、成员管理、恢复，`call` 以客户端身份调用任意方法 |
-
-管理客户端的密钥默认在 `~/.vibeface-client/client.json`（`--client-dir` 或 `VIBEFACE_CLIENT_DIR`），用口令经 argon2id 和 XChaCha20-Poly1305 封存。口令在终端输入，自动化用 `--passphrase-fd`。客户端经 HTTP Gateway 的 `/api/client` 连接，默认用本机 Node 的 Gateway，`--url` 指定其他 Gateway，所以目标 Node 或中转的 Gateway 必须开着网页。
-
-不开浏览器初始化首台设备：
-
-```sh
-vibeface init --root /absolute/path/to/projects
-vibeface serve
-# 另一个终端
-vibeface client create-network --recovery-file /absolute/path/vibeface-recovery.json --node-name 工作站
-vibeface provider probe codex
-```
-
-`create-network` 用 `init` 留下的一次性本机授权，只能在 Node 所在电脑运行；恢复文件路径必须不存在，口令和恢复包口令都在终端输入。建网应答丢失时，客户端改问 Node 是否已用这次的网络编号建好，是就照常记下，否则报原错误。
-
-让另一台电脑上的 CLI 成为管理客户端：
-
-```sh
-vibeface client invite                             # 已有管理客户端，输出十分钟内有效的一次性链接
-vibeface client enroll - --name 笔记本 < 链接文件   # 新电脑，链接写 - 时从标准输入读；显示短码并等待批准
-vibeface client requests                           # 已有管理客户端
-vibeface client approve <join_id> --code <短码>     # 加 --manage 授予管理权限，--reject 拒绝
-```
+每个命令的参数可通过 `--help` 查询。需要从程序调用时，见[在终端使用 Bot 和工单](cli.md)。
 
 开放本机 relay 给全网：
 
@@ -406,13 +290,13 @@ vibeface relay status
 
 ## Node 之间的连接
 
-Node 之间经 [iroh](https://www.iroh.computer/) QUIC 互连，设备编号就是 iroh 的 `EndpointId`，连接由 QUIC TLS 证明对端身份，再按成员目录授权。非成员的连接被拒绝。不使用 n0 的 DNS 和 pkarr 地址发布。成员 Node 的地址来自个人网络内部交换的签名地址记录；默认开启的[全网](#全网)表另外提供任何 Node 的直连地址和 home relay。同一局域网内的 Node 还经 mDNS 互相找到当前地址，见下文“局域网发现”。
+Node 之间经 [iroh](https://www.iroh.computer/) QUIC 互连，设备编号就是 iroh 的 `EndpointId`，连接由 QUIC TLS 证明对端身份，再按成员目录授权。非成员的连接被拒绝。不使用 n0 的 DNS 和 pkarr 地址发布。成员 Node 的地址来自个人网络内部交换的签名地址记录；默认开启的[全网](#全网)表另外提供任何 Node 的直连地址和 home relay。当前 Node 不广播 mDNS。换网后的连接办法见下文。
 
 每台 Node 定期为自己签一条地址记录，内容是 iroh 地址（relay URL 和直连 IP）、网页入口 `gateway_url`，以及它自己运行的 relay。成员只把对方自己运行的 relay 加为候选。同步时双方交换记录，地址变化后几秒内传到其他成员。浏览器从当前入口读取这些记录，自己验签后作为可切换的访问地址，见下文“多个访问地址”。
 
-**局域网发现**。路由器给 Node 换了 IP 后，其他 Node 手里的地址记录要等下一次同步才更新，没有 relay 时双方可能再也连不上。所以成员 Node 在局域网用 mDNS 广播 `_vibeface._udp` 服务，同时收听其他 Node 的广播。广播的实例名、主机名和 TXT 记录 `t` 都是同一个标签，由个人网络编号、设备编号和当前小时算出，每小时更换，不含设备名称、设备编号或网络编号。成员 Node 用自己的成员目录比对标签，前后一小时的标签也算数，以容忍时钟误差。比对上的广播地址只作为拨号提示，和地址簿里的地址一起交给 iroh，并让这台 Node 立即和对方同步一次，同一 Node 10 秒内最多触发一次。对端身份仍由 QUIC TLS 证明。旁人可以重放标签，所以提示只收私网地址，同一 Node 只用最新一条广播的最多 4 个地址，广播表满时先删不属于成员的，再删最早收到的。只广播 iroh 在同一端口上监听的地址族。本机网卡地址变化后几秒内重新广播，Node 正常退出时发出 mDNS 告别；对方发出告别或约两分钟不再应答后，提示随即删除。
+**地址变更**。当前 Node 不启动独立的局域网广播。换网后若设备不再直连，可重新分享可达的节点地址、更新引导节点，或为两端配置可用中继。详见[自动安装与组网](agent-setup.md)。
 
-把 `bind` 设为具体地址（例如 `127.0.0.1`）的 Node 不启用局域网发现，尚未加入或已被移出个人网络的 Node 不广播。mDNS 无法启动时只记一条警告，Node 照常用其他地址连接。防火墙需放行局域网内 UDP 5353 端口的组播（IPv4 `224.0.0.251`、IPv6 `ff02::fb`）和 iroh 的 UDP 端口。
+将 `network.bind` 设为具体地址时，Node 只绑定该地址。使用回环地址的设备只能接受本机直连。
 
 两台 Node 不能直连时经 relay 转发。relay 只转发 QUIC 密文；默认只接纳本 Node、当前成员 Node 和持有本 Node 所发邀请的加入者，设了 `relay_operator_token` 时另外接纳持该令牌的设备，`relay_open` 时接纳任何设备，见 [私有 relay](#私有-relay)。不使用 n0 公共 relay。网络设置在 `init` 或首次直接启动时写入 `config.json`，之后用 `vibeface config set` 修改，重启生效；`vibeface mesh bootstrap` 和网页的**公共转发**不用重启：
 
@@ -451,7 +335,7 @@ vibeface join '<管理设备给出的加入链接>' --name '<设备显示名称>
 
 公网 Node 也是普通成员，可同时运行调度或执行。relay 不读取会话内容，也不给其他设备增加任何权限。不想让公网机器保存个人网络数据时，改用 [自建公共节点](#从外网访问)。
 
-历史按每台设备一条签名日志同步：双方交换版本向量，只拉对方缺的区间，入库前逐条验签并去重，中断后从已入库的位置续拉。对端重启后，它发来的同步请求带新的启动编号，本机随即关闭旧连接并重新同步，不等 QUIC 空闲超时。同步只写入历史和投影，不会重新执行历史中的操作；调度和执行只发生在被指定的 Node 上，见[事件 DAG 协议](node-protocol.md#事件-dag)。
+授权节点通过签名的线性历史同步 Bot 和工单。每个作者有独立的序号和前一条记录的摘要。接收方校验签名与成员身份，只补齐缺少的记录，详见[共享历史](history-sync.md)。
 
 网页按 1 MiB 分块把附件上传到当前入口 Node，入口重启后从已落盘的位置继续，消息只引用附件的 hash 和大小。附件下载的已收部分保存在本机私有暂存文件。断线或重启后，Node 重新核验授权并从已保存的位置继续；只有最终大小和 hash 校验通过的完整附件才能使用。暂存最多占用 256 MiB、64 个对象。连接恢复只继续传输，不重发业务操作。
 
@@ -511,7 +395,7 @@ vibeface://node/<issuer>?addr=84.54.3.78:4792&relay=http://node.vibeface.dev:334
 
 表保存在数据目录的 `mesh.sqlite3`。重启后先用旧表里的 Node 入网，bootstrap 节点不可达也能回到全网。任何在表里的 Node 都能当入网起点，官方公共节点只是默认值。
 
-- `--no-mesh`：不加入全网，只用个人网络内的地址、局域网发现和配置的 relay。
+- `--no-mesh`：不加入全网，只用个人网络内交换的地址、邀请中的地址和配置的 relay。
 - `--bootstrap <LINK>`（可重复）：换成你认识的第一台 Node，取它的节点链接。任何 UDP 端口或 relay 能从这里访问的 Node 都可以。
 - `--mesh-network <NAME>`：加入另一张独立的表，不带默认 bootstrap 节点，一般同时给 `--bootstrap`。
 
@@ -523,15 +407,15 @@ vibeface mesh bootstrap add 'vibeface://node/<设备编号>?addr=<主机>:<UDP �
 vibeface mesh bootstrap remove <设备编号>
 ```
 
-两种 `vibeface://` 链接用途不同：节点链接 `vibeface://node/<设备编号>?addr=<主机>:<UDP 端口>&relay=<URL>` 说明一台 Node 是谁、在哪里，最多 4 个 `addr`、1 个 `relay`，公开无妨，用作 bootstrap；加入链接 `vibeface://join/vibeface1…` 加入个人网络，含一次性 secret，只交给自己的设备。`vibeface mesh share` 打印运行中的 Node 的节点链接，网页设备页「公共转发」旁的「节点链接」显示同一条并可复制。格式见[两种链接](design/mesh.md#两种链接)。
+两种 `vibeface://` 链接用途不同：节点链接 `vibeface://node/<设备编号>?addr=<主机>:<UDP 端口>&relay=<URL>` 说明一台 Node 是谁、在哪里，最多 4 个 `addr`、1 个 `relay`，可能含内网地址，应只交给可信设备，用作 bootstrap；加入链接 `vibeface://join/vibeface1…` 加入个人网络，含一次性 secret，只交给自己的设备。`vibeface mesh share` 打印运行中的 Node 的节点链接，网页设备页「公共转发」旁的「节点链接」显示同一条并可复制。格式见[两种链接](design/mesh.md#两种链接)。
 
 `mesh bootstrap add|remove` 写入 `config.json` 的 `network.mesh.bootstrap`，Node 运行时立即改用新列表。开关全网或换网络名时，用 `vibeface config set network.mesh.enabled false` 或 `vibeface config set network.mesh.network <名称>` 后重启 Node，不要重新运行 `init`，也不需要重新创建个人网络。
 
-Node 从整张表里抽取开放 relay 并行验证，先按历史通过次数、再按延迟取最好的 8 台加入候选，同一网段（IPv4 /24、IPv6 /48）只取 1 台，iroh 从中选 home relay。配置的 relay、本个人网络成员的 relay、bootstrap 节点的 relay 和自己的 relay 始终保留。私网和回环地址上的 relay 与网关默认不用，`network.mesh.allow_private` 打开后才用，供局域网和测试使用。
+当前 Node 不会从全网表自动采用开放中继。需要固定候选地址时用 `--relay` 显式配置。可通过 `mesh status --json` 的 `home_relays[].connected` 查看是否连通。
 
 网卡上看不到公网地址的 Node（如云主机上的容器）用 `vibeface config set network.mesh.advertise '["<公网 IP>:<UDP 端口>"]'` 宣告它，最多 8 条，排在全网记录和节点链接的最前面，重启后生效。见[两种链接](design/mesh.md#两种链接)。
 
-全网不保证所有 NAT 类型都能直连。对称 NAT、UDP 被封锁或双方没有可用直连路径时，业务流量经 relay 转发，Node 自动选择。
+设备是否直连取决于网络环境。两端无法直连时，需确认有可用的中继或 Gateway，单凭设备出现在发现列表里无法判断是否连通。
 
 ### 公共转发
 
@@ -551,64 +435,15 @@ Node 从整张表里抽取开放 relay 并行验证，先按历史通过次数�
 
 ## 创建机器人并处理结果
 
-连接自己的设备后，创建一个有名称的机器人，按需填写职责和项目。进入机器人即可直接聊天，每个机器人保留自己的长期历史。创建机器人只保存定义，不启动模型；首次发消息时，程序选择已授权且可用的聊天 Agent。
+在 **Bot 对话** 中新建 Bot，填写项目、职责和长期记忆，选择当前连接节点已启用的 Agent。普通聊天只生成回复或工单草稿。显式选择 **生成工单草稿** 时无需调用模型。
 
-机器人定义、聊天历史和本机 SDK 会话分开保存。机器人项目配置只是执行偏好，不授予目录或设备权限；执行时仍检查 Node 真实授权。多个机器人可以使用同一 Node 的 SDK 配置，但不共用聊天历史或本机 SDK 缓存。设备、连接和恢复在设置中。
-
-普通查询可以直接回答，本机工作使用 SDK 的宿主工具，远端工作通过 Agent 任务消息委派。日常操作不需要创建任务单、打开执行会话或选择调度器。进展、补充输入和结果都回到原机器人的聊天。
-
-会话的调度设备由本人在建会话时签名指定，每次更换都写一条带本人签名、epoch 加一的负责人记录（`set_owner`）。调度设备离线而当前连接的设备能运行管理 Agent 时，聊天里出现“X 离线，对话在等它”，点**换到 Y**（Y 是当前设备的名称）即可换过来，排队的消息在新设备上继续回复。新调度设备只按共享记录和上下文检查点重建上下文，不重放已经执行的工作。旧调度设备看到更换后会停下正在进行的回复，并拒绝它之后的工具调用。每个定时时刻由当时的调度设备在共享记录里领取，本机已有有效领取记录的时刻不再排队；错过太久而跳过的时刻也会领取。每个定时任务只看最新到期的时刻：同一时刻只领一次；上一次运行还在排队时不领新时刻，错过的中间时刻并入最新到期的那个；晚于 10 分钟的时刻只记领取并跳过；会话队列满 256 项时也不领。上一次运行已经开始则不等待，所以 Parallel 的 Provider 在 `machine_slots` 允许时，同一定时任务的不同时刻可以重叠运行；Serial 的 Provider 仍串行。新设备不领取早于或等于换负责人记录时间的时刻，并等待 5 分钟接管宽限期，让旧设备同步领取记录。schedule 定义、启停和接管时间使用事件首次在本机落库的 `seen_at_ms`，不受写入方时钟偏差影响。旧设备断网超过宽限期且尚未得知负责人变更时，新旧设备仍可能执行同一时刻。详见 [Schedule](design/agent-capabilities.md#1-schedule)。
-
-发送后先看状态。`pending_delivery` 表示入口已保存消息，正在投递给原调度设备；只有目标持久入队后才是 `queued`。排队不表示模型已开始，`running` 才表示已跨过 SDK 启动边界。目标离线、能力不满足或回执丢失时，保留原目标与消息身份核对，不自动改派另一台设备。请求没能发出去的投递最多保留 7 天，之后停止投递，本机把它记为已取消（“一直没能送到负责这个对话的设备，已停止投递”），需要时重新发送；目标可能已经收到的投递不受这个期限影响，继续按原身份核对。
-
-管理 Agent 忙时，追加消息进入持久队列。尚未开始的本人消息优先于工作结果等后续轮次，同一 Bot 的主聊天一次只运行一个管理轮。独立 Agent task 各有本机 session 和 Memory staging writer，定时 routine 每次使用独立临时 session，不复用主聊天的 token、Context 或原生历史。管理轮派发工作后即结束，不等待工作；工作结束时它的结果作为新的一轮入队，Agent 汇报并可继续派发。关闭网页不会停止 Node 上的工作，但执行设备关机、休眠或断网会影响推进。
-
-`vibeface tool` 供正在运行的 Bot 轮次调用。Node 为该轮注入工具地址和短期令牌。普通终端不会继承这份令牌。Pi 常驻会话通过 Node 私有的 `VIBEFACE_TOOL_TOKEN_FILE` 动态读取当前回合令牌，常驻会话结束或 Node 停止后删除令牌文件。不要从其他会话读取或复制令牌，也不要把已登录网页的凭据用于工具入口。
-
-要交办新工作，请用已加入个人网络、持有成员签名身份的浏览器打开 Bot 聊天，发送包含目标、项目目录和范围的新任务，让 Bot 在新一轮调用 `dispatch_work`。浏览器尚未加入时，先按[添加自己的设备](#添加自己的设备)完成客户端加入和批准。普通终端可读取状态、配置本机，例如 `vibeface node settings`、`vibeface node configure`；本机操作者权限和本机管理 cookie 都不能代替成员签名派发。
-
-需要停止时，区分以下动作：
-
-- **停止当前回复**只请求取消当前管理轮，并撤销该轮的 Node 工具权限。已输出的部分回复保留为一条标记“已停止”的回答。取消待确认时不能当作已经停止，也不停止已派发的工作。
-- **停止工作**作用于选中的工作，中断它的原生 turn，并一并停止它委派出的工作。任何入口都能停止其他设备上的工作。停止请求先存在本机再发送，直到工作结束都不会放弃：目标离线时入口以 3 秒起、最长 1 分钟的间隔持续投递，设备上线后照样收到并停下；执行设备在 `turn/interrupt` 失败或重启后先读回合再重发，回合已结束就不再中断。页面显示“停止中”，30 秒仍未确认显示“还在尝试停止”。执行器接受中断后 30 秒回合仍未结束时再读一次：仍在运行就再发，读不到则进入待核对。
-
-Codex、Claude Code、pi 和 OpenCode 的活动输入走各自原生补充路径。每条输入区分设备保存、执行设备接纳、服务接受、实际回合归属和结果未知，不能仅凭提交成功显示 Bot 已读。完整附件按同目标顺序交付。当前 Cursor ACP 适配器未提供原生 steer，活动补充仍有缺口。Codex 线程创建时把本轮工具令牌和本机工具地址写进 Shell 环境，续接同一线程沿用该令牌；每次使用仍核验当前 attempt 和权限围栏。Node 重启沿用上次的工具端口，端口变化时 Codex 开新线程；Claude Code、OpenCode 和 Cursor 每轮重新拿到工具地址；Pi 常驻 Bot 会话固定 Node 私有工具文件路径，每轮刷新文件内容，原会话继续使用。Codex 以 App Server 回合结束确认停止。Claude Code、pi 和 OpenCode 以 Provider 终态或受管进程退出确认，Cursor 须 Provider 终态。停止得到确认时保留 native session，下一轮接着用；无法确认时进入待确认并保留部分回复，native session 作废，下一轮重建。停止回复与停止已派发工作分别操作。
-
-Agent 通过 Node 的 `dispatch_work` 工具派发工作，例如 `vibeface tool dispatch_work --json '{"title":"跑测试","prompt":"...","cwd":"...","call_ref":"REF","target_node":"<设备编号>"}'`。`title` 是给本人看的几个字，任务卡片以它为名，`prompt` 放在详细信息里。省略 `target_node` 时派发到本机，由 `agent` 指定的产品执行。即使启用了多个执行产品，也可省略 `agent`：新工作优先使用当前 Bot 的产品，未启用该产品执行时选第一个已启用的产品；带 `thread` 或 `continues` 时沿用原工作的产品。Codex 工作由 CLI 先向 Node 登记，再直接连本机 App Server 开线程、以完全访问（`approvalPolicy=never`、`danger-full-access`）发一个 turn，Node 记录并观察它。`target_node` 是另一台设备时，任务交给那台设备的协调 Agent，作为它的一轮执行，由它在本机派发，不能再向其他设备派发；远端任务由目标 Bot 选择并冻结模型。`continues` 填原工作编号时，在原工作的 thread 上继续；`thread` 填本机已有线程时，消息进入该线程，与 `continues` 互斥。目标 Node 核对派发方仍是成员且处于进行中的调度轮次，并要求 `cwd` 位于目标自己 `config.json` 的 `roots` 内，不满足时拒绝，页面显示“未接收”。同一轮用同一 `call_ref` 重试得到同一工作，不会启动第二个 turn；结果不明时用 `call_lookup` 查询。另一台设备 30 分钟还没接收任务时，Node 给派发的 Bot 写一条一次性提醒，由它告诉本人任务还没送到；派发仍显示“等设备接收”并继续投递，不重发，也不改变状态。工作结果无法确认满 5 分钟仍没有结清时，同样提醒一次，说明它在等本人确认；本人确认后 Bot 照常收到结果。
-
-协调 Agent 的 Shell 完全访问本机，可以改文件、跑 git 和 gh。它用 `vibeface codex call <method> [json]` 调用 App Server 的读取和线程管理方法，开始、引导或停止回合的方法（`turn/start`、`turn/steer`、`turn/interrupt`、`thread/start`、`thread/fork`、`thread/compact/start`、`thread/shellCommand`、`thread/revert`、`thread/inject_items`、`review/start`）一律拒绝，改用 `dispatch_work`、`codex send` 和 `interrupt_work`，让每个回合都是 Node 登记过的工作；`vibeface codex send <thread> <text> --id <id>` 给已有会话插话（回合进行中时 steer，否则开新回合）。向本人已有会话发送时，见 [Codex App Server 配置](node-protocol.md#codex-app-server-配置)。这条消息是本轮的一项工作，与 `dispatch_work` 相同：发送前向 Node 登记，`--id` 即 `call_ref`，Node 观察它所在的回合，结束后结果作为 `work_result` 轮回到 Bot；同一轮同一 `--id` 再次执行只回读、绝不重发，换了内容或会话则拒绝。Node 发送前读取并规范化线程的真实目录，核对它位于本机 `roots` 内。给出 `cwd` 时还须与真实目录一致。它只能在 Bot 的一轮里运行，因为它要用这一轮的工具令牌；Cursor 的 Shell 没有这个令牌，Cursor 回合用带 `thread` 的 `dispatch_work` 工具做同样的事。`vibeface codex watch <thread>` 查看事件，`vibeface log <level> <message> --conversation <id>` 把它遇到的问题写进 Node 日志（经本机监听器的 `/api/log`，边界与 `/api/observations/status`、`/api/triage` 相同：回环来源、无 `Origin`、无转发头，并带数据目录 `local-access.json` 里的所有者 bearer，命令按该文件记录的 origin 发请求；同一 OS 账户的完整 Shell 本就能读这个文件，所以这不是进程沙箱隔离）。
-
-Codex 默认 bypass，正常不会发起请求。仍发起的请求（审批、提问、登录等）由 Node 挂起并立即唤醒协调 Agent：它用 `vibeface requests` 查看，`vibeface respond <request_id> '<result-json>'` 回答，同一请求只回答一次。需要本人拍板时，它用 `vibeface triage raise --event-id <ID> --request-id <请求> --question <问题>` 在拥有该会话的 Bot 聊天里提问，按项目设置也经 webhook 转发 Grok Bot。挂起的审批只用 Node 给出的“允许本次”（原请求支持时）和“拒绝”，`--choice` 不用于挂起的审批；不带 `--request-id` 的普通提问必须给 2 到 3 个互不相同的选项。提问挂住请求直到有回答。本人答案沿独立私有控制队列回到原执行设备，不等待被挂起 Task 的 scheduler 槽位。基础审批只按原请求动作递交，文字题由捕获配置的新协调会话按原题型整理。普通问题仍在原 Task 或 Main 排后续轮，未知结果只查询。没有协调 Agent，或它 120 秒内既没回答也没提问时，Node 按方法拒绝并记录。没有协调 Agent 时分诊事件直接丢弃。协调 Agent 每次启动分诊都预占一次额度，上限同为 `daily_decision_limit`，但与 Bot 的自动轮次分开记账，不占它们的额度。本人显式回答原请求的私有回答控制不受预算暂停影响，仍计入分诊次数。额度用完时保留未审阅事件，尚未得到本人答案的挂起请求仍按原期限兜底；额度恢复后只重新审阅事件，不重放原工具或已执行的工作。只有当前进程确认模型未启动时才退还原日额度；启动后失败、结果未知或 Node 重启时不退款，也不自动重跑该批事件。设置和诊断包显示已用额度、上限、下次尝试时间，以及待审阅、处理中和结果未知的事件数。协调 Agent 能看到拥有该会话的 Bot 的说明开头和最新记忆，各有长度上限。不是 Bot 发起的交互会话由运行它的设备归给主 Bot；Bot 每轮能看到名下的会话，自己判断后用 `hand_over_session` 转给其他 Bot 或不再关注；`codex exec`、子代理等后台会话不处理，见 [聊天里的提问与回答](design/questions-in-chat.md)。
-
-在设备设置中开启 Codex Bot 或任务执行，并检查程序路径。也可以让 Bot 用 `propose_provider_config` 提议 App Server socket、会话扫描目录或可用文件夹（`roots`），再在聊天中批准。首次开启 Codex Bot 时，设备设置同时开启任务执行，并可添加家目录下建议的项目文件夹（`node_settings.suggested_roots`）。验证时查看聊天中工作的实际状态。配置字段和默认行为见 [Codex App Server 配置](node-protocol.md#codex-app-server-配置)。
-
-App Server 重启或重连后，Node 只读复查未结束的工作，不重发旧指令。读不到原 turn 的工作标为“待核对”，由本人附证据结清。目标设备在线但已没有原工作记录时也一样：缺少记录不等于没执行，Node 不重新派发，只接受本人签名的一次结清。
-
-普通执行的终态结果自动送回原聊天，协调 Agent 以完整权限汇报，可以继续派发工作。
-
-普通进度和通知不调用管理模型。`daily_decision_limit` 只限制当前 Node、当前个人网络在 UTC 当天非本人触发的管理调用，本人主动聊天不消耗这个额度。协调 Agent 的分诊唤醒按同一上限另行计数。失败的调用也可能消耗已预留次数。各 Node 分别记账，不构成全网 token 或费用硬上限。额度耗尽时，原始结果和通知仍保留；要用这份额度的回合（工作结果汇报、Bot 间消息、定时任务和 Agent task）留在队列里，显示“等待每日自动回合额度恢复”（`budget_exhausted`），UTC 次日额度恢复后继续，不记为失败，也不挡住本人的消息。
-
-Codex 结束一轮不等于交付目标已经达成，由本人核对产物后确认。停止回复不会自动停止已经运行的进程，仍需核对后台工作的实际状态。
-
-未读提醒保留原 Bot Main、Task 或频道目标。无法确定来源时保留未知，不默认跳回主聊天。普通通知不消耗模型调用；浏览器提醒取决于浏览器支持与设置中的通知权限。关闭网页后没有独立的手机推送服务。
-
-从另一台入口打开原会话，可只读观察原管理节点和执行节点的临时进度。重连后读取持久状态，缺失的临时文字不会触发重做。缓存状态会标明新鲜度，离线时不能据此确认远端仍在运行。长文本结果可在聊天中展开或下载；尚未同步的附件需等待原副本可达，只有哈希不能补回正文。
+核实草稿中的目标电脑、任务、代理和目录后再派发。也可以在 **工单** 中直接创建。执行节点会检查允许的根目录和已启用的 Agent。执行过程日志留在该节点，结果同步到个人网络。关联 Bot 的工单还会出现在原对话中，可继续追问。见[对话中的工单](chat-tasks.md)。
 
 ## 待核对
 
-网络断开或进程中断后，工作可能已经执行，但回执未保存。Node 不自动重新调用 SDK 或向其他设备重复派发，而是把无法确认的工作列入聊天中的同一个待核对列表。
+网络中断后，先读取原记录。同步、刷新和重启只恢复状态，不启动新任务。工单草稿的决定由生成它的节点记录。该节点暂时离线时，可从其他已同步的节点继续对话，待原节点可达后再处理草稿。
 
-管理 SDK 已返回明确结果时，Node 先将最终结果保存到本机。历史依赖暂未补齐或最终事件暂时写入失败时，只补发最终记录，不重新调用 SDK。
-
-管理轮重启或 SDK 进程退出无法确认时，原轮进入终态 `interrupted`，不重跑原触发，也不冻结会话。协调 Agent 可以完全访问宿主机；Codex 使用 `danger-full-access`，Claude Code 使用 `bypassPermissions`。封存 Node 工具权限不能证明未确认退出的进程已停止，也不能收回宿主工具权限。原生工作经 `dispatch_work` 登记后单独观察。因此仍登记一条管理进程待核对，关联它的进程组、原生 turn 和 Agent 任务。原生 turn 结果未知时登记原生待核对。同一工作只显示一条待核对：另一台设备代为执行的任务结果未知时，只显示该工作的一条，结清它时一并结清那一轮管理进程。详细边界见 [执行权限与项目目录](privacy-security.md#执行权限与项目目录)。
-
-每条待核对记录有三个选择：「不确定，再查一次」只读查询原设备，管理进程项只确认进程组是否已退出，原生项补查原 turn；「做完了」和「没做完」由本人检查实际进程、项目产物和外部副作用后提交，备注可选。工作的选择带本人签名，成为该工作的结果，其他入口看到同一结果。原 turn 的结果可读时直接显示。进程运行期间对本机服务的副作用只能由本人确认。模型不能结清待核对，确认也不重放原任务。失联不能证明远端进程已停止。
-
-A 已派发 B 后掉线时，从 C 打开原业务会话，等待 DAG 补齐，再核对 B 的实际执行状态。缺失历史、App Server 不可达和结果未知分别显示，不能通过创建同名新任务代替恢复。
-
-本机 scheduler 按 Provider descriptor 检查实际 Bot/provider instance 的并发能力。Serial instance 的回合互斥，其他 Bot 可并行；Parallel instance 可同时运行主聊天和独立 task。`config.json` 的 `scheduling.machine_slots` 默认 4，限制本机所有 Bot 协调回合；`scheduling.task_limit` 默认 2，限制单个 Bot 的并行 Agent task。两者不限制独立编码工作的执行器。结果未知的回合继续占用它原来的那一个 slot，先核对再释放。排队状态按真实 gate 显示当前回合、steer 核对、Provider 串行、task 上限、机器 slot、待核对、启动重试或每日额度用完。本人消息、回答和业务 Task 优先于后台触发；同一类里，最早受理的任务仍在排队的会话先开始，会话内按 sequence；受阻 task 不挡住可运行的本人消息。全机共用一个顺序，因为机器 slot 和 task 上限由所有会话共享。领取前的准备失败不会让任务一直占住队首：等待无法恢复的情况（任务受理时的 AI 服务已不是本机 Bot、任务记录已不在、任务目录已失效或被收回）直接以未开始的失败结束，并写出失败回复；其他准备失败从 10 秒起翻倍退避，最长 5 分钟，退避期间该会话显示 `start_retry`，其他会话照常领取，连续 6 次失败后同样以失败结束。任务受理的 AI 服务换掉后，该任务会话里仍在排队的回答和后续触发一并以失败结束，不再因任务已结束而保留。业务 Task Assignment 在本机核验已声明资源目录冲突，同目录写任务需要等待。`dispatch_work` 派出的新工作也一样：目录正被另一项工作、Assignment 或其他 Bot 的回合使用时，它保持已接收并显示“等待正在使用的工作目录释放”，占用方结束后按等待先后自动启动，等待中可以随时停止；发进已有会话的工作（`thread`）不排队，仍被拒绝。该约束不构成跨设备全局文件锁。要让多项工作同时修改同一个 git 项目，给 `dispatch_work` 加 `isolation: "worktree"`：Node 在数据目录的 `works/<work_id>/` 下从项目当前 HEAD 新建分支 `vibeface/<work_id>` 和独立 worktree，工作在其中运行，不与其他工作抢目录。Node 不合并也不删除它，工作结果里带 worktree 路径和分支，由 Bot 审阅后合并或丢弃；未提交的改动不会进入新 worktree。非 git 项目仍用独立根目录隔离。
-
-浏览器在 IndexedDB 中逐条保存输入、附件和设备签名。入口确认保存后由入口继续投递，客户端回读原消息的逐阶段状态；历史确认接纳后才清理普通本地记录。拒绝和未知项保留原身份，查询结果未知不重发。只有明确未开始且 Node 允许重试的失败输入，才显示“重试原输入”，用新的签名 Release 继续原任务。取消的输入不能复活。详细回执与幂等边界见 [可靠调度回执](node-protocol.md#可靠调度回执)。
+已确认的草稿如果还没收到执行设备的回执，选择 **检查并继续派发** 会先查询原设备，只有收到明确的未接收结果才用原编号补发。已结束的工单可以显式创建新的执行。命令行处理方式见[结果未知时](cli.md#结果未知时)。
 
 ## 作为后台应用运行
 
@@ -691,10 +526,6 @@ macOS 更新器在首次执行候选 CLI 和 Core 前，分别核对 Developer I
 
 恢复身份不会自动找回聊天正文、工程文件或 Codex 会话的隐藏状态。业务历史仍需可达的授权副本或独立数据备份，详见 [同步与备份](history-sync.md#同步与备份各自负责什么)。缺少材料时明确停止，不创建看似相同的新身份替代原网络。
 
-从备份、快照或旧磁盘恢复的 Node 启动后先与其他成员 Node 对齐，每台其他 Node 都确认它没有漏掉以前写过的内容才开始写入；还没确认的 Node 都连不上时保持只读，由本人在网页上确认“不是从备份恢复的”后才写。同一数据目录的两份副本都写了内容时，两份都停止写入，分叉后的内容在移除这台设备前都不计入；移除时保留当前连接的电脑上的那份，再用新数据目录重新加入。处理方法见 [排障](troubleshooting.md#写入状态)。
+备份时单独保管每台设备的私钥与数据目录。不要同时运行同一身份的两份副本。恢复后先确认设备身份、成员目录和共享记录完整，再继续操作。
 
-在**我的设备**中移除丢失设备。收到签名撤销记录的端点拒绝后续操作，已建立会话也重新验权。离线分区收到记录前不能立即生效，撤销不能抹除对方已经读过的数据，也不强制停止已运行的外部进程；移除前的确认会说明“它已经拿到的内容删不掉”。被移除设备上还没有结果的工作由会话的调度设备记为待确认（“设备已移除，结果无法确认。”），由你确认做完没有，不会一直挂起，也不会当作没执行；还在等它接收的派发显示“结果未知”，Bot 会收到一次通知。
-
-停掉 Node 后备份完整数据目录，保留 SQLite 数据库及未合并的 WAL。模型 key、本机私钥、原生会话正文和本地私有存储留在本机，不进入共享 DAG。任务的安全 thread/turn 标识可随工作记录共享，用于结果查询。完整目录备份含敏感信息，按本机凭证保管。不要复制运行中的 SQLite 文件来实现节点同步。
-
-存储使用 `rusqlite`，没有 ORM。设备授权、配对回执和业务记录共用单一 `node.sqlite3` 及同一个 Store 事务。Atlas HCL 为 `apps/core/schema.hcl`，唯一 initial SQL 和校验清单位于 `apps/core/migrations/`。数据格式为 epoch 1，数据库 `user_version` 为 1，直接初始化最终结构，不提供库迁移。不同 epoch 的程序和数据目录不能混用。Core 同时校验所需表和列；即使同为 epoch 1，缺少当前字段的旧库也会被拒绝，不自动补列或清空目录。每条事件的本机因果索引区分实际日志分叉，不以同作者的最大序号代替已知事件。该索引不进入签名事件或同步协议，投影重建也不重放执行。交付账本 `delivery/service.sqlite3` 也仅接受 `user_version=1`，只在空库中创建 `apps/core/src/delivery/schema.sql` 的最终结构。监控历史正文、附件和服务日志的磁盘占用。
+业务历史和成员信息使用 `node.sqlite3`。每台节点独立签署按序号连接的记录，包含 Bot 资料和记忆、对话、草稿决定以及工单的创建和结果。日志文件只保存在执行设备。仓库中的 `apps/core/schema.hcl` 和 `apps/core/migrations/1_initial.sql` 描述当前结构。首个正式版前不提供旧格式的自动迁移。详见[安装包和数据格式](install.md#先核对安装包版本)。
