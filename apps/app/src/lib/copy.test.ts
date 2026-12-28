@@ -21,7 +21,6 @@ const retired: Record<string, string> = {
 }
 const foldedCopyProperties: Record<string, Set<string>> = {
   "delivery/model.ts": new Set(["intent", "paidAcceptance", "charityReceipt", "sha256", "priorityFeeNote", "freeOrder", "windowLine"]),
-  "workspace/labels.ts": new Set(["noSyncConflicts"]),
   "workspace/node-diagnostics.ts": new Set(["viaRelay", "hopRelay"]),
 }
 const foldedCopyMembers = new Set([
@@ -32,7 +31,6 @@ const foldedCopyMembers = new Set([
   "transferCopy.priorityFeeNote",
   "transferCopy.freeOrder",
   "transferCopy.windowLine",
-  "memoryControlCopy.noSyncConflicts",
   "nodeConnectionCopy.viaRelay",
   "nodeConnectionCopy.hopRelay",
 ])

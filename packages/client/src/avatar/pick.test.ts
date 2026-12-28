@@ -26,7 +26,8 @@ test('pure avatar, settings, model and timeline imports work while React resolut
     assert.equal(pick.avatarWords({ outline: 'round', eyes: 'dot', hue: 255 }), '圆、圆点眼、蓝色')
     assert.equal(pick.avatarWrite({ avatar: null, avatar_version: null }, null, { outline: 'cloud', eyes: 'wide', hue: 285 }), 'unsent')
     assert.equal('useAvatarPick' in pick, false)
-    assert.equal(settings.overwriteCopy.line({ change_id: 'change', by: 'phone', field: 'avatar', value: null }, 'Bot', '手机'), '手机 把 Bot 的长相改成了默认长相')
+    assert.equal(settings.botCopy.notFound, '找不到这个 Bot')
+    assert.equal(settings.scheduleTrigger('schedule:r-1:1'), 'r-1')
     assert.deepEqual(model.parseNodes({ nodes: [] }), [])
     assert.deepEqual(timeline.byRank([{ rank: 'b' }, { rank: 'a' }]), [{ rank: 'a' }, { rank: 'b' }])
   `, ...['./pick.ts', '../workspace/bot-settings.ts', '../workspace/model.ts', '../chat/timeline.ts'].map(path => new URL(path, import.meta.url).href)], {

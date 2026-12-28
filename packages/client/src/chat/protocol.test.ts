@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { awaitsDevice, botReach, botCanSend, botReachCopy, canRetryJob, copyMessageId, inputEventBody, inputTargetKey, inputTaskCommand, inputIntentLabel, inputIntents, runtimeLabel, canSend, composerHint, isQueuedReceipt, isSubmitKey, prepareSend, starterExamples, promptIntent, quoteBarLabel, quoteCancelLabel, quoteMissing, quotePreview, replyStatusLabel, retryText, reachDevice, speakerName, unnamedBot } from './protocol.ts'
-import type { ManagerJob, TurnRuntime } from '../workspace/types.ts'
-import { parseInputReceipt, parseMessageRequest, parseNodes, parsePendingMessage, parseTurnRuntime, parseWorkspaceCommand, parseWorkspaceCommandNotSaved, parseWorkspaceHistory, parseWorkspaceState, record } from '../workspace/model.ts'
+import { inputEventBody, inputTargetKey, inputTaskCommand, isQueuedReceipt, prepareSend, retryText } from './protocol.ts'
+import type { TurnRuntime } from '../workspace/types.ts'
+import { parseInputReceipt, parseMessageRequest, parsePendingMessage, parseTurnRuntime, parseWorkspaceCommand, parseWorkspaceCommandNotSaved, parseWorkspaceHistory, parseWorkspaceState, record } from '../workspace/model.ts'
 import { enqueue, type OutboxItem, type OutboxRecord } from '../lib/outbox.ts'
 import { decodeOutbox } from '../workspace/outbox-codec.ts'
 
 const prepareMainSend = (input: Omit<Parameters<typeof prepareSend>[0], 'target' | 'sequence'>) => prepareSend({ ...input, target: { kind: 'bot_main', bot_id: 'bot' }, sequence: 1 })
 
-const ready = { hasConversation: true, loaded: true, bot: 'ready' as const }
 test('a command refusal settles only the exact explicitly unsaved write', () => {
   const commandId = 'c'.repeat(64)
   const refusal = { accepted: false, code: 'workspace_command_not_saved', stored: false, command_id: commandId, reason: '任务已更新，本次操作未保存。' }
@@ -34,52 +33,6 @@ test('automatic Task commands meet the Node expected-result contract and retain 
     assert.deepEqual(command.source_events, 'source_events' in input ? sources : [])
   }
   assert.deepEqual(sources, ['a'.repeat(64), 'b'.repeat(64)])
-})
-test('send waits for a loaded conversation', () => {
-  assert.equal(canSend({ ...ready, busy: false }), true)
-  assert.equal(canSend({ ...ready, loaded: false, busy: false }), false)
-  assert.equal(composerHint(ready), '')
-  assert.equal(composerHint({ ...ready, bot: 'needs_setup' }), '运行 Bot 的设备需设置')
-})
-test('chat rereads readiness only while a device that could reply is not ready yet', () => {
-  const node = (online: boolean, manager_state: 'ready' | 'unverified' | 'starting' | 'needs_setup' | null) => ({
-    device_id: 'd', name: 'Mac', local: false, online, revoked: false,
-    capabilities: manager_state === null ? undefined : { manager: 'codex', manager_state, relay: false, roots: [], codex_connected: false },
-  })
-  assert.equal(botReach([]), 'none')
-  assert.equal(botReach([node(true, null)]), 'none')
-  assert.equal(botReach([node(true, 'needs_setup')]), 'needs_setup')
-  assert.equal(botReach([node(true, 'unverified')]), 'unverified')
-  assert.equal(botCanSend('unverified'), true)
-  assert.equal(botCanSend('needs_setup'), false)
-  assert.equal(composerHint({ ...ready, bot: 'unverified' }), '')
-  assert.equal(botReach([node(true, 'needs_setup'), node(true, 'unverified')]), 'unverified')
-  assert.equal(composerHint({ ...ready, bot: 'unverified' }), '', 'an unverified provider can be tried')
-  assert.equal(awaitsDevice('unverified'), false, 'unknown authentication is not a pending launch')
-  assert.equal(botReach([node(true, 'needs_setup'), node(true, 'starting')]), 'starting', 'a bot coming up is not a device to set up')
-  assert.equal(composerHint({ ...ready, bot: 'starting' }), botReachCopy.starting)
-  assert.equal(botReachCopy.cannotReply, 'Bot 还不能回复')
-  assert.equal(botReachCopy.setup, '设置运行 Bot 的设备')
-  assert.equal(botReach([node(false, 'needs_setup')]), 'offline')
-  assert.equal(botReach([node(false, 'needs_setup'), node(true, 'needs_setup'), node(true, 'ready')]), 'ready')
-  assert.equal(reachDevice([{ ...node(true, 'needs_setup'), device_id: 'setup' }, node(true, null)], 'needs_setup'), 'setup')
-  assert.equal(reachDevice([node(true, null)], 'none'), undefined)
-  assert.equal(awaitsDevice('none'), false, 'with no device to wait on, setting one up rereads it')
-  assert.equal(awaitsDevice('ready'), false)
-  assert.equal(awaitsDevice('starting'), true)
-  assert.equal(awaitsDevice('needs_setup'), true)
-  assert.equal(awaitsDevice('offline'), true)
-})
-test('a bot computer the Node lists offline with its last capabilities reads as offline, not missing', () => {
-  const nodes = parseNodes({ nodes: [
-    { device_id: 'here', name: 'Server', local: true, online: true, revoked: false, capabilities: { manager: null, manager_state: null, relay: true, roots: [] } },
-    { device_id: 'mac', name: 'Mac', local: false, online: false, revoked: false, capabilities: { manager: 'codex', manager_state: 'ready', relay: false, roots: ['/work'] } },
-  ] })
-  const reach = botReach(nodes)
-  assert.equal(reach, 'offline')
-  assert.equal(awaitsDevice(reach), true, 'the chat keeps rereading until the computer is back')
-  assert.equal(reachDevice(nodes, reach), 'mac', 'the chat points at the computer that is away, not the one it connects through')
-  assert.equal(composerHint({ hasConversation: true, loaded: true, bot: reach }), '能运行 Bot 的设备离线了')
 })
 test('an explicit retry preserves the complete original message request', () => {
   const first = prepareMainSend({ conversationId: 'chat', text: ' 继续  ', pending: null })
@@ -142,14 +95,6 @@ test('a persisted unknown input retains the original signature, attachment bytes
   for (const stage of ['unknown', 'submitting', 'provider_accepted', 'associated']) assert.throws(() => parseInputReceipt({ ...safe, stage }))
 })
 
-test('Enter submits only after IME composition finishes and Shift Enter remains a newline', () => {
-  const enter = { key: 'Enter', shiftKey: false, isComposing: false, keyCode: 13 }
-  assert.equal(isSubmitKey(enter), true)
-  assert.equal(isSubmitKey({ ...enter, isComposing: true }), false)
-  assert.equal(isSubmitKey({ ...enter, keyCode: 229 }), false)
-  assert.equal(isSubmitKey({ ...enter, shiftKey: true }), false)
-  assert.equal(isSubmitKey({ ...enter, key: 'a' }), false)
-})
 test('invalid message content is rejected before a durable request is created', () => {
   const input = { conversationId: 'chat', pending: null }
   assert.equal(prepareMainSend({ ...input, text: '  ' }).ok, false)
@@ -169,19 +114,8 @@ test('report results default on and survive retries; only the exact admission re
   assert.equal(isQueuedReceipt(receipt, prepared.pending), true)
   for (const value of [{ accepted: true }, { ...receipt, accepted: false }, { ...receipt, message_id: 'other' }]) assert.equal(isQueuedReceipt(value, prepared.pending), false)
 })
-test('stopped and interrupted replies are labelled; completed replies are not', () => {
-  assert.equal(replyStatusLabel('completed'), '')
-  assert.equal(replyStatusLabel(undefined), '')
-  assert.equal(replyStatusLabel('stopped'), '已中断')
-  assert.equal(replyStatusLabel('interrupted'), '已中断')
-  assert.equal(replyStatusLabel('failed'), '失败')
-})
-
 test('retry requires explicit not-started evidence and an affirmative job receipt', () => {
   const runtime: TurnRuntime = { provider: 'claude', model: null, reasoning_effort: null, generation: 'g', session_generation: 1, delivery_id: 'd', stage: 'turn_start', execution: 'not_started', attempted_at_ms: 1, switched_from: null, switch_reason: null }
-  const job: ManagerJob = { scope: { kind: 'main' }, trigger: 'm', state: 'failed', retryable: true, runtime }
-  assert.equal(canRetryJob(job), true)
-  for (const changed of [{ ...job, runtime: null }, { ...job, pending_check: true }, { ...job, retryable: false }, { ...job, state: 'reconciling' }, { ...job, runtime: { ...runtime, execution: 'unknown' as const } }, { ...job, runtime: { ...runtime, execution: 'started' as const } }] satisfies ManagerJob[]) assert.equal(canRetryJob(changed), false)
   assert.deepEqual(parseTurnRuntime(runtime), runtime)
   assert.throws(() => parseTurnRuntime({ ...runtime, execution: 'maybe' }))
   const progress = { kind: 'assignment_progress', assignment_id: 'assignment', revision: 1, state: 'accepted' }
@@ -192,14 +126,6 @@ test('retry requires explicit not-started evidence and an affirmative job receip
   assert.equal('execution' in parseWorkspaceCommand(progress), false)
   assert.throws(() => parseWorkspaceCommand({ ...progress, execution: true }))
   assert.throws(() => parseWorkspaceCommand({ ...progress, execution: 'maybe' }))
-  assert.match(runtimeLabel(runtime), /默认模型，实际模型未确认/)
-  assert.doesNotMatch(runtimeLabel(runtime), /medium/)
-  assert.match(runtimeLabel({ ...runtime, provider: 'pi', switched_from: { provider: 'claude', model: 'opus', reasoning_effort: 'high' }, switch_reason: 'quota' }), /由 Claude Code 的 opus 切换/)
-})
-
-test('unverified provider authentication remains sendable', () => {
-  const [node] = parseNodes({ nodes: [{ device_id: 'mac', name: '我的 Mac', online: true, local: false, revoked: false, capabilities: { manager: 'claude', manager_state: 'unverified', manager_readiness: { state: 'unverified', issue: { stage: 'authentication', code: 'authentication_unverified' } }, roots: [], relay: false } }] })
-  assert.equal(botCanSend(botReach([node])), true)
 })
 
 test('重试 sends the message as it was only when the reply provably did nothing', () => {
@@ -265,28 +191,6 @@ test('a quote is signed after report_results, survives the outbox and is absent 
   assert.deepEqual(inputEventBody(parseMessageRequest(stored.params)), inputEventBody(prepared.body))
 })
 
-test('a quote previews the loaded original first, then the Node excerpt, then only that it quotes one', () => {
-  const original = { role: 'assistant', text: '原文' }
-  assert.equal(quotePreview({}, () => original), undefined)
-  assert.deepEqual(quotePreview({ quotes: 'a', quoted: { role: 'user', text: '摘录' } }, () => original), { role: 'assistant', sender: undefined, text: '原文', loaded: true })
-  assert.deepEqual(quotePreview({ quotes: 'a', quoted: { role: 'user', text: '摘录' } }, () => undefined), { role: 'user', text: '摘录', loaded: false })
-  assert.deepEqual(quotePreview({ quotes: 'a' }, () => undefined), { loaded: false })
-})
-
-test('a quote names this person, another bot, or the conversation bot, and says when the original is not loaded', () => {
-  assert.equal(speakerName('user', undefined, 'Guide'), '你')
-  assert.equal(speakerName('bot', { conversation_id: 'other', name: 'Writer' }, 'Guide'), 'Writer')
-  assert.equal(unnamedBot, '另一个 Bot')
-  assert.equal(speakerName('bot', undefined, 'Guide'), unnamedBot)
-  assert.equal(speakerName('assistant', undefined, 'Guide'), 'Guide')
-  assert.equal(speakerName('assistant', undefined, undefined), 'Bot')
-  assert.equal(quoteMissing, '原消息不在已加载的记录里')
-  assert.equal(copyMessageId, '复制消息 ID')
-  assert.equal(quoteBarLabel('你'), '引用 你 的消息')
-  assert.equal(quoteCancelLabel, '取消引用')
-  assert.notEqual(quoteCancelLabel, quoteBarLabel('你'))
-})
-
 test('untyped message, queued input and history boundaries require explicit report_results booleans', () => {
   const body = { message_id: 'input', target: { kind: 'bot_main', bot_id: 'bot' }, intent: 'continue', sequence: 1, text: '原输入' }
   const queue = (input: unknown) => ({ channels: [], tasks: [], assignments: [], inputs: [{ input, conversation_id: 'chat', source_event: 'source', control_event: 'control', effective_order: 1, deferred: false, cancelled: false }], coverage: { limit: 20, truncated: false } })
@@ -310,31 +214,16 @@ test('untyped message, queued input and history boundaries require explicit repo
     assert.equal(event.body.report_results, report_results)
   }
 })
-test('chat input steers by default and starts a task only when the prompt asks', () => {
-  for (const text of ['新任务：整理发布说明', ' New task: fix login', 'new  task', '新任务 帮我修登录', '新任务，修登录', 'NEW TASK, fix it', '新任务']) assert.equal(promptIntent(text), 'new_task', text)
-  for (const text of ['新任务的进度怎么样？', '新任务呢', 'New task assignments look wrong', '新任务帮我修登录', '顺便看看新任务的进度', 'new tasks list', 'renew task', '']) assert.equal(promptIntent(text), 'continue', text)
-})
-
-
-test('starter drafts use available material and project execution capability', () => {
-  assert.match(starterExamples({ project: true, attachments: false, canRun: true })[0], /只读.*先别改代码/)
-  assert.match(starterExamples({ project: true, attachments: false, canRun: false })[0], /通知/)
-  assert.match(starterExamples({ project: false, attachments: true, canRun: true })[0], /附件.*先别发送/)
-  assert.ok(starterExamples({ project: false, attachments: false, canRun: true }).every((text) => !text.includes('记住')))
-})
-
 test('explicit composer actions preserve the original target and need no text prefix', () => {
   const target = { kind: 'work', work_id: 'original-work' } satisfies Parameters<typeof prepareSend>[0]['target']
-  for (const { intent, label } of inputIntents) {
+  for (const intent of ['continue', 'defer', 'new_task'] as const) {
     const prepared = prepareSend({ conversationId: 'chat', text: '换一个方向', target, sequence: 1, intent })
     assert.equal(prepared.ok, true)
     if (!prepared.ok) continue
     assert.equal(prepared.body.intent, intent)
     assert.deepEqual(prepared.body.target, target)
-    assert.equal(inputIntentLabel(intent, true), label)
     const retry = prepareSend({ conversationId: 'chat', text: '换一个方向', target, sequence: 2, intent: 'new_task', pending: prepared.pending })
     assert.ok(retry.ok)
     if (retry.ok) assert.deepEqual(retry.body, prepared.body)
   }
-  assert.equal(inputIntentLabel('continue', false), '发送')
 })

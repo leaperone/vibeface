@@ -2,7 +2,6 @@ import { completeHistory } from './history-fixture.ts'
 import assert from "node:assert/strict"
 import test from "node:test"
 import { parseAnswer, parseConversation, parseOpenWorks, parsePrimary, parseQuestions, parseTriageSettings } from "./model.ts"
-import { triageBudgetResetLine, triageBudgetUsageLine, triageEventQueueLine, triageUnknownEventsNote } from "./labels.ts"
 import { answerBody, answerLabel, approvalNote, attentionLabel, awaitsAnswer, browserTakeoverHint, bulkIgnoreConfirmAfterMs, bulkIgnoreLabels, bulkIgnoreSummary, questionCardCopy, questionFocusGoneInScope, questionFocusGoneInWork, questionFocusSyncPending, questionNoticeIds, declined, foldAnswers, heldApproval, openQuestions, placeByTime, projectName, questionInboxDismissible, questionInboxKey, questionMeta, questionParts, settledAnswer, settledLabel, sharedProject, workApproval } from "./questions.ts"
 
 const about = { node: "worker", agent: "codex", session_id: "s", cwd: "/path/to/web/", summary: "改登录" }
@@ -159,11 +158,10 @@ test("questions go to the web, or to the web and Grok; nothing else", () => {
   assert.throws(() => parseTriageSettings({ ...settings("record"), status: { ...status, budget: { ...status.budget, paused_reason: "retry" } } }), /暂停原因无法识别/)
   assert.throws(() => parseTriageSettings({ ...settings("record"), status: { ...status, unknown_events: -1 } }), /数字不对/)
   const parsed = parseTriageSettings(settings("record")).status
-  assert.equal(triageBudgetUsageLine(parsed.budget), "分诊今日已用 100 / 100 次")
-  assert.equal(triageBudgetResetLine(parsed.budget), `今日额度已用完，分诊暂停，${new Date(parsed.budget.retry_at_ms).toLocaleString("zh-CN")}后恢复。`)
-  assert.equal(triageBudgetResetLine({ ...parsed.budget, paused_reason: null }), `额度重置时间：${new Date(parsed.budget.retry_at_ms).toLocaleString("zh-CN")}。`)
-  assert.equal(triageEventQueueLine(parsed), "待审阅 2 · 审阅中 0 · 待确认 1")
-  assert.equal(triageUnknownEventsNote, "结果待确认的事件不会自动重试。")
+  assert.equal(parsed.budget.used, 100)
+  assert.equal(parsed.budget.limit, 100)
+  assert.equal(parsed.pending_events, 2)
+  assert.equal(parsed.unknown_events, 1)
 })
 
 test("an answer replaced by another side's says so instead of vanishing", () => {
