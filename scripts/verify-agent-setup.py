@@ -139,8 +139,10 @@ class InstalledNode(LinearNode):
                 "unattended init failed")
         self.initial_device = json.loads(result.stdout)["device_id"]
         identity = stream_sha256(self.data_dir / "identity.json")
+        config = stream_sha256(self.data_dir / "config.json")
         repeated = self.cli(*args, input_text="", check=False)
         require(stream_sha256(self.data_dir / "identity.json") == identity, "init replaced an identity")
+        require(stream_sha256(self.data_dir / "config.json") == config, "init changed saved configuration")
         require(repeated.returncode == 0 and json.loads(repeated.stdout)["disposition"] == "already_initialized",
                 "repeat init did not identify the existing Node")
         require(json.loads(repeated.stdout)["device_id"] == self.initial_device, "init receipt changed identity")
@@ -242,9 +244,26 @@ def exercise_network(root, entry, core, *, headless=False):
         relay_url = "http://" + address
         owner.extra_init_args = [*options, "--relay-listen", address, "--relay-url", relay_url]
         joining.extra_init_args = [*options, "--relay", relay_url]
+    else:
+        # Core expands bare commands outside PATH and normalizes the default model on first save.
+        command = root.parent / "profile" / ".local" / "bin" / "vf-setup-fixture"
+        command.parent.mkdir(parents=True)
+        command.write_text("#!/bin/sh\nexit 1\n")
+        command.chmod(0o700)
+        owner.extra_init_args = ["--manager", "codex", "--workspace", str(workspace), "--model", "auto",
+                                 "--bin", "codex=" + command.name]
     try:
         for node in (owner, joining):
             node.init()
+            if not headless and node is owner:
+                config = json.loads((node.data_dir / "config.json").read_bytes())
+                require(config["manager"]["model"] == "" and Path(config["bins"]["codex"]) == command,
+                        "fixture did not exercise default model and executable resolution")
+                conflict = node.cli("init", "--json", "--data-dir", str(node.data_dir),
+                                    "--bin", "codex=" + str(workspace / command.name), input_text="", check=False)
+                require(conflict.returncode != 0 and json.loads(conflict.stderr)["error"]["code"] == "init_config_conflict",
+                        "same basename from another directory must not match")
+                print("PASS repeatable default model and discovered program, conflicting path rejected", flush=True)
             if headless:
                 configured = node.cli("config", "--json", "--data-dir", str(node.data_dir),
                                       "set", "network.bind", f"127.0.0.1:{node.port}", input_text="")

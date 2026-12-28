@@ -50,9 +50,9 @@ $VF = ($receipt | ConvertFrom-Json).cli
 "$VF" status --json --data-dir "$DATA"
 ```
 
-首次初始化返回 `disposition: "initialized"`。用相同参数重跑会返回 `"already_initialized"`，保留设备身份和配置。若收到 `error.code == "init_config_conflict"`，核对回执中列出的参数。不要删除数据目录再试。初始化完成后还需要创建或加入个人网络。
+首次初始化时，回执的 `disposition` 为 `initialized`。用上面的参数重跑会返回 `already_initialized`，保留设备身份和配置。若收到 `error.code == "init_config_conflict"`，核对回执中列出的参数。不要删除数据目录再试。初始化完成后还需要创建或加入个人网络。
 
-脚本合并多份配置时，同一 Agent 的 `--bin` 和同一中继的 `--relay-token` 都以最后一次指定的值为准。每个令牌文件都必须可读且格式正确，地址必须匹配本次命令中的 `--relay`。
+脚本合并多份配置时，同一 Agent 的 `--bin` 和同一中继的 `--relay-token` 都以最后一次指定的值为准。每个令牌文件都必须可读且格式正确，地址必须匹配本次命令中的 `--relay`。若脚本和服务的环境不同，建议给 `--bin` 传绝对路径，避免两次找到不同的同名程序。使用默认模型时可以省略 `--model`。
 
 ### 可选的设备发现和中继
 

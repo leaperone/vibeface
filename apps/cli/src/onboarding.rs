@@ -799,6 +799,36 @@ fn same_relay_tokens(stored: &Value, req: &crate::Init) -> bool {
     matches.into_iter().all(|matching| matching)
 }
 
+fn same_provider_bin(stored: &Value, requested: &Path) -> bool {
+    let Some(existing) = stored.as_str().map(Path::new) else {
+        return false;
+    };
+    if existing == requested {
+        return true;
+    }
+    // Core can expand a bare command to an absolute path outside the service's PATH.
+    // A matching basename alone would silently accept a different installation.
+    if !existing.is_absolute() || requested.file_name() != Some(requested.as_os_str()) {
+        return false;
+    }
+    let Some(name) = requested.to_str() else {
+        return false;
+    };
+    let dir = |key| {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let resolved = vibeface_control::provider::find_program(
+        name,
+        std::env::var_os("PATH").as_deref(),
+        dir("HOME").or_else(|| dir("USERPROFILE")).as_deref(),
+        dir("NVM_DIR").as_deref(),
+        !cfg!(test),
+    );
+    resolved.as_deref() == Some(existing)
+}
+
 /// Compare only explicit options. An omitted flag never changes an existing Node.
 pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result<()> {
     let bytes = Zeroizing::new(
@@ -871,7 +901,7 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
             }
         }
         if let Some(model) = &req.model
-            && cfg["manager"]["model"].as_str() != Some(model.as_str())
+            && cfg["manager"]["model"].as_str() != Some(provider.configured_model(model))
         {
             conflicts.push("--model");
         }
@@ -879,8 +909,7 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
     // Initialization collects executable overrides into a map keyed by provider.
     let mut seen_bins = std::collections::HashSet::new();
     if req.bins.iter().rev().any(|(provider, path)| {
-        seen_bins.insert(provider.name())
-            && cfg["bins"][provider.name()].as_str().map(Path::new) != Some(path.as_path())
+        seen_bins.insert(provider.name()) && !same_provider_bin(&cfg["bins"][provider.name()], path)
     }) {
         conflicts.push("--bin");
     }
@@ -1403,6 +1432,36 @@ mod tests {
         assert!(reply.contains("init_config_conflict"));
         assert!(reply.contains("--relay-operator-token") && reply.contains("--relay-token"));
         assert!(!reply.contains(&configured) && !reply.contains(&replacement));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reinitialization_uses_the_configured_model_for_each_provider() -> Result<()> {
+        use vibeface_control::provider::Provider;
+        let dir = test_dir("model-defaults")?;
+        for (provider, requested, saved) in [
+            (Provider::Codex, "auto", ""),
+            (Provider::Claude, "auto", ""),
+            (Provider::Antigravity, "auto", ""),
+            (Provider::Pi, "auto", ""),
+            (Provider::Opencode, "auto", "auto"),
+            (Provider::Cursor, "", "auto"),
+            (Provider::Codex, "chosen", "chosen"),
+        ] {
+            let cfg = json!({"manager":{"provider":provider.name(), "model":saved}});
+            privatefs::write_atomic(&dir.join("config.json"), &serde_json::to_vec(&cfg)?)?;
+            let mut req = crate::Init {
+                manager: Some(provider),
+                model: Some(requested.to_owned()),
+                ..Default::default()
+            };
+            check_init_conflicts(&dir, &req)?;
+            req.model = Some("other".into());
+            let error = json_error_payload(&check_init_conflicts(&dir, &req).unwrap_err());
+            assert_eq!(error["error"]["code"], "init_config_conflict");
+            assert!(!error.to_string().contains("other"));
+        }
         fs::remove_dir_all(dir)?;
         Ok(())
     }
