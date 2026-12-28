@@ -8,7 +8,7 @@ import { listTime } from '@/lib/time'
 import { resolveTargetNode } from '@vibeface/client/bots.ts'
 import { useBots } from '@vibeface/client/bots-context.tsx'
 import { router, useFocusEffect } from 'expo-router'
-import { Bot, ChevronRight, KeyRound, Plus, RefreshCw } from 'lucide-react-native'
+import { Bot, ChevronRight, KeyRound, ListChecks, Plus, RefreshCw } from 'lucide-react-native'
 import { useCallback, useState } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
@@ -51,6 +51,15 @@ export default function BotsHomeScreen() {
         contentContainerClassName="gap-4 pb-10 pt-3"
         keyboardShouldPersistTaps="handled"
       >
+        <View className="gap-1">
+          <Text role="heading" className="text-2xl font-medium text-foreground">
+            今天要推进什么？
+          </Text>
+          <Text className="text-sm text-secondary">
+            在这里继续跨设备 Bot，或把重型工作交给工单执行。
+          </Text>
+        </View>
+
         <View className="flex-row items-center justify-between gap-2">
           <View className="min-w-0 flex-1">
             <Text className="text-xs text-secondary">
@@ -80,6 +89,57 @@ export default function BotsHomeScreen() {
             </Button>
           </View>
         </View>
+
+        <Card className="gap-3">
+          <View className="flex-row items-center justify-between gap-2">
+            <Text className="text-sm font-medium text-foreground">工作台</Text>
+            <Text className={`text-xs font-medium ${state.connected ? 'text-success' : 'text-warning'}`}>
+              {state.connected ? '已连接' : '等待连接'}
+            </Text>
+          </View>
+          <View className="flex-row gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              className="min-w-0 flex-1"
+              onPress={() => {
+                store.resetCreateError()
+                setCreating(true)
+              }}
+              disabled={!state.connected}
+            >
+              <Icon as={Plus} className="size-4 text-foreground" />
+              <Text>新建 Bot</Text>
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="min-w-0 flex-1"
+              onPress={() => router.push('/tickets' as never)}
+            >
+              <Icon as={ListChecks} className="size-4 text-foreground" />
+              <Text>派发工单</Text>
+            </Button>
+          </View>
+          <View className="flex-row gap-3 border-t border-subtle pt-3">
+            <View className="min-w-0 flex-1">
+              <Text className="text-xl font-medium text-foreground">{state.bots.length}</Text>
+              <Text className="text-xs text-secondary">长期 Bot</Text>
+            </View>
+            <View className="min-w-0 flex-1">
+              <Text className="text-xl font-medium text-foreground">
+                {Object.values(state.threads).filter((entry) => entry.thread?.pending).length}
+              </Text>
+              <Text className="text-xs text-secondary">待回复</Text>
+            </View>
+            <View className="min-w-0 flex-1">
+              <Text className="text-xl font-medium text-foreground">
+                {state.nodes.filter((node) => node.online).length}
+              </Text>
+              <Text className="text-xs text-secondary">在线设备</Text>
+            </View>
+          </View>
+        </Card>
 
         {!state.connected ? (
           <AlertPanel>
