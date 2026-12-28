@@ -717,9 +717,7 @@ impl Runtime {
                             &p,
                             Duration::from_secs(15),
                             |err| {
-                                err.context(
-                                    "remote configure_node outcome unknown; re-read node_settings before retrying",
-                                )
+                                err.context(vibeface_protocol::OutcomeUnknown("remote configure_node outcome unknown; re-read node_settings before retrying".into()))
                             },
                         )
                         .await?;
@@ -754,9 +752,7 @@ impl Runtime {
                             &p,
                             Duration::from_secs(30),
                             |err| {
-                                err.context(
-                                    "remote configure_provider outcome unknown; re-read node_settings before retrying",
-                                )
+                                err.context(vibeface_protocol::OutcomeUnknown("remote configure_provider outcome unknown; re-read node_settings before retrying".into()))
                             },
                         )
                         .await?;
@@ -839,9 +835,7 @@ impl Runtime {
                             &p,
                             Duration::from_secs(15),
                             |err| {
-                                err.context(
-                                    "remote approve_join outcome unknown; re-read pending_joins before retrying",
-                                )
+                                err.context(vibeface_protocol::OutcomeUnknown("remote approve_join outcome unknown; re-read pending_joins before retrying".into()))
                             },
                         )
                         .await?;

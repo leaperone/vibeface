@@ -8,20 +8,19 @@ use crate::{
         WriteKey, WriteStatus,
     },
     views::bots_state::{
-        BotDecideReconcile, BotUpdateReconcile, MAX_OLDER_PAGE_REFRESH_READS, OlderRefreshTargets,
-        ThreadMergeMode, begin_manual_retry, begin_new_write, begin_reconcile,
-        discard_write_if_allowed, finish_reconcile_failed, finish_reconcile_not_found,
-        finish_write_err, finish_write_ok, mark_in_flight_uncertain, merge_bot_list,
-        merge_bot_profile, merge_bot_thread_with_mode, next_older_refresh_cursor,
-        reconcile_bot_create_match, reconcile_bot_decide_match, reconcile_bot_send_match,
-        reconcile_bot_update_match, reconcile_proposal_writes, reconcile_ticket_match,
-        should_poll_active, turn_ids_in_thread,
+        BotDecideReconcile, BotUpdateReconcile, OlderRefreshTargets, ThreadMergeMode,
+        begin_manual_retry, begin_new_write, begin_reconcile, discard_write_if_allowed,
+        finish_reconcile_failed, finish_reconcile_not_found, finish_write_err, finish_write_ok,
+        mark_in_flight_uncertain, merge_bot_list, merge_bot_profile, merge_bot_thread_with_mode,
+        next_older_refresh_cursor, reconcile_bot_create_match, reconcile_bot_decide_match,
+        reconcile_bot_send_match, reconcile_bot_update_match, reconcile_proposal_writes,
+        reconcile_ticket_match, should_poll_active, turn_ids_in_thread,
     },
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -89,6 +88,40 @@ pub enum Command {
     },
 }
 
+/// The backend can be busy before it publishes an in-flight snapshot. Reserve the key
+/// synchronously on the UI thread until the backend has published its final state.
+#[derive(Default)]
+pub(crate) struct WriteQueue(BTreeSet<(u64, WriteKey)>);
+
+impl WriteQueue {
+    pub(crate) fn submit(
+        &mut self,
+        tx: &mpsc::UnboundedSender<Command>,
+        network_generation: u64,
+        payload: FrozenWritePayload,
+    ) -> Result<(), String> {
+        let key = (network_generation, payload.write_key());
+        if !self.0.insert(key.clone()) {
+            return Ok(());
+        }
+        if tx
+            .send(Command::SubmitWrite {
+                payload,
+                network_generation,
+            })
+            .is_err()
+        {
+            self.0.remove(&key);
+            return Err("后台连接已关闭，操作未发出。".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn processed(&mut self, generation: u64, key: WriteKey) {
+        self.0.remove(&(generation, key));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Notice {
@@ -96,6 +129,7 @@ pub enum Event {
         error: bool,
     },
     StateUpdated,
+    WriteProcessed(u64, WriteKey),
     BotCreated {
         bot_id: String,
         call_ref: String,
@@ -206,6 +240,10 @@ impl Backend {
                     }
                     Some(cmd) = cmd_rx.recv() => {
                         backend.poll_ticks = 0;
+                        let submitted = match &cmd {
+                            Command::SubmitWrite { payload, network_generation } => Some((*network_generation, payload.write_key())),
+                            _ => None,
+                        };
                         if let Err(err) = backend.handle(cmd).await {
                             let message = format!("{err:#}");
                             backend.state.last_error = Some(message.clone());
@@ -216,6 +254,9 @@ impl Backend {
                         }
                         backend.state.host_snapshot = Some(backend.host.snapshot());
                         backend.publish();
+                        if let Some((generation, key)) = submitted {
+                            let _ = backend.events.send(Event::WriteProcessed(generation, key));
+                        }
                     }
                     push = recv_push(&mut backend.pushes), if has_pushes => {
                         backend.handle_push(push).await;
@@ -473,9 +514,14 @@ impl Backend {
     ) {
         let targets = targets.with_uncertain_writes(&self.state.writes, bot_id);
         let mut visited_cursors = HashSet::new();
-        let mut reads = 0usize;
-
-        while reads < MAX_OLDER_PAGE_REFRESH_READS {
+        // Each loaded turn can supply at most one cursor. A fixed page count starves
+        // the oldest proposals when multiple devices are editing a long conversation.
+        let loaded = self
+            .state
+            .bot_threads
+            .get(bot_id)
+            .map_or(0, |thread| turn_ids_in_thread(thread).len());
+        while visited_cursors.len() < loaded {
             if self.bot_thread_seq.get(bot_id).copied() != Some(seq) {
                 break;
             }
@@ -491,7 +537,6 @@ impl Backend {
                 break;
             };
             visited_cursors.insert(plan.before.clone());
-            reads += 1;
 
             let Ok(older) = client
                 .bot_get(bot_id, Some(&plan.before), Some(plan.limit))
@@ -585,7 +630,14 @@ impl Backend {
             return;
         };
         let resolved_proposals = reconcile_proposal_writes(&mut self.state.writes, bot_id, &thread);
-        for proposal_id in resolved_proposals {
+        for (proposal_id, result) in resolved_proposals {
+            if result == BotDecideReconcile::Conflict {
+                let _ = self.events.send(Event::Notice {
+                    text: "这张草稿已由其他请求处理，请查看最新工单状态。".into(),
+                    error: true,
+                });
+                continue;
+            }
             let _ = self.events.send(Event::BotProposalDecided {
                 bot_id: bot_id.to_owned(),
                 proposal_id,
@@ -1149,11 +1201,8 @@ impl Backend {
                     return Ok(());
                 }
                 if !self.state.writes.contains_key(&key) {
+                    // The passive receipt check already distinguished our decision from a conflict.
                     let _ = self.refresh_tickets_read_only(&client).await;
-                    let _ = self.events.send(Event::Notice {
-                        text: "已核对确认：工单提案操作已生效。".into(),
-                        error: false,
-                    });
                     return Ok(());
                 }
                 let result = self
@@ -1174,6 +1223,13 @@ impl Backend {
                         let _ = self.events.send(Event::Notice {
                             text: "已核对确认：工单提案操作已生效。".into(),
                             error: false,
+                        });
+                    }
+                    BotDecideReconcile::Conflict => {
+                        finish_write_ok(&mut self.state.writes, &key);
+                        let _ = self.events.send(Event::Notice {
+                            text: "这张草稿已由其他请求处理，请查看最新工单状态。".into(),
+                            error: true,
                         });
                     }
                     BotDecideReconcile::StillDispatching => {
@@ -1708,4 +1764,44 @@ async fn call_local_openai_compatible(
         .as_str()
         .map(str::to_owned)
         .context("本机直连 API 响应缺少消息正文")
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+    use vibeface_client::TicketCreateRequest;
+
+    #[test]
+    fn delayed_backend_allows_one_write_per_operation_until_processed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut queue = WriteQueue::default();
+        let request = |reference: &str| {
+            FrozenWritePayload::TicketCreate(TicketCreateRequest {
+                target_node: Some("target".into()),
+                title: "build".into(),
+                prompt: "check".into(),
+                cwd: "/project".into(),
+                agent: Some("codex".into()),
+                model: None,
+                effort: None,
+                isolation: None,
+                call_ref: Some(reference.into()),
+            })
+        };
+        queue.submit(&tx, 1, request("first")).unwrap();
+        queue.submit(&tx, 1, request("second")).unwrap();
+        let Command::SubmitWrite { payload, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(payload.call_ref(), Some("first"));
+        queue.processed(0, WriteKey::TicketCreate);
+        queue.submit(&tx, 1, request("still-pending")).unwrap();
+        assert!(rx.try_recv().is_err());
+        queue.processed(1, WriteKey::TicketCreate);
+        queue.submit(&tx, 1, request("new")).unwrap();
+        assert!(rx.try_recv().is_ok());
+        drop(rx);
+        assert!(queue.submit(&tx, 2, request("never-sent")).is_err());
+        assert!(queue.submit(&tx, 2, request("released")).is_err());
+    }
 }

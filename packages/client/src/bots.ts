@@ -39,6 +39,7 @@ export interface BotProfile {
   target_node?: string | null
   cwd: string
   revision: string
+  revision_order: string
   updated_at_ms: number
 }
 
@@ -278,6 +279,7 @@ export function parseBotProfile(value: unknown): BotProfile {
     cwd: requireString(value.cwd ?? '', 'cwd'),
     call_ref: requireNonEmptyString(value.call_ref, 'call_ref'),
     revision: requireNonEmptyString(value.revision, 'revision'),
+    revision_order: requireNonEmptyString(value.revision_order, 'revision_order'),
     updated_at_ms: requireNumber(value.updated_at_ms, 'updated_at_ms'),
   }
 }
@@ -742,12 +744,13 @@ export function botErrorMessage(error: unknown, action = '这次操作'): string
 
 /** Detect whether an RPC failure leaves the server write outcome uncertain (network/timeout/disconnect). */
 export function isUncertainWriteError(error: unknown): boolean {
+  if (isRecord(error) && error.code === 'outcome_unknown') return true
   const raw = error instanceof Error ? error.message : String(error ?? '')
   if (/invalid|required|must be|missing|not pending|revision|conflict|revoked|not found|rejected|denied/i.test(raw)) {
     return false
   }
   return (
-    /timed out|timeout|disconnected|closed|unreachable|network|fetch|unknown|切换|断开|没有回应|没有及时回复|结果未知/i.test(raw) ||
+    /timed out|timeout|disconnected|closed|unreachable|network|fetch|unknown|切换|断开|没有回应|没有及时回复|结果未知|还没确认结果|结果还没确认/i.test(raw) ||
     !raw.trim()
   )
 }

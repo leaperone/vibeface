@@ -1004,13 +1004,15 @@ async fn execute_mcp_jsonrpc(node: &Arc<Runtime>, request: Value) -> (StatusCode
             let result = match params.get("arguments") {
                 None | Some(Value::Null) => match call_tool(node, name, json!({})).await {
                     Ok(value) => mcp::tool_result_ok(&value),
-                    Err(error) => mcp::tool_result_err(crate::logging::scrub(&error.to_string())),
+                    Err(error) => {
+                        mcp::tool_call_error(&error, crate::logging::scrub(&error.to_string()))
+                    }
                 },
                 Some(value) if value.is_object() => {
                     match call_tool(node, name, value.clone()).await {
                         Ok(value) => mcp::tool_result_ok(&value),
                         Err(error) => {
-                            mcp::tool_result_err(crate::logging::scrub(&error.to_string()))
+                            mcp::tool_call_error(&error, crate::logging::scrub(&error.to_string()))
                         }
                     }
                 }

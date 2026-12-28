@@ -9,7 +9,6 @@ import {
   isTicketSubmissionBusy,
   isTicketSubmissionGuarded,
   isUncertainTicketWriteError,
-  proposalRetryScope,
   ticketRetryScope,
   type TicketSubmissionConnection,
 } from './ticket-submission.ts'
@@ -268,7 +267,7 @@ test('connection change after reconcile demotes ready_to_resubmit back to needs_
   const store = createTicketSubmissionStore({
     callRefFactory: () => `ref-${++refCounter}`,
   })
-  const scope = proposalRetryScope('net-1', 'prop-1', `tkt-${'2'.repeat(64)}`)
+  const scope = ticketRetryScope('net-1', `tkt-${'2'.repeat(64)}`)
 
   const gen1 = makeConnection('net-1', 1, async () => {
     throw new Error('remote write outcome unknown; query ticket_get before retrying: peer not found')
@@ -334,7 +333,7 @@ test('reconcile failure keeps manual resubmit blocked and revokes busy state', a
   assert.equal((await store.submit(scope, gen1.connection, null)).outcome, 'blocked')
 })
 
-test('isolates networks, Bots/proposals, and tickets; late callbacks never wipe new network data; preserves across remount', async () => {
+test('isolates networks and tickets; late callbacks never wipe new network data; preserves across remount', async () => {
   let refCounter = 0
   const store = createTicketSubmissionStore({
     callRefFactory: () => `ref-${++refCounter}`,
@@ -344,8 +343,8 @@ test('isolates networks, Bots/proposals, and tickets; late callbacks never wipe 
   const net2Create = createTicketScope('net-2')
   const ticketA = ticketRetryScope('net-1', `tkt-${'a'.repeat(64)}`)
   const ticketB = ticketRetryScope('net-1', `tkt-${'b'.repeat(64)}`)
-  const prop1 = proposalRetryScope('net-1', 'prop-1', `tkt-${'a'.repeat(64)}`)
-  const prop2 = proposalRetryScope('net-1', 'prop-2', `tkt-${'b'.repeat(64)}`)
+  const prop1 = ticketRetryScope('net-1', `tkt-${'a'.repeat(64)}`)
+  const prop2 = ticketRetryScope('net-1', `tkt-${'b'.repeat(64)}`)
 
   const net1Pending = deferred<TicketDetail>()
   const net1Gen1 = makeConnection('net-1', 1, async () => net1Pending.promise)
@@ -457,6 +456,31 @@ test('future manual reissue of a successfully finished ticket uses a fresh call_
   assert.deepEqual(sentTargets, ['node-a', 'node-b'])
 })
 
+test('an unanswered retry stays locked when moving between chat and the same ticket detail', async () => {
+  const store = createTicketSubmissionStore({ callRefFactory: () => 'one-retry' })
+  const sourceId = `tkt-${'b'.repeat(64)}`
+  const fromChat = ticketRetryScope('net-1', sourceId)
+  const fromDetail = ticketRetryScope('net-1', sourceId)
+  const sent: unknown[] = []
+  const connection = makeConnection('net-1', 1, async (method, params) => {
+    if (method === 'ticket_list') {
+      assert.deepEqual(params, { target_node: 'node-b', call_ref: 'one-retry' })
+      return { tickets: [makeTicket({ call_ref: 'one-retry' })] }
+    }
+    sent.push(params)
+    throw Object.assign(new Error('设备还没确认结果。先确认原操作的结果，别重复提交。'), {
+      code: 'outcome_unknown',
+    })
+  }).connection
+  const input = { title: 'Build', prompt: 'compile', cwd: '/repo', target_node: 'node-b', agent: 'codex' }
+  assert.equal((await store.submit(fromChat, connection, input)).outcome, 'uncertain')
+  assert.equal((await store.submit(fromDetail, connection, input)).outcome, 'blocked')
+  assert.equal((await store.reconcile(fromDetail, connection)).outcome, 'found')
+  assert.equal(store.getEntry(fromChat).kind, 'idle')
+  assert.equal(sent.length, 1)
+  assert.ok(isUncertainTicketWriteError(Object.assign(new Error('not found'), { code: 'outcome_unknown' })))
+})
+
 test('definite rejection clears guard while unknown-outcome errors keep guard', async () => {
   const store = createTicketSubmissionStore({ callRefFactory: () => 'ref-def-1' })
   const scope = createTicketScope('net-1')
@@ -564,7 +588,7 @@ test('interrupted reconcile revokes busy state and ignores late ticket_list sett
 test('disconnect revokes busy state while offline and consecutive resubmit interruptions preserve original call_ref and target', async () => {
   let refs = 0
   const store = createTicketSubmissionStore({ callRefFactory: () => `ref-seq-${++refs}` })
-  const scope = proposalRetryScope('net-1', 'prop-9', `tkt-${'9'.repeat(64)}`, 'bot-1')
+  const scope = ticketRetryScope('net-1', `tkt-${'9'.repeat(64)}`)
 
   const attempt1 = deferred<TicketDetail>()
   const gen1 = makeConnection('net-1', 1, async () => attempt1.promise)

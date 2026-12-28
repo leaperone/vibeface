@@ -486,6 +486,20 @@ pub fn tool_result_ok(value: &Value) -> Value {
     })
 }
 
+/// Expose the same uncertainty signal over local stdio and authenticated HTTP.
+pub fn tool_call_error(error: &anyhow::Error, safe_message: impl std::fmt::Display) -> Value {
+    if error.is::<vibeface_protocol::OutcomeUnknown>() {
+        let mut result =
+            tool_result_err("Outcome unknown. Check the original receipt before retrying.");
+        result["structuredContent"] = json!({
+            "ok": false,
+            "error": { "code": vibeface_protocol::OutcomeUnknown::CODE }
+        });
+        return result;
+    }
+    tool_result_err(safe_message)
+}
+
 pub fn tool_result_err(message: impl std::fmt::Display) -> Value {
     json!({
         "content": [{ "type": "text", "text": message.to_string() }],
@@ -496,6 +510,21 @@ pub fn tool_result_err(message: impl std::fmt::Display) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_errors_distinguish_missing_receipts_without_echoing_transport_details() {
+        let error: anyhow::Error =
+            vibeface_protocol::OutcomeUnknown("private detail".into()).into();
+        let result = tool_call_error(&error, "private detail");
+        assert_eq!(result["isError"], true);
+        assert_eq!(
+            result["structuredContent"]["error"]["code"],
+            "outcome_unknown"
+        );
+        assert!(!result.to_string().contains("private detail"));
+        let refused = tool_call_error(&anyhow::anyhow!("invalid"), "invalid");
+        assert!(refused["structuredContent"].is_null());
+    }
 
     #[test]
     fn catalog_contains_all_twenty_unique_tools() {

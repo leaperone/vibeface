@@ -189,6 +189,7 @@ mod tests {
             target_node: Some("source".into()),
             cwd: "/project".into(),
             revision: "r1".into(),
+            revision_order: "0000000000000001-a".into(),
             updated_at_ms: 1,
         }
     }

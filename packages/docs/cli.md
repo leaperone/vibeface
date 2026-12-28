@@ -85,7 +85,7 @@ auth=(--json --client-dir "$CLIENT" --passphrase-file "$CLIENT_PASS")
 
 ## 结果未知时
 
-连接中断后，先读原 Bot 或查原工单，不要直接换编号再发。用原目标和请求编号查回执，无需翻页。若本机还没有记录，系统会向原目标查询。查询失败时继续保留原请求，不能据此判定工单不存在。工单日志只在执行电脑上，读取时需要连到它。
+连接中断或收到 `error.code=outcome_unknown` 后，先读原 Bot 或查原工单，不要直接换编号再发。用原目标和请求编号查回执，无需翻页。若本机还没有记录，系统会向原目标查询。查询失败时继续保留原请求，不能据此判定工单不存在。工单日志只在执行电脑上，读取时需要连到它。
 
 ```bash
 "$VF" ticket "${auth[@]}" list --target-node "$TARGET" --call-ref "$TICKET_REF"
@@ -102,4 +102,4 @@ auth=(--json --client-dir "$CLIENT" --passphrase-file "$CLIENT_PASS")
 
 `vibeface mcp` 提供标准输入输出服务。使用已加入的客户端目录和 `--passphrase-file` 或 `--passphrase-fd`。不要在 MCP 的标准输入中传入口令。远程服务使用支持认证的 `/mcp`，在本机通过 `vibeface mcp token create --label "工具客户端" --secret-output "$TOKEN_FILE"` 创建令牌，用 `mcp token revoke` 撤销。
 
-通过 `tools/list` 读取参数约束。两种接入都支持 `vibeface_bot_list`、`vibeface_bot_create`、`vibeface_bot_get`、`vibeface_bot_update`、`vibeface_bot_send` 和 `vibeface_bot_decide`，以及独立的 `vibeface_ticket_*` 工具。请检查 `isError` 和 `structuredContent`。安装和本机身份初始化使用 CLI，不能用远程工具绕过设备授权。
+通过 `tools/list` 读取参数约束。两种接入都支持 `vibeface_bot_list`、`vibeface_bot_create`、`vibeface_bot_get`、`vibeface_bot_update`、`vibeface_bot_send` 和 `vibeface_bot_decide`，以及独立的 `vibeface_ticket_*` 工具。请检查 `isError` 和 `structuredContent`。若收到 `structuredContent.error.code=outcome_unknown`，先查询原请求的回执。安装和本机身份初始化使用 CLI，不能用远程工具绕过设备授权。

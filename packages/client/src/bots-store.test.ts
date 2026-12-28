@@ -34,6 +34,7 @@ function makeBot(id: string, overrides: Partial<BotProfile> = {}): BotProfile {
     target_node: 'node-1',
     cwd: '/work',
     revision: 'r1',
+    revision_order: overrides.revision ?? 'r1',
     updated_at_ms: 1000,
     ...overrides,
   }
@@ -169,7 +170,9 @@ test('uncertain send locks draft/call_ref against edits & dismiss, blocks blind 
     if (method === 'bot_list') return { bots: [bot] }
     if (method === 'bot_get') return { bot, messages: [], next_before: null, pending: null }
     if (method === 'bot_send') {
-      if (failSend) throw new Error('request timed out')
+      if (failSend) throw Object.assign(new Error('设备还没确认结果。先确认原操作的结果，别重复提交。'), {
+        code: 'outcome_unknown',
+      })
       return {
         bot: { ...bot, updated_at_ms: 2000 },
         messages: [
@@ -1575,7 +1578,7 @@ test('older paginated proposal beyond 30 turns updates through pending -> dispat
       assert.equal(params.proposal_id, 'p-old')
       proposalState = 'dispatching'
       proposalDecisionRef = String(params.call_ref)
-      // Real server returns only the latest 30 turns (which does NOT contain p-old on turn 2!).
+      // Simulate a reply page that does not contain the older proposal.
       const start = totalTurns - 29
       return {
         bot: { ...bot, updated_at_ms: 5000 },
@@ -1742,4 +1745,88 @@ test('interrupted decideProposal on an older paginated card survives disconnect 
   assert.equal(decideCalls[0].params.call_ref, 'old-interrupted-ref')
   assert.equal((decideCalls[0].params.draft as Record<string, unknown>).title, '旧卡片')
   store.dispose()
+})
+
+test('one refresh reaches a remotely resolved proposal on the seventh loaded page with bounded parallel reads', async () => {
+  const store = createBotsStore({ pageSize: 1, pollIntervalMs: 5000 })
+  const bot = makeBot('bot-history')
+  let remoteDismissed = false
+  let active = 0
+  let peak = 0
+  const fake = createFakeTransport('net-history', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    assert.equal(method, 'bot_get')
+    const n = params.before ? Number(String(params.before).slice(2)) - 1 : 8
+    active += 1
+    peak = Math.max(peak, active)
+    await Promise.resolve()
+    active -= 1
+    const dismissed = n === 1 && remoteDismissed
+    return {
+      bot, next_before: n === 1 ? null : 'u-' + n, pending: null,
+      messages: [
+        { message_id: 'u-' + n, role: 'user', content: 'draft', created_at_ms: n * 2, proposals: [] },
+        {
+          message_id: 'reply-u-' + n, role: 'assistant', content: 'review', created_at_ms: n * 2 + 1,
+          proposals: [{
+            proposal_id: 'proposal-' + n, state: dismissed ? 'dismissed' : 'pending',
+            decision_ref: dismissed ? 'other-device' : null, ticket_id: null, ticket: null,
+            draft: { title: 'check', prompt: 'compile', agent: 'codex', target_node: 'node-1', cwd: '/work' },
+          }],
+        },
+      ],
+    } satisfies BotThread
+  })
+  store.setTransport(fake.transport)
+  try {
+    await flush()
+    for (let i = 0; i < 7; i += 1) await store.loadOlderMessages(bot.bot_id)
+    const first = () => store.getState().threads[bot.bot_id].thread?.messages[1].proposals[0]
+    assert.equal(first()?.proposal_id, 'proposal-1')
+    assert.equal(first()?.state, 'pending')
+    remoteDismissed = true
+    await store.refreshThread(bot.bot_id)
+    assert.equal(first()?.state, 'dismissed')
+    assert.equal(store.getState().threads[bot.bot_id].thread?.next_before, null)
+    assert.ok(peak <= 6)
+  } finally {
+    store.dispose()
+  }
+})
+
+test('a 32-turn write receipt cannot append old turns behind a smaller 30-turn read', async () => {
+  const store = createBotsStore({ pageSize: 30, callRefFactory: () => 'newest-turn' })
+  const bot = makeBot('bot-page-boundary')
+  const messages: BotThread['messages'] = Array.from({ length: 32 }, (_, i) => ({
+    message_id: 'q-' + i, role: 'user', content: 'question ' + i, created_at_ms: i,
+    call_ref: i === 31 ? 'newest-turn' : 'old-' + i, proposals: [],
+  }))
+  let sent = false
+  const fake = createFakeTransport('net-1', async (method) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    if (method === 'bot_send') {
+      sent = true
+      return { bot, messages, next_before: null, pending: 'q-31' }
+    }
+    assert.equal(method, 'bot_get')
+    return {
+      bot,
+      messages: sent ? messages.slice(2) : messages.slice(1, 31),
+      next_before: sent ? 'q-2' : 'q-1', pending: null,
+    }
+  })
+  store.setTransport(fake.transport)
+  try {
+    await flush()
+    store.setDraftText(bot.bot_id, 'question 31')
+    assert.ok(await store.sendMessage(bot.bot_id))
+    await store.refreshThread(bot.bot_id)
+    const state = store.getState().threads[bot.bot_id]
+    assert.deepEqual(state.thread?.messages.map((m) => m.message_id), messages.slice(2).map((m) => m.message_id))
+    assert.equal(state.replicaLagging, false)
+  } finally {
+    store.dispose()
+  }
 })

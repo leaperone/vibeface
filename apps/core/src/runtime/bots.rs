@@ -77,7 +77,7 @@ impl Runtime {
                     let payload = json!({"type":"bot_decide","network_id":network,"request":req});
                     let (value,_)=self.peer_transport_request(
                         &issuer,crate::net::RPC,&payload,Duration::from_secs(60),
-                        |err| err.context("decision outcome unknown; check the original proposal before retrying"),
+                        |err| err.context(vibeface_protocol::OutcomeUnknown("decision outcome unknown; check the original proposal before retrying".into())),
                     ).await?;
                     Ok(value)
                 }
@@ -97,8 +97,9 @@ impl Runtime {
             let _work = work;
             let _ = tx.send(write.await);
         })?;
-        rx.await
-            .context("Bot write outcome unknown; check the original request")?
+        rx.await.context(vibeface_protocol::OutcomeUnknown(
+            "Bot write outcome unknown; check the original request".into(),
+        ))?
     }
 
     async fn save_bot_profile(
@@ -393,9 +394,11 @@ impl Runtime {
                 isolation: None,
                 call_ref: Some(reference),
             };
-            self.ticket_create(network, &local, params)
-                .await
-                .context("dispatch outcome unknown; check the linked ticket before retrying")?;
+            self.ticket_create(network, &local, params).await.context(
+                vibeface_protocol::OutcomeUnknown(
+                    "dispatch outcome unknown; check the linked ticket before retrying".into(),
+                ),
+            )?;
         }
         let net = network.to_owned();
         let view = self

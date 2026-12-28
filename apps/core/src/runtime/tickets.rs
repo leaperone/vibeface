@@ -734,7 +734,11 @@ impl Runtime {
                 net::RPC,
                 payload,
                 std::time::Duration::from_secs(30),
-                |err| err.context("remote write outcome unknown; query ticket_get before retrying"),
+                |err| {
+                    err.context(vibeface_protocol::OutcomeUnknown(
+                        "remote write outcome unknown; query ticket_get before retrying".into(),
+                    ))
+                },
             )
             .await?;
         Ok(reply)

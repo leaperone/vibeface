@@ -6,7 +6,7 @@ use crate::{
     theme::{self, Palette},
     ui::{AssistantProviderMode, ChatTarget, DesktopState, FrozenWritePayload, Route, WriteKey},
     views::{
-        backend::{Command, Event},
+        backend::{Command, Event, WriteQueue},
         bots_state::{
             DEFAULT_AGENT, DraftStore, build_bot_create_request, build_bot_decide_request,
             build_bot_update_request, build_ticket_create_request, build_ticket_draft,
@@ -64,6 +64,7 @@ pub(crate) struct RetryConfirmation {
 
 pub struct Desktop {
     pub tx: mpsc::UnboundedSender<Command>,
+    queued_writes: WriteQueue,
     events: mpsc::UnboundedReceiver<Event>,
     snapshots: watch::Receiver<Arc<DesktopState>>,
     pub(crate) state: Arc<DesktopState>,
@@ -249,6 +250,7 @@ impl Desktop {
 
         Self {
             tx,
+            queued_writes: WriteQueue::default(),
             events,
             snapshots,
             state,
@@ -368,6 +370,14 @@ impl Desktop {
                     self.notice_is_error = error;
                 }
                 Event::StateUpdated => {}
+                Event::WriteProcessed(generation, key) => {
+                    // A completion can arrive between the snapshot check and this event.
+                    if self.snapshots.has_changed().unwrap_or(false) {
+                        self.state = self.snapshots.borrow_and_update().clone();
+                        snapshot_changed = true;
+                    }
+                    self.queued_writes.processed(generation, key);
+                }
                 Event::BotCreated { bot_id, .. } => {
                     self.bot_editor_mode = BotEditorMode::Closed;
                     self.bot_form_error = None;
@@ -720,6 +730,16 @@ impl Desktop {
         cx.notify();
     }
 
+    fn queue_write(&mut self, payload: FrozenWritePayload) {
+        if let Err(message) =
+            self.queued_writes
+                .submit(&self.tx, self.state.network_generation, payload)
+        {
+            self.notice = Some(message);
+            self.notice_is_error = true;
+        }
+    }
+
     pub(crate) fn submit_bot_form(&mut self, cx: &mut Context<Self>) {
         if !self.state.connected {
             self.bot_form_error = Some("当前未连接到个人网络，无法保存 Bot 设置。".into());
@@ -734,7 +754,6 @@ impl Desktop {
         let model = self.bot_model_input.read(cx).value().to_string();
         let target_node = self.bot_target_node_input.read(cx).value().to_string();
         let cwd = self.bot_cwd_input.read(cx).value().to_string();
-        let network_generation = self.state.network_generation;
 
         match &self.bot_editor_mode {
             BotEditorMode::Closed => {}
@@ -764,10 +783,7 @@ impl Desktop {
                 ) {
                     Ok(req) => {
                         self.bot_form_error = None;
-                        let _ = self.tx.send(Command::SubmitWrite {
-                            payload: FrozenWritePayload::BotCreate(req),
-                            network_generation,
-                        });
+                        self.queue_write(FrozenWritePayload::BotCreate(req));
                     }
                     Err(err) => {
                         self.bot_form_error = Some(err);
@@ -805,10 +821,7 @@ impl Desktop {
                 ) {
                     Ok(req) => {
                         self.bot_form_error = None;
-                        let _ = self.tx.send(Command::SubmitWrite {
-                            payload: FrozenWritePayload::BotUpdate(req),
-                            network_generation,
-                        });
+                        self.queue_write(FrozenWritePayload::BotUpdate(req));
                     }
                     Err(err) => {
                         self.bot_form_error = Some(err);
@@ -855,15 +868,12 @@ impl Desktop {
                     content.clone(),
                     || uuid::Uuid::new_v4().to_string(),
                 );
-                let _ = self.tx.send(Command::SubmitWrite {
-                    payload: FrozenWritePayload::BotSend(BotSendRequest {
-                        bot_id,
-                        content,
-                        call_ref,
-                        intent,
-                    }),
-                    network_generation: self.state.network_generation,
-                });
+                self.queue_write(FrozenWritePayload::BotSend(BotSendRequest {
+                    bot_id,
+                    content,
+                    call_ref,
+                    intent,
+                }));
             }
             ChatTarget::LocalAssistant => {
                 if self.state.chat_busy {
@@ -996,10 +1006,7 @@ impl Desktop {
         };
 
         self.proposal_errors.remove(&proposal_id);
-        let _ = self.tx.send(Command::SubmitWrite {
-            payload: FrozenWritePayload::BotDecide(req),
-            network_generation: self.state.network_generation,
-        });
+        self.queue_write(FrozenWritePayload::BotDecide(req));
         cx.notify();
     }
 
@@ -1018,10 +1025,7 @@ impl Desktop {
         if self.state.writes.get(&key).is_some_and(|w| w.is_locked()) {
             return;
         }
-        let _ = self.tx.send(Command::SubmitWrite {
-            payload: FrozenWritePayload::BotDecide(req),
-            network_generation: self.state.network_generation,
-        });
+        self.queue_write(FrozenWritePayload::BotDecide(req));
         cx.notify();
     }
 
@@ -1066,10 +1070,7 @@ impl Desktop {
         match build_ticket_create_request(&draft, call_ref, &resolved) {
             Ok(req) => {
                 self.ticket_form_error = None;
-                let _ = self.tx.send(Command::SubmitWrite {
-                    payload: FrozenWritePayload::TicketCreate(req),
-                    network_generation: self.state.network_generation,
-                });
+                self.queue_write(FrozenWritePayload::TicketCreate(req));
             }
             Err(err) => {
                 self.ticket_form_error = Some(err);
@@ -1195,12 +1196,9 @@ impl Desktop {
         match build_ticket_create_request(&draft, call_ref, &resolved) {
             Ok(req) => {
                 self.retry_form_error = None;
-                let _ = self.tx.send(Command::SubmitWrite {
-                    payload: FrozenWritePayload::TicketRetry {
-                        source_ticket_id,
-                        req,
-                    },
-                    network_generation: self.state.network_generation,
+                self.queue_write(FrozenWritePayload::TicketRetry {
+                    source_ticket_id,
+                    req,
                 });
             }
             Err(err) => {
@@ -1227,10 +1225,7 @@ impl Desktop {
         {
             return;
         }
-        let _ = self.tx.send(Command::SubmitWrite {
-            payload: FrozenWritePayload::TicketCancel { ticket_id, reason },
-            network_generation: self.state.network_generation,
-        });
+        self.queue_write(FrozenWritePayload::TicketCancel { ticket_id, reason });
         cx.notify();
     }
 

@@ -43,13 +43,6 @@ export function toTicketSubmissionConnection(
 export type TicketSubmissionScope =
   | { readonly kind: 'create'; readonly networkId: string }
   | { readonly kind: 'ticket-retry'; readonly networkId: string; readonly ticketId: string }
-  | {
-      readonly kind: 'proposal-retry'
-      readonly networkId: string
-      readonly proposalId: string
-      readonly ticketId: string
-      readonly botId?: string
-    }
 
 export function createTicketScope(networkId: string): TicketSubmissionScope {
   return { kind: 'create', networkId }
@@ -59,34 +52,9 @@ export function ticketRetryScope(networkId: string, ticketId: string): TicketSub
   return { kind: 'ticket-retry', networkId, ticketId }
 }
 
-export function proposalRetryScope(
-  networkId: string,
-  proposalId: string,
-  ticketId: string,
-  botId?: string,
-): TicketSubmissionScope {
-  return { kind: 'proposal-retry', networkId, proposalId, ticketId, ...(botId ? { botId } : {}) }
-}
-
+// A retry started in chat and one started from ticket details refer to the same original work.
 function ticketSubmissionScopeKey(scope: TicketSubmissionScope): string {
-  switch (scope.kind) {
-    case 'create':
-      return JSON.stringify(['create', scope.networkId])
-    case 'ticket-retry':
-      return JSON.stringify(['ticket-retry', scope.networkId, scope.ticketId])
-    case 'proposal-retry':
-      return JSON.stringify([
-        'proposal-retry',
-        scope.networkId,
-        scope.botId ?? '',
-        scope.proposalId,
-        scope.ticketId,
-      ])
-    default: {
-      const _exhaustive: never = scope
-      return String(_exhaustive)
-    }
-  }
+  return JSON.stringify([scope.networkId, scope.kind, scope.kind === 'ticket-retry' ? scope.ticketId : null])
 }
 
 export interface FrozenTicketRequest {

@@ -24,7 +24,7 @@ import {
   canManualResubmit,
   isTicketSubmissionBusy,
   isTicketSubmissionGuarded,
-  proposalRetryScope,
+  ticketRetryScope,
   ticketSubmissionStore,
   toTicketSubmissionConnection,
 } from '@vibeface/client/ticket-submission.ts'
@@ -114,9 +114,9 @@ export function ProposalCard({
   const submissionScope = useMemo(
     () =>
       activeNetworkId && linkedTicketId
-        ? proposalRetryScope(activeNetworkId, proposal.proposal_id, linkedTicketId)
+        ? ticketRetryScope(activeNetworkId, linkedTicketId)
         : null,
-    [activeNetworkId, proposal.proposal_id, linkedTicketId],
+    [activeNetworkId, linkedTicketId],
   )
   const submissionConnection = useMemo(
     () => toTicketSubmissionConnection(ready, rpc),

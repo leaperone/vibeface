@@ -10,7 +10,6 @@ use vibeface_client::{
 
 pub const ALLOWED_AGENTS: [&str; 3] = ["codex", "claude", "antigravity"];
 pub const DEFAULT_AGENT: &str = "codex";
-pub const MAX_OLDER_PAGE_REFRESH_READS: usize = 6;
 
 /// Whether a GPUI `PressEnter` event should submit the composer.
 /// Shift+Enter inserts a newline; active IME composition never submits.
@@ -734,6 +733,7 @@ pub fn reconcile_bot_send_match(req: &BotSendRequest, thread: &BotThread) -> boo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BotDecideReconcile {
     Applied,
+    Conflict,
     StillDispatching,
     PendingOnNode,
     ProposalMissing,
@@ -751,13 +751,17 @@ pub fn reconcile_bot_decide_match(
     else {
         return BotDecideReconcile::ProposalMissing;
     };
-    match proposal.state {
-        ProposalState::Pending => BotDecideReconcile::PendingOnNode,
-        ProposalState::Dismissed | ProposalState::Linked => BotDecideReconcile::Applied,
-        ProposalState::Dispatching => match req.decision {
-            BotDecision::Dismiss => BotDecideReconcile::Applied,
-            BotDecision::Dispatch => BotDecideReconcile::StillDispatching,
-        },
+    if proposal.state == ProposalState::Pending {
+        return BotDecideReconcile::PendingOnNode;
+    }
+    if proposal.decision_ref.as_deref() != Some(req.call_ref.as_str()) {
+        return BotDecideReconcile::Conflict;
+    }
+    match (req.decision, proposal.state) {
+        (BotDecision::Dismiss, ProposalState::Dismissed)
+        | (BotDecision::Dispatch, ProposalState::Linked) => BotDecideReconcile::Applied,
+        (BotDecision::Dispatch, ProposalState::Dispatching) => BotDecideReconcile::StillDispatching,
+        _ => BotDecideReconcile::Conflict,
     }
 }
 
@@ -775,53 +779,39 @@ pub fn reconcile_ticket_match<'a>(
     })
 }
 
-/// Clears proposal write locks once a freshly read thread confirms the proposal reached a
-/// resolved state (`Linked` or `Dismissed`, or `Dispatching` when the frozen decision was
-/// `Dismiss`). Never clears an active `Dispatch` write while still `Dispatching`.
+/// Compare a decision with its own signed receipt. A different device can win the race.
 pub fn reconcile_proposal_writes(
     writes: &mut BTreeMap<WriteKey, WriteStatus>,
     bot_id: &str,
     thread: &BotThread,
-) -> Vec<String> {
-    let proposals: BTreeMap<&str, ProposalState> = thread
-        .messages
-        .iter()
-        .flat_map(|m| m.proposals.iter())
-        .map(|p| (p.proposal_id.as_str(), p.state))
-        .collect();
-    let mut resolved_ids = Vec::new();
-    writes.retain(|key, status| match key {
-        WriteKey::BotDecide {
-            bot_id: k_bot,
+) -> Vec<(String, BotDecideReconcile)> {
+    let mut resolved = Vec::new();
+    writes.retain(|key, status| {
+        let WriteKey::BotDecide {
+            bot_id: owner,
             proposal_id,
-        } if k_bot == bot_id => {
-            let Some(&state) = proposals.get(proposal_id.as_str()) else {
-                return true;
-            };
-            let resolved = match status {
-                WriteStatus::Uncertain { frozen, .. } => match &frozen.payload {
-                    FrozenWritePayload::BotDecide(req) => {
-                        matches!(
-                            (req.decision, state),
-                            (_, ProposalState::Linked | ProposalState::Dismissed)
-                                | (BotDecision::Dismiss, ProposalState::Dispatching)
-                        )
-                    }
-                    _ => matches!(state, ProposalState::Linked | ProposalState::Dismissed),
-                },
-                WriteStatus::Refused { .. } => state != ProposalState::Pending,
-                WriteStatus::InFlight { .. } => false,
-            };
-            if resolved {
-                resolved_ids.push(proposal_id.clone());
-                false
-            } else {
-                true
+        } = key
+        else {
+            return true;
+        };
+        if owner != bot_id {
+            return true;
+        }
+        if let WriteStatus::Uncertain { frozen, .. } = status
+            && let FrozenWritePayload::BotDecide(req) = &frozen.payload
+        {
+            let result = reconcile_bot_decide_match(req, thread);
+            if matches!(
+                result,
+                BotDecideReconcile::Applied | BotDecideReconcile::Conflict
+            ) {
+                resolved.push((proposal_id.clone(), result));
+                return false;
             }
         }
-        _ => true,
+        true
     });
-    resolved_ids
+    resolved
 }
 
 fn proposal_rank(proposal: &BotProposal) -> u8 {
@@ -894,7 +884,7 @@ fn merge_message(existing: &BotMessage, incoming: BotMessage) -> BotMessage {
 /// Inserts or updates a freshly returned `BotProfile` in the sorted bot list.
 pub fn merge_bot_profile(bots: &mut Vec<BotProfile>, fresh: BotProfile) {
     if let Some(existing) = bots.iter_mut().find(|b| b.bot_id == fresh.bot_id) {
-        if fresh.updated_at_ms >= existing.updated_at_ms {
+        if fresh.revision_order >= existing.revision_order {
             *existing = fresh;
         }
     } else {
@@ -912,7 +902,7 @@ pub fn merge_bot_list(
     let mut by_id: BTreeMap<String, BotProfile> = BTreeMap::new();
     for bot in fetched {
         if let Some(written) = recent_writes.get(&bot.bot_id) {
-            if bot.revision == written.revision || bot.updated_at_ms > written.updated_at_ms {
+            if bot.revision_order >= written.revision_order {
                 recent_writes.remove(&bot.bot_id);
                 by_id.insert(bot.bot_id.clone(), bot);
             } else {
@@ -1049,7 +1039,7 @@ pub fn merge_bot_thread_with_mode(
         return fetched;
     };
 
-    let bot = if existing.bot.updated_at_ms > fetched.bot.updated_at_ms {
+    let bot = if existing.bot.revision_order > fetched.bot.revision_order {
         existing.bot.clone()
     } else {
         fetched.bot
@@ -1517,6 +1507,7 @@ mod tests {
             target_node: None,
             cwd: "/workspace".into(),
             revision: rev.into(),
+            revision_order: rev.into(),
             updated_at_ms,
         }
     }
@@ -1825,6 +1816,7 @@ mod tests {
             target_node: None,
             cwd: "/repo".into(),
             revision: "rev-2".into(),
+            revision_order: "rev-2".into(),
             updated_at_ms: 200,
         };
         let create_req = BotCreateRequest {
@@ -1915,6 +1907,31 @@ mod tests {
             reconcile_bot_decide_match(&decide_dispatch, &thread),
             BotDecideReconcile::StillDispatching
         );
+        let different_ref = BotDecideRequest {
+            call_ref: "another-decision".into(),
+            ..decide_dispatch.clone()
+        };
+        let dismiss = BotDecideRequest {
+            decision: BotDecision::Dismiss,
+            draft: None,
+            ..decide_dispatch.clone()
+        };
+        for other in [different_ref, dismiss] {
+            assert_eq!(
+                reconcile_bot_decide_match(&other, &thread),
+                BotDecideReconcile::Conflict
+            );
+            let mut writes = BTreeMap::new();
+            let payload = FrozenWritePayload::BotDecide(other);
+            let key = payload.write_key();
+            let frozen = begin_new_write(&mut writes, payload, "node-1".into(), 1).unwrap();
+            finish_write_err(&mut writes, key, frozen, false, "interrupted".into());
+            assert_eq!(
+                reconcile_proposal_writes(&mut writes, "bot-1", &thread),
+                vec![("prop-1".into(), BotDecideReconcile::Conflict)]
+            );
+            assert!(writes.is_empty());
+        }
         let decide_missing = BotDecideRequest {
             bot_id: "bot-1".into(),
             proposal_id: "prop-older-unloaded".into(),
@@ -2149,6 +2166,78 @@ mod tests {
         // Polling stops once the older proposal's ticket is terminal.
         desktop_state.bot_threads.insert("bot-1".into(), thread);
         assert!(!should_poll_active(&desktop_state));
+    }
+
+    #[test]
+    fn logical_profile_order_wins_over_device_clock_and_activity_time() {
+        let old = sample_bot("bot-1", "old", "rev-1", 9000);
+        let fresh = sample_bot("bot-1", "edited", "rev-2", 100);
+        let mut bots = vec![old.clone()];
+        merge_bot_profile(&mut bots, fresh.clone());
+        assert_eq!(bots[0].name, "edited");
+        let mut writes = BTreeMap::from([(old.bot_id.clone(), old.clone())]);
+        assert_eq!(
+            merge_bot_list(vec![fresh.clone()], &mut writes),
+            vec![fresh.clone()]
+        );
+        assert!(writes.is_empty());
+        let thread = |bot| BotThread {
+            bot,
+            messages: vec![],
+            next_before: None,
+            pending: None,
+        };
+        let merged =
+            merge_bot_thread_with_mode(Some(&thread(old)), thread(fresh), ThreadMergeMode::Latest);
+        assert_eq!(merged.bot.name, "edited");
+    }
+
+    #[test]
+    fn explicitly_refreshing_many_pending_pages_reaches_the_oldest_proposal() {
+        let mut thread = BotThread {
+            bot: sample_bot("bot-1", "Bot", "rev-1", 100),
+            messages: vec![],
+            next_before: None,
+            pending: None,
+        };
+        for i in 0..8 {
+            thread.messages.push(BotMessage {
+                call_ref: None,
+                message_id: format!("u-{i}"),
+                role: BotRole::User,
+                content: "draft".into(),
+                created_at_ms: i,
+                proposals: vec![],
+            });
+            thread.messages.push(BotMessage {
+                call_ref: None,
+                message_id: format!("reply-u-{i}"),
+                role: BotRole::Assistant,
+                content: "review".into(),
+                created_at_ms: i,
+                proposals: vec![BotProposal {
+                    proposal_id: format!("p-{i}"),
+                    draft: sample_draft(),
+                    state: ProposalState::Pending,
+                    ticket: None,
+                    ticket_id: None,
+                    decision_ref: None,
+                }],
+            });
+        }
+        let covered = HashSet::from(["u-7".to_owned()]);
+        let mut visited = HashSet::new();
+        while let Some(plan) = next_older_refresh_cursor(
+            &thread,
+            &covered,
+            &visited,
+            &OlderRefreshTargets::for_explicit_refresh(),
+            1,
+        ) {
+            assert!(visited.insert(plan.before));
+        }
+        assert_eq!(visited.len(), 7);
+        assert!(visited.contains("u-1"));
     }
 
     #[test]

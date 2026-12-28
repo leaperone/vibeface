@@ -1136,3 +1136,6 @@ impl Runtime {
         Ok(json!({ "providers": results }))
     }
 }
+
+#[cfg(test)]
+mod tests;

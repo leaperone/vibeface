@@ -212,6 +212,16 @@ pub(crate) fn json_error_payload(error: &anyhow::Error) -> Value {
         }
         return json!({ "ok": false, "error": inner });
     }
+    if error.is::<vibeface_protocol::OutcomeUnknown>() {
+        return json!({
+            "ok":false,
+            "error":{
+                "code":vibeface_protocol::OutcomeUnknown::CODE,
+                "message":"The device did not confirm the result.",
+                "action":"Read the original operation's status before retrying with the same request and target."
+            }
+        });
+    }
     let code = if error.downcast_ref::<maintenance::Busy>().is_some() {
         "node_busy"
     } else if error.downcast_ref::<maintenance::Refused>().is_some() {
@@ -950,6 +960,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vf-onboard-{label}-{}", uuid::Uuid::new_v4()));
         privatefs::create_dir(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn machine_error_does_not_report_an_unconfirmed_write_as_refused() {
+        let error: anyhow::Error = vibeface_protocol::OutcomeUnknown("unconfirmed".into()).into();
+        let payload = json_error_payload(&error);
+        assert_eq!(payload["error"]["code"], "outcome_unknown");
+        assert_eq!(payload["ok"], false);
+        assert!(payload["error"]["action"].is_string());
     }
 
     #[test]

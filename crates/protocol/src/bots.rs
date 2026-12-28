@@ -143,6 +143,8 @@ pub struct BotProfile {
     pub target_node: Option<String>,
     pub cwd: String,
     pub revision: String,
+    /// Lexicographically sortable (logical version, signing Node), independent of device clocks.
+    pub revision_order: String,
     pub updated_at_ms: i64,
 }
 
@@ -461,6 +463,7 @@ mod tests {
             target_node: None,
             cwd: "/workspace/repo".into(),
             revision: "rev-1".into(),
+            revision_order: "0000000000000001-a".into(),
             updated_at_ms: 1_700_000_000_000,
         }
     }
@@ -707,6 +710,7 @@ mod tests {
                     "agent": "codex",
                     "cwd": "",
                     "revision": "rev-1",
+                    "revision_order": "0000000000000001-a",
                     "updated_at_ms": 1,
                     extra: "x"
                 }))

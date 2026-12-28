@@ -83,6 +83,7 @@ pub(super) fn project(db: &Connection, entry: &JournalEntry, record: &BotRecord)
                 cwd: config.cwd.clone(),
                 target_node: config.target_node.clone(),
                 revision: crate::crypto::digest(&serde_json::to_vec(entry)?),
+                revision_order: format!("{version:016x}-{author}"),
                 updated_at_ms: now,
             };
             // Offline edits converge by logical version and signing Node, never wall-clock order.

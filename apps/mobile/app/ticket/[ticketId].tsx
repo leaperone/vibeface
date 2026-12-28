@@ -303,7 +303,7 @@ export default function TicketDetailScreen() {
           cwd: retryCwd,
           target_node: retryTargetNode ?? undefined,
           agent: retryAgent,
-          model: retryModel.trim() || undefined,
+          model: retryModel.trim(),
         })
       } catch (err) {
         setRetryError(botErrorMessage(err, '重新派发工单'))

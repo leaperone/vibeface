@@ -122,7 +122,7 @@ export interface BotsStoreOptions {
   callRefFactory?: () => string
 }
 
-const DEFAULT_PAGE_SIZE = 30
+const DEFAULT_PAGE_SIZE = 32
 const DEFAULT_SUBSCRIBE_DEBOUNCE_MS = 200
 const DEFAULT_POLL_INTERVAL_MS = 2500
 const DEFAULT_MAX_POLL_TICKS = 40
@@ -488,6 +488,7 @@ function sortBotsByActivity(bots: readonly BotProfile[]): BotProfile[] {
 function upsertBotProfile(bots: readonly BotProfile[], profile: BotProfile): BotProfile[] {
   const existing = bots.find((item) => item.bot_id === profile.bot_id)
   if (existing) {
+    if (existing.revision_order > profile.revision_order) return [...bots]
     return sortBotsByActivity(bots.map((item) => (item.bot_id === profile.bot_id ? profile : item)))
   }
   return sortBotsByActivity([profile, ...bots])
@@ -525,7 +526,7 @@ function mergeThreadRead(
     }
   }
   if (!replicaLagging && guards.writeProfile) {
-    if (incoming.bot.updated_at_ms < guards.writeProfile.updated_at_ms) {
+    if (incoming.bot.revision_order < guards.writeProfile.revision_order) {
       replicaLagging = true
     }
   }
@@ -535,7 +536,6 @@ function mergeThreadRead(
     for (const msg of prevThread.messages) {
       if (guards.authoritativeMessageIds.has(msg.message_id) && !mergedMessageIds.has(msg.message_id)) {
         mergedMessages.push(msg)
-        mergedMessageIds.add(msg.message_id)
       }
     }
   }
@@ -557,9 +557,9 @@ function mergeThreadRead(
   // Protect bot profile against a lagging read downgrading an acknowledged write revision.
   let bot = incoming.bot
   if (guards.writeProfile) {
-    if (incoming.bot.revision === guards.writeProfile.revision || incoming.bot.updated_at_ms > guards.writeProfile.updated_at_ms) {
+    if (incoming.bot.revision_order >= guards.writeProfile.revision_order) {
       guards.writeProfile = null
-    } else if (incoming.bot.updated_at_ms < guards.writeProfile.updated_at_ms) {
+    } else {
       bot = guards.writeProfile
     }
   }
@@ -780,7 +780,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     const selected: string[] = []
     const seen = new Set<string>()
     const add = (before: string) => {
-      if (selected.length >= MAX_OLDER_PAGES_PER_REFRESH || seen.has(before)) return
+      if (seen.has(before)) return
       seen.add(before)
       selected.push(before)
     }
@@ -1194,9 +1194,9 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
             if (reqSeq < wSeq || writeProfile.updated_at_ms > 0) {
               byId.set(botId, writeProfile)
             }
-          } else if (serverItem.revision === writeProfile.revision || serverItem.updated_at_ms > writeProfile.updated_at_ms) {
+          } else if (serverItem.revision_order >= writeProfile.revision_order) {
             botWriteProfiles.delete(botId)
-          } else if (serverItem.updated_at_ms < writeProfile.updated_at_ms || reqSeq < wSeq) {
+          } else {
             byId.set(botId, writeProfile)
           }
         }
@@ -1287,14 +1287,16 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       })
 
       const fetchedOlderByCursor = new Map<string, BotThread>()
-      if (cursorsToRefresh.length > 0) {
+      // Bound parallel reads, not the set of visible pages that can receive an update.
+      for (let start = 0; start < cursorsToRefresh.length; start += MAX_OLDER_PAGES_PER_REFRESH) {
+        const batch = cursorsToRefresh.slice(start, start + MAX_OLDER_PAGES_PER_REFRESH)
         const fetched = await Promise.all(
-          cursorsToRefresh.map(async (before) => {
+          batch.map(async (before) => {
             const pageThread = await getBot(active.rpc, botId, { before, limit: pageSize })
             return [before, pageThread] as const
           }),
         )
-        if (!isActiveSession(epoch, active)) return false
+        if (!isActiveSession(epoch, active) || reqSeq < (latestThreadAppliedSeq.get(botId) ?? 0)) return false
         for (const [before, pageThread] of fetched) {
           fetchedOlderByCursor.set(before, pageThread)
         }
@@ -1643,10 +1645,13 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     }
   }
 
-  function applyAuthoritativeThreadWrite(botId: string, returned: BotThread, writeSeq: number) {
+  function applyAuthoritativeThreadWrite(botId: string, returned: BotThread, writeSeq: number, sentRef?: string) {
     const { ackSet, decided } = guardsForBot(botId)
     for (const msg of returned.messages) {
-      ackSet.add(msg.message_id)
+      // Only the submitted turn is acknowledged by this call. Other messages can
+      // legitimately slide out of a smaller read page and must not move to its end.
+      if (sentRef && msg.role === 'user' && (msg.call_ref === sentRef ||
+          (!msg.call_ref && msg.message_id === returned.pending))) ackSet.add(msg.message_id)
       for (const proposal of msg.proposals) {
         if (proposal.state !== 'pending') {
           decided.set(proposal.proposal_id, proposal)
@@ -1754,7 +1759,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       if (!isActiveSession(epoch, active)) return null
       const writeSeq = ++seq
       pollTicks = 0
-      applyAuthoritativeThreadWrite(botId, returned, writeSeq)
+      applyAuthoritativeThreadWrite(botId, returned, writeSeq, request.call_ref)
       updateComposer(botId, (prev) => ({
         ...emptyComposerState(),
         intent: prev.intent,
@@ -1969,7 +1974,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
                 )
                 const updatedThread: BotThread = {
                   ...currentThread,
-                  bot: olderFresh.bot.updated_at_ms >= currentThread.bot.updated_at_ms ? olderFresh.bot : currentThread.bot,
+                  bot: olderFresh.bot.revision_order >= currentThread.bot.revision_order ? olderFresh.bot : currentThread.bot,
                   messages: assembled.messages,
                   next_before: pagination.olderPages[0]?.nextBefore ?? currentThread.next_before ?? null,
                 }

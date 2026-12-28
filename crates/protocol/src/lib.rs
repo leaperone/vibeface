@@ -7,6 +7,20 @@ pub mod tickets;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// A write may have reached the target. Verify the original receipt before retrying.
+#[derive(Debug)]
+pub struct OutcomeUnknown(pub String);
+
+impl OutcomeUnknown {
+    pub const CODE: &'static str = "outcome_unknown";
+}
+impl std::fmt::Display for OutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for OutcomeUnknown {}
+
 /// Whether this Node may append to its own log (design 5.7 and 5.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -208,12 +208,12 @@ pub async fn handle_jsonrpc(profile: &Profile, request: Value) -> Option<Value> 
             let result = match params.get("arguments") {
                 None | Some(Value::Null) => match call_tool(profile, name, json!({})).await {
                     Ok(value) => mcp::tool_result_ok(&value),
-                    Err(error) => mcp::tool_result_err(format!("{error:#}")),
+                    Err(error) => mcp::tool_call_error(&error, format!("{error:#}")),
                 },
                 Some(value) if value.is_object() => {
                     match call_tool(profile, name, value.clone()).await {
                         Ok(value) => mcp::tool_result_ok(&value),
-                        Err(error) => mcp::tool_result_err(format!("{error:#}")),
+                        Err(error) => mcp::tool_call_error(&error, format!("{error:#}")),
                     }
                 }
                 Some(_) => mcp::tool_result_err("tool arguments must be a JSON object"),

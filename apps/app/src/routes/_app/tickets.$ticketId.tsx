@@ -326,7 +326,7 @@ function TicketDetailPage() {
           cwd: retryCwd,
           target_node: retryTargetNode,
           agent: retryAgent,
-          model: retryModel.trim() || undefined,
+          model: retryModel.trim(),
         })
       } catch (err) {
         setRetryError(botErrorMessage(err, '创建重试工单'))

@@ -39,6 +39,7 @@ const sampleBot: BotProfile = {
   target_node: 'node-a',
   cwd: '/repo',
   revision: 'rev-1',
+  revision_order: 'rev-1',
   updated_at_ms: 1000,
 }
 
@@ -464,6 +465,13 @@ test('buildRetryTicketInput requires terminal state and a new request reference'
   assert.throws(() => buildRetryTicketInput(finishedDetail, { cwd: 'relative/path' }, 'retry-ref-1'), /绝对路径/)
   assert.throws(() => buildRetryTicketInput(finishedDetail, { agent: 'invalid' }, 'retry-ref-1'), /执行代理仅支持/)
 
+  const cleared = buildRetryTicketInput(
+    { ...finishedDetail, model: 'previous-model' },
+    { agent: 'claude', model: '' },
+    'retry-changed-agent',
+  )
+  assert.equal(cleared.agent, 'claude')
+  assert.equal(cleared.model, undefined)
   const retry = buildRetryTicketInput(finishedDetail, { title: '重试：运行测试' }, 'retry-ref-1')
   assert.deepEqual(retry, {
     title: '重试：运行测试',
