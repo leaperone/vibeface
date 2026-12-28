@@ -40,6 +40,13 @@ impl Provider {
     }
 }
 
+/// An exact command on PATH takes precedence over aliases in any earlier directory.
+pub fn command_on_path(name: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .flat_map(|dir| program::candidates(&dir.join(name)))
+        .find(|candidate| program::runnable(candidate))
+}
+
 /// Resolve a local Agent command using the same search order on first setup and replay.
 /// The caller supplies the host paths so isolated tests never inspect user installations.
 pub fn find_program(

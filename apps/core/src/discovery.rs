@@ -304,13 +304,7 @@ pub fn runnable(program: &Path, path: Option<&OsString>) -> bool {
     if program.components().count() != 1 || program.is_absolute() {
         return program::runnable(program);
     }
-    path.is_some_and(|paths| {
-        std::env::split_paths(paths).any(|dir| {
-            program::candidates(&dir.join(program))
-                .iter()
-                .any(|candidate| program::runnable(candidate))
-        })
-    })
+    vibeface_control::provider::command_on_path(program, path.map(OsString::as_os_str)).is_some()
 }
 
 /// Provider paths for this device, each `None` when it stays as it is, and the providers to

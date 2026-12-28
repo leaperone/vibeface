@@ -799,7 +799,9 @@ fn same_relay_tokens(stored: &Value, req: &crate::Init) -> bool {
     matches.into_iter().all(|matching| matching)
 }
 
-fn same_provider_bin(stored: &Value, requested: &Path) -> bool {
+fn same_provider_bin(stored: &Value, requested: &Path, path: Option<&std::ffi::OsStr>) -> bool {
+    use vibeface_control::provider::{command_on_path, find_program};
+
     let Some(existing) = stored.as_str().map(Path::new) else {
         return false;
     };
@@ -819,13 +821,15 @@ fn same_provider_bin(stored: &Value, requested: &Path) -> bool {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
-    let resolved = vibeface_control::provider::find_program(
-        name,
-        std::env::var_os("PATH").as_deref(),
-        dir("HOME").or_else(|| dir("USERPROFILE")).as_deref(),
-        dir("NVM_DIR").as_deref(),
-        !cfg!(test),
-    );
+    let resolved = command_on_path(requested, path).or_else(|| {
+        find_program(
+            name,
+            path,
+            dir("HOME").or_else(|| dir("USERPROFILE")).as_deref(),
+            dir("NVM_DIR").as_deref(),
+            !cfg!(test),
+        )
+    });
     resolved.as_deref() == Some(existing)
 }
 
@@ -908,8 +912,10 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
     }
     // Initialization collects executable overrides into a map keyed by provider.
     let mut seen_bins = std::collections::HashSet::new();
+    let search_path = std::env::var_os("PATH");
     if req.bins.iter().rev().any(|(provider, path)| {
-        seen_bins.insert(provider.name()) && !same_provider_bin(&cfg["bins"][provider.name()], path)
+        seen_bins.insert(provider.name())
+            && !same_provider_bin(&cfg["bins"][provider.name()], path, search_path.as_deref())
     }) {
         conflicts.push("--bin");
     }
@@ -1432,6 +1438,28 @@ mod tests {
         assert!(reply.contains("init_config_conflict"));
         assert!(reply.contains("--relay-operator-token") && reply.contains("--relay-token"));
         assert!(!reply.contains(&configured) && !reply.contains(&replacement));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reinitialization_prefers_a_later_exact_command_over_an_earlier_alias() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("command-precedence")?;
+        let early = dir.join("early");
+        let late = dir.join("late");
+        let alias = early.join("cursor-agent");
+        let exact = late.join("agent");
+        for file in [&alias, &exact] {
+            fs::create_dir(file.parent().unwrap())?;
+            fs::write(file, "#!/bin/sh\nexit 1\n")?;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700))?;
+        }
+        let path = std::env::join_paths([early, late])?;
+        let name = Path::new("agent");
+        assert!(!same_provider_bin(&json!(alias), name, Some(&path)));
+        assert!(same_provider_bin(&json!(exact), name, Some(&path)));
         fs::remove_dir_all(dir)?;
         Ok(())
     }
