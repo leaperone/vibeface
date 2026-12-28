@@ -767,21 +767,36 @@ fn same_relay_url(stored: &str, requested: &str) -> bool {
         .is_some_and(|(stored, requested)| stored == requested)
 }
 
-fn same_relay_token(existing: &Value, file: &Path) -> bool {
-    let Some(expected) = existing.as_str() else {
-        return false;
-    };
-    let Ok(raw) = fs::read_to_string(file).map(Zeroizing::new) else {
-        return false;
-    };
+// Distinguish a valid but superseded value from an unreadable or invalid input.
+fn relay_token_match(existing: &Value, file: &Path) -> Option<bool> {
+    let expected = existing.as_str()?;
+    let raw = Zeroizing::new(fs::read_to_string(file).ok()?);
     let given = raw.trim();
-    expected.len() == 64
-        && given.len() == 64
-        && given
+    if expected.len() != 64 || given.len() != 64 || !given.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(
+        given
             .bytes()
             .zip(expected.bytes())
             .fold(0_u8, |diff, (a, b)| diff | (a ^ b))
-            == 0
+            == 0,
+    )
+}
+
+fn same_relay_tokens(stored: &Value, req: &crate::Init) -> bool {
+    // Core validates every file, assigning the last token to the first matching --relay.
+    let mut matches = vec![true; req.relays.len()];
+    for (named, file) in &req.relay_tokens {
+        let Some(index) = req.relays.iter().position(|url| same_relay_url(url, named)) else {
+            return false;
+        };
+        let Some(matching) = relay_token_match(&stored[index]["token"], file) else {
+            return false;
+        };
+        matches[index] = matching;
+    }
+    matches.into_iter().all(|matching| matching)
 }
 
 /// Compare only explicit options. An omitted flag never changes an existing Node.
@@ -861,11 +876,12 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
             conflicts.push("--model");
         }
     }
-    if !req.bins.is_empty()
-        && req.bins.iter().any(|(provider, path)| {
-            cfg["bins"][provider.name()].as_str().map(Path::new) != Some(path.as_path())
-        })
-    {
+    // Initialization collects executable overrides into a map keyed by provider.
+    let mut seen_bins = std::collections::HashSet::new();
+    if req.bins.iter().rev().any(|(provider, path)| {
+        seen_bins.insert(provider.name())
+            && cfg["bins"][provider.name()].as_str().map(Path::new) != Some(path.as_path())
+    }) {
         conflicts.push("--bin");
     }
     if let Some(socket) = &req.codex_socket
@@ -892,22 +908,8 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
             conflicts.push("--relay");
         }
     }
-    if !req.relay_tokens.is_empty() {
-        let missing = req.relay_tokens.iter().any(|(url, token_file)| {
-            !cfg["network"]["relays"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|entry| {
-                    entry["url"]
-                        .as_str()
-                        .is_some_and(|stored| same_relay_url(stored, url))
-                        && same_relay_token(&entry["token"], token_file)
-                })
-        });
-        if missing {
-            conflicts.push("--relay-token");
-        }
+    if !req.relay_tokens.is_empty() && !same_relay_tokens(&cfg["network"]["relays"], req) {
+        conflicts.push("--relay-token");
     }
     if let Some(addr) = req.relay_listen
         && cfg["network"]["relay_listen"].as_str() != Some(&addr.to_string())
@@ -922,7 +924,7 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
         conflicts.push("--relay-url");
     }
     if let Some(file) = &req.relay_operator_token
-        && !same_relay_token(&cfg["network"]["relay_operator_token"], file)
+        && relay_token_match(&cfg["network"]["relay_operator_token"], file) != Some(true)
     {
         conflicts.push("--relay-operator-token");
     }
@@ -1401,6 +1403,50 @@ mod tests {
         assert!(reply.contains("init_config_conflict"));
         assert!(reply.contains("--relay-operator-token") && reply.contains("--relay-token"));
         assert!(!reply.contains(&configured) && !reply.contains(&replacement));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reinitialization_checks_the_last_override_and_validates_every_token_file() -> Result<()> {
+        use vibeface_control::provider::Provider;
+        let dir = test_dir("init-overrides")?;
+        let first = dir.join("first");
+        let last = dir.join("last");
+        let url = "https://relay.example";
+        let cfg = json!({
+            "network":{"relays":[{"url":url,"token":"b".repeat(64)}]},
+            "bins":{"codex":last}
+        });
+        privatefs::create_durable(&dir.join("config.json"), &serde_json::to_vec(&cfg)?)?;
+        privatefs::create_durable(&first, "a".repeat(64).as_bytes())?;
+        privatefs::create_durable(&last, "b".repeat(64).as_bytes())?;
+        let mut req = crate::Init {
+            relays: vec![url.to_owned()],
+            relay_tokens: vec![
+                (format!("{url}/"), first.clone()),
+                (url.to_owned(), last.clone()),
+            ],
+            bins: vec![
+                (Provider::Codex, first.clone()),
+                (Provider::Codex, last.clone()),
+            ],
+            ..Default::default()
+        };
+        check_init_conflicts(&dir, &req)?;
+        req.bins.reverse();
+        assert!(check_init_conflicts(&dir, &req).is_err());
+        req.bins.reverse();
+        req.relay_tokens.reverse();
+        assert!(check_init_conflicts(&dir, &req).is_err());
+        req.relay_tokens.reverse();
+        req.relays.clear();
+        assert!(check_init_conflicts(&dir, &req).is_err());
+        req.relays.push(url.to_owned());
+        privatefs::write_atomic(&first, "g".repeat(64).as_bytes())?;
+        assert!(check_init_conflicts(&dir, &req).is_err());
+        fs::remove_file(first)?;
+        assert!(check_init_conflicts(&dir, &req).is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
     }
