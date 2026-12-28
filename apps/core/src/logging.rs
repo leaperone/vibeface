@@ -325,6 +325,21 @@ fn redact_tokens(mut text: String) -> String {
     text
 }
 
+/// Chat drafts need real workspace paths, which are hidden in diagnostic logs.
+pub fn redact_chat_reply(text: &str, provider_secrets: &[String]) -> String {
+    let mut clean = blank_credentials(text, provider_secrets);
+    if let Some(sink) = SINK.get() {
+        clean = blank_credentials(&clean, &sink.secrets.read().expect("log secrets").values);
+    }
+    for secret in provider_secrets
+        .iter()
+        .filter(|s| (4..8).contains(&s.len()))
+    {
+        clean = clean.replace(secret, "[redacted]");
+    }
+    sanitize_shared_field(&clean, true)
+}
+
 /// Blanks known secrets, invite tickets and bearer credentials. Every log line passes here.
 pub fn redact(text: &str, secrets: &[String]) -> String {
     with_cached_filter(secrets, |filter| {
@@ -668,18 +683,22 @@ pub fn add_credential(credential: &str) {
     push_secret(&mut known.values, pinned, credential, MAX_SECRETS);
 }
 
+fn sanitize_shared_field(text: &str, free_text: bool) -> String {
+    let blanked = blank_credentials(text, &credentials().values);
+    if free_text
+        && let std::borrow::Cow::Owned(clean) = vibeface_bridge::redact_pasted_credentials(&blanked)
+    {
+        return clean;
+    }
+    blanked
+}
+
 /// Only inspect free text for key-shaped strings. IDs and digests are opaque protocol values.
 pub fn blank_credentials_in(value: &mut Value) -> bool {
     fn clean(value: &mut Value, free_text: bool) -> bool {
         match value {
             Value::String(text) => {
-                let mut blanked = blank_credentials(text, &credentials().values);
-                if free_text
-                    && let std::borrow::Cow::Owned(clean) =
-                        vibeface_bridge::redact_pasted_credentials(&blanked)
-                {
-                    blanked = clean;
-                }
+                let blanked = sanitize_shared_field(text, free_text);
                 let changed = *text != blanked;
                 *text = blanked;
                 changed
@@ -701,7 +720,6 @@ pub fn blank_credentials_in(value: &mut Value) -> bool {
                         | "reason"
                         | "result_text"
                         | "failure_reason"
-                        | "cwd"
                 );
                 clean(item, is_text) | found
             }),

@@ -878,3 +878,17 @@ send({{'jsonrpc': '2.0', 'id': prompt_req['id'], 'result': {{'stopReason': 'end_
         Ok(())
     }
 }
+
+#[test]
+fn chat_draft_keeps_registered_project_path_but_masks_credentials() {
+    let path = "/Projects/MobileApp2026/SharedWorkspace/Service";
+    let secret = "controlled-credential";
+    crate::logging::add_private_path(Path::new(path));
+    let draft =
+        json!({"reply":"Ready", "tickets":[{"cwd":path,"prompt":format!("build {secret}")}]});
+    let clean = crate::logging::redact_chat_reply(&draft.to_string(), &[secret.into()]);
+    let decoded: Value = serde_json::from_str(&clean).unwrap();
+    assert_eq!(decoded["tickets"][0]["cwd"], path);
+    assert!(!clean.contains(secret));
+    assert!(!crate::logging::redact(path, &[]).contains(path));
+}

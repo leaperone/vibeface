@@ -191,11 +191,6 @@ fn validate_cli_model(raw: Option<&str>) -> Result<Option<String>> {
         return Ok(None);
     };
     validate_model(trimmed)?;
-    ensure!(!trimmed.starts_with('-'), "model must not start with '-'");
-    ensure!(
-        !looks_secret(trimmed),
-        "model must not contain credential material"
-    );
     Ok(Some(trimmed.to_owned()))
 }
 
@@ -302,6 +297,13 @@ fn push_bounded(target: &mut String, chunk: &str) {
             end -= 1;
         }
         target.push_str(&chunk[..end]);
+    }
+}
+
+fn redact_reply(text: &str, purpose: ExecutionPurpose, secrets: &[String]) -> String {
+    match purpose {
+        ExecutionPurpose::ConversationalChat => crate::logging::redact_chat_reply(text, secrets),
+        ExecutionPurpose::PrivilegedTicket => redact_output(text, secrets),
     }
 }
 
@@ -667,7 +669,7 @@ async fn run_codex(req: ValidatedRequest) -> Result<RunnerResult> {
 
     let status = child.wait().await?;
     let stderr_tail = stderr_task.await.unwrap_or_default();
-    let text = redact_output(&final_text, &req.secrets);
+    let text = redact_reply(&final_text, req.purpose, &req.secrets);
     if cancelled {
         return Ok(RunnerResult {
             text,
@@ -804,7 +806,7 @@ async fn run_claude(req: ValidatedRequest) -> Result<RunnerResult> {
 
     let status = child.wait().await?;
     let stderr_tail = stderr_task.await.unwrap_or_default();
-    let text = redact_output(&final_text, &req.secrets);
+    let text = redact_reply(&final_text, req.purpose, &req.secrets);
     if cancelled {
         return Ok(RunnerResult {
             text,
@@ -1212,7 +1214,7 @@ async fn run_antigravity(req: ValidatedRequest) -> Result<RunnerResult> {
         status
     };
     let stderr_tail = stderr_task.await.unwrap_or_default();
-    let text = redact_output(&text, &req.secrets);
+    let text = redact_reply(&text, req.purpose, &req.secrets);
     if cancelled {
         return Ok(RunnerResult {
             text,

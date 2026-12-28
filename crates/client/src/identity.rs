@@ -46,6 +46,11 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 const INVITE_LIFETIME_MS: i64 = 10 * 60 * 1000;
 const RECOVERY_READ_DOMAIN: &str = "identity-recovery-read";
 
+/// Public request ID shared by the invitation, joining device and manager.
+pub fn invitation_request_id(link: &str) -> Result<String> {
+    Ok(invite_id(&Ticket::from_link(link)?.invite_hash())?)
+}
+
 /// Where this client reaches its Node: a Gateway origin and the Node's device ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

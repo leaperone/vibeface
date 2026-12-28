@@ -22,7 +22,7 @@ pub use connection::{Connection, Endpoint, ProbeOutcome, Refused};
 pub use identity::{
     ClientKey, Directory, Enrollment, Entry, IdentityOperationState, IdentityPlan,
     IdentityPlanInfo, IdentityPlanKind, Progress, RecoveryOptions, RecoveryReview, Session,
-    prepare_create, prepare_key_rotation, prepare_recovery, review_recovery,
+    invitation_request_id, prepare_create, prepare_key_rotation, prepare_recovery, review_recovery,
 };
 pub use local::{LocalGrant, LocalTarget};
 pub use outbox::{OperationSnapshot, OperationState};

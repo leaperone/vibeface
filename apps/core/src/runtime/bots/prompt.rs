@@ -148,7 +148,7 @@ pub(super) fn parse_reply(
         }
         if let Some(model) = nonempty(item.model) {
             if crate::model::validate_model(&model).is_err() {
-                return (raw.to_owned(), Vec::new());
+                return (plan.reply, Vec::new());
             }
             draft.model = Some(model);
         }

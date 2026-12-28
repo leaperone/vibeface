@@ -313,3 +313,51 @@ fn pasted_invites_remote_tokens_and_connection_passwords_do_not_sync() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn model_credentials_are_rejected_before_signing_and_workspace_paths_survive() -> Result<()> {
+    let Pair {
+        a,
+        mut first,
+        network,
+        bot,
+        ..
+    } = pair()?;
+    let revision = first.bot_profile(&network, &bot)?.0.revision;
+    let cwd = "/Projects/BuildSystems/Workspace2026/Service";
+    let mut record = profile(&bot, "edit-path", Some(revision), "Use the shared checkout");
+    let BotRecord::Profile { config, .. } = &mut record else {
+        unreachable!()
+    };
+    config.cwd = cwd.to_owned();
+    first.append_bot(&a, &network, record)?;
+    let saved = first.bot_profile(&network, &bot)?.0;
+    assert_eq!(saved.cwd, cwd);
+    let mut bad = profile(&bot, "bad-model", Some(saved.revision), "");
+    let BotRecord::Profile { config, .. } = &mut bad else {
+        unreachable!()
+    };
+    let secret = format!("sk-{}", "fixture".repeat(5));
+    config.model = Some(secret.clone());
+    assert!(first.append_bot(&a, &network, bad).is_err());
+    first.append_bot(&a, &network, question(&bot, "proposal"))?;
+    let turn_id = first.bot_thread(&network, &get(&bot))?.pending.unwrap();
+    let reply = BotRecord::Reply {
+        bot_id: bot.clone(),
+        turn_id,
+        text: "Review".into(),
+        failed: false,
+        drafts: vec![TicketDraft {
+            title: "Build".into(),
+            prompt: "Test".into(),
+            cwd: cwd.into(),
+            target_node: Some(a.device_id()?),
+            agent: "codex".into(),
+            model: Some(secret.clone()),
+        }],
+    };
+    assert!(first.append_bot(&a, &network, reply).is_err());
+    let journal = first.ticket_entries_from(&network, &a.device_id()?, 1, 16)?;
+    assert!(!serde_json::to_string(&journal)?.contains(&secret));
+    Ok(())
+}

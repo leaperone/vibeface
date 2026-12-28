@@ -1109,6 +1109,7 @@ async fn join_through_running_node(
     code_output: Option<&Path>,
 ) -> Result<()> {
     let socket = inspect_socket(data_dir).await?;
+    let join_id = vibeface_client::invitation_request_id(link)?;
     let mut shown = None;
     let mut unreachable = 0;
     let mut code_written = false;
@@ -1163,6 +1164,7 @@ async fn join_through_running_node(
         let mut snapshot = serde_json::to_value(&status)?;
         if let Some(obj) = snapshot.as_object_mut() {
             obj.insert("device_id".to_owned(), json!(health.device_id));
+            obj.insert("join_id".to_owned(), json!(join_id));
         }
         if let maintenance::NodeJoin::Confirming { code, .. } = &status
             && let Some(path) = code_output

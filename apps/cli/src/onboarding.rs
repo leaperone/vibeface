@@ -701,6 +701,23 @@ pub(crate) fn is_already_initialized_node(data_dir: &Path) -> bool {
     })
 }
 
+fn same_relay_token(existing: &Value, file: &Path) -> bool {
+    let Some(expected) = existing.as_str() else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(file).map(Zeroizing::new) else {
+        return false;
+    };
+    let given = raw.trim();
+    expected.len() == 64
+        && given.len() == 64
+        && given
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0_u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
 /// Compare only explicit options. An omitted flag never changes an existing Node.
 pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result<()> {
     let bytes = Zeroizing::new(
@@ -804,13 +821,14 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
         }
     }
     if !req.relay_tokens.is_empty() {
-        let missing = req.relay_tokens.iter().any(|(url, _)| {
+        let missing = req.relay_tokens.iter().any(|(url, token_file)| {
             !cfg["network"]["relays"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .any(|entry| {
-                    entry["url"].as_str() == Some(url.as_str()) && !entry["token"].is_null()
+                    entry["url"].as_str() == Some(url.as_str())
+                        && same_relay_token(&entry["token"], token_file)
                 })
         });
         if missing {
@@ -827,7 +845,9 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
     {
         conflicts.push("--relay-url");
     }
-    if req.relay_operator_token.is_some() && cfg["network"]["relay_operator_token"].is_null() {
+    if let Some(file) = &req.relay_operator_token
+        && !same_relay_token(&cfg["network"]["relay_operator_token"], file)
+    {
         conflicts.push("--relay-operator-token");
     }
     if req.relay_open && cfg["network"]["relay_open"] != true {
@@ -1212,6 +1232,32 @@ mod tests {
         assert!(fresh["open"].is_null());
         assert_eq!(fresh["web_enabled"], false);
         assert_eq!(fresh["mesh"]["enabled"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn reinitialization_compares_tokens_without_disclosing_either_value() -> Result<()> {
+        let dir = test_dir("relay-token-check")?;
+        let file = dir.join("relay");
+        let configured = "a".repeat(64);
+        let replacement = "b".repeat(64);
+        let url = "https://relay.example".to_owned();
+        let cfg = json!({"network":{"relays":[{"url":url,"token":configured}],"relay_operator_token":configured}});
+        privatefs::create_durable(&dir.join("config.json"), &serde_json::to_vec(&cfg)?)?;
+        privatefs::create_durable(&file, format!("{configured}\n").as_bytes())?;
+        let req = crate::Init {
+            relay_tokens: vec![(url, file.clone())],
+            relay_operator_token: Some(file.clone()),
+            ..Default::default()
+        };
+        check_init_conflicts(&dir, &req)?;
+        privatefs::write_atomic(&file, replacement.as_bytes())?;
+        let err = check_init_conflicts(&dir, &req).unwrap_err();
+        let reply = json_error_payload(&err).to_string();
+        assert!(reply.contains("init_config_conflict"));
+        assert!(reply.contains("--relay-operator-token") && reply.contains("--relay-token"));
+        assert!(!reply.contains(&configured) && !reply.contains(&replacement));
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

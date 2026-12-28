@@ -85,7 +85,9 @@ pub fn redact_pasted_credentials(text: &str) -> std::borrow::Cow<'_, str> {
         let marker = has_marker(&lower) || lower == "bearer";
         if redact_next
             || marker
-            || words(word).any(|part| url_with_password(part) || key_shaped_word(part))
+            || words(word).any(|part| {
+                url_with_password(part) || (!part.starts_with('/') && key_shaped_word(part))
+            })
         {
             result.push_str(&text[cursor..start]);
             result.push_str("[redacted]");

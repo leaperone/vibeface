@@ -390,6 +390,9 @@ pub async fn request_discovery(
 /// Resolve the core executable installed next to the CLI.  Development builds use Cargo's
 /// target directory, while packaged installs put both binaries in the same release directory.
 pub fn sibling_core(cli: &Path) -> Result<PathBuf> {
+    // macOS can return the PATH symlink in current_exe(). The Core lives with its target.
+    #[cfg(unix)]
+    let cli = cli.canonicalize().context("resolve installed CLI")?;
     let parent = cli.parent().context("CLI executable has no parent")?;
     let name = if cfg!(windows) {
         "vibeface-core.exe"
@@ -413,6 +416,26 @@ pub mod tool_receipt;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_symlink_locates_the_core_in_the_selected_release() -> Result<()> {
+        use std::{fs, os::unix::fs::symlink};
+        let root = std::env::temp_dir().join(format!("vf-launch-{}", uuid::Uuid::new_v4()));
+        let bin = root.join("command path");
+        let package = root.join("releases/fixture");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(&package)?;
+        fs::write(package.join("vibeface"), b"fixture")?;
+        symlink("releases/fixture", root.join("current"))?;
+        symlink(root.join("current/vibeface"), bin.join("vibeface"))?;
+        assert_eq!(
+            sibling_core(&bin.join("vibeface"))?,
+            package.canonicalize()?.join("vibeface-core")
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn control_response_has_one_matching_wire_payload() -> Result<()> {

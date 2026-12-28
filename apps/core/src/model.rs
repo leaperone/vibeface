@@ -24,6 +24,10 @@ pub type EntryHash = String;
 /// Empty means the device's default model.
 pub fn validate_model(model: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
+        !model.starts_with('-') && !looks_secret(model) && !model.contains("://"),
+        "invalid model identifier"
+    );
+    anyhow::ensure!(
         model.trim() == model
             && model.chars().count() <= MAX_MODEL_CHARS
             && !model.chars().any(char::is_control),

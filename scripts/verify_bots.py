@@ -30,7 +30,7 @@ def invite(owner, path):
     require(path.is_file() and not path.stat().st_mode & 0o077, "invite file is not private")
 
 
-def approve(owner, device_id, code, root):
+def approve(owner, device_id, code, root, *, join_id):
     """Select exactly this device. Never accept the next item in a pending queue."""
     def matching():
         matches = [r for r in manager_call(owner, "requests") if r["device_id"] == device_id]
@@ -38,6 +38,7 @@ def approve(owner, device_id, code, root):
         return matches[0] if matches else None
 
     request = wait_for_deadline("named join request", matching, timeout=45, interval=0.5)
+    require(request["join_id"] == join_id, "manager and joining device disagree on the request")
     challenge = manager_call(owner, "confirm-join", request["join_id"])
     require(challenge["device_id"] == device_id and challenge["status"] == "confirming",
             "manager confirmed a different join")
@@ -93,7 +94,22 @@ def pair(owner, peer):
         require(snapshot["status"] not in {"failed", "cancelled"}, "Node reported failed enrollment")
         return snapshot
 
-    approve(owner, peer.device_id, lambda: status().get("code"), folder)
+    def protected_code():
+        path = folder / "joining-code"
+        result = peer.cli("client", "--data-dir", str(peer.data_dir), "--json", "node-join-status",
+                          "--code-output", str(path), input_text="", check=False)
+        require(result.returncode == 0, "could not read confirmation status")
+        snapshot = json.loads(result.stdout)
+        require("code" not in snapshot, "protected code leaked in response")
+        if not snapshot.get("code_saved"):
+            return None
+        require(path.is_file() and not path.stat().st_mode & 0o077, "unsafe confirmation code file")
+        try:
+            return path.read_text().strip()
+        finally:
+            path.unlink(missing_ok=True)
+
+    approve(owner, peer.device_id, protected_code, folder, join_id=receipt["join_id"])
     wait_for_deadline("joined status", lambda: status()["status"] == "joined", timeout=40)
     peer.network_id = owner.network_id
 

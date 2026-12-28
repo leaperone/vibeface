@@ -165,7 +165,7 @@ def enroll_client(owner, root):
                 "resuming enrollment changed the client or request ID")
         return snapshot
 
-    approve(owner, request["client_id"], lambda: resume().get("code"), root)
+    approve(owner, request["client_id"], lambda: resume().get("code"), root, join_id=request["join_id"])
     joined = wait_for_deadline("completed client enrollment",
                                lambda: state if (state := resume())["joined"] else None, timeout=30)
     require(joined["network_id"] == owner.network_id, "client joined a different network")
