@@ -553,6 +553,7 @@ def source_cli_operations(root):
 
 ACTIVE_WEB_FILES = (
     "packages/client/src/tickets.ts",
+    "packages/client/src/bots.ts",
     "packages/client/src/nodes.ts",
     "packages/client/src/assistant-chat.ts",
 )
@@ -565,7 +566,7 @@ def active_web_rpc_calls(root):
         if not path.is_file():
             continue
         text = path.read_text()
-        for match in re.finditer(r"\brpc\('([^']+)'", text):
+        for match in re.finditer(r"\brpc\(['\"]([^'\"]+)['\"]", text):
             line = text.count("\n", 0, match.start()) + 1
             sites.append({"method": match.group(1), "source": f"{rel}:{line}"})
     routes_dir = root / "apps/app/src/routes"

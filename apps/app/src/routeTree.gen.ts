@@ -18,6 +18,7 @@ import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppDevicesIndexRouteImport } from './routes/_app/devices.index'
 import { Route as AppDevicesDeviceIdRouteImport } from './routes/_app/devices.$deviceId'
 import { Route as AppSettingsLogsRouteImport } from './routes/_app/settings_.logs'
+import { Route as AppTicketsIndexRouteImport } from './routes/_app/tickets.index'
 import { Route as AppTicketsTicketIdRouteImport } from './routes/_app/tickets.$ticketId'
 
 const AppRoute = AppRouteImport.update({
@@ -64,6 +65,11 @@ const AppSettingsLogsRoute = AppSettingsLogsRouteImport.update({
   path: '/settings/logs',
   getParentRoute: () => AppRoute,
 } as any)
+const AppTicketsIndexRoute = AppTicketsIndexRouteImport.update({
+  id: '/tickets/',
+  path: '/tickets/',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppTicketsTicketIdRoute = AppTicketsTicketIdRouteImport.update({
   id: '/tickets/$ticketId',
   path: '/tickets/$ticketId',
@@ -80,6 +86,7 @@ export interface FileRoutesByFullPath {
   '/settings/logs': typeof AppSettingsLogsRoute
   '/tickets/$ticketId': typeof AppTicketsTicketIdRoute
   '/devices/': typeof AppDevicesIndexRoute
+  '/tickets/': typeof AppTicketsIndexRoute
 }
 export interface FileRoutesByTo {
   '/connect': typeof ConnectRoute
@@ -91,6 +98,7 @@ export interface FileRoutesByTo {
   '/settings/logs': typeof AppSettingsLogsRoute
   '/tickets/$ticketId': typeof AppTicketsTicketIdRoute
   '/devices': typeof AppDevicesIndexRoute
+  '/tickets': typeof AppTicketsIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -104,6 +112,7 @@ export interface FileRoutesById {
   '/_app/settings_/logs': typeof AppSettingsLogsRoute
   '/_app/tickets/$ticketId': typeof AppTicketsTicketIdRoute
   '/_app/devices/': typeof AppDevicesIndexRoute
+  '/_app/tickets/': typeof AppTicketsIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -117,6 +126,7 @@ export interface FileRouteTypes {
     | '/settings/logs'
     | '/tickets/$ticketId'
     | '/devices/'
+    | '/tickets/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/connect'
@@ -128,6 +138,7 @@ export interface FileRouteTypes {
     | '/settings/logs'
     | '/tickets/$ticketId'
     | '/devices'
+    | '/tickets'
   id:
     | '__root__'
     | '/_app'
@@ -140,6 +151,7 @@ export interface FileRouteTypes {
     | '/_app/settings_/logs'
     | '/_app/tickets/$ticketId'
     | '/_app/devices/'
+    | '/_app/tickets/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -213,6 +225,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsLogsRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/tickets/': {
+      id: '/_app/tickets/'
+      path: '/tickets'
+      fullPath: '/tickets/'
+      preLoaderRoute: typeof AppTicketsIndexRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/tickets/$ticketId': {
       id: '/_app/tickets/$ticketId'
       path: '/tickets/$ticketId'
@@ -231,6 +250,7 @@ interface AppRouteChildren {
   AppSettingsLogsRoute: typeof AppSettingsLogsRoute
   AppTicketsTicketIdRoute: typeof AppTicketsTicketIdRoute
   AppDevicesIndexRoute: typeof AppDevicesIndexRoute
+  AppTicketsIndexRoute: typeof AppTicketsIndexRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
@@ -241,6 +261,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppSettingsLogsRoute: AppSettingsLogsRoute,
   AppTicketsTicketIdRoute: AppTicketsTicketIdRoute,
   AppDevicesIndexRoute: AppDevicesIndexRoute,
+  AppTicketsIndexRoute: AppTicketsIndexRoute,
 }
 
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)

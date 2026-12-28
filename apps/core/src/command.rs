@@ -250,6 +250,12 @@ macro_rules! business_commands {
 }
 business_commands! {
     Nodes("nodes") => (Read, CommittedDisplay, None);
+    BotList("bot_list") => (Read, CommittedDisplay, None);
+    BotGet("bot_get") => (Read, AuthoritativeWriter, None);
+    BotCreate("bot_create") => (Ordered, AuthoritativeWriter, None);
+    BotUpdate("bot_update") => (Ordered, AuthoritativeWriter, None);
+    BotSend("bot_send") => (Ordered, AuthoritativeWriter, None);
+    BotDecide("bot_decide") => (Ordered, AuthoritativeWriter, None);
     TicketCreate("ticket_create") => (Ordered, AuthoritativeWriter, None);
     TicketList("ticket_list") => (Read, CommittedDisplay, None);
     TicketGet("ticket_get") => (Read, AuthoritativeWriter, None);
@@ -318,6 +324,42 @@ mod tests {
     #[test]
     fn literal_business_policy_preserves_display_receipts_and_ordering() {
         for (method, lane, consistency, effect) in [
+            (
+                "bot_list",
+                Lane::Read,
+                ReadConsistency::CommittedDisplay,
+                SessionEffect::None,
+            ),
+            (
+                "bot_get",
+                Lane::Read,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "bot_create",
+                Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "bot_update",
+                Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "bot_send",
+                Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
+            (
+                "bot_decide",
+                Lane::Ordered,
+                ReadConsistency::AuthoritativeWriter,
+                SessionEffect::None,
+            ),
             (
                 "nodes",
                 Lane::Read,

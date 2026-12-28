@@ -42,7 +42,7 @@ function HomePage() {
               </svg>
               <div className="hero-logo"><img src="/logo.svg" width="136" height="136" alt="" /></div>
               <a className="visual-node visual-node-top" href="/docs/bot-and-execution"><span>Conversation</span><small>Shape the request, then hand it off</small></a>
-              <a className="visual-node visual-node-left" href="/docs/bot-and-execution#工作如何回到原聊天"><span>Selected computer</span><small>Your Agent uses local tools</small></a>
+              <a className="visual-node visual-node-left" href="/docs/bot-and-execution#从讨论到工单"><span>Selected computer</span><small>Your Agent uses local tools</small></a>
               <a className="visual-node visual-node-right" href="/docs/history-sync"><span>Shared history</span><small>Stages and results return here</small></a>
             </div>
             <figcaption>From request to result, in one conversation.</figcaption>

@@ -24,6 +24,7 @@ use std::{
 };
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
+mod bots;
 #[allow(dead_code)]
 mod child_pipes;
 pub(crate) mod health;
@@ -244,6 +245,7 @@ pub struct Runtime {
     boot: String,
     sync_wakeup: tokio::sync::Notify,
     pub events: broadcast::Sender<Update>,
+    bot_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) active_tickets: std::sync::Mutex<HashMap<String, watch::Sender<bool>>>,
     pub maintenance: Arc<Gate>,
     pub local_access: Arc<crate::local_access::LocalAccess>,
@@ -370,6 +372,7 @@ impl Runtime {
             boot: uuid::Uuid::new_v4().simple().to_string(),
             sync_wakeup: tokio::sync::Notify::new(),
             events,
+            bot_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             active_tickets: std::sync::Mutex::new(HashMap::new()),
             maintenance: Arc::new(Gate::new(dir.join("update-pending.json").try_exists()?)),
             local_access,
@@ -437,6 +440,7 @@ impl Runtime {
             .await?;
         self.store.mark_membership_dirty();
         self.store.refresh_membership().await?;
+        self.wake_sync_all();
         Ok(view)
     }
 
@@ -513,15 +517,17 @@ impl Runtime {
     }
 
     pub async fn start(self: &Arc<Self>) -> Result<()> {
-        if let Ok(state) = self.membership_state().await {
+        if let Ok(state) = self.membership_state().await
+            && state.project()?.node(&self.identity.device_id()?).is_ok()
+        {
             let id = self.identity.clone();
             let network = state.genesis.network_id;
-            let _ = self
-                .store
-                .call("tickets.reconcile", move |s| {
-                    s.reconcile_interrupted_runs(&id, &network)
+            self.store
+                .call("work.reconcile", move |s| {
+                    s.reconcile_interrupted_runs(&id, &network)?;
+                    s.reconcile_bot_turns(&id, &network)
                 })
-                .await;
+                .await?;
         }
         self.start_network().await?;
 
@@ -657,6 +663,9 @@ impl Runtime {
         let self_id = self.identity.device_id()?;
         match method {
             "nodes" => self.nodes_list(&network).await,
+            "bot_list" | "bot_get" | "bot_create" | "bot_update" | "bot_send" | "bot_decide" => {
+                self.bot_rpc(&network, method, args).await
+            }
             "node_settings" => {
                 ensure!(
                     can_manage,
@@ -1003,9 +1012,29 @@ impl Runtime {
     }
 
     pub(crate) async fn entrances(&self) -> Result<Vec<crate::net::SignedAddress>> {
-        self.store
+        let state = self.membership_state().await?;
+        let network = state.genesis.network_id.clone();
+        let view = state.project()?;
+        let local = self.identity.device_id()?;
+        view.node(&local)?;
+        self.refresh_own_address(&network).await?;
+        let mut records = self
+            .store
             .read("runtime.entrances", |s| s.address_book())
-            .await
+            .await?
+            .into_iter()
+            .filter_map(|signed| {
+                let record = signed.open(&network).ok()?;
+                view.node(&record.device_id).ok()?;
+                Some((record.device_id != local, signed))
+            })
+            .collect::<Vec<_>>();
+        records.sort_by_key(|(other, _)| *other);
+        Ok(records
+            .into_iter()
+            .take(peers::MAX_ADDRESS_RECORDS)
+            .map(|(_, signed)| signed)
+            .collect())
     }
 
     pub(crate) fn mesh_gateways(&self) -> Vec<String> {

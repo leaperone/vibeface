@@ -1,0 +1,232 @@
+//! Bot records share the Node's signed sequence with tickets. A turn and all decisions
+//! on its proposals belong to the Node that accepted the question.
+use super::validate_model;
+use crate::crypto::{digest, is_hex64};
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use vibeface_protocol::bots::{BotCreateRequest, BotDecideRequest, BotSendRequest, TicketDraft};
+
+pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+pub const MAX_PROPOSALS: usize = 4;
+
+pub fn bot_id_for(network: &str, call_ref: &str) -> String {
+    format!(
+        "bot-{}",
+        digest(format!("bot:{network}:{call_ref}").as_bytes())
+    )
+}
+
+pub fn turn_id_for(author: &str, request: &BotSendRequest) -> String {
+    let BotSendRequest {
+        bot_id, call_ref, ..
+    } = request;
+    format!(
+        "turn-{}",
+        digest(format!("turn:{author}:{bot_id}:{call_ref}").as_bytes())
+    )
+}
+
+pub fn proposal_id_for(turn_id: &str, ordinal: usize) -> String {
+    format!(
+        "proposal-{}",
+        digest(format!("proposal:{turn_id}:{ordinal}").as_bytes())
+    )
+}
+
+pub fn dispatch_ref(proposal_id: &str) -> String {
+    format!("dispatch-{proposal_id}")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BotRecord {
+    Profile {
+        bot_id: String,
+        version: i64,
+        previous: Option<String>,
+        config: BotCreateRequest,
+    },
+    Question {
+        position: i64,
+        request: BotSendRequest,
+    },
+    Reply {
+        bot_id: String,
+        turn_id: String,
+        text: String,
+        failed: bool,
+        drafts: Vec<TicketDraft>,
+    },
+    Decision {
+        request: BotDecideRequest,
+    },
+}
+
+impl BotRecord {
+    pub fn bot_id(&self) -> &str {
+        match self {
+            Self::Profile { bot_id, .. } | Self::Reply { bot_id, .. } => bot_id,
+            Self::Question { request, .. } => &request.bot_id,
+            Self::Decision { request } => &request.bot_id,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Profile { .. } => "bot_profile",
+            Self::Question { .. } => "bot_question",
+            Self::Reply { .. } => "bot_reply",
+            Self::Decision { .. } => "bot_decision",
+        }
+    }
+
+    // Only client intent participates in deduplication. Local ordering can change on retry.
+    pub fn receipt(&self) -> Result<Option<(&str, String)>> {
+        let (call_ref, input) = match self {
+            Self::Profile {
+                config, previous, ..
+            } => (
+                &config.call_ref,
+                serde_json::to_vec(&(self.kind(), config, previous))?,
+            ),
+            Self::Question { request, .. } => (
+                &request.call_ref,
+                serde_json::to_vec(&(self.kind(), request))?,
+            ),
+            Self::Decision { request } => (
+                &request.call_ref,
+                serde_json::to_vec(&(self.kind(), request))?,
+            ),
+            Self::Reply { .. } => return Ok(None),
+        };
+        Ok(Some((call_ref, digest(&input))))
+    }
+
+    pub fn validate(&self, network: &str) -> Result<()> {
+        ensure!(
+            self.bot_id().strip_prefix("bot-").is_some_and(is_hex64),
+            "invalid bot ID"
+        );
+        // Cap serialized size as well as text bytes so escaped controls cannot overflow a frame.
+        ensure!(
+            serde_json::to_vec(self)?.len() <= 192 * 1024,
+            "Bot record too large"
+        );
+        match self {
+            Self::Profile {
+                bot_id,
+                version,
+                previous,
+                config,
+            } => {
+                config.validate().map_err(anyhow::Error::msg)?;
+                ensure!(
+                    (*version == 1
+                        && previous.is_none()
+                        && *bot_id == bot_id_for(network, &config.call_ref))
+                        || ((2..i64::MAX).contains(version)
+                            && previous.as_deref().is_some_and(is_hex64)),
+                    "invalid Bot profile revision"
+                );
+                ensure!(
+                    config.name.chars().count() <= 80 && !config.name.chars().any(char::is_control),
+                    "Bot name must be a single line of up to 80 characters"
+                );
+                ensure!(
+                    config.instructions.len() <= 8192
+                        && config.memory.len() <= 16 * 1024
+                        && config.project.len() <= 4096,
+                    "Bot context is too large"
+                );
+                validate_settings(
+                    &config.cwd,
+                    config.target_node.as_deref(),
+                    config.model.as_deref(),
+                )?;
+            }
+            Self::Question { position, request } => {
+                request.validate().map_err(anyhow::Error::msg)?;
+                ensure!(
+                    (1..i64::MAX).contains(position),
+                    "invalid Bot turn position"
+                );
+                ensure!(
+                    request.content.len() <= MAX_MESSAGE_BYTES,
+                    "Bot message is too long"
+                );
+            }
+            Self::Reply {
+                turn_id,
+                text,
+                failed,
+                drafts,
+                ..
+            } => {
+                ensure!(
+                    turn_id.strip_prefix("turn-").is_some_and(is_hex64),
+                    "invalid Bot turn"
+                );
+                ensure!(
+                    !text.trim().is_empty() && text.len() <= MAX_MESSAGE_BYTES,
+                    "invalid Bot reply"
+                );
+                ensure!(
+                    drafts.len() <= MAX_PROPOSALS && (!failed || drafts.is_empty()),
+                    "invalid Bot proposals"
+                );
+                for draft in drafts {
+                    validate_draft(draft)?;
+                }
+            }
+            Self::Decision { request } => {
+                request.validate().map_err(anyhow::Error::msg)?;
+                ensure!(
+                    request
+                        .proposal_id
+                        .strip_prefix("proposal-")
+                        .is_some_and(is_hex64),
+                    "invalid proposal ID"
+                );
+                if let Some(draft) = &request.draft {
+                    validate_draft(draft)?;
+                    ensure!(
+                        draft.target_node.is_some(),
+                        "confirm the execution node first"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_settings(cwd: &str, target: Option<&str>, model: Option<&str>) -> Result<()> {
+    ensure!(
+        cwd.len() <= 4096 && !cwd.chars().any(char::is_control),
+        "invalid directory"
+    );
+    ensure!(target.is_none_or(is_hex64), "invalid execution node");
+    if let Some(model) = model {
+        validate_model(model)?;
+    }
+    Ok(())
+}
+
+fn validate_draft(draft: &TicketDraft) -> Result<()> {
+    ensure!(
+        !draft.title.trim().is_empty()
+            && draft.title.chars().count() <= super::MAX_TICKET_TITLE_CHARS
+            && !draft.title.chars().any(char::is_control),
+        "invalid ticket title"
+    );
+    ensure!(
+        !draft.prompt.trim().is_empty() && draft.prompt.len() <= MAX_MESSAGE_BYTES,
+        "invalid ticket prompt"
+    );
+    vibeface_protocol::bots::validate_bot_agent(&draft.agent).map_err(anyhow::Error::msg)?;
+    validate_settings(
+        &draft.cwd,
+        draft.target_node.as_deref(),
+        draft.model.as_deref(),
+    )
+}

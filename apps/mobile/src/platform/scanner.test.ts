@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { createContext } from 'node:vm'
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
 import * as jsxRuntime from 'react/jsx-runtime'
+import { joinCopy } from '@vibeface/client/identity/copy.ts'
 import { hookHarness, moduleLoader } from '../../../app/src/lib/test-harness.ts'
 
 type Permission = { granted: boolean; canAskAgain: boolean }
@@ -35,6 +36,7 @@ function fixture(initial: Permission) {
     switch (name) {
       case 'react': return hooks.react
       case 'react/jsx-runtime': return jsxRuntime
+      case '@vibeface/client/identity/copy.ts': return { joinCopy }
       case 'expo-camera': return { CameraView: 'CameraView', useCameraPermissions: () => [permission, requestPermission, getPermission] }
       case 'lucide-react-native': return { Camera: 'Camera' }
       case 'react-native': return {

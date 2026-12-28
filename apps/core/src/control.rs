@@ -659,6 +659,7 @@ fn initialize(dir: &Path, configuration: Config) -> Result<()> {
     configuration.validate()?;
     let identity = LocalIdentity::generate();
     config::private_dir(dir)?;
+    let _lock = config::lock_data_dir(dir)?;
     let identity_bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&identity)?);
     create_private(&dir.join("identity.json"), &identity_bytes)?;
     create_private(

@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Exercise the packaged POSIX installer and public CLI with fresh, private identities.
+
+Only the release HTTP responses are fixtures. Build the CLI, Core, and Web from a
+clean checkout first. No user profile, public gateway, model, or service is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+
+import release_archive
+import release_assembly
+import release_context
+from verification_harness import private_json, stream_sha256, wait_for_deadline
+from verify_tickets import LinearNode, require
+from verify_bots import approve, invite, pair, rpc
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGETS = {
+    ("Darwin", "arm64"): "aarch64-apple-darwin",
+    ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+    ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
+}
+
+
+def staging(root, cli, core):
+    target = TARGETS[(platform.system(), platform.machine())]
+    info = release_context.identity("cli")
+    package = root / f"vibeface-{info['version']}-{target}"
+    release_assembly.stage_node_binaries(package, target, cli, core)
+    archive = root / (package.name + ".tar.gz")
+    release_assembly.archive_local_node(package, target, release_assembly.prepare_node_web(), archive)
+    checksum = archive.with_name(archive.name + ".sha256")
+    manifest = dict(info, schema=1, contracts=release_context.contracts(), assets=[
+        {"name": file.name, "size": file.stat().st_size, "sha256": stream_sha256(file)}
+        for file in (archive, checksum)
+    ], dependencies={})
+    for component in ("core", "app"):
+        pin = release_context.identity(component)
+        payload = json.dumps(pin, sort_keys=True).encode("utf-8")
+        manifest["dependencies"][component] = {
+            **{field: pin[field] for field in ("version", "source_commit", "tag")},
+            "manifest_sha256": hashlib.sha256(payload).hexdigest(),
+        }
+    release_archive.write_json(root / "release.json", manifest)
+    release_archive.write_json(root / "refs.json", [{"ref": "refs/tags/" + info["tag"]}])
+    release_archive.write_json(root / "tag.json", {
+        "tag_name": info["tag"], "draft": False, "prerelease": info["channel"] != "stable",
+    })
+    release_archive.write_json(root / "commit.json", {"sha": info["source_commit"]})
+    mock = root / "transport"
+    mock.mkdir()
+    curl = mock / "curl"
+    curl.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import shutil,sys
+args = sys.argv[1:]
+url = args[-1]
+source = Path(__file__).resolve().parents[1]
+if '/git/matching-refs/' in url: name = 'refs.json'
+elif '/releases/tags/' in url: name = 'tag.json'
+elif '/commits/' in url: name = 'commit.json'
+elif '/releases/download/' in url: name = url.rsplit('/',1)[1]
+else: raise SystemExit(22)
+dest = args[args.index('-o' if '-o' in args else '--output')+1]
+shutil.copyfile(source / name, dest)
+if '-w' in args: print('200',end='')
+""")
+    curl.chmod(0o700)
+    return info, mock
+
+
+def install(root, cli, core):
+    info, mock = staging(root, cli, core)
+    folder, commands = root / "installed release", root / "command path"
+    command = ["bash", str(ROOT / "install.sh"), "--json", "--channel", info["channel"],
+               "--install-root", str(folder), "--bin-dir", str(commands)]
+    env = dict(os.environ, PATH=f"{mock}{os.pathsep}{os.environ['PATH']}")
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=180)
+    require(result.returncode == 0, "installer rejected the locally sealed bundle")
+    receipt = json.loads(result.stdout)
+    require(receipt["status"] == "installed" and receipt["version"] == info["version"], "invalid install receipt")
+    entry = Path(receipt["cli"])
+    require(entry.is_absolute() and entry.samefile(commands / "vibeface"), "wrong installed CLI")
+    require(stream_sha256(entry) == stream_sha256(cli), "installed CLI bytes differ")
+    installed_core = entry.resolve().with_name("vibeface-core")
+    require(stream_sha256(installed_core) == stream_sha256(core), "installed Core bytes differ")
+    duplicate = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=60)
+    require(duplicate.returncode != 0 and not duplicate.stdout and json.loads(duplicate.stderr)["status"] != "installed",
+            "occupied installation did not fail safely")
+    return entry, installed_core, info
+
+
+class InstalledNode(LinearNode):
+    def env(self):
+        # The installed launcher must resolve its own Core and Web assets.
+        return {key: value for key, value in os.environ.items() if not key.startswith("VIBEFACE_")}
+
+    def client_args(self):
+        return ["--data-dir", str(self.data_dir), "--client-dir", str(self.client_dir),
+                "--passphrase-file", str(self.passphrase_file), "--json"]
+
+    def init(self):
+        private_line(self.passphrase_file, self.passphrase)
+        args = ["init", "--json", "--data-dir", str(self.data_dir), "--listen", f"127.0.0.1:{self.port}",
+                "--local-listen", f"127.0.0.1:{self.local_port}", "--root", str(self.workspace), "--no-mesh",
+                *self.extra_init_args]
+        result = self.cli(*args, input_text="", check=False)
+        require(result.returncode == 0 and json.loads(result.stdout)["disposition"] == "initialized",
+                "unattended init failed")
+        identity = stream_sha256(self.data_dir / "identity.json")
+        repeated = self.cli(*args, input_text="", check=False)
+        require(stream_sha256(self.data_dir / "identity.json") == identity, "init replaced an identity")
+        require(repeated.returncode == 0 and json.loads(repeated.stdout)["disposition"] == "already_initialized",
+                "repeat init did not identify the existing Node")
+        if "--no-web" in self.extra_init_args:
+            self.url = f"http://127.0.0.1:{self.local_port}"
+
+
+def private_line(path, text):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text + "\n")
+
+
+def enroll_client(owner, root):
+    folder = root / "agent-client"
+    password = root / "client-password"
+    link = root / "client-invitation"
+    private_line(password, secrets.token_urlsafe(32))
+    invite(owner, link)
+    common = ["client", "--client-dir", str(folder), "--passphrase-file", str(password),
+              "--data-dir", str(owner.data_dir), "--json"]
+
+    def enroll(*args, secret=""):
+        result = owner.cli(*common, *args, input_text=secret, check=False)
+        require(result.returncode == 0, "headless client enrollment failed")
+        return json.loads(result.stdout)
+
+    try:
+        request = enroll("--url", owner.url, "enroll", "--name", "agent-client",
+                         "--no-wait", "-", secret=link.read_text())
+        require(request["status"] == "waiting", "client did not enter pending state")
+    finally:
+        link.unlink(missing_ok=True)
+
+    def resume():
+        snapshot = enroll("enroll", "--resume", "--no-wait")
+        require(snapshot["client_id"] == request["client_id"] and snapshot["join_id"] == request["join_id"],
+                "resuming enrollment changed the client or request ID")
+        return snapshot
+
+    approve(owner, request["client_id"], lambda: resume().get("code"), root)
+    joined = wait_for_deadline("completed client enrollment",
+                               lambda: state if (state := resume())["joined"] else None, timeout=30)
+    require(joined["network_id"] == owner.network_id, "client joined a different network")
+    status = enroll("status")
+    require(status["principal"]["network_id"] == owner.network_id and not status["principal"]["can_manage"],
+            "enrolled client lacks the expected restricted access")
+    listed = owner.cli("bot", *common[1:], "list", input_text="", check=False)
+    require(listed.returncode == 0 and json.loads(listed.stdout)["bots"] == [], "Bot API not available after joining")
+    print("PASS first-time headless client enrollment, resume and restricted access", flush=True)
+
+
+def exercise_network(root, entry, core, *, headless=False):
+    workspace = root / "workspace"
+    workspace.mkdir()
+    ports = set()
+    options = ["--no-web"] if headless else []
+    owner, joining = [InstalledNode(root, name, entry, core, workspace, ports=ports, extra_init_args=options)
+                      for name in ("owner", "joining")]
+    try:
+        for node in (owner, joining):
+            node.init()
+            node.start()
+            if headless:
+                with socket.socket() as probe:
+                    probe.settimeout(1)
+                    require(probe.connect_ex(("127.0.0.1", node.port)) != 0, "headless mode opened a Web port")
+        require(owner.device_id and joining.device_id and owner.device_id != joining.device_id,
+                "expected two independent device identities")
+        print("PASS headless initialization and stable device identities", flush=True)
+        recovery = root / "recovery.json"
+        password = root / "recovery-password"
+        private_line(password, secrets.token_urlsafe(32))
+        missing = owner.cli("client", "--data-dir", str(owner.data_dir), "--client-dir", str(owner.client_dir),
+                            "--json", "create-network", "--recovery-file", str(recovery), "--recovery-password-file",
+                            str(password), input_text="", check=False)
+        require(missing.returncode != 0 and not missing.stdout and json.loads(missing.stderr)["error"]["code"]
+                == "missing_passphrase" and not recovery.exists(), "missing password did not fail closed")
+        created = owner.cli("client", *owner.client_args(), "create-network",
+                            "--recovery-file", str(recovery), "--recovery-password-file", str(password),
+                            "--name", "manager", "--node-name", "owner", input_text="", check=False)
+        require(created.returncode == 0, "noninteractive network creation failed")
+        response = json.loads(created.stdout)
+        owner.network_id = response["network_id"]
+        require(response["state"] == "applied" and recovery.is_file() and not recovery.stat().st_mode & 0o077
+                and response["backup_sha256"] == stream_sha256(recovery), "recovery backup not verified")
+        repeat = owner.cli("client", *owner.client_args(), "create-network",
+                           "--recovery-file", str(recovery), "--recovery-password-file", str(password),
+                           "--name", "manager", "--node-name", "owner", input_text="", check=False)
+        require(repeat.returncode != 0 and not repeat.stdout and json.loads(repeat.stderr)["ok"] is False,
+                "duplicate network creation did not fail closed")
+        require(response["backup_sha256"] == stream_sha256(recovery) and
+                json.loads(owner.cli("client", *owner.client_args(), "status").stdout)["principal"]["network_id"]
+                == owner.network_id, "repeat creation changed the backup or network")
+        print("PASS private client and recovery files and network creation", flush=True)
+        pair(owner, joining)
+        for node in (owner, joining):
+            members = {n["device_id"] for n in rpc(node, "nodes")["nodes"]}
+            require(members == {owner.device_id, joining.device_id}, "network membership mismatch")
+        print("PASS invite, independent code comparison, manager approval and join", flush=True)
+        enroll_client(owner, root)
+    finally:
+        joining.stop()
+        owner.stop()
+
+
+def run(options):
+    options.artifacts.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=options.artifacts.resolve(), prefix="unattended-") as temp:
+        root = Path(temp)
+        home = root / "profile"
+        home.mkdir(mode=0o700)
+        os.environ.update(HOME=str(home), TMPDIR=str(root))
+        for key in list(os.environ):
+            if key.startswith(("VIBEFACE_", "OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_", "XDG_")):
+                del os.environ[key]
+        entry, core, info = install(root, options.binary.resolve(strict=True), options.core_binary.resolve(strict=True))
+        print("PASS sealed package installation and overwrite protection", flush=True)
+        for mode in ("web", "headless"):
+            scenario = root / mode
+            scenario.mkdir(mode=0o700)
+            print(f"Checking {mode} setup through the installed CLI", flush=True)
+            exercise_network(scenario, entry, core, headless=mode == "headless")
+        private_json(options.artifacts / "agent-setup.json", {
+            "status": "passed", "source": info["source_commit"], "channel": info["channel"],
+            "cli": stream_sha256(entry), "core": stream_sha256(core), "nodes": 4, "clients": 4,
+            "modes": ["web", "headless"],
+            "release_transport": "local fixture", "interactive_prompts": 0,
+        })
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--core-binary", type=Path, required=True)
+    parser.add_argument("--artifacts", type=Path, required=True)
+    run(parser.parse_args())

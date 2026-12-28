@@ -1,5 +1,5 @@
 //! CLI stdio MCP server (`vibeface mcp`) and local operator token/approval helpers.
-//! Shares the exact 14-tool catalog from `vibeface_control::mcp` with Core HTTP `/mcp`.
+//! Shares the exact 20-tool catalog from `vibeface_control::mcp` with Core HTTP `/mcp`.
 use crate::{
     cli_client::session::Profile,
     manage::{self, ClientAccess},
@@ -205,14 +205,18 @@ pub async fn handle_jsonrpc(profile: &Profile, request: Value) -> Option<Value> 
         }),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
-            let args = if params["arguments"].is_object() {
-                params["arguments"].clone()
-            } else {
-                json!({})
-            };
-            let result = match call_tool(profile, name, args).await {
-                Ok(value) => mcp::tool_result_ok(&value),
-                Err(error) => mcp::tool_result_err(format!("{error:#}")),
+            let result = match params.get("arguments") {
+                None | Some(Value::Null) => match call_tool(profile, name, json!({})).await {
+                    Ok(value) => mcp::tool_result_ok(&value),
+                    Err(error) => mcp::tool_result_err(format!("{error:#}")),
+                },
+                Some(value) if value.is_object() => {
+                    match call_tool(profile, name, value.clone()).await {
+                        Ok(value) => mcp::tool_result_ok(&value),
+                        Err(error) => mcp::tool_result_err(format!("{error:#}")),
+                    }
+                }
+                Some(_) => mcp::tool_result_err("tool arguments must be a JSON object"),
             };
             json!({
                 "jsonrpc": "2.0",
@@ -230,6 +234,11 @@ pub async fn handle_jsonrpc(profile: &Profile, request: Value) -> Option<Value> 
 }
 
 async fn call_tool(profile: &Profile, name: &str, args: Value) -> Result<Value> {
+    if name.starts_with("vibeface_bot_") {
+        let (method, validated) = mcp::validate_bot_tool_call(name, args)?;
+        let client = profile.client().await?;
+        return client.rpc(method, validated).await;
+    }
     let client = profile.client().await?;
     match name {
         "vibeface_nodes" => client.rpc("nodes", json!({})).await,
@@ -256,5 +265,133 @@ async fn call_tool(profile: &Profile, name: &str, args: Value) -> Result<Value> 
         "vibeface_create_invite" => client.node_invite().await,
         "vibeface_join_requests" => client.pending_joins().await,
         _ => anyhow::bail!("unknown MCP tool '{name}'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use vibeface_client::{ClientKey, Endpoint, Entry};
+
+    fn test_profile() -> Profile {
+        let dir = std::env::temp_dir().join(format!("vf-cli-mcp-{}", uuid::Uuid::new_v4()));
+        let key = ClientKey::create(&dir, "test-passphrase-123456").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        Profile {
+            key: Arc::new(key),
+            endpoint: Endpoint::Gateway(Entry {
+                origin: "http://127.0.0.1:1".into(),
+                node_id: "node-test".into(),
+            }),
+            directory: dir,
+            json: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_tools_list_exposes_all_20_tools_and_enforces_bot_guards() {
+        let profile = test_profile();
+        let listed = handle_jsonrpc(
+            &profile,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list"
+            }),
+        )
+        .await
+        .unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 20);
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in [
+            "vibeface_ticket_create",
+            "vibeface_ticket_list",
+            "vibeface_ticket_get",
+            "vibeface_ticket_cancel",
+            "vibeface_ticket_logs",
+            "vibeface_bot_list",
+            "vibeface_bot_create",
+            "vibeface_bot_update",
+            "vibeface_bot_get",
+            "vibeface_bot_send",
+            "vibeface_bot_decide",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+
+        // Non-object arguments must be rejected before connecting.
+        let non_object = handle_jsonrpc(
+            &profile,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "vibeface_bot_list",
+                    "arguments": ["bad"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(non_object["result"]["isError"], json!(true));
+
+        // Unknown / secret fields must fail schema guard before connecting.
+        let secret_arg = handle_jsonrpc(
+            &profile,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "vibeface_bot_create",
+                    "arguments": {
+                        "call_ref": "ref-1",
+                        "name": "Ops",
+                        "api_key": "sk-forbidden"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(secret_arg["result"]["isError"], json!(true));
+        assert!(
+            secret_arg["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field"),
+            "expected unknown field error, got {secret_arg}"
+        );
+
+        // Dismiss with draft must fail schema guard before connecting.
+        let bad_decide = handle_jsonrpc(
+            &profile,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "vibeface_bot_decide",
+                    "arguments": {
+                        "bot_id": "bot-1",
+                        "proposal_id": "prop-1",
+                        "call_ref": "ref-2",
+                        "decision": "dismiss",
+                        "draft": {
+                            "title": "T",
+                            "prompt": "P",
+                            "cwd": "/repo",
+                            "agent": "codex"
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_decide["result"]["isError"], json!(true));
     }
 }

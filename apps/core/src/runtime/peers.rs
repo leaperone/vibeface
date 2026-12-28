@@ -1,11 +1,11 @@
-//! Node-to-Node transport (direct QUIC + PR #1010 outbound gateway attach):
-//! - `SYNC`: strictly linear per-author ticket log (`hello`, `membership`, `pull`, `have`),
+//! Node-to-Node transport (direct QUIC and outbound gateway attach):
+//! - `SYNC`: strictly linear per-author Bot and ticket log (`hello`, `membership`, `pull`, `have`),
 //!   address book exchange, and revocation reconciliation. Zero DAG, zero `forks`, zero `blobs`.
 //! - `RPC`: mutually authenticated member RPCs for remote tickets, local log pulls, stateless
 //!   `node_chat`, remote node/provider configuration & probes, and join approval.
 use super::*;
 use crate::clock::now_ms;
-use crate::model::SignedTicketEntry;
+use crate::model::SignedEntry;
 use crate::net::{self, AddressRecord, Net, SignedAddress, relay::RelayGrant};
 use iroh::{
     endpoint::Connection,
@@ -17,7 +17,7 @@ use vibeface_protocol::tickets::NodeChatRequest;
 const HELLO_INTERVAL: Duration = Duration::from_secs(60);
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_ADDRESS_RECORDS: usize = 256;
+pub(super) const MAX_ADDRESS_RECORDS: usize = 256;
 const REMOVED_SYNC_BYTES: usize = 256 * 1024;
 const REMOVED_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const JOIN_NOTICE_WAIT: Duration = Duration::from_secs(3);
@@ -214,6 +214,21 @@ impl Runtime {
             .await?,
         );
         ensure!(self.net.set(net.clone()).is_ok(), "network already started");
+        if let Ok(state) = self.membership_state().await {
+            let view = state.project()?;
+            for signed in self
+                .store
+                .read("peers.restore", |s| s.address_book())
+                .await?
+            {
+                if let Ok(record) = signed.open(&state.genesis.network_id)
+                    && record.device_id != self.identity.device_id()?
+                    && view.node(&record.device_id).is_ok()
+                {
+                    net.learn_member(&record).await;
+                }
+            }
+        }
         let router = self.start_peer_protocols(net).await?;
         *self.router.lock().await = Some(router);
         Ok(())
@@ -406,7 +421,6 @@ impl Runtime {
         Ok((state.genesis.network_id, peers))
     }
 
-    /// Exact PR #1010 write-safe transport selection:
     /// Prefer direct QUIC when available, otherwise outbound gateway attach if connected.
     /// NEVER fall back across transports once request bytes were sent (`sent == true`).
     pub(crate) async fn peer_transport_request(
@@ -582,7 +596,13 @@ impl Runtime {
         let kind = field(input, "type")?;
         let _work = (!matches!(
             kind,
-            "capabilities" | "read_logs" | "read_health" | "addresses" | "ticket_logs"
+            "capabilities"
+                | "read_logs"
+                | "read_health"
+                | "addresses"
+                | "ticket_logs"
+                | "ticket_received"
+                | "check_draft_target"
         ))
         .then(|| self.maintenance.enter())
         .transpose()?;
@@ -603,10 +623,7 @@ impl Runtime {
                 let exchange = AddressExchange::decode(input)?;
                 self.merge_addresses(network, exchange.records).await?;
                 Ok(serde_json::to_value(AddressExchange {
-                    records: self
-                        .store
-                        .read("peers.address_book", move |s| s.address_book())
-                        .await?,
+                    records: self.entrances().await?,
                 })?)
             }
             "join_changed" => {
@@ -626,6 +643,25 @@ impl Runtime {
                 let admin = field(input, "admin")?;
                 ensure_peer_manager(admin)?;
                 crate::client::approve_join(self, admin, &input["params"]).await
+            }
+            "bot_decide" => {
+                self.forwarded_bot_decision(network, input["request"].clone())
+                    .await
+            }
+            "check_draft_target" => {
+                self.check_draft_target(field(input, "cwd")?, field(input, "agent")?)?;
+                Ok(json!({"ready":true}))
+            }
+            "ticket_received" => {
+                let id = ticket_id_for(&self.identity.device_id()?, field(input, "call_ref")?);
+                let net = network.to_owned();
+                let received = self
+                    .store
+                    .read("ticket.received", move |s| {
+                        Ok(s.ticket_get(&net, &id)?.is_some())
+                    })
+                    .await?;
+                Ok(json!({"received":received}))
             }
             "ticket_dispatch" => {
                 let dispatcher = input["dispatcher"].as_str().unwrap_or(origin).to_owned();
@@ -743,7 +779,7 @@ impl Runtime {
         author: &str,
         from_seq: u64,
         limit: usize,
-    ) -> Result<Vec<SignedTicketEntry>> {
+    ) -> Result<Vec<SignedEntry>> {
         let (reply, _) = self
             .peer_transport_request(
                 peer,
@@ -801,6 +837,10 @@ impl Runtime {
                 .await?;
             let incoming: NetworkState = serde_json::from_value(reply["state"].clone())?;
             self.install_membership(incoming).await?;
+        }
+        // The invite is only a first contact. Both live endpoints need the signed return route.
+        if let Err(error) = self.exchange_addresses(network, peer).await {
+            tracing::debug!(%error, "member address exchange pending");
         }
         let vector: BTreeMap<String, (u64, String)> =
             serde_json::from_value(theirs["vector"].clone()).context("invalid peer vector")?;
@@ -881,26 +921,100 @@ impl Runtime {
         Ok(changed)
     }
 
+    pub(super) async fn refresh_own_address(&self, network: &str) -> Result<()> {
+        let endpoint = self.net()?.addr();
+        let identity = self.identity.clone();
+        let device_id = identity.device_id()?;
+        let gateway_url = (self.config.web_enabled && !self.config.public_url.is_empty())
+            .then(|| self.config.public_url.clone());
+        let relay = self.relay_config().own_relay()?.map(|url| url.to_string());
+        let network = network.to_owned();
+        self.store
+            .call("peers.publish_address", move |s| {
+                let previous = s
+                    .address_book()?
+                    .into_iter()
+                    .filter_map(|signed| signed.open(&network).ok())
+                    .find(|record| record.device_id == device_id);
+                if previous.as_ref().is_some_and(|r| {
+                    r.endpoint == endpoint && r.gateway_url == gateway_url && r.relay == relay
+                }) {
+                    return Ok(());
+                }
+                let seq = previous
+                    .map_or(0, |r| r.seq.saturating_add(1))
+                    .max(now_ms() as u64);
+                let record = AddressRecord {
+                    version: 1,
+                    network_id: network,
+                    device_id,
+                    seq,
+                    endpoint,
+                    gateway_url,
+                    relay,
+                };
+                let payload = serde_json::to_string(&record)?;
+                let signed = SignedAddress {
+                    signature: identity.sign_payload(net::ADDRESS_DOMAIN, payload.as_bytes())?,
+                    payload,
+                };
+                signed.open(&record.network_id)?;
+                s.save_address(&record.network_id, &record, &signed)?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn exchange_addresses(&self, network: &str, peer: &str) -> Result<()> {
+        let request =
+            json!({"type":"addresses","network_id":network,"records":self.entrances().await?});
+        let (reply, _) = self
+            .peer_transport_request(
+                peer,
+                net::RPC,
+                &request,
+                PROBE_TIMEOUT,
+                std::convert::identity,
+            )
+            .await?;
+        self.merge_addresses(network, AddressExchange::decode(&reply)?.records)
+            .await
+    }
+
     pub(crate) async fn merge_addresses(
         &self,
         network: &str,
         records: Vec<SignedAddress>,
     ) -> Result<()> {
-        let view = self.membership_state().await?.project()?;
-        for signed in records {
+        let state = self.membership_state().await?;
+        ensure!(
+            network == state.genesis.network_id,
+            "wrong network for addresses"
+        );
+        let view = state.project()?;
+        let local = self.identity.device_id()?;
+        let mut learned = false;
+        for signed in records.into_iter().take(MAX_ADDRESS_RECORDS) {
             let Ok(record) = signed.open(network) else {
                 continue;
             };
-            if view.node(&record.device_id).is_err() {
+            if record.device_id == local || view.node(&record.device_id).is_err() {
                 continue;
             }
-            let net_owned = network.to_owned();
-            let _ = self
+            let saved = record.clone();
+            let changed = self
                 .store
                 .call("peers.save_address", move |s| {
-                    s.save_address(&net_owned, &record, &signed)
+                    s.save_address(&saved.network_id, &saved, &signed)
                 })
                 .await?;
+            if changed {
+                self.net()?.learn_member(&record).await;
+                learned = true;
+            }
+        }
+        if learned {
+            self.wake_sync_all();
         }
         Ok(())
     }
@@ -1026,5 +1140,3 @@ impl Runtime {
         Ok(json!({ "providers": results }))
     }
 }
-
-fn _unused_address_record(_r: &AddressRecord) {}

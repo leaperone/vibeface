@@ -1001,14 +1001,20 @@ async fn execute_mcp_jsonrpc(node: &Arc<Runtime>, request: Value) -> (StatusCode
         }),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
-            let args = if params["arguments"].is_object() {
-                params["arguments"].clone()
-            } else {
-                json!({})
-            };
-            let result = match call_tool(node, name, args).await {
-                Ok(value) => mcp::tool_result_ok(&value),
-                Err(error) => mcp::tool_result_err(crate::logging::scrub(&error.to_string())),
+            let result = match params.get("arguments") {
+                None | Some(Value::Null) => match call_tool(node, name, json!({})).await {
+                    Ok(value) => mcp::tool_result_ok(&value),
+                    Err(error) => mcp::tool_result_err(crate::logging::scrub(&error.to_string())),
+                },
+                Some(value) if value.is_object() => {
+                    match call_tool(node, name, value.clone()).await {
+                        Ok(value) => mcp::tool_result_ok(&value),
+                        Err(error) => {
+                            mcp::tool_result_err(crate::logging::scrub(&error.to_string()))
+                        }
+                    }
+                }
+                Some(_) => mcp::tool_result_err("tool arguments must be a JSON object"),
             };
             json!({
                 "jsonrpc": "2.0",
@@ -1197,6 +1203,15 @@ async fn call_tool(node: &Arc<Runtime>, name: &str, args: Value) -> anyhow::Resu
         "vibeface_ticket_get" => node.rpc_mcp(access, "ticket_get", args).await,
         "vibeface_ticket_cancel" => node.rpc_mcp(access, "ticket_cancel", args).await,
         "vibeface_ticket_logs" => node.rpc_mcp(access, "ticket_logs", args).await,
+        "vibeface_bot_list"
+        | "vibeface_bot_create"
+        | "vibeface_bot_update"
+        | "vibeface_bot_get"
+        | "vibeface_bot_send"
+        | "vibeface_bot_decide" => {
+            let (method, validated) = mcp::validate_bot_tool_call(name, args)?;
+            node.rpc_mcp(access, method, validated).await
+        }
         "vibeface_node_chat" => node.rpc_mcp(access, "node_chat", args).await,
         "vibeface_read_logs" => {
             let mut query = json!({});
@@ -1232,13 +1247,14 @@ async fn call_tool(node: &Arc<Runtime>, name: &str, args: Value) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use vibeface_control::mcp;
 
     #[test]
-    fn mcp_catalog_exposes_all_14_linear_ticket_and_remote_control_tools() {
-        let tools = mcp::tools_list_value();
+    fn mcp_catalog_exposes_all_20_ticket_bot_and_remote_control_tools() {
+        let tools = mcp::http_tools_list_value();
         let arr = tools["tools"].as_array().expect("tools array");
-        assert_eq!(arr.len(), 14);
+        assert_eq!(arr.len(), 20);
         let names: Vec<&str> = arr.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "vibeface_nodes",
@@ -1251,6 +1267,12 @@ mod tests {
             "vibeface_ticket_get",
             "vibeface_ticket_cancel",
             "vibeface_ticket_logs",
+            "vibeface_bot_list",
+            "vibeface_bot_create",
+            "vibeface_bot_update",
+            "vibeface_bot_get",
+            "vibeface_bot_send",
+            "vibeface_bot_decide",
             "vibeface_node_chat",
             "vibeface_read_logs",
             "vibeface_create_invite",
@@ -1268,6 +1290,57 @@ mod tests {
                 .get("conversation_id")
                 .is_none(),
             "ticket_create must not accept conversation_id"
+        );
+    }
+
+    #[test]
+    fn http_mcp_bot_tool_guards_reject_unknown_fields_and_invalid_decisions() {
+        assert!(
+            mcp::validate_bot_tool_call("vibeface_bot_list", json!({"unexpected": true})).is_err()
+        );
+        assert!(
+            mcp::validate_bot_tool_call(
+                "vibeface_bot_create",
+                json!({"call_ref": "ref-1", "name": "Ops", "api_key": "secret"})
+            )
+            .is_err()
+        );
+        assert!(
+            mcp::validate_bot_tool_call(
+                "vibeface_bot_update",
+                json!({
+                    "bot_id": "bot-1",
+                    "revision": "rev-1",
+                    "call_ref": "ref-2",
+                    "name": "Ops",
+                    "agent": "codex"
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            mcp::validate_bot_tool_call(
+                "vibeface_bot_send",
+                json!({
+                    "bot_id": "bot-1",
+                    "content": "ping",
+                    "call_ref": "ref-3",
+                    "intent": "ticket"
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            mcp::validate_bot_tool_call(
+                "vibeface_bot_decide",
+                json!({
+                    "bot_id": "bot-1",
+                    "proposal_id": "prop-1",
+                    "call_ref": "ref-4",
+                    "decision": "dispatch"
+                })
+            )
+            .is_err()
         );
     }
 }

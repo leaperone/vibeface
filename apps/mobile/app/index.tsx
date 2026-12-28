@@ -1,181 +1,195 @@
 import { Button } from '@/components/arc/button'
-import { Segmented } from '@/components/arc/segmented'
+import { Skeleton } from '@/components/arc/feedback'
+import { Icon } from '@/components/arc/icon'
 import { AlertPanel, Card, Empty } from '@/components/arc/surface'
 import { Text } from '@/components/arc/text'
-import { Input } from '@/components/arc/input'
-import { Textarea } from '@/components/arc/textarea'
-import { useDevice } from '@vibeface/client/identity/context.tsx'
-import { listNodes, type NodeInfo } from '@vibeface/client/nodes.ts'
-import { createTicket, listTickets, type TicketState, type TicketSummary } from '@vibeface/client/tickets.ts'
-import { router } from 'expo-router'
-import { ListChecks } from 'lucide-react-native'
-import { useCallback, useEffect, useState } from 'react'
+import { MobileBotForm, type MobileBotFormValues } from '@/features/bots/bot-form'
+import { listTime } from '@/lib/time'
+import { resolveTargetNode } from '@vibeface/client/bots.ts'
+import { useBots } from '@vibeface/client/bots-context.tsx'
+import { router, useFocusEffect } from 'expo-router'
+import { Bot, ChevronRight, KeyRound, Plus, RefreshCw } from 'lucide-react-native'
+import { useCallback, useState } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
-type Tab = 'tickets' | 'chat' | 'devices'
-const TABS = [
-  { value: 'tickets' as const, label: '工单' },
-  { value: 'chat' as const, label: '助手' },
-  { value: 'devices' as const, label: '设备' },
-]
-const FILTERS = [
-  { value: 'all', label: '全部' },
-  { value: 'open', label: '进行中' },
-  { value: 'finished', label: '已完成' },
-]
+export default function BotsHomeScreen() {
+  const { state, store } = useBots()
+  const [creating, setCreating] = useState(false)
 
-export default function HomeScreen() {
-  const { ready } = useDevice()
-  const [tab, setTab] = useState<Tab>('tickets')
-  const [filter, setFilter] = useState<'all' | TicketState>('all')
-  const [tickets, setTickets] = useState<TicketSummary[]>([])
-  const [nodes, setNodes] = useState<NodeInfo[]>([])
-  const [error, setError] = useState<string | null>(null)
-  const [showCreate, setShowCreate] = useState(false)
-  const [title, setTitle] = useState('')
-  const [prompt, setPrompt] = useState('')
-  const [cwd, setCwd] = useState('')
-  const [agent, setAgent] = useState('codex')
-
-  const rpc = useCallback(
-    (method: string, params: Record<string, unknown>) => ready!.rpc(method, params),
-    [ready],
+  useFocusEffect(
+    useCallback(() => {
+      if (state.connected) {
+        void store.refreshAll({ background: store.getState().bots.length > 0 })
+      }
+    }, [state.connected, store]),
   )
 
-  const refresh = useCallback(async () => {
-    if (!ready) return
-    setError(null)
-    try {
-      const [tList, nList] = await Promise.all([
-        listTickets(rpc, { state: filter === 'all' ? undefined : filter, limit: 100 }),
-        listNodes(rpc),
-      ])
-      setTickets(tList)
-      setNodes(nList)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }, [ready, rpc, filter])
-
-  useEffect(() => {
-    void refresh()
-  }, [refresh])
-
-  async function onCreate() {
-    if (!title.trim() || !prompt.trim() || !cwd.trim()) return
-    setError(null)
-    try {
-      const created = await createTicket(rpc, {
-        title: title.trim(),
-        prompt: prompt.trim(),
-        cwd: cwd.trim(),
-        agent: agent.trim() || undefined,
-      })
-      setTitle('')
-      setPrompt('')
-      setShowCreate(false)
-      await refresh()
-      router.push(`/ticket/${created.ticket_id}` as never)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+  async function handleCreate(values: MobileBotFormValues) {
+    const created = await store.createBot({
+      name: values.name,
+      instructions: values.instructions,
+      memory: values.memory,
+      project: values.project,
+      agent: values.agent,
+      model: values.model || null,
+      target_node: values.target_node,
+      cwd: values.cwd,
+    })
+    if (created) {
+      setCreating(false)
+      router.push({ pathname: '/bot/[botId]', params: { botId: created.bot_id } } as never)
     }
   }
 
+  const now = Date.now()
+
   return (
-    <SafeAreaView className="flex-1 bg-background">
-      <ScrollView className="flex-1 px-4" contentContainerClassName="gap-4 pb-8 pt-3">
-        <View className="flex-row items-center justify-between">
-          <Text role="heading" className="text-lg font-medium">
-            Vibeface
-          </Text>
-          <Button variant="ghost" size="sm" onPress={() => router.push('/settings')}>
-            <Text>设置</Text>
-          </Button>
+    <SafeAreaView edges={['left', 'right']} className="flex-1 bg-background">
+      <ScrollView
+        className="flex-1 px-4"
+        contentContainerClassName="gap-4 pb-10 pt-3"
+        keyboardShouldPersistTaps="handled"
+      >
+        <View className="flex-row items-center justify-between gap-2">
+          <View className="min-w-0 flex-1">
+            <Text className="text-xs text-secondary">
+              {state.connected ? '长期 Bot · 跨设备同步历史与记忆' : '离线 · 连上设备后自动读取'}
+            </Text>
+          </View>
+          <View className="flex-row items-center gap-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              accessibilityLabel="刷新 Bot 列表"
+              onPress={() => void store.refreshAll()}
+              disabled={state.listLoading || !state.connected}
+            >
+              <Icon as={RefreshCw} className="size-4 text-secondary" />
+            </Button>
+            <Button
+              size="sm"
+              onPress={() => {
+                store.resetCreateError()
+                setCreating((v) => !v)
+              }}
+              disabled={!state.connected}
+            >
+              <Icon as={Plus} className="size-4 text-background" />
+              <Text>{creating ? '收起' : '新建 Bot'}</Text>
+            </Button>
+          </View>
         </View>
 
-        <Segmented
-          options={TABS}
-          value={tab}
-          onChange={(next) => {
-            if (next === 'chat') {
-              router.push('/chat' as never)
-              return
-            }
-            setTab(next)
-          }}
-        />
-
-        {error ? (
+        {!state.connected ? (
           <AlertPanel>
-            <Text className="text-sm text-danger">{error}</Text>
+            <Text className="text-sm font-medium text-warning">当前未连接到设备</Text>
+            <Text className="text-xs text-secondary">连接恢复后会自动加载当前设备组的共享 Bot。</Text>
           </AlertPanel>
         ) : null}
 
-        {tab === 'tickets' ? (
+        {state.listError ? (
+          <AlertPanel>
+            <Text className="text-sm text-danger">{state.listError}</Text>
+            <Button variant="secondary" size="sm" onPress={() => void store.refreshBots()}>
+              <Text>重试</Text>
+            </Button>
+          </AlertPanel>
+        ) : null}
+
+        {creating ? (
+          <MobileBotForm
+            mode="create"
+            nodes={state.nodes}
+            busy={state.createState.busy}
+            error={state.createState.error}
+            uncertain={state.createState.uncertain}
+            onSubmit={handleCreate}
+            onCancel={() => setCreating(false)}
+            onRefresh={() => void store.refreshBots()}
+          />
+        ) : null}
+
+        {state.listLoading && state.bots.length === 0 ? (
           <View className="gap-3">
-            <View className="flex-row items-center justify-between gap-2">
-              <Segmented
-                options={FILTERS}
-                value={filter}
-                onChange={(v) => setFilter(v as 'all' | TicketState)}
-              />
-              <Button size="sm" onPress={() => setShowCreate((v) => !v)}>
-                <Text>{showCreate ? '收起' : '新建'}</Text>
-              </Button>
-            </View>
-
-            {showCreate ? (
-              <Card>
-                <Input placeholder="工单标题" value={title} onChangeText={setTitle} />
-                <Input placeholder="代理 (codex / antigravity / claude)" value={agent} onChangeText={setAgent} />
-                <Input placeholder="工作目录（绝对路径）" value={cwd} onChangeText={setCwd} />
-                <Textarea placeholder="任务提示词" value={prompt} onChangeText={setPrompt} />
-                <Button onPress={() => void onCreate()}>
-                  <Text>创建并派发</Text>
+            <Skeleton className="h-20 rounded-panel" />
+            <Skeleton className="h-20 rounded-panel" />
+          </View>
+        ) : state.bots.length === 0 && !creating ? (
+          <Empty
+            title="还没有长期 Bot"
+            glyph={<Icon as={Bot} className="size-6 text-muted" />}
+            action={
+              <>
+                <Button size="sm" onPress={() => setCreating(true)} disabled={!state.connected}>
+                  <Text>新建 Bot</Text>
                 </Button>
-              </Card>
-            ) : null}
-
-            {tickets.length === 0 ? (
-              <Empty title="暂无工单" glyph={<ListChecks size={22} />} />
-            ) : (
-              tickets.map((ticket) => (
+                <Button variant="secondary" size="sm" onPress={() => router.push('/tickets' as never)}>
+                  <Text>工单中心</Text>
+                </Button>
+              </>
+            }
+          />
+        ) : (
+          <View className="gap-3">
+            {state.bots.map((bot) => {
+              const target = resolveTargetNode(bot.target_node, state.nodes)
+              const botThread = state.threads[bot.bot_id]?.thread
+              const hasDraft = Boolean(state.composers[bot.bot_id]?.text.trim())
+              return (
                 <Pressable
-                  key={ticket.ticket_id}
-                  onPress={() => router.push(`/ticket/${ticket.ticket_id}` as never)}
+                  key={bot.bot_id}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    void store.selectBot(bot.bot_id)
+                    router.push({ pathname: '/bot/[botId]', params: { botId: bot.bot_id } } as never)
+                  }}
                 >
                   <Card>
                     <View className="flex-row items-center justify-between gap-2">
-                      <Text className="flex-1 text-base font-medium">{ticket.title}</Text>
-                      <Text className="text-xs text-secondary">{ticket.outcome ?? ticket.state}</Text>
+                      <Text numberOfLines={1} className="min-w-0 flex-1 text-base font-medium text-foreground">
+                        {bot.name}
+                      </Text>
+                      <Text className="text-xs text-muted">{listTime(bot.updated_at_ms, now)}</Text>
                     </View>
-                    <Text className="text-xs text-muted">
-                      {ticket.agent} · {ticket.target_node.slice(0, 10)}
-                    </Text>
+                    <View className="flex-row flex-wrap items-center gap-2">
+                      <Text numberOfLines={1} className="min-w-0 flex-1 text-xs text-secondary">
+                        {[
+                          bot.project || null,
+                          bot.agent,
+                          target.kind === 'matched' ? target.label : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </Text>
+                      {botThread?.pending ? (
+                        <Text className="text-xs font-medium text-info">等待回复</Text>
+                      ) : null}
+                      {hasDraft ? <Text className="text-xs text-muted">有草稿</Text> : null}
+                    </View>
                   </Card>
                 </Pressable>
-              ))
-            )}
-          </View>
-        ) : (
-          <View className="gap-3">
-            {nodes.map((node) => (
-              <Pressable
-                key={node.device_id}
-                onPress={() => router.push(`/device/${node.device_id}` as never)}
-              >
-                <Card>
-                  <View className="flex-row items-center justify-between">
-                    <Text className="text-base font-medium">{node.name || node.device_id.slice(0, 12)}</Text>
-                    <Text className="text-xs text-secondary">{node.online ? '在线' : '离线'}</Text>
-                  </View>
-                  <Text className="text-xs text-muted">seq {node.max_seq}</Text>
-                </Card>
-              </Pressable>
-            ))}
+              )
+            })}
           </View>
         )}
+
+        <View className="border-t border-subtle pt-4">
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => router.push('/chat' as never)}
+            className="min-h-14 flex-row items-center gap-3 rounded-panel border border-border bg-surface px-4 py-3 active:bg-surface-muted"
+          >
+            <Icon as={KeyRound} className="size-5 text-secondary" />
+            <View className="min-w-0 flex-1">
+              <Text className="text-sm font-medium text-foreground">本地助手（仅本机）</Text>
+              <Text className="text-xs text-muted">
+                独立本机模式，不同步历史，不保存模型密钥
+              </Text>
+            </View>
+            <Icon as={ChevronRight} className="size-4 text-muted" />
+          </Pressable>
+        </View>
       </ScrollView>
     </SafeAreaView>
   )

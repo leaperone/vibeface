@@ -6,10 +6,10 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('stable', 'hourly')]
     [string] $Channel = 'stable',
     [string] $InstallRoot,
     [string] $BinDir,
+    [switch] $Json,
     [switch] $SelfTest
 )
 
@@ -41,8 +41,160 @@ $Auto16ProgramCore = 'vibeface-core.exe'
 $Auto16GeneratorHash = '349d8c7477301121fed0333705eeaa9a9dd3d61344ef436766fff921a64479d5'
 # END AUTO-16 GENERATED INSTALLER CONTRACTS
 
+$script:JsonMode = $false
+$script:JsonErrorEmitted = $false
+
+function Format-SanitizedErrorMessage {
+    param([string] $Message)
+    if ($null -eq $Message) { return 'installation failed' }
+    return [regex]::Replace($Message, '([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@', '$1')
+}
+
+function Get-ErrorClassification {
+    param([string] $Message)
+    switch -Wildcard ($Message) {
+        { $_ -like 'channel must be stable or hourly' -or
+          $_ -like 'Specify -InstallRoot*' -or
+          $_ -like 'installation directories must be fully qualified drive or UNC paths*' -or
+          $_ -like 'installation directories must not contain dot segments' -or
+          $_ -like '-SelfTest cannot be combined*' } {
+            return [pscustomobject]@{
+                Code = 'invalid_arguments'
+                Action = 'Pass -InstallRoot DIR -BinDir DIR [-Channel stable|hourly] [-Json].'
+            }
+        }
+        { $_ -like 'installation directories must not be symbolic links or junctions' -or
+          $_ -like 'installation directories must not be a drive or share root' } {
+            return [pscustomobject]@{
+                Code = 'unsafe_path'
+                Action = 'Use real non-symlink absolute directories for install_root and bin_dir.'
+            }
+        }
+        { $_ -like 'current already exists*' -or
+          $_ -like 'vibeface already exists in the bin directory*' -or
+          $_ -like 'installation appeared during download*' -or
+          $_ -like 'release directory already exists*' } {
+            return [pscustomobject]@{
+                Code = 'already_installed'
+                Action = 'Existing installation was preserved. Run vibeface update apply to update it, or choose an empty install_root and bin_dir.'
+            }
+        }
+        'another installer is active*' {
+            return [pscustomobject]@{
+                Code = 'install_locked'
+                Action = 'Wait for the other installer process to finish, then retry.'
+            }
+        }
+        { $_ -like 'SystemRoot is required*' -or $_ -like 'unpacking a release needs Windows tar:*' } {
+            return [pscustomobject]@{
+                Code = 'missing_dependency'
+                Action = 'Install the required system tool and retry.'
+            }
+        }
+        { $_ -like 'no published Stable release*' -or
+          $_ -like 'no published hourly release*' -or
+          $_ -like 'no complete published release*' -or
+          $_ -like 'none of the 16 newest candidate releases is complete*' } {
+            return [pscustomobject]@{
+                Code = 'no_release'
+                Action = 'Retry later, or pass -Channel hourly explicitly to install a preview release.'
+            }
+        }
+        { $_ -like '*download failed*' -or
+          $_ -like '*exceeds its size limit*' -or
+          $_ -like 'refusing a download that is not over HTTPS*' } {
+            return [pscustomobject]@{
+                Code = 'download_failed'
+                Action = 'Check network access and GitHub API rate limits, then retry.'
+            }
+        }
+        { $_ -like 'invalid *' -or
+          $_ -like '*mismatch*' -or
+          $_ -like 'release lookup returned a different tag' -or
+          $_ -like 'release tag has no valid source commit' -or
+          $_ -like 'release contains duplicate completion markers' -or
+          $_ -like 'release completion manifest*' -or
+          $_ -like 'completion manifest*' -or
+          $_ -like 'unsupported release contracts' -or
+          $_ -like 'complete release is missing or duplicates its target assets' -or
+          $_ -like 'checksum must name*' -or
+          $_ -like 'expanded archive exceeds*' -or
+          $_ -like 'archive is empty*' -or
+          $_ -like 'archive contains*' -or
+          $_ -like 'cannot inspect archive members' -or
+          $_ -like 'unsafe archive path:*' -or
+          $_ -like 'unexpected archive root:*' -or
+          $_ -like 'duplicate archive path:*' -or
+          $_ -like 'package is missing*' -or
+          $_ -like 'unsafe file checksum path' -or
+          $_ -like 'duplicate file checksums' -or
+          $_ -like 'package declares no file checksums' -or
+          $_ -like 'BUILD-INFO does not*' -or
+          $_ -like 'packaged CLI*' -or
+          $_ -like 'packaged Core*' } {
+            return [pscustomobject]@{
+                Code = 'integrity_error'
+                Action = 'Nothing was installed. Retry once; if verification still fails, do not bypass checks and inspect the published release.'
+            }
+        }
+        default {
+            return [pscustomobject]@{
+                Code = 'install_failed'
+                Action = 'Check directory permissions and free disk space, then retry.'
+            }
+        }
+    }
+}
+
+function Format-JsonError {
+    param([string] $Message)
+    $sanitized = Format-SanitizedErrorMessage -Message $Message
+    $classified = Get-ErrorClassification -Message $sanitized
+    $payload = [ordered]@{
+        schema_version = 1
+        status = 'error'
+        error = [ordered]@{
+            code = $classified.Code
+            message = $sanitized
+            action = $classified.Action
+        }
+    }
+    return ($payload | ConvertTo-Json -Depth 5 -Compress)
+}
+
+function Format-JsonSuccess {
+    param(
+        [string] $Channel,
+        [string] $Tag,
+        [string] $Version,
+        [string] $Target,
+        [string] $InstallRoot,
+        [string] $BinDir,
+        [string] $Cli
+    )
+    $payload = [ordered]@{
+        schema_version = 1
+        status = 'installed'
+        channel = $Channel
+        tag = $Tag
+        version = $Version
+        target = $Target
+        install_root = $InstallRoot
+        bin_dir = $BinDir
+        cli = $Cli
+        next_command = @($Cli, 'init', '--json')
+        help = 'No node data, background service, or shell settings were created or modified. Run vibeface init --json using the cli path above to initialize a Node, or run --help for available commands.'
+    }
+    return ($payload | ConvertTo-Json -Depth 5 -Compress)
+}
+
 function Fail {
     param([string] $Message)
+    if ($script:JsonMode) {
+        $script:JsonErrorEmitted = $true
+        [Console]::Error.WriteLine((Format-JsonError -Message $Message))
+        exit 1
+    }
     [Console]::Error.WriteLine("Vibeface installer: $Message")
     exit 1
 }
@@ -71,7 +223,8 @@ function Select-Release {
             $stamp = $found.Groups[4].Value
             $parsed = [datetime]::MinValue
             if (-not [datetime]::TryParseExact($stamp, 'yyyyMMddHHmmss', [cultureinfo]::InvariantCulture,
-                    [System.Globalization.DateTimeStyles]::None, [ref] $parsed)) {
+                    [System.Globalization.DateTimeStyles]::None, [ref] $parsed) -or
+                $parsed.ToString('yyyyMMddHHmmss', [cultureinfo]::InvariantCulture) -cne $stamp) {
                 continue
             }
             $hour = [int64] $stamp
@@ -93,7 +246,7 @@ function Get-OptionalDownload {
           [string] $Accept = '*/*')
     try {
         Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing -MaximumRedirection 5 `
-            -Headers @{ Accept = $Accept } -UserAgent 'vibeface-installer' -TimeoutSec 180
+            -Headers @{ Accept = $Accept } -UserAgent 'vibeface-installer' -TimeoutSec 180 | Out-Null
     } catch {
         $status = 0
         if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
@@ -136,7 +289,10 @@ function Confirm-DependencyPin {
     if ($match.Groups[4].Success) {
         $parsed = [datetime]::MinValue
         if (-not [datetime]::TryParseExact($match.Groups[4].Value, 'yyyyMMddHHmmss', [cultureinfo]::InvariantCulture,
-                [System.Globalization.DateTimeStyles]::None, [ref]$parsed)) { Fail 'invalid release dependency hour' }
+                [System.Globalization.DateTimeStyles]::None, [ref]$parsed) -or
+            $parsed.ToString('yyyyMMddHHmmss', [cultureinfo]::InvariantCulture) -cne $match.Groups[4].Value) {
+            Fail 'invalid release dependency hour'
+        }
     }
 }
 
@@ -217,7 +373,7 @@ function Get-Download {
     if (-not $Url.StartsWith('https://')) { Fail "refusing a download that is not over HTTPS: $Url" }
     try {
         Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing -MaximumRedirection 5 `
-            -Headers @{ Accept = $Accept } -UserAgent 'vibeface-installer' -TimeoutSec 180
+            -Headers @{ Accept = $Accept } -UserAgent 'vibeface-installer' -TimeoutSec 180 | Out-Null
     } catch {
         Fail "download failed (network or GitHub API limit): $Url"
     }
@@ -239,11 +395,102 @@ function Get-Tar {
     return $path
 }
 
+function Invoke-NativeQuiet {
+    param([string] $FilePath, [string[]] $Arguments)
+    if (-not $script:JsonMode) {
+        return (& $FilePath @Arguments)
+    }
+    $previousErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        return (& $FilePath @Arguments 2>$null)
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+}
+
+function Resolve-ValidatedInstallPath {
+    param([string] $Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path.Contains("`n") -or $Path.Contains("`r") -or $Path.Contains([char]0)) {
+        Fail 'installation directories must be fully qualified drive or UNC paths without line breaks'
+    }
+    $normalized = $Path.Replace('/', '\')
+    $isDrive = $normalized -match '^[A-Za-z]:\\'
+    $uncMatch = [regex]::Match($normalized, '^\\\\([^\\/?]+)\\([^\\/]+)(?:\\|$)')
+    $isUnc = $uncMatch.Success -and
+        $uncMatch.Groups[1].Value -notin @('.', '..') -and
+        $uncMatch.Groups[2].Value -notin @('.', '..')
+    if (-not $isDrive -and -not $isUnc) {
+        Fail 'installation directories must be fully qualified drive or UNC paths without line breaks'
+    }
+    if ($isDrive) {
+        $prefix = $normalized.Substring(0, 3)
+        $rest = $normalized.Substring(3).TrimEnd('\')
+    } else {
+        $prefix = "\\$($uncMatch.Groups[1].Value)\$($uncMatch.Groups[2].Value)\"
+        $rest = $normalized.Substring($prefix.Length - 1).TrimStart('\').TrimEnd('\')
+    }
+    $parts = @($rest.Split('\') | Where-Object { $_ -ne '' })
+    if ($parts.Count -eq 0) {
+        Fail 'installation directories must not be a drive or share root'
+    }
+    foreach ($segment in $parts) {
+        if ($segment -eq '.' -or $segment -eq '..') {
+            Fail 'installation directories must not contain dot segments'
+        }
+    }
+    return ($prefix + ($parts -join '\'))
+}
+
+function Get-PathItem {
+    param([string] $Path)
+    return (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+}
+
+function Test-PathEntryExists {
+    param([string] $Path)
+    if ($null -ne (Get-PathItem -Path $Path)) { return $true }
+    try {
+        [void][System.IO.File]::GetAttributes($Path)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Test-IsReparsePoint {
+    param([string] $Path)
+    $item = Get-PathItem -Path $Path
+    if ($null -ne $item) {
+        return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    }
+    try {
+        return (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    } catch {
+        return $false
+    }
+}
+
+function Confirm-SafeTargetDirectories {
+    param([string] $InstallRoot, [string] $BinDir)
+    foreach ($dir in @($InstallRoot, (Join-Path $InstallRoot 'releases'), $BinDir)) {
+        if (Test-IsReparsePoint -Path $dir) {
+            Fail 'installation directories must not be symbolic links or junctions'
+        }
+    }
+}
+
+function Remove-JunctionSafely {
+    param([string] $Path)
+    if (-not (Test-IsReparsePoint -Path $Path)) { return }
+    try { [System.IO.Directory]::Delete($Path, $false) } catch { }
+}
+
 # Refuses an archive before any of it is written out: an unexpected root, a path that could
 # leave it, a duplicate, a link, or more content than an installation may hold.
 function Confirm-Archive {
     param([string] $Archive, [string] $Package)
-    $listing = & (Get-Tar) '-tvzf' $Archive
+    $listing = Invoke-NativeQuiet -FilePath (Get-Tar) -Arguments @('-tvzf', $Archive)
     if ($LASTEXITCODE -ne 0) { Fail 'invalid tar archive' }
     $lines = @($listing)
     if ($lines.Count -eq 0 -or $lines.Count -gt $MaxEntries) { Fail 'archive is empty or has too many entries' }
@@ -294,6 +541,12 @@ function Confirm-BuildIdentity {
     return $Build
 }
 
+function Invoke-ProgramVersion {
+    param([string] $Path)
+    $reported = Invoke-NativeQuiet -FilePath $Path -Arguments @('--version')
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = "$reported".Trim() }
+}
+
 function Confirm-Package {
     param([string] $Package, [string] $Version, [string] $Commit, [object] $Completion)
     $required = $Auto16NodeRequiredPaths
@@ -330,12 +583,12 @@ function Confirm-Package {
     if ($present.Count -ne $declared.Count) { Fail 'file checksum coverage mismatch' }
     $build = Get-Content -LiteralPath (Join-Path $Package 'BUILD-INFO.json') -Raw | ConvertFrom-Json
     $build = Confirm-BuildIdentity -Build $build -Version $Version -Commit $Commit -Completion $Completion
-    $reported = & (Join-Path $Package $Auto16ProgramCli) '--version'
-    if ($LASTEXITCODE -ne 0 -or "$reported".Trim() -ne "vibeface $Version") {
+    $cliCheck = Invoke-ProgramVersion -Path (Join-Path $Package $Auto16ProgramCli)
+    if ($cliCheck.ExitCode -ne 0 -or $cliCheck.Output -ne "vibeface $Version") {
         Fail 'packaged CLI version does not match the release'
     }
-    $reported = & (Join-Path $Package $Auto16ProgramCore) '--version'
-    if ($LASTEXITCODE -ne 0 -or "$reported".Trim() -ne "vibeface-core $($build.core_version)") {
+    $coreCheck = Invoke-ProgramVersion -Path (Join-Path $Package $Auto16ProgramCore)
+    if ($coreCheck.ExitCode -ne 0 -or $coreCheck.Output -ne "vibeface-core $($build.core_version)") {
         Fail 'packaged Core version does not match the release'
     }
 }
@@ -349,18 +602,22 @@ function Write-Shim {
 }
 
 function Install-Release {
-    param([string] $Channel, [string] $InstallRoot, [string] $BinDir)
-    if (-not $InstallRoot -or -not $BinDir) { Fail 'Specify -InstallRoot and -BinDir explicitly.' }
-    foreach ($directory in @($InstallRoot, $BinDir)) {
-        if (-not [System.IO.Path]::IsPathRooted($directory) -or $directory.Contains("`n") -or
-            $directory.Contains("`r")) {
-            Fail 'installation directories must be absolute paths without line breaks'
-        }
+    param([string] $Channel, [string] $InstallRoot, [string] $BinDir, [switch] $Json)
+    $previousJsonMode = $script:JsonMode
+    $script:JsonMode = [bool] $Json
+    try {
+    $Channel = if ($null -eq $Channel) { '' } else { $Channel.ToLowerInvariant() }
+    if ($Channel -cne 'stable' -and $Channel -cne 'hourly') {
+        Fail 'channel must be stable or hourly'
     }
+    if (-not $InstallRoot -or -not $BinDir) { Fail 'Specify -InstallRoot and -BinDir explicitly.' }
+    $InstallRoot = Resolve-ValidatedInstallPath -Path $InstallRoot
+    $BinDir = Resolve-ValidatedInstallPath -Path $BinDir
+    Confirm-SafeTargetDirectories -InstallRoot $InstallRoot -BinDir $BinDir
     $current = Join-Path $InstallRoot 'current'
     $shim = Join-Path $BinDir 'vibeface.cmd'
-    if (Test-Path -LiteralPath $current) { Fail 'current already exists; use vibeface update apply' }
-    if (Test-Path -LiteralPath $shim) {
+    if (Test-PathEntryExists -Path $current) { Fail 'current already exists; use vibeface update apply' }
+    if (Test-PathEntryExists -Path $shim) {
         Fail 'vibeface already exists in the bin directory; use update apply for a managed installation'
     }
 
@@ -397,7 +654,7 @@ function Install-Release {
     if ($commit -notmatch '^[0-9a-f]{40}$') { Fail 'release tag has no valid source commit' }
     if ($manifest.source_commit -cne $commit) { Fail 'release completion manifest source does not match the tag' }
 
-    "Downloading $tag ($Target)..."
+    if (-not $Json) { "Downloading $tag ($Target)..." }
     $archivePath = Join-Path $script:Scratch $archive
     Get-Download -Url "$Downloads/$tag/$archive" -Path $archivePath -Limit $MaxArchive
     $checksumPath = Join-Path $script:Scratch 'checksum'
@@ -420,18 +677,21 @@ function Install-Release {
         Fail 'SHA256 mismatch; nothing was installed'
     }
     Confirm-Archive -Archive $archivePath -Package $package
-    $unpack = Join-Path $script:Scratch 'unpack'
+    $unpack = Join-Path $script:Scratch ('unpack-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $unpack | Out-Null
-    & (Get-Tar) '-xzf' $archivePath '-C' $unpack
+    Invoke-NativeQuiet -FilePath (Get-Tar) -Arguments @('-xzf', $archivePath, '-C', $unpack) | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail 'cannot unpack release' }
     $unpacked = Join-Path $unpack $package
     Confirm-Package -Package $unpacked -Version $version -Commit $commit -Completion $manifest
 
+    Confirm-SafeTargetDirectories -InstallRoot $InstallRoot -BinDir $BinDir
     $releasesDir = Join-Path $InstallRoot 'releases'
     New-Item -ItemType Directory -Path $releasesDir -Force | Out-Null
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+    Confirm-SafeTargetDirectories -InstallRoot $InstallRoot -BinDir $BinDir
     $InstallRoot = (Get-Item -LiteralPath $InstallRoot -Force).FullName
     $BinDir = (Get-Item -LiteralPath $BinDir -Force).FullName
+    $releasesDir = Join-Path $InstallRoot 'releases'
     $current = Join-Path $InstallRoot 'current'
     $shim = Join-Path $BinDir 'vibeface.cmd'
     $lock = Join-Path $InstallRoot '.install-lock'
@@ -444,9 +704,9 @@ function Install-Release {
     $staged = $false
     $linked = $false
     try {
-        if (Test-Path -LiteralPath $current) { Fail 'installation appeared during download; use update apply' }
-        if (Test-Path -LiteralPath $shim) { Fail 'installation appeared during download; use update apply' }
-        if (Test-Path -LiteralPath $destination) {
+        if (Test-PathEntryExists -Path $current) { Fail 'installation appeared during download; use update apply' }
+        if (Test-PathEntryExists -Path $shim) { Fail 'installation appeared during download; use update apply' }
+        if (Test-PathEntryExists -Path $destination) {
             Fail 'release directory already exists; it was preserved'
         }
         Move-Item -LiteralPath $unpacked -Destination $destination
@@ -459,9 +719,15 @@ function Install-Release {
         $staged = $false
         $linked = $false
     } finally {
-        if ($linked) { Remove-Item -LiteralPath $current -Force -Recurse -ErrorAction SilentlyContinue }
+        if ($linked) { Remove-JunctionSafely -Path $current }
         if ($staged) { Remove-Item -LiteralPath $destination -Force -Recurse -ErrorAction SilentlyContinue }
-        Remove-Item -LiteralPath $lock -Force -Recurse -ErrorAction SilentlyContinue
+        try { [System.IO.Directory]::Delete($lock, $false) } catch { }
+    }
+
+    if ($Json) {
+        Format-JsonSuccess -Channel $Channel -Tag $tag -Version $version -Target $Target `
+            -InstallRoot $InstallRoot -BinDir $BinDir -Cli $shim
+        return
     }
 
     "Installed $tag at $shim"
@@ -473,6 +739,9 @@ function Install-Release {
     if (-not $path -or ($path -split ';' | Where-Object { $_.TrimEnd('\') -eq $BinDir.TrimEnd('\') }).Count -eq 0) {
         'Add your bin directory to this account''s search path, or use the full path above:'
         "  [Environment]::SetEnvironmentVariable('Path', `"$BinDir;`" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
+    }
+    } finally {
+        $script:JsonMode = $previousJsonMode
     }
 }
 
@@ -496,6 +765,7 @@ function Invoke-SelfTest {
     }
     $largest = @(Select-Release -Refs @([pscustomobject]@{ ref = 'refs/tags/cli-v18446744073709551615.0.0' }) -Channel stable)
     if ($largest.Count -ne 1) { Fail 'self-test: unsigned version limit was rejected' }
+    $isWindowsHost = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
     $directory = Join-Path ([System.IO.Path]::GetTempPath()) ('vibeface-installer-test-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $directory | Out-Null
     try {
@@ -503,12 +773,40 @@ function Invoke-SelfTest {
         Write-Shim -Path $shim -Program 'C:\root\current\vibeface.exe'
         $body = Get-Content -LiteralPath $shim -Raw
         if (-not $body.Contains('"C:\root\current\vibeface.exe" %*')) { Fail 'self-test: shim body' }
-        $junction = Join-Path $directory 'current'
-        $pointed = Join-Path $directory 'releases'
-        New-Item -ItemType Directory -Path $pointed | Out-Null
-        New-Item -ItemType Junction -Path $junction -Target $pointed | Out-Null
-        if (-not (Get-Item -LiteralPath $junction -Force).LinkType) {
-            Fail 'self-test: this account cannot create a directory junction'
+        if ($isWindowsHost) {
+            $junction = Join-Path $directory 'current'
+            $pointed = Join-Path $directory 'releases'
+            New-Item -ItemType Directory -Path $pointed | Out-Null
+            Set-Content -LiteralPath (Join-Path $pointed 'keep.txt') -Value 'keep'
+            New-Item -ItemType Junction -Path $junction -Target $pointed | Out-Null
+            if (-not (Get-Item -LiteralPath $junction -Force).LinkType -or -not (Test-IsReparsePoint -Path $junction)) {
+                Fail 'self-test: this account cannot create or detect a directory junction'
+            }
+            Remove-JunctionSafely -Path $junction
+            if ((Test-PathEntryExists -Path $junction) -or (Get-Content -LiteralPath (Join-Path $pointed 'keep.txt')) -cne 'keep') {
+                Fail 'self-test: safe junction removal disturbed target contents'
+            }
+            $danglingTarget = Join-Path $directory 'gone'
+            $dangling = Join-Path $directory 'dangling'
+            New-Item -ItemType Directory -Path $danglingTarget | Out-Null
+            New-Item -ItemType Junction -Path $dangling -Target $danglingTarget | Out-Null
+            [System.IO.Directory]::Delete($danglingTarget, $false)
+            if (-not (Test-PathEntryExists -Path $dangling) -or -not (Test-IsReparsePoint -Path $dangling)) {
+                Fail 'self-test: dangling junction was not detected'
+            }
+            Remove-JunctionSafely -Path $dangling
+        } else {
+            $symlink = Join-Path $directory 'link-dir'
+            $dangling = Join-Path $directory 'dangling-link'
+            $pointed = Join-Path $directory 'releases'
+            New-Item -ItemType Directory -Path $pointed | Out-Null
+            New-Item -ItemType SymbolicLink -Path $symlink -Target $pointed | Out-Null
+            New-Item -ItemType SymbolicLink -Path $dangling -Target (Join-Path $directory 'missing') | Out-Null
+            if (-not (Test-IsReparsePoint -Path $symlink) -or -not (Test-PathEntryExists -Path $dangling) -or -not (Test-IsReparsePoint -Path $dangling)) {
+                Fail 'self-test: reparse-point or dangling symlink detection failed'
+            }
+            Remove-Item -LiteralPath $symlink -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $dangling -Force -ErrorAction SilentlyContinue
         }
     } finally {
         Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
@@ -516,12 +814,30 @@ function Invoke-SelfTest {
 
     # Mock the HTTP command only inside this self-test; production downloads stay unchanged.
     function Fail { param([string] $Message) throw $Message }
-    Add-Type -TypeDefinition @'
+    function Assert-InstallerError {
+        param([scriptblock] $Action, [string] $Message)
+        $observed = $null
+        try { & $Action | Out-Null } catch { $observed = $_.Exception.Message }
+        if (-not $observed -or -not $observed.Contains($Message)) {
+            throw "self-test: expected '$Message', observed '$observed'"
+        }
+    }
+    if ((Resolve-ValidatedInstallPath -Path 'C:\vibeface\root\') -cne 'C:\vibeface\root' -or
+        (Resolve-ValidatedInstallPath -Path 'C:/vibeface/root///') -cne 'C:\vibeface\root' -or
+        (Resolve-ValidatedInstallPath -Path '\\server\share\vibeface\') -cne '\\server\share\vibeface') {
+        throw 'self-test: valid drive/UNC path normalization failed'
+    }
+    foreach ($badPath in @('\relative', '/relative', 'C:relative', 'C:', 'C:\', 'C:///', '\\server\share', '\\server\share\', '\\?\C:\vibeface', '\\.\C:\vibeface', 'C:\vibeface\.', 'C:\vibeface\..', 'C:\vibeface\a\..\b', "C:\vibeface`nroot")) {
+        Assert-InstallerError { Resolve-ValidatedInstallPath -Path $badPath } 'installation directories must'
+    }
+    if (-not ('VibefaceInstallerTestResponse' -as [type])) {
+        Add-Type -TypeDefinition @'
 public class VibefaceInstallerTestResponse : System.Net.WebResponse {
     public System.Net.HttpStatusCode StatusCode { get; private set; }
     public VibefaceInstallerTestResponse(int code) { StatusCode = (System.Net.HttpStatusCode)code; }
 }
 '@
+    }
     $responses = @{}
     $requests = New-Object 'System.Collections.Generic.List[string]'
     function Invoke-WebRequest {
@@ -534,14 +850,10 @@ public class VibefaceInstallerTestResponse : System.Net.WebResponse {
             throw [System.Net.WebException]::new('fixture HTTP error', $null,
                 [System.Net.WebExceptionStatus]::ProtocolError, [VibefaceInstallerTestResponse]::new($response.Code))
         }
-        [System.IO.File]::WriteAllText($OutFile, $response.Body, (New-Object System.Text.UTF8Encoding($false)))
-    }
-    function Assert-InstallerError {
-        param([scriptblock] $Action, [string] $Message)
-        $observed = $null
-        try { & $Action | Out-Null } catch { $observed = $_.Exception.Message }
-        if (-not $observed -or -not $observed.Contains($Message)) {
-            throw "self-test: expected '$Message', observed '$observed'"
+        if ($response.ContainsKey('File')) {
+            [System.IO.File]::Copy($response.File, $OutFile, $true)
+        } else {
+            [System.IO.File]::WriteAllText($OutFile, $response.Body, (New-Object System.Text.UTF8Encoding($false)))
         }
     }
     $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'fixtures/cli-release-completion.json') -Raw | ConvertFrom-Json
@@ -621,8 +933,11 @@ public class VibefaceInstallerTestResponse : System.Net.WebResponse {
     }
     Set-Releases -Published @($building, $complete)
     $responses["$Api/commits/$tag"] = @{ Code = 200; Body = '{"sha":"7845e46d9c5b04b66eb7a66bcda31572e1ef7f4a"}' }
-    $install = Join-Path $script:Scratch 'install'
-    $bin = Join-Path $script:Scratch 'bin'
+    if (-not $isWindowsHost) {
+        New-PSDrive -Name C -PSProvider FileSystem -Root $script:Scratch -Scope Local | Out-Null
+    }
+    $install = if ($isWindowsHost) { Join-Path $script:Scratch 'install' } else { 'C:\vibeface-selftest\install' }
+    $bin = if ($isWindowsHost) { Join-Path $script:Scratch 'bin' } else { 'C:\vibeface-selftest\bin' }
     $requests.Clear()
     # Stop at the chosen archive's mocked transport boundary, before any installation.
     Assert-InstallerError { Install-Release -Channel hourly -InstallRoot $install -BinDir $bin } 'download failed'
@@ -685,26 +1000,294 @@ public class VibefaceInstallerTestResponse : System.Net.WebResponse {
     $responses[$buildingUrl] = @{ Code = 404; Body = '' }
     $responses["$Api/commits/$tag"] = @{ Code = 200; Body = '{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}' }
     Assert-InstallerError { Install-Release -Channel hourly -InstallRoot $install -BinDir $bin } 'release completion manifest source does not match the tag'
-    if (Test-Path -LiteralPath (Join-Path $install 'current')) { throw 'self-test: failed validation installed a release' }
+
+    $errPayload = Format-JsonError -Message 'release completion manifest digest does not match the target payload' | ConvertFrom-Json
+    if ($errPayload.schema_version -ne 1 -or $errPayload.status -cne 'error' -or
+        $errPayload.error.code -cne 'integrity_error' -or -not $errPayload.error.action) {
+        throw 'self-test: integrity error JSON classification failed'
+    }
+    $unsafePayload = Format-JsonError -Message 'installation directories must not be symbolic links or junctions' | ConvertFrom-Json
+    if ($unsafePayload.error.code -cne 'unsafe_path' -or -not $unsafePayload.error.action) {
+        throw 'self-test: unsafe_path JSON classification failed'
+    }
+    $credPayload = Format-JsonError -Message 'download failed: https://user:secret123@example.com/release.json' | ConvertFrom-Json
+    if ($credPayload.error.message.Contains('secret123') -or $credPayload.error.message.Contains('user:')) {
+        throw 'self-test: JSON error leaked URL credentials'
+    }
+
+    $psExe = if ($PSVersionTable.ContainsKey('PSEdition') -and $PSVersionTable['PSEdition'] -eq 'Core') {
+        if ($isWindowsHost) { Join-Path $PSHOME 'pwsh.exe' } else { Join-Path $PSHOME 'pwsh' }
+    } else {
+        Join-Path $PSHOME 'powershell.exe'
+    }
+    function Assert-ChildInstallerJsonError {
+        param(
+            [string] $ArgumentString,
+            [string] $ExpectedCode,
+            [string] $ExpectedMessage = '',
+            [string] $ExpectedAction = '',
+            [string] $FailingTempDir = ''
+        )
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $psExe
+        $policyArgs = if ($isWindowsHost) { '-ExecutionPolicy Bypass ' } else { '' }
+        $psi.Arguments = "-NoProfile -NonInteractive $policyArgs-File `"$PSCommandPath`" $ArgumentString"
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        if ($FailingTempDir) {
+            # Set an invalid temp path after PowerShell has initialized its own temp drive.
+            $wrapper = Join-Path $script:Scratch 'bad-temp.ps1'
+            Set-Content -LiteralPath $wrapper -Value @'
+$env:TMP = $env:BAD_TEMP
+$env:TEMP = $env:BAD_TEMP
+$env:TMPDIR = $env:BAD_TEMP
+& $env:INSTALL_SCRIPT -Json -Channel hourly -InstallRoot 'C:\test\root' -BinDir 'C:\test\bin'
+exit $LASTEXITCODE
+'@
+            $psi.EnvironmentVariables['BAD_TEMP'] = $FailingTempDir
+            $psi.EnvironmentVariables['INSTALL_SCRIPT'] = $PSCommandPath
+            $psi.Arguments = "-NoProfile -NonInteractive $policyArgs-File `"$wrapper`""
+        }
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        $stdOut = $outTask.GetAwaiter().GetResult()
+        $stdErr = $errTask.GetAwaiter().GetResult()
+        if ($proc.ExitCode -eq 0 -or $stdOut.Trim() -ne '') {
+            throw "self-test: child -Json ($ExpectedCode) must exit nonzero with empty stdout"
+        }
+        $trimmedErr = $stdErr.Trim()
+        $errLines = @($trimmedErr -split "`r?`n")
+        if (-not $trimmedErr -or $errLines.Count -ne 1) {
+            throw "self-test: child -Json ($ExpectedCode) stderr must be a single line: $stdErr"
+        }
+        $parsedErr = $errLines[0] | ConvertFrom-Json
+        if ($parsedErr.schema_version -ne 1 -or $parsedErr.status -cne 'error' -or
+            $parsedErr.error.code -cne $ExpectedCode -or
+            ($ExpectedMessage -and -not $parsedErr.error.message.Contains($ExpectedMessage)) -or
+            ($ExpectedAction -and -not $parsedErr.error.action.Contains($ExpectedAction))) {
+            throw "self-test: child -Json ($ExpectedCode) error payload mismatch: $stdErr"
+        }
+    }
+
+    Assert-ChildInstallerJsonError "-Channel bogus -InstallRoot `"C:\vibeface-test\root`" -BinDir `"C:\vibeface-test\bin`" -Json" 'invalid_arguments' 'channel must be stable or hourly'
+    Assert-ChildInstallerJsonError '-Json' 'invalid_arguments' 'Specify -InstallRoot'
+    Assert-ChildInstallerJsonError "-InstallRoot `"\relative`" -BinDir `"C:\vibeface-test\bin`" -Json" 'invalid_arguments' 'fully qualified drive or UNC'
+    Assert-ChildInstallerJsonError "-InstallRoot `"C:relative`" -BinDir `"C:\vibeface-test\bin`" -Json" 'invalid_arguments' 'fully qualified drive or UNC'
+    Assert-ChildInstallerJsonError "-InstallRoot C:\ -BinDir `"C:\vibeface-test\bin`" -Json" 'unsafe_path' 'drive or share root'
+    Assert-ChildInstallerJsonError "-InstallRoot `"C:\vibeface\.`" -BinDir `"C:\vibeface-test\bin`" -Json" 'invalid_arguments' 'dot segments'
+    $notADir = Join-Path $script:Scratch 'not-a-dir'
+    Set-Content -LiteralPath $notADir -Value 'block-scratch'
+    Assert-ChildInstallerJsonError -ExpectedCode 'install_failed' -FailingTempDir $notADir
+
+    if (-not $isWindowsHost) {
+        'Installer self-test passed (Windows-only NTFS junction and tar.exe installation tests skipped on non-Windows host).'
+        return
+    }
+
+    if (Test-PathEntryExists -Path (Join-Path $install 'current')) { throw 'self-test: failed validation installed a release' }
     New-Item -ItemType Directory -Path (Join-Path $install 'current') -Force | Out-Null
-    $sentinel = Join-Path $install 'current/retained.txt'
+    $sentinel = Join-Path $install 'current\retained.txt'
     Set-Content -LiteralPath $sentinel -Value 'retained'
     $requests.Clear()
     Assert-InstallerError { Install-Release -Channel hourly -InstallRoot $install -BinDir $bin } 'current already exists'
     if ($requests.Count -ne 0 -or (Get-Content -LiteralPath $sentinel) -cne 'retained') {
         throw 'self-test: an existing installation was changed'
     }
+
+    $pkgVersion = $manifest.version
+    $pkgTag = $tag
+    $pkgCommit = $manifest.source_commit
+    $pkgCoreVersion = $manifest.dependencies.core.version
+    $pkgName = "vibeface-$pkgVersion-$Target"
+    $pkgArchive = "$pkgName.tar.gz"
+    $fixtureAssets = Join-Path $script:Scratch 'fixture-assets'
+    $fixtureSource = Join-Path $fixtureAssets 'pkg-source'
+    $pkgDir = Join-Path $fixtureSource $pkgName
+    New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+    foreach ($rel in $Auto16NodeRequiredPaths) {
+        $dest = Join-Path $pkgDir $rel
+        $parent = Split-Path -Parent $dest
+        if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        [System.IO.File]::WriteAllText($dest, "test fixture`n", (New-Object System.Text.UTF8Encoding($false)))
+    }
+    $pkgBuildObj = [ordered]@{
+        version = $pkgVersion
+        target = $Target
+        source_commit = $pkgCommit
+        update_protocol = $Auto16UpdateProtocol
+        data_epoch = $Auto16DataEpoch
+        core_version = $pkgCoreVersion
+        core_source_commit = $manifest.dependencies.core.source_commit
+        app_version = $manifest.dependencies.app.version
+        app_source_commit = $manifest.dependencies.app.source_commit
+    }
+    [System.IO.File]::WriteAllText((Join-Path $pkgDir 'BUILD-INFO.json'),
+        (($pkgBuildObj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $pkgDirFull = (Get-Item -LiteralPath $pkgDir -Force).FullName.TrimEnd('\')
+    $checksumLines = @(Get-ChildItem -LiteralPath $pkgDir -Recurse -File -Force |
+        Where-Object { $_.Name -ne 'FILES.sha256' } |
+        ForEach-Object {
+            $relPosix = $_.FullName.Substring($pkgDirFull.Length + 1).Replace('\', '/')
+            [pscustomobject]@{ Rel = $relPosix; Hash = (Get-Sha256 -Path $_.FullName) }
+        } | Sort-Object Rel | ForEach-Object { "$($_.Hash)  $($_.Rel)" })
+    [System.IO.File]::WriteAllText((Join-Path $pkgDir 'FILES.sha256'),
+        (($checksumLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $fixtureArchive = Join-Path $fixtureAssets $pkgArchive
+    & (Get-Tar) '-czf' $fixtureArchive '-C' $fixtureSource $pkgName
+    if ($LASTEXITCODE -ne 0) { throw 'self-test: failed to pack Windows fixture archive' }
+    $fixtureArchiveHash = Get-Sha256 -Path $fixtureArchive
+    $fixtureArchiveSize = (Get-Item -LiteralPath $fixtureArchive).Length
+    $fixtureChecksumFile = Join-Path $fixtureAssets 'fixture.sha256'
+    [System.IO.File]::WriteAllText($fixtureChecksumFile,
+        "$fixtureArchiveHash  $pkgArchive`n", (New-Object System.Text.UTF8Encoding($false)))
+    $fixtureChecksumHash = Get-Sha256 -Path $fixtureChecksumFile
+    $fixtureChecksumSize = (Get-Item -LiteralPath $fixtureChecksumFile).Length
+    $fixtureManifest = $manifestJson | ConvertFrom-Json
+    $fixtureManifest.assets = @(
+        [pscustomobject]@{ name = $pkgArchive; size = [int64]$fixtureArchiveSize; sha256 = $fixtureArchiveHash },
+        [pscustomobject]@{ name = "$pkgArchive.sha256"; size = [int64]$fixtureChecksumSize; sha256 = $fixtureChecksumHash }
+    )
+    $fixtureManifestBody = $fixtureManifest | ConvertTo-Json -Depth 10 -Compress
+    $fixtureComplete = [pscustomobject]@{
+        tag_name = $pkgTag; draft = $false; prerelease = $true
+        assets = @($fixtureManifest.assets) + @([pscustomobject]@{ name = 'release.json'; size = [int64]$fixtureManifestBody.Length })
+    }
+    Set-Releases -Published @($fixtureComplete)
+    $responses["$Api/commits/$pkgTag"] = @{ Code = 200; Body = "{`"sha`":`"$pkgCommit`"}" }
+    $responses["$Downloads/$pkgTag/release.json"] = @{ Code = 200; Body = $fixtureManifestBody }
+    $responses["$Downloads/$pkgTag/$pkgArchive"] = @{ Code = 200; File = $fixtureArchive }
+    $responses["$Downloads/$pkgTag/$pkgArchive.sha256"] = @{ Code = 200; File = $fixtureChecksumFile }
+
+    function Invoke-ProgramVersion {
+        param([string] $Path)
+        $leaf = Split-Path -Leaf $Path
+        if ($leaf -ceq $Auto16ProgramCli) {
+            return [pscustomobject]@{ ExitCode = 0; Output = "vibeface $pkgVersion" }
+        }
+        if ($leaf -ceq $Auto16ProgramCore) {
+            return [pscustomobject]@{ ExitCode = 0; Output = "vibeface-core $pkgCoreVersion" }
+        }
+        return [pscustomobject]@{ ExitCode = 1; Output = '' }
+    }
+
+    $jsonRoot = Join-Path $script:Scratch 'json root'
+    $jsonBin = Join-Path $script:Scratch 'json bin'
+    $humanRoot = Join-Path $script:Scratch 'human-root'
+    $humanBin = Join-Path $script:Scratch 'human-bin'
+    $linkRoot = Join-Path $script:Scratch 'junction-root'
+    $danglingRoot = Join-Path $script:Scratch 'dangling-current-root'
+    try {
+        $jsonLines = @(Install-Release -Channel hourly -InstallRoot "$jsonRoot\" -BinDir "$jsonBin\" -Json)
+        if ($jsonLines.Count -ne 1) { throw "self-test: -Json must emit exactly one stdout line, got $($jsonLines.Count)" }
+        if ($jsonLines[0].Contains('Downloading ')) { throw 'self-test: -Json stdout was contaminated by progress' }
+        $parsed = $jsonLines[0] | ConvertFrom-Json
+        $canonicalJsonRoot = (Get-Item -LiteralPath $jsonRoot -Force).FullName
+        $canonicalJsonBin = (Get-Item -LiteralPath $jsonBin -Force).FullName
+        $expectedCli = Join-Path $canonicalJsonBin 'vibeface.cmd'
+        if ($parsed.schema_version -ne 1 -or
+            $parsed.status -cne 'installed' -or
+            $parsed.channel -cne 'hourly' -or
+            $parsed.tag -cne $pkgTag -or
+            $parsed.version -cne $pkgVersion -or
+            $parsed.target -cne $Target -or
+            $parsed.install_root -cne $canonicalJsonRoot -or
+            $parsed.bin_dir -cne $canonicalJsonBin -or
+            $parsed.cli -cne $expectedCli -or
+            @($parsed.next_command).Count -ne 3 -or
+            $parsed.next_command[0] -cne $expectedCli -or
+            $parsed.next_command[1] -cne 'init' -or
+            $parsed.next_command[2] -cne '--json' -or
+            -not $parsed.help.Contains('vibeface init --json')) {
+            throw "self-test: -Json success payload mismatch: $($jsonLines[0])"
+        }
+        if (Test-PathEntryExists -Path (Join-Path $canonicalJsonRoot '.install-lock')) {
+            throw 'self-test: -Json left .install-lock behind'
+        }
+
+        $humanLines = @(Install-Release -Channel hourly -InstallRoot $humanRoot -BinDir $humanBin)
+        if ($humanLines.Count -lt 5 -or -not $humanLines[0].StartsWith('Downloading ') -or
+            -not ($humanLines -join "`n").Contains("Installed $pkgTag at ")) {
+            throw 'self-test: human output changed unexpectedly'
+        }
+
+        $jsonSentinel = Join-Path $canonicalJsonRoot 'current\sentinel.txt'
+        Set-Content -LiteralPath $jsonSentinel -Value 'json-preserved'
+        $requests.Clear()
+        Assert-InstallerError { Install-Release -Channel hourly -InstallRoot $jsonRoot -BinDir $jsonBin -Json } 'current already exists'
+        if ($requests.Count -ne 0 -or (Get-Content -LiteralPath $jsonSentinel) -cne 'json-preserved') {
+            throw 'self-test: -Json occupied re-run changed existing installation or hit network'
+        }
+
+        $badChecksumFile = Join-Path $script:Scratch 'bad.sha256'
+        [System.IO.File]::WriteAllText($badChecksumFile,
+            (('0' * 64) + "  $pkgArchive`n"), (New-Object System.Text.UTF8Encoding($false)))
+        $responses["$Downloads/$pkgTag/$pkgArchive.sha256"] = @{ Code = 200; File = $badChecksumFile }
+        $badRoot = Join-Path $script:Scratch 'bad-root'
+        $badBin = Join-Path $script:Scratch 'bad-bin'
+        $badOut = @()
+        $badErr = $null
+        try {
+            $badOut = @(Install-Release -Channel hourly -InstallRoot $badRoot -BinDir $badBin -Json)
+        } catch {
+            $badErr = $_.Exception.Message
+        }
+        if ($badOut.Count -ne 0 -or -not $badErr -or -not $badErr.Contains('digest does not match')) {
+            throw 'self-test: -Json post-download failure leaked stdout or missed integrity error'
+        }
+
+        Assert-ChildInstallerJsonError "-Channel hourly -InstallRoot `"$jsonRoot`" -BinDir `"$jsonBin`" -Json" 'already_installed' 'current already exists' 'vibeface update apply'
+        if ((Get-Content -LiteralPath $jsonSentinel) -cne 'json-preserved') {
+            throw 'self-test: child -Json occupied run modified existing installation'
+        }
+
+        $linkTarget = Join-Path $script:Scratch 'junction-target'
+        New-Item -ItemType Directory -Path $linkTarget | Out-Null
+        New-Item -ItemType Junction -Path $linkRoot -Target $linkTarget | Out-Null
+        Assert-InstallerError { Install-Release -Channel hourly -InstallRoot "$linkRoot\" -BinDir $badBin -Json } 'symbolic links or junctions'
+        Assert-ChildInstallerJsonError "-Channel hourly -InstallRoot `"$linkRoot\\`" -BinDir `"$badBin`" -Json" 'unsafe_path' 'symbolic links or junctions'
+
+        New-Item -ItemType Directory -Path $danglingRoot | Out-Null
+        $goneTarget = Join-Path $script:Scratch 'dangling-target'
+        New-Item -ItemType Directory -Path $goneTarget | Out-Null
+        New-Item -ItemType Junction -Path (Join-Path $danglingRoot 'current') -Target $goneTarget | Out-Null
+        [System.IO.Directory]::Delete($goneTarget, $false)
+        Assert-ChildInstallerJsonError "-Channel hourly -InstallRoot `"$danglingRoot`" -BinDir `"$badBin`" -Json" 'already_installed' 'current already exists' 'vibeface update apply'
+    } finally {
+        Remove-JunctionSafely -Path (Join-Path $jsonRoot 'current')
+        Remove-JunctionSafely -Path (Join-Path $humanRoot 'current')
+        Remove-JunctionSafely -Path $linkRoot
+        Remove-JunctionSafely -Path (Join-Path $danglingRoot 'current')
+    }
     'Installer self-test passed.'
 }
 
-$script:Scratch = Join-Path ([System.IO.Path]::GetTempPath()) ('vibeface-install-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $script:Scratch | Out-Null
+$script:JsonMode = [bool] $Json
+$script:JsonErrorEmitted = $false
+$script:Scratch = $null
 try {
+    $scratchPath = Join-Path ([System.IO.Path]::GetTempPath()) ('vibeface-install-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $scratchPath -ErrorAction Stop | Out-Null
+    $script:Scratch = $scratchPath
     if ($SelfTest) {
+        if ($Json) { Fail '-SelfTest cannot be combined with -Json' }
         Invoke-SelfTest
     } else {
-        Install-Release -Channel $Channel -InstallRoot $InstallRoot -BinDir $BinDir
+        Install-Release -Channel $Channel -InstallRoot $InstallRoot -BinDir $BinDir -Json:$Json
     }
+} catch {
+    if ($script:JsonMode -and -not $script:JsonErrorEmitted) {
+        $script:JsonErrorEmitted = $true
+        $errText = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message } else { 'installation failed unexpectedly' }
+        [Console]::Error.WriteLine((Format-JsonError -Message $errText))
+        exit 1
+    }
+    throw
 } finally {
-    Remove-Item -LiteralPath $script:Scratch -Recurse -Force -ErrorAction SilentlyContinue
+    if ($script:Scratch) {
+        Remove-Item -LiteralPath $script:Scratch -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

@@ -64,6 +64,42 @@ pub fn looks_secret(text: &str) -> bool {
     has_marker(&text.to_lowercase()) || words(text).any(key_shaped_word)
 }
 
+/// Catch pasted credentials from other Nodes without suppressing the surrounding diagnostic.
+pub fn redact_pasted_credentials(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if text.to_ascii_lowercase().contains("-----begin") {
+        return Cow::Owned("[redacted]".to_string());
+    }
+    let mut result = String::new();
+    let mut cursor = 0;
+    let mut redact_next = false;
+    let mut offset = 0;
+    for chunk in text.split_inclusive(char::is_whitespace) {
+        let start = offset;
+        offset += chunk.len();
+        let word = chunk.trim_end();
+        if word.is_empty() {
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        let marker = has_marker(&lower) || lower == "bearer";
+        if redact_next
+            || marker
+            || words(word).any(|part| url_with_password(part) || key_shaped_word(part))
+        {
+            result.push_str(&text[cursor..start]);
+            result.push_str("[redacted]");
+            cursor = start + word.len();
+        }
+        redact_next = marker && (word.ends_with(['=', ':']) || lower == "bearer");
+    }
+    if cursor == 0 {
+        return Cow::Borrowed(text);
+    }
+    result.push_str(&text[cursor..]);
+    Cow::Owned(result)
+}
+
 /// Whether an environment value is a credential worth hiding in shared records. Ordinary values
 /// such as `DEBUG=1` or a workspace path must not be replaced, or every "1" in a reply vanishes.
 pub(crate) fn credential_value(name: &str, value: &str) -> bool {
@@ -256,7 +292,10 @@ pub(crate) fn redact_stream_progress(
 
 #[cfg(test)]
 mod tests {
-    use super::{credential_value, looks_secret, redact_progress, redact_stream_progress};
+    use super::{
+        credential_value, looks_secret, redact_pasted_credentials, redact_progress,
+        redact_stream_progress,
+    };
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -379,6 +418,26 @@ mod tests {
         assert_eq!(snapshot["text"], "[redacted]");
         assert!(!pending.contains_key("left"));
         assert!(pending.contains_key("right"));
+    }
+
+    #[test]
+    fn redact_pasted_keys_without_losing_context() {
+        for (text, expected) in [
+            (
+                "sandbox unavailable token=synthetic-value",
+                "sandbox unavailable [redacted]",
+            ),
+            ("bearer fixture-value end", "[redacted] [redacted] end"),
+            ("Password:   fixture-value", "[redacted]   [redacted]"),
+            (
+                "read postgres://user:fixture@example.invalid/data",
+                "read [redacted]",
+            ),
+            ("-----BEGIN PRIVATE KEY-----\nfixture", "[redacted]"),
+            ("编译 A，检查输出", "编译 A，检查输出"),
+        ] {
+            assert_eq!(redact_pasted_credentials(text), expected);
+        }
     }
 
     #[test]

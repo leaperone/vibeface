@@ -97,13 +97,13 @@ impl LocalIdentity {
             == 0
     }
 
-    pub fn sign_ticket_entry(&self, mut entry: TicketEntry) -> Result<SignedTicketEntry> {
+    pub fn sign_entry(&self, mut entry: JournalEntry) -> Result<SignedEntry> {
         ensure!(
             entry.author == self.device_id()?,
             "ticket entry author does not match local identity"
         );
         entry.body = entry.body.without_credentials()?;
-        validate_ticket_entry(&entry)?;
+        validate_entry(&entry)?;
         let canonical_body = serde_json::to_string(&entry)?;
         ensure!(
             canonical_body.len() <= MAX_TICKET_ENTRY_BYTES,
@@ -115,7 +115,7 @@ impl LocalIdentity {
                 .sign(&domain_message(TICKET_ENTRY_DOMAIN, &hash))
                 .to_bytes(),
         );
-        Ok(SignedTicketEntry {
+        Ok(SignedEntry {
             hash,
             canonical_body,
             signature,
@@ -267,7 +267,7 @@ pub fn is_hex64(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub fn validate_ticket_entry(entry: &TicketEntry) -> Result<()> {
+pub fn validate_entry(entry: &JournalEntry) -> Result<()> {
     ensure!(
         entry.version == TICKET_ENTRY_VERSION,
         "unsupported ticket entry version {}",
@@ -282,7 +282,8 @@ pub fn validate_ticket_entry(entry: &TicketEntry) -> Result<()> {
         _ => anyhow::bail!("ticket entry prev must be None iff seq == 1 and 64-hex otherwise"),
     }
     match &entry.body {
-        TicketBody::TicketCreated {
+        EntryBody::Bot(record) => record.validate(&entry.network_id)?,
+        EntryBody::TicketCreated {
             ticket_id,
             call_ref,
             title,
@@ -326,7 +327,7 @@ pub fn validate_ticket_entry(entry: &TicketEntry) -> Result<()> {
                 ensure!(iso == "worktree", "isolation takes only 'worktree'");
             }
         }
-        TicketBody::TicketFinished {
+        EntryBody::TicketFinished {
             ticket_id,
             result_text,
             failure_reason,
@@ -341,7 +342,7 @@ pub fn validate_ticket_entry(entry: &TicketEntry) -> Result<()> {
                 ensure!(reason.len() <= 4096, "failure_reason too large");
             }
         }
-        TicketBody::TicketCancelled {
+        EntryBody::TicketCancelled {
             ticket_id,
             cancelled_by,
             reason,
@@ -357,10 +358,7 @@ pub fn validate_ticket_entry(entry: &TicketEntry) -> Result<()> {
     Ok(())
 }
 
-pub fn verify_ticket_entry(
-    expected_network_id: &str,
-    signed: &SignedTicketEntry,
-) -> Result<TicketEntry> {
+pub fn verify_entry(expected_network_id: &str, signed: &SignedEntry) -> Result<JournalEntry> {
     ensure!(
         signed.canonical_body.len() <= MAX_TICKET_ENTRY_BYTES,
         "ticket entry too large"
@@ -371,13 +369,13 @@ pub fn verify_ticket_entry(
         computed == signed.hash,
         "ticket entry hash does not match canonical body"
     );
-    let entry: TicketEntry =
+    let entry: JournalEntry =
         serde_json::from_str(&signed.canonical_body).context("invalid ticket entry JSON")?;
     ensure!(
         entry.network_id == expected_network_id,
         "ticket entry belongs to another network"
     );
-    validate_ticket_entry(&entry)?;
+    validate_entry(&entry)?;
     verify(
         &entry.author,
         &signed.signature,
@@ -396,14 +394,14 @@ mod tests {
         let author = id.device_id()?;
         let network_id = digest(b"net-1");
         let ticket_id = ticket_id_for(&author, "ref-1");
-        let entry = TicketEntry {
+        let entry = JournalEntry {
             version: TICKET_ENTRY_VERSION,
             network_id: network_id.clone(),
             author: author.clone(),
             seq: 1,
             prev: None,
             created_at_ms: 1000,
-            body: TicketBody::TicketCreated {
+            body: EntryBody::TicketCreated {
                 ticket_id,
                 call_ref: "ref-1".into(),
                 title: "Smoke".into(),
@@ -417,12 +415,12 @@ mod tests {
                 isolation: None,
             },
         };
-        let signed = id.sign_ticket_entry(entry.clone())?;
-        assert_eq!(verify_ticket_entry(&network_id, &signed)?, entry);
+        let signed = id.sign_entry(entry.clone())?;
+        assert_eq!(verify_entry(&network_id, &signed)?, entry);
         let mut tampered = signed.clone();
         tampered.canonical_body = tampered.canonical_body.replace("Say OK", "Say NO");
-        assert!(verify_ticket_entry(&network_id, &tampered).is_err());
-        assert!(verify_ticket_entry(&digest(b"net-2"), &signed).is_err());
+        assert!(verify_entry(&network_id, &tampered).is_err());
+        assert!(verify_entry(&digest(b"net-2"), &signed).is_err());
         Ok(())
     }
 }

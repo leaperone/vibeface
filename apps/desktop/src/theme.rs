@@ -6,6 +6,7 @@ pub struct Palette {
     pub background: Hsla,
     pub sidebar: Hsla,
     pub surface: Hsla,
+    pub surface_muted: Hsla,
     pub foreground: Hsla,
     pub muted: Hsla,
     pub text_muted: Hsla,
@@ -13,6 +14,7 @@ pub struct Palette {
     pub accent: Hsla,
     pub selected: Hsla,
     pub danger: Hsla,
+    pub warning: Hsla,
     pub success: Hsla,
 }
 
@@ -27,6 +29,7 @@ impl Palette {
             })
             .into(),
             surface: gpui_kit::rgba(tokens.surface).into(),
+            surface_muted: gpui_kit::rgba(tokens.surface_muted).into(),
             foreground: gpui_kit::rgba(tokens.foreground).into(),
             muted: gpui_kit::rgba(tokens.text_secondary).into(),
             text_muted: gpui_kit::rgba(tokens.text_muted).into(),
@@ -39,6 +42,7 @@ impl Palette {
             })
             .into(),
             danger: gpui_kit::rgba(tokens.danger).into(),
+            warning: gpui_kit::rgba(tokens.warning).into(),
             success: gpui_kit::rgba(tokens.success).into(),
         }
     }
@@ -112,7 +116,13 @@ mod tests {
             theme_tokens::ROW_ACTIVE_DARK
         };
         assert_eq!(palette.selected, gpui_kit::rgba(row_active).into());
+        assert_eq!(
+            palette.surface_muted,
+            gpui_kit::rgba(tokens.surface_muted).into()
+        );
         assert_eq!(palette.danger, gpui_kit::rgba(tokens.danger).into());
+        assert_eq!(palette.warning, gpui_kit::rgba(tokens.warning).into());
+        assert_eq!(palette.success, gpui_kit::rgba(tokens.success).into());
     }
 
     #[test]

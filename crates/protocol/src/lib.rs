@@ -1,4 +1,5 @@
 pub mod amount;
+pub mod bots;
 pub mod client_frame;
 pub mod delivery;
 pub mod tickets;

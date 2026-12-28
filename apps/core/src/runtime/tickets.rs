@@ -9,10 +9,27 @@ use crate::{
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
 use vibeface_protocol::tickets::{ChatMessage, NodeChatRequest, NodeChatResponse};
+
+/// Keep conversational CLIs out of workspaces, including project-local hooks and MCP settings.
+struct ChatDirectory(PathBuf);
+
+impl ChatDirectory {
+    fn new() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("vf-chat-{}", uuid::Uuid::new_v4().simple()));
+        vibeface_bridge::platform::privatefs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ChatDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +112,12 @@ fn validate_root_cwd(node: &Runtime, raw_cwd: &str) -> Result<PathBuf> {
 }
 
 impl Runtime {
+    pub(super) fn check_draft_target(&self, cwd: &str, agent: &str) -> Result<()> {
+        validate_root_cwd(self, cwd)?;
+        resolve_execution_provider(self, Some(agent))?;
+        Ok(())
+    }
+
     pub(crate) async fn ticket_create(
         self: &Arc<Self>,
         network: &str,
@@ -185,7 +208,7 @@ impl Runtime {
             validate_model(m)?;
         }
 
-        let body = TicketBody::TicketCreated {
+        let body = EntryBody::TicketCreated {
             ticket_id: ticket_id.clone(),
             call_ref: call_ref.clone(),
             title: params.title.trim().to_owned(),
@@ -209,9 +232,6 @@ impl Runtime {
         let Some(created) = inserted else {
             return Ok(detail);
         };
-        self.notify_ticket_have(network, &created.entry.author, created.entry.seq)
-            .await;
-
         let now = now_ms();
         let tid_run = ticket_id.clone();
         self.store
@@ -269,7 +289,7 @@ impl Runtime {
             let (run_state, body, run_err) = match outcome {
                 Ok(res) if res.cancelled => (
                     "cancelled",
-                    TicketBody::TicketCancelled {
+                    EntryBody::TicketCancelled {
                         ticket_id: tid_bg.clone(),
                         cancelled_by: local_id.clone(),
                         reason: res.error.clone(),
@@ -279,7 +299,7 @@ impl Runtime {
                 ),
                 Ok(res) if res.error.is_none() => (
                     "finished",
-                    TicketBody::TicketFinished {
+                    EntryBody::TicketFinished {
                         ticket_id: tid_bg.clone(),
                         outcome: TicketOutcome::Completed,
                         result_text: res.text,
@@ -291,7 +311,7 @@ impl Runtime {
                 ),
                 Ok(res) => (
                     "failed",
-                    TicketBody::TicketFinished {
+                    EntryBody::TicketFinished {
                         ticket_id: tid_bg.clone(),
                         outcome: TicketOutcome::Failed,
                         result_text: res.text,
@@ -305,7 +325,7 @@ impl Runtime {
                     let msg = format!("{err:#}");
                     (
                         "failed",
-                        TicketBody::TicketFinished {
+                        EntryBody::TicketFinished {
                             ticket_id: tid_bg.clone(),
                             outcome: TicketOutcome::Failed,
                             result_text: String::new(),
@@ -344,7 +364,7 @@ impl Runtime {
             if let Ok(entry) = node
                 .store
                 .call("ticket.append_terminal", move |s| {
-                    s.append_ticket_entry(&id_finish, &net_finish, body)
+                    s.append_entry(&id_finish, &net_finish, body)
                 })
                 .await
             {
@@ -353,6 +373,8 @@ impl Runtime {
             }
         });
 
+        self.notify_ticket_have(network, &created.entry.author, created.entry.seq)
+            .await;
         let net_get = network.to_owned();
         let tid_get = ticket_id;
         self.store
@@ -430,7 +452,7 @@ impl Runtime {
         {
             let _ = tx.send(true);
         } else {
-            let body = TicketBody::TicketCancelled {
+            let body = EntryBody::TicketCancelled {
                 ticket_id: ticket_id.to_owned(),
                 cancelled_by: cancelled_by.to_owned(),
                 reason,
@@ -441,7 +463,7 @@ impl Runtime {
             let entry = self
                 .store
                 .call("ticket.append_cancelled", move |s| {
-                    s.append_ticket_entry(&id, &net_owned, body)
+                    s.append_entry(&id, &net_owned, body)
                 })
                 .await?;
             self.notify_ticket_have(network, &entry.entry.author, entry.entry.seq)
@@ -513,6 +535,30 @@ impl Runtime {
         network: &str,
         req: NodeChatRequest,
     ) -> Result<NodeChatResponse> {
+        if let Some(raw) = req.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+            validate_root_cwd(self, raw)?;
+        } else {
+            ensure!(
+                self.settings_snapshot()
+                    .roots
+                    .iter()
+                    .any(|root| root.is_dir()),
+                "no allowed workspace root configured on this Node"
+            );
+        }
+
+        self.infer_chat(network, req).await
+    }
+
+    pub(super) async fn infer_chat(
+        &self,
+        network: &str,
+        req: NodeChatRequest,
+    ) -> Result<NodeChatResponse> {
+        ensure!(
+            !req.messages.is_empty() && req.messages.len() <= MAX_CHAT_MESSAGES,
+            "invalid message count"
+        );
         let local_id = self.identity.device_id()?;
         let (provider, bin, default_model, env) =
             resolve_execution_provider(self, req.agent.as_deref())?;
@@ -523,17 +569,9 @@ impl Runtime {
             .filter(|m| !m.is_empty())
             .map(str::to_owned)
             .or(default_model);
-        let cwd = match req.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(raw) => validate_root_cwd(self, raw)?,
-            None => self
-                .settings_snapshot()
-                .roots
-                .first()
-                .cloned()
-                .filter(|p| p.is_dir())
-                .context("no allowed workspace root configured on this Node")?,
-        };
-
+        if let Some(model) = &model {
+            validate_model(model)?;
+        }
         let mut prompt = String::new();
         if let Some(sys) = req
             .system_prompt
@@ -569,16 +607,17 @@ impl Runtime {
             "node_chat prompt exceeds maximum size"
         );
 
+        let scratch = ChatDirectory::new()?;
         let (_tx, rx) = watch::channel(false);
         let res = run_provider_oneshot(RunnerRequest {
             provider,
             bin,
             env,
-            cwd,
+            cwd: scratch.0.clone(),
             model: model.clone(),
             effort: None,
             prompt,
-            log_ctx: None, // Strictly stateless: zero disk/SQLite persistence.
+            log_ctx: None,
             cancel: rx,
             is_chat: true,
         })
@@ -594,7 +633,8 @@ impl Runtime {
         })
     }
 
-    async fn notify_ticket_have(&self, network: &str, author: &str, seq: u64) {
+    pub(super) async fn notify_ticket_have(&self, network: &str, author: &str, seq: u64) {
+        self.publish_reread(network);
         let Ok(peers) = self.member_peers().await else {
             return;
         };
@@ -617,12 +657,13 @@ impl Runtime {
         }
     }
 
-    async fn peer_rpc_readonly(
+    pub(super) async fn peer_rpc_readonly(
         &self,
         network: &str,
         target: &str,
         payload: &mut Value,
     ) -> Result<Value> {
+        self.membership_state().await?.project()?.node(target)?;
         payload["network_id"] = json!(network);
         let (reply, _) = self
             .peer_transport_request(
@@ -642,6 +683,7 @@ impl Runtime {
         target: &str,
         payload: &mut Value,
     ) -> Result<Value> {
+        self.membership_state().await?.project()?.node(target)?;
         payload["network_id"] = json!(network);
         let (reply, _) = self
             .peer_transport_request(
@@ -660,15 +702,13 @@ fn format_chat_message(msg: &ChatMessage) -> String {
     format!("[{}]\n{}\n\n", msg.role, msg.content)
 }
 
-#[allow(dead_code)]
-fn _assert_path_is_send(_p: &Path) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{self, Config};
     use crate::crypto::LocalIdentity;
     use crate::store::tickets::append_ticket_log_line;
+    use std::path::Path;
 
     fn init_test_node(dir: &Path, cfg: &Config) -> Result<LocalIdentity> {
         config::private_dir(dir)?;
@@ -717,7 +757,7 @@ mod tests {
             "secret leaked in node_settings response"
         );
 
-        // Also confirm DATA_EPOCH remains 1 and schema has strictly 8 tables.
+        // The Bot projections share the existing signed journal.
         assert_eq!(crate::config::DATA_EPOCH, 1);
         let tables: Vec<String> = node
             .store
@@ -736,6 +776,8 @@ mod tests {
                 && tables.contains(&"tickets".into())
                 && tables.contains(&"ticket_runs".into())
                 && tables.contains(&"ticket_heads".into())
+                && tables.contains(&"bot_profiles".into())
+                && tables.contains(&"bot_turns".into())
                 && !tables.contains(&"events".into())
                 && !tables.contains(&"pending_events".into())
                 && !tables.contains(&"conversations".into()),

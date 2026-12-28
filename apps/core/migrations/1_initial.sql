@@ -10,3 +10,28 @@ CREATE TABLE `tickets` (`network_id` text NOT NULL, `ticket_id` text NOT NULL, `
 CREATE INDEX `tickets_state_updated` ON `tickets` (`network_id`, `state`, `updated_at_ms`);
 CREATE INDEX `tickets_target_updated` ON `tickets` (`network_id`, `target_node`, `updated_at_ms`);
 CREATE TABLE `ticket_runs` (`ticket_id` text NOT NULL, `state` text NOT NULL, `pid` integer NULL, `started_at_ms` integer NOT NULL, `updated_at_ms` integer NOT NULL, `finished_at_ms` integer NULL, `log_bytes` integer NOT NULL DEFAULT 0, `error` text NULL, PRIMARY KEY (`ticket_id`));
+
+CREATE TABLE bot_profiles (
+    network_id TEXT NOT NULL, bot_id TEXT NOT NULL, version INTEGER NOT NULL,
+    author TEXT NOT NULL, profile TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (network_id, bot_id)
+);
+CREATE TABLE bot_turns (
+    network_id TEXT NOT NULL, bot_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+    author TEXT NOT NULL, call_ref TEXT NOT NULL, position INTEGER NOT NULL, content TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+    reply TEXT, failed INTEGER, replied_at_ms INTEGER,
+    PRIMARY KEY (network_id, bot_id, turn_id)
+);
+CREATE INDEX bot_history ON bot_turns (network_id, bot_id, position, turn_id);
+CREATE INDEX bot_pending ON bot_turns (network_id, author, replied_at_ms);
+CREATE TABLE bot_proposals (
+    network_id TEXT NOT NULL, bot_id TEXT NOT NULL, proposal_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL, ordinal INTEGER NOT NULL, draft TEXT NOT NULL, decision TEXT, decision_ref TEXT, ticket_id TEXT,
+    PRIMARY KEY (network_id, bot_id, proposal_id)
+);
+CREATE INDEX bot_turn_proposals ON bot_proposals (network_id, bot_id, turn_id, ordinal);
+CREATE TABLE bot_receipts (
+    network_id TEXT NOT NULL, bot_id TEXT NOT NULL, call_ref TEXT NOT NULL,
+    author TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    PRIMARY KEY (network_id, bot_id, call_ref, author)
+);

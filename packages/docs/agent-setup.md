@@ -1,0 +1,128 @@
+---
+title: 自动安装与组网
+description: 让人或 Agent 在没有浏览器和交互终端的环境中安装、初始化、创建个人网络并加入设备。
+---
+
+# 自动安装与组网
+
+人和 Agent 共用同一套身份和权限。可以在终端分步操作，也可以用程序调用下列命令。只有第一台电脑需要创建个人网络。其他电脑用邀请加入，只负责访问的客户端则用 `enroll`。
+
+示例中的 A 是第一台电脑，B 是要加入的电脑。两个进程间的邀请和安全码由你通过可信渠道传递。管理端要取得**加入端独立算出的安全码**，即使两端都由脚本控制，也要按设备编号匹配请求。
+
+## 1. 安装并找到可执行文件
+
+先按[安装说明](install.md)取得对应版本的安装脚本。以下 Bash 示例要求 `jq`，也可以用调用方自己的 JSON 解析器。变量 `INSTALL_ROOT`、`BIN_DIR` 分别指定安装目录和命令目录，都要用绝对路径。
+
+```bash
+set -euo pipefail
+umask 077
+receipt=$(bash install.sh --json --channel hourly \
+  --install-root "$INSTALL_ROOT" --bin-dir "$BIN_DIR")
+VF=$(printf '%s' "$receipt" | jq -er 'select(.status == "installed") | .cli')
+"$VF" client --json capabilities | jq '.onboarding'
+```
+
+Windows 使用 PowerShell 安装器。安装目录和命令目录需使用完整路径。
+
+```powershell
+$receipt = & .\scripts\install.ps1 -Json -Channel hourly -InstallRoot $InstallRoot -BinDir $BinDir
+if ($LASTEXITCODE -ne 0) { throw 'Vibeface installation failed' }
+$VF = ($receipt | ConvertFrom-Json).cli
+& $VF client --json capabilities
+```
+
+安装回执包含 `version`、`target`、`cli` 和参数数组 `next_command`。可直接使用 `cli` 返回的路径，无须改 PATH。安装不会启动服务、创建身份或覆盖已有安装。已有安装先用原入口执行 `update status` 检查来源。
+
+## 2. 初始化并启动 A 和 B
+
+在两台电脑各执行一次。为 `DATA` 指定本机独立的绝对路径，不要跨电脑复制身份。新建目录应为空。初始化后由进程管理器保持 `serve` 运行。
+
+```bash
+"$VF" init --json --data-dir "$DATA" --no-mesh
+"$VF" serve --data-dir "$DATA"
+```
+
+`--no-mesh` 适合能直接互通的设备。使用默认公共发现时去掉它。只让本机程序访问且不提供网页时，初始化可另加 `--no-web`。此时本机 CLI 仍可通过回环地址访问，其他电脑不能直接使用这台机器的 Web 地址。
+
+在另一条进程通道轮询状态，设置超时。等到 `status` 为 `running`，校验 `device_id` 与初始化回执一致后再继续。
+
+```bash
+"$VF" status --json --data-dir "$DATA"
+```
+
+重复初始化会保留已有身份。检查 `disposition` 和实际配置。初始化完成并不代表已经加入个人网络。
+
+## 3. 在 A 创建个人网络
+
+为管理客户端指定独立的 `CLIENT` 目录。由密钥管理器事先提供两个仅当前用户可读的普通文件，`CLIENT_PASS` 用于解锁客户端，`RECOVERY_PASS` 用于保护恢复文件。每个文件包含一行 UTF-8 口令，使用不同的高强度随机值。Unix 文件权限可设为 `0600`。也可用 `--passphrase-fd` 和 `--recovery-password-fd` 传入独立的受保护通道。
+
+```bash
+manager=("$VF" client --json --data-dir "$DATA" --client-dir "$CLIENT" \
+  --passphrase-file "$CLIENT_PASS")
+"${manager[@]}" create-network --name "管理终端" --node-name "电脑 A" \
+  --recovery-file "$RECOVERY" --recovery-password-file "$RECOVERY_PASS"
+"${manager[@]}" status
+```
+
+`RECOVERY` 是尚不存在的输出文件。核实 `state` 为 `applied`，保存 `network_id`，用 `backup_sha256` 校验备份。将恢复文件和恢复密码分开保管。若建网时中断，先查看状态和操作记录。有未完成记录时，沿用原身份、文件和密码继续。
+
+```bash
+"${manager[@]}" identity-plan --recovery-password-file "$RECOVERY_PASS" status
+"${manager[@]}" identity-plan --recovery-password-file "$RECOVERY_PASS" resume
+```
+
+## 4. 邀请 B
+
+在 A 指定仅当前用户可访问的输出目录，`INVITE` 必须是新文件。将文件内容私密地交给 B。不要把链接放进命令行、聊天、工单或日志。
+
+```bash
+"${manager[@]}" invite --secret-output "$INVITE"
+```
+
+在 B 上检查邀请，再发起加入。这里的 `DATA` 指 B 的目录。先保存 B 的 `device_id`、加入请求编号和状态。传给管理端的设备编号应来自 B 自己的初始化回执。
+
+```bash
+"$VF" client --json --data-dir "$DATA" node-join-check - < "$INVITE"
+"$VF" join --json --data-dir "$DATA" --name "电脑 B" --no-wait - < "$INVITE"
+```
+
+在 A 查询请求。只选择设备编号与 B 相符的单个请求，检查名称、类型和邀请。将该请求的 `join_id` 赋给 `JOIN_ID`。若没有匹配项，稍后再查，不要批准队列里的第一项。
+
+```bash
+"${manager[@]}" requests
+"${manager[@]}" confirm-join "$JOIN_ID"
+```
+
+在 B 轮询原请求，等到 `code_saved` 为真。下面的命令将短码直接写入私有文件，不会在标准输出中打印。文件生成后，后续查询去掉 `--code-output` 并妥善保护输出。
+
+```bash
+"$VF" client --json --data-dir "$DATA" node-join-status --code-output "$CODE"
+```
+
+通过受保护的独立通道把 B 的短码交给 A。A 用收到的文件批准。短码不符时命令会失败，请停止并检查设备，必要时用 `approve "$JOIN_ID" --reject` 拒绝。
+
+```bash
+"${manager[@]}" approve "$JOIN_ID" --code-file "$CODE"
+"${manager[@]}" nodes
+```
+
+在 B 继续读取 `node-join-status`，直到 `status` 为 `joined`。在 A 检查两个设备编号都在同一网络。用完即移除私密的临时邀请和短码。若断线，只查询原请求，避免反复发起加入。
+
+## 5. 只加入一个客户端
+
+不运行 Node 的 Agent 也可以有自己的客户端身份。在 A 另发一份邀请。在新客户端设置独立的 `CLIENT` 和 `CLIENT_PASS`，并把 `GATEWAY` 设为可信且可达的入口地址。跨公网使用 HTTPS。
+
+```bash
+visitor=("$VF" client --json --client-dir "$CLIENT" --passphrase-file "$CLIENT_PASS")
+"${visitor[@]}" --url "$GATEWAY" enroll --name "自动化终端" --no-wait - < "$INVITE"
+"${visitor[@]}" enroll --resume --no-wait --code-output "$CODE"
+```
+
+沿用上面的批准步骤，用 `client_id` 匹配请求。管理端发起确认后，在加入端重复读取 `enroll --resume --no-wait`，可用 `--code-output` 保存一次短码，再私密地交给管理端。批准后继续读取同一请求，直到 `joined` 为真。用 `client --json status` 查看所属网络和权限。默认加入的客户端没有管理权。
+
+## 处理错误和重试
+
+- `--json` 成功时从标准输出读取 JSON。非零退出时读取标准错误中的 `error.code`、`error.message` 和可选的 `error.action`，无需解析终端提示。
+- 缺少口令、文件权限过宽、输出文件已存在或短码不匹配时先修正输入。不要删除已有身份、恢复文件或覆盖安装来消除错误。
+- 等待批准时用有截止条件的轮询。需要退出时，Node 使用 `client node-join-cancel`，客户端使用 `client withdraw-enrollment`。仅在客户端申请从未发出或已明确结束时，才可用 `client discard-enrollment` 移除本地申请记录。
+- 接入后，人和 Agent 都可[使用同一个 Bot 和工单](cli.md)。模型登录、可用目录和执行权限由执行设备单独管理。

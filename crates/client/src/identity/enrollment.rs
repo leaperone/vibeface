@@ -15,33 +15,55 @@ struct Journal {
     joined: Option<String>,
     terminal: bool,
 }
+fn endpoint_for(origin: &str, ticket: &Ticket) -> Result<Endpoint> {
+    let addresses = ticket
+        .entry
+        .addrs
+        .iter()
+        .filter(|addr| matches!(&addr.host, vibeface_secure::link::Host::Ip(_)))
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let endpoint = if origin.is_empty() {
+        ensure!(
+            !addresses.is_empty(),
+            "invitation needs a numeric direct address or a Gateway origin"
+        );
+        Endpoint::Lan {
+            node_id: ticket.entry_id(),
+            addresses,
+        }
+    } else {
+        crate::connection::client_url(origin)?;
+        let entry = Entry {
+            origin: origin.to_owned(),
+            node_id: ticket.entry_id(),
+        };
+        if addresses.is_empty() {
+            Endpoint::Gateway(entry)
+        } else {
+            Endpoint::Preferred {
+                gateway: entry,
+                addresses,
+            }
+        }
+    };
+    endpoint.validate()?;
+    Ok(endpoint)
+}
+
+fn ensure_invite_open(reply: &Value) -> Result<()> {
+    match reply["invite"].as_str() {
+        Some("open") => Ok(()),
+        Some("expired") => bail!("invitation has expired"),
+        Some("used") => bail!("invitation has already been used"),
+        _ => bail!("invitation is not open"),
+    }
+}
+
 impl Journal {
     fn endpoint(&self) -> Result<Endpoint> {
         let ticket = Ticket::from_link(&self.link)?;
-        let addresses = ticket
-            .entry
-            .addrs
-            .iter()
-            .filter(|addr| matches!(&addr.host, vibeface_secure::link::Host::Ip(_)))
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        if self.entry.origin.is_empty() {
-            ensure!(
-                !addresses.is_empty(),
-                "invitation needs a numeric direct address or a Gateway origin"
-            );
-            Ok(Endpoint::Lan {
-                node_id: self.entry.node_id.clone(),
-                addresses,
-            })
-        } else if addresses.is_empty() {
-            Ok(Endpoint::Gateway(self.entry.clone()))
-        } else {
-            Ok(Endpoint::Preferred {
-                gateway: self.entry.clone(),
-                addresses,
-            })
-        }
+        endpoint_for(&self.entry.origin, &ticket)
     }
     fn password(key: &ClientKey) -> Zeroizing<String> {
         Zeroizing::new(key.identity.secret_hex())
@@ -130,61 +152,125 @@ impl<'a> Enrollment<'a> {
         }
         Ok(receipt)
     }
+    /// Extracts the inviting Node's device ID and whether the ticket carries a direct numeric
+    /// LAN address, without echoing the invitation link.
+    pub fn invite_target(link: &str) -> Result<(String, bool)> {
+        let ticket = Ticket::from_link(link)?;
+        let has_lan_addr = ticket
+            .entry
+            .addrs
+            .iter()
+            .any(|addr| matches!(&addr.host, vibeface_secure::link::Host::Ip(_)));
+        Ok((ticket.entry_id(), has_lan_addr))
+    }
+
+    /// Preflights connectivity, target identity, and invite status using an ephemeral in-memory
+    /// identity before any client identity or enrollment journal is persisted on disk.
+    pub async fn preflight_target(origin: &str, link: &str, name: &str) -> Result<()> {
+        vibeface_secure::membership::validate_name(name)?;
+        let ticket = Ticket::from_link(link)?;
+        let endpoint = endpoint_for(origin, &ticket)?;
+        let probe = Identity::generate()?;
+        let connection = Connection::open_endpoint(&endpoint, &probe).await?;
+        let check = connection
+            .call("join_check", json!({"secret": hex::encode(ticket.secret)}))
+            .await;
+        connection.close();
+        ensure_invite_open(&check?)
+    }
+
     pub async fn start(key: &'a ClientKey, origin: &str, link: &str, name: &str) -> Result<Self> {
         if Self::pending(key) {
             let pending = Journal::load(key)?;
-            ensure!(
-                pending.entry.origin == origin
-                    && pending.link.as_str() == link
-                    && pending.name == name,
-                "another enrollment is pending; resume its original invitation"
-            );
-        } else {
-            ensure!(
-                key.network_id().is_none(),
-                "client already belongs to a personal network"
-            );
-            vibeface_secure::membership::validate_name(name)?;
-            let ticket = Ticket::from_link(link)?;
-            if !origin.is_empty() {
-                crate::connection::client_url(origin)?;
-            } else {
-                ensure!(
-                    ticket
-                        .entry
-                        .addrs
-                        .iter()
-                        .any(|addr| matches!(&addr.host, vibeface_secure::link::Host::Ip(_))),
-                    "invitation has no direct address; choose a Gateway origin"
+            if pending.terminal {
+                bail!(
+                    "a previous enrollment ended; discard it with vibeface client discard-enrollment before starting a new one"
                 );
             }
-            let nonce = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
-            let join_id = invite_id(&ticket.invite_hash())?;
-            let request = serde_json::to_vec(
-                &json!({"id":format!("join-{join_id}"),"method":"join","params":{"secret":hex::encode(ticket.secret),"public_key":key.device_id(),"kind":"client","name":name,"commit":join_commit(key.device_id(),&nonce)?}}),
-            )?;
-            let journal = Journal {
-                device_id: key.device_id().into(),
-                entry: Entry {
-                    origin: origin.into(),
-                    node_id: ticket.entry_id(),
-                },
-                link: Zeroizing::new(link.into()),
-                name: name.into(),
-                join_id,
-                nonce,
-                admin: None,
-                request,
-                sent: false,
-                joined: None,
-                terminal: false,
-            };
-            durable::publish_new(&key.dir.join(FILE), &journal.bytes(key)?)?;
+            if pending.entry.origin != origin
+                || pending.link.as_str() != link
+                || pending.name != name
+            {
+                if !pending.sent {
+                    bail!(
+                        "an unsent enrollment is saved; discard it with vibeface client discard-enrollment before starting a new one"
+                    );
+                }
+                bail!(
+                    "another enrollment is pending; resume it with vibeface client enroll --resume or withdraw it with vibeface client withdraw-enrollment"
+                );
+            }
+            return Self::resume(key).await;
         }
-        Self::resume(key).await
+        ensure!(
+            key.network_id().is_none(),
+            "client already belongs to a personal network"
+        );
+        vibeface_secure::membership::validate_name(name)?;
+        let ticket = Ticket::from_link(link)?;
+        let endpoint = endpoint_for(origin, &ticket)?;
+        let nonce = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+        let join_id = invite_id(&ticket.invite_hash())?;
+        let request = serde_json::to_vec(
+            &json!({"id":format!("join-{join_id}"),"method":"join","params":{"secret":hex::encode(ticket.secret),"public_key":key.device_id(),"kind":"client","name":name,"commit":join_commit(key.device_id(),&nonce)?}}),
+        )?;
+        let mut session = key.connect_endpoint(&endpoint).await?;
+        let authenticated = session.call("authenticate", json!({})).await?;
+        ensure!(
+            authenticated["revoked"] != true,
+            "client was revoked; this enrollment cannot proceed"
+        );
+        ensure!(
+            authenticated["principal"].is_null(),
+            "client is already a member"
+        );
+        let check = session
+            .call("join_check", json!({"secret": hex::encode(ticket.secret)}))
+            .await?;
+        ensure_invite_open(&check)?;
+        let journal = Journal {
+            device_id: key.device_id().into(),
+            entry: Entry {
+                origin: origin.into(),
+                node_id: ticket.entry_id(),
+            },
+            link: Zeroizing::new(link.into()),
+            name: name.into(),
+            join_id: join_id.clone(),
+            nonce,
+            admin: None,
+            request: request.clone(),
+            sent: true,
+            joined: None,
+            terminal: false,
+        };
+        durable::publish_new(&key.dir.join(FILE), &journal.bytes(key)?)?;
+        let submitted = match session.connection.call_bytes(request).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                if error.is::<crate::connection::Refused>() {
+                    let _ = std::fs::remove_file(key.dir.join(FILE));
+                    let _ = privatefs::sync_dir(&key.dir);
+                }
+                return Err(error);
+            }
+        };
+        ensure!(
+            submitted["join_id"] == join_id && submitted["invite_id"] == join_id,
+            "Node returned another join request"
+        );
+        Ok(Self {
+            join_id,
+            session,
+            journal,
+        })
     }
     pub async fn resume(key: &'a ClientKey) -> Result<Self> {
         let mut journal = Journal::load(key)?;
+        ensure!(
+            !journal.terminal,
+            "enrollment already ended; discard it with vibeface client discard-enrollment"
+        );
         let mut session = key.connect_endpoint(&journal.endpoint()?).await?;
         if !journal.sent {
             let authenticated = session.call("authenticate", json!({})).await?;
@@ -196,12 +282,23 @@ impl<'a> Enrollment<'a> {
                 authenticated["principal"].is_null(),
                 "client is already a member"
             );
+            let ticket = Ticket::from_link(&journal.link)?;
+            let check = session
+                .call("join_check", json!({"secret": hex::encode(ticket.secret)}))
+                .await?;
+            ensure_invite_open(&check)?;
             journal.sent = true;
             journal.save(key)?;
-            let request = session
-                .connection
-                .call_bytes(journal.request.clone())
-                .await?;
+            let request = match session.connection.call_bytes(journal.request.clone()).await {
+                Ok(reply) => reply,
+                Err(error) => {
+                    if error.is::<crate::connection::Refused>() {
+                        journal.terminal = true;
+                        let _ = journal.save(key);
+                    }
+                    return Err(error);
+                }
+            };
             ensure!(
                 request["join_id"] == journal.join_id && request["invite_id"] == journal.join_id,
                 "Node returned another join request"
@@ -320,10 +417,11 @@ impl<'a> Enrollment<'a> {
         Ok((network, self.journal.entry))
     }
     pub fn discard_finished(key: &ClientKey) -> Result<()> {
+        ensure!(Self::pending(key), "no saved enrollment to discard");
         let journal = Journal::load(key)?;
         ensure!(
-            journal.terminal,
-            "an uncertain or active enrollment cannot be discarded"
+            !journal.sent || journal.terminal,
+            "an uncertain or active enrollment cannot be discarded; resume it or run withdraw-enrollment first"
         );
         std::fs::remove_file(key.dir.join(FILE))?;
         privatefs::sync_dir(&key.dir)

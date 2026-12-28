@@ -1453,11 +1453,7 @@ async fn dispatch_inner(
             if request.status == JoinStatus::Joined {
                 let state = node.membership_state().await?;
                 state.project()?.member(&session.device_id)?;
-                result["addresses"] = json!(
-                    node.store
-                        .call("address_book", |store| store.address_book())
-                        .await?
-                );
+                result["addresses"] = json!(node.entrances().await?);
                 result["state"] = serde_json::to_value(state)?;
             }
             Ok(result)

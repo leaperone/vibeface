@@ -1,5 +1,5 @@
-//! Typed client for Vibeface linear tickets, stateless node chat, remote node/provider
-//! configuration, membership, and Node operator commands.
+//! Typed client for Vibeface linear tickets, persistent named bots, stateless node chat,
+//! remote node/provider configuration, membership, and Node operator commands.
 use crate::{
     ClientKey, Connection, Endpoint, Entry,
     replay::{Notices, Vector},

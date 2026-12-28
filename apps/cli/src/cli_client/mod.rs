@@ -1,9 +1,10 @@
+pub mod bot;
 pub mod chat;
 mod identity;
 pub mod session;
 pub mod ticket;
 
-use crate::manage::ClientAccess;
+use crate::{manage::ClientAccess, onboarding};
 use anyhow::Result;
 use clap::Subcommand;
 use serde_json::json;
@@ -70,7 +71,7 @@ pub async fn run(access: &ClientAccess, command: ClientCommand) -> Result<()> {
         }
         ClientCommand::PendingJoins => {
             let client = profile.client().await?;
-            let value = client.pending_joins().await?;
+            let value = onboarding::sanitize_pending_joins(client.pending_joins().await?);
             print_value(&value, access.json)
         }
         ClientCommand::RememberEntry => {

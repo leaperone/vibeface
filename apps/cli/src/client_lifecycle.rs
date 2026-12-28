@@ -1,19 +1,24 @@
 //! Local Node joins use the owner socket; enrollment withdrawal proves this client's own key.
 
-use crate::manage::{ClientAccess, operator};
-use anyhow::{Context, Result, ensure};
+use crate::{
+    manage::{ClientAccess, operator},
+    onboarding,
+};
+use anyhow::{Result, ensure};
 use clap::Subcommand;
 use serde_json::{Value, json};
-use std::io::Read;
+use std::path::PathBuf;
 use vibeface_client::Enrollment;
 use zeroize::Zeroizing;
-
-const MAX_INVITE_BYTES: usize = 4096;
 
 #[derive(Subcommand)]
 pub enum LifecycleCommand {
     /// Read this local Node's terminal-started join without starting or resuming it.
-    NodeJoinStatus,
+    NodeJoinStatus {
+        /// Write the confirmation short code atomically to a new owner-only file when confirming.
+        #[arg(long)]
+        code_output: Option<PathBuf>,
+    },
     /// Check an invite from this local, uninitialized Node before joining it.
     NodeJoinCheck {
         /// Invite link; `-` reads it from standard input. The link is never printed.
@@ -29,21 +34,49 @@ pub enum LifecycleCommand {
     /// No new join is submitted. If approval completed first, the reply reports joined;
     /// resume the original enrollment to verify and save membership.
     WithdrawEnrollment,
+    /// Discard a never-submitted or conclusively ended saved enrollment.
+    DiscardEnrollment,
 }
 
 pub async fn run(access: &ClientAccess, command: LifecycleCommand) -> Result<()> {
-    if !matches!(command, LifecycleCommand::WithdrawEnrollment) {
-        ensure!(
-            access.node.is_none() && access.url.is_none(),
-            "local Node join commands use --data-dir, not --node or --url"
-        );
+    match &command {
+        LifecycleCommand::WithdrawEnrollment => {}
+        LifecycleCommand::DiscardEnrollment => {
+            ensure!(
+                access.node.is_none() && access.url.is_none(),
+                "saved enrollment retains its original target; omit --url and --node"
+            );
+        }
+        LifecycleCommand::NodeJoinStatus { .. }
+        | LifecycleCommand::NodeJoinCheck { .. }
+        | LifecycleCommand::NodeJoinCancel => {
+            ensure!(
+                access.node.is_none() && access.url.is_none(),
+                "local Node join commands use --data-dir, not --node or --url"
+            );
+        }
     }
     let result = match command {
-        LifecycleCommand::NodeJoinStatus => {
-            operator(&access.data_dir, "node_join_status", json!({})).await?
+        LifecycleCommand::NodeJoinStatus { code_output } => {
+            if let Some(path) = code_output.as_deref() {
+                onboarding::ensure_new_private_output_target(path, "code output file")?;
+            }
+            let mut result = operator(&access.data_dir, "node_join_status", json!({})).await?;
+            if let Some(path) = code_output.as_deref()
+                && result["status"] == "confirming"
+                && let Some(code) = result["code"].as_str().map(str::to_owned)
+            {
+                let code = Zeroizing::new(code);
+                onboarding::write_new_private_secret(path, &code, "code output file")?;
+                if let Some(obj) = result.as_object_mut() {
+                    obj.remove("code");
+                    obj.insert("code_saved".to_owned(), Value::Bool(true));
+                }
+            }
+            result
         }
         LifecycleCommand::NodeJoinCheck { link } => {
-            let link = read_invite(link)?;
+            let link = onboarding::read_bounded_invite(link, !access.json)?;
             operator(&access.data_dir, "node_join_check", check_params(&link)?).await?
         }
         LifecycleCommand::NodeJoinCancel => {
@@ -57,30 +90,18 @@ pub async fn run(access: &ClientAccess, command: LifecycleCommand) -> Result<()>
             );
             Enrollment::withdraw_pending(&key).await?
         }
+        LifecycleCommand::DiscardEnrollment => {
+            let key = access.unlock()?;
+            Enrollment::discard_finished(&key)?;
+            json!({"discarded": true})
+        }
     };
-    crate::cli_client::session::print_value(&result, access.json)
-}
-
-fn read_invite(link: String) -> Result<Zeroizing<String>> {
-    let mut link = Zeroizing::new(link);
-    if link.as_str() == "-" {
-        link.clear();
-        std::io::stdin()
-            .take(MAX_INVITE_BYTES as u64 + 1)
-            .read_to_string(&mut link)
-            .context("cannot read the invite from standard input")?;
-    }
-    Ok(link)
+    onboarding::print_json(&result, access.json)
 }
 
 fn check_params(link: &str) -> Result<Value> {
-    ensure!(link.len() <= MAX_INVITE_BYTES, "invite exceeds 4096 bytes");
-    let link = link.trim();
-    ensure!(
-        !link.is_empty() && !link.chars().any(char::is_control),
-        "invite must be a nonempty link on one line"
-    );
-    Ok(json!({"link":link}))
+    let link = onboarding::validate_bounded_invite(link)?;
+    Ok(json!({"link": link.as_str()}))
 }
 
 #[cfg(test)]
@@ -98,7 +119,14 @@ mod tests {
     fn named_lifecycle_commands_parse_without_membership_options() -> Result<()> {
         assert!(matches!(
             Options::try_parse_from(["client", "node-join-status"])?.command,
-            LifecycleCommand::NodeJoinStatus
+            LifecycleCommand::NodeJoinStatus { code_output: None }
+        ));
+        assert!(matches!(
+            Options::try_parse_from(["client", "node-join-status", "--code-output", "/tmp/code"])?
+                .command,
+            LifecycleCommand::NodeJoinStatus {
+                code_output: Some(_)
+            }
         ));
         assert!(matches!(
             Options::try_parse_from(["client", "node-join-cancel"])?.command,
@@ -108,6 +136,10 @@ mod tests {
             Options::try_parse_from(["client", "withdraw-enrollment"])?.command,
             LifecycleCommand::WithdrawEnrollment
         ));
+        assert!(matches!(
+            Options::try_parse_from(["client", "discard-enrollment"])?.command,
+            LifecycleCommand::DiscardEnrollment
+        ));
         let parsed = Options::try_parse_from(["client", "node-join-check", "-"])?;
         let LifecycleCommand::NodeJoinCheck { link } = parsed.command else {
             anyhow::bail!("expected the invite-check command")
@@ -115,6 +147,7 @@ mod tests {
         assert_eq!(link, "-");
         assert!(Options::try_parse_from(["client", "node-join-check"]).is_err());
         assert!(Options::try_parse_from(["client", "withdraw-enrollment", "another-id"]).is_err());
+        assert!(Options::try_parse_from(["client", "discard-enrollment", "another-id"]).is_err());
         Ok(())
     }
 

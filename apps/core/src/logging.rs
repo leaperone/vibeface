@@ -305,21 +305,24 @@ fn redact_with_filter(
     if let std::borrow::Cow::Owned(owned) = replaced {
         cow = std::borrow::Cow::Owned(owned);
     }
-    if cow.contains("Bearer ") {
-        let mut owned = cow.into_owned();
-        blank_after(&mut owned, "Bearer ", true, "[redacted]", |c| {
+    redact_tokens(cow.into_owned())
+}
+
+fn redact_tokens(mut text: String) -> String {
+    for marker in ["Bearer ", "bearer "] {
+        blank_after(&mut text, marker, true, "[redacted]", |c| {
             c.is_ascii_alphanumeric() || "-._~+/=".contains(c)
         });
-        cow = std::borrow::Cow::Owned(owned);
     }
-    if cow.contains("vibeface1") {
-        let mut owned = cow.into_owned();
-        blank_after(&mut owned, "vibeface1", false, "[invite]", |c| {
-            c.is_ascii_alphanumeric()
+    blank_after(&mut text, "vibeface1", false, "[invite]", |c| {
+        c.is_ascii_alphanumeric()
+    });
+    for marker in ["vfm_", "vfmo_", "vfmr_", "vfap_", "vfac_"] {
+        blank_after(&mut text, marker, false, "[redacted]", |c| {
+            c.is_ascii_alphanumeric() || c == '_'
         });
-        cow = std::borrow::Cow::Owned(owned);
     }
-    cow.into_owned()
+    text
 }
 
 /// Blanks known secrets, invite tickets and bearer credentials. Every log line passes here.
@@ -330,17 +333,10 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
 }
 
 fn blank_credentials(text: &str, credentials: &[String]) -> String {
-    let mut cow = with_cached_filter(credentials, |filter| {
+    let filtered = with_cached_filter(credentials, |filter| {
         filter.replace_all(text, credentials, "[redacted]")
     });
-    if cow.contains("Bearer ") {
-        let mut owned = cow.into_owned();
-        blank_after(&mut owned, "Bearer ", true, "[redacted]", |c| {
-            c.is_ascii_alphanumeric() || "-._~+/=".contains(c)
-        });
-        cow = std::borrow::Cow::Owned(owned);
-    }
-    cow.into_owned()
+    redact_tokens(filtered.into_owned())
 }
 
 fn blank_after(
@@ -672,23 +668,47 @@ pub fn add_credential(credential: &str) {
     push_secret(&mut known.values, pinned, credential, MAX_SECRETS);
 }
 
-/// Blanks known credentials and bearer tokens in every string of `value`; whether any was.
+/// Only inspect free text for key-shaped strings. IDs and digests are opaque protocol values.
 pub fn blank_credentials_in(value: &mut Value) -> bool {
-    match value {
-        Value::String(text) => {
-            let blanked = blank_credentials(text, &credentials().values);
-            let found = blanked != *text;
-            *text = blanked;
-            found
+    fn clean(value: &mut Value, free_text: bool) -> bool {
+        match value {
+            Value::String(text) => {
+                let mut blanked = blank_credentials(text, &credentials().values);
+                if free_text
+                    && let std::borrow::Cow::Owned(clean) =
+                        vibeface_bridge::redact_pasted_credentials(&blanked)
+                {
+                    blanked = clean;
+                }
+                let changed = *text != blanked;
+                *text = blanked;
+                changed
+            }
+            Value::Array(items) => items
+                .iter_mut()
+                .fold(false, |found, item| clean(item, free_text) | found),
+            Value::Object(items) => items.iter_mut().fold(false, |found, (key, item)| {
+                let is_text = matches!(
+                    key.as_str(),
+                    "name"
+                        | "memory"
+                        | "project"
+                        | "instructions"
+                        | "text"
+                        | "content"
+                        | "title"
+                        | "prompt"
+                        | "reason"
+                        | "result_text"
+                        | "failure_reason"
+                        | "cwd"
+                );
+                clean(item, is_text) | found
+            }),
+            _ => false,
         }
-        Value::Array(items) => items
-            .iter_mut()
-            .fold(false, |found, item| blank_credentials_in(item) | found),
-        Value::Object(items) => items
-            .values_mut()
-            .fold(false, |found, item| blank_credentials_in(item) | found),
-        _ => false,
     }
+    clean(value, true)
 }
 
 static SINK: OnceLock<Arc<Sink>> = OnceLock::new();

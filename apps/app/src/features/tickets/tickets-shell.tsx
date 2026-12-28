@@ -1,76 +1,129 @@
 import { Link, useRouterState } from '@tanstack/react-router'
+import { BotsProvider, useBotsStore } from '@vibeface/client/bots-context.tsx'
 import { useDevice } from '@vibeface/client/identity/context.tsx'
 import { Badge } from '@vibeface/uiarc/badge/badge.tsx'
 import { Button } from '@vibeface/uiarc/button/button.tsx'
-import { ListChecks, MessageSquare, MonitorSmartphone, Settings } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { KeyRound, ListChecks, MessageSquare, MonitorSmartphone, Settings } from 'lucide-react'
+import { useEffect, type ReactNode } from 'react'
 
-const navItems = [
-  { to: '/' as const, label: '工单', icon: ListChecks },
-  { to: '/chat' as const, label: '助手', icon: MessageSquare },
+const primaryNav = [
+  { to: '/' as const, label: 'Bot 对话', icon: MessageSquare },
+  { to: '/tickets' as const, label: '工单', icon: ListChecks },
   { to: '/devices' as const, label: '设备与节点', icon: MonitorSmartphone },
   { to: '/settings' as const, label: '设置', icon: Settings },
 ]
 
+function BotsForegroundSync() {
+  const store = useBotsStore()
+  useEffect(() => {
+    const onVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        store.onForegroundReturn()
+      }
+    }
+    window.addEventListener('focus', onVisible)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      window.removeEventListener('focus', onVisible)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [store])
+  return null
+}
+
+function isNavActive(to: (typeof primaryNav)[number]['to'], pathname: string): boolean {
+  if (to === '/') return pathname === '/'
+  return pathname === to || pathname.startsWith(`${to}/`)
+}
+
 export function TicketsShell({ children }: { children: ReactNode }) {
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const { ready, disconnect } = useDevice()
+  const isHome = pathname === '/'
 
   return (
-    <div className="flex min-h-dvh w-full bg-[var(--arc-bg,#f8f8f7)] text-[var(--arc-fg,#111)]">
-      <aside className="hidden w-56 shrink-0 flex-col border-r border-[var(--arc-border,#e5e5e3)] bg-[var(--arc-surface,#fff)] p-3 md:flex">
-        <div className="mb-4 flex items-center justify-between px-2 py-1">
-          <span className="text-sm font-medium">Vibeface</span>
-          <Badge tone={ready ? 'success' : 'neutral'} size="sm" dot>
-            {ready ? '在线' : '离线'}
-          </Badge>
-        </div>
-        <nav className="flex flex-1 flex-col gap-1" aria-label="主导航">
-          {navItems.map(({ to, label, icon: Icon }) => {
-            const active = to === '/' ? pathname === '/' || pathname.startsWith('/tickets') : pathname.startsWith(to)
-            return (
+    <BotsProvider>
+      <BotsForegroundSync />
+      <div className="flex h-dvh min-h-0 w-full overflow-hidden bg-background text-foreground">
+        <aside className="hidden w-56 shrink-0 flex-col border-r border-border bg-surface p-3 md:flex">
+          <div className="mb-4 flex items-center justify-between px-2 py-1">
+            <span className="text-sm font-medium text-foreground">Vibeface</span>
+            <Badge tone={ready ? 'success' : 'neutral'} size="sm" dot>
+              {ready ? '在线' : '离线'}
+            </Badge>
+          </div>
+          <nav className="flex flex-1 flex-col gap-1" aria-label="主导航">
+            {primaryNav.map(({ to, label, icon: Icon }) => {
+              const active = isNavActive(to, pathname)
+              return (
+                <Link
+                  key={to}
+                  to={to}
+                  className={`flex items-center gap-2 rounded-control px-3 py-2 text-sm font-medium transition-colors ${
+                    active
+                      ? 'bg-surface-muted text-foreground'
+                      : 'text-secondary hover:bg-surface-muted hover:text-foreground'
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span>{label}</span>
+                </Link>
+              )
+            })}
+            <div className="mt-4 border-t border-subtle pt-3">
               <Link
-                key={to}
-                to={to}
-                className="flex items-center gap-2 px-3 py-2 text-sm font-medium transition-colors"
-                style={{
-                  borderRadius: 'var(--arc-radius-control, 10px)',
-                  background: active ? 'var(--arc-surface-muted, #f0f0ee)' : 'transparent',
-                }}
+                to="/chat"
+                className={`flex items-center justify-between gap-2 rounded-control px-3 py-2 text-xs font-medium transition-colors ${
+                  pathname.startsWith('/chat')
+                    ? 'bg-surface-muted text-foreground'
+                    : 'text-secondary hover:bg-surface-muted hover:text-foreground'
+                }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{label}</span>
+                <span className="inline-flex items-center gap-2">
+                  <KeyRound className="h-3.5 w-3.5 shrink-0" />
+                  本地助手
+                </span>
+                <Badge tone="neutral" size="sm">
+                  仅本机
+                </Badge>
               </Link>
-            )
-          })}
-        </nav>
-        <Button variant="ghost" size="sm" onClick={disconnect}>
-          断开连接
-        </Button>
-      </aside>
+            </div>
+          </nav>
+          <Button variant="ghost" size="sm" onClick={disconnect}>
+            断开连接
+          </Button>
+        </aside>
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <main className="mx-auto w-full max-w-5xl flex-1 p-4 md:p-6">{children}</main>
-        <nav
-          className="sticky bottom-0 flex items-center justify-around border-t border-[var(--arc-border,#e5e5e3)] bg-[var(--arc-surface,#fff)] p-2 md:hidden"
-          aria-label="移动端导航"
-        >
-          {navItems.map(({ to, label, icon: Icon }) => {
-            const active = to === '/' ? pathname === '/' || pathname.startsWith('/tickets') : pathname.startsWith(to)
-            return (
-              <Link
-                key={to}
-                to={to}
-                className="flex flex-col items-center gap-1 px-3 py-1 text-xs font-medium"
-                style={{ opacity: active ? 1 : 0.65 }}
-              >
-                <Icon className="h-4 w-4" />
-                <span>{label}</span>
-              </Link>
-            )
-          })}
-        </nav>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <main
+            className={`mx-auto w-full flex-1 ${
+              isHome ? 'min-h-0 max-w-6xl overflow-hidden p-3 md:p-5' : 'min-h-0 max-w-5xl overflow-y-auto p-4 md:p-6'
+            }`}
+          >
+            {children}
+          </main>
+          <nav
+            className="flex shrink-0 items-center justify-around border-t border-border bg-surface p-2 md:hidden"
+            aria-label="移动端导航"
+          >
+            {primaryNav.map(({ to, label, icon: Icon }) => {
+              const active = isNavActive(to, pathname)
+              return (
+                <Link
+                  key={to}
+                  to={to}
+                  className={`flex flex-col items-center gap-1 rounded-control px-3 py-1 text-xs font-medium ${
+                    active ? 'text-foreground' : 'text-secondary'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  <span>{label}</span>
+                </Link>
+              )
+            })}
+          </nav>
+        </div>
       </div>
-    </div>
+    </BotsProvider>
   )
 }

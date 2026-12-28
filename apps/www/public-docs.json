@@ -2,11 +2,11 @@
   "groups": [
     {
       "title": "开始使用",
-      "pages": ["overview", "quick-start", "onboarding", "user-guide"]
+      "pages": ["overview", "quick-start", "onboarding", "agent-setup", "user-guide"]
     },
     {
       "title": "Bot 与任务",
-      "pages": ["bot-and-execution", "cli", "comparison", "history-sync"]
+      "pages": ["bot-and-execution", "chat-tasks", "cli", "comparison", "history-sync"]
     },
     {
       "title": "设备与安全",

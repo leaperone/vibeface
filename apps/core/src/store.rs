@@ -1,5 +1,6 @@
-//! Clean 8-table SQLite store for membership, addresses, invites, linear ticket logs and local runs.
+//! SQLite store for membership, signed Bot and ticket records, and local runs.
 pub(crate) mod actor;
+pub(crate) mod bots;
 pub(crate) mod schema_guard;
 pub(crate) mod tickets;
 
