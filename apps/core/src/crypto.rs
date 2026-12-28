@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const TICKET_ENTRY_DOMAIN: &[u8] = b"vibeface:ticket:v1:";
+const TICKET_REQUEST_DOMAIN: &[u8] = b"vibeface:local-ticket-request:v1";
 const PROVIDER_CONFIG_DOMAIN: &[u8] = b"vibeface:provider-runtime-key:v1";
 const MCP_DCR_DOMAIN: &[u8] = b"vibeface:mcp-dcr:v1";
 
@@ -69,6 +70,12 @@ impl LocalIdentity {
             vibeface_secure::Identity::from_secret_hex(&self.secret_key_hex)?
                 .sign(domain, payload)?,
         )
+    }
+
+    pub(crate) fn ticket_request_fingerprint(&self, payload: &[u8]) -> Result<String> {
+        let seed = Zeroizing::new(self.key()?.to_bytes());
+        let key = Zeroizing::new(hmac_sha256(&seed[..], TICKET_REQUEST_DOMAIN));
+        Ok(hex::encode(hmac_sha256(&key[..], payload)))
     }
 
     pub(crate) fn provider_fingerprint(&self, payload: &[u8]) -> Result<String> {

@@ -373,6 +373,35 @@ fn apply_terminal(
     Ok(())
 }
 
+/// A receipt and its private request fingerprint are committed in one transaction.
+/// A missing fingerprint must not turn an unrelated or replicated receipt into an acknowledgement.
+fn submitted_ticket_in(
+    connection: &Connection,
+    data_dir: &Path,
+    network: &str,
+    ticket_id: &str,
+    fingerprint: &str,
+) -> Result<Option<TicketDetail>> {
+    let Some(detail) = ticket_get_in(connection, data_dir, network, ticket_id)? else {
+        return Ok(None);
+    };
+    let key = format!("ticket_request:{network}:{ticket_id}");
+    let existing: Option<String> = connection
+        .query_row(
+            "SELECT value FROM identity_meta WHERE key=?",
+            [&key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    ensure!(
+        existing
+            .as_deref()
+            .is_some_and(|stored| crate::net::same_token(stored, fingerprint)),
+        "ticket reference already belongs to another request"
+    );
+    Ok(Some(detail))
+}
+
 impl Store {
     /// `{author: (max_seq, head_hash)}` for the strictly linear per-author ticket log.
     pub fn ticket_heads(&self, network: &str) -> Result<BTreeMap<String, (u64, String)>> {
@@ -430,6 +459,21 @@ impl Store {
             .is_some())
     }
 
+    pub(crate) fn submitted_ticket(
+        &self,
+        network: &str,
+        ticket_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<TicketDetail>> {
+        submitted_ticket_in(
+            &self.connection,
+            &self.data_dir,
+            network,
+            ticket_id,
+            fingerprint,
+        )
+    }
+
     /// Atomically appends `TicketCreated` if `(network, ticket_id)` is not yet present.
     /// Returns `(detail, Some(verified))` only for the first caller so duplicate retries never
     /// spawn a second execution subprocess.
@@ -438,6 +482,7 @@ impl Store {
         identity: &LocalIdentity,
         network: &str,
         body: EntryBody,
+        fingerprint: &str,
     ) -> Result<(TicketDetail, Option<VerifiedEntry>)> {
         let ticket_id = body.subject_id().to_owned();
         let author = identity.device_id()?;
@@ -445,7 +490,9 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         membership_view_from(&tx, network)?.node(&author)?;
-        if let Some(existing) = ticket_get_in(&tx, &self.data_dir, network, &ticket_id)? {
+        if let Some(existing) =
+            submitted_ticket_in(&tx, &self.data_dir, network, &ticket_id, fingerprint)?
+        {
             return Ok((existing, None));
         }
         ensure_entry_author(&tx, network, &author, &body)?;
@@ -499,6 +546,10 @@ impl Store {
         project_entry(&tx, network, &verified_entry)?;
         let detail = ticket_get_in(&tx, &self.data_dir, network, &ticket_id)?
             .context("created ticket missing after insert")?;
+        tx.execute(
+            "INSERT INTO identity_meta(key,value) VALUES(?,?)",
+            params![format!("ticket_request:{network}:{ticket_id}"), fingerprint],
+        )?;
         tx.commit()?;
         Ok((
             detail,
@@ -1075,8 +1126,19 @@ mod tests {
             cwd: "/tmp".into(),
             isolation: None,
         };
-        let (_, first) = store.append_ticket_created_if_absent(&node, &network_id, body.clone())?;
-        let (_, second) = store.append_ticket_created_if_absent(&node, &network_id, body)?;
+        let one = node.ticket_request_fingerprint(b"original")?;
+        let other = node.ticket_request_fingerprint(b"changed")?;
+        let (_, first) =
+            store.append_ticket_created_if_absent(&node, &network_id, body.clone(), &one)?;
+        let (_, second) =
+            store.append_ticket_created_if_absent(&node, &network_id, body.clone(), &one)?;
+        assert!(store.submitted_ticket(&network_id, &tid, &one)?.is_some());
+        assert!(store.submitted_ticket(&network_id, &tid, &other).is_err());
+        assert!(
+            store
+                .append_ticket_created_if_absent(&node, &network_id, body, &other)
+                .is_err()
+        );
         assert!(first.is_some());
         assert!(second.is_none());
 

@@ -85,7 +85,7 @@ auth=(--json --client-dir "$CLIENT" --passphrase-file "$CLIENT_PASS")
 
 ## 结果未知时
 
-连接中断或收到 `error.code=outcome_unknown` 后，先读原 Bot 或查原工单，不要直接换编号再发。用原目标和请求编号查回执，无需翻页。若本机还没有记录，系统会向原目标查询。查询失败时继续保留原请求，不能据此判定工单不存在。工单日志只在执行电脑上，读取时需要连到它。
+连接中断或收到 `error.code=outcome_unknown` 后，先读原 Bot 或查原工单，不要直接换编号再发。用原目标和请求编号查回执，无需翻页。Bot 写入和新建工单在收到未知结果时，会在 JSON 错误中返回 `error.method`、`error.call_ref` 和 `error.target_node`。Bot 操作的目标是接入节点，独立工单的目标是执行电脑。自动化程序应在发送前自行生成并保存 `--call-ref`，这样即使进程提前退出也能继续查询。若本机还没有记录，系统会向原目标查询。查询失败时继续保留原请求，不能据此判定工单不存在。工单日志只在执行电脑上，读取时需要连到它。
 
 ```bash
 "$VF" ticket "${auth[@]}" list --target-node "$TARGET" --call-ref "$TICKET_REF"

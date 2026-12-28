@@ -1,6 +1,6 @@
 //! CLI commands for linear tickets (`vibeface ticket <create|list|get|cancel|logs>`).
 use crate::{cli_client::session::Profile, manage::ClientAccess};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
 use serde_json::json;
 use vibeface_client::{TicketCreateRequest, TicketState};
@@ -82,6 +82,16 @@ pub async fn run(options: TicketOptions) -> Result<()> {
             effort,
             call_ref,
         } => {
+            let call_ref = call_ref.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            vibeface_protocol::validate_id(&call_ref).map_err(anyhow::Error::msg)?;
+            let target = target_node
+                .as_deref()
+                .unwrap_or_else(|| profile.endpoint.node_id())
+                .to_owned();
+            anyhow::ensure!(
+                target.len() == 64 && target.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid target Node device ID"
+            );
             let detail = client
                 .ticket_create(TicketCreateRequest {
                     title,
@@ -92,9 +102,14 @@ pub async fn run(options: TicketOptions) -> Result<()> {
                     model,
                     effort,
                     isolation: None,
-                    call_ref,
+                    call_ref: Some(call_ref.clone()),
                 })
-                .await?;
+                .await
+                .with_context(|| crate::onboarding::WriteRequest {
+                    method: "ticket_create",
+                    call_ref,
+                    target_node: target,
+                })?;
             profile.print(&detail)
         }
         TicketCommand::List {

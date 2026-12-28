@@ -336,10 +336,15 @@ pub async fn run(options: BotOptions) -> Result<()> {
                 call_ref,
             )?;
             let call_ref = req.call_ref.clone();
-            let bot = client
-                .bot_create(req)
-                .await
-                .with_context(|| format!("bot_create failed (call_ref={call_ref})"))?;
+            let bot =
+                client
+                    .bot_create(req)
+                    .await
+                    .with_context(|| crate::onboarding::WriteRequest {
+                        method: "bot_create",
+                        call_ref,
+                        target_node: profile.endpoint.node_id().to_owned(),
+                    })?;
             profile.print(&bot)
         }
         BotCommand::Get {
@@ -377,10 +382,15 @@ pub async fn run(options: BotOptions) -> Result<()> {
                 call_ref,
             )?;
             let call_ref = req.call_ref.clone();
-            let bot = client
-                .bot_update(req)
-                .await
-                .with_context(|| format!("bot_update failed (call_ref={call_ref})"))?;
+            let bot =
+                client
+                    .bot_update(req)
+                    .await
+                    .with_context(|| crate::onboarding::WriteRequest {
+                        method: "bot_update",
+                        call_ref,
+                        target_node: profile.endpoint.node_id().to_owned(),
+                    })?;
             profile.print(&bot)
         }
         BotCommand::Send {
@@ -391,10 +401,15 @@ pub async fn run(options: BotOptions) -> Result<()> {
         } => {
             let req = build_send_request(bot_id, content, intent, call_ref)?;
             let call_ref = req.call_ref.clone();
-            let thread = client
-                .bot_send(req)
-                .await
-                .with_context(|| format!("bot_send failed (call_ref={call_ref})"))?;
+            let thread =
+                client
+                    .bot_send(req)
+                    .await
+                    .with_context(|| crate::onboarding::WriteRequest {
+                        method: "bot_send",
+                        call_ref,
+                        target_node: profile.endpoint.node_id().to_owned(),
+                    })?;
             profile.print(&thread)
         }
         BotCommand::Decide {
@@ -422,10 +437,15 @@ pub async fn run(options: BotOptions) -> Result<()> {
                 call_ref,
             )?;
             let call_ref = req.call_ref.clone();
-            let thread = client
-                .bot_decide(req)
-                .await
-                .with_context(|| format!("bot_decide failed (call_ref={call_ref})"))?;
+            let thread =
+                client
+                    .bot_decide(req)
+                    .await
+                    .with_context(|| crate::onboarding::WriteRequest {
+                        method: "bot_decide",
+                        call_ref,
+                        target_node: profile.endpoint.node_id().to_owned(),
+                    })?;
             profile.print(&thread)
         }
     }

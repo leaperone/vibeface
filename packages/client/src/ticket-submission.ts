@@ -393,7 +393,7 @@ export function createTicketSubmissionStore(
       const created = await createTicket(connection.rpc, request)
       if (!active(key, attempt)) return { outcome: 'interrupted' }
       if (!created || !validateTicketId(created.ticket_id) || created.call_ref !== request.call_ref || created.target_node !== request.target_node) {
-        throw new Error('派发结果未知，请核对原工单。')
+        throw Object.assign(new Error('还不能确定工单是否已派发。'), { code: 'outcome_unknown' })
       }
       setEntry(key, null)
       return { outcome: 'created', ticket: created }

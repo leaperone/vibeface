@@ -283,7 +283,11 @@ impl ResolvedTarget {
 }
 
 pub fn short_id(id: &str) -> &str {
-    &id[..id.len().min(10)]
+    let end = id
+        .char_indices()
+        .nth(10)
+        .map_or(id.len(), |(offset, _)| offset);
+    &id[..end]
 }
 
 pub fn display_node_name(node: &NodeInfo) -> String {
@@ -1210,6 +1214,21 @@ pub fn merge_bot_thread_with_mode(
                 .iter()
                 .map(|t| (t.turn_id.as_str(), t))
                 .collect();
+            // A disconnected latest page is not adjacent to the old window. Its
+            // cursor is the only way to reach turns that arrived between the two.
+            if fetched.next_before.is_some()
+                && !fetched_turns.is_empty()
+                && !fetched_turns
+                    .iter()
+                    .any(|turn| existing_by_id.contains_key(turn.turn_id.as_str()))
+            {
+                return BotThread {
+                    bot,
+                    messages: flatten_turns(fetched_orphans, fetched_turns),
+                    next_before: fetched.next_before,
+                    pending: fetched.pending,
+                };
+            }
             let fetched_ids: HashSet<String> =
                 fetched_turns.iter().map(|t| t.turn_id.clone()).collect();
 
@@ -1727,6 +1746,13 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_target_text_is_safe_to_display_before_validation() {
+        assert_eq!(short_id("我的电脑"), "我的电脑");
+        assert_eq!(short_id("一二三四五六七八九十号"), "一二三四五六七八九十");
+        assert_eq!(short_id("1234567890abcdef"), "1234567890");
+    }
+
+    #[test]
     fn ticket_and_proposal_builders_freeze_concrete_target_node_and_reconcile_by_target_ref() {
         let nodes = vec![
             sample_node("node-local-1111", "MacBook", true, true),
@@ -2193,6 +2219,40 @@ mod tests {
         let merged =
             merge_bot_thread_with_mode(Some(&thread(old)), thread(fresh), ThreadMergeMode::Latest);
         assert_eq!(merged.bot.name, "edited");
+    }
+
+    #[test]
+    fn disjoint_history_windows_preserve_the_cursor_to_missing_turns() {
+        let page = |start: i64, end: i64| BotThread {
+            bot: sample_bot("bot", "Ops", "r1", 1),
+            messages: (start..=end)
+                .map(|i| BotMessage {
+                    call_ref: None,
+                    message_id: format!("u{i}"),
+                    role: BotRole::User,
+                    content: "question".into(),
+                    created_at_ms: i,
+                    proposals: vec![],
+                })
+                .collect(),
+            next_before: (start > 1).then(|| format!("u{start}")),
+            pending: None,
+        };
+        let mut history = merge_bot_thread(Some(&page(1, 4)), page(6, 7), false);
+        history = merge_bot_thread(Some(&history), page(6, 7), false);
+        for (start, end) in [(4, 5), (2, 3), (1, 1)] {
+            assert_eq!(history.next_before, Some(format!("u{}", end + 1)));
+            history = merge_bot_thread(Some(&history), page(start, end), true);
+        }
+        assert!(history.next_before.is_none());
+        assert_eq!(
+            history
+                .messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1", "u2", "u3", "u4", "u5", "u6", "u7"]
+        );
     }
 
     #[test]

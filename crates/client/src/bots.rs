@@ -38,28 +38,36 @@ impl Client {
         req.validate().map_err(anyhow::Error::msg)?;
         let params = serde_json::to_value(req)?;
         let value = self.rpc("bot_create", params).await?;
-        serde_json::from_value(value).context("invalid bot_create response")
+        serde_json::from_value(value).context(vibeface_protocol::OutcomeUnknown(
+            "invalid bot_create response; check the original request".into(),
+        ))
     }
 
     pub async fn bot_update(&self, req: BotUpdateRequest) -> Result<BotProfile> {
         req.validate().map_err(anyhow::Error::msg)?;
         let params = serde_json::to_value(req)?;
         let value = self.rpc("bot_update", params).await?;
-        serde_json::from_value(value).context("invalid bot_update response")
+        serde_json::from_value(value).context(vibeface_protocol::OutcomeUnknown(
+            "invalid bot_update response; check the original request".into(),
+        ))
     }
 
     pub async fn bot_send(&self, req: BotSendRequest) -> Result<BotThread> {
         req.validate().map_err(anyhow::Error::msg)?;
         let params = serde_json::to_value(req)?;
         let value = self.rpc("bot_send", params).await?;
-        serde_json::from_value(value).context("invalid bot_send response")
+        serde_json::from_value(value).context(vibeface_protocol::OutcomeUnknown(
+            "invalid bot_send response; check the original request".into(),
+        ))
     }
 
     pub async fn bot_decide(&self, req: BotDecideRequest) -> Result<BotThread> {
         req.validate().map_err(anyhow::Error::msg)?;
         let params = serde_json::to_value(req)?;
         let value = self.rpc("bot_decide", params).await?;
-        serde_json::from_value(value).context("invalid bot_decide response")
+        serde_json::from_value(value).context(vibeface_protocol::OutcomeUnknown(
+            "invalid bot_decide response; check the original request".into(),
+        ))
     }
 }
 

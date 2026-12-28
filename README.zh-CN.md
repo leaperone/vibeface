@@ -86,7 +86,7 @@ vibeface join - --name '第二台电脑' < invitation.txt
 vibeface://node/<issuer>?addr=84.54.3.78:4792&relay=http://node.vibeface.dev:3340
 ```
 
-新建的个人 Node 默认经它入网，直连不通时用全网表里经验证的开放 Relay 连通。`https://app.vibeface.dev` 直接连它的浏览器接入地址 `gateway_url`（`https://node.vibeface.dev:4792`），再按设备编号连到你的 Node，也可以在连接设置里换成自己的 Gateway；局域网直连仍优先。它只转发密文，能看到地址、设备编号和流量大小。首次初始化时可用 `--no-mesh` 不加入全网，或用 `--bootstrap <节点链接>` 经你认识的第一台 Node 入网（`vibeface mesh share` 打印运行中 Node 的节点链接）。配置方法、可见元数据和连接限制见[全网](packages/docs/node.md#全网)。加入个人网络仍需邀请和批准。
+新建的个人 Node 默认经它发现其他设备。需要指定中继时，初始化加 `--relay <URL>`，用 `vibeface mesh status --json` 的 `home_relays[].connected` 确认连接。`https://app.vibeface.dev` 直接连它的浏览器接入地址 `gateway_url`（`https://node.vibeface.dev:4792`），再按设备编号连到你的 Node，也可以在连接设置里换成自己的 Gateway；局域网直连仍优先。它只转发密文，能看到地址、设备编号和流量大小。首次初始化时可用 `--no-mesh` 不加入全网，或用 `--bootstrap <节点链接>` 经你认识的第一台 Node 入网（`vibeface mesh share` 打印运行中 Node 的节点链接）。配置方法、可见元数据和连接限制见[全网](packages/docs/node.md#全网)。加入个人网络仍需邀请和批准。
 
 ## 隐私与权限
 

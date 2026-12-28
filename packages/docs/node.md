@@ -395,7 +395,7 @@ vibeface://node/<issuer>?addr=84.54.3.78:4792&relay=http://node.vibeface.dev:334
 
 表保存在数据目录的 `mesh.sqlite3`。重启后先用旧表里的 Node 入网，bootstrap 节点不可达也能回到全网。任何在表里的 Node 都能当入网起点，官方公共节点只是默认值。
 
-- `--no-mesh`：不加入全网，只用个人网络内的地址、局域网发现和配置的 relay。
+- `--no-mesh`：不加入全网，只用个人网络内交换的地址、邀请中的地址和配置的 relay。
 - `--bootstrap <LINK>`（可重复）：换成你认识的第一台 Node，取它的节点链接。任何 UDP 端口或 relay 能从这里访问的 Node 都可以。
 - `--mesh-network <NAME>`：加入另一张独立的表，不带默认 bootstrap 节点，一般同时给 `--bootstrap`。
 
@@ -407,15 +407,15 @@ vibeface mesh bootstrap add 'vibeface://node/<设备编号>?addr=<主机>:<UDP �
 vibeface mesh bootstrap remove <设备编号>
 ```
 
-两种 `vibeface://` 链接用途不同：节点链接 `vibeface://node/<设备编号>?addr=<主机>:<UDP 端口>&relay=<URL>` 说明一台 Node 是谁、在哪里，最多 4 个 `addr`、1 个 `relay`，公开无妨，用作 bootstrap；加入链接 `vibeface://join/vibeface1…` 加入个人网络，含一次性 secret，只交给自己的设备。`vibeface mesh share` 打印运行中的 Node 的节点链接，网页设备页「公共转发」旁的「节点链接」显示同一条并可复制。格式见[两种链接](design/mesh.md#两种链接)。
+两种 `vibeface://` 链接用途不同：节点链接 `vibeface://node/<设备编号>?addr=<主机>:<UDP 端口>&relay=<URL>` 说明一台 Node 是谁、在哪里，最多 4 个 `addr`、1 个 `relay`，可能含内网地址，应只交给可信设备，用作 bootstrap；加入链接 `vibeface://join/vibeface1…` 加入个人网络，含一次性 secret，只交给自己的设备。`vibeface mesh share` 打印运行中的 Node 的节点链接，网页设备页「公共转发」旁的「节点链接」显示同一条并可复制。格式见[两种链接](design/mesh.md#两种链接)。
 
 `mesh bootstrap add|remove` 写入 `config.json` 的 `network.mesh.bootstrap`，Node 运行时立即改用新列表。开关全网或换网络名时，用 `vibeface config set network.mesh.enabled false` 或 `vibeface config set network.mesh.network <名称>` 后重启 Node，不要重新运行 `init`，也不需要重新创建个人网络。
 
-Node 从整张表里抽取开放 relay 并行验证，先按历史通过次数、再按延迟取最好的 8 台加入候选，同一网段（IPv4 /24、IPv6 /48）只取 1 台，iroh 从中选 home relay。配置的 relay、本个人网络成员的 relay、bootstrap 节点的 relay 和自己的 relay 始终保留。私网和回环地址上的 relay 与网关默认不用，`network.mesh.allow_private` 打开后才用，供局域网和测试使用。
+当前 Node 不会从全网表自动采用开放中继。需要固定候选地址时用 `--relay` 显式配置。可通过 `mesh status --json` 的 `home_relays[].connected` 查看是否连通。
 
 网卡上看不到公网地址的 Node（如云主机上的容器）用 `vibeface config set network.mesh.advertise '["<公网 IP>:<UDP 端口>"]'` 宣告它，最多 8 条，排在全网记录和节点链接的最前面，重启后生效。见[两种链接](design/mesh.md#两种链接)。
 
-全网不保证所有 NAT 类型都能直连。对称 NAT、UDP 被封锁或双方没有可用直连路径时，业务流量经 relay 转发，Node 自动选择。
+设备是否直连取决于网络环境。两端无法直连时，需确认有可用的中继或 Gateway，单凭设备出现在发现列表里无法判断是否连通。
 
 ### 公共转发
 

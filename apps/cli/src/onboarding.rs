@@ -201,6 +201,25 @@ pub(crate) fn print_json(value: &Value, compact: bool) -> Result<()> {
     Ok(())
 }
 
+/// Keep the receipt key typed across anyhow contexts. It must survive a lost response
+/// even if the CLI generated it, without printing the submitted message or body.
+#[derive(Debug)]
+pub(crate) struct WriteRequest {
+    pub method: &'static str,
+    pub call_ref: String,
+    pub target_node: String,
+}
+
+impl std::fmt::Display for WriteRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (call_ref={}, target_node={})",
+            self.method, self.call_ref, self.target_node
+        )
+    }
+}
+
 pub(crate) fn json_error_payload(error: &anyhow::Error) -> Value {
     if let Some(ended) = error.downcast_ref::<vibeface_client::EnrollmentEnded>() {
         return json!({
@@ -225,7 +244,7 @@ pub(crate) fn json_error_payload(error: &anyhow::Error) -> Value {
         return json!({ "ok": false, "error": inner });
     }
     if error.is::<vibeface_protocol::OutcomeUnknown>() {
-        return json!({
+        let mut payload = json!({
             "ok":false,
             "error":{
                 "code":vibeface_protocol::OutcomeUnknown::CODE,
@@ -233,6 +252,12 @@ pub(crate) fn json_error_payload(error: &anyhow::Error) -> Value {
                 "action":"Read the original operation's status before retrying with the same request and target."
             }
         });
+        if let Some(request) = error.downcast_ref::<WriteRequest>() {
+            payload["error"]["method"] = json!(request.method);
+            payload["error"]["call_ref"] = json!(request.call_ref);
+            payload["error"]["target_node"] = json!(request.target_node);
+        }
+        return payload;
     }
     let code = if error.downcast_ref::<maintenance::Busy>().is_some() {
         "node_busy"
@@ -972,6 +997,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vf-onboard-{label}-{}", uuid::Uuid::new_v4()));
         privatefs::create_dir(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn interrupted_write_receipt_retains_the_generated_reference_and_target() {
+        let call_ref = uuid::Uuid::new_v4().to_string();
+        let target_node = "a".repeat(64);
+        let error =
+            anyhow::Error::new(vibeface_protocol::OutcomeUnknown("private response".into()))
+                .context(WriteRequest {
+                    method: "bot_send",
+                    call_ref: call_ref.clone(),
+                    target_node: target_node.clone(),
+                });
+        let payload = json_error_payload(&error);
+        assert_eq!(payload["error"]["code"], "outcome_unknown");
+        assert_eq!(payload["error"]["call_ref"], call_ref);
+        assert_eq!(payload["error"]["target_node"], target_node);
+        assert_eq!(payload["error"]["method"], "bot_send");
+        assert!(!payload.to_string().contains("private response"));
     }
 
     #[test]

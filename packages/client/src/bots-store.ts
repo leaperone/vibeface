@@ -752,6 +752,16 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     return null
   }
 
+  // Two disjoint windows may have any number of missing turns between them. Keep
+  // the new cursor so the user can page back through those turns without a gap.
+  function resetDisjointWindow(pagination: BotPaginationState, incoming: BotThread) {
+    if (!incoming.next_before || !pagination.tail?.messages.length || !incoming.messages.length) return
+    const visible = new Set(incoming.messages.filter((m) => m.role === 'user').map((m) => m.message_id))
+    if (visible.size && !pagination.tail.messages.some((m) => m.role === 'user' && visible.has(m.message_id))) {
+      pagination.olderPages = []
+    }
+  }
+
   function computeSlidOffPage(
     pagination: BotPaginationState | undefined,
     incoming: BotThread,
@@ -1398,6 +1408,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
       latestThreadAppliedSeq.set(botId, reqSeq)
 
       const pagination = getPagination(botId)
+      resetDisjointWindow(pagination, incoming)
       const latestSlid = computeSlidOffPage(pagination, incoming)
       if (latestSlid) {
         pagination.olderPages.push(latestSlid)
@@ -1683,6 +1694,7 @@ export function createBotsStore(options: BotsStoreOptions = {}): BotsStore {
     latestThreadAppliedSeq.set(botId, writeSeq)
 
     const pagination = getPagination(botId)
+    resetDisjointWindow(pagination, returned)
     const slid = computeSlidOffPage(pagination, returned)
     if (slid) {
       pagination.olderPages.push(slid)

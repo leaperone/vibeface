@@ -402,7 +402,7 @@ def run_ticket_checks(node: LinearNode, fake_codex: Path, record_check, *, check
     create_args = [
         "ticket", *node.client_args(), "create",
         "--title", "Smoke check",
-        "--prompt", "hello linear ticket",
+        "--prompt", "hello linear ticket token=fixture-first",
         "--cwd", str(node.workspace),
         "--agent", "codex",
         "--call-ref", "verify-ref-1",
@@ -411,8 +411,9 @@ def run_ticket_checks(node: LinearNode, fake_codex: Path, record_check, *, check
     tid = created["ticket_id"]
     dup = json.loads(node.cli(*create_args).stdout)
     require(dup["ticket_id"] == tid, "duplicate call_ref must return same ticket_id")
+    require("fixture-first" not in created["prompt"], "credential-shaped text leaked into the ticket")
     changed = create_args.copy()
-    changed[changed.index("--prompt") + 1] = "a different task"
+    changed[changed.index("--prompt") + 1] = "hello linear ticket token=fixture-different"
     collision = node.cli(*changed, input_text="", check=False)
     require(collision.returncode != 0 and not collision.stdout
             and json.loads(collision.stderr)["error"]["code"] == "request_refused",

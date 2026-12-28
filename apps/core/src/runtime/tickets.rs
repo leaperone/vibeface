@@ -125,42 +125,6 @@ fn ticket_write_reply(
         ))
 }
 
-/// The same reference may recover a receipt, never silently accept another task or caller.
-fn existing_ticket(
-    detail: TicketDetail,
-    dispatcher: &str,
-    params: &TicketCreateParams,
-) -> Result<TicketDetail> {
-    let cwd = std::path::Path::new(&params.cwd);
-    let unchanged_cwd = cwd == std::path::Path::new(&detail.cwd)
-        || (cwd.is_absolute()
-            && cwd
-                .canonicalize()
-                .is_ok_and(|p| p == std::path::Path::new(&detail.cwd)));
-    let agent = params
-        .agent
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let model = params
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    ensure!(
-        detail.dispatcher == dispatcher
-            && detail.title == params.title.trim()
-            && detail.prompt == params.prompt
-            && detail.effort == params.effort
-            && detail.isolation == params.isolation
-            && agent.is_none_or(|a| a == detail.agent)
-            && model.is_none_or(|m| Some(m) == detail.model.as_deref())
-            && unchanged_cwd,
-        "ticket reference already belongs to another request"
-    );
-    Ok(detail)
-}
-
 impl Runtime {
     pub(super) fn check_draft_target(&self, cwd: &str, agent: &str) -> Result<()> {
         validate_root_cwd(self, cwd)?;
@@ -231,16 +195,42 @@ impl Runtime {
         let local_id = self.identity.device_id()?;
         let ticket_id = ticket_id_for(&local_id, &call_ref);
 
-        // Idempotent retry: if already recorded, return existing ticket without re-executing.
+        // Compare the submitted intent before resolving mutable provider defaults or redacting
+        // prompt text. Only a keyed digest is stored locally alongside the signed receipt.
+        let fingerprint = self
+            .identity
+            .ticket_request_fingerprint(&zeroize::Zeroizing::new(serde_json::to_vec(&(
+                network,
+                &ticket_id,
+                dispatcher,
+                params.title.trim(),
+                &params.prompt,
+                &params.cwd,
+                params
+                    .agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                params
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                &params.effort,
+                &params.isolation,
+            ))?))?;
         {
             let net_owned = network.to_owned();
             let tid = ticket_id.clone();
+            let submitted = fingerprint.clone();
             if let Some(existing) = self
                 .store
-                .read("ticket.existing", move |s| s.ticket_get(&net_owned, &tid))
+                .read("ticket.existing", move |s| {
+                    s.submitted_ticket(&net_owned, &tid, &submitted)
+                })
                 .await?
             {
-                return existing_ticket(existing, dispatcher, &params);
+                return Ok(existing);
             }
         }
 
@@ -281,11 +271,11 @@ impl Runtime {
         let (detail, inserted) = self
             .store
             .call("ticket.append_created_if_absent", move |s| {
-                s.append_ticket_created_if_absent(&identity, &net_owned, body)
+                s.append_ticket_created_if_absent(&identity, &net_owned, body, &fingerprint)
             })
             .await?;
         let Some(created) = inserted else {
-            return existing_ticket(detail, dispatcher, &params);
+            return Ok(detail);
         };
         let now = now_ms();
         let tid_run = ticket_id.clone();

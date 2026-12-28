@@ -186,7 +186,9 @@ impl Client {
     pub async fn ticket_create(&self, req: TicketCreateRequest) -> Result<TicketDetail> {
         let params = serde_json::to_value(req)?;
         let value = self.rpc("ticket_create", params).await?;
-        serde_json::from_value(value).context("invalid ticket_create response")
+        serde_json::from_value(value).context(vibeface_protocol::OutcomeUnknown(
+            "invalid ticket_create response; check the original ticket".into(),
+        ))
     }
 
     pub async fn ticket_list(
@@ -262,7 +264,9 @@ impl Client {
             params["reason"] = json!(r);
         }
         let value = self.rpc("ticket_cancel", params).await?;
-        serde_json::from_value(value).context("invalid ticket_cancel response")
+        serde_json::from_value(value).context(vibeface_protocol::OutcomeUnknown(
+            "invalid ticket_cancel response; check the original ticket".into(),
+        ))
     }
 
     pub async fn ticket_logs(

@@ -1846,6 +1846,42 @@ test('a 32-turn write receipt cannot append old turns behind a smaller 30-turn r
   }
 })
 
+test('a disjoint refresh keeps a cursor to every turn received while offline', async () => {
+  const store = createBotsStore({ pageSize: 2 })
+  const bot = makeBot('bot-offline-gap')
+  let count = 4
+  const fake = createFakeTransport('net-gap', async (method, params) => {
+    if (method === 'nodes') return { nodes: [] }
+    if (method === 'bot_list') return { bots: [bot] }
+    assert.equal(method, 'bot_get')
+    const end = params.before ? Number(String(params.before).slice(1)) - 1 : count
+    const start = Math.max(1, end - 1)
+    const messages: BotThread['messages'] = []
+    for (let i = start; i <= end; i++) {
+      messages.push({ message_id: 'u' + i, role: 'user', content: 'question', created_at_ms: i * 2, proposals: [] })
+      messages.push({ message_id: 'reply-u' + i, role: 'assistant', content: 'answer', created_at_ms: i * 2 + 1, proposals: [] })
+    }
+    return { bot, messages, next_before: start > 1 ? 'u' + start : null, pending: null }
+  })
+  store.setTransport(fake.transport)
+  try {
+    await flush()
+    const id = bot.bot_id
+    const thread = () => store.getState().threads[id].thread!
+    await store.loadOlderMessages(id)
+    assert.equal(thread().next_before, null)
+    count = 7
+    await store.refreshThread(id)
+    await store.refreshThread(id)
+    for (let i = 0; i < 4 && thread().next_before; i++) await store.loadOlderMessages(id)
+    assert.equal(thread().next_before, null)
+    assert.deepEqual(thread().messages.filter(m => m.role === 'user').map(m => m.message_id),
+      ['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7'])
+  } finally {
+    store.dispose()
+  }
+})
+
 test('a late reply and its proposal arrive on an older user turn with no prior proposal', async () => {
   const store = createBotsStore({ pageSize: 2, pollIntervalMs: 5000 })
   const bot = makeBot('bot-late')
