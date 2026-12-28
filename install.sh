@@ -431,7 +431,7 @@ verify_completion() {
         if (name==archive) {foundA++; ahash=ah[i]; size=as[i]}
         if (name==archive ".sha256") {foundC++; chash=ah[i]; csize=as[i]}
       }
-      if (foundA!=1 || foundC!=1 || ahash !~ /^[a-f0-9]{64}$/ || chash !~ /^[a-f0-9]{64}$/ ||
+      if (foundA!=1 || foundC!=1 || !hex(ahash,64) || !hex(chash,64) ||
           size !~ /^(0|[1-9][0-9]*)$/ || csize !~ /^(0|[1-9][0-9]*)$/) exit 1
       print source "\t" ahash "\t" chash "\t" size "\t" csize "\t" core["version"] "\t" core["source_commit"] "\t" web["version"] "\t" web["source_commit"]
     }
@@ -1272,7 +1272,7 @@ CASES
             else if (ch=="r") out=out "\r"
             else if (ch=="t") out=out "\t"
             else if (ch=="u") {
-              hex=substr(s,i+1,4); if (hex !~ /^[0-9a-fA-F]{4}$/) error()
+              hex=substr(s,i+1,4); if (length(hex)!=4 || hex ~ /[^0-9a-fA-F]/) error()
               i+=4; out=out "?"
             } else error()
           } else {
