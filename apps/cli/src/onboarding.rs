@@ -748,6 +748,25 @@ pub(crate) fn is_already_initialized_node(data_dir: &Path) -> bool {
     })
 }
 
+/// Match Core's HTTP endpoint validation before comparing canonical URLs. A relay
+/// can have a path, but the public entry must be an origin.
+fn init_endpoint(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
+fn same_relay_url(stored: &str, requested: &str) -> bool {
+    init_endpoint(stored)
+        .zip(init_endpoint(requested))
+        .is_some_and(|(stored, requested)| stored == requested)
+}
+
 fn same_relay_token(existing: &Value, file: &Path) -> bool {
     let Some(expected) = existing.as_str() else {
         return false;
@@ -785,10 +804,11 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
         conflicts.push("--local-listen");
     }
     if let Some(url) = &req.public_url {
-        let normalized = Url::parse(url)
-            .map(|parsed| parsed.origin().ascii_serialization())
-            .unwrap_or_else(|_| url.trim_end_matches('/').to_owned());
-        if cfg["public_url"].as_str() != Some(normalized.as_str()) {
+        let matching = init_endpoint(url)
+            .filter(|parsed| parsed.path() == "/")
+            .zip(cfg["public_url"].as_str().and_then(init_endpoint))
+            .is_some_and(|(requested, existing)| requested == existing);
+        if !matching {
             conflicts.push("--public-url");
         }
     }
@@ -863,7 +883,12 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
             .flatten()
             .filter_map(|entry| entry["url"].as_str().map(str::to_owned))
             .collect();
-        if existing_relays != req.relays {
+        if existing_relays.len() != req.relays.len()
+            || !existing_relays
+                .iter()
+                .zip(&req.relays)
+                .all(|(a, b)| same_relay_url(a, b))
+        {
             conflicts.push("--relay");
         }
     }
@@ -874,7 +899,9 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
                 .into_iter()
                 .flatten()
                 .any(|entry| {
-                    entry["url"].as_str() == Some(url.as_str())
+                    entry["url"]
+                        .as_str()
+                        .is_some_and(|stored| same_relay_url(stored, url))
                         && same_relay_token(&entry["token"], token_file)
                 })
         });
@@ -888,7 +915,9 @@ pub(crate) fn check_init_conflicts(data_dir: &Path, req: &crate::Init) -> Result
         conflicts.push("--relay-listen");
     }
     if let Some(url) = &req.relay_url
-        && cfg["network"]["relay_url"].as_str() != Some(url.as_str())
+        && !cfg["network"]["relay_url"]
+            .as_str()
+            .is_some_and(|stored| same_relay_url(stored, url))
     {
         conflicts.push("--relay-url");
     }
@@ -1311,6 +1340,45 @@ mod tests {
     }
 
     #[test]
+    fn reinitialization_requires_an_http_origin_even_when_the_host_matches() -> Result<()> {
+        let dir = test_dir("public-url-check")?;
+        let cfg = json!({"public_url":"https://node.example"});
+        privatefs::create_durable(&dir.join("config.json"), &serde_json::to_vec(&cfg)?)?;
+        let check = |url: &str| {
+            check_init_conflicts(
+                &dir,
+                &crate::Init {
+                    public_url: Some(url.to_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        check("https://NODE.example:443/")?;
+        for invalid in [
+            "https://node.example/path",
+            "https://node.example/?query",
+            "https://node.example/#fragment",
+            "https://sample@node.example/",
+            "https://node.example:444/",
+            "http://node.example/",
+        ] {
+            let error = json_error_payload(&check(invalid).unwrap_err());
+            assert_eq!(error["error"]["code"], "init_config_conflict");
+            assert!(!error.to_string().contains("node.example"));
+        }
+        assert!(same_relay_url(
+            "https://relay.example",
+            "https://relay.example/"
+        ));
+        assert!(!same_relay_url(
+            "https://relay.example",
+            "https://relay.example/path"
+        ));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn reinitialization_compares_tokens_without_disclosing_either_value() -> Result<()> {
         let dir = test_dir("relay-token-check")?;
         let file = dir.join("relay");
@@ -1321,7 +1389,8 @@ mod tests {
         privatefs::create_durable(&dir.join("config.json"), &serde_json::to_vec(&cfg)?)?;
         privatefs::create_durable(&file, format!("{configured}\n").as_bytes())?;
         let req = crate::Init {
-            relay_tokens: vec![(url, file.clone())],
+            relays: vec![url.clone()],
+            relay_tokens: vec![(format!("{url}/"), file.clone())],
             relay_operator_token: Some(file.clone()),
             ..Default::default()
         };
